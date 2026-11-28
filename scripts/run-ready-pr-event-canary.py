@@ -93,7 +93,7 @@ def event_snapshot(payload):
         raise InputError from exc
 
 
-def current_snapshot(reply, number):
+def current_snapshot(reply, scheduled):
     try:
         if type(reply) is not dict or "errors" in reply or type(reply["data"]) is not dict:
             raise QueryError
@@ -101,36 +101,24 @@ def current_snapshot(reply, number):
         pull = repo["pullRequest"]
         if (type(repo) is not dict or type(pull) is not dict
                 or type(repo["nameWithOwner"]) is not str
-                or type(pull["number"]) is not int
-                or type(pull["state"]) is not str or type(pull["isDraft"]) is not bool
+                or type(pull["number"]) is not int or not 1 <= pull["number"] < 2**31
+                or type(pull["state"]) is not str or pull["state"] not in scheduled.PAIR_STATES
+                or type(pull["isDraft"]) is not bool
                 or type(pull["headRefOid"]) is not str or not OID.fullmatch(pull["headRefOid"])
                 or type(pull["baseRefOid"]) is not str or not OID.fullmatch(pull["baseRefOid"])
                 or type(pull["baseRefName"]) is not str
                 or type(pull["body"]) is not str or type(pull["bodyHTML"]) is not str
                 ):
             raise QueryError
-        pull["body"].encode("utf-8", "strict")
-        pull["bodyHTML"].encode("utf-8", "strict")
+        scheduled.validate_pair_text(pull["body"], pull["bodyHTML"])
         return (repo["nameWithOwner"], pull["number"], pull["state"], pull["isDraft"],
                 pull["headRefOid"], pull["baseRefOid"], pull["baseRefName"],
                 pull["body"], pull["bodyHTML"])
-    except (KeyError, TypeError, ValueError, UnicodeError) as exc:
+    except (KeyError, TypeError, ValueError, UnicodeError, scheduled.Unavailable) as exc:
         raise QueryError from exc
 
 
-def classify(body, html):
-    try:
-        CHECKER.local_origin(body)
-        _text, _first, _last, block, class_at = CHECKER.terminal(body)
-        CHECKER.check_body_html(html, block, class_at)
-        return "PASS"
-    except CHECKER.Refused:
-        return "REFUSED"
-    except Exception as exc:
-        raise QueryError from exc
-
-
-def run(payload, query, output, *, run_id, attempt, workflow_sha):
+def run(payload, query, output, *, scheduled, run_id, attempt, workflow_sha):
     """One event and one authenticated detail query; output exactly one redacted row."""
     common = {"run_id": run_id, "attempt": attempt, "workflow_sha": workflow_sha}
     try:
@@ -141,13 +129,16 @@ def run(payload, query, output, *, run_id, attempt, workflow_sha):
     common.update(action=action, number=number, event_head=head,
                   event_body=None if body_is_null else body, event_body_null=body_is_null)
     try:
-        pair = current_snapshot(query({"owner": "granaryfs", "name": "granary", "number": number}), number)
+        variables = {"owner": "granaryfs", "name": "granary", "number": number}
+        pair = current_snapshot(query(variables), scheduled)
         repo, found_number, state, current_draft, current_head, current_base, current_base_name, current_body, html = pair
+        if repo != REPOSITORY or found_number != number:
+            raise QueryError
     except Exception:
         emit(output, "UNAVAILABLE", "QUERY", **common)
         return 3
     common.update(current_head=current_head, current_body=current_body, current_html=html)
-    if (repo != REPOSITORY or found_number != number or state != "OPEN" or current_draft != draft
+    if (state != "OPEN" or current_draft != draft
             or current_head != head or current_base != base or current_base_name != "main"
             or current_body != body):
         emit(output, "UNAVAILABLE", "STALE", **common)
@@ -156,7 +147,7 @@ def run(payload, query, output, *, run_id, attempt, workflow_sha):
         emit(output, "SKIPPED", "DRAFT", **common)
         return 0
     try:
-        status = classify(current_body, html)
+        status = scheduled.classify(current_body, html)
     except Exception:
         emit(output, "UNAVAILABLE", "CHECKER", **common)
         return 3
@@ -181,11 +172,21 @@ def read_event(path):
         raise InputError from exc
 
 
+def _load_scheduled():
+    spec = importlib.util.spec_from_file_location("scheduled_transport", SCRIPT_DIR / "run-ready-pr-canary.py")
+    scheduled = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scheduled)
+    return scheduled
+
+
 def main():
+    if CHECKER is None:
+        emit(sys.stdout, "UNAVAILABLE", "SETUP")
+        return 3
     env = os.environ
     sha, token = env.get("GITHUB_SHA", ""), env.get("GITHUB_TOKEN", "")
     run_id, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
-    if (CHECKER is None or env.get("GITHUB_EVENT_NAME") != "pull_request_target"
+    if (env.get("GITHUB_EVENT_NAME") != "pull_request_target"
             or env.get("GITHUB_REPOSITORY") != REPOSITORY or env.get("GITHUB_REF") != "refs/heads/main"
             or not OID.fullmatch(sha) or not TOKEN.fullmatch(token)
             or len(run_id) > 20 or len(attempt) > 10
@@ -199,17 +200,13 @@ def main():
         if actual != sha:
             raise InputError
         payload = read_event(env.get("GITHUB_EVENT_PATH", ""))
-    except Exception:
-        emit(sys.stdout, "UNAVAILABLE", "SETUP", run_id=int(run_id), attempt=int(attempt),
-             workflow_sha=sha)
-        return 3
-    try:
-        spec = importlib.util.spec_from_file_location("scheduled_transport", SCRIPT_DIR / "run-ready-pr-canary.py")
-        scheduled = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(scheduled)
+        scheduled = _load_scheduled()
+        if scheduled.CHECKER is None:
+            raise InputError
         def query(variables):
             return scheduled.fetch(QUERY, variables, token)
-        return run(payload, query, sys.stdout, run_id=int(run_id), attempt=int(attempt), workflow_sha=sha)
+        return run(payload, query, sys.stdout, scheduled=scheduled, run_id=int(run_id),
+                   attempt=int(attempt), workflow_sha=sha)
     except Exception:
         emit(sys.stdout, "UNAVAILABLE", "SETUP", run_id=int(run_id), attempt=int(attempt),
              workflow_sha=sha)

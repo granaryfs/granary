@@ -22,8 +22,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else 1)'
-          python3 -m venv "$RUNNER_TEMP/ready-pr-canary-venv"
-          "$RUNNER_TEMP/ready-pr-canary-venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r scripts/ready-pr-metadata-requirements.txt
+          python3 -I -m venv "$RUNNER_TEMP/ready-pr-canary-venv"
+          "$RUNNER_TEMP/ready-pr-canary-venv/bin/python" -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r scripts/ready-pr-metadata-requirements.txt
       - name: Sample ready PR metadata
         env:
           GITHUB_TOKEN: ${{ github.token }}

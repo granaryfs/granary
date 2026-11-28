@@ -274,6 +274,11 @@ class ReadyCanaryTests(unittest.TestCase):
                 CANARY.parse_pair(value, "granaryfs/granary", 7)
         with self.assertRaises(CANARY.Unavailable):
             CANARY.parse_pair(pair(7, state="BOGUS"), "granaryfs/granary", 7)
+        for html in ("é" * (CANARY.CHECKER.HTML_CHARS // 2 + 1), "<p>bad\0</p>"):
+            value = pair(7)
+            value["data"]["repository"]["pullRequest"]["bodyHTML"] = html
+            with self.subTest(length=len(html)), self.assertRaises(CANARY.Unavailable):
+                CANARY.parse_pair(value, "granaryfs/granary", 7)
 
     def test_oversized_body_is_policy_refusal_after_valid_transport(self):
         body = "A" * (CANARY.CHECKER.BODY_BYTES + 1) + "\n\nClass: E\nAssisted-by: Test tool"

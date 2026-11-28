@@ -9,6 +9,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,6 +28,7 @@ SPEC = importlib.util.spec_from_file_location("ready_pr_event_canary", SCRIPT)
 CANARY = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = CANARY
 SPEC.loader.exec_module(CANARY)
+SCHEDULED = CANARY._load_scheduled()
 BODY = "A bounded event observation.\n\nTask: #5\nClass: E\nAssisted-by: test tool"
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -63,8 +66,9 @@ class EventCanaryTests(unittest.TestCase):
             calls.append(variables)
             return reply
         ambient_stdout, ambient_stderr = io.StringIO(), io.StringIO()
-        with redirect_stdout(ambient_stdout), redirect_stderr(ambient_stderr):
-            code = CANARY.run(payload, query, out, run_id=71, attempt=2,
+        with redirect_stdout(ambient_stdout), redirect_stderr(ambient_stderr), \
+             patch.object(SCHEDULED, "classify", wraps=SCHEDULED.classify) as classify:
+            code = CANARY.run(payload, query, out, scheduled=SCHEDULED, run_id=71, attempt=2,
                               workflow_sha="c" * 40)
         self.assertEqual(ambient_stdout.getvalue(), "")
         self.assertEqual(ambient_stderr.getvalue(), "")
@@ -72,6 +76,14 @@ class EventCanaryTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         row = json.loads(rows[0])
         self.assertEqual(set(row), ROW_KEYS)
+        if row["reason"] in ("OK", "POLICY", "CHECKER"):
+            classify.assert_called_once()
+        else:
+            classify.assert_not_called()
+        if row["reason"] == "QUERY":
+            self.assertIsNone(row["current_head"])
+            self.assertIsNone(row["current_body_sha256"])
+            self.assertIsNone(row["current_body_html_sha256"])
         return code, row, calls, out.getvalue()
 
     def test_ready_pair_and_one_exact_query(self):
@@ -147,7 +159,7 @@ class EventCanaryTests(unittest.TestCase):
         code, row, _, _ = self.observe(payload, reply)
         self.assertEqual((code, row["status"], row["event_head"]), (0, "PASS", "d" * 40))
 
-    def test_each_current_identity_or_state_mismatch_is_stale_without_policy_call(self):
+    def test_current_identity_and_state_mismatches_without_policy_call(self):
         changes = {"nameWithOwner": "other/repo", "number": 17, "state": "CLOSED",
                    "isDraft": True, "headRefOid": "d" * 40, "baseRefOid": "e" * 40,
                    "baseRefName": "release", "body": BODY + "\n"}
@@ -157,9 +169,9 @@ class EventCanaryTests(unittest.TestCase):
                 node = reply["data"]["repository"]
                 target = node if field == "nameWithOwner" else node["pullRequest"]
                 target[field] = value
-                with patch.object(CANARY.CHECKER, "local_origin", side_effect=AssertionError("content called")):
-                    code, row, calls, _ = self.observe(event(), reply)
-                self.assertEqual((code, row["status"], row["reason"]), (3, "UNAVAILABLE", "STALE"))
+                code, row, calls, _ = self.observe(event(), reply)
+                reason = "QUERY" if field in ("nameWithOwner", "number") else "STALE"
+                self.assertEqual((code, row["status"], row["reason"]), (3, "UNAVAILABLE", reason))
                 self.assertEqual(len(calls), 1)
 
     def test_event_identity_comparisons_and_draft_mismatch(self):
@@ -227,8 +239,9 @@ class EventCanaryTests(unittest.TestCase):
                 self.assertEqual((code, row["reason"]), (3, "QUERY"))
         merged = current()
         merged["data"]["repository"]["pullRequest"]["state"] = "MERGED"
-        code, row, _, _ = self.observe(event(), merged)
-        self.assertEqual((code, row["reason"]), (3, "STALE"))
+        code, row, calls, _ = self.observe(event(), merged)
+        self.assertEqual((code, row["status"], row["reason"], len(calls)),
+                         (3, "UNAVAILABLE", "STALE", 1))
         reply = current()
         reply["data"]["repository"]["pullRequest"]["baseRefName"] = None
         code, row, _, _ = self.observe(event(), reply)
@@ -238,28 +251,46 @@ class EventCanaryTests(unittest.TestCase):
         code, row, _, _ = self.observe(event(), reply)
         self.assertEqual((code, row["reason"]), (3, "QUERY"))
 
-    def test_checker_and_html_failures_are_not_policy(self):
-        with patch.object(CANARY.CHECKER, "local_origin", side_effect=RuntimeError("secret marker")):
-            code, row, calls, output = self.observe()
-        self.assertEqual((code, row["status"], row["reason"], len(calls)),
-                         (3, "UNAVAILABLE", "CHECKER", 1))
-        self.assertNotIn("secret marker", output)
-        with patch.object(CANARY.CHECKER, "check_body_html", side_effect=RuntimeError("secret marker")):
-            code, row, _, output = self.observe()
-        self.assertEqual((code, row["reason"]), (3, "CHECKER"))
-        self.assertNotIn("secret marker", output)
-        for html in ("x" * (CANARY.CHECKER.HTML_CHARS + 1), "<p>bad\0</p>"):
-            reply = current()
-            reply["data"]["repository"]["pullRequest"]["bodyHTML"] = html
-            code, row, calls, _ = self.observe(event(), reply)
-            self.assertEqual((code, row["status"], row["reason"], len(calls)),
-                             (1, "REFUSED", "POLICY", 1))
+    def test_checker_failures_are_unavailable_without_echo(self):
+        for method, error in (("local_origin", SCHEDULED.CHECKER.Unavailable("secret marker")),
+                              ("check_body_html", RuntimeError("secret marker"))):
+            with self.subTest(method=method), patch.object(SCHEDULED.CHECKER, method, side_effect=error):
+                code, row, calls, output = self.observe()
+                self.assertEqual((code, row["status"], row["reason"], len(calls)),
+                                 (3, "UNAVAILABLE", "CHECKER", 1))
+                self.assertNotIn("secret marker", output)
+
+    def test_malformed_pair_is_query(self):
+        limit = SCHEDULED.CHECKER.HTML_CHARS
+        for field, value in (("bodyHTML", "x" * (limit + 1)), ("bodyHTML", "<p>bad\0</p>"),
+                             ("bodyHTML", "é" * (limit // 2 + 1)), ("bodyHTML", "\ud800"),
+                             ("body", "\ud800"), ("state", "BOGUS"),
+                             ("number", 0), ("number", 2**31)):
+            with self.subTest(field=field, sample=str(value)[:20]):
+                reply = current()
+                reply["data"]["repository"]["pullRequest"][field] = value
+                code, row, calls, _ = self.observe(event(), reply)
+                self.assertEqual((code, row["status"], row["reason"], len(calls)),
+                                 (3, "UNAVAILABLE", "QUERY", 1))
+
+    def test_malformed_html_precedes_stale_and_draft(self):
+        for state, draft, event_draft in (("CLOSED", False, False), ("MERGED", False, False),
+                                          ("OPEN", True, False), ("OPEN", True, True)):
+            with self.subTest(state=state, draft=draft, event_draft=event_draft):
+                reply = current(draft=draft)
+                reply["data"]["repository"]["pullRequest"].update(state=state, bodyHTML="\0")
+                code, row, calls, _ = self.observe(event(draft=event_draft), reply)
+                self.assertEqual((code, row["status"], row["reason"], len(calls)),
+                                 (3, "UNAVAILABLE", "QUERY", 1))
+                with self.assertRaises(SCHEDULED.ChangedState):
+                    SCHEDULED.parse_pair(reply, CANARY.REPOSITORY, 16)
 
     def test_duplicate_event_and_over_limit_input(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "event.json"
+            oversized = json.dumps(event()).encode().ljust(CANARY.MAX_EVENT + 1, b" ")
             for raw in (b'{"action":"opened","action":"edited"}', b"{", b"\xff",
-                        b"[]", b"null", b" " * (CANARY.MAX_EVENT + 1)):
+                        b"[]", b"null", oversized):
                 with self.subTest(raw_size=len(raw)):
                     path.write_bytes(raw)
                     with self.assertRaises(CANARY.InputError):
@@ -273,28 +304,30 @@ class EventCanaryTests(unittest.TestCase):
                 CANARY.read_event(str(link))
 
     def test_oversized_body_is_policy_and_not_transport(self):
-        body = "x" * (CANARY.CHECKER.BODY_BYTES + 1)
+        limit = SCHEDULED.CHECKER.BODY_BYTES
+        body = "x" * (limit + 1)
         code, row, calls, _ = self.observe(event(body), current(body))
         self.assertEqual((code, row["status"], row["reason"], len(calls)),
                          (1, "REFUSED", "POLICY", 1))
         trailer = "\n\nTask: #5\nClass: E\nAssisted-by: test tool"
         lead = "A bounded event observation. "
-        remaining = CANARY.CHECKER.BODY_BYTES - len((lead + trailer).encode())
+        remaining = limit - len((lead + trailer).encode())
         at_limit = lead + "é" * (remaining // 2) + "x" * (remaining % 2) + trailer
-        self.assertEqual(len(at_limit.encode()), CANARY.CHECKER.BODY_BYTES)
+        self.assertEqual(len(at_limit.encode()), limit)
         code, row, calls, _ = self.observe(event(at_limit), current(at_limit))
         self.assertEqual((code, row["status"], row["reason"], len(calls)),
                          (0, "PASS", "OK", 1))
         multibyte = lead + "é" * (remaining // 2) + "x" * (remaining % 2) + "x" + trailer
-        self.assertEqual(len(multibyte.encode()), CANARY.CHECKER.BODY_BYTES + 1)
+        self.assertEqual(len(multibyte.encode()), limit + 1)
         code, row, calls, _ = self.observe(event(multibyte), current(multibyte))
         self.assertEqual((code, row["status"], row["reason"], len(calls)),
                          (1, "REFUSED", "POLICY", 1))
-        with patch.object(CANARY.CHECKER, "BODY_BYTES", CANARY.CHECKER.BODY_BYTES + 1):
+        with patch.object(SCHEDULED.CHECKER, "BODY_BYTES", limit + 1):
             code, row, _, _ = self.observe(event(multibyte), current(multibyte))
         self.assertEqual((code, row["status"]), (0, "PASS"))
 
-    def test_main_checks_trusted_checkout_before_transport(self):
+    @patch.object(CANARY, "_load_scheduled")
+    def test_main_checks_trusted_checkout_before_transport(self, load):
         good = {"GITHUB_EVENT_NAME": "pull_request_target", "GITHUB_REPOSITORY": "granaryfs/granary",
                 "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": "c" * 40,
                 "GITHUB_TOKEN": "synthetic-token", "GITHUB_RUN_ID": "71",
@@ -312,12 +345,22 @@ class EventCanaryTests(unittest.TestCase):
                 with redirect_stdout(output):
                     self.assertEqual(CANARY.main(), 3)
                 self.assertEqual(json.loads(output.getvalue())["reason"], reason)
-        with patch.dict(os.environ, good, clear=True), \
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, good, clear=True), \
+             patch.object(CANARY, "read_event", wraps=CANARY.read_event) as read_event, \
              patch.object(CANARY.subprocess, "run", return_value=SimpleNamespace(stdout="d" * 40 + "\n")) as git:
+            path = Path(temp) / "event.json"
+            path.write_text(json.dumps(event()))
+            os.environ["GITHUB_EVENT_PATH"] = str(path)
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(CANARY.main(), 3)
-            self.assertEqual(json.loads(output.getvalue())["reason"], "SETUP")
+            row = json.loads(output.getvalue())
+            self.assertEqual(row["reason"], "SETUP")
+            expected = dict.fromkeys(ROW_KEYS)
+            expected.update(status="UNAVAILABLE", reason="SETUP", run_id=71, attempt=2,
+                            workflow_sha=good["GITHUB_SHA"])
+            self.assertEqual(row, expected)
+            read_event.assert_not_called()
             git.assert_called_once_with(["git", "rev-parse", "HEAD"], check=True,
                                         capture_output=True, text=True, timeout=5)
         with patch.dict(os.environ, good, clear=True), \
@@ -327,11 +370,22 @@ class EventCanaryTests(unittest.TestCase):
             with redirect_stdout(output):
                 self.assertEqual(CANARY.main(), 3)
             self.assertEqual(json.loads(output.getvalue())["reason"], "SETUP")
-        with patch.dict(os.environ, good, clear=True), patch.object(CANARY, "CHECKER", None):
-            output = io.StringIO()
-            with redirect_stdout(output):
-                self.assertEqual(CANARY.main(), 3)
-            self.assertEqual(json.loads(output.getvalue())["reason"], "CONTEXT")
+        for change in ({}, {"GITHUB_TOKEN": ""}):
+            with self.subTest(change=change), patch.dict(os.environ, good | change, clear=True), \
+                 patch.object(CANARY, "CHECKER", None), patch.object(CANARY.subprocess, "run") as git, \
+                 patch.object(CANARY, "read_event") as read_event:
+                output, errors = io.StringIO(), io.StringIO()
+                with redirect_stdout(output), redirect_stderr(errors):
+                    self.assertEqual(CANARY.main(), 3)
+                rows = output.getvalue().splitlines()
+                self.assertEqual(len(rows), 1)
+                expected = dict.fromkeys(ROW_KEYS)
+                expected.update(status="UNAVAILABLE", reason="SETUP")
+                self.assertEqual(json.loads(rows[0]), expected)
+                self.assertEqual(errors.getvalue(), "")
+                git.assert_not_called()
+                read_event.assert_not_called()
+        load.assert_not_called()
 
     def test_main_uses_one_bounded_authenticated_graphql_response(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -379,7 +433,7 @@ class EventCanaryTests(unittest.TestCase):
             self.assertEqual(headers["Authorization"], "Bearer synthetic-token")
             self.assertIn("baseRefName", payload["query"])
 
-    def test_main_transport_failure_emits_one_redacted_row(self):
+    def test_main_loader_and_transport_failures_emit_one_redacted_row(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "event.json"
             path.write_text(json.dumps(event()))
@@ -388,31 +442,49 @@ class EventCanaryTests(unittest.TestCase):
                    "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": "c" * 40,
                    "GITHUB_TOKEN": token, "GITHUB_RUN_ID": "71",
                    "GITHUB_RUN_ATTEMPT": "2", "GITHUB_EVENT_PATH": str(path)}
-            for error in (OSError("secret transport marker"),):
-                with self.subTest(error=type(error).__name__), patch.dict(os.environ, env, clear=True), \
+            for load, reason in ((RuntimeError("secret failure marker"), "SETUP"),
+                                 (lambda: SCHEDULED, "SETUP"),
+                                 (CANARY._load_scheduled, "QUERY")):
+                with self.subTest(reason=reason), patch.dict(os.environ, env, clear=True), \
                      patch.object(CANARY.subprocess, "run", return_value=SimpleNamespace(stdout="c" * 40 + "\n")), \
-                     patch("http.client.HTTPSConnection", side_effect=error):
+                     patch.object(CANARY, "_load_scheduled", side_effect=load) as loader, \
+                     patch.object(SCHEDULED, "CHECKER", None), patch.object(SCHEDULED, "fetch") as fetch, \
+                     patch("http.client.HTTPSConnection", side_effect=OSError("secret failure marker")) as connect:
                     stdout, stderr = io.StringIO(), io.StringIO()
                     with redirect_stdout(stdout), redirect_stderr(stderr):
                         self.assertEqual(CANARY.main(), 3)
                     rows = stdout.getvalue().splitlines()
                     self.assertEqual(len(rows), 1)
-                    self.assertEqual(json.loads(rows[0])["reason"], "QUERY")
-                    self.assertNotIn(token, stdout.getvalue() + stderr.getvalue())
-                    self.assertNotIn("secret transport marker", stdout.getvalue() + stderr.getvalue())
+                    row = json.loads(rows[0])
+                    self.assertEqual((row["status"], row["reason"]), ("UNAVAILABLE", reason))
+                    loader.assert_called_once_with()
+                    if reason == "SETUP":
+                        fetch.assert_not_called()
+                        connect.assert_not_called()
+                    else:
+                        connect.assert_called_once()
+                    self.assertEqual(stderr.getvalue(), "")
+                    self.assertNotIn(token, stdout.getvalue())
+                    self.assertNotIn("secret failure marker", stdout.getvalue())
             path.unlink()
             with patch.dict(os.environ, env, clear=True), \
+                 patch.object(CANARY, "_load_scheduled") as loader, \
                  patch.object(CANARY.subprocess, "run", return_value=SimpleNamespace(stdout="c" * 40 + "\n")):
                 stdout = io.StringIO()
                 with redirect_stdout(stdout):
                     self.assertEqual(CANARY.main(), 3)
                 self.assertEqual(json.loads(stdout.getvalue())["reason"], "SETUP")
+                loader.assert_not_called()
 
-    def test_workflow_and_guard_pin_are_exact(self):
-        workflow = SCRIPT.parent.parent / ".github/workflows/ready-pr-metadata-event-canary.yml"
+    def load_guard(self):
         spec = importlib.util.spec_from_file_location("event_canary_guard", SCRIPT.with_name("check-fork-guard.py"))
         guard = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(guard)
+        return guard
+
+    def test_workflow_and_guard_pin_are_exact(self):
+        workflow = SCRIPT.parent.parent / ".github/workflows/ready-pr-metadata-event-canary.yml"
+        guard = self.load_guard()
         raw = workflow.read_bytes()
         self.assertEqual(set(guard.EVENT_CANARY_DEPENDENCIES), {
             "scripts/run-ready-pr-event-canary.py", "scripts/run-ready-pr-canary.py",
@@ -452,6 +524,40 @@ class EventCanaryTests(unittest.TestCase):
             with patch.object(guard, "EVENT_CANARY_WORKFLOW", link), \
                  self.assertRaisesRegex(ValueError, "regular file"):
                 guard.check_workflow(link.name, raw.decode(), public=True, path=link)
+
+    def test_public_guard_cli_rejects_changed_bytes_and_symlink(self):
+        guard = self.load_guard()
+        repo = SCRIPT.resolve().parent.parent
+        script = Path("scripts/check-fork-guard.py")
+        workflow = guard.EVENT_CANARY_WORKFLOW.relative_to(repo)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for relative in (script, workflow, guard.CANARY_WORKFLOW.relative_to(repo),
+                             *guard.EVENT_CANARY_DEPENDENCIES):
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo / relative, target)
+            command = [sys.executable, "-I", str(root / script), "--public"]
+
+            def check(code, diagnostic=None):
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                if diagnostic is not None:
+                    self.assertIn(diagnostic, result.stderr)
+
+            check(0)
+            copied = root / workflow
+            copied.write_bytes(copied.read_bytes() + b"\n")
+            check(1, "differs from reviewed bytes")
+            copied.unlink()
+            copied.symlink_to(guard.EVENT_CANARY_WORKFLOW)
+            check(1, "workflow must be a regular file")
+            copied.unlink()
+            shutil.copy2(guard.EVENT_CANARY_WORKFLOW, copied)
+            dependency = root / "scripts" / SCRIPT.name
+            dependency.write_bytes(dependency.read_bytes() + b"\n")
+            check(1, "trusted dependency differs")
 
 
 if __name__ == "__main__":

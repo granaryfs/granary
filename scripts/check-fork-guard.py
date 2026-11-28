@@ -9,7 +9,7 @@
 
 The explicit public mode retains the private fixture controls and adds hosted
 runner, permission, checkout, reusable witness and failure-propagation checks.
-Without --public the private guard rules below remain unchanged.
+The reviewed event-canary exception in rule 2 applies in either mode.
 The public reader accepts a narrow canonical YAML subset and rejects unknown
 representations. It is a static check of committed files, not the runner access
 boundary: a fork can edit its own guard. Repository and runner-group settings
@@ -30,8 +30,10 @@ Four rules over every workflow file:
      GUARD itself, and its first step is exactly REFUSAL_STEP, failing a fork
      with "needs maintainer import"; nothing in it or its workflow may let
      that step fail softly (`continue-on-error`, `defaults`).
-  2. No workflow names `pull_request_target`, on any line that is not a
-     comment.
+  2. No non-comment line may name `pull_request_target` except in
+     `.github/workflows/ready-pr-metadata-event-canary.yml` at its canonical
+     path, with the exact reviewed workflow bytes and all four trusted
+     dependency pins matching.
   3. A workflow that names a pull request's head anywhere
      (`github.event.pull_request.head.` outside GUARD and FORK,
      `github.head_ref`, `refs/pull/`) names no secret anywhere, in any key
@@ -292,12 +294,12 @@ def check_workflow(name, text, public=False, path=None, raw=None):
 PUBLIC_HOSTED = {"ubuntu-24.04", "macos-26", "macos-15"}
 CANDIDATE_WORKFLOW = "./.github/workflows/public-ci-candidate.yml"
 CANARY_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ready-pr-metadata-canary.yml"
-CANARY_SHA256 = "2a6ef4cb4672c31f0c48861288c8b873a78210e667a0c511d73f6494aef0d61f"
+CANARY_SHA256 = "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98fc"
 EVENT_CANARY_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ready-pr-metadata-event-canary.yml"
-EVENT_CANARY_SHA256 = "381552191cb8b8be1a67a336939d35e5f9294a30e07ead4df5ad41ae2d928717"
+EVENT_CANARY_SHA256 = "c77d50ed791d5866d5467df41f79ed1da57f48553ce74cd7c405eb7da64f2640"
 EVENT_CANARY_DEPENDENCIES = {
-    "scripts/run-ready-pr-event-canary.py": "874de6fca23c7c513c173fadfe61e21629b8cf33a84cd009be4a8ce2dd6762de",
-    "scripts/run-ready-pr-canary.py": "764113a8414a4c5dede273a80a21a03292afb2585cf5aca4ba0271263d8232f0",
+    "scripts/run-ready-pr-event-canary.py": "a321d37f7a17e050ce009f0e3f39579ad040c439049987dce6cc1b254af75e95",
+    "scripts/run-ready-pr-canary.py": "a470fae8045354834da9ceb767e703b00f2d088cae051a1c43642dc4ede4f936",
     "scripts/check-ready-pr-metadata.py": "474772c731b33e4f36d79cd4eeb83975fdff7ea551857fe6574e85e98635f34c",
     "scripts/ready-pr-metadata-requirements.txt": "66589ddea2313b020e74f9a23dea13b4781dbd186454d5d844103bb909291452",
 }
@@ -761,6 +763,10 @@ def canary_self_test():
 
 def event_canary_self_test():
     """Only exact event-canary bytes at the one path can bypass the target ban."""
+    import shutil
+    import subprocess
+    import tempfile
+
     text = EVENT_CANARY_WORKFLOW.read_text()
     check_workflow(EVENT_CANARY_WORKFLOW.name, text, public=True, path=EVENT_CANARY_WORKFLOW)
     for relative, expected in EVENT_CANARY_DEPENDENCIES.items():
@@ -803,6 +809,33 @@ def event_canary_self_test():
     else:
         raise RuntimeError("event canary copied path accepted")
 
+    script = Path(__file__).resolve()
+    repo = script.parent.parent
+    guard = script.relative_to(repo)
+    workflow = EVENT_CANARY_WORKFLOW.relative_to(repo)
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        for relative in (guard, CANARY_WORKFLOW.relative_to(repo), workflow, *EVENT_CANARY_DEPENDENCIES):
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / relative, target)
+
+        def run_guard():
+            return subprocess.run([sys.executable, "-I", str(root / guard), "--public"],
+                                  capture_output=True, stdin=subprocess.DEVNULL,
+                                  timeout=10, env={})
+
+        result = run_guard()
+        if result.returncode != 0:
+            raise RuntimeError(f"event canary unchanged on disk: {result}")
+        print("public fork guard self-test: event canary unchanged on disk accepted PASS")
+        with (root / workflow).open("ab") as stream:
+            stream.write(b"\n")
+        result = run_guard()
+        if (result.returncode != 1 or b"differs from reviewed bytes" not in result.stderr
+                or b"Traceback" in result.stderr):
+            raise RuntimeError(f"event canary on-disk byte change: {result}")
+        print("public fork guard self-test: event canary on-disk byte change refused PASS")
 
 
 def witness_self_test():
