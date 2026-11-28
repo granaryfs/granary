@@ -26,6 +26,7 @@ except Exception:
     CHECKER = None
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_PRS = 20
+PAIR_STATES = ("OPEN", "CLOSED", "MERGED")
 LIST_QUERY = """query ReadyCanary($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     nameWithOwner
@@ -94,23 +95,28 @@ def parse_listing(reply, repository):
         raise Unavailable("listing") from exc
 
 
+def validate_pair_text(body, html):
+    """Validate the response text of an already type-checked pair."""
+    if len(html.encode("utf-8", "strict")) > CHECKER.HTML_CHARS or "\0" in html:
+        raise Unavailable("pair")
+    body.encode("utf-8", "strict")
+
+
 def parse_pair(reply, repository, number):
     """Bind body and bodyHTML from one response to the requested PR."""
     try:
         node = reply["data"]["repository"]
         pull = node["pullRequest"]
         if (node["nameWithOwner"] != repository or type(pull["number"]) is not int
-                or pull["number"] != number or pull["state"] not in ("OPEN", "CLOSED", "MERGED")
+                or pull["number"] != number or pull["state"] not in PAIR_STATES
                 or type(pull["isDraft"]) is not bool):
             raise Unavailable("pair")
         if pull["state"] != "OPEN" or pull["isDraft"]:
             raise ChangedState("state changed")
         body, html = pull["body"], pull["bodyHTML"]
-        if (not isinstance(body, str) or not isinstance(html, str)
-                or len(html.encode("utf-8", "strict")) > CHECKER.HTML_CHARS
-                or "\0" in html):
+        if not isinstance(body, str) or not isinstance(html, str):
             raise Unavailable("pair")
-        body.encode("utf-8", "strict")
+        validate_pair_text(body, html)
         return body, html
     except (KeyError, TypeError, ValueError, UnicodeError) as exc:
         raise Unavailable("pair") from exc
