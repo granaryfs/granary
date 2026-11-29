@@ -53,6 +53,12 @@ def _declared_workers(detector):
         names = ast.literal_eval(declaration.value)
     except (TypeError, ValueError) as exc:
         raise ValueError("malformed SKIPPABLE declaration") from exc
+    worker_ids(names)
+    return set(names)
+
+
+def worker_ids(names):
+    """The one check of a SKIPPABLE tuple; scripts/ci-changes.py calls it too."""
     if (not isinstance(names, tuple) or not names
             or any(not isinstance(name, str) or (name != "candidate-identity / verify" and not re.fullmatch(r"[a-z][a-z0-9-]*(?: \([^()\n]+\))?", name))
                    for name in names)):
@@ -64,10 +70,25 @@ def _declared_workers(detector):
     mac = {name for name, job in zip(names, ids) if job == "test-macos"}
     if mac != {f"test-macos ({i})" for i in (1, 2, 3)}:
         raise ValueError("SKIPPABLE differs from the macOS partition inventory")
-    return set(names)
+    return tuple(dict.fromkeys(ids))
 
 
 DETECTOR = Path(__file__).with_name("ci-changes.py")
+# Workflow-level and job-level env, byte for byte. Any other env at those
+# levels, or a change to these, refuses: such env reaches every step,
+# including the pinned test steps below, without changing their text.
+WORKFLOW_ENV = (
+    "  CARGO_BUILD_WARNINGS: deny        # covers clippy too; cache-safe\n"
+    "  CARGO_PROFILE_DEV_DEBUG: line-tables-only\n"
+    "  CARGO_PROFILE_TEST_DEBUG: line-tables-only\n"
+    "  CARGO_INCREMENTAL: \"0\"\n")
+JOB_ENV = {
+    "fuse": (
+        "      GRAN_CI_ID: ${{ github.run_id }}-${{ github.run_attempt }}\n"
+        "      GRAN_CI_RUN: /run/gran-ci/${{ github.run_id }}-${{ github.run_attempt }}\n"
+        "      GRAN_CI_MOUNT: /run/gran-ci/${{ github.run_id }}-${{ github.run_attempt }}/mnt\n"
+        "      GRAN_CI_POSIX: /var/tmp/gran-ci-posix/${{ github.run_id }}-${{ github.run_attempt }}\n"),
+}
 
 
 def timestamp(value):
@@ -105,7 +126,11 @@ def inventory(workflow, workers, detector=None, public=False):
     # Read only the small schema used by this workflow; unfamiliar worker or
     # matrix declarations refuse instead of assuming coverage.
     text = Path(workflow).read_text()
-    blocks = re.split(r"(?m)^  ([a-z][a-z0-9-]*):[^\n]*\n", text.split("\njobs:\n", 1)[1])
+    if not text.endswith("\n"):
+        raise ValueError("ci.yml must end with a newline")
+    head, section = text.split("\njobs:\n", 1)
+    head += "\n"
+    blocks = re.split(r"(?m)^  ([a-z][a-z0-9-]*):[^\n]*\n", section)
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
     ids = {name.split(" (")[0].split(" / ")[0] for name in workers}
     # Only self-tests inject a detector to compare with the default inventory.
@@ -129,21 +154,33 @@ def inventory(workflow, workers, detector=None, public=False):
                     raise ValueError("candidate identity must use the exact relative witness")
             elif re.findall(r"(?m)^    runs-on: (.*)$", job) != ["macos-26" if name == "test-macos" else "ubuntu-24.04"]:
                 raise ValueError("public worker runner differs")
+    # nextest reads NEXTEST_* from the environment ahead of the profile, so one
+    # such variable anywhere (workflow, job or step env, or a GITHUB_ENV write)
+    # would override retries = 0 without touching a pinned step.
+    if re.search(r"(?i)nextest_", text):
+        raise ValueError("ci.yml must not set NEXTEST_* variables")
+    # A double-quoted key may spell any name with escapes ("\\x4eEXTEST_..."),
+    # which the scans above and below would not see.
+    if re.search(r"""(?m)(?:^[ \t]*(?:-[ \t]+)?|[{,][ \t]*)"[^"\n]*\\[^"\n]*"[ \t]*:""", text):
+        raise ValueError("ci.yml must not use escapes in quoted keys")
+    # Workflow env reaches every job; a top-level key after jobs: would be
+    # read as workflow-level by GitHub but not by the pins here.
+    if re.search(r"(?m)^[^\s#]", section):
+        raise ValueError("ci.yml must not declare top-level keys after jobs")
+    if block(head, "", ("env", "'env'", '"env"')) != [("", WORKFLOW_ENV)]:
+        raise ValueError("workflow env differs from the pinned inventory")
     for name, job in jobs.items():
-        strategies = re.findall(r"""(?m)^    (?:strategy|'strategy'|"strategy") *:(.*)$""", job)
+        if block(job, "    ", ("env", "'env'", '"env"')) != ([("", JOB_ENV[name])] if name in JOB_ENV else []):
+            raise ValueError("job-level env differs from the pinned inventory")
+        strategies = re.findall(r"""(?m)^    (?:strategy|'strategy'|"strategy")[ \t]*:(.*)$""", job)
         # Only the two test jobs use strategies. Refuse unfamiliar forms, including inline
         # strategies that the block-matrix parser below cannot inspect.
         if strategies != ([""] if name in {"test", "test-macos"} else []):
             raise ValueError("matrix inventory differs from ci.yml")
-    matrices = re.findall(r"(?m)^      matrix:\n((?:        .*\n|\s*\n)+)", jobs["test"])
-    if not matrices:
-        raise ValueError("missing matrix inventory")
-    bodies = ["".join(line.split("#")[0].strip() for line in matrix.splitlines()) for matrix in matrices]
-    if bodies != ["os: [ubuntu-24.04]"]:
-        raise ValueError("matrix inventory differs from ci.yml")
+    if block(jobs["test"], "    ", ("strategy",)) != [("", "      fail-fast: false\n      matrix:\n        os: [ubuntu-24.04]\n")]:
+        raise ValueError("Linux matrix inventory differs from ci.yml")
     mac = jobs["test-macos"]
-    strategy = re.findall(r"(?ms)^    strategy:\n(.*?)(?=^    [^\s#]|\Z)", mac)
-    if strategy != ["      fail-fast: false\n      matrix:\n        partition: [1, 2, 3]\n"]:
+    if block(mac, "    ", ("strategy",)) != [("", "      fail-fast: false\n      matrix:\n        partition: [1, 2, 3]\n")]:
         raise ValueError("macOS matrix inventory differs from ci.yml")
     steps = mac.split("\n      - ")[1:]
     suites = [step.rstrip() for step in steps if "cargo nextest run" in step or "cargo test --doc" in step]
@@ -153,6 +190,23 @@ def inventory(workflow, workers, detector=None, public=False):
             '          PARTITION: ${{ matrix.partition }}',
             "run: cargo test --doc --locked\n        if: matrix.partition == 1"]:
         raise ValueError("macOS partition test steps differ from ci.yml")
+
+
+def block(text, indent, keys):
+    """(inline value, block body) for each key at this indent.
+
+    The body runs to the next key at that indent, so a comment line there does
+    not end it: an `exclude:` after a comment stays in the body. Comment and
+    blank lines at the very end carry no YAML and are dropped.
+    """
+    spelled = "|".join(re.escape(key) for key in keys)
+    found = []
+    for inline, body in re.findall(rf"(?ms)^{indent}(?:{spelled})[ \t]*:([^\n]*)\n(.*?)(?=^{indent}[^\s#]|\Z)", text):
+        lines = body.splitlines(keepends=True)
+        while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+            lines.pop()
+        found.append((inline, "".join(lines)))
+    return found
 
 
 def full_evidence(run, jobs, now, workers):
@@ -345,9 +399,48 @@ def self_test(workers):
                                                       "  lint:\n    if: " + FORK_GUARD + "\n      || true\n"),
                  "conditional worker"),
                 ("matrix changed", text.replace("os: [ubuntu-24.04]", "os: [ubuntu-24.04, macos-15]"), "matrix inventory"),
-                ("matrix missing", text.replace("      matrix:\n", "      # matrix:\n"), "missing matrix inventory"),
+                ("matrix missing", text.replace("      matrix:\n", "      # matrix:\n"), "Linux matrix inventory"),
                 ("matrix on another worker", text.replace("  lint:\n", "  lint:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n"), "matrix inventory differs"),
-                ("inline matrix on ci-green", text.replace("    needs: [lint,", "    strategy: {matrix: {os: [ubuntu-24.04]}}\n    needs: [lint,"), "matrix inventory differs")]:
+                ("tab before a strategy colon", text.replace("  lint:\n", "  lint:\n    strategy\t:\n      matrix:\n        os: [ubuntu-24.04]\n"),
+                 "matrix inventory differs"),
+                ("inline matrix on ci-green", text.replace("    needs: [lint,", "    strategy: {matrix: {os: [ubuntu-24.04]}}\n    needs: [lint,"), "matrix inventory differs"),
+                ("comment before Linux matrix exclude", text.replace(
+                    "os: [ubuntu-24.04]\n", "os: [ubuntu-24.04]\n    # comment\n        exclude:\n          - os: ubuntu-24.04\n"),
+                 "Linux matrix inventory differs"),
+                ("job-level env on a worker", text.replace("  test-macos:\n", "  test-macos:\n    env: { CARGO_TERM_COLOR: always }\n"),
+                 "job-level env differs"),
+                ("quoted job-level env key", text.replace("  lint:\n", "  lint:\n    'env':\n      CARGO_TERM_COLOR: always\n"),
+                 "job-level env differs"),
+                ("double-quoted job-level env key", text.replace("  lint:\n", '  lint:\n    "env" : {CARGO_TERM_COLOR: always}\n'),
+                 "job-level env differs"),
+                ("pinned job env value changed", text.replace(
+                    "GRAN_CI_MOUNT: /run/gran-ci/${{ github.run_id }}-${{ github.run_attempt }}/mnt", "GRAN_CI_MOUNT: /tmp/mnt"),
+                 "job-level env differs"),
+                ("pinned job env key added", text.replace("      GRAN_CI_ID:", "      RUSTFLAGS: -Cdebuginfo=0\n      GRAN_CI_ID:"),
+                 "job-level env differs"),
+                ("job-level NEXTEST env", text.replace("  test-macos:\n", "  test-macos:\n    env: { NEXTEST_RETRIES: '5' }\n"), "NEXTEST_"),
+                ("quoted step NEXTEST key", text.replace(
+                    "          PARTITION: ${{ matrix.partition }}", "          PARTITION: ${{ matrix.partition }}\n          'NEXTEST_RETRIES': 5"),
+                 "NEXTEST_"),
+                ("workflow-level NEXTEST env", text.replace("env:\n  CARGO_BUILD_WARNINGS", "env:\n  NEXTEST_RETRIES: '5'\n  CARGO_BUILD_WARNINGS"),
+                 "NEXTEST_"),
+                ("escaped NEXTEST key in a flow env", text.replace(
+                    "  lint:\n", "  lint:\n    env: { \"\\x4eEXTEST_RETRIES\": '5' }\n"), "escapes in quoted keys"),
+                ("escaped NEXTEST key in the workflow env", text.replace(
+                    "  CARGO_INCREMENTAL: \"0\"\n", "  CARGO_INCREMENTAL: \"0\"\n  \"\\x4eEXTEST_RETRIES\": '5'\n"), "escapes in quoted keys"),
+                ("escaped job env key", text.replace("  lint:\n", '  lint:\n    "\\x65nv":\n      CARGO_TERM_COLOR: always\n'),
+                 "escapes in quoted keys"),
+                ("workflow env moved after jobs", text.replace("env:\n" + WORKFLOW_ENV, "", 1) + "env:\n" + WORKFLOW_ENV,
+                 "top-level keys after jobs"),
+                ("workflow env changed", text.replace("  CARGO_BUILD_WARNINGS: deny", "  CARGO_BUILD_WARNINGS: allow"),
+                 "workflow env differs"),
+                ("no final newline", text.rstrip("\n"), "must end with a newline"),
+                ("tab before a job env colon", text.replace("  lint:\n", "  lint:\n    env\t: {CARGO_TERM_COLOR: always}\n"),
+                 "job-level env differs"),
+                ("NEXTEST through GITHUB_ENV", text.replace(
+                    "      - run: cargo nextest run --profile ci --locked\n",
+                    '      - run: echo NEXTEST_RETRIES=5 >> "$GITHUB_ENV"\n      - run: cargo nextest run --profile ci --locked\n'),
+                 "NEXTEST_")]:
             fixture.write_text(replacement)
             refused(label, lambda: inventory(fixture, workers), message)
         detector = root / "ci-changes.py"
@@ -478,7 +571,7 @@ def self_test(workers):
     workflow_contract(workflow, canary)
     cases += 1
     print("freshness self-test: independent full runs and hosted alarm PASS")
-    if cases != 78:
+    if cases != 96:
         raise RuntimeError(f"wrong case count {cases}")
     inventory(".github/workflows/ci.yml", workers)
     print(f"freshness self-test: {cases}/{cases} controls passed; worker inventory matches")
@@ -516,6 +609,11 @@ def public_self_test(workers):
                 ("comment before matrix exclude", text.replace(
                     "partition: [1, 2, 3]", "partition: [1, 2, 3]\n    # comment\n        exclude:\n          - partition: 3"),
                  "macOS matrix inventory differs from ci.yml"),
+                ("comment before Linux matrix exclude", text.replace(
+                    "os: [ubuntu-24.04]\n", "os: [ubuntu-24.04]\n    # comment\n        exclude:\n          - os: ubuntu-24.04\n"),
+                 "Linux matrix inventory differs from ci.yml"),
+                ("worker job-level env", text.replace("  test-macos:\n", "  test-macos:\n    env: { CARGO_TERM_COLOR: always }\n"),
+                 "job-level env differs"),
                 ("constant partition index", text.replace("PARTITION: ${{ matrix.partition }}", 'PARTITION: "1"'), "partition test steps"),
                 ("changed doctest partition", text.replace("if: matrix.partition == 1", "if: matrix.partition == 2"),
                  "macOS partition test steps differ from ci.yml"),

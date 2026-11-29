@@ -8,6 +8,7 @@ from two commits. Both use the same raw diff, base-tree markers and byte readers
 """
 import argparse
 import copy
+from functools import cache
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -136,19 +137,17 @@ def git(*args, cwd=None, allow_conflict=False, env=None, data=None):
     return result
 
 
+@cache
+def freshness():
+    """check-ci-freshness.py's definitions, loaded once and never as __main__."""
+    from runpy import run_path
+    return run_path(str(Path(__file__).with_name("check-ci-freshness.py")))
+
+
 def worker_ids(names=SKIPPABLE):
-    if (not isinstance(names, tuple) or not names
-            or any(not isinstance(name, str) or (name != "candidate-identity / verify" and not re.fullmatch(r"[a-z][a-z0-9-]*(?: \([^()\n]+\))?", name))
-                   for name in names)):
-        raise ValueError("SKIPPABLE must contain check names of the form <id> or <id> (…)")
-    ids = tuple(name.split(" (")[0].split(" / ")[0] for name in names)
-    singletons = [job for job in ids if job != "test-macos"]
-    if len(set(names)) != len(names) or len(set(singletons)) != len(singletons):
-        raise ValueError("SKIPPABLE must name distinct workers")
-    mac = {name for name, job in zip(names, ids) if job == "test-macos"}
-    if mac != {f"test-macos ({i})" for i in (1, 2, 3)}:
-        raise ValueError("SKIPPABLE differs from the macOS partition inventory")
-    return tuple(dict.fromkeys(ids))
+    # One declaration check for both scripts: the freshness alarm parses
+    # SKIPPABLE without running this file and applies the same function.
+    return freshness()["worker_ids"](names)
 
 
 def commit(value, cwd=None):
@@ -250,7 +249,6 @@ def aggregate(needs):
 
 
 def self_test():
-    from runpy import run_path
     from unittest.mock import patch
 
     cases = 0
@@ -460,7 +458,7 @@ def self_test():
     workflow = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
     text = workflow.read_text()
     # Exercise the exact workflow schema on PRs too, not just in the main freshness alarm.
-    inventory = run_path(str(Path(__file__).with_name("check-ci-freshness.py")))["inventory"]
+    inventory = freshness()["inventory"]
     check("public matrix inventory", inventory(workflow, set(SKIPPABLE), detector=Path(__file__), public=True), None)
     declared_needs = re.search(r"(?m)^  ci-green:.*\n(?: +#.*\n)*    needs: \[([^\]]+)\]", text)
     if declared_needs is None:
@@ -503,6 +501,8 @@ def self_test():
         root = Path(directory)
         (root / "scripts").mkdir()
         (root / "scripts/ci-changes.py").write_bytes(Path(__file__).read_bytes())
+        # worker_ids() delegates to the freshness script, as in ci-green's checkout.
+        (root / "scripts/check-ci-freshness.py").write_bytes(Path(__file__).with_name("check-ci-freshness.py").read_bytes())
         for name in ("json.py", "runpy.py", "sitecustomize.py", "yaml.py"):
             (root / name).write_text('raise RuntimeError("workspace shadow imported")\n')
         result = subprocess.run([sys.executable, "-c", body], cwd=root,
