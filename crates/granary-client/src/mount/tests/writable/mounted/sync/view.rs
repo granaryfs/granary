@@ -4,7 +4,10 @@
 //! A landing installed as the kernel's view: identities kept and re-keyed,
 //! held descriptors on replaced paths, and a closed view's revocation.
 
-use super::super::super::commit_lane::publish_head;
+use super::super::super::commit_lane::{
+    publish_head,
+    view_install::{Latch, ReleaseOnDrop},
+};
 use super::*;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -286,6 +289,10 @@ fn writable_linux_view_refresh_window_serves_reads_and_writes() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the unresolved and recovered tuples share one held live loop and its two hooks"
+)]
 fn writable_linux_view_unknown_outcome_keeps_view_until_landing() {
     if !venue("writable_linux_view_unknown_outcome_keeps_view_until_landing") {
         return;
@@ -297,7 +304,12 @@ fn writable_linux_view_unknown_outcome_keeps_view_until_landing() {
         ..crate::SyncOptions::default()
     };
     let fixture = SyncMount::live_unscaled(sync_deadline(), options);
-    fixture.state.lock().unwrap().reply_delay = Some(std::time::Duration::from_secs(6));
+    // The landed publication's reply never arrives: only the resolution bound ends its wait.
+    fixture.state.lock().unwrap().reply_delay = Some(std::time::Duration::MAX);
+    // Holds the live loop after takeover and before its next construction, so
+    // the recovered view is observed before any later landing can move it.
+    let coalescer = Arc::new(Latch::default());
+    let _release_coalescer = ReleaseOnDrop(&coalescer);
     // Keep live recovery from sharing the root-read interval attributed to fsync.
     let retry_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let held = Arc::clone(&retry_held);
@@ -356,15 +368,19 @@ fn writable_linux_view_unknown_outcome_keeps_view_until_landing() {
         root_reads_during_fsync,
     );
     fixture.state.lock().unwrap().root_fault.remove(&2);
+    coalescer.arm();
+    let latch = Arc::clone(&coalescer);
+    fixture
+        .engine
+        .before_live_read_for_test(move || latch.hold());
     release_retry.send(()).unwrap();
-    fixture.wait("recovered landing", || {
-        super::remote::pin_seq(&fixture) == 2
-    });
+    fixture.wait("held coalescer after takeover", || coalescer.is_entered());
     let landed = (
         super::remote::pin_seq(&fixture),
         super::remote::view_xattr(&root),
         errno(fixture.file().sync_all()),
     );
+    coalescer.release();
     assert_eq!(
         (unresolved, landed),
         (
@@ -382,7 +398,7 @@ fn writable_linux_view_unknown_outcome_keeps_view_until_landing() {
         ),
         "(((served sequence, inode, bytes, view label), fsync, recorded fsync, commit-wait poll \
          occurrences, root reads during fsync) while the landed publication's reply is unresolved; \
-         (served sequence, view label, fsync) after recovery)"
+         (served sequence, view label, fsync) with the coalescer held after recovery)"
     );
     fixture.finish();
 }

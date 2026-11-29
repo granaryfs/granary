@@ -23,17 +23,17 @@ mod binding;
 
 /// A point the hook stops at, once armed, until the test releases it.
 #[derive(Default)]
-struct Latch {
+pub(in crate::mount::tests::writable) struct Latch {
     armed: AtomicBool,
     /// (entered, released)
     state: Mutex<(bool, bool)>,
     wake: Condvar,
 }
 impl Latch {
-    fn arm(&self) {
+    pub(in crate::mount::tests::writable) fn arm(&self) {
         self.armed.store(true, Ordering::SeqCst);
     }
-    fn hold(&self) {
+    pub(in crate::mount::tests::writable) fn hold(&self) {
         if !self.armed.load(Ordering::SeqCst) {
             return;
         }
@@ -44,7 +44,7 @@ impl Latch {
             state = self.wake.wait(state).unwrap();
         }
     }
-    fn is_entered(&self) -> bool {
+    pub(in crate::mount::tests::writable) fn is_entered(&self) -> bool {
         self.state.lock().unwrap().0
     }
     #[must_use]
@@ -59,7 +59,7 @@ impl Latch {
             .unwrap();
         state.0
     }
-    fn release(&self) {
+    pub(in crate::mount::tests::writable) fn release(&self) {
         self.state.lock().unwrap().1 = true;
         self.wake.notify_all();
     }
@@ -74,7 +74,9 @@ impl Drop for ResumeOnDrop<'_> {
 }
 
 /// Releases a latch, so a failing row never leaves the hook waiting.
-struct ReleaseOnDrop<'a>(&'a Latch);
+pub(in crate::mount::tests::writable) struct ReleaseOnDrop<'a>(
+    pub(in crate::mount::tests::writable) &'a Latch,
+);
 impl Drop for ReleaseOnDrop<'_> {
     fn drop(&mut self) {
         self.0.release();
