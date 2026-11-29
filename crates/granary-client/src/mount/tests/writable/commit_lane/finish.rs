@@ -2445,74 +2445,116 @@ fn another_writers_journal_is_refused_before_any_phase() {
 }
 
 /// A finish cut at its bound while a blocking call it made runs on past
-/// it: the start returns within the bound and its runtime's shutdown
-/// slack, leaving the blocking call to end on its own.
+/// it: the start returns within the bound and budget, its runtime's
+/// shutdown slack and a 1 s margin, leaving the blocking call to end on its
+/// own. The
+/// blocking call is the landed readback, reached and held at its fault
+/// point before the start reports its cut; a call first reaching it between
+/// the cut and the report is not told apart.
 #[test]
 fn a_cut_finish_returns_within_its_bound_and_slack() {
-    const BLOCK_RELEASE: std::time::Duration =
-        BOUND.saturating_add(std::time::Duration::from_secs(20));
-    // The return signal proves the ordering. Keep the backstop five seconds before forced release.
-    const RETURN_LIMIT: std::time::Duration =
-        BLOCK_RELEASE.saturating_sub(std::time::Duration::from_secs(5));
+    // The finish bound and budget under test. Wider than the module's BOUND,
+    // with a small dispatch floor, so that a loaded restart reaches the held
+    // readback before its deadline cuts or its floor refuses the engine.
+    const CUT_BOUND: std::time::Duration = std::time::Duration::from_secs(6);
+    const DISPATCH_FLOOR: std::time::Duration = std::time::Duration::from_millis(100);
     const BOUND_TOLERANCE: std::time::Duration = std::time::Duration::from_millis(10);
+    // The engine's deadline is the later of the pre-engine deadline and the
+    // handoff plus the budget, so it falls at most about the bound plus the
+    // budget after the finish begins, later only if the start is descheduled
+    // between its deadline check and the budget's time sample. The start's
+    // runtime then has a 1 s shutdown slack, and a 1 s margin allows for that
+    // descheduling and for a loaded worker to be rescheduled.
+    const RETURN_LIMIT: std::time::Duration = CUT_BOUND
+        .saturating_add(CUT_BOUND)
+        .saturating_add(std::time::Duration::from_secs(2));
 
-    let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
-    create(fixture.ready.backend_for_test(), "a", DIRTY);
-    fixture.faults.arm(
-        "sync.registration",
-        "before_dispatch",
-        1,
-        crate::FaultAction::Block,
-    );
-    let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
-    let faults = crate::FaultControl::default();
-    faults.arm(
-        "sync.commit",
-        "landed_readback",
-        1,
-        crate::FaultAction::Block,
-    );
-    start_faults_for_test(faults.clone());
-    finish_hooks_for_test(FinishHooks {
-        bound: Some(BOUND),
-        budget: Some(BOUND),
-        dispatch_floor: Some(BOUND / 2),
-        ..FinishHooks::default()
-    });
-    // A start that waited for the blocking call is released only here,
-    // long after the bound, so the row ends either way.
-    let (returned, release) = std::sync::mpsc::channel::<()>();
-    let resume = std::thread::spawn({
-        let faults = faults.clone();
-        move || {
-            let start_returned = release.recv_timeout(BLOCK_RELEASE).is_ok();
-            faults.resume();
-            start_returned
-        }
-    });
-    let events = Events::default();
-    let started = std::time::Instant::now();
-    let result = restart(&stopped, &events);
-    let report = finish_report_for_test();
-    let elapsed = started.elapsed();
-    let _ = returned.send(());
-    let start_returned = resume.join().unwrap();
-    finish_hooks_for_test(FinishHooks::default());
-    let fired = faults
-        .sync_fired()
-        .iter()
-        .any(|event| event.name == "sync.commit" && event.phase == "landed_readback");
+    // A guard against a hang: a start that waits for the blocking call fails
+    // this test, at HANG or, if the cleanup timeout releases the call first,
+    // on the start's return check.
+    let (start_returned, held_and_cut, result, report, elapsed) =
+        within_wall_bound("cut finish test", HANG, || {
+            let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
+            create(fixture.ready.backend_for_test(), "a", DIRTY);
+            fixture.faults.arm(
+                "sync.registration",
+                "before_dispatch",
+                1,
+                crate::FaultAction::Block,
+            );
+            let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+            let faults = crate::FaultControl::default();
+            faults.arm(
+                "sync.commit",
+                "landed_readback",
+                1,
+                crate::FaultAction::Block,
+            );
+            start_faults_for_test(faults.clone());
+            finish_hooks_for_test(FinishHooks {
+                bound: Some(CUT_BOUND),
+                budget: Some(CUT_BOUND),
+                dispatch_floor: Some(DISPATCH_FLOOR),
+                ..FinishHooks::default()
+            });
+            // The start's return triggers the release. The backstop is
+            // cleanup for a failed row: a release it triggers fails the row.
+            let (returned, release) = std::sync::mpsc::channel::<()>();
+            let resume = std::thread::spawn({
+                let faults = faults.clone();
+                move || {
+                    let start_returned = release.recv_timeout(HANG).is_ok();
+                    faults.resume();
+                    start_returned
+                }
+            });
+            let events = Events::default();
+            let started = std::time::Instant::now();
+            let result = restart(&stopped, &events);
+            let elapsed = started.elapsed();
+            let report = finish_report_for_test();
+            // The held point emits its firing under the fault lock, holding
+            // it until it waits for a release, and in a passing row nothing
+            // releases it before the start returns, so a firing line before
+            // the start's ending line shows the call reached and held at the
+            // readback point before the start reported its cut.
+            let lines = String::from_utf8(events.0.lock().unwrap().clone()).unwrap();
+            let lines: Vec<_> = lines.lines().collect();
+            let held = lines.iter().position(|line| {
+                line.contains("\"event\":\"sync.fault\"")
+                    && line.contains("\"point\":\"sync.commit\"")
+                    && line.contains("\"phase\":\"landed_readback\"")
+            });
+            let cut = lines
+                .iter()
+                .position(|line| line.contains("\"event\":\"mount.unmount\""));
+            let _ = returned.send(());
+            let start_returned = resume.join().unwrap();
+            finish_hooks_for_test(FinishHooks::default());
+            (
+                start_returned,
+                (held, cut),
+                outcome(&result),
+                report.map(|report| {
+                    (
+                        report.outcome,
+                        report.cut,
+                        std::time::Duration::from_millis(report.elapsed_ms)
+                            >= CUT_BOUND.saturating_sub(BOUND_TOLERANCE),
+                    )
+                }),
+                elapsed,
+            )
+        });
     assert_eq!(
         (
             start_returned,
-            fired,
-            outcome(&result),
-            report.map(|report| (
-                report.outcome,
-                report.cut,
-                std::time::Duration::from_millis(report.elapsed_ms)
-                    >= BOUND.saturating_sub(BOUND_TOLERANCE),
-            )),
+            held_and_cut
+                .0
+                .zip(held_and_cut.1)
+                .is_some_and(|(held, cut)| held < cut),
+            result,
+            report,
             elapsed < RETURN_LIMIT,
         ),
         (
@@ -2522,7 +2564,7 @@ fn a_cut_finish_returns_within_its_bound_and_slack() {
             Some((Outcome::Incomplete(Cause::Deadline), Some(Cut::Bound), true)),
             true,
         ),
-        "restart elapsed={elapsed:?}, finish report={report:?}"
+        "held readback and cut report lines={held_and_cut:?}, restart elapsed={elapsed:?}"
     );
 }
 
