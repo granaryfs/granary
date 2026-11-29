@@ -446,6 +446,36 @@ async fn wire_authority(
     (fx, wire, spawn_driver(driver), objects, genesis)
 }
 
+/// Poll `first` until `stalled` holds while it is still pending. The
+/// test task stays runnable, so the paused clock does not auto-advance;
+/// the wall bound only fails a hang and never releases the request.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a wall bound fails a hang while the runtime's clock is paused"
+)]
+async fn hold_until(mut first: Pin<&mut impl Future<Output = Answer>>, stalled: impl Fn() -> bool) {
+    let bound = std::time::Instant::now() + Duration::from_mins(1);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(answer) = first.as_mut().poll(cx) {
+            panic!("answered before its head listing stalled: {answer:?}");
+        }
+        if stalled() {
+            return Poll::Ready(());
+        }
+        assert!(
+            std::time::Instant::now() < bound,
+            "the head listing never stalled"
+        );
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "read the runtime's paused clock to show which submissions ran without time passing"
+)]
 async fn rule6_deadline(stall: bool) -> (Answer, Answer) {
     use crate::authority::content::intake::Gate;
     let limits = ValidationLimits {
@@ -473,17 +503,43 @@ async fn rule6_deadline(stall: bool) -> (Answer, Answer) {
     let probe = retry_intake(&fx, 9, &genesis).await;
     assert!(matches!(probe, Answer::StaleBase { .. }), "{probe:?}");
 
-    // The landed proof is installed. One head listing now stalls.
-    if stall {
+    // The landed proof is installed. The paused clock moves only by an
+    // advance, or to the next pending timer when the runtime is idle.
+    tokio::time::pause();
+    let paused = tokio::time::Instant::now();
+    // Tokio rounds timer-wheel wakeups to a millisecond tick.
+    let expire = limits.wall_time + Duration::from_millis(1);
+    let first = if stall {
+        // One head listing stalls; only advancing past the wall-time
+        // limit ends that attempt.
         wire.wire.state.lock().unwrap().faults = VecDeque::from([("recheck:1".to_owned(), true)]);
-    }
-    let first = submit(&fx, 3, &next).await;
+        let listings = wire.calls("recheck:1");
+        let mut first = std::pin::pin!(submit(&fx, 3, &next));
+        hold_until(first.as_mut(), || {
+            wire.calls("recheck:1") > listings && wire.wire.state.lock().unwrap().faults.is_empty()
+        })
+        .await;
+        tokio::time::advance(expire).await;
+        tokio::time::timeout(Duration::from_mins(1), first)
+            .await
+            .expect("the advanced deadline ends the stalled attempt")
+    } else {
+        submit(&fx, 3, &next).await
+    };
     assert!(wire.wire.state.lock().unwrap().faults.is_empty());
     let second = if matches!(first, Answer::Accepted { .. }) {
         first.clone()
     } else {
         submit(&fx, 3, &next).await
     };
+    // Only the stalled attempt's advance moved the clock.
+    let advanced = if stall { expire } else { Duration::ZERO };
+    assert_eq!(
+        tokio::time::Instant::now() - paused,
+        advanced,
+        "{first:?}, {second:?}"
+    );
+    tokio::time::resume();
     gate.release.notify_one();
     fx.handle.stop().await;
     run.join_next().await.unwrap().unwrap();
