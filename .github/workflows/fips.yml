@@ -27,7 +27,7 @@ jobs:
       # cmake/go/perl are preinstalled on the runner image; verify in the first run's log
       - run: cargo build -p granary-net --features fips --locked
       # the lane the docs say "covers" the fips feature must actually lint and test it
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with: { tool: cargo-nextest@0.9.143 }
       - run: cargo clippy -p granary-net --features fips --all-targets
       - run: cargo nextest run -p granary-net --features fips --locked
