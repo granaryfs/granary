@@ -49,16 +49,21 @@
 # arbitrary handle aliases, raw fd syscalls or dependency-internal writes.
 # Includes of source and path-remapped modules refuse rather than widening
 # the inventory invisibly. Self-test copies the tree into a temporary root.
+# `--self-test` runs its cases in four parallel shards, each in its own copy;
+# `--self-test-shard I/N` (used by that run) applies every fixture edit but
+# runs the gate only for its share of the cases.
 set -euo pipefail
-if [[ $# -gt 1 || ( $# -eq 1 && "${1:-}" != "--self-test" ) ]]; then
-  echo "mount-write-path: unrecognised argument(s): $* — the only accepted form is '--self-test' (or no argument, to run the gate). Refused rather than silently running the gate and reporting green." >&2
+if [[ ! ( $# -eq 0 || ( $# -eq 1 && "$1" == "--self-test" ) || ( $# -eq 2 && "$1" == "--self-test-shard" ) ) ]]; then
+  echo "mount-write-path: unrecognised argument(s): $* — the accepted forms are '--self-test', its internal '--self-test-shard I/N', and no argument, to run the gate. Refused rather than silently running the gate and reporting green." >&2
   exit 2
 fi
 cd "$(dirname "$0")/.."
-python3 - "$0" "${1:-}" <<'PY'
+python3 - "$0" "${1:-}" "${2:-}" <<'PY'
+import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -583,7 +588,56 @@ def scan():
     return 0
 
 
-def self_test():
+SHARDS = 4
+
+
+def self_test_parallel():
+    # The cases are independent gate runs over a fixture each shard rebuilds,
+    # so four shards in parallel run every case exactly once.
+    gate = pathlib.Path("scripts/check-mount-write-path.sh")
+    # Each child leads its own process group, so cleanup reaches the Python
+    # shard and its gate runs, not only the bash wrapper.
+    children = [subprocess.Popen(["bash", str(gate), "--self-test-shard", f"{shard}/{SHARDS}"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                for shard in range(SHARDS)]
+    totals, executed, labels, reaped = set(), 0, [], 0
+    try:
+        for shard, child in enumerate(children):
+            out, err = child.communicate()
+            reaped += 1
+            print(out, end="")
+            lines = out.splitlines()
+            done = re.fullmatch(rf"mount-write-path self-test shard {shard}/{SHARDS}: ok; cases=(\d+) executed=(\d+)",
+                                lines[-1] if lines else "")
+            # Each shard must run exactly its own share: cases shard, shard + SHARDS, ...
+            if (child.returncode != 0 or done is None
+                    or int(done[2]) != len(range(shard, int(done[1]), SHARDS)) or int(done[2]) == 0):
+                print(err, end="", file=sys.stderr)
+                print(f"mount-write-path self-test FAILED: shard {shard}/{SHARDS} rc={child.returncode}", file=sys.stderr)
+                return 2
+            shard_labels = re.findall(r"(?m)^self-test: (.*) -> rc=-?\d+, and it named its own reason$", out)
+            need(len(shard_labels) == int(done[2]), f"self-test shard {shard}/{SHARDS} labels differ from its executed count")
+            totals.add(int(done[1]))
+            executed += int(done[2])
+            labels += shard_labels
+    finally:
+        # Children not yet reaped keep their pid, so their process groups (the
+        # wrapper may have exited while its shard still runs) are safe to kill.
+        for child in children[reaped:]:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+    need(len(totals) == 1 and executed == totals.pop(), "self-test shards disagree on the case set")
+    # Case order must be the same in every shard (no unsorted set iteration),
+    # so each case runs exactly once: every executed label is distinct.
+    need(len(labels) == executed and len(set(labels)) == executed, "self-test shards ran a case twice or unlabelled")
+    print(f"mount-write-path self-test: ok; cases={executed} in {SHARDS} shards")
+    return 0
+
+
+def self_test(shard=0, shards=1):
     # Each refusal asserts its own reason, not merely a nonzero exit status.
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory)
@@ -592,7 +646,7 @@ def self_test():
         shutil.copyfile(pathlib.Path("scripts/check-mount-write-path.sh"), gate)
         shutil.copytree(SRC, root / SRC)
         (root / CLIENT_SRC).mkdir(parents=True)
-        for name in CLIENT_HELPERS:
+        for name in sorted(CLIENT_HELPERS):
             (root / CLIENT_SRC / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(CLIENT_SRC / name, root / CLIENT_SRC / name)
         for path in sync_refusal_sources():
@@ -603,9 +657,14 @@ def self_test():
         originals = {name: (root / SRC / name).read_text()
                      for name in PRODUCTION | {"keys.rs", "path_separation.rs", "publish_config.rs"}}
         cases = 0
+        executed = 0
 
         def expect(label, rc, message, *args):
-            nonlocal cases
+            nonlocal cases, executed
+            if cases % shards != shard:
+                cases += 1
+                return
+            executed += 1
             run = subprocess.run(["bash", str(gate), *args], text=True, capture_output=True)
             output = run.stdout + run.stderr
             if run.returncode != rc or message not in output:
@@ -683,7 +742,7 @@ def self_test():
         gate.write_text(gate_contents)
         expect("sync refusal reader restored", 0, "mount write path: ok")
 
-        for name in CLIENT_HELPERS:
+        for name in sorted(CLIENT_HELPERS):
             helper = root / CLIENT_SRC / name
             original = helper.read_bytes()
             helper.write_bytes(original + b'\nfn planted_common_helper() { eprintln!("PLANTED"); }\n')
@@ -1003,14 +1062,28 @@ def self_test():
             expect(f"bare spelling {call}", 1, refusal)
             restore("attach.rs")
         expect("unrecognised arguments", 2, "mount-write-path: unrecognised argument(s)", "self-test")
+        for shard_args in (("--self-test-shard",), ("--self-test-shard", "4/4"), ("--self-test-shard", "0/1"),
+                           ("--self-test-shard", "x/4"), ("--self-test-shard", "0/4", "extra")):
+            expect("malformed shard " + " ".join(shard_args[1:]), 2, "mount-write-path: unrecognised argument(s)", *shard_args)
         expect("restored to clean", 0, "mount write path: ok")
         need(cases > 0, "empty self-test case set")
-        print(f"mount-write-path self-test: ok; cases={cases}")
+        if shards == 1:
+            print(f"mount-write-path self-test: ok; cases={cases}")
+        else:
+            print(f"mount-write-path self-test shard {shard}/{shards}: ok; cases={cases} executed={executed}")
     return 0
 
 
 try:
-    sys.exit(self_test() if sys.argv[2] == "--self-test" else scan())
+    if sys.argv[2] == "--self-test":
+        sys.exit(self_test_parallel())
+    if sys.argv[2] == "--self-test-shard":
+        shard = re.fullmatch(r"(\d{1,2})/(\d{1,2})", sys.argv[3])
+        if shard is None or not 0 <= int(shard[1]) < int(shard[2]) or int(shard[2]) < 2:
+            print(f"mount-write-path: unrecognised argument(s): --self-test-shard {sys.argv[3]}", file=sys.stderr)
+            sys.exit(2)
+        sys.exit(self_test(int(shard[1]), int(shard[2])))
+    sys.exit(scan())
 except (Blind, OSError, UnicodeError, IndexError) as error:
     print(f"mount-write-path: THE GUARD IS BLIND (guard is blind): {error}", file=sys.stderr)
     sys.exit(2)
