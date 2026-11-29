@@ -109,6 +109,12 @@ anonymous contributions cannot be accepted.
 The squash commit preserves the required human sign-offs verbatim. Add your own
 sign-off and keep any existing sign-offs that apply to work you carry forward.
 
+Dependabot pull requests are update suggestions. The bot's sign-off is not a
+person's DCO certification, and its description has no trailer block. To
+accept one, the maintainer replays the same change as a signed-off commit in a
+new pull request that says which bot pull request it replaces, then closes the
+bot pull request.
+
 ## AI assistance and review
 
 You are responsible for the change you submit. Read and understand it.
