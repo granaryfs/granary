@@ -488,6 +488,9 @@ jobs:
       # The private guard fixtures remain part of the public self-test.
       - run: python3 -I scripts/check-fork-guard.py --public --self-test
       - run: python3 -I scripts/check-fork-guard.py --public
+      # The freshness checker's own controls run on every PR. Its scheduled
+      # alarm is advisory and runs hours late.
+      - run: python3 -I scripts/check-ci-freshness.py --public --self-test
       # ShellCheck over every tracked shell script (scripts/check-shellcheck.sh's
       # own header has the discovery rule and the severity choice). Installed
       # from `taiki-e/install-action`'s own supported-tools list (TOOLS.md),
