@@ -437,9 +437,8 @@ fn residual_preflight_refuses_changed_frozen_root() {
 
 #[test]
 fn residual_stalled_read_obeys_both_entry_deadlines() {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     // A missing deadline must fail this test without releasing the pending read.
-    let worker = std::thread::spawn(move || {
+    let rows = within_wall_bound("residual deadline test", HANG, || {
         let mut rows = Vec::new();
         for explicit in [false, true] {
             let stopped = sealed(false, DIRTY, 0);
@@ -489,19 +488,8 @@ fn residual_stalled_read_obeys_both_entry_deadlines() {
                 sends(&stopped) == sends_before,
             ));
         }
-        let _ = sender.send(rows);
+        rows
     });
-    let rows = match receiver.recv_timeout(std::time::Duration::from_secs(20)) {
-        Ok(rows) => rows,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("residual deadline test exceeded its wall-clock failure bound")
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            worker.join().unwrap();
-            panic!("residual deadline test worker exited without results")
-        }
-    };
-    worker.join().unwrap();
     assert_eq!(
         (&rows, rows.len()),
         (

@@ -4,7 +4,7 @@
 //! The next start finishes what an interrupted shutdown left: each ending a
 //! shutdown or a crash can leave, restarted on the same store and cache.
 
-use super::shutdown::{PROFILES, controller, create, unmount_lines, wait_until};
+use super::shutdown::{HANG, PROFILES, controller, create, unmount_lines, wait_until};
 use super::*;
 use crate::sync::{Cause, Cut, MountShutdown as _, Outcome, Trigger};
 use crate::writable_start::{
@@ -368,6 +368,35 @@ fn start_endings(events: &Events) -> Vec<(String, String, String)> {
             (field(line, "trigger"), field(line, "outcome"), tail)
         })
         .collect()
+}
+
+/// Runs `body` on a worker thread and returns its result, failing the test if
+/// it does not finish within `bound`. A missing deadline then fails the test
+/// without releasing whatever the worker is held on.
+fn within_wall_bound<T: Send + 'static>(
+    name: &str,
+    bound: std::time::Duration,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let _ = sender.send(body());
+    });
+    match receiver.recv_timeout(bound) {
+        Ok(value) => {
+            worker.join().unwrap();
+            value
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{name} exceeded its wall-clock failure bound")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(payload) = worker.join() {
+                std::panic::resume_unwind(payload);
+            }
+            panic!("{name} worker exited without results")
+        }
+    }
 }
 
 /// A start's committed ending at `seq`.
@@ -1424,56 +1453,71 @@ fn a_phase_past_its_bound_refuses_and_keeps_everything() {
     assert_eq!(cases, 4);
 }
 
-/// A `Retry-After` wait in the finish's pre-engine registration is cut by
-/// the finish's admission-time bound and reported exactly as an engine cut.
-/// Wall-clock observation allows 750 ms for a loaded worker to be rescheduled.
+/// The finish's admission-time bound cuts its pre-engine steps, including a
+/// `Retry-After` wait in registration, and the cut is reported exactly as an
+/// engine cut. The wait is held for its whole `Retry-After`, so only a
+/// deadline ends it, and an entered wait must end within the bound's
+/// remainder (750 ms allows a loaded worker to be rescheduled). A loaded
+/// worker can spend the bound before the wait; the cut is then reported the
+/// same way, and the engine never starts in either case.
 #[test]
 fn a_pre_engine_retry_wait_uses_the_finish_bound() {
     const FINISH_BOUND: std::time::Duration = std::time::Duration::from_millis(250);
+    const RETRY_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
     const SCHEDULER_MARGIN: std::time::Duration = std::time::Duration::from_millis(750);
-    let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
-    create(fixture.ready.backend_for_test(), "a", DIRTY);
-    fixture.faults.arm(
-        "sync.registration",
-        "before_dispatch",
-        1,
-        crate::FaultAction::Block,
-    );
-    let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
-    {
-        let mut state = stopped.state.lock().unwrap();
-        state.intent_retry_after = Some(60);
-        state.intent_wait_delay = Some(std::time::Duration::from_secs(2));
-    }
-    finish_hooks_for_test(FinishHooks {
-        bound: Some(FINISH_BOUND),
-        ..FinishHooks::default()
-    });
-    let events = Events::default();
-    let started = crate::SyncRuntime::now(&crate::TokioSyncRuntime);
-    let result = restart(&stopped, &events);
-    let elapsed = crate::SyncRuntime::now(&crate::TokioSyncRuntime)
-        .checked_duration_since(started)
-        .unwrap_or_default();
-    let report = finish_report_for_test();
-    finish_hooks_for_test(FinishHooks::default());
-    let state = stopped.state.lock().unwrap();
-    let observed_wait = state.intent_wait_observed;
-    let wait_within_remaining = observed_wait.is_none_or(|(wait_started, waited)| {
-        let spent = wait_started
-            .checked_duration_since(started)
-            .unwrap_or_default();
-        let remaining = FINISH_BOUND.saturating_sub(spent);
-        waited <= remaining.saturating_add(SCHEDULER_MARGIN)
-    });
+    // A missing bound must fail this test without releasing the held wait.
+    let (result, endings, report, wait_cut_by_bound, engine_bounded, observed_wait) =
+        within_wall_bound("pre-engine retry test", HANG, || {
+            let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
+            create(fixture.ready.backend_for_test(), "a", DIRTY);
+            fixture.faults.arm(
+                "sync.registration",
+                "before_dispatch",
+                1,
+                crate::FaultAction::Block,
+            );
+            let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+            {
+                let mut state = stopped.state.lock().unwrap();
+                state.intent_retry_after = Some(RETRY_AFTER.as_secs());
+                state.intent_wait_delay = Some(RETRY_AFTER);
+            }
+            finish_hooks_for_test(FinishHooks {
+                bound: Some(FINISH_BOUND),
+                ..FinishHooks::default()
+            });
+            let events = Events::default();
+            let _ = crate::writable_start::finish_future_sizes_for_test();
+            let started = crate::SyncRuntime::now(&crate::TokioSyncRuntime);
+            let result = restart(&stopped, &events);
+            let report = finish_report_for_test();
+            // The engine's bounded future is sized just before it runs, so a
+            // zero size shows the cut came before the engine.
+            let (_, _, engine_bounded, _) = crate::writable_start::finish_future_sizes_for_test();
+            finish_hooks_for_test(FinishHooks::default());
+            let observed_wait = stopped.state.lock().unwrap().intent_wait_observed;
+            // The finish starts after `started`, so its deadline is no earlier
+            // than `started + FINISH_BOUND`, and a deadline never fires early.
+            // The wait itself must end within what remains of the bound.
+            let wait_cut_by_bound = observed_wait.is_none_or(|(wait_started, waited)| {
+                let spent = wait_started
+                    .checked_duration_since(started)
+                    .unwrap_or_default();
+                let remaining = FINISH_BOUND.saturating_sub(spent);
+                wait_started + waited >= started + FINISH_BOUND
+                    && waited <= remaining.saturating_add(SCHEDULER_MARGIN)
+            });
+            (
+                outcome(&result),
+                start_endings(&events),
+                report.map(|report| (report.outcome, report.cut)),
+                wait_cut_by_bound,
+                engine_bounded,
+                observed_wait,
+            )
+        });
     assert_eq!(
-        (
-            outcome(&result),
-            start_endings(&events),
-            report.map(|report| (report.outcome, report.cut)),
-            elapsed <= FINISH_BOUND.saturating_add(SCHEDULER_MARGIN),
-            wait_within_remaining,
-        ),
+        (result, endings, report, wait_cut_by_bound, engine_bounded),
         (
             "WritableAuthorityUnavailable",
             vec![(
@@ -1483,10 +1527,9 @@ fn a_pre_engine_retry_wait_uses_the_finish_bound() {
             )],
             Some((Outcome::Incomplete(Cause::Deadline), Some(Cut::Bound))),
             true,
-            true,
+            0,
         ),
-        "pre-engine retry cut: {:?}, elapsed={elapsed:?}, observed_wait={observed_wait:?}, margin={SCHEDULER_MARGIN:?}",
-        result.as_ref().err(),
+        "pre-engine retry cut: observed_wait={observed_wait:?}",
     );
 }
 
