@@ -29,6 +29,9 @@ mod continuation;
 #[cfg(feature = "crash-points")]
 #[path = "publish_restart/epochs.rs"]
 mod epochs;
+#[cfg(feature = "crash-points")]
+#[path = "process/listener.rs"]
+mod listener;
 #[path = "publish_restart/oracle.rs"]
 mod oracle;
 #[cfg(feature = "crash-points")]

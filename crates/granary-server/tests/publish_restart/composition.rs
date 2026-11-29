@@ -40,6 +40,7 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 
 use super::backend::Proxy;
+use super::listener::owns_listener;
 use super::support::HOST_DRAIN;
 use super::support::{
     Fixture, Process, Rendezvous, SEED, Scratch, WAIT, base_url, hex, seed_public, wait_report,
@@ -84,32 +85,6 @@ pub(super) fn backend(endpoint: &str) -> Arc<dyn object_store::ObjectStore> {
             .build()
             .unwrap(),
     )
-}
-
-/// The listening socket must belong to the spawned process.
-pub(super) fn owns_listener(pid: u32, port: u16) -> std::io::Result<bool> {
-    let sockets = std::fs::read_to_string("/proc/net/tcp")?;
-    let inodes: Vec<_> = sockets
-        .lines()
-        .filter_map(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            let (_, encoded_port) = fields.get(1)?.rsplit_once(':')?;
-            (fields.get(3) == Some(&"0A")
-                && u16::from_str_radix(encoded_port, 16).ok() == Some(port))
-            .then(|| fields.get(9).copied())
-            .flatten()
-        })
-        .collect();
-    for file in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
-        if let Ok(link) = std::fs::read_link(file?.path())
-            && inodes
-                .iter()
-                .any(|inode| link.as_os_str() == std::ffi::OsStr::new(&format!("socket:[{inode}]")))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 async fn ready_address(path: &Path) -> std::net::SocketAddr {
@@ -279,8 +254,8 @@ impl Minio {
                     let mut response = Vec::new();
                     if timeout(Duration::from_millis(100), stream.read_to_end(&mut response)).await.is_ok()
                         && response.starts_with(b"HTTP/1.1 200")
-                        && owns_listener(minio.child.id(), address.port()).unwrap() {
-                        assert!(!owns_listener(std::process::id(), address.port()).unwrap(), "a foreign process cannot supply MinIO readiness");
+                        && owns_listener(minio.child.id(), Some(address.port())).unwrap() {
+                        assert!(!owns_listener(std::process::id(), Some(address.port())).unwrap(), "a foreign process cannot supply MinIO readiness");
                         break None;
                     }
                 }

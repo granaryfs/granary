@@ -536,7 +536,10 @@ impl Process {
         }
         assert_eq!(status.code(), Some(code), "{}", self.output());
     }
-    pub(super) fn not_ready(&mut self, addr: SocketAddr) {
+    /// The child is alive and has neither reported nor bound a listener. The
+    /// bind check reads the child's own descriptors, so a foreign listener on
+    /// any port cannot fail it.
+    pub(super) fn not_ready(&mut self) {
         assert!(
             self.child.try_wait().unwrap().is_none(),
             "{}",
@@ -544,7 +547,7 @@ impl Process {
         );
         assert!(!self.output().contains("listening"));
         assert!(
-            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err(),
+            !super::listener::owns_listener(self.child.id(), None).unwrap(),
             "listener bound before replay"
         );
     }

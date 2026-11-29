@@ -304,9 +304,10 @@ pub(super) async fn run() {
         loop {
             let lines = std::fs::read_to_string(&log)
                 .map_err(|error| format!("cannot read shipping server log: {error}"))?;
-            if let Some(address) =
-                ready_listener(&lines, pid, super::super::composition::owns_listener)
-                    .map_err(|error| error.to_string())?
+            if let Some(address) = ready_listener(&lines, pid, |pid, port| {
+                super::super::listener::owns_listener(pid, Some(port))
+            })
+            .map_err(|error| error.to_string())?
             {
                 return Ok(address);
             }
