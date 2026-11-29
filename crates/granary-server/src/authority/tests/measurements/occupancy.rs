@@ -2949,6 +2949,12 @@ fn assert_stalled_diagnostic_export(run: &DiagnosticRun) {
 async fn authority_measurement_pivot_diagnostic_uses_the_observed_epoch() {
     use super::io::Timings;
     use super::rows::{Fixture, LogSetup, RAISED, runtime_thread};
+    // The first run's completion bound is above the 5 s guard in
+    // `Fixture::complete`, so each sequence is sent only after the previous
+    // entry closes and a completion hang fails on that guard's error. It also
+    // bounds a publish that outlives `PUBLISH_DIAGNOSTIC_TIMEOUT`; a publish
+    // that outlives both stops the run and fails its count assertion.
+    const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 
     let dir = super::super::intents::scratch();
     let sim = Sim::new();
@@ -2996,11 +3002,7 @@ async fn authority_measurement_pivot_diagnostic_uses_the_observed_epoch() {
         observed_epoch,
         identity(0).1,
         1,
-        (
-            PUBLISH_DIAGNOSTIC_TIMEOUT,
-            PUBLISH_DIAGNOSTIC_COMPLETION_TIMEOUT,
-            None,
-        ),
+        (PUBLISH_DIAGNOSTIC_TIMEOUT, COMPLETION_TIMEOUT, None),
     )
     .await
     .unwrap();
