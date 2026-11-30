@@ -718,19 +718,87 @@ fn recovered_directory_deletion_requires_the_entire_selected_subtree() {
     let file = f.file("d/x", b"carried");
     let selected = vec![dir("d"), file];
     let ancestor = f.manifest(&selected);
+    let base = f.manifest(&[]);
     let head = f.manifest(&[]);
     assert_eq!(
-        preserve_recovered_deletions(&selected, head, &[ancestor], &f.nodes),
+        preserve_recovered_deletions(base, &selected, head, &[ancestor], &f.nodes),
         Ok(vec![])
     );
     let edited = vec![dir("d"), f.file("d/x", b"acknowledged later")];
     assert_eq!(
-        preserve_recovered_deletions(&edited, head, &[ancestor], &f.nodes),
+        preserve_recovered_deletions(base, &edited, head, &[ancestor], &f.nodes),
         Ok(edited)
     );
     let extended = vec![dir("d"), selected[1].clone(), f.file("d/y", b"novel")];
     assert_eq!(
-        preserve_recovered_deletions(&extended, head, &[ancestor], &f.nodes),
+        preserve_recovered_deletions(base, &extended, head, &[ancestor], &f.nodes),
         Ok(vec![dir("d"), extended[2].clone()])
     );
+}
+
+#[test]
+fn recovered_directory_deletion_ignores_ancestor_only_descendants() {
+    let mut f = Fixture::default();
+    let file = f.file("d/a", b"carried");
+    let keep = f.file("keep", b"novel");
+    let selected = vec![dir("d"), file.clone(), keep.clone()];
+    let other = f.file("d/other", b"later");
+    let ancestor = f.manifest(&[dir("d"), file, other]);
+    let base = f.manifest(&[]);
+    let head = f.manifest(&[]);
+    assert_eq!(
+        preserve_recovered_deletions(base, &selected, head, &[ancestor], &f.nodes),
+        Ok(vec![keep])
+    );
+    let selected = vec![dir("d"), selected[1].clone(), f.file("d/b", b"carried")];
+    let changed = f.file("d/b", b"changed later");
+    let newer = f.manifest(&[dir("d"), selected[1].clone(), changed]);
+    let earlier = f.file("d/a", b"earlier");
+    let older = f.manifest(&[dir("d"), earlier, selected[2].clone()]);
+    assert_eq!(
+        preserve_recovered_deletions(base, &selected, head, &[newer, older], &f.nodes),
+        Ok(vec![])
+    );
+}
+
+fn recover(
+    f: &Fixture,
+    base: GrainId,
+    selected: &[OverlayEntry],
+    head: GrainId,
+    ancestor: GrainId,
+) -> Result<Vec<OverlayEntry>, RebaseError> {
+    let entries = preserve_recovered_deletions(base, selected, head, &[ancestor], &f.nodes)?;
+    merge_reporting_conflicts(base, &entries, &verified(head), &f.nodes, |_| Ok(()))
+}
+
+#[test]
+fn recovered_deletion_leaves_paths_equal_to_base_to_the_merge() {
+    let mut f = Fixture::default();
+    let keep = f.file("keep", b"novel");
+    let base = f.manifest(&[dir("p"), dir("p/d")]);
+    let selected = vec![dir("p"), dir("p/d"), keep.clone()];
+    let replaced = f.file("p", b"replaced");
+    let head = f.manifest(std::slice::from_ref(&replaced));
+    let other = f.file("p/d/other", b"later");
+    for ancestor in [
+        f.manifest(&[dir("p"), dir("p/d"), other]),
+        f.manifest(&[dir("p"), dir("p/d")]),
+    ] {
+        assert_eq!(
+            recover(&f, base, &selected, head, ancestor),
+            Ok(vec![keep.clone(), replaced.clone()])
+        );
+    }
+    let file = f.file("d/a", b"carried");
+    let base = f.manifest(&[dir("d"), file.clone()]);
+    let selected = vec![dir("d"), file.clone(), keep.clone()];
+    let other = f.file("d/other", b"later");
+    let ancestor = f.manifest(&[dir("d"), file, other]);
+    let head = f.manifest(&[]);
+    assert_eq!(
+        preserve_recovered_deletions(base, &selected, head, &[ancestor], &f.nodes),
+        Ok(selected.clone())
+    );
+    assert_eq!(recover(&f, base, &selected, head, ancestor), Ok(vec![keep]));
 }

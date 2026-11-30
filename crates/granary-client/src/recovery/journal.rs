@@ -459,9 +459,14 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             &|| CoordinationError::Refused("RecoveryManifest"),
         )
         .map_err(|_| RecoveryError::Invalid("prepared manifest entries"))?;
-        let entries =
-            sync::rebase::preserve_recovered_deletions(&entries, head_manifest, &ancestors, store)
-                .map_err(|_| RecoveryError::Invalid("recovered deletion manifests"))?;
+        let entries = sync::rebase::preserve_recovered_deletions(
+            base.manifest_root,
+            &entries,
+            head_manifest,
+            &ancestors,
+            store,
+        )
+        .map_err(|_| RecoveryError::Invalid("recovered deletion manifests"))?;
         // The prepared root is diffed only against its own parent: the head
         // as a base would read every change it made as P's to revert.
         let operation = &mut self.conflict_operation;
