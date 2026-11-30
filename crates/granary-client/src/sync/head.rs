@@ -10,7 +10,7 @@
 //! runs on the sync runtime to its end, so one whose boundary stopped
 //! waiting still installs, and the next boundary finds it.
 
-use super::engine::{Adopted, HeadAdopter};
+use super::engine::{Adopted, HeadAdopter, head_above_pin};
 use super::{SyncRuntime, SyncRuntimeError, refused};
 use crate::{CoordinationError, ViewCause, ViewOutcome};
 use granary_core::{root::VolumeName, rootstore::RootStore};
@@ -65,11 +65,15 @@ pub(crate) enum Observed {
     Unchanged,
     /// The mount holds work of its own, so it keeps its view.
     Deferred(u64),
-    /// The last observation deferred and a writer is still held: the store
-    /// was checked and no probe sent, so the deferral goes on unreported.
+    /// A deferral is going on (the `deferring` latch) and a writer is still
+    /// held: the store was checked and the head probed, but no seq is
+    /// compared and nothing adopted, so the deferral goes on unreported.
     StillDeferred,
     /// The head at this seq can never be adopted.
     HeadRefused(u64),
+    /// The head repeats the last refused seq above the adoption range: it
+    /// was reported when it was refused, and the answer moves no latch.
+    StillRefused,
     /// The probe proved the authority's transport down while serving the
     /// pin at this seq.
     Unreachable(u64),
@@ -99,9 +103,20 @@ struct State {
     reach: Reach,
     /// A background prober is running.
     prober: bool,
-    /// The highest head seq whose adoption was refused.
+    /// The highest head seq in the adoption range whose adoption was
+    /// refused. A refused seq above that range does not raise it: that seq
+    /// is the store's unverified answer, and must not hide a later valid
+    /// head below it.
     refused_through: u64,
-    /// The last observation deferred, so a further deferral is not reported.
+    /// The last refused head seq above the adoption range. The same answer
+    /// again is `StillRefused`, or `StillDeferred` when a held writer keeps
+    /// a deferral going, since `held` compares no seq: either way it is
+    /// neither adopted nor reported again, and no latch moves. It matches
+    /// no seq in the range, so it hides no head that can be adopted.
+    refused_above: Option<u64>,
+    /// A deferral is going on: set by a deferral, so a further one is not
+    /// reported, and kept until an observation installs or refuses a head,
+    /// closes the view or finds no head left to adopt.
     deferring: bool,
     /// A closed view never reopens, so neither does observation.
     closed: bool,
@@ -283,8 +298,8 @@ impl<R, E> HeadObserver<R, E> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The highest refused head seq, the closed latch and the count of
-    /// completed observations.
+    /// The highest refused head seq in the adoption range, the closed latch
+    /// and the count of completed observations.
     #[cfg(test)]
     pub(crate) fn state_for_test(&self) -> (u64, bool, u64) {
         let state = self.state();
@@ -321,7 +336,8 @@ where
                 | Observed::Unchanged
                 | Observed::Deferred(_)
                 | Observed::StillDeferred
-                | Observed::HeadRefused(_))
+                | Observed::HeadRefused(_)
+                | Observed::StillRefused)
         );
         let report = {
             let mut state = self.state();
@@ -333,13 +349,16 @@ where
                     Some((ViewOutcome::Installed, seq))
                 }
                 Ok(Observed::Unchanged) => {
-                    // The pin has caught up with the head.
+                    // No head is left to adopt: none was answered, the pin
+                    // has caught up with it, or it is at or below the
+                    // refusal watermark. No deferral goes on.
                     state.deferring = false;
                     None
                 }
                 Ok(Observed::Deferred(seq)) => (!std::mem::replace(&mut state.deferring, true))
                     .then_some((ViewOutcome::Deferred, seq)),
-                Ok(Observed::StillDeferred | Observed::Discarded) | Err(_) => None,
+                Ok(Observed::StillDeferred | Observed::StillRefused | Observed::Discarded)
+                | Err(_) => None,
                 Ok(Observed::Unreachable(pin)) => {
                     discarded = landings != state.landings;
                     if !state.closed && matches!(state.reach, Reach::Reachable) && !discarded {
@@ -366,7 +385,13 @@ where
                 }
                 Ok(Observed::HeadRefused(seq)) => {
                     state.deferring = false;
-                    state.refused_through = state.refused_through.max(seq);
+                    // A refused seq is above its pin, so pin 0 tests only
+                    // the adoption range's ceiling.
+                    if head_above_pin(0, seq) {
+                        state.refused_through = state.refused_through.max(seq);
+                    } else {
+                        state.refused_above = Some(seq);
+                    }
                     Some((ViewOutcome::Refused, seq))
                 }
                 Ok(Observed::Closed(seq)) => {
@@ -558,10 +583,16 @@ where
             Ok((_, pin)) => pin,
             Err(error) => return Self::close(adopter, error).await,
         };
-        let refused_through = self.state().refused_through;
+        let (refused_through, refused_above) = {
+            let state = self.state();
+            (state.refused_through, state.refused_above)
+        };
         let Some(seq) = head.filter(|seq| *seq > pin && *seq > refused_through) else {
             return Ok(Observed::Unchanged);
         };
+        if Some(seq) == refused_above {
+            return Ok(Observed::StillRefused);
+        }
         let blocked = writers
             || match adopter.adoption_blocked() {
                 Ok(blocked) => blocked,

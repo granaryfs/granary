@@ -1473,8 +1473,10 @@ impl Drop for PausedBoundary {
 const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 const AT_ONCE: std::time::Duration = std::time::Duration::ZERO;
 
-/// Exactly the observation outcomes carrying an authority sequence notify the
-/// adopter. The call is outside the observer state guard. Case count 10.
+/// `Installed`, `Unchanged`, `Deferred`, `StillDeferred`, `HeadRefused` and
+/// `StillRefused` notify the adopter; `Unreachable`, `Discarded`, `Closed`
+/// and an error do not. The call is outside the observer state guard. Case
+/// count 11.
 #[test]
 fn answered_is_called_for_each_sequence_outcome_with_the_guard_dropped() {
     let fixture = PausedBoundary::new();
@@ -1485,6 +1487,7 @@ fn answered_is_called_for_each_sequence_outcome_with_the_guard_dropped() {
         Observed::Deferred(2),
         Observed::StillDeferred,
         Observed::HeadRefused(2),
+        Observed::StillRefused,
     ] {
         fixture.observer.complete_for_test(&Ok(outcome));
     }
@@ -1507,8 +1510,8 @@ fn answered_is_called_for_each_sequence_outcome_with_the_guard_dropped() {
         .load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         (sequence_answers, after_other_outcomes),
-        (5, 5),
-        "(calls after five sequence outcomes, calls after five other outcomes)"
+        (6, 6),
+        "(calls after six sequence outcomes, calls after five other outcomes)"
     );
 
     let lock_order = PausedBoundary::new();
@@ -1710,6 +1713,127 @@ fn a_head_the_mounts_own_landing_reached_is_unchanged_not_refused() {
         observed,
         vec![(true, served, 0, 2), (false, served, 2, 1)],
         "(the pin reached the head, boundary, highest refused seq, pin)"
+    );
+}
+
+/// One `mount.view` event with `cause=adopted`, as `view_events` reads it:
+/// (level, cause, outcome, seq).
+fn adopted_event(level: &str, outcome: &str, seq: u64) -> (String, String, String, String) {
+    (
+        level.to_owned(),
+        "adopted".to_owned(),
+        outcome.to_owned(),
+        seq.to_string(),
+    )
+}
+
+/// A head above the adoption range is refused and reported once, but it
+/// raises no refusal watermark: the store's seq is an unverified hint. The
+/// same answer again is neither adopted, reported nor deferred, even with a
+/// writer held, and a later valid head below it is still adopted. Case
+/// count 2.
+#[test]
+fn a_head_above_the_adoption_range_does_not_latch_its_refusal() {
+    use granary_fuse::BoundaryOutcome::{Installed, Served};
+    let mut observed = Vec::new();
+    for writers in [false, true] {
+        let fixture = PausedBoundary::new();
+        let state = |fixture: &PausedBoundary, completed| {
+            (
+                fixture.completed(completed),
+                fixture.observer.state_for_test().0,
+                fixture.pin(),
+                fixture
+                    .adopter
+                    .adopts
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+        };
+        *fixture.adopter.refuse.lock().unwrap() = Some(false);
+        fixture.store.answer(Probe::Now(Ok(Some(u64::MAX - 1))));
+        let first = (
+            fixture.wait().map(|(outcome, _)| outcome),
+            state(&fixture, 1),
+        );
+        fixture.store.answer(Probe::Now(Ok(Some(u64::MAX - 1))));
+        let again = (
+            fixture.wait_with(writers).map(|(outcome, _)| outcome),
+            state(&fixture, 2),
+        );
+        fixture.store.answer(Probe::Now(Ok(Some(2))));
+        let valid = (
+            fixture.wait().map(|(outcome, _)| outcome),
+            state(&fixture, 3),
+        );
+        observed.push((writers, first, again, valid, fixture.view_events()));
+    }
+    let expected = [false, true].map(|writers| {
+        (
+            writers,
+            (Some(Served), (true, 0, 1, 1)),
+            (Some(Served), (true, 0, 1, 1)),
+            (Some(Installed), (true, 0, 2, 2)),
+            vec![
+                adopted_event("WARN", "refused", u64::MAX - 1),
+                adopted_event("INFO", "installed", 2),
+            ],
+        )
+    });
+    assert_eq!(
+        observed, expected,
+        "(writer held for the repeat, then (boundary, (done, refusal watermark, pin, adopt \
+         calls)) after the out-of-range head, its repeat and the valid head, mount.view events)"
+    );
+}
+
+/// A repeated head above the adoption range leaves a deferral going: a
+/// valid head deferred while a writer is held, then the repeat with the
+/// writer released, then the valid head with a writer held again, reports
+/// the deferral once; the valid head installs once no writer is held.
+#[test]
+fn a_repeated_head_above_the_adoption_range_keeps_a_deferral() {
+    use granary_fuse::BoundaryOutcome::{Installed, Served};
+    let fixture = PausedBoundary::new();
+    *fixture.adopter.refuse.lock().unwrap() = Some(false);
+    let mut observed = Vec::new();
+    for (count, (head, writers)) in [
+        (u64::MAX - 1, false),
+        (5, true),
+        (u64::MAX - 1, false),
+        (5, true),
+        (5, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.store.answer(Probe::Now(Ok(Some(head))));
+        observed.push((
+            fixture.wait_with(writers).map(|(outcome, _)| outcome),
+            fixture.completed(count as u64 + 1),
+            fixture.pin(),
+            fixture
+                .adopter
+                .adopts
+                .load(std::sync::atomic::Ordering::SeqCst),
+        ));
+    }
+    assert_eq!(
+        (observed, fixture.view_events()),
+        (
+            vec![
+                (Some(Served), true, 1, 1),
+                (Some(Served), true, 1, 1),
+                (Some(Served), true, 1, 1),
+                (Some(Served), true, 1, 1),
+                (Some(Installed), true, 5, 2),
+            ],
+            vec![
+                adopted_event("WARN", "refused", u64::MAX - 1),
+                adopted_event("INFO", "deferred", 5),
+                adopted_event("INFO", "installed", 5),
+            ],
+        ),
+        "((boundary, done, pin, adopt calls) per answer, mount.view events)"
     );
 }
 
