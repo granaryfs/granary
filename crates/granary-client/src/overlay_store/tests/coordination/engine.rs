@@ -296,6 +296,11 @@ struct Remote {
     root_reads: Arc<AtomicU64>,
     unavailable_parent_read: AtomicU64,
     corrupt_probe: AtomicU64,
+    /// Range reads still to answer whole before any is answered short, and
+    /// then those still to answer one byte short; both shared with read
+    /// facades.
+    whole_ranges_first: Arc<AtomicU64>,
+    short_ranges: Arc<AtomicU64>,
     recovery_reads: AtomicU64,
     recovery_read_delay: AtomicU64,
     recovery_sends: AtomicU64,
@@ -392,7 +397,15 @@ impl BinStore for Remote {
         offset: u64,
         len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
-        self.objects.get_bin_range(digest, offset, len).await
+        let mut bytes = self.objects.get_bin_range(digest, offset, len).await?;
+        let take = |left: &AtomicU64| {
+            left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+        };
+        if !take(&self.whole_ranges_first) && take(&self.short_ranges) {
+            bytes.pop();
+        }
+        Ok(bytes)
     }
 }
 impl SyncRemote for Remote {
@@ -591,6 +604,8 @@ impl Fixture {
             root_reads: Arc::new(AtomicU64::new(0)),
             unavailable_parent_read: AtomicU64::new(0),
             corrupt_probe: AtomicU64::new(0),
+            whole_ranges_first: Arc::new(AtomicU64::new(0)),
+            short_ranges: Arc::new(AtomicU64::new(0)),
             recovery_reads: AtomicU64::new(0),
             recovery_read_delay: AtomicU64::new(0),
             recovery_sends: AtomicU64::new(0),

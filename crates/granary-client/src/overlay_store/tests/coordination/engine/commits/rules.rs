@@ -3514,6 +3514,8 @@ impl crate::WritableAuthority for Remote {
                 self.unavailable_parent_read.load(Ordering::Relaxed),
             ),
             corrupt_probe: AtomicU64::new(self.corrupt_probe.load(Ordering::Relaxed)),
+            whole_ranges_first: self.whole_ranges_first.clone(),
+            short_ranges: self.short_ranges.clone(),
             recovery_reads: AtomicU64::new(0),
             recovery_read_delay: AtomicU64::new(0),
             recovery_sends: AtomicU64::new(0),

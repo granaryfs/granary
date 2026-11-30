@@ -145,6 +145,7 @@ fn two_reinitialisations_keep_a_and_b_when_a_lands_late() {
 }
 
 mod admission;
+mod frozen;
 mod lost;
 mod mount_owned;
 mod probe;
