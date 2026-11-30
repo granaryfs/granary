@@ -687,9 +687,10 @@ fn a_held_writer_probes_but_reads_nothing() {
     );
 }
 
-/// A deferral episode ends at any answer that is not a deferral: a held
-/// writer defers over a corrupt head, the head is then refused, and a
-/// later deferral over a valid head is reported again.
+/// A deferral episode ends when an observation installs or refuses a head,
+/// closes the view or finds no head left to adopt: a held writer defers
+/// over a corrupt head, the head is then refused, and a later deferral over
+/// a valid head is reported again.
 #[test]
 fn a_refusal_between_deferrals_reports_the_second_episode() {
     let fixture = BoundMount::new();
