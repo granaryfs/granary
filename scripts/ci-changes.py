@@ -23,7 +23,7 @@ import tomllib
 MARKER = ".ci-docs-only"
 MARKER_BYTES = b"docs-only fast path: see scripts/ci-changes.py\n"
 SKIPPABLE = (
-    "lint", "test (ubuntu-24.04)", "test-macos (1)", "test-macos (2)", "test-macos (3)",
+    "lint", "test (1)", "test (2)", "test-macos (1)", "test-macos (2)", "test-macos (3)",
     "candidate-identity / verify",
     "purity", "gates", "breakage", "crash-points", "publish-restart", "overlay-faults", "overlay-faults-server", "fuse",
 )
@@ -430,7 +430,11 @@ def self_test():
     malformed = "SKIPPABLE must contain check names of the form <id> or <id> (…)"
     distinct = "SKIPPABLE must name distinct workers"
     partitions = "SKIPPABLE differs from the macOS partition inventory"
+    linux = "SKIPPABLE differs from the Linux partition inventory"
     for label, names, diagnostic in (
+            ("missing Linux partition", tuple(name for name in SKIPPABLE if name != "test (2)"), linux),
+            ("third Linux partition", SKIPPABLE + ("test (3)",), linux),
+            ("duplicate Linux partition", SKIPPABLE + ("test (1)",), distinct),
             ("missing macOS partition", tuple(name for name in SKIPPABLE if name != "test-macos (2)"), partitions),
             ("fourth macOS partition", SKIPPABLE + ("test-macos (4)",), partitions),
             ("duplicate macOS partition", SKIPPABLE + ("test-macos (1)",), distinct),

@@ -396,6 +396,12 @@ def self_test():
     print(f"SERVER-PROCESSES fixture self-test: PASS cases={cases}")
 
 
+def partitioned(block):
+    """Whether a job block runs as a partition matrix (one leg per partition)."""
+    import re
+    return re.search(r"""(?m)^        (?:partition|'partition'|"partition")[ \t]*:""", block) is not None
+
+
 def workflow_wiring(text, expected, reap, portable=()):
     text = text.replace("python3 -I ", "python3 ")
     import re
@@ -410,7 +416,7 @@ def workflow_wiring(text, expected, reap, portable=()):
         after += '--state "$RUNNER_TEMP/server-processes.json"'
         if block.count(before) != 1 or block.count(after) != 1 or block.index(before) > block.index(after):
             raise ValueError(f"missing server process lifecycle steps: {job}")
-        if job in portable:
+        if job in portable or partitioned(block):
             # A command can still be present but skipped in one matrix leg.
             # Match the whole step, including any fields following its run line.
             steps = [step.rstrip() for step in block.split("\n      - ")[1:]]
@@ -442,7 +448,7 @@ def workflow_self_test(public=False):
             post = '        if: always()\n        run: python3 scripts/check-server-processes.py'
             controls = [(block.replace(post, post.replace("always()", "success()")),
                          f"missing server process lifecycle steps: {job}")]
-            if job in portable:
+            if job in portable or partitioned(block):
                 baseline = "      - name: record server process baseline\n"
                 controls.append((block.replace(baseline, baseline + "        if: matrix.partition != 2\n"),
                                  f"conditional or unfamiliar server process steps: {job}"))
