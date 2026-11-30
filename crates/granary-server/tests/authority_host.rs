@@ -26,6 +26,8 @@
 #[path = "support_export/fixture.rs"]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod export_fixture;
+#[path = "process/listener.rs"]
+mod listener;
 #[path = "process/output.rs"]
 mod output;
 mod process;
@@ -127,20 +129,20 @@ async fn every_host_refusal_carries_its_reason_under_parallel_spawns() {
 )]
 async fn replay_of_later_volume_precedes_bind_and_readiness() {
     let fx = Fixture::new(64); // 192 valid records per volume.
-    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = reserved.local_addr().unwrap();
-    drop(reserved);
     let mut cmd = fx.command();
-    cmd.env("GRANARY_LISTEN", addr.to_string());
     fx.plan(&mut cmd, "HostLogRead", 2, false);
     let mut process = Process::spawn(&mut cmd);
     fx.reached("REACHED HostLogRead 2").await;
     for _ in 0..10 {
-        process.not_ready(addr);
+        process.not_ready();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     fx.release();
-    assert_eq!(process.ready().await, addr);
+    let addr = process.ready().await;
+    assert_eq!(
+        addr.ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
     fx.seed_read(addr).await;
     fx.read(addr).await;
     process.signal("TERM");
