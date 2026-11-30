@@ -210,6 +210,8 @@ Exit 0 with no rows settles the archive's late-publication risk.
 If `OverlayArchiveUnresolved` is reported, keep the late-publication
 acknowledgement in force, use an independently verified published sequence
 for reads and rerun when missing authority evidence becomes available.
+If writing or flushing the rows fails, reconcile refuses
+`OverlayDiscardDurability`; retry with the same tuple.
 For a local refusal, resolve the local evidence problem first.
 `OverlayArchiveRemoteIntegrity` calls for administrator investigation before
 writable continuation. Continue from a separate fresh store and cache, with

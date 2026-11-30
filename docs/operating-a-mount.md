@@ -61,11 +61,13 @@ cache using the [archived-store read procedure](#finishing-a-journal-with-explic
 Exit 0 with no rows settles the archive's late-publication risk.
 With `OverlayArchiveUnresolved`, use an independently verified published
 sequence and keep the late-publication acknowledgement in force. Rerun when
-missing authority evidence becomes available. For a local refusal, resolve the
-local evidence problem first. `OverlayArchiveRemoteIntegrity`
-calls for administrator investigation before writable continuation. Use a
-separate fresh store and cache for writable service, with its own writer
-and grant, bootstrapped from the verified current head.
+missing authority evidence becomes available. If writing or flushing the rows
+fails, reconcile refuses `OverlayDiscardDurability`; retry with the same tuple.
+For a local refusal, resolve the local evidence problem first.
+`OverlayArchiveRemoteIntegrity` calls for administrator investigation before
+writable continuation. Use a separate fresh store and cache for writable
+service, with its own writer and grant, bootstrapped from the verified current
+head.
 
 ## The command
 

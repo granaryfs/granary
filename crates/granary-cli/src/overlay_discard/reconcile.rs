@@ -145,7 +145,10 @@ fn run(args: &Args, log: &impl RecordWriter) -> Result<ExitCode, (OverlayRefusal
 }
 
 fn unresolved(detail: fmt::Arguments<'_>) -> (OverlayRefusal, String) {
-    let reason = OverlayRefusal::Unresolved;
+    refusal(OverlayRefusal::Unresolved, detail)
+}
+
+fn refusal(reason: OverlayRefusal, detail: fmt::Arguments<'_>) -> (OverlayRefusal, String) {
     (reason, format!("{}{detail}", reason.as_str()))
 }
 
@@ -155,7 +158,12 @@ fn write_rows(
     log: &impl RecordWriter,
 ) -> Result<ExitCode, (OverlayRefusal, String)> {
     let mut refused = false;
-    let output_failed = |_| unresolved(format_args!(": output failed"));
+    let output_failed = |_| {
+        refusal(
+            OverlayRefusal::Durability,
+            format_args!(": output failed; retry with the same tuple"),
+        )
+    };
     for (row, reason) in rows {
         write!(out, "{row}").map_err(output_failed)?;
         if let Some(reason) = reason {
