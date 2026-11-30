@@ -225,11 +225,14 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/granary-server | grep -Eq "statically linked|static-pie linked"
         # NOTE: the server binary carries granary-net (rustls + aws-lc-rs),
         # so this step is the static-link exercise of aws-lc-on-musl.
+  # Two legs, because the single nextest run set the time to green. Leg 1
+  # also runs the xtask contract and metrics rows; leg 2 the licence gate
+  # and doctests.
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
+        partition: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions: { contents: read }
@@ -269,6 +272,7 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with: { tool: cargo-nextest@0.9.143 }
       - name: verify local xtask runner contract
+        if: matrix.partition == 1
         timeout-minutes: 5
         run: |
           # Scratch Cargo workspaces use this checkout's pin even when the
@@ -277,7 +281,7 @@ jobs:
           export RUSTUP_TOOLCHAIN="$toolchain"
           python3 -I scripts/test-check-local.py -v
       - name: Require the Linux metrics listener rows
-        if: runner.os == 'Linux'
+        if: matrix.partition == 1
         run: |
           listing=$(cargo nextest list --locked -p granary-net -p granary-cli -p granary-client -E 'test(metrics_linux_)')
           for anchor in \
@@ -288,7 +292,9 @@ jobs:
             'metrics::tests::metrics_linux_stalled_snapshot_allows_recording_collection_and_cancellation'; do
             printf '%s\n' "$listing" | grep -Eq "^[^[:space:]]+ ${anchor}$"
           done
-      - run: cargo nextest run --profile ci --locked
+      - run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/2" --no-tests fail
+        env:
+          PARTITION: ${{ matrix.partition }}
       # The RESOLVED-GRAPH licence-boundary gate: `check-licence-boundary.sh`
       # reads committed TEXT and names what a content scan cannot reach; this
       # reads `cargo metadata`'s resolve graph and rustc's own dep-info,
@@ -297,13 +303,16 @@ jobs:
       # second build compiles what the non-fips, non-default features add.
       # Self-test first, same shape as every other gate with one.
       - name: Self-test the resolved license gate
+        if: matrix.partition == 2
         run: |
           # The fixtures run outside the checkout, where rustup otherwise uses the runner default.
           toolchain=$(rustup show active-toolchain)
           export RUSTUP_TOOLCHAIN="${toolchain%% *}"
           python3 -I scripts/check-licence-resolved.py --self-test
       - run: python3 -I scripts/check-licence-resolved.py
+        if: matrix.partition == 2
       - run: cargo test --doc --locked
+        if: matrix.partition == 2
       - name: no server may survive this job
         if: always()
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"

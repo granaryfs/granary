@@ -64,12 +64,15 @@ def worker_ids(names):
                    for name in names)):
         raise ValueError("SKIPPABLE must contain check names of the form <id> or <id> (…)")
     ids = tuple(name.split(" (")[0].split(" / ")[0] for name in names)
-    singletons = [job for job in ids if job != "test-macos"]
+    singletons = [job for job in ids if job not in {"test", "test-macos"}]
     if len(set(names)) != len(names) or len(set(singletons)) != len(singletons):
         raise ValueError("SKIPPABLE must name distinct workers")
     mac = {name for name, job in zip(names, ids) if job == "test-macos"}
     if mac != {f"test-macos ({i})" for i in (1, 2, 3)}:
         raise ValueError("SKIPPABLE differs from the macOS partition inventory")
+    linux = {name for name, job in zip(names, ids) if job == "test"}
+    if linux != {f"test ({i})" for i in (1, 2)}:
+        raise ValueError("SKIPPABLE differs from the Linux partition inventory")
     return tuple(dict.fromkeys(ids))
 
 
@@ -128,6 +131,11 @@ def inventory(workflow, workers, detector=None, public=False):
     text = Path(workflow).read_text()
     if not text.endswith("\n"):
         raise ValueError("ci.yml must end with a newline")
+    # read_text() already reads CR and CRLF as LF. YAML and the fork guard also
+    # break lines at NEL, LS and PS; every pin here reads LF lines, so any
+    # other line break str.splitlines() knows refuses.
+    if text.splitlines() != text.split("\n")[:-1]:
+        raise ValueError("ci.yml must use LF line breaks only")
     head, section = text.split("\njobs:\n", 1)
     head += "\n"
     blocks = re.split(r"(?m)^  ([a-z][a-z0-9-]*):[^\n]*\n", section)
@@ -177,19 +185,74 @@ def inventory(workflow, workers, detector=None, public=False):
         # strategies that the block-matrix parser below cannot inspect.
         if strategies != ([""] if name in {"test", "test-macos"} else []):
             raise ValueError("matrix inventory differs from ci.yml")
-    if block(jobs["test"], "    ", ("strategy",)) != [("", "      fail-fast: false\n      matrix:\n        os: [ubuntu-24.04]\n")]:
+    linux = jobs["test"]
+    if block(linux, "    ", ("strategy",)) != [("", "      fail-fast: false\n      matrix:\n        partition: [1, 2]\n")]:
         raise ValueError("Linux matrix inventory differs from ci.yml")
+    if suites(linux) != [
+            'run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/2" --no-tests fail\n'
+            '        env:\n'
+            '          PARTITION: ${{ matrix.partition }}',
+            "run: cargo test --doc --locked\n        if: matrix.partition == 2"]:
+        raise ValueError("Linux partition test steps differ from ci.yml")
+    # Each leg's other gates: a changed condition could drop a gate from both legs.
+    if step_conditions(linux) != [
+            ("name: verify local xtask runner contract", "matrix.partition == 1"),
+            ("name: Require the Linux metrics listener rows", "matrix.partition == 1"),
+            ("name: Self-test the resolved license gate", "matrix.partition == 2"),
+            ("run: python3 -I scripts/check-licence-resolved.py", "matrix.partition == 2"),
+            ("run: cargo test --doc --locked", "matrix.partition == 2"),
+            ("name: no server may survive this job", "always()")]:
+        raise ValueError("Linux leg assignment differs from ci.yml")
     mac = jobs["test-macos"]
     if block(mac, "    ", ("strategy",)) != [("", "      fail-fast: false\n      matrix:\n        partition: [1, 2, 3]\n")]:
         raise ValueError("macOS matrix inventory differs from ci.yml")
-    steps = mac.split("\n      - ")[1:]
-    suites = [step.rstrip() for step in steps if "cargo nextest run" in step or "cargo test --doc" in step]
-    if suites != [
+    if suites(mac) != [
             'run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/3" --no-tests fail\n'
             '        env:\n'
             '          PARTITION: ${{ matrix.partition }}',
             "run: cargo test --doc --locked\n        if: matrix.partition == 1"]:
         raise ValueError("macOS partition test steps differ from ci.yml")
+
+
+def suites(job):
+    """The nextest and doctest steps of a job. A comment after a step belongs to the next one."""
+    steps = [without_trailing_comments(step).rstrip() for step in job.split("\n      - ")[1:]]
+    return [step for step in steps if "cargo nextest run" in step or "cargo test --doc" in step]
+
+
+def step_conditions(job):
+    """(first line, condition) of each step that has a step-level condition.
+
+    The first key of a step follows its `- ` marker, so it is read at the same
+    indent as the rest. A more-indented line after `if:` would fold into the
+    condition (`== 2 && false`), so it refuses, as for a job-level `if:`.
+    The key matches in any case (`If:`), which the fork guard accepts. This
+    reads canonical YAML only: the fork guard in the same `gates` job refuses
+    explicit keys, bare `-` entries, anchors and tags. Like every pin here, it
+    matches text to catch an accidental change, not a crafted one (such as
+    step-like text inside a block scalar): ci.yml is a trusted gate, so any
+    change to it lands only through an owner-pinned exception.
+    """
+    found = []
+    for step in job.split("\n      - ")[1:]:
+        lines = ("        " + step).split("\n")
+        for index, line in enumerate(lines):
+            match = re.fullmatch(r"""        (?i:if|'if'|"if")[ \t]*:[ \t]*(.*)""", line)
+            if match is None:
+                continue
+            following = [rest for rest in lines[index + 1:] if rest.strip() and not rest.lstrip().startswith("#")]
+            if following and re.match(r"         |\t", following[0]):
+                raise ValueError("a step condition continues on another line")
+            found.append((step.split("\n", 1)[0], match[1]))
+    return found
+
+
+def without_trailing_comments(text):
+    """Text without its final comment and blank lines, which carry no YAML."""
+    lines = text.splitlines(keepends=True)
+    while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
+        lines.pop()
+    return "".join(lines)
 
 
 def block(text, indent, keys):
@@ -202,10 +265,7 @@ def block(text, indent, keys):
     spelled = "|".join(re.escape(key) for key in keys)
     found = []
     for inline, body in re.findall(rf"(?ms)^{indent}(?:{spelled})[ \t]*:([^\n]*)\n(.*?)(?=^{indent}[^\s#]|\Z)", text):
-        lines = body.splitlines(keepends=True)
-        while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
-            lines.pop()
-        found.append((inline, "".join(lines)))
+        found.append((inline, without_trailing_comments(body)))
     return found
 
 
@@ -309,6 +369,7 @@ def self_test(workers):
         case(f"wrong {field} {value}", lambda r, j, f=field, v=value: r.update({f: v}), False)
     case("partial inventory", lambda r, j: j.pop(), False)
     case("missing second macOS partition", lambda r, j: j.remove(next(job for job in j if job["name"] == "test-macos (2)")), False)
+    case("missing second Linux partition", lambda r, j: j.remove(next(job for job in j if job["name"] == "test (2)")), False)
     case("duplicate worker", lambda r, j: j.append(j[0]), False)
     for value in ["cancelled", "skipped"]:
         case(f"worker {value}", lambda r, j, v=value: j[0].update(conclusion=v), False)
@@ -398,14 +459,14 @@ def self_test(workers):
                 ("continued fork guard", text.replace("  lint:\n    if: " + FORK_GUARD + "\n",
                                                       "  lint:\n    if: " + FORK_GUARD + "\n      || true\n"),
                  "conditional worker"),
-                ("matrix changed", text.replace("os: [ubuntu-24.04]", "os: [ubuntu-24.04, macos-15]"), "matrix inventory"),
+                ("matrix changed", text.replace("partition: [1, 2]\n", "partition: [1, 2, 3]\n"), "matrix inventory"),
                 ("matrix missing", text.replace("      matrix:\n", "      # matrix:\n"), "Linux matrix inventory"),
                 ("matrix on another worker", text.replace("  lint:\n", "  lint:\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n"), "matrix inventory differs"),
                 ("tab before a strategy colon", text.replace("  lint:\n", "  lint:\n    strategy\t:\n      matrix:\n        os: [ubuntu-24.04]\n"),
                  "matrix inventory differs"),
                 ("inline matrix on ci-green", text.replace("    needs: [lint,", "    strategy: {matrix: {os: [ubuntu-24.04]}}\n    needs: [lint,"), "matrix inventory differs"),
                 ("comment before Linux matrix exclude", text.replace(
-                    "os: [ubuntu-24.04]\n", "os: [ubuntu-24.04]\n    # comment\n        exclude:\n          - os: ubuntu-24.04\n"),
+                    "partition: [1, 2]\n", "partition: [1, 2]\n    # comment\n        exclude:\n          - partition: 2\n"),
                  "Linux matrix inventory differs"),
                 ("job-level env on a worker", text.replace("  test-macos:\n", "  test-macos:\n    env: { CARGO_TERM_COLOR: always }\n"),
                  "job-level env differs"),
@@ -438,8 +499,8 @@ def self_test(workers):
                 ("tab before a job env colon", text.replace("  lint:\n", "  lint:\n    env\t: {CARGO_TERM_COLOR: always}\n"),
                  "job-level env differs"),
                 ("NEXTEST through GITHUB_ENV", text.replace(
-                    "      - run: cargo nextest run --profile ci --locked\n",
-                    '      - run: echo NEXTEST_RETRIES=5 >> "$GITHUB_ENV"\n      - run: cargo nextest run --profile ci --locked\n'),
+                    '      - run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/2"',
+                    '      - run: echo NEXTEST_RETRIES=5 >> "$GITHUB_ENV"\n      - run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/2"'),
                  "NEXTEST_")]:
             fixture.write_text(replacement)
             refused(label, lambda: inventory(fixture, workers), message)
@@ -500,6 +561,8 @@ def self_test(workers):
                 ("SKIPPABLE one extra", "SKIPPABLE = " + repr(names + ("extra-worker",)), mismatch),
                 ("SKIPPABLE extra macOS partition", "SKIPPABLE = " + repr(names + ("test-macos (4)",)),
                  "SKIPPABLE differs from the macOS partition inventory"),
+                ("SKIPPABLE extra Linux partition", "SKIPPABLE = " + repr(names + ("test (3)",)),
+                 "SKIPPABLE differs from the Linux partition inventory"),
                 ("SKIPPABLE duplicate names", "SKIPPABLE = " + repr((names[1],) + names[1:]), distinct),
                 ("SKIPPABLE duplicate ids", "SKIPPABLE = " + repr(names + (names[0] + " (extra)",)), distinct),
                 ("SKIPPABLE non-string name", "SKIPPABLE = " + repr((17,) + names[1:]), malformed),
@@ -571,7 +634,7 @@ def self_test(workers):
     workflow_contract(workflow, canary)
     cases += 1
     print("freshness self-test: independent full runs and hosted alarm PASS")
-    if cases != 96:
+    if cases != 98:
         raise RuntimeError(f"wrong case count {cases}")
     inventory(".github/workflows/ci.yml", workers)
     print(f"freshness self-test: {cases}/{cases} controls passed; worker inventory matches")
@@ -610,13 +673,54 @@ def public_self_test(workers):
                     "partition: [1, 2, 3]", "partition: [1, 2, 3]\n    # comment\n        exclude:\n          - partition: 3"),
                  "macOS matrix inventory differs from ci.yml"),
                 ("comment before Linux matrix exclude", text.replace(
-                    "os: [ubuntu-24.04]\n", "os: [ubuntu-24.04]\n    # comment\n        exclude:\n          - os: ubuntu-24.04\n"),
+                    "partition: [1, 2]\n", "partition: [1, 2]\n    # comment\n        exclude:\n          - partition: 2\n"),
                  "Linux matrix inventory differs from ci.yml"),
                 ("worker job-level env", text.replace("  test-macos:\n", "  test-macos:\n    env: { CARGO_TERM_COLOR: always }\n"),
                  "job-level env differs"),
-                ("constant partition index", text.replace("PARTITION: ${{ matrix.partition }}", 'PARTITION: "1"'), "partition test steps"),
-                ("changed doctest partition", text.replace("if: matrix.partition == 1", "if: matrix.partition == 2"),
+                ("constant macOS partition index", text.replace(
+                    '"hash:$PARTITION/3" --no-tests fail\n        env:\n          PARTITION: ${{ matrix.partition }}',
+                    '"hash:$PARTITION/3" --no-tests fail\n        env:\n          PARTITION: "1"'),
                  "macOS partition test steps differ from ci.yml"),
+                ("constant Linux partition index", text.replace(
+                    '"hash:$PARTITION/2" --no-tests fail\n        env:\n          PARTITION: ${{ matrix.partition }}',
+                    '"hash:$PARTITION/2" --no-tests fail\n        env:\n          PARTITION: "1"'),
+                 "Linux partition test steps differ from ci.yml"),
+                ("licence gate on no leg", text.replace(
+                    "      - run: python3 -I scripts/check-licence-resolved.py\n        if: matrix.partition == 2\n",
+                    "      - run: python3 -I scripts/check-licence-resolved.py\n        if: matrix.partition == 3\n"),
+                 "Linux leg assignment differs from ci.yml"),
+                ("first-key condition on a leg-wide step", text.replace(
+                    "      - name: process cleanup controls\n", "      - if: matrix.partition == 3\n        name: process cleanup controls\n"),
+                 "Linux leg assignment differs from ci.yml"),
+                ("folded licence gate condition", text.replace(
+                    "      - run: python3 -I scripts/check-licence-resolved.py\n        if: matrix.partition == 2\n",
+                    "      - run: python3 -I scripts/check-licence-resolved.py\n        if: matrix.partition == 2\n          && false\n"),
+                 "a step condition continues on another line"),
+                ("capitalised condition key skips the licence gate", text.replace(
+                    "      - run: python3 -I scripts/check-licence-resolved.py\n        if: matrix.partition == 2\n",
+                    "      - run: python3 -I scripts/check-licence-resolved.py\n        if: matrix.partition == 2\n        If: false\n"),
+                 "Linux leg assignment differs from ci.yml"),
+                ("NEL line break moves a condition", text.replace(
+                    "      - run: python3 -I scripts/check-licence-resolved.py\n        if: matrix.partition == 2\n",
+                    "      - run: python3 -I scripts/check-licence-resolved.py\x85        if: matrix.partition == 3\n        if: matrix.partition == 2\n"),
+                 "LF line breaks only"),
+                ("quoted condition moves the metrics rows", text.replace(
+                    "      - name: Require the Linux metrics listener rows\n        if: matrix.partition == 1\n",
+                    "      - name: Require the Linux metrics listener rows\n        'if': matrix.partition == 3\n"),
+                 "Linux leg assignment differs from ci.yml"),
+                ("changed doctest partition", text.replace(
+                    "cargo test --doc --locked\n        if: matrix.partition == 1", "cargo test --doc --locked\n        if: matrix.partition == 2"),
+                 "macOS partition test steps differ from ci.yml"),
+                ("missing Linux partition", text.replace("partition: [1, 2]\n", "partition: [1]\n"), "Linux matrix inventory"),
+                ("changed Linux partition count", text.replace('"hash:$PARTITION/2"', '"hash:$PARTITION/3"'),
+                 "Linux partition test steps differ from ci.yml"),
+                ("conditional Linux nextest leg", text.replace(
+                    "          PARTITION: ${{ matrix.partition }}\n      # The RESOLVED",
+                    "          PARTITION: ${{ matrix.partition }}\n        if: matrix.partition == 1\n      # The RESOLVED"),
+                 "Linux partition test steps differ from ci.yml"),
+                ("changed Linux doctest partition", text.replace(
+                    "cargo test --doc --locked\n        if: matrix.partition == 2", "cargo test --doc --locked\n        if: matrix.partition == 1"),
+                 "Linux partition test steps differ from ci.yml"),
                 ("missing need", text.replace("needs: [lint, test,", "needs: [test,"), "worker inventory"),
                 ("extra worker", text + "  extra-worker:\n    runs-on: ubuntu-24.04\n", "worker inventory"),
                 ("explicit witness ref", text.replace("uses: ./.github/workflows/public-ci-candidate.yml", "uses: ./.github/workflows/public-ci-candidate.yml@main"), "exact relative witness"),
