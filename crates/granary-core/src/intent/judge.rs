@@ -151,6 +151,9 @@ pub enum Disagreement {
     ReceiptGeneration,
     /// The receipt's root id is not the one the row needs.
     ReceiptRootId,
+    /// A client transport judged the answer a disagreement and reported only
+    /// that, without the finer cause.
+    TransportReported,
 }
 
 impl Disagreement {
@@ -171,6 +174,7 @@ impl Disagreement {
             Self::ReceiptState => "receipt-state",
             Self::ReceiptGeneration => "receipt-generation",
             Self::ReceiptRootId => "receipt-root-id",
+            Self::TransportReported => "transport-reported",
         }
     }
 }

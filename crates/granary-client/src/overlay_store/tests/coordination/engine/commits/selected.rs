@@ -747,6 +747,7 @@ fn recovery_command_names_a_readback_transport_failure_apart_from_a_refused_body
     for failure in [
         crate::IntentTransportError::Transport,
         crate::IntentTransportError::Deadline,
+        crate::IntentTransportError::Unjudged,
         crate::IntentTransportError::Backend,
         crate::IntentTransportError::InvalidRequest,
     ] {
@@ -776,7 +777,12 @@ fn recovery_command_names_a_readback_transport_failure_apart_from_a_refused_body
                 unavailable.clone(),
                 0
             ),
-            (crate::IntentTransportError::Deadline, unavailable, 0),
+            (
+                crate::IntentTransportError::Deadline,
+                unavailable.clone(),
+                0
+            ),
+            (crate::IntentTransportError::Unjudged, unavailable, 0),
             (crate::IntentTransportError::Backend, invalid.clone(), 0),
             (crate::IntentTransportError::InvalidRequest, invalid, 0),
         ],

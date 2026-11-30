@@ -869,3 +869,12 @@ fn a_release_receipt_is_not_a_readback_and_a_readback_is_not_a_receipt() {
     let got = judge_release(&release_req(), &reply(200, Some(MEDIA_RECEIPT), None, &rb));
     assert_eq!(backend(got), "body");
 }
+
+#[test]
+fn a_transport_reported_disagreement_is_a_backend_error_with_a_stable_name() {
+    let reported: Verdict<Receipt> = Verdict::Backend(Disagreement::TransportReported);
+    assert_eq!(
+        (reported.resend(), backend(reported)),
+        (Resend::Never, "transport-reported")
+    );
+}

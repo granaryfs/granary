@@ -405,6 +405,10 @@ fn writable_start_local_input_pairs_and_signer_equality() {
     assert_eq!(cases, 7);
 }
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "literal authority, intent and no-head refusal matrix"
+)]
 fn writable_start_authority_intent_and_no_head_pairs() {
     let tree = PublishedTree::publish("v");
     let mut cases = 0;
@@ -469,6 +473,12 @@ fn writable_start_authority_intent_and_no_head_pairs() {
             "unavailable",
             [1, 1, 0, 0],
         ),
+        (
+            "family_unjudged",
+            "WritableIntentUnavailable",
+            "unavailable",
+            [1, 1, 0, 0],
+        ),
         ("no_head", "NoHead", "refused", [1, 1, 0, 0]),
         (
             "acquire_missing",
@@ -503,7 +513,7 @@ fn writable_start_authority_intent_and_no_head_pairs() {
         );
         cases += 1;
     }
-    assert_eq!(cases, 13);
+    assert_eq!(cases, 14);
 }
 
 #[test]

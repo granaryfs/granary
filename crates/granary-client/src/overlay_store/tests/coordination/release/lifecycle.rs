@@ -494,6 +494,19 @@ fn refused_retry_of_a_landed_release_then_start() {
                 ),
                 "{why}: refused retry preserves the unresolved Release"
             );
+            // An ordinary refusal leaves the kept Release eligible at once; a
+            // disagreement backs it off.
+            let disagreement = token.is_none();
+            assert_eq!(
+                pending.eligible <= at + 1,
+                !disagreement,
+                "{why}: eligibility after the refused retry"
+            );
+            let resume = if disagreement {
+                pending.eligible.max(at + 10)
+            } else {
+                at + 10
+            };
             let succession = client.prepare_succession(&Tick(at + 2));
             assert!(
                 matches!(
@@ -507,7 +520,7 @@ fn refused_retry_of_a_landed_release_then_start() {
 
             let mut client = start(&scratch, &io, 40);
             let before = authority.sends.len();
-            start_like(&mut client, &mut authority, at + 10)
+            start_like(&mut client, &mut authority, resume)
                 .unwrap_or_else(|error| panic!("{why}: healthy start: {error}"));
             let sends = &authority.sends[before..];
             assert_eq!(
@@ -586,73 +599,114 @@ fn sole_release_refusal_then_succession_of_the_live_row() {
 
 #[test]
 fn first_release_backend_disagreement_then_healthy_start() {
-    let (scratch, io, mut client, mut authority) = serving();
+    for transport_reported in [false, true] {
+        let (scratch, io, mut client, mut authority) = serving();
+        let request = client.prepare_release(&Tick(100), BOUND, None).unwrap();
+        client.dispatch(&request, &Tick(100)).unwrap();
+        assert_eq!(
+            (
+                authority.send(&request).status,
+                authority.row.unwrap().state
+            ),
+            (200, ReceiptState::Released),
+            "Release landed before the backend disagreement"
+        );
+        let held = releases(client.snapshot()).next().unwrap().clone();
+        let answer = reply(403, None, None, vec![]);
+        // The HTTP transport reports a judged disagreement as `Backend`.
+        let response = if transport_reported {
+            Err(IntentTransportError::Backend)
+        } else {
+            Ok(&answer)
+        };
+        let events = Capture::default();
+        let completion = tracing::subscriber::with_default(events.subscriber(), || {
+            client.complete(
+                &request,
+                response,
+                &Tick(101),
+                &mut SeededRng::new(1),
+                0,
+                None,
+            )
+        });
+        let kept = releases(client.snapshot()).next().unwrap().clone();
+        assert_eq!(
+            (
+                completion.err().map(|error| error.to_string()),
+                Pending {
+                    eligible: held.eligible,
+                    ..kept.clone()
+                },
+                kept.eligible > held.eligible,
+                events.contains("op.failed", "session", "refused"),
+                events.contains("op.failed", "unmount", "refused"),
+            ),
+            (
+                Some("intent refused: IntentBackendDisagreement".to_owned()),
+                held.clone(),
+                true,
+                true,
+                true
+            ),
+            "transport_reported={transport_reported}: first-dispatch backend disagreement preserves the unresolved Release and backs it off"
+        );
+        let succession = client.prepare_succession(&Tick(102));
+        assert!(
+            matches!(
+                &succession,
+                Err(CoordinationError::Refused("IntentOwnershipUnresolved"))
+            ),
+            "{succession:?}"
+        );
+        drop(client);
+        io.crash();
+
+        let mut client = start(&scratch, &io, 30);
+        let before = authority.sends.len();
+        start_like(&mut client, &mut authority, kept.eligible).unwrap();
+        let sends = &authority.sends[before..];
+        assert_eq!(
+            (client.snapshot().phase, sends.len(), sends.first()),
+            (Phase::OwnedStart, 2, Some(&held.body)),
+            "transport_reported={transport_reported}: the next start resends the exact Release"
+        );
+        assert!(matches!(
+            intent::decode_ownership(sends.last().unwrap())
+                .unwrap()
+                .mode,
+            OwnershipMode::Takeover {
+                state: ReceiptState::Released,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn unjudged_release_reply_keeps_the_retry_path() {
+    let (_scratch, _io, mut client, _authority) = serving();
     let request = client.prepare_release(&Tick(100), BOUND, None).unwrap();
     client.dispatch(&request, &Tick(100)).unwrap();
-    assert_eq!(
-        (
-            authority.send(&request).status,
-            authority.row.unwrap().state
-        ),
-        (200, ReceiptState::Released),
-        "Release landed before the backend disagreement"
-    );
     let held = releases(client.snapshot()).next().unwrap().clone();
-    let answer = reply(403, None, None, vec![]);
-    let events = Capture::default();
-    let completion = tracing::subscriber::with_default(events.subscriber(), || {
-        client.complete(
-            &request,
-            Ok(&answer),
-            &Tick(101),
-            &mut SeededRng::new(1),
-            0,
-            None,
-        )
-    });
+    let completion = client.complete(
+        &request,
+        Err(IntentTransportError::Unjudged),
+        &Tick(101),
+        &mut SeededRng::new(1),
+        0,
+        None,
+    );
+    let pending = releases(client.snapshot()).next().unwrap().clone();
     assert_eq!(
         (
-            completion.err().map(|error| error.to_string()),
-            releases(client.snapshot()).next(),
-            events.contains("op.failed", "session", "refused"),
-            events.contains("op.failed", "unmount", "refused"),
+            completion.map_err(|error| error.to_string()),
+            (pending.terminal, pending.answered, pending.attempts),
+            pending.eligible > held.eligible,
         ),
-        (
-            Some("intent refused: IntentBackendDisagreement".to_owned()),
-            Some(&held),
-            true,
-            true
-        ),
-        "first-dispatch backend disagreement preserves the unresolved Release"
+        (Ok(IntentCompletion::Unknown), (false, false, 1), true),
+        "a reply refused before judgment is retried like transport uncertainty"
     );
-    let succession = client.prepare_succession(&Tick(102));
-    assert!(
-        matches!(
-            &succession,
-            Err(CoordinationError::Refused("IntentOwnershipUnresolved"))
-        ),
-        "{succession:?}"
-    );
-    drop(client);
-    io.crash();
-
-    let mut client = start(&scratch, &io, 30);
-    let before = authority.sends.len();
-    start_like(&mut client, &mut authority, 110).unwrap();
-    let sends = &authority.sends[before..];
-    assert_eq!(
-        (client.snapshot().phase, sends.len(), sends.first()),
-        (Phase::OwnedStart, 2, Some(&held.body))
-    );
-    assert!(matches!(
-        intent::decode_ownership(sends.last().unwrap())
-            .unwrap()
-            .mode,
-        OwnershipMode::Takeover {
-            state: ReceiptState::Released,
-            ..
-        }
-    ));
 }
 
 #[test]

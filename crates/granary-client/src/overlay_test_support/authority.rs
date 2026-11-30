@@ -698,6 +698,9 @@ impl WritableAuthority for Authority {
         let mut state = self.state.lock().unwrap();
         state.calls[1] += 1;
         let rule = state.next_readback_rule.take().unwrap_or(self.rule);
+        if rule == "family_unjudged" {
+            return Err(IntentTransportError::Unjudged);
+        }
         Ok(match rule {
             "family_missing" => self.reply(404, Some("unknown-target"), None, vec![]),
             "family_volume" => self.reply(404, Some("unknown-volume"), None, vec![]),
