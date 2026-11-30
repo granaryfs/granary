@@ -98,19 +98,26 @@ class Exclusion(unittest.TestCase):
     def test_gate_and_ci_wiring(self):
         root = Path(__file__).resolve().parent.parent
         ci = (root / ".github/workflows/ci.yml").read_text()
-        self.assertTrue("run: ./scripts/check-overlay-faults.sh" in ci, "CI overlay lane missing")
-        self.assertTrue("  overlay-faults:" in ci, "CI overlay job missing")
         lines = [line.partition("#")[0].rstrip() for line in ci.splitlines()]
-        start = lines.index("  ci-green:")
-        end = next(
-            (index for index in range(start + 1, len(lines))
-             if lines[index].startswith("  ") and not lines[index].startswith("    ")),
-            len(lines),
-        )
-        _, needs_line = next(
-            line.split(":", 1) for line in lines[start + 1 : end] if line.startswith("    needs: [")
-        )
-        self.assertIn("overlay-faults", needs_line.strip().removeprefix("[").removesuffix("]").split(", "))
+
+        def job_block(job):
+            start = lines.index(f"  {job}:")
+            end = next(
+                (index for index in range(start + 1, len(lines))
+                 if lines[index].startswith("  ") and not lines[index].startswith("    ")),
+                len(lines),
+            )
+            return lines[start + 1 : end]
+
+        for part, job, custody in (("client", "overlay-faults", True), ("server", "overlay-faults-server", False)):
+            block = job_block(job)
+            self.assertEqual([line.strip() for line in block if "check-overlay-faults.sh" in line],
+                             [f"- run: ./scripts/check-overlay-faults.sh --part {part}"], job)
+            self.assertEqual(any("GRANARY_REQUIRE_DISCARD_CUSTODY: '1'" in line for line in block), custody, job)
+        _, needs_line = next(line.split(":", 1) for line in job_block("ci-green") if line.startswith("    needs: ["))
+        needs = needs_line.strip().removeprefix("[").removesuffix("]").split(", ")
+        self.assertIn("overlay-faults", needs)
+        self.assertIn("overlay-faults-server", needs)
         lane = (root / "scripts/check-overlay-faults.sh").read_text()
         for command in [
             "python3 scripts/check-overlay-fault-exclusion.py --self-test",
@@ -135,6 +142,7 @@ class Exclusion(unittest.TestCase):
             cargo.write_text("#!/usr/bin/env bash\n" + r'''set -eu
 prefix=overlay_discard::tests::linux::discard_refuses_
 echo "CARGO $*" >&2
+[ -z "${OVERLAY_TEST_LOG:-}" ] || echo "CARGO $*" >> "$OVERLAY_TEST_LOG"
 case "$*" in
   'nextest list '*--list-type' binaries-only --message-format json')
     echo '{"rust-binaries":{"granary-client":{"binary-path":"mock-client-tests"}}}'
@@ -172,7 +180,8 @@ case "$*" in
 esac
 ''')
             python = bin_dir / "python3"
-            python.write_text("#!/usr/bin/env bash\n" + r'''if [[ "$1" == -c ]]; then exec "$OVERLAY_TEST_PYTHON" "$@"; fi
+            python.write_text("#!/usr/bin/env bash\n" + r'''[ -z "${OVERLAY_TEST_LOG:-}" ] || echo "PYTHON $*" >> "$OVERLAY_TEST_LOG"
+if [[ "$1" == -c ]]; then exec "$OVERLAY_TEST_PYTHON" "$@"; fi
 echo "PYTHON $*"
 case "$*" in
   *--self-test) [ "$OVERLAY_TEST_CASE" != self-test-error ] || exit 29 ;;
@@ -191,6 +200,7 @@ esac
             sudo = bin_dir / "sudo"
             sudo.write_text("#!/usr/bin/env bash\n" + r'''set -eu
 prefix=overlay_discard::tests::linux::discard_refuses_
+[ -z "${OVERLAY_TEST_LOG:-}" ] || echo "SUDO $*" >> "$OVERLAY_TEST_LOG"
 [[ "$*" == "--non-interactive unshare --mount --propagation private -- mock-client-tests --ignored --exact --format pretty ${prefix}foreign_owner ${prefix}mount_crossing" ]] || exit 32
 if [ "$OVERLAY_TEST_CASE" = runner-error-privileged ]; then
   echo "privileged runner failed"
@@ -219,15 +229,21 @@ esac
                 ("runner-error-privileged", 33), ("missing-ignored", 1), ("extra-ignored", 1),
                 ("ignored-result-privileged", 1), ("wrong-name-privileged", 1), ("duplicate-result-privileged", 1),
             ]
-            for case, expected in cases:
+
+            def run(case, *args, log=None):
                 env = os.environ.copy()
                 env.update(
                     PATH=str(bin_dir) + os.pathsep + env["PATH"],
                     OVERLAY_TEST_CASE=case,
                     OVERLAY_TEST_PYTHON=sys.executable,
                     GRANARY_REQUIRE_DISCARD_CUSTODY="1" if case.endswith("-privileged") else "0",
+                    OVERLAY_TEST_LOG=str(log) if log else "",
                 )
-                result = subprocess.run(["bash", str(root / "scripts/check-overlay-faults.sh")], env=env, capture_output=True, text=True, check=False)
+                return subprocess.run(["bash", str(root / "scripts/check-overlay-faults.sh"), *args],
+                                      env=env, capture_output=True, text=True, check=False)
+
+            for case, expected in cases:
+                result = run(case)
                 with self.subTest(case=case):
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                     banner = "OVERLAY-FAULT PASS: armed matrices, shipping symbols and release wall"
@@ -249,6 +265,47 @@ esac
                         self.assertIn("privileged runner failed", result.stderr)
                     if case in {"ignored-result-privileged", "wrong-name-privileged", "duplicate-result-privileged"}:
                         self.assertIn("privileged discard test did not pass overlay_discard::tests::linux::discard_refuses_mount_crossing", result.stderr)
+
+            # CI runs the lane as two parallel parts. Each part passes alone and
+            # runs only its own commands; together they run the full lane's.
+            # The stubs log every call out of band, including calls whose
+            # output the lane captures (the armed reader, the release wall).
+            def logged(name, case, *args):
+                log = bin_dir / f"{name}.log"
+                log.write_text("")
+                return run(case, *args, log=log), log.read_text().splitlines()
+
+            full, full_calls = logged("full", "valid-privileged")
+            (client, client_calls), (server, server_calls) = (
+                logged("client", "valid-privileged", "--part", "client"), logged("server", "valid", "--part", "server"))
+            self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+            for label, result, banner in (("client", client, "OVERLAY-FAULT PASS: client part"),
+                                          ("server", server, "OVERLAY-FAULT PASS: server part")):
+                with self.subTest(part=label):
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(banner, result.stdout)
+                    self.assertNotIn("OVERLAY-FAULT PASS: armed matrices", result.stdout)
+            self.assertEqual(sorted(client_calls + server_calls), sorted(full_calls))
+            for call in ("SUDO --non-interactive unshare", "PYTHON scripts/check-overlay-fault-exclusion.py target/debug/libgranary_client.rlib",
+                         "CARGO build --release --locked -p granary-client --features overlay-fault-tests"):
+                self.assertEqual(sum(line.startswith(call) for line in full_calls), 1, call)
+            self.assertTrue(any(line.startswith("SUDO ") for line in client_calls), client_calls)
+            self.assertTrue(any(line.startswith("PYTHON scripts/check-overlay-fault-exclusion.py target/debug/") for line in server_calls), server_calls)
+            self.assertIn("CARGO nextest run --profile ci --locked -p granary-client --features overlay-fault-tests", client.stderr)
+            self.assertNotIn("CARGO nextest run --profile ci --locked -p granary-client", server.stderr)
+            self.assertIn("CARGO build --release --locked -p granary-client --lib", server.stderr)
+            self.assertNotIn("CARGO build --release", client.stderr)
+            for case, args, expected in (("test-error", ("--part", "client"), 28), ("test-error", ("--part", "server"), 28),
+                                         ("wall-success", ("--part", "server"), 1), ("wrong-armed", ("--part", "server"), 1),
+                                         ("missing-matrix", ("--part", "client"), 1), ("self-test-error", ("--part", "client"), 29)):
+                with self.subTest(case=case, args=args):
+                    result = run(case, *args)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertNotIn("part (", result.stdout)
+            for args in (("--part",), ("--part", "both"), ("--part", "client", "extra"), ("client",)):
+                with self.subTest(args=args):
+                    result, calls = logged("usage", "valid", *args)
+                    self.assertEqual((result.returncode, "usage:" in result.stderr, calls), (2, True, []), result.stdout + result.stderr)
 
     def test_self_test_dispatch_propagates_child_status(self):
         with patch.object(sys, "argv", [guard.__file__, "--self-test"]), patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 37)) as child:

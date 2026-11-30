@@ -25,7 +25,7 @@ MARKER_BYTES = b"docs-only fast path: see scripts/ci-changes.py\n"
 SKIPPABLE = (
     "lint", "test (ubuntu-24.04)", "test-macos (1)", "test-macos (2)", "test-macos (3)",
     "candidate-identity / verify",
-    "purity", "gates", "breakage", "crash-points", "publish-restart", "overlay-faults", "fuse",
+    "purity", "gates", "breakage", "crash-points", "publish-restart", "overlay-faults", "overlay-faults-server", "fuse",
 )
 GIT_ENV = {
     "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": "/dev/null",
@@ -206,7 +206,10 @@ def diff_entries(base, target, cwd=None):
 
 def classify(base, target, cwd=None):
     entries = diff_entries(base, target, cwd)
-    if not entries:
+    # Only Markdown can take the fast path, so anything else is full CI before
+    # the base inputs are read: a change that adds a CI worker leaves the base
+    # workflow without the worker this file now declares.
+    if not entries or not all(entry[-1].endswith(b".md") for entry in entries):
         return "full"
     inputs = tree_inputs(base, cwd)
     return "fast" if all(eligible(entry, base, cwd, inputs) for entry in entries) else "full"
@@ -246,6 +249,10 @@ def aggregate(needs):
     expected = "skipped" if mode == "fast" else "success"
     if any(needs[name].get("result") != expected for name in ids):
         raise ValueError(f"every worker must be {expected} under {mode}")
+
+
+def fixture_workflow(workers):
+    return b"jobs:\n" + b"".join(b"  " + name.encode() + b":\n    steps:\n      - run: true\n" for name in workers)
 
 
 def self_test():
@@ -304,6 +311,14 @@ def self_test():
                      lambda r, b: put(r, "notes/x.md", b"changed\n")))
     for extension in ("py", "json", "sh", "MD"):
         rows.append((extension, "full", lambda r, b, e=extension: put(r, "notes/new." + e)))
+    def full_workflow(r, b):
+        put(r, ".github/workflows/ci.yml", fixture_workflow(worker_ids()))
+    short_base = {"worker added to the workflow", "worker and docs over a base missing a worker",
+                  "docs edit over a base missing a worker"}
+    rows.append(("worker added to the workflow", "full", full_workflow))
+    rows.append(("worker and docs over a base missing a worker", "full",
+                 lambda r, b: (full_workflow(r, b), put(r, "notes/x.md", b"changed\n"))))
+    rows.append(("docs edit over a base missing a worker", None, lambda r, b: put(r, "notes/x.md", b"changed\n")))
     odd_paths = ("notes/line\nbreak.md", "notes/tab\there.md", "notes/bad\udcff.md")
     index_only = {"submodule", *(repr(path) for path in odd_paths)}
     for path in odd_paths:
@@ -317,8 +332,8 @@ def self_test():
             put(root, "notes/x.md")
             put(root, "outside.md")
             if label != "missing CI workflow":
-                put(root, ".github/workflows/ci.yml", b"jobs:\n" + b"".join(
-                    b"  " + name.encode() + b":\n    steps:\n      - run: true\n" for name in worker_ids()))
+                put(root, ".github/workflows/ci.yml",
+                    fixture_workflow(worker_ids()[:-1] if label in short_base else worker_ids()))
             if label in readers:
                 put(root, "Cargo.toml", b"[package]\n")
                 if readers[label] is None:

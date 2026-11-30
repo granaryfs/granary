@@ -364,8 +364,9 @@ jobs:
         run: df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
   purity:
     runs-on: ubuntu-24.04
-    # 10-14 min on main (2026-11-14), mostly check-mount-write-path's self-test,
-    # whose cases grow with the refusal catalogue; 15 cancelled loaded runners.
+    # 15.6 min on main (2026-11-28), 14.8 of them check-mount-write-path's
+    # self-test (172 cases), which now runs as four parallel shards. The
+    # cases grow with the refusal catalogue; 15 cancelled loaded runners.
     timeout-minutes: 25
     permissions: { contents: read }
     steps:
@@ -761,11 +762,12 @@ jobs:
         if: always()
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   overlay-faults:
-    # Armed matrix tests, normal artifact exclusion and the feature-on release wall.
+    # The overlay lane's client part: client lints, armed matrices, Linux
+    # discard rows and the client suite. overlay-faults-server runs the rest
+    # in parallel; scripts/check-overlay-faults.sh with no argument runs both.
     runs-on: ubuntu-24.04
-    # 23.4 min measured maximum before the simulator's engine suite joined,
-    # whose three largest rows run serially (about 8 min, sync-large-fixtures).
-    timeout-minutes: 45
+    # The whole lane took 17.2 min on main (2026-11-28); this part about 9.
+    timeout-minutes: 35
     permissions: { contents: read }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -793,9 +795,49 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with: { tool: cargo-nextest@0.9.143 }
-      - run: ./scripts/check-overlay-faults.sh
+      - run: ./scripts/check-overlay-faults.sh --part client
         env:
           GRANARY_REQUIRE_DISCARD_CUSTODY: '1'
+          # A full slot has 4 vCPU and 16 GiB (the script defaults to one job
+          # for shared local machines). In an 8 GiB container the
+          # granary-client test build was killed above two jobs.
+          GRANARY_OVERLAY_JOBS: '2'
+  overlay-faults-server:
+    # The overlay lane's server part: server and simulator lints and suites,
+    # normal artifact exclusion and the feature-on release wall. The
+    # simulator's three largest engine rows run serially (about 5 min).
+    runs-on: ubuntu-24.04
+    # The whole lane took 17.2 min on main (2026-11-28); this part about 9.
+    timeout-minutes: 35
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: check runner workspace permissions
+        run: |
+          set -euo pipefail
+          dir="$GITHUB_WORKSPACE"
+          while :; do
+            case "$(uname -s)" in
+              Darwin) mode=$(stat -f '%Op' "$dir") ;;
+              Linux) mode=$(stat -c '%a' "$dir") ;;
+              *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
+            esac
+            if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
+            [ "$dir" != / ] || break
+            dir=${dir%/*}
+            dir=${dir:-/}
+          done
+      # cache-bin: false is load-bearing on a persistent self-hosted runner
+      # (the `breakage` job's comment says why).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with: { tool: cargo-nextest@0.9.143 }
+      - run: ./scripts/check-overlay-faults.sh --part server
+        env:
           # A full slot has 4 vCPU and 16 GiB (the script defaults to one job
           # for shared local machines). In an 8 GiB container the
           # granary-client test build was killed above two jobs.
@@ -1770,7 +1812,7 @@ jobs:
     permissions: {}
     uses: ./.github/workflows/public-ci-candidate.yml
   ci-green:                       # Required fan-in: failures and skipped workers refuse.
-    needs: [lint, test, test-macos, candidate-identity, purity, gates, breakage, crash-points, publish-restart, overlay-faults, fuse, changes]
+    needs: [lint, test, test-macos, candidate-identity, purity, gates, breakage, crash-points, publish-restart, overlay-faults, overlay-faults-server, fuse, changes]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
