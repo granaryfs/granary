@@ -199,6 +199,8 @@ pub(crate) enum RangeFault {
     Corrupt,
     /// As a refused answer, as a store or proxy answering another extent.
     Refused,
+    /// As a body whose framing the transport refused.
+    Framing,
 }
 #[derive(Default)]
 pub(crate) struct RangeReadPause {
@@ -426,6 +428,12 @@ impl BinStore for Authority {
                 return Err(RootStoreError::Unavailable {
                     operation: "GET bin",
                     status: 503,
+                });
+            }
+            if matches!(fault, Some(RangeFault::Framing)) {
+                return Err(RootStoreError::RefusedResponse {
+                    reason: "a second trailer frame".to_owned(),
+                    kind: granary_core::rootstore::RefusalKind::Framing,
                 });
             }
             if matches!(fault, Some(RangeFault::Refused)) {
