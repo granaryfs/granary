@@ -11,7 +11,7 @@ mod carry_forward;
 pub(super) mod finish;
 mod refresh;
 mod shutdown;
-mod view_install;
+pub(super) mod view_install;
 use super::*;
 use crate::{PublicationOutcome, RecoveryDelay, RecoveryIntent};
 use granary_core::{
