@@ -1707,6 +1707,13 @@ pub(crate) async fn bin_extent(
 
 /// The authority's head moves on a path the commit does not touch.
 pub(crate) async fn foreign_head(fixture: &Fixture) {
+    let root = foreign_root(fixture).await;
+    fixture.remote.published.lock().unwrap().insert(2, root);
+}
+
+/// A root over the current head with the tree [`foreign_head`] publishes,
+/// without publishing it.
+pub(crate) async fn foreign_root(fixture: &Fixture) -> Vec<u8> {
     let tree = manifest::build_dir(&[manifest::DirEntry {
         name: manifest::Name::new(b"remote".to_vec()).unwrap(),
         kind: manifest::EntryKind::File {
@@ -1735,12 +1742,7 @@ pub(crate) async fn foreign_head(fixture: &Fixture) {
     )
     .await
     .unwrap();
-    fixture
-        .remote
-        .published
-        .lock()
-        .unwrap()
-        .insert(2, head.root_bytes);
+    head.root_bytes
 }
 
 use granary_core::rootstore::{HintRead, HintToken, RootStore, filter_above};
@@ -1782,7 +1784,6 @@ pub(crate) enum PublishPlan {
     StaleForeign,
     StaleForeignUnreadable,
     StaleRoot(Vec<u8>),
-    StaleCurrent,
     EpochMismatch,
 }
 
@@ -1837,20 +1838,6 @@ impl AuthorityTransport for Remote {
                     candidate_id: request.candidate().id(),
                 },
             ),
-            PublishPlan::StaleCurrent => {
-                let head = self
-                    .published
-                    .lock()
-                    .unwrap()
-                    .last_key_value()
-                    .map(|(seq, bytes)| (*seq, GrainId::of(bytes)))
-                    .unwrap();
-                (
-                    409,
-                    Some("stale-base"),
-                    PublishAnswer::StaleBase(Head::new(Some(head))),
-                )
-            }
             PublishPlan::StaleRoot(bytes) => {
                 let doc = granary_core::root::decode_root(&bytes).unwrap();
                 self.published

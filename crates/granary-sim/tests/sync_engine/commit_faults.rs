@@ -9,7 +9,7 @@ use super::*;
 use granary_client::{CoordinationError, PublicationOutcome, RecoveryIntent};
 use granary_sim::secure_random::SeededSecureRandom;
 use std::sync::{Arc, Mutex};
-use support::{Delay, PublishPlan, foreign_head};
+use support::{Delay, PublishPlan, foreign_head, foreign_root};
 
 const LATER: &[u8] = b"after the boundary";
 
@@ -332,12 +332,15 @@ fn first_attempt(
             let later = fixture.create("later", LATER);
             if phase.ends_with("rebase") {
                 foreign_head(fixture).await;
+                // The stale answer lands a next head on the same tree, one the
+                // candidate rebased onto the first head does not extend.
+                let next = foreign_root(fixture).await;
                 fixture
                     .remote
                     .publication_plan
                     .lock()
                     .unwrap()
-                    .extend([PublishPlan::StaleCurrent, PublishPlan::Land]);
+                    .extend([PublishPlan::StaleRoot(next), PublishPlan::Land]);
             }
             let error = fixture
                 .engine

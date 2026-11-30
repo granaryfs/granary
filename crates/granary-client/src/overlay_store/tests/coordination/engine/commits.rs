@@ -2569,12 +2569,6 @@ async fn first_commit_fault(fixture: &Fixture, phase: &str) -> Option<Coordinati
     };
     if phase.ends_with("rebase") {
         rebase::foreign_head(fixture, "remote").await;
-        fixture
-            .remote
-            .publication_plan
-            .lock()
-            .unwrap()
-            .extend([PublishPlan::StaleCurrent, PublishPlan::Land]);
     }
     Box::pin(fixture.engine.drive_commit(
         &lane,

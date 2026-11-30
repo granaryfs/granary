@@ -95,6 +95,15 @@ impl Head {
             next_seq: next_seq(root.map(|(seq, _)| seq)),
         }
     }
+
+    /// Whether a candidate at `seq` naming `parent` extends this head: its
+    /// seq is the next seq, and its parent is the head's stored id (no
+    /// parent over an empty chain). A [`PublishAnswer::StaleBase`] names a
+    /// head its candidate does not extend.
+    #[must_use]
+    pub fn extended_by(&self, seq: u64, parent: Option<GrainId>) -> bool {
+        self.next_seq == Some(seq) && parent == self.root.map(|(_, id)| id)
+    }
 }
 
 /// The candidate to which an operation is bound.

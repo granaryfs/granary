@@ -114,13 +114,16 @@ async fn stage_landing(case: &str, restart: bool) {
     )
     .await
     .unwrap();
-    if !ordinary {
+    // Across a restart the head is published before the crash, so recovery
+    // rebases onto it before dispatch.
+    let mut prepared = Some(prepared.root_bytes);
+    if !ordinary && restart {
         fixture
             .remote
             .published
             .lock()
             .unwrap()
-            .insert(2, prepared.root_bytes);
+            .insert(2, prepared.take().unwrap());
     }
     if suffix {
         fixture
@@ -188,7 +191,13 @@ async fn stage_landing(case: &str, restart: bool) {
         (1, u32::from(suffix)),
         "{case}: pre/post-boundary extents"
     );
-    if !ordinary {
+    if let Some(head) = prepared.filter(|_| !ordinary) {
+        // Without a restart the head lands as the first candidate is sent,
+        // so the stale answer names a head that candidate does not extend.
+        let published = fixture.remote.published.clone();
+        *fixture.remote.publication_observer.lock().unwrap() = Some(Box::new(move || {
+            published.lock().unwrap().insert(2, head);
+        }));
         fixture
             .remote
             .publication_plan

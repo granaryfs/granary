@@ -585,7 +585,6 @@ fn fsync_waits_for_inflight_commit() {
                     PublishPlan::StaleForeign => PublishPlan::StaleForeign,
                     PublishPlan::StaleForeignUnreadable => PublishPlan::StaleForeignUnreadable,
                     PublishPlan::StaleRoot(root) => PublishPlan::StaleRoot(root.clone()),
-                    PublishPlan::StaleCurrent => PublishPlan::StaleCurrent,
                     PublishPlan::EpochMismatch => PublishPlan::EpochMismatch,
                 }));
             let waiter = fixture
