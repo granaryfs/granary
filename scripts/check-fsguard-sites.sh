@@ -860,7 +860,10 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # The residual-deadline test authority licenses one test-only wall-clock read:
 # it records when a stalled read first blocks while the fixture's Tokio clock
 # is paused. Thus 233 + 1 = 234.
-EXPECTED_LICENSED_SITES=234
+# The regular-file unmerged custody row licenses replacing its fixture's
+# unmerged/ directory with a file and reading that file back unchanged.
+# Thus 234 + 1 = 235.
+EXPECTED_LICENSED_SITES=235
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's
 # checked directory creation, lock open and inode-owned cleanup. The recovery

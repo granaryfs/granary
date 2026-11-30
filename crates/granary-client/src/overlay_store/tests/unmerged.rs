@@ -815,6 +815,33 @@ fn unmerged_symlink_custody_latches_corrupt() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-owned regular file at the unmerged directory path exercises the production custody refusal"
+)]
+fn unmerged_regular_file_custody_leaves_file_untouched() {
+    let (_scratch, mut disk, area, _) = disk_custody_fixture();
+    let unmerged = area.join("unmerged");
+    std::fs::remove_dir_all(&unmerged).unwrap();
+    std::fs::write(&unmerged, b"foreign").unwrap();
+    let mut retained = Fixture::new().overlay.bundle_projection();
+    let error = super::super::unmerged::inventory(&mut disk, &area, 1_048_576).unwrap_err();
+    error.invalidate_bundle(&mut retained);
+    assert_eq!(
+        (
+            error.to_string(),
+            retained,
+            std::fs::read(&unmerged).unwrap()
+        ),
+        (
+            "overlay refused: unmerged custody".to_owned(),
+            Err(BundleRefusal::Corrupt),
+            b"foreign".to_vec(),
+        )
+    );
+}
+
+#[test]
 fn unmerged_disk_deadline_and_header_skip_rows() {
     let (_scratch, mut disk, area, journal) = disk_export_fixture();
     let raw = disk.unmerged_inventory(&area, 1_048_576).unwrap();
