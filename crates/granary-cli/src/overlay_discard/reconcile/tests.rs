@@ -105,3 +105,36 @@ fn reconcile_row_output_probe() {
         assert_eq!(output, row.as_bytes());
     }
 }
+
+#[test]
+fn reconcile_output_failures_refuse_for_durability() {
+    let row = format!(
+        "overlay-reconcile-v1\t{}\tvol\t{}\t{}\t{}\tnot-landed\t-\t-\t-\n",
+        "11".repeat(32),
+        "22".repeat(16),
+        "33".repeat(32),
+        "44".repeat(16),
+    );
+    let mut write_error = crate::tests::InventoryWriter {
+        fail_after: Some(0),
+        ..crate::tests::InventoryWriter::default()
+    };
+    let mut flush_error = crate::tests::InventoryWriter {
+        maximum: row.len(),
+        fail_flush: true,
+        ..crate::tests::InventoryWriter::default()
+    };
+    for (out, bytes, flushes) in [
+        (&mut write_error, &b""[..], 0),
+        (&mut flush_error, row.as_bytes(), 1),
+    ] {
+        assert_eq!(
+            write_rows([(&row, None)], out, &std::io::stderr),
+            Err((
+                OverlayRefusal::Durability,
+                "OverlayDiscardDurability: output failed; retry with the same tuple".into()
+            ))
+        );
+        assert_eq!((out.bytes.as_slice(), out.flushes), (bytes, flushes));
+    }
+}

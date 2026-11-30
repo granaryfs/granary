@@ -315,6 +315,45 @@ impl Drop for ScratchDir {
     }
 }
 
+/// Test-only stdout: each write accepts at most `maximum` bytes (at least
+/// one), a write fails once `fail_after` bytes have landed, and `flush`
+/// fails when `fail_flush` is set.
+// `pub(crate)` for `crate::recover::tests` and
+// `crate::overlay_discard::reconcile::tests`.
+#[derive(Default)]
+pub(crate) struct InventoryWriter {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) maximum: usize,
+    pub(crate) fail_after: Option<usize>,
+    pub(crate) fail_flush: bool,
+    pub(crate) writes: usize,
+    pub(crate) flushes: usize,
+}
+
+impl std::io::Write for InventoryWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.writes += 1;
+        if self
+            .fail_after
+            .is_some_and(|limit| self.bytes.len() >= limit)
+        {
+            return Err(std::io::Error::other("write refused"));
+        }
+        let allowed = self.maximum.max(1).min(bytes.len());
+        self.bytes.extend_from_slice(&bytes[..allowed]);
+        Ok(allowed)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushes += 1;
+        if self.fail_flush {
+            Err(std::io::Error::other("flush refused"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn within_deadline<T: Send + 'static>(
     what: &str,
     f: impl FnOnce() -> T + Send + 'static,

@@ -8,6 +8,7 @@
 )]
 
 use super::*;
+use crate::tests::InventoryWriter;
 use std::os::unix::fs::PermissionsExt as _;
 
 fn invoke_for_test(result: Result<RecoveryOutcome, String>) -> ExitCode {
@@ -280,40 +281,6 @@ fn b5_conflict_error_writes_the_exact_inventory_with_the_selected_path_policy() 
             ExitCode::FAILURE
         );
         assert!(stdout.is_empty());
-    }
-}
-
-#[derive(Default)]
-struct InventoryWriter {
-    bytes: Vec<u8>,
-    maximum: usize,
-    fail_after: Option<usize>,
-    fail_flush: bool,
-    writes: usize,
-    flushes: usize,
-}
-
-impl std::io::Write for InventoryWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.writes += 1;
-        if self
-            .fail_after
-            .is_some_and(|limit| self.bytes.len() >= limit)
-        {
-            return Err(std::io::Error::other("write refused"));
-        }
-        let allowed = self.maximum.max(1).min(bytes.len());
-        self.bytes.extend_from_slice(&bytes[..allowed]);
-        Ok(allowed)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.flushes += 1;
-        if self.fail_flush {
-            Err(std::io::Error::other("flush refused"))
-        } else {
-            Ok(())
-        }
     }
 }
 
