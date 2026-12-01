@@ -281,9 +281,12 @@ fn merge_name<'a>(
 
 /// Preserve deletions evidenced after a selected root's preparation. A path
 /// absent from head whose entire selected subtree matches a newer ancestor
-/// was carried before it was deleted. Other selected changes still rebase
-/// against their own parent; writer identity supplies no evidence.
+/// was carried before it was deleted. A path equal to base stays as an
+/// unchanged path for the merge to resolve, so pruning cannot turn it into a
+/// local deletion. Other selected changes still rebase against their own
+/// parent; writer identity supplies no evidence.
 pub(crate) fn preserve_recovered_deletions(
+    base: GrainId,
     local: &[OverlayEntry],
     head: GrainId,
     ancestors: &[GrainId],
@@ -291,12 +294,17 @@ pub(crate) fn preserve_recovered_deletions(
 ) -> Result<Vec<OverlayEntry>, RebaseError> {
     let mut local = local_entries(local)?;
     let mut nodes = ManifestNodes::default();
+    let base = nodes.entries(base, content)?;
     let head = nodes.entries(head, content)?;
     for ancestor in ancestors {
         let ancestor = nodes.entries(*ancestor, content)?;
-        let changed = changes(&ancestor, &local);
+        // An ancestor-only path cannot keep its parent: head omits the parent
+        // and so the path, and the merge leaves it deleted either way.
+        let mut changed = changes(&ancestor, &local);
+        changed.retain(|path| local.contains_key(path));
         local.retain(|path, entry| {
             head.contains_key(path)
+                || same(Some(entry), base.get(path))
                 || !same(Some(entry), ancestor.get(path))
                 || descendants(&changed, path).next().is_some()
         });
