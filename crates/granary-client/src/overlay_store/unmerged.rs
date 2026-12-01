@@ -302,6 +302,9 @@ pub(super) fn disk_inventory(
                 entries: Vec::new(),
             });
         }
+        Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => {
+            return Err(io::Error::other("unmerged directory custody refused"));
+        }
         Err(error) => return Err(error),
     };
     let listed = check_directory(&unmerged, &unmerged_path, euid)?;
