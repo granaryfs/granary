@@ -154,6 +154,10 @@ pub(crate) fn check_answer(
             candidate_id,
         } => PublishResponse::Open(decision(position, candidate_id)?),
         PublishAnswer::StaleBase(head) => {
+            // Kind 5 reports a head the candidate does not extend.
+            if head.extended_by(request.candidate.seq, request.candidate.parent) {
+                return Err("stale head extended by the candidate");
+            }
             PublishResponse::Conflict(CheckedConflict::StaleBase(head))
         }
         PublishAnswer::OperationBound(bound) => {
@@ -170,6 +174,10 @@ pub(crate) fn check_answer(
                 .iter()
                 .find(|c| c.id == id)
                 .ok_or("binding not owned")?;
+            // Kind 6 binds the operation to another candidate.
+            if owned.id == request.candidate.id {
+                return Err("binding names the submitted candidate");
+            }
             if let Bound::Landed(receipt) = bound
                 && receipt.root_seq != owned.seq
             {

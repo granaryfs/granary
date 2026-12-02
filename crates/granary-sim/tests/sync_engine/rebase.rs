@@ -8,7 +8,7 @@ use granary_core::{
     manifest::{self, EntryKind, FileGrains},
 };
 use granary_sim::secure_random::SeededSecureRandom;
-use support::{Delay, PublishPlan, at, foreign_head};
+use support::{Delay, PublishPlan, at, foreign_root};
 
 #[test]
 #[expect(
@@ -22,8 +22,10 @@ fn stage_appended_before_and_after_rebased_replace_landed_replays_against_landed
         let (done, _) = fixture.runtime.run(seed, 100_000, async {
             let lane = fixture.engine.construct_commit(SyncOptions::default(),
                 &mut SeededSecureRandom::for_incarnation(44, 0)).await.unwrap();
-            foreign_head(&fixture).await;
-            fixture.remote.publication_plan.lock().unwrap().extend([PublishPlan::StaleCurrent, PublishPlan::Land]);
+            // The head lands as the candidate is sent, so the stale answer
+            // names a head that candidate does not extend.
+            let head = foreign_root(&fixture).await;
+            fixture.remote.publication_plan.lock().unwrap().extend([PublishPlan::StaleRoot(head), PublishPlan::Land]);
             fixture.store.lock().unwrap().overlay_transaction(|t| t.write(stage, 0, b"suffix").map(|_| ())).unwrap();
             // A suffix creation occupies the next local inode before the remote
             // entry is installed, so allocating that entry early would collide.
@@ -89,13 +91,15 @@ fn two_writers_disjoint_paths_rebase_and_land_across_seeds() {
                     )
                     .await
                     .unwrap();
-                foreign_head(&fixture).await;
+                // The head lands as the candidate is sent, so the stale
+                // answer names a head that candidate does not extend.
+                let head = foreign_root(&fixture).await;
                 fixture
                     .remote
                     .publication_plan
                     .lock()
                     .unwrap()
-                    .extend([PublishPlan::StaleCurrent, PublishPlan::Land]);
+                    .extend([PublishPlan::StaleRoot(head), PublishPlan::Land]);
                 let result = fixture
                     .engine
                     .drive_commit(

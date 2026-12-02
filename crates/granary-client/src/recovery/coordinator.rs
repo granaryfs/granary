@@ -641,6 +641,21 @@ struct DeferredAnswer {
     claimed: (u64, GrainId),
 }
 
+/// A retained deferred answer that cannot be replayed, and whether recording
+/// it credited the candidate's `proved_no_write`.
+struct DeferredRefusal {
+    error: RecoveryError,
+    wrote_nothing: bool,
+}
+impl From<RecoveryError> for DeferredRefusal {
+    fn from(error: RecoveryError) -> Self {
+        Self {
+            error,
+            wrote_nothing: false,
+        }
+    }
+}
+
 /// Decides whether a read error is integrity for both deferred paths.
 pub(super) fn classify_deferred_read(failure: &RootStoreError) -> Option<&'static str> {
     matches!(
@@ -653,7 +668,7 @@ pub(super) fn classify_deferred_read(failure: &RootStoreError) -> Option<&'stati
     .then_some("untrusted probe head")
 }
 
-fn deferred_occupancy(record: &Submission) -> Result<Option<DeferredAnswer>, RecoveryError> {
+fn deferred_occupancy(record: &Submission) -> Result<Option<DeferredAnswer>, DeferredRefusal> {
     if !deferred_answer_pending(record) {
         return Ok(None);
     }
@@ -674,10 +689,16 @@ fn deferred_occupancy(record: &Submission) -> Result<Option<DeferredAnswer>, Rec
         .map_err(|_| RecoveryError::Invalid("checked answer decoding"))?;
     let (status, token) = answer_tuple(answer);
     if response.status != status || response.token != token.unwrap_or("").as_bytes() {
-        return Err(RecoveryError::Invalid("checked answer identification"));
+        return Err(RecoveryError::Invalid("checked answer identification").into());
     }
-    let answer = check_answer(&request(record, active)?, answer)
-        .map_err(|_| RecoveryError::Invalid("checked answer identification"))?;
+    // A retained answer an older client accepted fails closed with the rule
+    // it now breaks. Recording it credited no-write exactly when it was a
+    // conflict: the 409 answers, each of which `request_wrote_nothing` counts.
+    let answer =
+        check_answer(&request(record, active)?, answer).map_err(|reason| DeferredRefusal {
+            error: RecoveryError::Invalid(reason),
+            wrote_nothing: answer_tuple(answer).0 == 409,
+        })?;
     match answer {
         PublishResponse::Lost(lost) => Ok(Some(DeferredAnswer {
             number: active.number,
@@ -698,10 +719,10 @@ fn deferred_occupancy(record: &Submission) -> Result<Option<DeferredAnswer>, Rec
 async fn end_deferred_invalid<J: PublicationJournal>(
     journal: &mut J,
     record: &mut Submission,
-    answer: Option<PublishResponse>,
+    wrote_nothing: bool,
     error: RecoveryError,
 ) -> Result<BarrierOutcome, RecoveryError> {
-    if answer.is_some_and(|answer| answer.request_wrote_nothing()) {
+    if wrote_nothing {
         let response = record
             .last_response
             .as_ref()
@@ -752,12 +773,15 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
                 return end_deferred_invalid(
                     journal,
                     record,
-                    None,
+                    false,
                     RecoveryError::Invalid("checked answer classification"),
                 )
                 .await;
             }
-            Err(error) => return end_deferred_invalid(journal, record, None, error).await,
+            Err(refusal) => {
+                return end_deferred_invalid(journal, record, refusal.wrote_nothing, refusal.error)
+                    .await;
+            }
         }
     } else {
         None
@@ -798,7 +822,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
                 return end_deferred_invalid(
                     journal,
                     record,
-                    deferred.map(|answer| answer.answer),
+                    deferred.is_some_and(|answer| answer.answer.request_wrote_nothing()),
                     RecoveryError::RemoteIntegrity("untrusted probe head"),
                 )
                 .await;
@@ -810,7 +834,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
                 return end_deferred_invalid(
                     journal,
                     record,
-                    deferred.map(|answer| answer.answer),
+                    deferred.is_some_and(|answer| answer.answer.request_wrote_nothing()),
                     RecoveryError::RemoteIntegrity(diagnostic),
                 )
                 .await;
@@ -885,7 +909,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
                     return end_deferred_invalid(
                         journal,
                         record,
-                        deferred.map(|answer| answer.answer),
+                        deferred.is_some_and(|answer| answer.answer.request_wrote_nothing()),
                         error,
                     )
                     .await;
@@ -902,7 +926,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
                     return end_deferred_invalid(
                         journal,
                         record,
-                        deferred.map(|answer| answer.answer),
+                        deferred.is_some_and(|answer| answer.answer.request_wrote_nothing()),
                         RecoveryError::RemoteIntegrity(diagnostic),
                     )
                     .await;
@@ -935,7 +959,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
         return end_deferred_invalid(
             journal,
             record,
-            Some(answer.answer),
+            answer.answer.request_wrote_nothing(),
             RecoveryError::RemoteIntegrity("stored landing mismatch"),
         )
         .await;
@@ -982,7 +1006,13 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
             retry.as_ref(),
             &AnswerOccupancy::Verified(Box::new(verified)),
         ) {
-            return end_deferred_invalid(journal, record, Some(deferred.answer), error).await;
+            return end_deferred_invalid(
+                journal,
+                record,
+                deferred.answer.request_wrote_nothing(),
+                error,
+            )
+            .await;
         }
         *record = next;
     } else {

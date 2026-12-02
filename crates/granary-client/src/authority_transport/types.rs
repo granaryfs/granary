@@ -34,6 +34,7 @@ pub struct OwnedCandidate {
     pub(super) bytes: Arc<[u8]>,
     pub(super) id: GrainId,
     pub(super) seq: u64,
+    pub(super) parent: Option<GrainId>,
 }
 impl OwnedCandidate {
     /// Decode bounded candidate bytes without re-encoding or checking signatures.
@@ -68,6 +69,7 @@ impl OwnedCandidate {
             bytes,
             id,
             seq: doc.seq,
+            parent: doc.parent,
         })
     }
     /// Exact bytes whose digest identifies this candidate.

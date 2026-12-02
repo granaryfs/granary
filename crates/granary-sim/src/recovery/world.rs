@@ -578,10 +578,9 @@ fn engine(w: &mut World, r: &PublishRequest) -> PublishAnswer {
     }
     let head = head(w, r.volume());
     let doc = root::decode_root(r.candidate().bytes());
-    let extends = doc.as_ref().is_ok_and(|doc| match head.root {
-        Some((seq, id)) => seq.checked_add(1) == Some(doc.seq) && doc.parent == Some(id),
-        None => doc.seq == 1 && doc.parent.is_none(),
-    });
+    let extends = doc
+        .as_ref()
+        .is_ok_and(|doc| head.extended_by(doc.seq, doc.parent));
     if !extends {
         w.event("undecided exact tuple forward-stale".into());
         return PublishAnswer::StaleBase(head);

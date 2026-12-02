@@ -357,6 +357,51 @@ async fn binding_guards() {
     );
 }
 #[tokio::test]
+async fn conflicts_cannot_contradict_the_candidate() {
+    let r = request();
+    let s = store();
+    for b in [
+        Bound::Open {
+            position: position(),
+            candidate_id: r.candidate.id,
+        },
+        Bound::Landed(Receipt {
+            position: position(),
+            root_seq: 5,
+            stored_id: r.candidate.id,
+        }),
+    ] {
+        refused(
+            publish_response(&s, &r, answer_response(PublishAnswer::OperationBound(b))).await,
+            "binding names the submitted candidate",
+        );
+    }
+    let first = candidate("vol", 1);
+    let r1 = PublishRequest::new("vol", r.epoch, b"operation", first.clone(), vec![first]).unwrap();
+    for (r, head) in [
+        (&r, Head::new(Some((4, GrainId::of(b"parent"))))),
+        (&r1, Head::new(None)),
+    ] {
+        refused(
+            publish_response(&s, r, answer_response(PublishAnswer::StaleBase(head))).await,
+            "stale head extended by the candidate",
+        );
+    }
+    // Heads the candidate does not extend stay valid stale answers.
+    for (r, head) in [
+        (&r, Head::new(Some((4, GrainId::of(b"head"))))),
+        (&r, Head::new(Some((5, GrainId::of(b"parent"))))),
+        (&r, Head::new(None)),
+        (&r1, Head::new(Some((1, GrainId::of(b"head"))))),
+    ] {
+        let answer = PublishAnswer::StaleBase(head);
+        let checked = publish_response(&s, r, answer_response(answer))
+            .await
+            .unwrap();
+        assert_eq!(checked.identification(), answer_tuple(answer));
+    }
+}
+#[tokio::test]
 async fn media_guard() {
     let r = request();
     let s = store();

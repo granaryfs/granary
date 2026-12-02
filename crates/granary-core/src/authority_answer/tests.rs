@@ -234,3 +234,20 @@ fn the_next_seq_never_names_a_seq_rule_2_refuses() {
     assert_eq!(next_seq(Some(u64::MAX)), None);
     assert_eq!(LAST_CANDIDATE_SEQ, u64::MAX - 2);
 }
+
+#[test]
+fn head_is_extended_only_by_its_next_seq_naming_it() {
+    let (_, _, id) = sample();
+    let head = Head::new(Some((4, id)));
+    assert!(head.extended_by(5, Some(id)));
+    assert!(!head.extended_by(5, Some(GrainId::of(b"other"))));
+    assert!(!head.extended_by(5, None));
+    assert!(!head.extended_by(4, Some(id)));
+    assert!(!head.extended_by(6, Some(id)));
+    let empty = Head::new(None);
+    assert!(empty.extended_by(1, None));
+    assert!(!empty.extended_by(1, Some(id)));
+    assert!(!empty.extended_by(2, None));
+    let top = Head::new(Some((LAST_CANDIDATE_SEQ, id)));
+    assert!(!top.extended_by(u64::MAX - 1, Some(id)));
+}

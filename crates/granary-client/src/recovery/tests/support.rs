@@ -537,6 +537,20 @@ pub(super) fn parts<'a>(
         delay,
     }
 }
+/// [`record`] with its candidate re-signed as a second root on an unstored
+/// parent, so it does not extend the empty chain.
+pub(super) fn second_root_record(key: &SigningKey) -> Submission {
+    let mut r = record();
+    let mut doc = root::decode_root(&r.candidates[0].root).unwrap();
+    doc.seq = 2;
+    doc.parent = Some(GrainId::of(b"parent"));
+    r.candidates[0] = Candidate {
+        seq: 2,
+        ..candidate(1, 1, sign_doc(doc, key))
+    };
+    retained_submission::validate(&r).unwrap();
+    r
+}
 pub(super) fn setup() -> (
     Transport,
     Journal,

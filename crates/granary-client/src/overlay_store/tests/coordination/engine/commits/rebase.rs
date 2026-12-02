@@ -348,6 +348,13 @@ async fn landed_suffix_conflict_fences_without_replacing_acknowledged_work() {
         .lock()
         .unwrap()
         .extend([PublishPlan::StaleCurrent, PublishPlan::Land]);
+    // The head lands as the candidate is sent, so the stale answer names a
+    // head that candidate does not extend.
+    let published = fixture.remote.published.clone();
+    let (seq, head) = published.lock().unwrap().pop_last().unwrap();
+    *fixture.remote.publication_observer.lock().unwrap() = Some(Box::new(move || {
+        published.lock().unwrap().insert(seq, head);
+    }));
     let log = TimingLog::default();
     let guard = tracing::subscriber::set_default(crate::observe::subscriber(
         crate::LogFormat::Json,

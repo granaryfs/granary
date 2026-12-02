@@ -856,9 +856,10 @@ async fn deferred_answers_reclassify_before_phase_rewrite_or_dispatch() {
         let foreign = linked_root(1, None, 51 + i64::from(stale));
         let foreign_id = GrainId::of(&foreign);
         if stale {
+            // A candidate on another parent does not extend the foreign head.
             let mut doc = root::decode_root(&record.candidates[0].root).unwrap();
             doc.seq = 2;
-            doc.parent = Some(foreign_id);
+            doc.parent = Some(GrainId::of(b"parent"));
             let root = sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap());
             record.candidates[0].seq = 2;
             record.candidates[0].id = GrainId::of(&root);
@@ -977,11 +978,9 @@ fn deferred_stale_release_case(
     let mut record = record();
     let mut doc = root::decode_root(&record.candidates[0].root).unwrap();
     doc.seq = 2;
-    doc.parent = Some(if decision_seen {
-        ancestor_id.unwrap()
-    } else {
-        foreign_id
-    });
+    // Without decision evidence the candidate sits on another parent, so it
+    // does not extend the foreign head.
+    doc.parent = Some(ancestor_id.unwrap_or_else(|| GrainId::of(b"parent")));
     let candidate = sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap());
     record.candidates[0].seq = 2;
     record.candidates[0].id = GrainId::of(&candidate);
@@ -1126,6 +1125,87 @@ async fn stored_stale_answer_does_not_bypass_live_release_rules() {
 }
 
 #[tokio::test]
+async fn retained_stale_answer_the_candidate_extends_fails_closed_with_its_rule() {
+    let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
+    let (record, roots, foreign_seq, foreign_id) = deferred_stale_release_case(false);
+    *transport.durable.lock().unwrap() = Some(record.clone());
+    {
+        let mut remote = transport.remote.lock().unwrap();
+        remote.roots_on_send = roots;
+        remote.fail_probe_at = Some(2);
+        remote
+            .plans
+            .push_back(Plan::Wire(PublishAnswer::StaleBase(Head::new(Some((
+                foreign_seq,
+                foreign_id,
+            ))))));
+    }
+    resume(
+        &transport,
+        &mut journal,
+        &record,
+        RecoveryIntent::Continue,
+        &mut delay,
+    )
+    .await
+    .unwrap();
+    // An older client retained a stale answer naming the candidate's own
+    // parent as the head, which this client refuses on receipt.
+    {
+        let mut durable = transport.durable.lock().unwrap();
+        let retained = durable.as_mut().unwrap();
+        assert!(deferred_answer_pending(retained));
+        assert_eq!(
+            retained.candidates[0].evidence.proved_no_write, 1,
+            "recording the stale answer credited no-write"
+        );
+        let parent = root::decode_root(&retained.candidates[0].root)
+            .unwrap()
+            .parent;
+        retained.last_response.as_mut().unwrap().answer = authority_answer::encode(
+            PublishAnswer::StaleBase(Head::new(Some((1, parent.unwrap())))),
+        )
+        .unwrap();
+    }
+    transport.remote.lock().unwrap().fail_probe_at = None;
+    let second = resume_exact_publication(
+        parts(
+            &transport,
+            &mut journal,
+            &key,
+            &keys,
+            &mut entropy,
+            &FixedClock(2),
+            &mut delay,
+        ),
+        &handle(&record),
+        RecoveryIntent::ExplicitRecovery,
+    )
+    .await
+    .unwrap();
+    let consumed = transport.durable.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (
+            second.outcome,
+            second.diagnostic.as_deref(),
+            consumed.phase,
+            consumed.last_response.is_some(),
+            consumed.candidates[0].evidence.proved_no_write,
+            transport.remote.lock().unwrap().sends.len(),
+        ),
+        (
+            PublicationOutcome::BackendError,
+            Some("stale head extended by the candidate"),
+            Phase::Ready,
+            false,
+            0,
+            1,
+        ),
+        "the retained contradiction must fail closed with its rule, revoke its no-write credit and not resend"
+    );
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "the contradiction row keeps classification and terminal replay in one timeline"
@@ -1253,14 +1333,15 @@ async fn applied_stale_answer_is_not_deferred() {
     let (transport, mut journal, _, _, _, mut delay) = setup();
     let root_one = linked_root(1, None, 71);
     let root_one_id = GrainId::of(&root_one);
+    let root_two = linked_root(2, Some(root_one_id), 171);
     let mut record = record();
     let mut doc = root::decode_root(&record.candidates[0].root).unwrap();
-    doc.seq = 2;
-    doc.parent = Some(root_one_id);
+    doc.seq = 3;
+    doc.parent = Some(GrainId::of(&root_two));
     let candidate = sign_doc(doc.clone(), &SigningKey::from_seed(&[9; 32]).unwrap());
     doc.writer_uuid = [99; 16];
     let foreign = sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap());
-    record.candidates[0].seq = 2;
+    record.candidates[0].seq = 3;
     record.candidates[0].id = GrainId::of(&candidate);
     record.candidates[0].root = candidate;
     record.candidates[0].evidence.started = 1;
@@ -1268,7 +1349,7 @@ async fn applied_stale_answer_is_not_deferred() {
     *transport.durable.lock().unwrap() = Some(record.clone());
     {
         let mut remote = transport.remote.lock().unwrap();
-        remote.roots = BTreeMap::from([(1, root_one), (2, foreign)]);
+        remote.roots = BTreeMap::from([(1, root_one), (2, root_two), (3, foreign)]);
         remote
             .plans
             .push_back(Plan::Wire(PublishAnswer::StaleBase(Head::new(Some((
@@ -1325,21 +1406,22 @@ async fn deferred_low_head_stale_retry_applies_once() {
     let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
     let root_one = linked_root(1, None, 72);
     let root_one_id = GrainId::of(&root_one);
+    let root_two = linked_root(2, Some(root_one_id), 172);
     let mut record = record();
     let mut doc = root::decode_root(&record.candidates[0].root).unwrap();
-    doc.seq = 2;
-    doc.parent = Some(root_one_id);
+    doc.seq = 3;
+    doc.parent = Some(GrainId::of(&root_two));
     let candidate = sign_doc(doc.clone(), &SigningKey::from_seed(&[9; 32]).unwrap());
     doc.writer_uuid = [99; 16];
     let foreign = sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap());
-    record.candidates[0].seq = 2;
+    record.candidates[0].seq = 3;
     record.candidates[0].id = GrainId::of(&candidate);
     record.candidates[0].root = candidate;
     retained_submission::validate(&record).unwrap();
     *transport.durable.lock().unwrap() = Some(record.clone());
     {
         let mut remote = transport.remote.lock().unwrap();
-        remote.roots = BTreeMap::from([(1, root_one), (2, foreign)]);
+        remote.roots = BTreeMap::from([(1, root_one), (2, root_two), (3, foreign)]);
         remote.fail_probe_at = Some(2);
         remote
             .plans
@@ -2363,7 +2445,16 @@ async fn non_retry_stale_rebases_with_decided_candidate_as_uncertain_history() {
     .await
     .unwrap();
     let mut r = t.durable.lock().unwrap().clone().unwrap();
+    // A second-root candidate does not extend the empty chain.
+    let mut doc = root::decode_root(&r.candidates[0].root).unwrap();
+    doc.seq = 2;
+    doc.parent = Some(GrainId::of(b"parent"));
+    let root = sign_doc(doc, &key);
+    r.candidates[0].seq = 2;
+    r.candidates[0].id = GrainId::of(&root);
+    r.candidates[0].root = root;
     r.candidates[0].evidence.decision_seen = true;
+    retained_submission::validate(&r).unwrap();
     let original = r.candidates[0].clone();
     *t.durable.lock().unwrap() = Some(r.clone());
     t.remote.lock().unwrap().plans.extend([
