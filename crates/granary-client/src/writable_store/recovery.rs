@@ -212,6 +212,7 @@ fn unstarted_takeover(body: Vec<u8>) -> Pending {
         operation: Operation::Ownership,
         body,
         context: vec![],
+        landing: false,
         first: 0,
         expires: 0,
         eligible: 0,

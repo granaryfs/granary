@@ -96,6 +96,8 @@ pub(crate) struct AuthorityState {
     /// Serve this many engine registrations, then answer every later one
     /// as unavailable; `None` serves them all.
     pub(crate) registrations_served: Option<usize>,
+    /// Record one registration, then report its judged Backend outcome.
+    pub(crate) backend_registration_once: bool,
     /// Move the wall tick this far after every read of it, by any clone of
     /// the clock. The clock then advances with the number of reads, not with
     /// elapsed time: a retry's backoff has passed when the engine checks it
@@ -947,6 +949,15 @@ impl WritableAuthority for Authority {
     }
 }
 impl crate::SyncRemote for Authority {
+    async fn readback_once(
+        &self,
+        scope: &Scope,
+        volume: &VolumeName,
+        _trusted: &granary_store::crypto::TrustedKeys,
+    ) -> Result<IntentReply, IntentTransportError> {
+        crate::writable_start::WritableAuthority::writable_readback(self, scope, volume, &[0; 32])
+            .await
+    }
     #[expect(
         clippy::unwrap_used,
         reason = "the fixture authority state is unpoisoned before a generated registration"
@@ -968,7 +979,9 @@ impl crate::SyncRemote for Authority {
         let reply = self.register_receipt(&mut state, request, |doc, prefix| {
             granary_store::crypto::check_signatures(doc, prefix, trusted).is_ok()
         });
-        if state.lose_registration_replies {
+        if std::mem::take(&mut state.backend_registration_once) {
+            Err(IntentTransportError::Backend)
+        } else if state.lose_registration_replies {
             Err(IntentTransportError::Transport)
         } else {
             Ok(reply)

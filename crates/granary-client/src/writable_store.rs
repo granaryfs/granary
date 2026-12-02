@@ -290,7 +290,7 @@ fn retry_eligible(
     time.checked_add(delay.max(retry_after_ms))
 }
 
-fn now(clock: &impl Clock) -> Result<u64, CoordinationError> {
+pub(crate) fn now(clock: &impl Clock) -> Result<u64, CoordinationError> {
     let t = clock.now();
     if !t.is_valid() {
         return Err(refused("IntentClockInvalid"));
@@ -701,12 +701,27 @@ impl<P: OverlayIo> WritableStore<P> {
     }
 
     /// The exact old-owner registration proven to refresh a retained landing.
-    /// A valid registration outside that lane is deliberately not classified.
+    /// An unmarked legacy request is replayable only at the carrier's send
+    /// high-water mark; no later generation can then overtake its root.
     ///
     /// # Errors
     /// Persistence, publication or malformed landed-lane evidence refusal.
     #[doc(hidden)]
     pub fn landed_replay(&mut self) -> Result<Option<LandedReplay>, CoordinationError> {
+        self.landed_replay_inner(true)
+    }
+
+    /// A live commit may reuse only a request durably prepared for its landing.
+    pub(crate) fn marked_landed_replay(
+        &mut self,
+    ) -> Result<Option<LandedReplay>, CoordinationError> {
+        self.landed_replay_inner(false)
+    }
+
+    fn landed_replay_inner(
+        &mut self,
+        include_legacy: bool,
+    ) -> Result<Option<LandedReplay>, CoordinationError> {
         self.check()?;
         let Ok(current) = intent::decode_receipt(&self.carrier.current) else {
             return Ok(None);
@@ -722,10 +737,18 @@ impl<P: OverlayIo> WritableStore<P> {
             if register.writer == self.carrier.writer
                 && (register.epoch, register.instance) == (current.epoch, current.instance)
             {
+                if pending.landing && register.generation != self.carrier.sent {
+                    return Err(refused("IntentLandedReplayInvalid"));
+                }
+                if !pending.landing && (!include_legacy || register.generation != self.carrier.sent)
+                {
+                    continue;
+                }
                 owner_registers.push((
                     pending.body.clone(),
                     pending.expires,
                     register.root.to_vec(),
+                    pending.landing,
                 ));
             }
         }
@@ -733,9 +756,11 @@ impl<P: OverlayIo> WritableStore<P> {
             return Ok(None);
         }
         let mut relevant = Vec::new();
-        for (body, expires, root) in owner_registers {
+        for (body, expires, root, marked) in owner_registers {
             if self.stored_landing(&root)?.is_some() {
                 relevant.push((body, expires));
+            } else if marked {
+                return Err(refused("IntentLandedReplayInvalid"));
             }
         }
         if relevant.len() > 1 {
@@ -866,6 +891,16 @@ impl<P: OverlayIo> WritableStore<P> {
     /// # Errors
     /// Ownership, replay or retained publication still requires recovery.
     pub(crate) fn check_readiness(&mut self) -> Result<(), CoordinationError> {
+        self.check_readiness_inner(false)
+    }
+
+    /// Internal commit content may read its pinned base after a marked
+    /// refresh outlives the volatile guard. The mounted view still refuses.
+    pub(crate) fn check_commit_readiness(&mut self) -> Result<(), CoordinationError> {
+        self.check_readiness_inner(true)
+    }
+
+    fn check_readiness_inner(&mut self, commit_content: bool) -> Result<(), CoordinationError> {
         let sync_open = self.sync_admission_open()?;
         let permission = self.permission();
         if !(self.carrier.phase == Phase::Serving
@@ -886,6 +921,7 @@ impl<P: OverlayIo> WritableStore<P> {
                             self.capture_queue.contains_key(&generation)
                                 || self.failed_sync_registrations.contains(&generation)
                                 || self.landing_refresh == Some(generation)
+                                || (commit_content && pending.landing)
                         }),
                         Operation::Ownership | Operation::Release => true,
                     }
@@ -1184,6 +1220,7 @@ impl<P: OverlayIo> WritableStore<P> {
         operation: Operation,
         body: Vec<u8>,
         context: Vec<u8>,
+        landing: bool,
         clock: &impl Clock,
     ) -> Result<PendingIntent, CoordinationError> {
         let first = now(clock)?;
@@ -1200,6 +1237,7 @@ impl<P: OverlayIo> WritableStore<P> {
             operation,
             body: body.clone(),
             context,
+            landing,
             first,
             expires,
             eligible: first,
@@ -1286,7 +1324,7 @@ impl<P: OverlayIo> WritableStore<P> {
         next.cursor = cursor;
         next.phase.transition(Phase::Handshake, false)?;
         next.phase = Phase::Handshake;
-        self.add(next, Operation::Ownership, body, vec![], clock)
+        self.add(next, Operation::Ownership, body, vec![], false, clock)
     }
     /// Conditional succession preserves the complete retained snapshot.
     /// # Errors
@@ -1327,7 +1365,7 @@ impl<P: OverlayIo> WritableStore<P> {
         next.selected_root.clone_from(&next.root);
         next.selected_cursor = next.cursor;
         next.pending.retain(|p| p.operation != Operation::Ownership);
-        self.add(next, Operation::Ownership, body, vec![], clock)
+        self.add(next, Operation::Ownership, body, vec![], false, clock)
     }
     /// Sole generation allocation: ceiling, then exact carrier/request, then dispatch.
     /// # Errors
@@ -1342,17 +1380,21 @@ impl<P: OverlayIo> WritableStore<P> {
         if !self.sync_admission_open()? {
             return Err(refused("SyncCommitInFlight"));
         }
-        self.prepare_registration_inner(root, context, clock, verify)
+        self.prepare_registration_inner(root, context, false, clock, verify)
     }
 
     pub(crate) fn prepare_registration_inner(
         &mut self,
         root: &[u8],
         context: Vec<u8>,
+        landing: bool,
         clock: &impl Clock,
         verify: impl FnMut(&RootDoc, &[u8]) -> bool,
     ) -> Result<PendingIntent, CoordinationError> {
         self.check()?;
+        if landing && !context.is_empty() {
+            return Err(refused("IntentLandedReplayInvalid"));
+        }
         let receipt = intent::decode_receipt(&self.carrier.current)
             .map_err(|_| refused("IntentOwnershipPending"))?;
         if receipt.instance != self.config.instance
@@ -1412,7 +1454,7 @@ impl<P: OverlayIo> WritableStore<P> {
         let mut next = self.carrier.clone();
         next.allocated = g;
         next.sent = g;
-        self.add(next, Operation::Register, body, context, clock)
+        self.add(next, Operation::Register, body, context, landing, clock)
     }
     /// Release after final commit/refresh, retaining uncertainty past the deadline.
     /// `bound` is the caller configuration; `enclosing_deadline` is an existing
@@ -1461,7 +1503,7 @@ impl<P: OverlayIo> WritableStore<P> {
         );
         let mut next = self.carrier.clone();
         next.phase = Phase::Releasing;
-        self.add(next, Operation::Release, body, vec![], clock)
+        self.add(next, Operation::Release, body, vec![], false, clock)
     }
     /// Resolve send eligibility at mount or recovery entry, before enumerating
     /// retained requests. An expired Release that may have reached the authority
@@ -1618,6 +1660,15 @@ impl<P: OverlayIo> WritableStore<P> {
             settled.answer.clone_from(&answer);
             next.current = answer;
             next.root = sent.root.to_vec();
+            for pending in &mut next.pending {
+                if pending.operation == Operation::Register
+                    && !pending.answered
+                    && pending.generation()? <= sent.generation
+                {
+                    pending.terminal = true;
+                    pending.answer.clone_from(&next.current);
+                }
+            }
         }
         next.pending.retain(|pending| {
             !(pending.operation == Operation::Register
@@ -1932,14 +1983,21 @@ impl<P: OverlayIo> WritableStore<P> {
         if p.is_some_and(|p| p.attempts == 0) {
             return Err(refused("IntentAttemptNotStarted"));
         }
+        let landed_refresh = request.operation == Operation::Register
+            && (defer_local
+                || p.is_some_and(|pending| pending.landing)
+                || self.landing_refresh.is_some_and(|generation| {
+                    p.is_some_and(|pending| pending.generation().ok() == Some(generation))
+                }));
         let mut grant = None;
         let verdict = match response {
             // The transport judged the reply a disagreement and kept only
-            // that. A registration takes the retry path on it, as on any
-            // transport error: settling one here could retire a refresh the
-            // authority recorded. Every other transport error, an unjudged
-            // reply among them, carries no answer.
-            Err(IntentTransportError::Backend) if request.operation != Operation::Register => {
+            // that. A proven landed refresh keeps the exact request even when
+            // this invocation refuses; an ordinary registration still retries.
+            // Every other transport error carries no judged answer.
+            Err(IntentTransportError::Backend)
+                if request.operation != Operation::Register || landed_refresh =>
+            {
                 Verdict::Backend(intent::Disagreement::TransportReported)
             }
             Err(_) => Verdict::Unknown(intent::UnknownCause::Other(0)),
@@ -2042,15 +2100,17 @@ impl<P: OverlayIo> WritableStore<P> {
         }
         // A refusal cannot settle an earlier dispatch. A backend
         // disagreement cannot settle even the first dispatch.
-        let keep_unresolved =
-            matches!(request.operation, Operation::Ownership | Operation::Release)
-                && match verdict {
-                    Verdict::Backend(_) => true,
-                    Verdict::NotImplemented | Verdict::Refused(_) => {
-                        p.is_some_and(|p| p.attempts > 1)
-                    }
-                    _ => false,
-                };
+        let keep_unresolved = match verdict {
+            Verdict::Backend(_) => {
+                landed_refresh
+                    || matches!(request.operation, Operation::Ownership | Operation::Release)
+            }
+            Verdict::NotImplemented | Verdict::Refused(_) => {
+                matches!(request.operation, Operation::Ownership | Operation::Release)
+                    && p.is_some_and(|p| p.attempts > 1)
+            }
+            _ => false,
+        };
         let settle_absent = matches!(verdict, Verdict::Absent)
             && request.operation == Operation::Ownership
             && intent::decode_ownership(&request.body).is_ok_and(|request| {
@@ -2460,6 +2520,7 @@ mod round1_tests {
                 operation: Operation::Register,
                 body: vec![n],
                 context: vec![],
+                landing: false,
                 first: 0,
                 expires: 1,
                 eligible: 0,

@@ -176,6 +176,7 @@ pub(crate) fn coordination_class(error: &CoordinationError) -> FailureClass {
             | "IntentEntropyUnavailable"
             | "IntentClockDomainChanged"
             | "RecoveryResidualUnavailable"
+            | "WritableIntentUnavailable"
             | "SyncDeadline",
         )
         | CoordinationError::Overlay(OverlayError::ContentUnavailable) => FailureClass::Unavailable,

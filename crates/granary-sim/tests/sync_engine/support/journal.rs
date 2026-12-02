@@ -86,6 +86,14 @@ impl AuthorityTransport for RecoveryRemote {
     }
 }
 impl SyncRemote for RecoveryRemote {
+    async fn readback_once(
+        &self,
+        scope: &Scope,
+        volume: &VolumeName,
+        trusted: &TrustedKeys,
+    ) -> Result<IntentReply, IntentTransportError> {
+        self.0.readback_once(scope, volume, trusted).await
+    }
     async fn register_once(
         &self,
         r: &PendingIntent,

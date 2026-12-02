@@ -1155,10 +1155,10 @@ fn shutdown_release_unknown_at_the_bound_stays_retained() {
     );
 }
 
-/// A landing recorded whose refresh never ran is not a landing the shutdown
-/// can install: it answers unresolved, keeps the lane and releases nothing.
+/// A landing whose marked refresh was interrupted before dispatch is resumed
+/// by shutdown, then installed and released.
 #[test]
-fn shutdown_landed_but_uninstalled_lane_is_incomplete() {
+fn shutdown_resumes_a_marked_refresh_before_dispatch() {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     let object = dirty(&mut fixture);
     fixture
@@ -1176,14 +1176,8 @@ fn shutdown_landed_but_uninstalled_lane_is_incomplete() {
         .unwrap();
     let outcome = fixture.shut_down();
     assert_eq!(
-        (
-            matches!(outcome, Outcome::Incomplete(Cause::Failed(_))),
-            fixture.retained(),
-            fixture.releases(),
-            fixture.phase()
-        ),
-        (true, true, 0, Phase::Serving),
-        "{outcome:?}"
+        (outcome, fixture.releases(), fixture.phase()),
+        (Outcome::Committed(2), 1, Phase::Released)
     );
 }
 

@@ -532,7 +532,7 @@ pub(super) const COMMIT_FAULT_ROUTES: [CommitFaultRoute; 9] = [
         phase: "landed_refresh",
         remote_seq: 2,
         serving: false,
-        retry_lands: false,
+        retry_lands: true,
         rebases: false,
     },
     CommitFaultRoute {
