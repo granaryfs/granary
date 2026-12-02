@@ -681,7 +681,8 @@ impl<R: BinStore + Send + Sync + 'static, P: OverlayIo + Send, E: SyncRuntime + 
 ///
 /// A remote node read that fails without verifying anything keeps its own
 /// class, as a failed binmap read and a refused store read do: only a node
-/// that fails verification is a bad base.
+/// that fails verification is a bad base. A node range read refused on the
+/// store's response is neither: it is `SyncBaseRangeRefused`.
 ///
 /// # Errors
 /// `SyncContentDeadlineRequired` when `content` carries no operation
@@ -690,9 +691,11 @@ impl<R: BinStore + Send + Sync + 'static, P: OverlayIo + Send, E: SyncRuntime + 
 /// `ContentUnavailable` for a node read's transport failure and
 /// `SyncSupervisorLost` for its lost worker; the mediator's refusal,
 /// unchanged, when the store read refuses; `SyncMaterializationLost` when
-/// the walk's worker is lost; and `SyncBase` for a binmap, validation,
-/// membership or coverage failure, including a node that fails
-/// verification or whose range the store refused.
+/// the walk's worker is lost; `SyncBaseRangeRefused` for a node range
+/// read refused on the store's response, and the binmap read's remote
+/// class for one refused at the transport (its framing, or too many empty
+/// DATA frames or chunks); and `SyncBase` for a binmap, validation, membership
+/// or coverage failure, including a node that fails verification.
 pub(crate) async fn rebuild_view<R, P, E>(
     previous: Arc<ViewContext>,
     published: &PublishedRoot,
@@ -703,7 +706,24 @@ where
     P: OverlayIo + Send + 'static,
     E: SyncRuntime + 'static,
 {
-    rebuild_view_as(previous, published, content, corrupt_range).await
+    rebuild_view_as(previous, published, content, landing_range).await
+}
+
+/// A node range a landing's rebuild meets refused. One refused on the
+/// store's response, a `RefusedResponse` that `is_transport_down` does not
+/// count as down, is a refusal of its own, neither an outage nor a frame
+/// that fails verification. One refused at the transport (its framing, or
+/// too many empty DATA frames or chunks) keeps the store's class, as
+/// [`kept_range`] gives it. A `RangeOverflow`, which is not a transport
+/// failure, takes the first route, but a decoded binmap cannot request
+/// one: `decode_shard` refuses an extent past `BIN_MAX_BYTES`, and the
+/// rebuild reads the binmap before any node.
+fn landing_range(error: RootStoreError) -> CoordinationError {
+    if crate::resolve::is_transport_down(&error) {
+        kept_range(error)
+    } else {
+        refused("SyncBaseRangeRefused")
+    }
 }
 
 /// A refused or overflowing range answer, as a corrupt frame.

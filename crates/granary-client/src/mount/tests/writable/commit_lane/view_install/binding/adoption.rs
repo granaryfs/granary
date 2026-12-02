@@ -348,6 +348,172 @@ fn adoption_answers_err_for_a_failed_node_read_and_refused_for_a_bad_one() {
     assert_eq!(cases, 3);
 }
 
+/// A landing's rebuild that meets a node range read refused on the store's
+/// response refuses with `SyncBaseRangeRefused`, neither a bad base nor an
+/// outage; one refused at the transport keeps the store's class. The
+/// refusal is the outer verdict, the one-shot fault was spent, no view is
+/// pending, and the pin, the mediator's base, the journal, the private
+/// floor and the cached root are as they were. The same rebuild, tried
+/// again once the store answers, verifies and is servable. Case count 2.
+#[test]
+fn landing_rebuild_refuses_a_refused_node_range_by_name() {
+    let mut cases = 0;
+    for (case, fault, reads, expected) in [
+        (
+            "refused",
+            RangeFault::Refused,
+            1,
+            crate::sync::refused("SyncBaseRangeRefused"),
+        ),
+        (
+            "framing",
+            RangeFault::Framing,
+            1,
+            crate::sync::binmap_error(crate::PublishError::Remote(
+                RootStoreError::RefusedResponse {
+                    reason: "a second trailer frame".to_owned(),
+                    kind: granary_core::rootstore::RefusalKind::Framing,
+                },
+            )),
+        ),
+    ] {
+        let fixture = BoundMount::new();
+        disjoint_head(&fixture.tree, &fixture.runtime);
+        let head = fixture.tree.seq + 1;
+        let before = fixture.untouched(head);
+        let deadline =
+            crate::SyncRuntime::now(&FastWaitRuntime) + std::time::Duration::from_mins(1);
+        let content = fixture
+            .with_mount(|mount| {
+                mount
+                    .sync_content(Arc::new(Authority::new(&fixture.tree, &fixture.state)))
+                    .unwrap()
+                    .with_deadline(Arc::new(FastWaitRuntime), deadline)
+            })
+            .unwrap();
+        let published = fixture
+            .runtime
+            .block_on(crate::sync::PublishedRoot::read(
+                &fixture.tree.remote,
+                &fixture.tree.volume,
+                head,
+                None,
+                &trusted(&fixture.tree),
+            ))
+            .unwrap();
+        let ranges = fixture.state.lock().unwrap().ranges.len();
+        fixture.state.lock().unwrap().next_range_fault = Some(fault);
+
+        let verdict = fixture
+            .runtime
+            .block_on(rebuild_verdict(&published, &content));
+
+        let (spent, read) = {
+            let state = fixture.state.lock().unwrap();
+            (
+                state.next_range_fault.is_none(),
+                state.ranges.len() - ranges,
+            )
+        };
+        assert_eq!(
+            (
+                format!("{:?}", verdict.map(|inner| inner.is_ok())),
+                spent,
+                read,
+                fixture.view_pending(),
+                fixture.untouched(head) == before,
+            ),
+            (
+                format!("{:?}", Err::<bool, _>(expected)),
+                true,
+                reads,
+                Some(false),
+                true
+            ),
+            "{case}: (verdict, fault spent, range reads, view pending, nothing changed)"
+        );
+        let again = fixture
+            .runtime
+            .block_on(rebuild_verdict(&published, &content));
+        assert_eq!(
+            format!("{:?}", again.map(|inner| inner.is_ok())),
+            "Ok(true)",
+            "{case}: the same rebuild verifies and is servable when tried again"
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
+}
+
+/// The live driver pauses on a refused node range as on any other refusal,
+/// on the stall schedule that ends in `COMMIT STALLED`, and on one refused
+/// at the transport as on an outage. The same `Extent` refusal in the
+/// shape a binmap read gives it keeps the store's class, an outage. (A served read still maps it to `ContentCorrupt`
+/// through `corrupt_range`; that path is unchanged and not checked here.)
+/// Case count 3.
+#[test]
+fn a_refused_node_range_stalls_the_live_driver() {
+    let fixture = BoundMount::new();
+    let pause = |error: &crate::CoordinationError| {
+        fixture
+            .engine
+            .live_refusal_pause_for_test(error)
+            .expect("the live driver retries")
+    };
+    let stall = pause(&crate::sync::refused("SyncBase"));
+    let outage = pause(&crate::OverlayError::ContentUnavailable.into());
+    assert_ne!(stall, outage, "premise: the two schedules start apart");
+    let remote = |kind| {
+        crate::sync::binmap_error(crate::PublishError::Remote(
+            RootStoreError::RefusedResponse {
+                reason: "a refused answer".to_owned(),
+                kind,
+            },
+        ))
+    };
+    let mut observed = Vec::new();
+    for (case, error) in [
+        (
+            "landing refusal",
+            crate::sync::refused("SyncBaseRangeRefused"),
+        ),
+        (
+            "landing framing",
+            remote(granary_core::rootstore::RefusalKind::Framing),
+        ),
+        (
+            "binmap extent",
+            remote(granary_core::rootstore::RefusalKind::Extent),
+        ),
+    ] {
+        let paused = pause(&error);
+        observed.push((
+            case,
+            crate::sync::failure_class(&error),
+            if paused == stall {
+                "stall"
+            } else if paused == outage {
+                "outage"
+            } else {
+                "other"
+            },
+        ));
+    }
+    assert_eq!(
+        observed,
+        vec![
+            ("landing refusal", crate::FailureClass::Refused, "stall"),
+            (
+                "landing framing",
+                crate::FailureClass::Unavailable,
+                "outage"
+            ),
+            ("binmap extent", crate::FailureClass::Unavailable, "outage"),
+        ],
+        "(case, failure class, live schedule)"
+    );
+}
+
 /// A store that refuses the check under the gate serves nothing more, so
 /// the adoption closes the view and revokes it, once admission is released.
 /// The private floor never moved.

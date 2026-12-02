@@ -324,6 +324,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("SyncBaseBinding", S::ViewPending),
         ("SyncBaseOverflow", S::Backend(M::Io)),
         ("SyncBasePoisoned", S::Backend(M::Io)),
+        ("SyncBaseRangeRefused", S::Backend(M::Io)),
         ("SyncCallerBinding", S::Backend(M::Io)),
         ("SyncCallerNotRetained", S::Backend(M::Io)),
         ("SyncCancelled", S::Cancelled),
@@ -673,7 +674,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("writer volume/identity", S::Backend(M::Io)),
         ("zero bound", S::Backend(M::Io)),
     ];
-    assert_eq!(rows.len(), 438);
+    assert_eq!(rows.len(), 439);
     let mut mismatches = Vec::new();
     for (reason, expected) in rows {
         let expected_overlay = match reason {
@@ -3184,4 +3185,81 @@ fn overlay_cap_refusals_and_storage_full_keep_distinct_classes_and_enospc() {
             "{error:?}"
         );
     }
+}
+
+/// A landing's node range refused: every refusal on the store's response
+/// is `SyncBaseRangeRefused`, a refusal a start finishes with under that
+/// name; a refusal at the transport (framing, no progress) keeps the
+/// store's class, and a start finishes with it as the authority's
+/// unavailability. A `RangeOverflow`, which a decoded binmap cannot
+/// request, is pinned with the refusals on the store's response so the
+/// mapping stays total. Case count 5.
+#[test]
+fn landing_range_refusals_and_the_start_they_finish() {
+    use granary_core::rootstore::RefusalKind;
+    let refusal = |kind| RootStoreError::RefusedResponse {
+        reason: "a refused answer".to_owned(),
+        kind,
+    };
+    let mut observed = Vec::new();
+    for (case, error) in [
+        ("extent", refusal(RefusalKind::Extent)),
+        ("over cap", refusal(RefusalKind::OverCap)),
+        ("overflow", RootStoreError::RangeOverflow),
+        ("framing", refusal(RefusalKind::Framing)),
+        ("no progress", refusal(RefusalKind::NoProgress)),
+    ] {
+        let mapped = landing_range(error);
+        let shown = format!("{mapped:?}");
+        let class = crate::sync::failure_class(&mapped);
+        let start = crate::writable_start::shared_finish::finish_refusal(mapped, false);
+        observed.push((
+            case,
+            shown.starts_with("Refused("),
+            class,
+            start.name(),
+            start.class(),
+        ));
+    }
+    assert_eq!(
+        observed,
+        vec![
+            (
+                "extent",
+                true,
+                crate::FailureClass::Refused,
+                "SyncBaseRangeRefused",
+                crate::FailureClass::Refused
+            ),
+            (
+                "over cap",
+                true,
+                crate::FailureClass::Refused,
+                "SyncBaseRangeRefused",
+                crate::FailureClass::Refused
+            ),
+            (
+                "overflow",
+                true,
+                crate::FailureClass::Refused,
+                "SyncBaseRangeRefused",
+                crate::FailureClass::Refused
+            ),
+            (
+                "framing",
+                false,
+                crate::FailureClass::Unavailable,
+                "WritableAuthorityUnavailable",
+                crate::FailureClass::Unavailable
+            ),
+            (
+                "no progress",
+                false,
+                crate::FailureClass::Unavailable,
+                "WritableAuthorityUnavailable",
+                crate::FailureClass::Unavailable
+            ),
+        ],
+        "(case, named refusal, failure class, start refusal, start class)"
+    );
 }
