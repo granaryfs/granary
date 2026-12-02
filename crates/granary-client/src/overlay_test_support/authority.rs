@@ -34,12 +34,9 @@ fn wall_now_for_test() -> std::time::Instant {
 }
 
 #[derive(Default)]
-#[cfg_attr(
-    test,
-    expect(
-        clippy::struct_excessive_bools,
-        reason = "the paired fixtures toggle independent transport fault controls"
-    )
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the paired fixtures toggle independent transport fault controls"
 )]
 pub(crate) struct AuthorityState {
     pub(crate) grants: BTreeMap<GrainId, Grant>,
