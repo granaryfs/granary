@@ -300,7 +300,11 @@ pub(super) async fn read_closure_charged<
     Ok(objects)
 }
 /// One object's mapped extent from `state`'s signed binmap, its declared
-/// expansion checked against `cap` before the codec allocates it.
+/// expansion checked against `cap` before the codec allocates it. A short
+/// answer is never stitched: the whole extent is read once more, as the
+/// [`BinStore::get_bin_range`](granary_core::binstore::BinStore::get_bin_range)
+/// contract asks, and an extent still short, or one answered long, is the
+/// remote's failure.
 async fn fetch_mapped<T: granary_core::binstore::BinStore>(
     remote: &T,
     state: &RemoteState,
@@ -316,11 +320,19 @@ async fn fetch_mapped<T: granary_core::binstore::BinStore>(
         .bins
         .get(entry.bin_ordinal as usize)
         .ok_or(RecoveryError::Invalid("frozen bin ordinal"))?;
-    let frame = remote
+    let mut frame = remote
         .get_bin_range(digest, entry.offset, entry.comp_len)
         .await?;
-    if frame.len() != entry.comp_len as usize {
-        return Err(RecoveryError::Invalid("short frozen extent"));
+    if frame.len() < entry.comp_len as usize {
+        frame = remote
+            .get_bin_range(digest, entry.offset, entry.comp_len)
+            .await?;
+    }
+    if frame.len() > entry.comp_len as usize {
+        return Err(RecoveryError::RemoteIntegrity("long frozen extent"));
+    }
+    if frame.len() < entry.comp_len as usize {
+        return Err(RecoveryError::RemoteIntegrity("short frozen extent"));
     }
     // Check the declared expansion before the codec allocates it.
     let declared = granary_core::binfmt::decode_frame_header(&frame)

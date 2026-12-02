@@ -53,6 +53,16 @@ pub(crate) struct Remote {
     pub(super) status: Option<StatusResponse>,
     pub(super) meta_corrupt: bool,
     pub(super) range_short: bool,
+    /// The next range read alone answers one byte short.
+    pub(super) range_short_once: bool,
+    /// Corrupt that one short answer's prefix, leaving its whole re-read clean.
+    pub(super) range_short_corrupt_once: bool,
+    /// Fail this numbered range read with a store error, after recording it.
+    pub(super) range_error_at: Option<usize>,
+    /// Every range read not answered short answers one byte long.
+    pub(super) range_long: bool,
+    /// Each range read's requested offset and length, in order.
+    pub(super) range_requests: Vec<(u64, u32)>,
     pub(super) range_corrupt: bool,
     pub(super) land_on_upload: Option<(u64, Vec<u8>)>,
     pub(super) roots_on_probe: Vec<(u64, Vec<u8>)>,
@@ -276,13 +286,25 @@ impl BinStore for Transport {
     ) -> Result<Vec<u8>, RootStoreError> {
         let mut r = self.remote.lock().unwrap();
         r.range_reads += 1;
+        r.range_requests.push((offset, len));
+        if r.range_error_at == Some(r.range_reads) {
+            return Err(RootStoreError::Backend(
+                "injected range read failure".into(),
+            ));
+        }
         let b = r.bins.get(digest).ok_or(RootStoreError::NotFound)?;
         let mut out = b
             .get(usize::try_from(offset).unwrap()..usize::try_from(offset).unwrap() + len as usize)
             .unwrap()
             .to_vec();
-        if r.range_short {
+        let short_once = !r.range_short && std::mem::take(&mut r.range_short_once);
+        if r.range_short || short_once {
             out.pop();
+            if short_once && std::mem::take(&mut r.range_short_corrupt_once) {
+                *out.first_mut().unwrap() ^= 0x80;
+            }
+        } else if r.range_long {
+            out.push(0);
         }
         if r.range_corrupt {
             out.fill(0);

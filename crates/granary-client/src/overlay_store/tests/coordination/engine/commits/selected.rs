@@ -450,6 +450,107 @@ async fn recovery_corrupt_remote_during_rebase_refuses_instead_of_unresolved() {
     );
 }
 
+/// A frozen extent of the head's structure that the remote answers short
+/// twice, met while classifying the selected root, is the remote's failure
+/// for each caller of that classification here: explicit recovery of the
+/// selection returns it, and a dirty journal's witness returns it as a
+/// recovery error rather than `WritableRecoveryRequired`. Both short answers
+/// were read and nothing was published.
+#[tokio::test]
+async fn selected_relation_callers_keep_a_persistently_short_extent_remote() {
+    let mut observed = Vec::new();
+    for caller in ["selection", "dirty witness"] {
+        let fx = Fixture::new().await;
+        let prepared = one_file(&fx.remote, b"a", b"recovered a", WRITER).await;
+        let foreign = one_file(&fx.remote, b"b", b"foreign b", [77; 16]).await;
+        fx.remote.published.lock().unwrap().insert(2, foreign);
+        let (_scratch, _io, mut client, _authority) = granted(&prepared);
+        fx.remote.short_ranges.store(2, Ordering::Relaxed);
+        let result = if caller == "selection" {
+            try_recover(&fx, &mut client, WRITER, prepared)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
+        } else {
+            let trusted = TrustedKeys::new([*signer().public_key()]).unwrap();
+            crate::RecoveryJournal::new(&mut client, &*fx.remote, &trusted)
+                .dirty_witness()
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
+        };
+        observed.push((
+            caller,
+            result,
+            fx.remote.short_ranges.load(Ordering::Relaxed),
+            fx.remote.publication_sends.lock().unwrap().len(),
+        ));
+    }
+    let integrity = crate::RecoveryError::RemoteIntegrity("short frozen extent");
+    assert_eq!(
+        observed,
+        vec![
+            ("selection", Err(format!("{integrity:?}")), 0, 0),
+            (
+                "dirty witness",
+                Err(format!(
+                    "{:?}",
+                    crate::CoordinationError::Recovery(integrity)
+                )),
+                0,
+                0
+            ),
+        ],
+        "(caller, result, short answers left, publication sends)"
+    );
+}
+
+/// A frozen extent the remote answers short twice inside the recovery
+/// journal's merge, after the selection's classification and the rebase's
+/// reconstruction each read their range whole, gives the merge the remote
+/// integrity store kind, which the rebase reports as
+/// `RemoteIntegrity("recovery merge")`, a corrupt failure class; nothing is
+/// published.
+#[tokio::test]
+async fn selected_rebase_merge_keeps_a_persistently_short_extent_remote() {
+    let fx = Fixture::new().await;
+    let prepared = one_file(&fx.remote, b"a", b"recovered a", WRITER).await;
+    let foreign = one_file(&fx.remote, b"b", b"foreign b", [77; 16]).await;
+    fx.remote.published.lock().unwrap().insert(2, foreign);
+    let (_scratch, _io, mut client, _authority) = granted(&prepared);
+    // The classification's walk reads first and the reconstruction second;
+    // the merge's walk reads next.
+    fx.remote.whole_ranges_first.store(2, Ordering::Relaxed);
+    fx.remote.short_ranges.store(2, Ordering::Relaxed);
+
+    let result = try_recover(&fx, &mut client, WRITER, prepared).await;
+
+    let shown = format!("{:?}", result.as_ref().err());
+    let class = result
+        .err()
+        .map(|error| crate::sync::failure_class(&crate::CoordinationError::Recovery(error)));
+    assert_eq!(
+        (
+            shown,
+            class,
+            fx.remote.whole_ranges_first.load(Ordering::Relaxed),
+            fx.remote.short_ranges.load(Ordering::Relaxed),
+            fx.remote.publication_sends.lock().unwrap().len(),
+        ),
+        (
+            format!(
+                "{:?}",
+                Some(crate::RecoveryError::RemoteIntegrity("recovery merge"))
+            ),
+            Some(crate::FailureClass::Corrupt),
+            0,
+            0,
+            0,
+        ),
+        "(result, failure class, whole answers left, short answers left, publication sends)"
+    );
+}
+
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,

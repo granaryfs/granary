@@ -652,13 +652,10 @@ fn landing_with_an_empty_carrier_root_is_blocked_without_sending() {
     );
 }
 
-#[test]
-fn landed_reselection_refuses_a_corrupt_selected_chain_before_registering() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let cut = displaced(&runtime, false, true);
+/// A displaced cut whose authority row selects a re-signed copy of its
+/// root, so explicit recovery must prove that selection, and its volume.
+fn reselected(runtime: &tokio::runtime::Runtime) -> (LandingCut, granary_core::root::VolumeName) {
+    let cut = displaced(runtime, false, true);
     let mut selected =
         granary_core::root::decode_root(&cut.remote.authority.lock().unwrap().root).unwrap();
     let volume = selected.volume.clone();
@@ -671,21 +668,35 @@ fn landed_reselection_refuses_a_corrupt_selected_chain_before_registering() {
         };
         authority.root = selected;
     }
+    (cut, volume)
+}
+
+/// The register intents the cut's authority has received for `volume`.
+fn registers(cut: &LandingCut, volume: &granary_core::root::VolumeName) -> usize {
+    cut.remote
+        .authority
+        .lock()
+        .unwrap()
+        .sends
+        .iter()
+        .filter(|bytes| intent::decode_register(bytes, volume, |_, _| true).is_ok())
+        .count()
+}
+
+#[test]
+fn landed_reselection_refuses_a_corrupt_selected_chain_before_registering() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (cut, volume) = reselected(&runtime);
     // After the journal-base read, verify_base reads the head and its parent;
     // selected_relation then re-reads the head and fetches that parent again.
     let probes = cut.remote.probes.load(Ordering::Relaxed);
     cut.remote
         .corrupt_probe
         .store(probes + 5, Ordering::Relaxed);
-    let registers = cut
-        .remote
-        .authority
-        .lock()
-        .unwrap()
-        .sends
-        .iter()
-        .filter(|bytes| intent::decode_register(bytes, &volume, |_, _| true).is_ok())
-        .count();
+    let registers = registers(&cut, &volume);
     let publications = cut.remote.publication_sends.lock().unwrap().len();
     let result = boundary_command_with_ack(
         &cut.scratch,
@@ -701,15 +712,7 @@ fn landed_reselection_refuses_a_corrupt_selected_chain_before_registering() {
     assert_eq!(
         (
             result.err().map(|error| error.to_string()),
-            cut.remote
-                .authority
-                .lock()
-                .unwrap()
-                .sends
-                .iter()
-                .filter(|bytes| { intent::decode_register(bytes, &volume, |_, _| true).is_ok() })
-                .count()
-                - registers,
+            self::registers(&cut, &volume) - registers,
             cut.remote.publication_sends.lock().unwrap().len() - publications,
             local.recovery_rule().unwrap(),
         ),
@@ -720,6 +723,75 @@ fn landed_reselection_refuses_a_corrupt_selected_chain_before_registering() {
             RecoveryRule::LandedUnrefreshed,
         ),
         "a signed head with an unavailable parent must not authorize a refresh"
+    );
+}
+
+/// Explicit recovery that meets a frozen extent the remote answers short
+/// twice refuses with the remote integrity class, whether the boundary's
+/// opening walk of the journal base's structure meets it or the proof of
+/// the landed selection does in its walk of the head's (where
+/// `WritableRecoveryRequired` was the answer for local state), registers
+/// nothing, publishes nothing and leaves the landing unrefreshed. In the
+/// boundary case, its walk gets both short answers. In the selection-proof
+/// case, the boundary walk gets one whole answer, then the proof gets both
+/// short answers. Case count 2.
+#[test]
+fn explicit_recovery_refuses_a_persistently_short_extent_as_remote_integrity() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut observed = Vec::new();
+    for (case, whole_first) in [("boundary", 0), ("selection proof", 1)] {
+        let (cut, volume) = reselected(&runtime);
+        cut.remote
+            .whole_ranges_first
+            .store(whole_first, Ordering::Relaxed);
+        cut.remote.short_ranges.store(2, Ordering::Relaxed);
+        let before = registers(&cut, &volume);
+        let publications = cut.remote.publication_sends.lock().unwrap().len();
+        let result = boundary_command_with_ack(
+            &cut.scratch,
+            &cut.io,
+            &cut.remote,
+            &runtime,
+            cut.writer,
+            Some(cut.writer),
+            None,
+            FaultControl::default(),
+        );
+        let mut local = start(&cut.scratch, &cut.io, 168);
+        observed.push((
+            case,
+            result.err().map(|error| error.to_string()),
+            cut.remote.short_ranges.load(Ordering::Relaxed),
+            registers(&cut, &volume) - before,
+            cut.remote.publication_sends.lock().unwrap().len() - publications,
+            local.recovery_rule().unwrap(),
+        ));
+    }
+    let refusal = Some("RecoveryRemoteIntegrity: short frozen extent".to_owned());
+    assert_eq!(
+        observed,
+        vec![
+            (
+                "boundary",
+                refusal.clone(),
+                0,
+                0,
+                0,
+                RecoveryRule::LandedUnrefreshed
+            ),
+            (
+                "selection proof",
+                refusal,
+                0,
+                0,
+                0,
+                RecoveryRule::LandedUnrefreshed
+            ),
+        ],
+        "(case, refusal, short answers left, registers, publications, rule)"
     );
 }
 
