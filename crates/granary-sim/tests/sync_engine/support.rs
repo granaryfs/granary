@@ -534,6 +534,20 @@ impl BinStore for Remote {
     }
 }
 impl SyncRemote for Remote {
+    async fn readback_once(
+        &self,
+        _scope: &Scope,
+        _volume: &VolumeName,
+        _trusted: &TrustedKeys,
+    ) -> Result<IntentReply, IntentTransportError> {
+        yield_once().await;
+        Ok(reply(
+            200,
+            None,
+            Some(intent::MEDIA_READBACK),
+            self.authority.lock().unwrap().readback(),
+        ))
+    }
     async fn register_once(
         &self,
         request: &PendingIntent,

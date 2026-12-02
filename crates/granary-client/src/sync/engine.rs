@@ -20,6 +20,7 @@ use granary_core::{
     hash::GrainId,
     manifest::FileGrains,
     overlay_ownership::Operation,
+    retained_submission::Scope,
     root::VolumeName,
 };
 use granary_store::crypto::{SigningKey, TrustedKeys};
@@ -96,14 +97,17 @@ pub(crate) fn failure_class(error: &CoordinationError) -> crate::observe::Failur
             | "IntentRetryNotEligible"
             | "SyncCommitRebaseUnavailable"
             | "ViewRootUnavailable"
-            | "RecoveryResidualUnavailable" => Class::Unavailable,
+            | "RecoveryResidualUnavailable"
+            | "WritableIntentUnavailable" => Class::Unavailable,
             "SyncBase"
             | "SyncRechunkContent"
             | "SyncCommitSignature"
             | "SyncCommitManifest"
             | "SyncCommitRebaseManifest"
             | "SyncCommitContainment"
-            | "SyncProjectedBinding" => Class::Corrupt,
+            | "SyncProjectedBinding"
+            | "WritableIntentDiscoveryInvalid"
+            | "IntentLandedReplayInvalid" => Class::Corrupt,
             #[cfg(any(test, feature = "overlay-fault-tests"))]
             "SyncInjectedFault" => Class::Io,
             "IntentPersistencePoisoned" | "IntentCapExhausted" => Class::Io,
@@ -548,6 +552,11 @@ mod tests {
 /// Implementations must bound reads and keep inserted objects available through
 /// completion and subsequent checkpoint reads, under their own cache policy.
 pub trait SyncContent: GrainSource + Send + Sync {
+    /// Give the commit engine its own content bridge. Local providers share
+    /// their existing handle; mounted content may narrow its admission.
+    fn for_commit_lane(self: Arc<Self>) -> Arc<Self> {
+        self
+    }
     /// Bind remote reads to the operation's runtime and absolute deadline.
     /// Local providers use the default; remote providers must override it.
     /// The engine calls bound providers only on blocking workers.
@@ -669,6 +678,14 @@ where
 
 /// One exact attempt. The engine owns dispatch admission, timing and retries.
 pub trait SyncRemote: BinStore {
+    /// Read one authenticated authority snapshot before retiring an expired
+    /// landed refresh in a live commit lane.
+    fn readback_once(
+        &self,
+        scope: &Scope,
+        volume: &VolumeName,
+        trusted: &TrustedKeys,
+    ) -> impl Future<Output = Result<IntentReply, IntentTransportError>> + Send;
     fn register_once(
         &self,
         request: &PendingIntent,
@@ -681,6 +698,17 @@ pub trait SyncRemote: BinStore {
     ) -> impl Future<Output = Result<IntentReply, IntentTransportError>> + Send;
 }
 impl SyncRemote for HttpStore {
+    async fn readback_once(
+        &self,
+        scope: &Scope,
+        volume: &VolumeName,
+        trusted: &TrustedKeys,
+    ) -> Result<IntentReply, IntentTransportError> {
+        self.intent_readback_once(scope, volume, |doc, prefix| {
+            granary_store::crypto::check_signatures(doc, prefix, trusted).is_ok()
+        })
+        .await
+    }
     async fn register_once(
         &self,
         request: &PendingIntent,
@@ -1743,7 +1771,7 @@ where
                 store,
                 volume,
                 remote,
-                content,
+                content: content.for_commit_lane(),
                 wall,
                 monotonic,
                 runtime,

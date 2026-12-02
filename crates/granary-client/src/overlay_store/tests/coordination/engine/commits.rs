@@ -1165,6 +1165,7 @@ async fn expired_fenced_takeover_skips_retained_release_and_landed_refresh() {
                 })
                 .unwrap(),
                 context: vec![],
+                landing: false,
                 first: expires - 1,
                 eligible: expires - 1,
                 expires: expires + 1,
@@ -1337,7 +1338,7 @@ async fn landed_replay_classifier_fails_closed() {
         .store
         .lock()
         .unwrap()
-        .prepare_registration_inner(&root, vec![], &Tick(2_000), |_, _| true)
+        .prepare_registration_inner(&root, vec![], false, &Tick(2_000), |_, _| true)
         .unwrap();
     let (_scratch, _io, _remote, mut duplicate) = duplicate.reload_carrier();
     let two = duplicate
@@ -1391,8 +1392,67 @@ async fn landed_replay_classifier_fails_closed() {
             ),
             4
         ),
-        "classifier must admit a tolerated torn tail and refuse ambiguous or corrupt evidence"
+        "a newer send after a marked refresh is invalid; a torn tail remains tolerable, and corruption refuses"
     );
+}
+
+#[tokio::test]
+async fn same_root_ordinary_register_is_not_a_landed_replay() {
+    let fixture = landed_refresh_cut().await;
+    let (scratch, io, _remote, local) = fixture.reload_carrier();
+    let mut ordinary = local.snapshot().clone();
+    let pending = ordinary
+        .pending
+        .iter_mut()
+        .find(|pending| pending.operation == Operation::Register && !pending.terminal)
+        .expect("the landed root has a retained Register");
+    pending.landing = false;
+    let root = intent::decode_register(&pending.body, &ordinary.volume, |_, _| true)
+        .unwrap()
+        .root
+        .to_vec();
+    ordinary.sent += 1;
+    ordinary.allocated += 1;
+    drop(local);
+    io.mutate_recovered("ownership", |bytes| {
+        *bytes = granary_core::overlay_ownership::encode(&ordinary).unwrap();
+    });
+    io.crash();
+    let mut reopened = start(&scratch, &io, 121);
+    assert_eq!(
+        reopened
+            .landed_replay()
+            .unwrap()
+            .map(|replay| replay.request().bytes().to_vec()),
+        None,
+        "root equality cannot prove an ordinary request was prepared as a landed refresh: {root:?}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_unmarked_high_water_refresh_remains_replayable_after_upgrade() {
+    let fixture = landed_refresh_cut().await;
+    let (scratch, io, _remote, local) = fixture.reload_carrier();
+    let mut legacy = local.snapshot().clone();
+    let pending = legacy
+        .pending
+        .iter_mut()
+        .find(|pending| pending.operation == Operation::Register && !pending.terminal)
+        .unwrap();
+    pending.landing = false;
+    let body = pending.body.clone();
+    drop(local);
+    io.mutate_recovered("ownership", |bytes| {
+        *bytes = granary_core::overlay_ownership::encode(&legacy).unwrap();
+    });
+    io.crash();
+    let mut reopened = start(&scratch, &io, 121);
+    assert!(
+        reopened.marked_landed_replay().unwrap().is_none(),
+        "a live commit must mint beyond the old unmarked send"
+    );
+    let replay = reopened.landed_replay().unwrap().unwrap();
+    assert_eq!(replay.request().bytes(), body);
 }
 
 #[tokio::test]
@@ -1958,6 +2018,15 @@ async fn recorded_landed_refresh_with_a_failed_reply_settles_after_reopen() {
                 None,
             )
             .map_err(|error| error.to_string());
+        let retained = local
+            .snapshot()
+            .pending
+            .iter()
+            .find(|pending| pending.body == replay.request().bytes())
+            .expect("a judged disagreement still owes its exact refresh");
+        assert_eq!((retained.terminal, retained.answered), (false, false));
+        assert!(retained.eligible >= 2_000_000);
+        assert!(retained.eligible <= replay.expires());
         let generation = |local: &WritableStore<SimIo>| {
             intent::decode_receipt(&local.snapshot().current)
                 .unwrap()
@@ -2000,7 +2069,7 @@ async fn recorded_landed_refresh_with_a_failed_reply_settles_after_reopen() {
             later.landed_replay().unwrap().is_none(),
         ));
     }
-    let retried = Ok(IntentCompletion::Unknown);
+    let disagreed = Err("intent refused: IntentBackendDisagreement".to_owned());
     assert_eq!(
         observed,
         [
@@ -2008,7 +2077,7 @@ async fn recorded_landed_refresh_with_a_failed_reply_settles_after_reopen() {
                 IntentTransportError::Backend,
                 false,
                 200,
-                retried.clone(),
+                disagreed.clone(),
                 true,
                 Some(Ok(())),
                 true,
@@ -2018,7 +2087,7 @@ async fn recorded_landed_refresh_with_a_failed_reply_settles_after_reopen() {
                 IntentTransportError::Backend,
                 true,
                 200,
-                retried,
+                disagreed,
                 true,
                 Some(Ok(())),
                 true,
@@ -2036,6 +2105,183 @@ async fn recorded_landed_refresh_with_a_failed_reply_settles_after_reopen() {
             ),
         ],
         "a recorded refresh must stay retained until exact replay or readback settles it"
+    );
+}
+
+#[tokio::test]
+async fn unrecorded_landed_disagreement_survives_until_expired_readback() {
+    for judged_reply in [false, true] {
+        let (scratch, io, remote, mut local) = landed_refresh_cut().await.reload_carrier();
+        let replay = local.landed_replay().unwrap().unwrap();
+        let body = replay.request().bytes().to_vec();
+        local
+            .dispatch_landed_replay(replay.request(), &Tick(2_000_000))
+            .unwrap();
+        let answer = reply(401, Some("no-principal"), None, vec![]);
+        let response = if judged_reply {
+            Ok(&answer)
+        } else {
+            Err(IntentTransportError::Backend)
+        };
+        let completion = local
+            .complete_landed_replay(
+                replay.request(),
+                response,
+                &Tick(2_000_001),
+                &mut SeededRng::new(1),
+                0,
+                None,
+            )
+            .map_err(|error| error.to_string());
+        let retained = local
+            .snapshot()
+            .pending
+            .iter()
+            .find(|pending| pending.body == body)
+            .map(|pending| (pending.terminal, pending.answered));
+        assert_eq!(
+            (completion, retained),
+            (
+                Err("intent refused: IntentBackendDisagreement".to_owned()),
+                Some((false, false))
+            ),
+            "judged_reply={judged_reply}: a disagreement cannot retire the exact refresh"
+        );
+        drop(local);
+        io.crash();
+        let mut later = start(&scratch, &io, 121);
+        let later_replay = later.landed_replay().unwrap().unwrap();
+        assert_eq!(later_replay.request().bytes(), body);
+        let authority = remote.authority.lock().unwrap();
+        let row = authority.row.unwrap();
+        let current = intent::ReadbackRow {
+            writer: row.writer,
+            epoch: row.epoch,
+            generation: row.generation,
+            root: &authority.root,
+        };
+        later
+            .settle_expired_landed_replay(
+                &later_replay,
+                Some(&current),
+                &Tick(later_replay.expires()),
+            )
+            .unwrap();
+        assert!(later.landed_replay().unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn landed_refresh_completion_after_live_marker_clears_retains_judged_reply() {
+    let (_scratch, _io, _remote, mut local) = landed_refresh_cut().await.reload_carrier();
+    let replay = local.landed_replay().unwrap().unwrap();
+    let body = replay.request().bytes().to_vec();
+    assert_eq!(local.landing_refresh_for_test(), None);
+    local.dispatch(replay.request(), &Tick(2_000_000)).unwrap();
+    let answer = reply(401, Some("no-principal"), None, vec![]);
+    let completion = local
+        .complete(
+            replay.request(),
+            Ok(&answer),
+            &Tick(2_000_001),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+        .map_err(|error| error.to_string());
+    let retained = local
+        .snapshot()
+        .pending
+        .iter()
+        .find(|pending| pending.body == body)
+        .map(|pending| (pending.terminal, pending.answered));
+    assert_eq!(
+        (completion, retained),
+        (
+            Err("intent refused: IntentBackendDisagreement".to_owned()),
+            Some((false, false))
+        ),
+        "a queued completion after a cancelled live guard must preserve the proven refresh"
+    );
+}
+
+#[tokio::test]
+async fn live_landing_mints_beyond_same_root_ordinary_and_later_send() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    let faults = fixture.store.lock().unwrap().fault_control();
+    faults.arm("sync.commit", "landed_readback", 1, FaultAction::Block);
+    let mut entropy = Entropy(80);
+    let mut delay = Delay;
+    let mut driving = Box::pin(fixture.engine.drive_commit(
+        &lane,
+        &mut entropy,
+        &mut delay,
+        RecoveryIntent::Continue,
+        SyncOptions::default(),
+    ));
+    hold_at_seam(&mut driving, &faults, "sync.commit", "landed_readback").await;
+    let landed_root = fixture
+        .remote
+        .published
+        .lock()
+        .unwrap()
+        .last_key_value()
+        .unwrap()
+        .1
+        .clone();
+    let (old_generation, sent_before) = {
+        let mut local = fixture.store.lock().unwrap();
+        let old = local
+            .prepare_registration_inner(&landed_root, vec![], false, &Tick(2_000), |_, _| true)
+            .unwrap();
+        let old_generation = crate::writable_store::sync_engine::generation(&old).unwrap();
+        let other_root = root(local.writer_uuid(), 3);
+        assert_ne!(other_root, landed_root);
+        local
+            .prepare_registration_inner(&other_root, vec![], false, &Tick(2_001), |_, _| true)
+            .unwrap();
+        (old_generation, local.snapshot().sent)
+    };
+    faults.resume();
+    let result = driving.await.unwrap();
+    let sent_refresh = fixture
+        .remote
+        .attempts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    let refresh = intent::decode_register(
+        &sent_refresh,
+        &fixture.store.lock().unwrap().snapshot().volume,
+        |_, _| true,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            matches!(result.outcome, PublicationOutcome::Landed(_)),
+            old_generation < sent_before,
+            refresh.generation > sent_before,
+            refresh.root == landed_root,
+            fixture
+                .store
+                .lock()
+                .unwrap()
+                .snapshot()
+                .pending
+                .iter()
+                .all(|pending| pending.terminal
+                    || pending.generation().unwrap() > refresh.generation),
+        ),
+        (true, true, true, true, true),
+        "the landed refresh must outrank every earlier ordinary send"
     );
 }
 

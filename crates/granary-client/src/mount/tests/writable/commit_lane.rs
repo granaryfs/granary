@@ -495,9 +495,8 @@ fn first_attempt(
 }
 
 /// Each commit-lane fault stops the first attempt; the retry lands once and
-/// only then does the old view close, except after a refresh fault, where the
-/// pending refresh keeps the lane from landing in this process. A fault before
-/// or after a rebase retries on an explicit recovery and lands the merge.
+/// only then does the old view close. A fault before or after a rebase retries
+/// on an explicit recovery and lands the merge.
 #[test]
 fn commit_lane_fault_routes_fail_once_then_land_and_close_the_view() {
     use granary_fuse::{MountBackend as _, MountError, WriteError};

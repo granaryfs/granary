@@ -108,6 +108,7 @@ fn fenced_unconsented_takeover_requires_dispatched_unanswered_terminal_evidence(
         })
         .unwrap(),
         context: vec![],
+        landing: false,
         first: 1,
         expires: 3,
         eligible: 2,
@@ -246,6 +247,7 @@ fn maximum_fixture() -> Carrier {
         operation,
         body,
         context: vec![0; CONTEXT_MAX],
+        landing: false,
         first: 0,
         expires: 86_400_000,
         eligible: 0,
@@ -282,6 +284,33 @@ fn maximum_fixture() -> Carrier {
         .unwrap(),
     ));
     c
+}
+
+#[test]
+fn landed_register_provenance_roundtrips_in_pending_flags() {
+    let mut carrier = maximum_fixture();
+    let register = carrier
+        .pending
+        .iter_mut()
+        .find(|pending| pending.operation == Operation::Register)
+        .unwrap();
+    register.context.clear();
+    register.landing = true;
+    let encoded = encode(&carrier).unwrap();
+    assert_eq!(decode(&encoded).unwrap(), carrier);
+
+    let mut wrong_operation = carrier.clone();
+    wrong_operation.pending[0].landing = true;
+    assert_eq!(encode(&wrong_operation), Err(Error("landing operation")));
+
+    let mut captured = carrier;
+    let register = captured
+        .pending
+        .iter_mut()
+        .find(|pending| pending.operation == Operation::Register)
+        .unwrap();
+    register.context.push(1);
+    assert_eq!(encode(&captured), Err(Error("landing context")));
 }
 
 #[test]

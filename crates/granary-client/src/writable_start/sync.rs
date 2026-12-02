@@ -337,6 +337,8 @@ pub struct MountSyncContent<R, P: OverlayIo = crate::OverlayDisk, E = TokioSyncR
     /// Reads past the readiness gate, for a start finishing a store before
     /// it serves.
     recovery: bool,
+    /// Commit engine content can read past only a durably marked refresh.
+    commit_content: bool,
 }
 
 impl<R, P: OverlayIo, E> Clone for MountSyncContent<R, P, E> {
@@ -349,6 +351,7 @@ impl<R, P: OverlayIo, E> Clone for MountSyncContent<R, P, E> {
                 .as_ref()
                 .map(|(runtime, deadline)| (runtime.clone(), *deadline)),
             recovery: self.recovery,
+            commit_content: self.commit_content,
         }
     }
 }
@@ -369,6 +372,7 @@ impl<R, P: OverlayIo> MountSyncContent<R, P> {
             remote,
             operation: None,
             recovery: true,
+            commit_content: false,
         }
     }
 }
@@ -404,6 +408,7 @@ impl<R, P: OverlayIo, E> MountSyncContent<R, P, E> {
             remote: self.remote.clone(),
             operation: Some((runtime, deadline)),
             recovery: self.recovery,
+            commit_content: self.commit_content,
         }
     }
 
@@ -415,6 +420,8 @@ impl<R, P: OverlayIo, E> MountSyncContent<R, P, E> {
     ) -> Result<crate::ImmutableContent<'a>, CoordinationError> {
         if self.recovery {
             local.immutable_content_for_recovery()
+        } else if self.commit_content {
+            local.immutable_content_for_commit()
         } else {
             local.immutable_content()
         }
@@ -608,6 +615,12 @@ impl<R: BinStore + Send + Sync + 'static, P: OverlayIo + Send, E: SyncRuntime + 
 impl<R: BinStore + Send + Sync + 'static, P: OverlayIo + Send, E: SyncRuntime + 'static> SyncContent
     for MountSyncContent<R, P, E>
 {
+    fn for_commit_lane(self: Arc<Self>) -> Arc<Self> {
+        let mut content = (*self).clone();
+        content.commit_content = true;
+        Arc::new(content)
+    }
+
     fn with_deadline<E2: SyncRuntime + 'static>(
         &self,
         runtime: Arc<E2>,
@@ -1903,6 +1916,7 @@ impl<R, P: OverlayIo> WritableMount<R, P> {
             remote,
             operation: None,
             recovery: false,
+            commit_content: false,
         })
     }
 
@@ -2570,6 +2584,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
             remote: view_remote,
             operation: None,
             recovery: false,
+            commit_content: false,
         };
         self.view_boundary = Some(Arc::new(MountViewBoundary::new(
             observer.clone(),
@@ -2769,6 +2784,7 @@ pub fn sync_mount_error(error: &CoordinationError) -> granary_fuse::MountSyncErr
         CoordinationError::Refused(reason) => match *reason {
             "SyncCancelled" => return S::Cancelled,
             "ViewPending" | "SyncBaseBinding" => return S::ViewPending,
+            "WritableIntentAccessRefused" => M::Access,
             "IntentOverQuota" => M::Quota,
             "IntentCapExhausted"
             | "IntentCapOverflow"
@@ -2788,7 +2804,8 @@ pub fn sync_mount_error(error: &CoordinationError) -> granary_fuse::MountSyncErr
             | "IntentEntropyUnavailable"
             | "IntentAttemptsExhausted"
             | "ViewRootUnavailable"
-            | "RecoveryResidualUnavailable" => M::Unavailable,
+            | "RecoveryResidualUnavailable"
+            | "WritableIntentUnavailable" => M::Unavailable,
             "SyncBase"
             | "SyncRechunkContent"
             | "SyncCommitSignature"
@@ -2800,7 +2817,8 @@ pub fn sync_mount_error(error: &CoordinationError) -> granary_fuse::MountSyncErr
             | "IntentPreparedSignature"
             | "IntentPendingSignature"
             | "IntentLandedReplayInvalid"
-            | "IntentCarrierChanged" => M::Corrupt,
+            | "IntentCarrierChanged"
+            | "WritableIntentDiscoveryInvalid" => M::Corrupt,
             _ => M::Io,
         },
         CoordinationError::Overlay(error) => match error {

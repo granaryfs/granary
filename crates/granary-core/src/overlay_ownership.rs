@@ -109,6 +109,9 @@ pub struct Pending {
     pub operation: Operation,
     pub body: Vec<u8>,
     pub context: Vec<u8>,
+    /// This Register was prepared to refresh an already landed commit.
+    /// Stored with its request so cancellation cannot erase its provenance.
+    pub landing: bool,
     pub first: u64,
     pub expires: u64,
     pub eligible: u64,
@@ -268,6 +271,11 @@ impl Carrier {
         let mut previous = None;
         let mut counts = [0usize; 3];
         for p in &self.pending {
+            require(
+                !p.landing || p.operation == Operation::Register,
+                "landing operation",
+            )?;
+            require(!p.landing || p.context.is_empty(), "landing context")?;
             require(
                 p.context.len() <= CONTEXT_MAX && p.answer.len() <= 125,
                 "pending context",
@@ -446,7 +454,7 @@ pub fn encode(c: &Carrier) -> Result<Vec<u8>, Error> {
             out.extend_from_slice(&n.to_be_bytes());
         }
         out.extend_from_slice(&p.attempts.to_be_bytes());
-        out.push(u8::from(p.terminal) | (u8::from(p.answered) << 1));
+        out.push(u8::from(p.terminal) | (u8::from(p.answered) << 1) | (u8::from(p.landing) << 2));
         put(&mut out, &p.answer)?;
     }
     require(out.len() <= MAX_BYTES - 32, "file cap")?;
@@ -562,14 +570,16 @@ fn decode_pending(c: &mut Cursor<'_>) -> Result<Vec<Pending>, Error> {
         let eligible = tick(c)?;
         let attempts = c.u32().map_err(|_| Error("truncated"))?;
         let flags = byte(c)?;
-        require(flags <= 3, "terminal")?;
+        require(flags <= 7, "terminal")?;
         let terminal = flags & 1 != 0;
         let answered = flags & 2 != 0;
+        let landing = flags & 4 != 0;
         let answer = blob(c, 125)?.to_vec();
         pending.push(Pending {
             operation,
             body,
             context,
+            landing,
             first,
             expires,
             eligible,

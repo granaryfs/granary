@@ -1135,6 +1135,7 @@ impl<P: OverlayIo> WritableStore<P> {
                         operation: Operation::Register,
                         body,
                         context: Vec::new(),
+                        landing: false,
                         first: 0,
                         expires: u64::MAX,
                         eligible: 0,

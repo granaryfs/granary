@@ -1112,6 +1112,14 @@ impl AuthorityTransport for Cut {
     }
 }
 impl SyncRemote for Cut {
+    async fn readback_once(
+        &self,
+        scope: &Scope,
+        volume: &VolumeName,
+        trusted: &TrustedKeys,
+    ) -> Result<IntentReply, IntentTransportError> {
+        granary_client::SyncRemote::readback_once(&self.inner, scope, volume, trusted).await
+    }
     async fn register_once(
         &self,
         request: &PendingIntent,

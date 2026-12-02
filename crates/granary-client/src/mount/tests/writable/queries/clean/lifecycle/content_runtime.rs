@@ -154,6 +154,14 @@ impl crate::AuthorityTransport for LostRegistration {
     }
 }
 impl crate::SyncRemote for LostRegistration {
+    async fn readback_once(
+        &self,
+        scope: &granary_core::retained_submission::Scope,
+        volume: &granary_core::root::VolumeName,
+        trusted: &granary_store::crypto::TrustedKeys,
+    ) -> Result<IntentReply, IntentTransportError> {
+        crate::SyncRemote::readback_once(&self.authority, scope, volume, trusted).await
+    }
     async fn register_once(
         &self,
         request: &PendingIntent,

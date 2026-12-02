@@ -5,6 +5,56 @@ use super::*;
 use granary_core::overlay_ownership::Operation;
 use granary_fuse::{MountBackend as _, OverlayMutation as M};
 
+#[test]
+fn mounted_commit_reuses_a_judged_landed_refresh_after_view_closes() {
+    let mut fixture = EngineMount::new();
+    dirty(&mut fixture);
+    let lane = fixture.construct(70).unwrap();
+    fixture.state.lock().unwrap().backend_registration_once = true;
+    let first = fixture
+        .drive(&lane, 80)
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(
+        first.as_deref(),
+        Some("intent refused: IntentBackendDisagreement")
+    );
+    let sent = fixture.state.lock().unwrap().sends.last().unwrap().clone();
+    let mediator = fixture.ready.backend_for_test().shared_mediator().clone();
+    assert_eq!(
+        mediator
+            .with(crate::writable_store::WritableStore::check_readiness)
+            .err()
+            .map(|error| error.to_string()),
+        Some("intent refused: WritableRecoveryRequired".to_owned())
+    );
+    assert!(
+        mediator
+            .with(crate::writable_store::WritableStore::check_commit_readiness)
+            .is_ok()
+    );
+    let eligible = mediator
+        .with(|store| {
+            Ok(store
+                .snapshot()
+                .pending
+                .iter()
+                .find(|pending| pending.landing && !pending.terminal)
+                .expect("the judged refresh remains pending")
+                .eligible)
+        })
+        .unwrap();
+    fixture.state.lock().unwrap().tick = eligible + 1;
+
+    let resumed = fixture.drive(&lane, 81);
+    assert!(
+        landed(&resumed),
+        "the mounted engine must read its pinned content and land: {resumed:?}"
+    );
+    assert_eq!(fixture.state.lock().unwrap().sends.last(), Some(&sent));
+    assert_eq!(remote_seq(&fixture.tree, &fixture.runtime), 2);
+}
+
 fn drive_in_background(
     fixture: &EngineMount,
     lane: crate::RetainedCommit,

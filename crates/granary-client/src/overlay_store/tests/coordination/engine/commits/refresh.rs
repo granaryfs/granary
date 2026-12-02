@@ -33,6 +33,58 @@ async fn drive_to_refresh(fixture: &Fixture) -> HeldDrive {
     driving
 }
 
+#[tokio::test]
+async fn live_lane_resumes_a_marked_refresh_interrupted_before_dispatch() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    let faults = fixture.store.lock().unwrap().fault_control();
+    faults.arm("sync.commit", "landed_refresh", 1, FaultAction::Fail);
+    let first = fixture
+        .engine
+        .drive_commit(
+            &lane,
+            &mut Entropy(80),
+            &mut Delay,
+            RecoveryIntent::Continue,
+            SyncOptions::default(),
+        )
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        first
+            .as_deref()
+            .is_some_and(|error| error.contains("SyncInjectedFault"))
+    );
+    let retained = fixture.store.lock().unwrap().snapshot().pending.clone();
+    assert!(
+        retained
+            .iter()
+            .any(|pending| pending.landing && pending.attempts == 0)
+    );
+    assert!(fixture.remote.attempts.lock().unwrap().is_empty());
+
+    let resumed = fixture
+        .engine
+        .drive_commit(
+            &lane,
+            &mut Entropy(81),
+            &mut Delay,
+            RecoveryIntent::Continue,
+            SyncOptions::default(),
+        )
+        .await
+        .map(|result| matches!(result.outcome, PublicationOutcome::Landed(_)))
+        .map_err(|error| error.to_string());
+    assert_eq!(resumed, Ok(true));
+    assert_eq!(fixture.remote.attempts.lock().unwrap().len(), 1);
+}
+
 /// The journal and every stage file a crash right now would leave.
 fn overlay_disk(io: &SimIo) -> (Vec<u8>, BTreeMap<String, Vec<u8>>) {
     let journal = io
@@ -180,6 +232,345 @@ async fn commit_lane_refresh_admission_ends_with_its_finish() {
         cases += 1;
     }
     assert_eq!(cases, 2);
+}
+
+#[tokio::test]
+async fn judged_landed_refresh_disagreement_reuses_exact_request_on_live_resume() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    let before = fixture.remote.attempts.lock().unwrap().len();
+    fixture.remote.backend_once.store(true, Ordering::Relaxed);
+    let first = Box::pin(fixture.engine.drive_commit(
+        &lane,
+        &mut Entropy(80),
+        &mut Delay,
+        RecoveryIntent::Continue,
+        SyncOptions::default(),
+    ))
+    .await
+    .err()
+    .map(|error| error.to_string());
+    let retained = {
+        let mut store = fixture.store.lock().unwrap();
+        let pending = store
+            .snapshot()
+            .pending
+            .iter()
+            .find(|pending| pending.operation == Operation::Register && !pending.terminal)
+            .expect("the failed landed refresh stays unresolved");
+        assert!(!pending.answered);
+        assert!(
+            pending.landing,
+            "the retained request needs durable landing provenance"
+        );
+        let body = pending.body.clone();
+        assert_eq!(store.landing_refresh_for_test(), None);
+        assert_eq!(
+            store.check_readiness().err().map(|error| error.to_string()),
+            Some("intent refused: WritableRecoveryRequired".to_owned()),
+            "the mounted view must remain closed before installation"
+        );
+        assert!(
+            store.check_commit_readiness().is_ok(),
+            "a live commit must be able to read content while resuming its marked refresh"
+        );
+        body
+    };
+    assert_eq!(
+        first,
+        Some("intent refused: IntentBackendDisagreement".to_owned())
+    );
+    assert_eq!(fixture.remote.attempts.lock().unwrap().len(), before + 1);
+
+    let resumed = Box::pin(fixture.engine.drive_commit(
+        &lane,
+        &mut Entropy(81),
+        &mut Delay,
+        RecoveryIntent::Continue,
+        SyncOptions::default(),
+    ))
+    .await
+    .map(|result| matches!(result.outcome, PublicationOutcome::Landed(_)))
+    .map_err(|error| error.to_string());
+    let attempts = fixture.remote.attempts.lock().unwrap();
+    assert_eq!(resumed, Ok(true));
+    assert_eq!(attempts.len(), before + 2);
+    assert!(
+        attempts[before..].iter().all(|body| body == &retained),
+        "resume must send the exact retained refresh twice"
+    );
+    assert_eq!(fixture.registered().seq, 2);
+    assert_eq!(fixture.remote.publication_sends.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn expired_live_landed_refresh_settles_recorded_answer_before_resume() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    fixture.remote.backend_once.store(true, Ordering::Relaxed);
+    let first = fixture
+        .engine
+        .drive_commit(
+            &lane,
+            &mut Entropy(80),
+            &mut Delay,
+            RecoveryIntent::Continue,
+            SyncOptions::default(),
+        )
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(
+        first.as_deref(),
+        Some("intent refused: IntentBackendDisagreement")
+    );
+    let expires = fixture
+        .store
+        .lock()
+        .unwrap()
+        .marked_landed_replay()
+        .unwrap()
+        .unwrap()
+        .expires();
+    let sends = fixture.remote.attempts.lock().unwrap().len();
+    fixture
+        .remote
+        .time
+        .wall
+        .store(expires / 1000 + 1, Ordering::Relaxed);
+
+    let resumed = fixture
+        .engine
+        .drive_commit(
+            &lane,
+            &mut Entropy(81),
+            &mut Delay,
+            RecoveryIntent::Continue,
+            SyncOptions::default(),
+        )
+        .await
+        .map(|result| matches!(result.outcome, PublicationOutcome::Landed(_)))
+        .map_err(|error| error.to_string());
+    assert_eq!(resumed, Ok(true));
+    assert_eq!(fixture.remote.attempts.lock().unwrap().len(), sends);
+    assert_eq!(fixture.registered().seq, 2);
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one expiry reconciliation scenario")]
+async fn expired_live_landed_refresh_replaces_an_unrecorded_request() {
+    let fixture = Fixture::new().await;
+    let key = SigningKey::from_seed(&[39; 32]).unwrap();
+    let mut signed_prior = fixture.registered();
+    signed_prior.sigs = vec![RootSig {
+        key_id: key.key_id(),
+        sig: key.sign(&granary_core::root::signing_prefix_of(&signed_prior).unwrap()),
+    }];
+    let signed_base = granary_core::root::encode_root(&signed_prior).unwrap();
+    let prior_request = {
+        let mut store = fixture.store.lock().unwrap();
+        let request = store
+            .prepare_registration(&signed_base, vec![], &Tick(1001), |_, _| true)
+            .unwrap();
+        store.dispatch(&request, &Tick(1001)).unwrap();
+        request
+    };
+    let prior_reply = fixture
+        .remote
+        .authority
+        .lock()
+        .unwrap()
+        .send(&prior_request);
+    fixture
+        .store
+        .lock()
+        .unwrap()
+        .complete(
+            &prior_request,
+            Ok(&prior_reply),
+            &Tick(1002),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+        .unwrap();
+    fixture.create("local", b"sealed");
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    let (prior, prior_root) = {
+        let authority = fixture.remote.authority.lock().unwrap();
+        (authority.row.unwrap(), authority.root.clone())
+    };
+    fixture.remote.backend_once.store(true, Ordering::Relaxed);
+    let first = fixture
+        .engine
+        .drive_commit(
+            &lane,
+            &mut Entropy(80),
+            &mut Delay,
+            RecoveryIntent::Continue,
+            SyncOptions::default(),
+        )
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(
+        first.as_deref(),
+        Some("intent refused: IntentBackendDisagreement")
+    );
+    let expires = fixture
+        .store
+        .lock()
+        .unwrap()
+        .marked_landed_replay()
+        .unwrap()
+        .unwrap()
+        .expires();
+    let sent = fixture
+        .remote
+        .attempts
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    {
+        let mut authority = fixture.remote.authority.lock().unwrap();
+        authority.row = Some(prior);
+        authority.root = prior_root;
+    }
+    fixture
+        .remote
+        .time
+        .wall
+        .store(expires / 1000 + 1, Ordering::Relaxed);
+
+    let resumed = fixture
+        .engine
+        .drive_commit(
+            &lane,
+            &mut Entropy(81),
+            &mut Delay,
+            RecoveryIntent::Continue,
+            SyncOptions::default(),
+        )
+        .await
+        .map(|result| matches!(result.outcome, PublicationOutcome::Landed(_)))
+        .map_err(|error| error.to_string());
+    assert_eq!(resumed, Ok(true));
+    let sends = fixture.remote.attempts.lock().unwrap();
+    assert_ne!(
+        sends.last(),
+        Some(&sent),
+        "a fresh generation replaces the expired request"
+    );
+    assert_eq!(fixture.registered().seq, 2);
+}
+
+#[tokio::test]
+async fn expired_live_landed_refresh_refuses_conflicting_or_unavailable_readback() {
+    for outcome in ["foreign", "unavailable", "http_503", "rate_limited"] {
+        let fixture = Fixture::new().await;
+        fixture.create("local", b"sealed");
+        let lane = fixture
+            .engine
+            .construct_commit(SyncOptions::default(), &mut Entropy(70))
+            .await
+            .unwrap();
+        fixture.remote.backend_once.store(true, Ordering::Relaxed);
+        let first = fixture
+            .engine
+            .drive_commit(
+                &lane,
+                &mut Entropy(80),
+                &mut Delay,
+                RecoveryIntent::Continue,
+                SyncOptions::default(),
+            )
+            .await
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            first.as_deref(),
+            Some("intent refused: IntentBackendDisagreement")
+        );
+        let expires = fixture
+            .store
+            .lock()
+            .unwrap()
+            .marked_landed_replay()
+            .unwrap()
+            .unwrap()
+            .expires();
+        let sends = fixture.remote.attempts.lock().unwrap().len();
+        if outcome == "foreign" {
+            fixture
+                .remote
+                .authority
+                .lock()
+                .unwrap()
+                .row
+                .as_mut()
+                .unwrap()
+                .generation += 1;
+        } else if outcome == "unavailable" {
+            *fixture.remote.readback_failure.lock().unwrap() =
+                Some(IntentTransportError::Transport);
+        } else {
+            *fixture.remote.readback_response.lock().unwrap() = Some(if outcome == "http_503" {
+                reply(503, None, None, vec![])
+            } else {
+                reply(429, Some("rate-limited"), None, vec![])
+            });
+        }
+        fixture
+            .remote
+            .time
+            .wall
+            .store(expires / 1000 + 1, Ordering::Relaxed);
+
+        let resumed = fixture
+            .engine
+            .drive_commit(
+                &lane,
+                &mut Entropy(81),
+                &mut Delay,
+                RecoveryIntent::Continue,
+                SyncOptions::default(),
+            )
+            .await
+            .err()
+            .map(|error| error.to_string());
+        let expected = if outcome == "foreign" {
+            "intent refused: IntentExpiredRegisterUnresolved"
+        } else {
+            "intent refused: WritableIntentUnavailable"
+        };
+        assert_eq!(resumed.as_deref(), Some(expected), "outcome={outcome}");
+        assert_eq!(fixture.remote.attempts.lock().unwrap().len(), sends);
+        assert!(
+            fixture
+                .store
+                .lock()
+                .unwrap()
+                .marked_landed_replay()
+                .unwrap()
+                .is_some()
+        );
+    }
 }
 
 #[tokio::test]
@@ -626,19 +1017,19 @@ async fn stored_landing_replay_uses_the_journal_even_without_completion_material
                         .map(|e| e.to_string())
                 ),
                 (
-                    if material == "wrong-seq" {
+                    if matches!(material, "wrong-seq" | "foreign-prefix") {
                         Err("intent refused: IntentLandedReplayInvalid".to_owned())
                     } else {
                         Ok(expected)
                     },
-                    if material == "wrong-seq" {
+                    if matches!(material, "wrong-seq" | "foreign-prefix") {
                         Some("intent refused: IntentLandedReplayInvalid".to_owned())
                     } else {
                         (material != "foreign-prefix")
                             .then(|| "intent refused: IntentReplayPending".to_owned())
                     }
                 ),
-                "variant={variant}, material={material}: replay and succession binding"
+                "variant={variant}, material={material}: a marked refresh whose landing proof conflicts must refuse before succession"
             );
             cases += 1;
         }

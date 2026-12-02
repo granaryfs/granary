@@ -308,11 +308,13 @@ struct Remote {
     supersede_selection: AtomicBool,
     forget_selection: AtomicBool,
     readback_failure: Mutex<Option<IntentTransportError>>,
+    readback_response: Mutex<Option<IntentReply>>,
     objects: Arc<super::super::sync_objects::Remote>,
     authority: Arc<Mutex<Authority>>,
     time: Arc<Time>,
     hold_first: Arc<AtomicBool>,
     unknown: Arc<AtomicBool>,
+    backend_once: AtomicBool,
     hold_upload: AtomicBool,
     hold_meta: AtomicBool,
     panic_register: AtomicBool,
@@ -409,6 +411,38 @@ impl BinStore for Remote {
     }
 }
 impl SyncRemote for Remote {
+    async fn readback_once(
+        &self,
+        _scope: &granary_core::retained_submission::Scope,
+        _volume: &granary_core::root::VolumeName,
+        _trusted: &TrustedKeys,
+    ) -> Result<IntentReply, IntentTransportError> {
+        if let Some(error) = *self.readback_failure.lock().unwrap() {
+            return Err(error);
+        }
+        if let Some(response) = self.readback_response.lock().unwrap().take() {
+            return Ok(response);
+        }
+        let authority = self.authority.lock().unwrap();
+        let rows = authority
+            .row
+            .filter(|_| !authority.root.is_empty())
+            .map(|row| {
+                vec![intent::ReadbackRow {
+                    writer: row.writer,
+                    epoch: row.epoch,
+                    generation: row.generation,
+                    root: &authority.root,
+                }]
+            })
+            .unwrap_or_default();
+        Ok(reply(
+            200,
+            None,
+            Some(intent::MEDIA_READBACK),
+            intent::encode_readback(authority.cursor, &rows).unwrap(),
+        ))
+    }
     async fn register_once(
         &self,
         request: &PendingIntent,
@@ -429,7 +463,9 @@ impl SyncRemote for Remote {
             self.release.notified().await;
         }
         self.time.ticks.store(35, Ordering::Relaxed);
-        if self.unknown.load(Ordering::Relaxed) {
+        if self.backend_once.swap(false, Ordering::Relaxed) {
+            Err(IntentTransportError::Backend)
+        } else if self.unknown.load(Ordering::Relaxed) {
             Err(IntentTransportError::Transport)
         } else {
             Ok(answer)
@@ -613,6 +649,7 @@ impl Fixture {
             supersede_selection: AtomicBool::new(false),
             forget_selection: AtomicBool::new(false),
             readback_failure: Mutex::new(None),
+            readback_response: Mutex::new(None),
             publication_plan: Arc::default(),
             publication_sends: Arc::default(),
             publication_operations: Arc::default(),
@@ -630,6 +667,7 @@ impl Fixture {
             time: time.clone(),
             hold_first: Arc::new(AtomicBool::new(false)),
             unknown: Arc::new(AtomicBool::new(false)),
+            backend_once: AtomicBool::new(false),
             hold_upload: AtomicBool::new(false),
             hold_meta: AtomicBool::new(false),
             panic_register: AtomicBool::new(false),
@@ -1597,6 +1635,27 @@ fn registration_with_lost_reply(fixture: &Fixture, at: u64) -> PendingIntent {
         "{lost:?}"
     );
     request
+}
+
+#[tokio::test]
+async fn failed_ordinary_registration_reconcile_needs_no_commit_lane() {
+    let fixture = Fixture::new().await;
+    let request = registration_with_lost_reply(&fixture, 20_000_000);
+    let eligible = fixture.pending_registrations()[0].eligible;
+    fixture
+        .remote
+        .time
+        .wall
+        .store(eligible / 1000 + 1, Ordering::Relaxed);
+    let before = fixture.remote.attempts.lock().unwrap().len();
+    fixture.remote.backend_once.store(true, Ordering::Relaxed);
+    let result = fixture
+        .engine
+        .settle_registration(&request, TokioSyncRuntime.now() + Duration::from_secs(10))
+        .await
+        .map_err(|error| error.to_string());
+    assert_eq!(result, Ok(()));
+    assert_eq!(fixture.remote.attempts.lock().unwrap().len(), before + 2);
 }
 
 /// Rejects ending at the first early admission, charging an attempt per wait,

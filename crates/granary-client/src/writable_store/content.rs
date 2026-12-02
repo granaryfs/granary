@@ -378,6 +378,15 @@ impl<P: OverlayIo> WritableStore<P> {
         self.content_facade()
     }
 
+    /// Read through the commit engine while a durably marked landed refresh
+    /// remains pending; the mounted view retains its stricter admission.
+    pub(crate) fn immutable_content_for_commit(
+        &mut self,
+    ) -> Result<ImmutableContent<'_>, CoordinationError> {
+        self.check_commit_readiness()?;
+        self.content_facade()
+    }
+
     /// [`Self::immutable_content`] for a start finishing what the store
     /// holds before it serves: the store's own refusals and an open overlay
     /// stand in for readiness, so a store whose overlay is still recovering
