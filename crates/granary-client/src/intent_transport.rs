@@ -15,6 +15,15 @@ pub enum IntentTransportError {
     InvalidRequest,
     Transport,
     Deadline,
+    /// A reply with status below 500 arrived but cannot be judged:
+    /// `Cache-Control` is not exactly one `no-store` value, a `Content-Type`,
+    /// `Granary-Error` or `Retry-After` header is repeated or cannot be
+    /// converted by `HeaderValue::to_str()`, or the body exceeds its cap.
+    /// An intermediary can send such a reply, so it proves nothing about the
+    /// request.
+    Unjudged,
+    /// The judge found the reply in disagreement with the request or the
+    /// protocol.
     Backend,
 }
 impl std::fmt::Display for IntentTransportError {
@@ -23,6 +32,7 @@ impl std::fmt::Display for IntentTransportError {
             Self::InvalidRequest => "intent invalid request",
             Self::Transport => "intent transport uncertainty",
             Self::Deadline => "intent attempt deadline",
+            Self::Unjudged => "intent reply not judged",
             Self::Backend => "intent backend disagreement",
         })
     }
@@ -119,9 +129,9 @@ fn single(headers: &hyper::HeaderMap, name: &str) -> Result<Option<String>, Inte
         .next()
         .map(|v| v.to_str().map(str::to_owned))
         .transpose()
-        .map_err(|_| IntentTransportError::Backend)?;
+        .map_err(|_| IntentTransportError::Unjudged)?;
     if values.next().is_some() {
-        return Err(IntentTransportError::Backend);
+        return Err(IntentTransportError::Unjudged);
     }
     Ok(value)
 }
@@ -138,7 +148,7 @@ fn metadata(status: u16, headers: &hyper::HeaderMap) -> Result<IntentReply, Inte
         }
     };
     if status < 500 && single(headers, CACHE_CONTROL.as_str())?.as_deref() != Some("no-store") {
-        return Err(IntentTransportError::Backend);
+        return Err(IntentTransportError::Unjudged);
     }
     Ok(IntentReply {
         scope: None,
@@ -193,7 +203,7 @@ impl HttpStore {
                 .authority_body(body, cap)
                 .await
                 .map_err(|_| IntentTransportError::Transport)?
-                .ok_or(IntentTransportError::Backend)?;
+                .ok_or(IntentTransportError::Unjudged)?;
             Ok(reply)
         })
         .await;
@@ -254,8 +264,12 @@ impl HttpStore {
                 intent::GRANT_MAX_BYTES,
             )
             .await?;
-        if matches!(reply.ownership(bytes), Ok(Verdict::Backend(_)) | Err(_)) {
-            return Err(IntentTransportError::Backend);
+        // The judge fails only on request bytes it cannot decode, which the
+        // decode above already refused: a local defect, not a disagreement.
+        match reply.ownership(bytes) {
+            Ok(Verdict::Backend(_)) => return Err(IntentTransportError::Backend),
+            Err(_) => return Err(IntentTransportError::InvalidRequest),
+            Ok(_) => {}
         }
         Ok(reply)
     }
@@ -375,13 +389,28 @@ mod tests {
         missing.remove(CACHE_CONTROL);
         assert_eq!(
             metadata(200, &missing).unwrap_err(),
-            IntentTransportError::Backend
+            IntentTransportError::Unjudged
+        );
+        let mut cached = missing.clone();
+        cached.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
+        assert_eq!(
+            metadata(429, &cached).unwrap_err(),
+            IntentTransportError::Unjudged
         );
         let mut duplicate = valid.clone();
         duplicate.append(CONTENT_TYPE, HeaderValue::from_static(intent::MEDIA_GRANT));
         assert_eq!(
             metadata(200, &duplicate).unwrap_err(),
-            IntentTransportError::Backend
+            IntentTransportError::Unjudged
+        );
+        let mut opaque = valid.clone();
+        opaque.insert(
+            "granary-error",
+            HeaderValue::from_bytes(b"caf\xe9").unwrap(),
+        );
+        assert_eq!(
+            metadata(403, &opaque).unwrap_err(),
+            IntentTransportError::Unjudged
         );
         let mut unknown = hyper::HeaderMap::new();
         unknown.append("granary-error", HeaderValue::from_static("first"));

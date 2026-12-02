@@ -925,3 +925,94 @@ async fn echoed_request_id_on_unidentified_status_never_acts_as_identification()
         "root={root_outcomes:?}, publish={publish_outcomes:?}"
     );
 }
+
+#[tokio::test]
+async fn intent_replies_refused_before_judgment_are_not_backend_disagreements() {
+    use granary_client::IntentTransportError;
+    use granary_core::intent::{self, Ownership, OwnershipMode, Release};
+    use granary_core::retained_submission::Scope;
+    type Case = (
+        &'static str,
+        fn() -> Response<StubBody>,
+        IntentTransportError,
+    );
+
+    let acquire = intent::encode_ownership(Ownership {
+        writer: [1; 16],
+        instance: [2; 16],
+        mode: OwnershipMode::Acquire { observed_cursor: 0 },
+    })
+    .unwrap();
+    let release = intent::encode_release(Release {
+        writer: [1; 16],
+        epoch: 1,
+        instance: [2; 16],
+        generation: 1,
+    })
+    .unwrap();
+    let cases: [Case; 4] = [
+        (
+            "an intermediary 429 without no-store",
+            || refusal(StatusCode::TOO_MANY_REQUESTS, Some("rate-limited")),
+            IntentTransportError::Unjudged,
+        ),
+        (
+            "a repeated Granary-Error",
+            || {
+                Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .header("cache-control", "no-store")
+                    .header("granary-error", "no-principal")
+                    .header("granary-error", "no-principal")
+                    .body(StubBody::empty())
+                    .unwrap()
+            },
+            IntentTransportError::Unjudged,
+        ),
+        (
+            "a grant body over its cap",
+            || {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("cache-control", "no-store")
+                    .header("content-type", intent::MEDIA_GRANT)
+                    .body(StubBody::of(vec![0; intent::GRANT_MAX_BYTES + 1]))
+                    .unwrap()
+            },
+            IntentTransportError::Unjudged,
+        ),
+        (
+            "a 403 the table has no tokenless row for",
+            || {
+                Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .header("cache-control", "no-store")
+                    .body(StubBody::empty())
+                    .unwrap()
+            },
+            IntentTransportError::Backend,
+        ),
+    ];
+    for (name, answer, expected) in cases {
+        let peer = stub(answering(move |_| answer())).await;
+        let store = peer.store();
+        let scope = Scope {
+            authority_base: peer.base().into_bytes(),
+            pins: vec![peer.pin],
+            credential_context: b"test".to_vec(),
+        };
+        let acquired = store
+            .intent_acquire_once(&scope, &volume(), &acquire)
+            .await
+            .map(|reply| reply.status());
+        let released = store
+            .intent_release_once(&scope, &volume(), &release)
+            .await
+            .map(|reply| reply.status());
+        assert_eq!(
+            (acquired, released),
+            (Err(expected), Err(expected)),
+            "{name}"
+        );
+    }
+}

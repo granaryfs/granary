@@ -1898,6 +1898,147 @@ async fn landed_replay_retry_reaching_expiry_settles_by_readback() {
     );
 }
 
+/// Settle a retained landed refresh by sending its exact bytes once more,
+/// at its eligible time, to an authority that answers them.
+fn replay_landed_refresh(
+    local: &mut WritableStore<SimIo>,
+    remote: &Remote,
+    replay: &crate::writable_store::LandedReplay,
+) -> Result<u64, CoordinationError> {
+    let eligible = local
+        .snapshot()
+        .pending
+        .iter()
+        .find(|pending| pending.body == replay.request().bytes())
+        .ok_or(CoordinationError::Refused("IntentRequestNotRetained"))?
+        .eligible;
+    local.dispatch_landed_replay(replay.request(), &Tick(eligible))?;
+    let answer = remote.authority.lock().unwrap().send(replay.request());
+    local
+        .complete_landed_replay(
+            replay.request(),
+            Ok(&answer),
+            &Tick(eligible + 1),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+        .map(|_| eligible)
+}
+
+/// The authority records the landed refresh, but its reply is a judged
+/// disagreement (as a malformed receipt is) or fails before judgment. A
+/// registration retries on either, so the refresh stays retained and exact
+/// replay or readback at expiry settles the recorded generation.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of recorded-refresh completions, each settled by replay or readback"
+)]
+async fn recorded_landed_refresh_with_a_failed_reply_settles_after_reopen() {
+    let mut observed = Vec::new();
+    for (error, by_readback) in [
+        (IntentTransportError::Backend, false),
+        (IntentTransportError::Backend, true),
+        (IntentTransportError::Unjudged, false),
+    ] {
+        let (scratch, io, remote, mut local) = landed_refresh_cut().await.reload_carrier();
+        let replay = local.landed_replay().unwrap().unwrap();
+        local
+            .dispatch_landed_replay(replay.request(), &Tick(2_000_000))
+            .unwrap();
+        let recorded = remote.authority.lock().unwrap().send(replay.request());
+        let completion = local
+            .complete_landed_replay(
+                replay.request(),
+                Err(error),
+                &Tick(2_000_001),
+                &mut SeededRng::new(1),
+                0,
+                None,
+            )
+            .map_err(|error| error.to_string());
+        let generation = |local: &WritableStore<SimIo>| {
+            intent::decode_receipt(&local.snapshot().current)
+                .unwrap()
+                .generation
+        };
+        let behind = generation(&local);
+        drop(local);
+        io.crash();
+        let mut later = start(&scratch, &io, 121);
+        let later_replay = later.landed_replay().unwrap();
+        let settled = later_replay.map(|later_replay| {
+            if by_readback {
+                let authority = remote.authority.lock().unwrap();
+                let row = authority.row.unwrap();
+                let row = intent::ReadbackRow {
+                    writer: row.writer,
+                    epoch: row.epoch,
+                    generation: row.generation,
+                    root: &authority.root,
+                };
+                later.settle_expired_landed_replay(
+                    &later_replay,
+                    Some(&row),
+                    &Tick(later_replay.expires()),
+                )
+            } else {
+                replay_landed_refresh(&mut later, &remote, &later_replay).map(|_| ())
+            }
+            .map_err(|error| error.to_string())
+        });
+        let recorded_generation = remote.authority.lock().unwrap().row.unwrap().generation;
+        observed.push((
+            error,
+            by_readback,
+            recorded.status(),
+            completion,
+            recorded_generation == behind + 1,
+            settled,
+            generation(&later) == recorded_generation,
+            later.landed_replay().unwrap().is_none(),
+        ));
+    }
+    let retried = Ok(IntentCompletion::Unknown);
+    assert_eq!(
+        observed,
+        [
+            (
+                IntentTransportError::Backend,
+                false,
+                200,
+                retried.clone(),
+                true,
+                Some(Ok(())),
+                true,
+                true
+            ),
+            (
+                IntentTransportError::Backend,
+                true,
+                200,
+                retried,
+                true,
+                Some(Ok(())),
+                true,
+                true
+            ),
+            (
+                IntentTransportError::Unjudged,
+                false,
+                200,
+                Ok(IntentCompletion::Unknown),
+                true,
+                Some(Ok(())),
+                true,
+                true
+            ),
+        ],
+        "a recorded refresh must stay retained until exact replay or readback settles it"
+    );
+}
+
 #[test]
 fn landed_replay_wait_accepts_past_and_equal_eligibility_without_panicking() {
     let mut cases = 0;
@@ -2013,27 +2154,7 @@ async fn landed_replay_shares_the_startup_attempt_bound() {
             )
             .unwrap();
     }
-    let eligible = accepted
-        .snapshot()
-        .pending
-        .iter()
-        .find(|pending| pending.body == replay.request().bytes())
-        .unwrap()
-        .eligible;
-    accepted
-        .dispatch_landed_replay(replay.request(), &Tick(eligible))
-        .unwrap();
-    let answer = remote.authority.lock().unwrap().send(replay.request());
-    accepted
-        .complete_landed_replay(
-            replay.request(),
-            Ok(&answer),
-            &Tick(eligible + 1),
-            &mut SeededRng::new(8),
-            0,
-            None,
-        )
-        .unwrap();
+    let eligible = replay_landed_refresh(&mut accepted, &remote, &replay).unwrap();
     let transfer = accepted.prepare_succession(&Tick(eligible + 2)).unwrap();
     let accepted_result = (
         intent::decode_receipt(&accepted.snapshot().current)

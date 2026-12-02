@@ -271,6 +271,25 @@ fn refused(reason: &'static str) -> CoordinationError {
     observe::op_failed(OperationKind::Session, class);
     CoordinationError::Refused(reason)
 }
+/// When an unchanged resend after `attempts` dispatches may go: exponential
+/// backoff from 100 ms, with a 3.2 s maximum term and up to 100 ms of
+/// jitter, or the server's `Retry-After` if longer. `None` when that
+/// overflows the clock.
+fn retry_eligible(
+    time: u64,
+    attempts: u32,
+    rng: &mut impl Rng,
+    retry_after_ms: u64,
+) -> Option<u64> {
+    let attempts = attempts.min(6);
+    let delay = (100u64
+        .checked_shl(attempts.saturating_sub(1))
+        .unwrap_or(5000))
+    .min(5000)
+        + rng.below(101);
+    time.checked_add(delay.max(retry_after_ms))
+}
+
 fn now(clock: &impl Clock) -> Result<u64, CoordinationError> {
     let t = clock.now();
     if !t.is_valid() {
@@ -1818,7 +1837,9 @@ impl<P: OverlayIo> WritableStore<P> {
             |error| {
                 matches!(
                     error,
-                    IntentTransportError::Transport | IntentTransportError::Deadline
+                    IntentTransportError::Transport
+                        | IntentTransportError::Deadline
+                        | IntentTransportError::Unjudged
                 )
             },
             |reply| reply.status >= 500 || reply.status == 429,
@@ -1869,8 +1890,10 @@ impl<P: OverlayIo> WritableStore<P> {
     /// Outer errors emit nothing; inner errors are judged failures already emitted.
     /// For ownership and Release, a backend disagreement or a refusal of a
     /// replay keeps the request unresolved, and an unresolved handshake stays
-    /// in `Handshake`. Validated absence settles an unconsented Released
-    /// takeover only when its unfenced carrier owes nothing.
+    /// in `Handshake`. A kept disagreement updates retry eligibility, capped
+    /// at expiry; an expired Release may be renewed on the next entry.
+    /// Validated absence settles an unconsented Released takeover only when
+    /// its unfenced carrier owes nothing.
     #[expect(
         clippy::too_many_lines,
         reason = "one durable judged completion transaction"
@@ -1911,6 +1934,14 @@ impl<P: OverlayIo> WritableStore<P> {
         }
         let mut grant = None;
         let verdict = match response {
+            // The transport judged the reply a disagreement and kept only
+            // that. A registration takes the retry path on it, as on any
+            // transport error: settling one here could retire a refresh the
+            // authority recorded. Every other transport error, an unjudged
+            // reply among them, carries no answer.
+            Err(IntentTransportError::Backend) if request.operation != Operation::Register => {
+                Verdict::Backend(intent::Disagreement::TransportReported)
+            }
             Err(_) => Verdict::Unknown(intent::UnknownCause::Other(0)),
             Ok(reply) => match request.operation {
                 Operation::Ownership => match reply
@@ -1979,18 +2010,10 @@ impl<P: OverlayIo> WritableStore<P> {
             }
         }
         if verdict.resend() != Resend::Never {
-            let time = now(clock)?;
             let attempts = p
                 .ok_or_else(|| refused("IntentRequestNotRetained"))?
-                .attempts
-                .min(6);
-            let delay = (100u64
-                .checked_shl(attempts.saturating_sub(1))
-                .unwrap_or(5000))
-            .min(5000)
-                + rng.below(101);
-            let eligible = time
-                .checked_add(delay.max(retry_after_ms))
+                .attempts;
+            let eligible = retry_eligible(now(clock)?, attempts, rng, retry_after_ms)
                 .ok_or_else(|| refused("IntentDeadlineOverflow"))?;
             let p = next
                 .pending
@@ -2060,6 +2083,18 @@ impl<P: OverlayIo> WritableStore<P> {
         if !keep_unresolved && let Some(completed) = next.pending.get_mut(index) {
             completed.terminal = true;
             completed.answered = true;
+        }
+        // Back off a kept disagreement while its retained request is unexpired.
+        // An expired Release may be renewed and sent at the next entry.
+        if keep_unresolved
+            && matches!(verdict, Verdict::Backend(_))
+            && let Some(kept) = next.pending.get_mut(index)
+        {
+            // Cap the candidate at expiry, including on calculation overflow;
+            // a clock stepped back never brings eligibility earlier.
+            kept.eligible = retry_eligible(now(clock)?, kept.attempts, rng, retry_after_ms)
+                .map_or(kept.expires, |eligible| eligible.min(kept.expires))
+                .max(kept.eligible);
         }
         let mut result = Ok(());
         let mut completion = IntentCompletion::Unknown;

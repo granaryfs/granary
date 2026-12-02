@@ -177,10 +177,11 @@ fn coordination_round1_terminal_acquire_refusals_allow_retry_after_restart() {
 }
 
 #[test]
-fn coordination_round1_local_transport_errors_retain_exact_acquire() {
+fn coordination_round1_unanswered_transport_errors_retain_exact_acquire() {
     for error in [
         IntentTransportError::InvalidRequest,
-        IntentTransportError::Backend,
+        IntentTransportError::Transport,
+        IntentTransportError::Unjudged,
     ] {
         let scratch = Scratch::new();
         let io = SimIo::default();
@@ -202,7 +203,7 @@ fn coordination_round1_local_transport_errors_retain_exact_acquire() {
         let pending = &client.snapshot().pending[0];
         assert!(
             !pending.terminal && !pending.answered,
-            "local refusal is not an answer"
+            "an unanswered attempt is not an answer"
         );
         let eligible = pending.eligible;
         drop(client);
@@ -223,6 +224,253 @@ fn coordination_round1_local_transport_errors_retain_exact_acquire() {
             )
             .unwrap();
     }
+}
+
+#[test]
+fn coordination_round1_backend_disagreement_ends_acquire_invocation_and_backs_off() {
+    let scratch = Scratch::new();
+    let io = SimIo::default();
+    let mut client = start(&scratch, &io, 10);
+    let request = client.prepare_acquire(0, &Tick(1)).unwrap();
+    client.dispatch(&request, &Tick(1)).unwrap();
+    let held = client.snapshot().pending[0].clone();
+    let result = client.complete(
+        &request,
+        Err(IntentTransportError::Backend),
+        &Tick(2),
+        &mut SeededRng::new(1),
+        0,
+        None,
+    );
+    let pending = &client.snapshot().pending[0];
+    assert_eq!(
+        (
+            result.err().map(|error| error.to_string()),
+            client.snapshot().phase,
+            (pending.terminal, pending.answered, pending.attempts),
+            pending.eligible > held.eligible,
+        ),
+        (
+            Some("intent refused: IntentBackendDisagreement".to_owned()),
+            Phase::Handshake,
+            (false, false, 1),
+            true,
+        ),
+        "a judged disagreement ends the invocation and backs off the kept request"
+    );
+    let eligible = pending.eligible;
+    drop(client);
+    io.crash();
+    let mut client = start(&scratch, &io, 30);
+    let retained = client.retained_requests();
+    assert_eq!(
+        (
+            retained.len(),
+            retained.first().map(PendingIntent::bytes),
+            client.snapshot().phase,
+        ),
+        (1, Some(request.bytes()), Phase::Handshake),
+        "the unresolved acquire is retained exactly across reopen"
+    );
+    let early = client
+        .dispatch(&retained[0], &Tick(eligible - 1))
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        (
+            early,
+            client.dispatch(&retained[0], &Tick(eligible)).is_ok()
+        ),
+        (
+            Err("intent refused: IntentRetryNotEligible".to_owned()),
+            true
+        ),
+        "the kept acquire is not resent before its backoff"
+    );
+}
+
+#[test]
+fn coordination_round1_disagreement_backoff_never_moves_eligibility_back() {
+    let scratch = Scratch::new();
+    let io = SimIo::default();
+    let mut client = start(&scratch, &io, 10);
+    let request = client.prepare_acquire(0, &Tick(1)).unwrap();
+    client.dispatch(&request, &Tick(5000)).unwrap();
+    client
+        .complete(
+            &request,
+            Err(IntentTransportError::Transport),
+            &Tick(5001),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+        .unwrap();
+    let eligible = client.snapshot().pending[0].eligible;
+    client.dispatch(&request, &Tick(eligible)).unwrap();
+    // The wall clock steps back before the disagreement completes.
+    let refused = client
+        .complete(
+            &request,
+            Err(IntentTransportError::Backend),
+            &Tick(1),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+        .map_err(|error| error.to_string());
+    assert_eq!(
+        (refused, client.snapshot().pending[0].eligible >= eligible),
+        (
+            Err("intent refused: IntentBackendDisagreement".to_owned()),
+            true
+        ),
+        "a backed-off disagreement never brings the resend earlier"
+    );
+}
+
+#[test]
+fn coordination_round1_disagreement_backoff_with_an_overflowing_retry_after_waits_for_expiry() {
+    let scratch = Scratch::new();
+    let io = SimIo::default();
+    let mut client = start(&scratch, &io, 10);
+    let request = client.prepare_acquire(0, &Tick(1)).unwrap();
+    client.dispatch(&request, &Tick(1)).unwrap();
+    let refused = client
+        .complete(
+            &request,
+            Err(IntentTransportError::Backend),
+            &Tick(2),
+            &mut SeededRng::new(1),
+            u64::MAX,
+            None,
+        )
+        .map_err(|error| error.to_string());
+    let pending = &client.snapshot().pending[0];
+    assert_eq!(
+        (
+            refused,
+            pending.terminal,
+            pending.eligible == pending.expires
+        ),
+        (
+            Err("intent refused: IntentBackendDisagreement".to_owned()),
+            false,
+            true
+        ),
+        "a Retry-After past the clock keeps the disagreement and waits for expiry"
+    );
+}
+
+#[test]
+fn coordination_round1_registration_retries_on_a_transport_disagreement_or_unjudged_reply() {
+    for error in [
+        IntentTransportError::Backend,
+        IntentTransportError::Unjudged,
+    ] {
+        let (scratch, io, mut client, _authority) = serving();
+        let request = client
+            .prepare_registration(&root(client.writer_uuid(), 2), vec![], &Tick(10), |_, _| {
+                true
+            })
+            .unwrap();
+        client.dispatch(&request, &Tick(10)).unwrap();
+        let slot = |client: &WritableStore<SimIo>| {
+            client
+                .snapshot()
+                .pending
+                .iter()
+                .find(|pending| pending.body == request.bytes())
+                .map(|pending| (pending.terminal, pending.answered, pending.attempts))
+        };
+        let result = client
+            .complete(
+                &request,
+                Err(error),
+                &Tick(11),
+                &mut SeededRng::new(1),
+                0,
+                None,
+            )
+            .map_err(|error| error.to_string());
+        let after = slot(&client);
+        drop(client);
+        io.crash();
+        let client = start(&scratch, &io, 30);
+        let retained = client
+            .retained_requests()
+            .iter()
+            .any(|retained| retained.bytes() == request.bytes());
+        // A registration keeps the retry path on either error.
+        assert_eq!(
+            (result, after, retained),
+            (
+                Ok(crate::IntentCompletion::Unknown),
+                Some((false, false, 1)),
+                true,
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn coordination_round1_unjudged_registration_past_its_horizon_counts_unknown() {
+    let mut observed = Vec::new();
+    for error in [
+        IntentTransportError::Transport,
+        IntentTransportError::Unjudged,
+        IntentTransportError::Backend,
+    ] {
+        let (_scratch, _io, mut client, _authority) = serving();
+        let metrics = crate::metrics::tests::metrics();
+        metrics.set_available(crate::MetricsGroup::Sync, true);
+        client.set_metrics(metrics.clone());
+        let request = client
+            .prepare_registration(&root(client.writer_uuid(), 2), vec![], &Tick(10), |_, _| {
+                true
+            })
+            .unwrap();
+        client.dispatch(&request, &Tick(10)).unwrap();
+        let expires = client.snapshot().pending.last().unwrap().expires;
+        let result = client
+            .complete(
+                &request,
+                Err(error),
+                &Tick(expires),
+                &mut SeededRng::new(1),
+                0,
+                None,
+            )
+            .map_err(|error| error.to_string());
+        let text = metrics.snapshot().unwrap().render_prometheus().unwrap();
+        observed.push((
+            error,
+            result.err(),
+            ["unknown", "failed"].map(|label| {
+                text.contains(&format!(
+                    "granary_client_intent_registrations_total{{result=\"{label}\"}} 1"
+                ))
+            }),
+        ));
+    }
+    let deadline = Some("intent refused: IntentRetryDeadline".to_owned());
+    assert_eq!(
+        observed,
+        [
+            (
+                IntentTransportError::Transport,
+                deadline.clone(),
+                [true, false]
+            ),
+            (
+                IntentTransportError::Unjudged,
+                deadline.clone(),
+                [true, false]
+            ),
+            (IntentTransportError::Backend, deadline, [false, true]),
+        ],
+        "an unjudged reply counts as an unknown registration, like transport uncertainty"
+    );
 }
 
 fn selection(client: &OverlayConfig, authority: &Authority) -> crate::SelectedRecovery {
