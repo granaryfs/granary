@@ -2530,6 +2530,16 @@ fn prober_backs_off_and_clears_on_the_first_seq() {
 
     send.send(Some(2)).unwrap();
     let cleared = fixture.state_cleared() && fixture.prober_stopped();
+    assert!(
+        fixture.poll_until(|| {
+            fixture
+                .adopter
+                .answered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 1
+        }),
+        "premise: the prober notified the adopter"
+    );
     let after_clear = (
         fixture.observer.unreachable_for_test(),
         fixture.view_events(),
@@ -2608,6 +2618,17 @@ fn prober_marks_an_empty_success_as_answered() {
     assert!(
         fixture.state_cleared() && fixture.prober_stopped(),
         "premise: Ok(None) ended the unreachable episode"
+    );
+    // The prober clears its state before notifying the adopter.
+    assert!(
+        fixture.poll_until(|| {
+            fixture
+                .adopter
+                .answered
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 1
+        }),
+        "premise: the prober notified the adopter"
     );
     assert_eq!(
         fixture
