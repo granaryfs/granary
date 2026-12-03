@@ -647,6 +647,178 @@ fn registered_selection_suffix_crash_cuts() {
     }
 }
 
+#[test]
+fn accepted_ordinary_selection_suffix_crash_cuts() {
+    for (point, phase, retired_at_cut) in [
+        ("intent.evidence", "after", false),
+        ("overlay.replace.dir_sync", "after", true),
+        ("sync.commit", "before_replace", true),
+    ] {
+        let runtime = suffix_runtime();
+        let fixture = runtime.block_on(Fixture::new());
+        let stage = fixture.create("local", b"sealed");
+        let witness = prepare_file(&fixture, &runtime, stage);
+        let suffix = fixture.create("u", b"other work");
+        sync_file(&fixture, &runtime, suffix);
+        let selected = fixture.remote.authority.lock().unwrap().root.clone();
+        let (seq, parent, _) = move_head(&fixture, &runtime, witness, LaterHead::Witness);
+        fixture.create("v", b"later");
+        persist_content(&fixture);
+        published::settle_disk(&fixture.io);
+
+        let request = {
+            let mut store = fixture.store.lock().unwrap();
+            let request = store
+                .prepare_registration(&selected, vec![], &Tick(90), |_, _| true)
+                .unwrap();
+            store.dispatch(&request, &Tick(90)).unwrap();
+            request
+        };
+        let recorded = intent::decode_register(
+            request.bytes(),
+            &fixture.store.lock().unwrap().snapshot().volume,
+            |_, _| true,
+        )
+        .unwrap();
+        {
+            let mut authority = fixture.remote.authority.lock().unwrap();
+            authority.row.as_mut().unwrap().generation = recorded.generation;
+            authority.row.as_mut().unwrap().state = ReceiptState::Live {
+                prepared_root_id: recorded.root_id(),
+            };
+            authority.root = selected;
+        }
+        let cut = SuffixRecovery::reopen(fixture);
+        let faults = FaultControl::default();
+        faults.arm(point, phase, 1, FaultAction::Crash);
+        let first = cut.recover(&runtime, false, faults.clone());
+        assert!(first.is_err(), "crash cut: {first:?}");
+        assert_eq!(
+            faults.fired().len() + faults.sync_fired().len(),
+            1,
+            "crash cut: {first:?}"
+        );
+        cut.io.crash();
+        assert_eq!(
+            start(&cut.scratch, &cut.io, 168).has_selected_ordinary_recovery_evidence(),
+            !retired_at_cut,
+            "{point}/{phase}: selected marker must track the durable proof step"
+        );
+        let retry = cut.recover(&runtime, false, FaultControl::default());
+        assert!(
+            retry.is_ok(),
+            "{point}/{phase}: proved selected suffix must retry: {retry:?}"
+        );
+        assert_landed_files(
+            &cut,
+            seq,
+            parent,
+            &[("local", b"sealed"), ("u", b"other work"), ("v", b"later")],
+        );
+        assert_settled(&cut, &runtime);
+    }
+}
+
+#[test]
+fn accepted_ordinary_foreign_descendant_requires_exact_published_selection() {
+    for selected_published in [false, true] {
+        let runtime = suffix_runtime();
+        let fixture = runtime.block_on(Fixture::new());
+        let stage = fixture.create("local", b"sealed");
+        let _witness = prepare_file(&fixture, &runtime, stage);
+        let suffix = fixture.create("u", b"other work");
+        sync_file(&fixture, &runtime, suffix);
+        let selected = fixture.remote.authority.lock().unwrap().root.clone();
+        let selected_seq = root::decode_root(&selected).unwrap().seq;
+        if selected_published {
+            fixture
+                .remote
+                .published
+                .lock()
+                .unwrap()
+                .insert(selected_seq, selected.clone());
+        }
+        let head = runtime.block_on(super::super::selected::files(
+            &fixture.remote,
+            &[(b"local", b"sealed"), (b"u", b"other work")],
+            [99; 16],
+        ));
+        assert_eq!(
+            root::decode_root(&head).unwrap().manifest_root,
+            root::decode_root(&selected).unwrap().manifest_root
+        );
+        fixture
+            .remote
+            .published
+            .lock()
+            .unwrap()
+            .insert(selected_seq + 1, head);
+        fixture.create("v", b"later work");
+        persist_content(&fixture);
+        published::settle_disk(&fixture.io);
+        let request = {
+            let mut store = fixture.store.lock().unwrap();
+            let request = store
+                .prepare_registration(&selected, vec![], &Tick(90), |_, _| true)
+                .unwrap();
+            store.dispatch(&request, &Tick(90)).unwrap();
+            request
+        };
+        let recorded = intent::decode_register(
+            request.bytes(),
+            &fixture.store.lock().unwrap().snapshot().volume,
+            |_, _| true,
+        )
+        .unwrap();
+        {
+            let mut authority = fixture.remote.authority.lock().unwrap();
+            authority.row.as_mut().unwrap().generation = recorded.generation;
+            authority.row.as_mut().unwrap().state = ReceiptState::Live {
+                prepared_root_id: recorded.root_id(),
+            };
+            authority.root = selected;
+        }
+        let cut = SuffixRecovery::reopen(fixture);
+        let known_registrations = cut.remote.authority.lock().unwrap().sends.clone();
+        let registrations = known_registrations.len();
+        let publications = cut.remote.publication_sends.lock().unwrap().len();
+        let result = cut.recover(&runtime, false, FaultControl::default());
+        if selected_published {
+            assert!(
+                result.is_ok(),
+                "published selection must recover: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::RecoveryCommandError::Coordination(
+                        CoordinationError::Refused("RecoveryJournalBlocked")
+                    ))
+                ),
+                "unpublished selection must refuse: {result:?}"
+            );
+            assert!(
+                cut.remote.authority.lock().unwrap().sends[registrations..]
+                    .iter()
+                    .all(
+                        |bytes| intent::decode_register(bytes, request.volume(), |_, _| true)
+                            .is_err()
+                            || bytes == request.bytes()
+                            || known_registrations.iter().any(|known| known == bytes)
+                    ),
+                "unpublished selection must not send a new Register identity",
+            );
+            assert_eq!(
+                cut.remote.publication_sends.lock().unwrap().len(),
+                publications,
+                "unpublished selection must not publish"
+            );
+            assert!(start(&cut.scratch, &cut.io, 168).has_selected_ordinary_recovery_evidence());
+        }
+    }
+}
+
 #[track_caller]
 fn check_newer_registration(
     later: LaterHead,

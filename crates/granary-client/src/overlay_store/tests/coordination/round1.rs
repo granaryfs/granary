@@ -362,7 +362,7 @@ fn coordination_round1_disagreement_backoff_with_an_overflowing_retry_after_wait
 }
 
 #[test]
-fn coordination_round1_registration_retries_on_a_transport_disagreement_or_unjudged_reply() {
+fn coordination_round1_registration_distinguishes_judged_backend_from_unjudged_reply() {
     for error in [
         IntentTransportError::Backend,
         IntentTransportError::Unjudged,
@@ -400,14 +400,16 @@ fn coordination_round1_registration_retries_on_a_transport_disagreement_or_unjud
             .retained_requests()
             .iter()
             .any(|retained| retained.bytes() == request.bytes());
-        // A registration keeps the retry path on either error.
+        // Both preserve the exact request; only an unjudged reply returns
+        // Unknown to the caller for retry in this invocation.
+        let completion = if error == IntentTransportError::Backend {
+            Err("intent refused: IntentBackendDisagreement".to_owned())
+        } else {
+            Ok(crate::IntentCompletion::Unknown)
+        };
         assert_eq!(
             (result, after, retained),
-            (
-                Ok(crate::IntentCompletion::Unknown),
-                Some((false, false, 1)),
-                true,
-            ),
+            (completion, Some((false, false, 1)), true,),
             "{error:?}"
         );
     }
@@ -467,9 +469,13 @@ fn coordination_round1_unjudged_registration_past_its_horizon_counts_unknown() {
                 deadline.clone(),
                 [true, false]
             ),
-            (IntentTransportError::Backend, deadline, [false, true]),
+            (
+                IntentTransportError::Backend,
+                Some("intent refused: IntentBackendDisagreement".to_owned()),
+                [false, true]
+            ),
         ],
-        "an unjudged reply counts as an unknown registration, like transport uncertainty"
+        "a judged Backend disagreement is one answer; unjudged transport remains unknown"
     );
 }
 

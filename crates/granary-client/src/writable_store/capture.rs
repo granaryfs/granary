@@ -780,11 +780,36 @@ impl<P: OverlayIo> WritableStore<P> {
             return Err(refused("IntentCaptureRecoveryBinding"));
         }
         let mut next = self.carrier.clone();
-        next.pending
-            .get_mut(index)
-            .ok_or_else(lost)?
-            .context
-            .clear();
+        let retained = next.pending.get(index).ok_or_else(lost)?;
+        let selected = Self::exact_selected_ordinary_register(
+            &next.selected,
+            &next.selected_root,
+            &self.config.volume,
+            retained,
+        ) || (intent::decode_ownership(&next.handshake).is_ok_and(|ownership| {
+            matches!(
+                ownership.mode,
+                intent::OwnershipMode::Takeover {
+                    recovery_ack: true,
+                    ..
+                }
+            )
+        }) && Self::selected_ordinary_recovery_evidence(
+            &next.current,
+            &next.root,
+            &next.handshake,
+            &self.config.volume,
+            retained,
+        ));
+        if retained.terminal && !selected {
+            next.pending.remove(index);
+        } else {
+            next.pending
+                .get_mut(index)
+                .ok_or_else(lost)?
+                .context
+                .clear();
+        }
         self.persist(next)?;
         Ok(CaptureCompletion {
             generation: capture.generation,

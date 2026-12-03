@@ -865,6 +865,7 @@ fn ordinary_finish_refuses_an_unproved_same_writer_sibling() {
             keys: TrustedKeys::new([*key.public_key()]).unwrap(),
             may_publish: true,
             selection_transport: None,
+            automatic_selected_proof: false,
             refuse: |error, _| crate::WritableStartError::Coordination(error),
         },
         local,

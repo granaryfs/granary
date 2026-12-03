@@ -116,6 +116,12 @@ pub(crate) struct AuthorityState {
     /// Apply a competing authority change after readback, as Acquire is judged.
     #[cfg(test)]
     pub(crate) ownership_acquire_race: Option<AcquireRace>,
+    /// Apply these same-epoch Register wins just before successive Takeovers.
+    #[cfg(test)]
+    pub(crate) takeover_race_rows: Vec<(u64, Vec<u8>)>,
+    /// Evict the next selected row as a Takeover is judged.
+    #[cfg(test)]
+    pub(crate) takeover_absent_once: bool,
     /// Store this many ownership grants before dropping their replies.
     #[cfg(test)]
     pub(crate) ownership_lost_grants: u32,
@@ -791,6 +797,26 @@ impl WritableAuthority for Authority {
                     return Ok(self.reply(403, Some("no-principal"), None, vec![]));
                 }
                 let decoded = intent::decode_ownership(request.bytes()).unwrap();
+                #[cfg(test)]
+                if matches!(decoded.mode, intent::OwnershipMode::Takeover { .. })
+                    && !state.takeover_race_rows.is_empty()
+                {
+                    let (generation, root) = state.takeover_race_rows.remove(0);
+                    if let Some(row) = &mut state.row {
+                        row.generation = generation;
+                        row.state = ReceiptState::Live {
+                            prepared_root_id: GrainId::of(&root),
+                        };
+                    }
+                    state.root = root;
+                }
+                #[cfg(test)]
+                if matches!(decoded.mode, intent::OwnershipMode::Takeover { .. })
+                    && std::mem::take(&mut state.takeover_absent_once)
+                {
+                    state.row = None;
+                    state.root.clear();
+                }
                 #[cfg(test)]
                 if let intent::OwnershipMode::Acquire { .. } = decoded.mode {
                     match state.ownership_acquire_race.take() {

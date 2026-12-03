@@ -1333,6 +1333,227 @@ impl<P: OverlayIo> WritableStore<P> {
         &mut self,
         clock: &impl Clock,
     ) -> Result<PendingIntent, CoordinationError> {
+        let selected = intent::decode_receipt(&self.carrier.current)
+            .map_err(|_| refused("IntentSnapshotMissing"))?;
+        let root = self.carrier.root.clone();
+        self.prepare_succession_selected(selected, &root, clock)
+    }
+
+    /// Bind a conditional takeover to an authenticated same-writer readback.
+    /// An accepted retained Register may be ahead of `current`; readback alone
+    /// never promotes the current receipt or root.
+    pub(crate) fn prepare_succession_from_row(
+        &mut self,
+        row: &intent::ReadbackRow<'_>,
+        clock: &impl Clock,
+        verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+    ) -> Result<PendingIntent, CoordinationError> {
+        let selected = self.ordinary_readback_receipt(row, verify)?;
+        self.prepare_succession_selected(selected, row.root, clock)
+    }
+
+    /// Validate a row against this receipt or one exact retained ordinary
+    /// Register. Explicit recovery checks this before persisting new consent.
+    pub(crate) fn ordinary_readback_receipt(
+        &self,
+        row: &intent::ReadbackRow<'_>,
+        mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+    ) -> Result<Receipt, CoordinationError> {
+        let current = intent::decode_receipt(&self.carrier.current)
+            .map_err(|_| refused("IntentSnapshotMissing"))?;
+        if row.writer != current.writer || row.epoch != current.epoch {
+            return Err(refused("IntentSelectionBinding"));
+        }
+        let row_doc = granary_core::root::decode_root(row.root)
+            .map_err(|_| refused("IntentPendingSignature"))?;
+        let prefix = granary_core::root::signing_prefix_of(&row_doc)
+            .map_err(|_| refused("IntentPendingSignature"))?;
+        if row_doc.volume != self.config.volume
+            || row_doc.writer_uuid != current.writer
+            || !verify(&row_doc, &prefix)
+        {
+            return Err(refused("IntentPendingSignature"));
+        }
+        let mut matched = matches!(current.state, ReceiptState::Live { .. })
+            && row.generation == current.generation
+            && row.root == self.carrier.root;
+        let mut previous_generation = None;
+        for pending in self.carrier.pending.iter().filter(|pending| {
+            pending.operation == Operation::Register && !pending.terminal && !pending.landing
+        }) {
+            let register = intent::decode_register(&pending.body, &self.config.volume, &mut verify)
+                .map_err(|_| refused("IntentPendingSignature"))?;
+            let doc = granary_core::root::decode_root(register.root)
+                .map_err(|_| refused("IntentPendingSignature"))?;
+            if register.writer != current.writer
+                || register.epoch != current.epoch
+                || register.instance != current.instance
+                || register.generation <= current.generation
+                || doc.writer_uuid != current.writer
+                || previous_generation.is_some_and(|previous| register.generation <= previous)
+            {
+                return Err(refused("IntentSelectionBinding"));
+            }
+            previous_generation = Some(register.generation);
+            if row.generation == register.generation && row.root == register.root {
+                if pending.attempts == 0 {
+                    return Err(refused("IntentSelectionBinding"));
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            return Err(refused("IntentSelectionBinding"));
+        }
+        Ok(Receipt {
+            writer: current.writer,
+            epoch: current.epoch,
+            instance: current.instance,
+            generation: row.generation,
+            state: ReceiptState::Live {
+                prepared_root_id: row.root_id(),
+            },
+        })
+    }
+
+    pub(crate) fn has_unresolved_ordinary_registration(&self) -> bool {
+        self.carrier.pending.iter().any(|pending| {
+            pending.operation == Operation::Register && !pending.terminal && !pending.landing
+        })
+    }
+
+    /// A terminal old-epoch Register is retained when its exact unanswered
+    /// generation became the selected root, or an acknowledged newer epoch
+    /// displaced it. It keeps a dirty journal behind publication proof.
+    pub(crate) fn has_selected_ordinary_recovery_evidence(&self) -> bool {
+        self.carrier.pending.iter().any(|pending| {
+            Self::selected_ordinary_recovery_evidence(
+                &self.carrier.current,
+                &self.carrier.root,
+                &self.carrier.handshake,
+                &self.config.volume,
+                pending,
+            )
+        })
+    }
+
+    fn selected_ordinary_recovery_evidence(
+        current: &[u8],
+        root: &[u8],
+        handshake: &[u8],
+        volume: &granary_core::root::VolumeName,
+        pending: &Pending,
+    ) -> bool {
+        if pending.operation != Operation::Register
+            || pending.landing
+            || !pending.terminal
+            || pending.answered
+            || pending.attempts == 0
+        {
+            return false;
+        }
+        let (Ok(current), Ok(register)) = (
+            intent::decode_receipt(current),
+            intent::decode_register(&pending.body, volume, |_, _| true),
+        ) else {
+            return false;
+        };
+        let acknowledged_displacement = intent::decode_ownership(handshake).is_ok_and(|request| {
+            matches!(
+                request.mode,
+                OwnershipMode::Takeover {
+                    recovery_ack: true,
+                    ..
+                }
+            )
+        });
+        let selected = match current.state {
+            ReceiptState::Live { prepared_root_id } => {
+                pending.context.is_empty()
+                    || register.generation < current.generation
+                    || (register.generation == current.generation
+                        && prepared_root_id == register.root_id()
+                        && register.root == root)
+                    || register.generation > current.generation
+                    || acknowledged_displacement
+            }
+            ReceiptState::Released => true,
+        };
+        selected && current.writer == register.writer && register.epoch < current.epoch
+    }
+
+    /// Match the exact ordinary Register selected by the most recent
+    /// conditional Takeover. Older proof markers are carried separately.
+    fn exact_selected_ordinary_register(
+        selected: &[u8],
+        selected_root: &[u8],
+        volume: &granary_core::root::VolumeName,
+        pending: &Pending,
+    ) -> bool {
+        if pending.operation != Operation::Register
+            || pending.landing
+            || pending.answered
+            || pending.attempts == 0
+        {
+            return false;
+        }
+        let (Ok(selected), Ok(register)) = (
+            intent::decode_receipt(selected),
+            intent::decode_register(&pending.body, volume, |_, _| true),
+        ) else {
+            return false;
+        };
+        selected.writer == register.writer
+            && selected.epoch == register.epoch
+            && selected.instance == register.instance
+            && selected.generation == register.generation
+            && selected.state
+                == ReceiptState::Live {
+                    prepared_root_id: register.root_id(),
+                }
+            && register.root == selected_root
+    }
+
+    /// Retire the selected Register witness only after the journal is clean.
+    pub(crate) fn clear_selected_ordinary_recovery_evidence(
+        &mut self,
+    ) -> Result<(), CoordinationError> {
+        if self.dirty_journal_base()?.is_some() {
+            return Ok(());
+        }
+        self.retire_proved_ordinary_recovery_evidence()
+    }
+
+    /// The caller has proved that the selected signed root contains exactly
+    /// the authenticated journal base tree. Its marker can retire while the
+    /// journal still holds later work for the ordinary recovery lanes.
+    pub(crate) fn retire_proved_ordinary_recovery_evidence(
+        &mut self,
+    ) -> Result<(), CoordinationError> {
+        let mut next = self.carrier.clone();
+        let before = next.pending.len();
+        next.pending.retain(|pending| {
+            !pending.context.is_empty()
+                || !Self::selected_ordinary_recovery_evidence(
+                    &self.carrier.current,
+                    &self.carrier.root,
+                    &self.carrier.handshake,
+                    &self.config.volume,
+                    pending,
+                )
+        });
+        if next.pending.len() != before {
+            self.persist(next)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_succession_selected(
+        &mut self,
+        selected: Receipt,
+        root: &[u8],
+        clock: &impl Clock,
+    ) -> Result<PendingIntent, CoordinationError> {
         self.check()?;
         if self.landed_replay()?.is_some() {
             return Err(refused("IntentReplayPending"));
@@ -1345,15 +1566,13 @@ impl<P: OverlayIo> WritableStore<P> {
         {
             return Err(refused("IntentOwnershipUnresolved"));
         }
-        let receipt = intent::decode_receipt(&self.carrier.current)
-            .map_err(|_| refused("IntentSnapshotMissing"))?;
         let body = intent::encode_ownership(Ownership {
             writer: self.carrier.writer,
             instance: self.config.instance,
             mode: OwnershipMode::Takeover {
-                expected_epoch: receipt.epoch,
-                generation: receipt.generation,
-                state: receipt.state,
+                expected_epoch: selected.epoch,
+                generation: selected.generation,
+                state: selected.state,
                 recovery_ack: false,
             },
         })
@@ -1361,8 +1580,9 @@ impl<P: OverlayIo> WritableStore<P> {
         let mut next = self.carrier.clone();
         next.phase.transition(Phase::Handshake, false)?;
         next.phase = Phase::Handshake;
-        next.selected.clone_from(&next.current);
-        next.selected_root.clone_from(&next.root);
+        next.selected =
+            intent::encode_receipt(selected).map_err(|_| refused("IntentSelectionBinding"))?;
+        next.selected_root = root.to_vec();
         next.selected_cursor = next.cursor;
         next.pending.retain(|p| p.operation != Operation::Ownership);
         self.add(next, Operation::Ownership, body, vec![], false, clock)
@@ -1983,21 +2203,12 @@ impl<P: OverlayIo> WritableStore<P> {
         if p.is_some_and(|p| p.attempts == 0) {
             return Err(refused("IntentAttemptNotStarted"));
         }
-        let landed_refresh = request.operation == Operation::Register
-            && (defer_local
-                || p.is_some_and(|pending| pending.landing)
-                || self.landing_refresh.is_some_and(|generation| {
-                    p.is_some_and(|pending| pending.generation().ok() == Some(generation))
-                }));
         let mut grant = None;
         let verdict = match response {
-            // The transport judged the reply a disagreement and kept only
-            // that. A proven landed refresh keeps the exact request even when
-            // this invocation refuses; an ordinary registration still retries.
+            // A judged transport disagreement is a completed answer for this
+            // invocation. Keep the exact request for later readback/recovery.
             // Every other transport error carries no judged answer.
-            Err(IntentTransportError::Backend)
-                if request.operation != Operation::Register || landed_refresh =>
-            {
+            Err(IntentTransportError::Backend) => {
                 Verdict::Backend(intent::Disagreement::TransportReported)
             }
             Err(_) => Verdict::Unknown(intent::UnknownCause::Other(0)),
@@ -2101,10 +2312,7 @@ impl<P: OverlayIo> WritableStore<P> {
         // A refusal cannot settle an earlier dispatch. A backend
         // disagreement cannot settle even the first dispatch.
         let keep_unresolved = match verdict {
-            Verdict::Backend(_) => {
-                landed_refresh
-                    || matches!(request.operation, Operation::Ownership | Operation::Release)
-            }
+            Verdict::Backend(_) => true,
             Verdict::NotImplemented | Verdict::Refused(_) => {
                 matches!(request.operation, Operation::Ownership | Operation::Release)
                     && p.is_some_and(|p| p.attempts > 1)
@@ -2156,6 +2364,25 @@ impl<P: OverlayIo> WritableStore<P> {
                 .map_or(kept.expires, |eligible| eligible.min(kept.expires))
                 .max(kept.eligible);
         }
+        // Carry only markers already established by an earlier takeover. A
+        // newly terminalized lower Register is not evidence of selection.
+        let prior_selected_ordinary: Vec<Vec<u8>> = self
+            .carrier
+            .pending
+            .iter()
+            .filter(|pending| {
+                pending.context.is_empty()
+                    && Self::selected_ordinary_recovery_evidence(
+                        &self.carrier.current,
+                        &self.carrier.root,
+                        &self.carrier.handshake,
+                        &self.config.volume,
+                        pending,
+                    )
+            })
+            .map(|pending| pending.body.clone())
+            .collect();
+        let mut newly_selected_ordinary = None;
         let mut result = Ok(());
         let mut completion = IntentCompletion::Unknown;
         let overtaken = matches!(&verdict, Verdict::Overtaken(_));
@@ -2188,6 +2415,35 @@ impl<P: OverlayIo> WritableStore<P> {
                         intent::decode_ownership(&request.body).map(|request| request.mode),
                         Ok(OwnershipMode::Takeover { .. })
                     ) {
+                        let displaced_by_acknowledged_epoch =
+                            intent::decode_ownership(&request.body).is_ok_and(|ownership| {
+                                matches!(
+                                    ownership.mode,
+                                    OwnershipMode::Takeover {
+                                        recovery_ack: true,
+                                        ..
+                                    }
+                                )
+                            }) && intent::decode_receipt(&next.selected).is_ok_and(|selected| {
+                                intent::decode_receipt(&self.carrier.current)
+                                    .is_ok_and(|current| selected.epoch > current.epoch)
+                            });
+                        newly_selected_ordinary = next
+                            .pending
+                            .iter()
+                            .find(|pending| {
+                                Self::exact_selected_ordinary_register(
+                                    &next.selected,
+                                    &next.selected_root,
+                                    &self.config.volume,
+                                    pending,
+                                ) || (displaced_by_acknowledged_epoch
+                                    && pending.operation == Operation::Register
+                                    && !pending.landing
+                                    && !pending.terminal
+                                    && pending.attempts > 0)
+                            })
+                            .map(|pending| pending.body.clone());
                         for pending in &mut next.pending {
                             if pending.operation == Operation::Register {
                                 pending.terminal = true;
@@ -2325,11 +2581,15 @@ impl<P: OverlayIo> WritableStore<P> {
                 true
             });
         }
-        // Contexts retain the exact receipts needed by captured callers. Other
-        // terminal registrations no longer consume pipeline slots, whether
-        // answered directly or retired by a covering receipt.
+        // Contexts stay until their callers are failed. Of the empty-context
+        // terminal Registers, keep only a previously established marker or
+        // the proof marker established by this grant.
         next.pending.retain(|p| {
-            !(p.operation == Operation::Register && p.terminal && p.context.is_empty())
+            !(p.operation == Operation::Register
+                && p.terminal
+                && p.context.is_empty()
+                && !prior_selected_ordinary.contains(&p.body)
+                && newly_selected_ordinary.as_ref() != Some(&p.body))
         });
         let fenced = next.phase == Phase::Fenced;
         let persisted = (|| -> Result<(), CoordinationError> {
