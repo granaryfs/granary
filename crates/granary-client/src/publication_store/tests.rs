@@ -1229,7 +1229,7 @@ fn trust_search_only_direct_parent_refuses() {
     assert_eq!(err.path, parent);
     assert_eq!(
         err.reason,
-        "the store's parent directory must be readable: every write syncs it"
+        "The store's parent directory must be readable because every write syncs it. Move the store root so its immediate parent is readable."
     );
 }
 
