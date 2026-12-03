@@ -250,13 +250,14 @@ fn check_rails(input: &WritableStart<'_>, linux: bool) -> Result<(), WritableSta
     if input.mountpoint.file_name().is_none() {
         return Err(refusal("MountpointComponentRefused"));
     }
-    let metadata = std::fs::symlink_metadata(input.mountpoint).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            refusal("MountpointNotFound")
-        } else {
-            WritableStartError::Refused("MountpointIo", FailureClass::Io)
-        }
-    })?;
+    let metadata =
+        std::fs::symlink_metadata(input.mountpoint.components().as_path()).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                refusal("MountpointNotFound")
+            } else {
+                WritableStartError::Refused("MountpointIo", FailureClass::Io)
+            }
+        })?;
     if metadata.file_type().is_symlink() {
         return Err(refusal("MountpointSymlink"));
     }

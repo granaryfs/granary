@@ -19,7 +19,7 @@
 //! credential field reads are `euid` and `egid`; the pin parser selects
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! `cmd_mount_gran` stays in the crate root because it calls `usage`.
-// @file-disposition-lines: 4405
+// @file-disposition-lines: 4406
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -1185,11 +1185,12 @@ impl std::error::Error for MountPreflightError {}
 /// clippy.toml-documented "safe half" of the fs-ban class, lstat-backed
 /// and never banned) answers `is_symlink()` directly, with no errno
 /// guessing and no platform divergence to rediscover on Linux CI.
+/// `components().as_path()` removes terminal `/` and `/.` before this lstat.
 ///
 /// # Errors
 /// The first [`MountPreflightError`] to fire, in that order.
 fn mount_preflight(mountpoint: &Path, force: bool) -> Result<(), MountPreflightError> {
-    let meta = std::fs::symlink_metadata(mountpoint).map_err(|e| {
+    let meta = std::fs::symlink_metadata(mountpoint.components().as_path()).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             MountPreflightError::NotFound(mountpoint.to_owned())
         } else {

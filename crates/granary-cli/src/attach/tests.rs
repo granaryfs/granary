@@ -1654,8 +1654,14 @@ fn mount_preflight_refuses_a_symlinked_mountpoint() {
     std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{e}"));
     let link = dir.0.join("link");
     std::os::unix::fs::symlink(&target, &link).unwrap_or_else(|e| panic!("{e}"));
-    let err = mount_preflight(&link, false).expect_err("a symlink must be refused");
-    assert!(matches!(err, MountPreflightError::Symlink(p) if p == link));
+    for suffix in ["", "/", "/."] {
+        let spelled = PathBuf::from(format!("{}{suffix}", link.display()));
+        let err = mount_preflight(&spelled, false).expect_err("a symlink must be refused");
+        assert!(
+            matches!(err, MountPreflightError::Symlink(p) if p == spelled),
+            "symlink spelling {spelled:?} must have its own refusal"
+        );
+    }
 }
 
 #[test]
