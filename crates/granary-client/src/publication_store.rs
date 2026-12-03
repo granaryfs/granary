@@ -929,7 +929,7 @@ impl Disk {
                         if root.parent() == Some(prefix.as_path()) {
                             return Err(error(
                                 &prefix,
-                                "the store's parent directory must be readable: every write syncs it",
+                                "The store's parent directory must be readable because every write syncs it. Move the store root so its immediate parent is readable.",
                             ));
                         }
                         #[cfg(target_vendor = "apple")]
