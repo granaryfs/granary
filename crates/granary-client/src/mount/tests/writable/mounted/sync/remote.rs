@@ -82,7 +82,8 @@ fn writable_linux_view_shared_cache_refuses_concurrent_writable_mount() {
                 .map_err(|error| error.raw_os_error()),
         ),
         (
-            "ReadView(DegradedCacheRefused): DegradedCacheRefused",
+            "ReadView(DegradedCacheRefused): DegradedCacheRefused: another writer holds the cache lock. \
+             Give this mount its own --cache-dir.",
             Ok(()),
             1,
             2,

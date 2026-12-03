@@ -212,10 +212,13 @@ pub(crate) fn coordination_class(error: &CoordinationError) -> FailureClass {
 }
 impl std::fmt::Display for WritableStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Self::Coordination(error @ CoordinationError::CommitFenced { .. }) = self {
-            return error.fmt(f);
+        match self {
+            Self::ReadView(MountError::DegradedCacheRefused) => f.write_str(
+                "DegradedCacheRefused: another writer holds the cache lock. Give this mount its own --cache-dir.",
+            ),
+            Self::Coordination(error @ CoordinationError::CommitFenced { .. }) => error.fmt(f),
+            _ => f.write_str(self.name()),
         }
-        f.write_str(self.name())
     }
 }
 impl std::error::Error for WritableStartError {}
@@ -3499,4 +3502,15 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn degraded_cache_refusal_displays_separate_cache_guidance() {
+    let error = WritableStartError::ReadView(MountError::DegradedCacheRefused);
+    assert_eq!(error.name(), "DegradedCacheRefused");
+    assert_eq!(
+        error.to_string(),
+        "DegradedCacheRefused: another writer holds the cache lock. Give this mount its own --cache-dir."
+    );
 }
