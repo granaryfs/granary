@@ -1080,6 +1080,8 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
         ("background", "ForegroundRefused"),
         ("missing", "MountpointNotFound"),
         ("symlink", "MountpointSymlink"),
+        ("symlink_slash", "MountpointSymlink"),
+        ("symlink_dot", "MountpointSymlink"),
         ("file", "MountpointNotDirectory"),
         ("nonempty", "MountpointNotEmpty"),
     ] {
@@ -1092,7 +1094,7 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
             "taint" => input.process.set_id_tainted = true,
             "background" => input.foreground = false,
             "missing" => std::fs::remove_dir(&paths.mountpoint).unwrap(),
-            "symlink" => {
+            "symlink" | "symlink_slash" | "symlink_dot" => {
                 std::fs::remove_dir(&paths.mountpoint).unwrap();
                 std::os::unix::fs::symlink(&paths.scratch, &paths.mountpoint).unwrap();
             }
@@ -1102,6 +1104,20 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
             }
             "nonempty" => std::fs::write(paths.mountpoint.join("file"), b"fixture").unwrap(),
             _ => unreachable!(),
+        }
+        let spelled_mountpoint = match rule {
+            "symlink_slash" => Some(std::path::PathBuf::from(format!(
+                "{}/",
+                paths.mountpoint.display()
+            ))),
+            "symlink_dot" => Some(std::path::PathBuf::from(format!(
+                "{}/.",
+                paths.mountpoint.display()
+            ))),
+            _ => None,
+        };
+        if let Some(ref spelled) = spelled_mountpoint {
+            input.mountpoint = spelled;
         }
         let events = Events::default();
         let (result, state, loads) = attempt(&input, &tree, "valid", &events);
@@ -1119,7 +1135,7 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
         );
         cases += 1;
     }
-    assert_eq!(cases, 8);
+    assert_eq!(cases, 10);
 }
 
 #[test]
