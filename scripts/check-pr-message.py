@@ -6,28 +6,32 @@
 import argparse
 from dataclasses import dataclass
 from hashlib import sha256
+import html
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import unicodedata
 
 
 SIGNOFF = "signed-off-by"
 AI_TRAILERS = {"assisted-by": "Assisted-by", "ai-reviewed-by": "AI-Reviewed-by"}
+METADATA_TRAILERS = {"class", SIGNOFF, *AI_TRAILERS}
 IDENTITY = re.compile(r"[^<>\s][^<>]*[ \t]<[^\s<>@]+@[^\s<>@]+>")
-HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-SIGNOFF_EXAMPLE = re.compile(
+MESSAGE_EXAMPLE = re.compile(
     r"""
-      <!-- .*? -->
-    | ^[ ]{0,3} <!-- .*? \Z
-    | ^[ ]{0,3} (`{3,}) [^`\n]* \n .*? (?: ^[ ]{0,3}\1`*[ \t]*$ | \Z )
-    | ^[ ]{0,3} (~{3,}) [^\n]* \n .*? (?: ^[ ]{0,3}\2~*[ \t]*$ | \Z )
+      (?P<comment> <!-- .*? --> | ^[ ]{0,3} <!-- .*? \Z )
+    | ^[ ]{0,3} (?P<backticks>`{3,}) [^`\n]* \n .*? (?: ^[ ]{0,3}(?P=backticks)`*[ \t]*$ | \Z )
+    | ^[ ]{0,3} (?P<tildes>~{3,}) [^\n]* \n .*? (?: ^[ ]{0,3}(?P=tildes)~*[ \t]*$ | \Z )
     """,
     re.MULTILINE | re.DOTALL | re.VERBOSE,
 )
 TRAILER_LINE = re.compile(r"[a-zA-Z0-9-]+[ \t]*:.*")
+CLASS_LINE = re.compile(r"Class: [EIPSR]")
+TASK_LINE = re.compile(r"Task: [A-Za-z0-9#./-][A-Za-z0-9 #./-]*")
+FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
 OID = re.compile(r"[0-9a-f]{40}")
 APPROVAL_FIELDS = {"base", "head", "tested_merge", "tree", "author", "message_sha256"}
 
@@ -49,10 +53,23 @@ def check_title(title):
         raise ValueError("title is empty")
     if title.splitlines() != [title] or any(ord(char) < 32 or ord(char) == 127 for char in title):
         raise ValueError("title must be one line without control characters")
+    if len(title) > 72:
+        print(f"warning: squash subject is {len(title)} characters, aim for 72 or fewer", file=sys.stderr)
+
+
+def mask_examples(message, *, comments_only=False):
+    # Keep source line and paragraph boundaries. When ignoring only comments,
+    # leave fenced Markdown intact so an apparent comment in code stays literal.
+    def replace(match):
+        if comments_only and match["comment"] is None:
+            return match[0]
+        return re.sub(r"[^ \t\n]", " " if comments_only else "\0", match[0])
+
+    return MESSAGE_EXAMPLE.sub(replace, message)
 
 
 def check_description(body):
-    if not isinstance(body, str) or not HTML_COMMENT.sub("", body).strip():
+    if not isinstance(body, str) or not mask_examples(body, comments_only=True).strip():
         raise ValueError("description is empty")
     if "\0" in body:
         raise ValueError("description contains a NUL")
@@ -61,6 +78,63 @@ def check_description(body):
 def trailer_parts(line):
     key, separator, value = line.partition(":")
     return (key.rstrip(" \t").lower(), value.strip(" \t")) if separator else ("", "")
+
+
+def visible_assistance(value):
+    return any(
+        unicodedata.category(char)[0] in "LN" and char not in FILLERS
+        for char in html.unescape(value)
+    )
+
+
+def metadata_line(line):
+    return TRAILER_LINE.fullmatch(line) and trailer_parts(line)[0] in METADATA_TRAILERS
+
+
+def check_layout(body, *, final=False):
+    prose, block = terminal_paragraph(body)
+    masked = mask_examples(body)
+    _, visible_block = terminal_paragraph(masked)
+    if (block != visible_block or not any(metadata_line(line) for line in block)
+            or not all(TRAILER_LINE.fullmatch(line) for line in block)):
+        prose, block = body.split("\n"), []
+
+    preceding = masked.split("\n")[:len(prose)]
+    if any(metadata_line(line) for line in preceding):
+        raise ValueError("keep the trailers together at the end, after a blank line")
+    words = len("\n".join(preceding).replace("\0", " ").split())
+    if not words:
+        raise ValueError("explain what changed before the trailer block")
+
+    keys = [trailer_parts(line)[0] for line in block]
+    if ("class" in keys and "assisted-by" in keys
+            and keys.index("assisted-by") != keys.index("class") + 1):
+        raise ValueError("Class must immediately precede Assisted-by")
+    if SIGNOFF in keys and "ai-reviewed-by" in keys[keys.index(SIGNOFF) + 1:]:
+        raise ValueError("AI-Reviewed-by must precede human sign-offs")
+
+    if final or ("class" in keys and "assisted-by" in keys):
+        trailers = [trailer_parts(line) for line in block]
+        classes = [value for key, value in trailers if key == "class"]
+        assistance = [value for key, value in trailers if key == "assisted-by"]
+        if (len(classes) != 1 or classes[0] not in {"E", "I", "P", "S", "R"}
+                or len(assistance) != 1 or not assistance[0].strip()):
+            label = "final trailer block" if final else "trailer block"
+            raise ValueError(f"{label} needs one valid Class and one Assisted-by")
+        class_at, assisted_at = keys.index("class"), keys.index("assisted-by")
+        if (not CLASS_LINE.fullmatch(block[class_at])
+                or not block[assisted_at].startswith("Assisted-by: ")):
+            raise ValueError("trailer block: Class and Assisted-by must use their literal format")
+        if not visible_assistance(block[assisted_at][13:]):
+            raise ValueError("Assisted-by needs a visible value")
+        if class_at > 1 or any(
+            not TASK_LINE.fullmatch(line) or line != line.rstrip(" \t")
+            for line in block[:class_at]
+        ):
+            raise ValueError("trailer block: at most one literal Task may precede Class")
+    if final and words > 500:
+        print(f"warning: squash body is {words} words, consider shortening it", file=sys.stderr)
+    return block
 
 
 def check_trailers(message, *, check_ai=True):
@@ -90,14 +164,12 @@ def check_draft(event_path):
     title, body = pr.get("title"), pr.get("body")
     check_title(title)
     check_description(body)
-    visible_body = HTML_COMMENT.sub("", body).replace("\r\n", "\n")
-    # A draft can end in a Markdown example that Git's trailer heuristic
-    # would treat as sign-offs. Check only a standalone trailer paragraph.
-    if all(TRAILER_LINE.fullmatch(line) for line in terminal_lines(visible_body)):
-        check_trailers(f"{title}\n\n{visible_body}")
+    block = check_layout(body.replace("\r\n", "\n"))
+    if block:
+        check_trailers(f"{title}\n\n" + "\n".join(block))
 
 
-def terminal_lines(message):
+def terminal_paragraph(message):
     lines = message.split("\n")
     end = len(lines)
     while end and not lines[end - 1].strip(" \t"):
@@ -105,15 +177,15 @@ def terminal_lines(message):
     start = end
     while start and lines[start - 1].strip(" \t"):
         start -= 1
-    return lines[start:end]
+    return lines[:start], lines[start:end]
 
 
 def raw_signoffs(message, *, check_ai=True):
     parsed = check_trailers(message, check_ai=check_ai)
     # Git can parse trailer-shaped text inside comments and fenced examples.
     # Mask those characters without changing line and paragraph boundaries.
-    visible = SIGNOFF_EXAMPLE.sub(lambda match: re.sub(r"[^ \t\n]", "\0", match[0]), message)
-    for line in terminal_lines(visible):
+    _, block = terminal_paragraph(mask_examples(message))
+    for line in block:
         key, value = trailer_parts(line)
         if key == SIGNOFF and "\0" not in line and value in parsed:
             yield line
@@ -136,6 +208,7 @@ def check_squash_message(message, required_lines):
             raise ValueError("malformed required sign-off")
         if line not in present:
             raise ValueError("missing required sign-off in the final trailer block")
+    check_layout(body, final=True)
 
 
 def check_squash(message_path, signoffs_path):

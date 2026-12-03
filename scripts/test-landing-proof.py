@@ -18,6 +18,7 @@ AUTHOR = "Alice Example <alice@example.invalid>"
 ALICE = f"Signed-off-by: {AUTHOR}"
 BOB = "Signed-off-by: Bob Example <bob@example.invalid>"
 BOT = "Signed-off-by: builder[bot] <builder[bot]@users.noreply.github.com>"
+METADATA = "Class: I\nAssisted-by: none"
 
 
 class LandingProofTests(unittest.TestCase):
@@ -34,7 +35,7 @@ class LandingProofTests(unittest.TestCase):
         self.head = self.commit(self.squash_tree, [first], f"second\n\n{ALICE}\n{BOB}\n")
         self.tested = self.make_tested_merge(self.base, self.head)
         self.message = self.repo / "squash-message"
-        self.message.write_bytes(f"change behavior\n\nExplain what changed.\n\n{ALICE}\n{BOB}\n".encode())
+        self.message.write_bytes(f"change behavior\n\nExplain what changed.\n\n{METADATA}\n{ALICE}\n{BOB}\n".encode())
 
     def git(self, *args, data=None, author=AUTHOR):
         name, email = author.split(" <", 1)
@@ -92,6 +93,11 @@ class LandingProofTests(unittest.TestCase):
         landed = self.commit(self.squash_tree, [self.base], self.message.read_bytes())
         self.verify(landed)
 
+    def test_long_message_advice_does_not_change_the_proof_output(self):
+        message = f"{'a' * 73}\n\n{'word ' * 501}\n\n{METADATA}\n{ALICE}\n{BOB}\n".encode()
+        self.message.write_bytes(message)
+        self.assertEqual(self.prepare()["message_sha256"], hashlib.sha256(message).hexdigest())
+
     def test_requires_signoff_on_each_contribution_commit(self):
         unsigned = self.commit(self.squash_tree, [self.base], "unsigned change\n")
         head = self.commit(self.squash_tree, [unsigned], f"follow-up\n\n{ALICE}\n{BOB}\n")
@@ -111,7 +117,7 @@ class LandingProofTests(unittest.TestCase):
                      error=f"commit {head} has no human sign-off")
 
     def test_required_signoff_cannot_be_hidden_in_the_squash(self):
-        self.message.write_text(f"change behavior\n\nExplain what changed.\n\n<!--\n{ALICE}\n-->\n{BOB}\n")
+        self.message.write_text(f"change behavior\n\nExplain what changed.\n\n{METADATA}\n<!--\n{ALICE}\n-->\n{BOB}\n")
         self.prepare(error="missing required sign-off")
 
     def test_signoff_in_an_unclosed_fence_does_not_certify_commit(self):
@@ -121,7 +127,7 @@ class LandingProofTests(unittest.TestCase):
                      error=f"commit {head} has no human sign-off")
 
     def test_visible_signoffs_after_fenced_example_are_preserved(self):
-        self.message.write_text(f"change behavior\n\n```text\n<!--\n```\n\n{ALICE}\n{BOB}\n")
+        self.message.write_text(f"change behavior\n\nExplain the syntax.\n\n```text\n<!--\n```\n\n{METADATA}\n{ALICE}\n{BOB}\n")
         self.prepare()
 
     def test_bot_only_signoff_does_not_certify_commit(self):
@@ -130,7 +136,7 @@ class LandingProofTests(unittest.TestCase):
                      error=f"commit {head} has no human sign-off")
 
     def test_requires_exact_signoffs_from_all_contribution_commits(self):
-        self.message.write_text(f"change behavior\n\nExplain what changed.\n\n{ALICE}\n")
+        self.message.write_text(f"change behavior\n\nExplain what changed.\n\n{METADATA}\n{ALICE}\n")
         self.prepare(error="missing required sign-off")
 
     def test_requires_signoff_spacing_as_committed(self):
@@ -138,7 +144,7 @@ class LandingProofTests(unittest.TestCase):
         head = self.commit(self.squash_tree, [self.base], f"change\n\n{carried}\n")
         self.prepare(head=head, tested=self.make_tested_merge(self.base, head),
                      error="missing required sign-off")
-        self.message.write_text(f"change behavior\n\nExplain what changed.\n\n{carried}\n")
+        self.message.write_text(f"change behavior\n\nExplain what changed.\n\n{METADATA}\n{carried}\n")
         self.prepare(head=head, tested=self.make_tested_merge(self.base, head))
 
     def test_refuses_tested_merge_with_reversed_parents(self):

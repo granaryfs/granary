@@ -44,9 +44,16 @@ leave room for each cache write plus the reserve: 5% of filesystem capacity
 
 ## Open a pull request
 
-Keep the PR focused on one change. Write a short title and use the description
-to explain what changed, why, and how you verified it. The title and description
-form the draft message for the squash commit.
+Keep the PR focused on one change. Write the title on one line and aim for
+about 50 characters. Use the description to explain what changed, why, and how
+you verified it. Write each short prose paragraph on one source line, with a
+blank line between paragraphs, so GitHub can wrap the text to fit the screen.
+Keep the line breaks that lists, code blocks, and trailers need.
+
+The title and description form the draft message for the squash commit. Put a
+blank line after the subject in the exact squash message. The checker warns when
+the subject exceeds 72 characters or the final body exceeds 500 words of prose.
+Both lengths are advisory.
 
 Check the PR's **Checks** tab after opening it. GitHub may ask the maintainer
 to approve the first workflow run from a fork.
@@ -71,15 +78,18 @@ Use the class that describes the strongest guarantee your change affects.
 | S | Changes to a safety guarantee or to the checks that authorize it. |
 | R | Irreversible maintainer actions, such as publishing a release. |
 
-End the PR description with one block of trailers. Put the change class in
-`Class:`, followed by the AI credits and the applicable human sign-offs.
-The maintainer reviews the class and credits before merging.
+End the completed PR description with a blank line and one contiguous block of
+trailers. Put the change class in `Class:`, followed by `Assisted-by:`, any
+applicable `AI-Reviewed-by:` credits, and the applicable human sign-offs. Drafts
+can omit the trailer block while the details are being worked out. The checked
+squash requires the summary, `Class:`, `Assisted-by:`, and the verbatim human
+sign-offs from the contribution commits. The maintainer reviews the class and
+credits before merging.
 
 This sample PR description records how a test for existing behavior was verified.
 
 ```text
-Exercise the existing refusal for an empty journal. Added a fixture
-for the empty input and ran the granary-core suite.
+Add an empty-input fixture to exercise the existing journal refusal. The granary-core suite passed.
 
 Class: I
 Assisted-by: none
