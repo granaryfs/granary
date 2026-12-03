@@ -267,6 +267,26 @@ fn volume_name_is_a_dns_1123_label() {
     );
 }
 
+#[test]
+fn volume_name_root_error_display() {
+    for (error, fragment) in [
+        (VolumeNameError::Empty, "empty volume name"),
+        (VolumeNameError::TooLong { len: 64 }, "64 bytes (max 63)"),
+        (
+            VolumeNameError::BadByte { byte: b'V' },
+            "byte 0x56 (DNS-1123: [a-z0-9-])",
+        ),
+        (VolumeNameError::LeadingDash, "starts with '-'"),
+        (VolumeNameError::TrailingDash, "ends with '-'"),
+    ] {
+        let message = error.to_string();
+        assert!(
+            message.contains(fragment),
+            "{error:?}: expected {fragment:?} in {message:?}"
+        );
+    }
+}
+
 /// The two frozen registry entries, named HERE rather than read out
 /// of whatever list the implementation happens to hold: a test that
 /// iterates the registry passes over an empty registry and reserves
@@ -563,6 +583,54 @@ fn encoder_refuses_what_the_decoder_rejects() {
         }),
         Err(EncodeRootError::SeqZero)
     );
+}
+
+#[test]
+fn encode_root_error_display() {
+    for (error, fragment) in [
+        (
+            EncodeRootError::SeqZero,
+            "seq starts at 1 (0 is never valid)",
+        ),
+        (
+            EncodeRootError::ParentSeqMismatch {
+                seq: 1,
+                has_parent: true,
+            },
+            "seq 1 with parent true: parent is absent if and only if seq == 1",
+        ),
+        (
+            EncodeRootError::ParentSeqMismatch {
+                seq: 2,
+                has_parent: false,
+            },
+            "seq 2 with parent false: parent is absent if and only if seq == 1",
+        ),
+        (
+            EncodeRootError::ChunkerSpecLen { len: 256 },
+            "chunker_spec is 256 bytes (1..=255)",
+        ),
+        (
+            EncodeRootError::NanosOverflow {
+                nanos: 1_000_000_001,
+            },
+            "timestamp nanos 1000000001 >= 1e9",
+        ),
+        (
+            EncodeRootError::SigCount { count: 3 },
+            "3 signatures (1..=2)",
+        ),
+        (
+            EncodeRootError::DuplicateKeyId,
+            "same key_id in both signature slots",
+        ),
+    ] {
+        let message = error.to_string();
+        assert!(
+            message.contains(fragment),
+            "{error:?}: expected {fragment:?} in {message:?}"
+        );
+    }
 }
 
 #[test]
