@@ -1745,7 +1745,100 @@ where
             None,
         )
     })?;
-    if mediator.snapshot().phase != Phase::Unowned {
+    // Dispose old callers before any new succession can replace the selected
+    // receipt that identifies their exact retained Register evidence.
+    for capture in mediator.reopened_captures()? {
+        mediator.fail_reopened_capture(&capture)?;
+    }
+    let mut fresh_succession = false;
+    if mediator.has_unresolved_ordinary_registration() {
+        let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
+        if !reply.matches_scope(scope, &input.volume) {
+            return Err(invalid("WritableIntentDiscoveryInvalid"));
+        }
+        let Verdict::Accepted(observed) =
+            reply.readback(&input.volume, |doc, prefix| verifies(&public, doc, prefix))
+        else {
+            return Err(invalid("WritableIntentDiscoveryInvalid"));
+        };
+        let row = unique_writer_row(&observed.rows, mediator.writer_uuid())?;
+        let current = intent::decode_receipt(&mediator.snapshot().current)
+            .map_err(|_| refusal("WritableRecoveryRequired"))?;
+        let request = match row {
+            Some(row)
+                if row.epoch > current.epoch && mediator.snapshot().phase != Phase::Unowned =>
+            {
+                // The authority, not readback alone, must fence the stale owner.
+                mediator.prepare_succession(clock)?
+            }
+            Some(row) => mediator.prepare_succession_from_row(row, clock, |doc, prefix| {
+                verifies(&public, doc, prefix)
+            })?,
+            None if mediator.snapshot().phase != Phase::Unowned => {
+                mediator.prepare_succession(clock)?
+            }
+            None => return Err(refusal("WritableRecoveryRequired")),
+        };
+        let attempted_generation = match intent::decode_ownership(request.bytes())
+            .map_err(|_| invalid("WritableIntentDiscoveryInvalid"))?
+            .mode
+        {
+            intent::OwnershipMode::Takeover { generation, .. } => generation,
+            intent::OwnershipMode::Acquire { .. } => {
+                return Err(invalid("WritableIntentDiscoveryInvalid"));
+            }
+        };
+        let first = drive(
+            &mut mediator,
+            &remote,
+            runtime,
+            scope,
+            &request,
+            &public,
+            clock,
+            rng,
+            None,
+        );
+        if matches!(
+            &first,
+            Err(WritableStartError::Coordination(
+                CoordinationError::Refused("IntentSelectionChanged")
+            ))
+        ) {
+            let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
+            if !reply.matches_scope(scope, &input.volume) {
+                return Err(invalid("WritableIntentDiscoveryInvalid"));
+            }
+            let Verdict::Accepted(observed) =
+                reply.readback(&input.volume, |doc, prefix| verifies(&public, doc, prefix))
+            else {
+                return Err(invalid("WritableIntentDiscoveryInvalid"));
+            };
+            let row = unique_writer_row(&observed.rows, mediator.writer_uuid())?
+                .ok_or_else(|| refusal("WritableRecoveryRequired"))?;
+            if row.generation <= attempted_generation {
+                return Err(refusal("WritableRecoveryRequired"));
+            }
+            let retry = mediator.prepare_succession_from_row(row, clock, |doc, prefix| {
+                verifies(&public, doc, prefix)
+            })?;
+            drive(
+                &mut mediator,
+                &remote,
+                runtime,
+                scope,
+                &retry,
+                &public,
+                clock,
+                rng,
+                None,
+            )?;
+        } else {
+            first?;
+        }
+        fresh_succession = true;
+    }
+    if !fresh_succession && mediator.snapshot().phase != Phase::Unowned {
         let request = mediator.prepare_succession(clock)?;
         drive(
             &mut mediator,
@@ -1761,6 +1854,12 @@ where
     }
     // A retained or new takeover can settle to Unowned in this invocation.
     if mediator.snapshot().phase == Phase::Unowned {
+        if mediator.has_unresolved_ordinary_registration()
+            || (mediator.has_selected_ordinary_recovery_evidence()
+                && mediator.dirty_journal_base()?.is_some())
+        {
+            return Err(refusal("WritableRecoveryRequired"));
+        }
         let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
         if !reply.matches_scope(scope, &input.volume) {
             return Err(invalid("WritableIntentDiscoveryInvalid"));
@@ -1816,6 +1915,7 @@ where
         )?;
         session = head_session(&remote, input, public, cache_path, sink)?;
     }
+    mediator.clear_selected_ordinary_recovery_evidence()?;
     let base_id = GrainId::of(&session.pre.root_bytes);
     let mut prepared = session.pre.doc.clone();
     let base_seq = prepared.seq;

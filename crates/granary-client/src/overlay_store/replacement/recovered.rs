@@ -53,10 +53,14 @@ impl RecoveredSuffix {
 
     /// Account for the sole control record appended by the durable handoff.
     /// Installation still compares the resulting source byte for byte.
-    pub(crate) fn record_handoff(&mut self, generation: u64) -> Result<(), CoordinationError> {
+    pub(crate) fn record_handoff(
+        &mut self,
+        generation: u64,
+        prepared_root: GrainId,
+    ) -> Result<(), CoordinationError> {
         let scan = codec::scan_journal(&self.old).map_err(|_| blocked())?;
         let record = Record::IntentRegistered {
-            prepared_root: self.witness.0,
+            prepared_root,
             generation,
             cause: codec::IntentCause::DirectorySync,
         };

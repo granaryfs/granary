@@ -444,6 +444,11 @@ impl<
             &mut delay.rng,
             journal.is_some().then_some(deadline),
         )?;
+        if store.snapshot().phase != Phase::Fenced {
+            for capture in store.reopened_captures()? {
+                store.fail_reopened_capture(&capture)?;
+            }
+        }
         let selection = if store.snapshot().phase == Phase::Unowned
             && store.snapshot().fence == 0
             && store
@@ -494,6 +499,11 @@ impl<
         let reselected = selection.is_some();
         if let Some(selection) = selection {
             crate::writable_start::check_deadline(Some(deadline))?;
+            let selection = if store.has_unresolved_ordinary_registration() {
+                selection.bind_ordinary(&store, verifies)?
+            } else {
+                selection
+            };
             store.reselect(selection.acknowledge_takeover(self.writer)?, clock.as_ref())?;
             prologue(
                 &mut store,
@@ -533,13 +543,52 @@ impl<
                     .sleep(super::FINISH_DELAYS.get().0)
                     .await;
             });
-            store.prepare_succession(clock.as_ref())?;
+            if store.has_unresolved_ordinary_registration() {
+                let reply = self.readback(&scope, &volume, Some(deadline))?;
+                let (_, selection) = SelectedRecovery::readback_selection(
+                    scope.clone(),
+                    volume.clone(),
+                    self.writer,
+                    &reply,
+                    verifies,
+                )?;
+                let current = granary_core::intent::decode_receipt(&store.snapshot().current)
+                    .map_err(|_| CoordinationError::Refused("IntentSnapshotMissing"))?;
+                if selection
+                    .as_ref()
+                    .is_none_or(|selection| selection.selected_receipt().epoch > current.epoch)
+                {
+                    // Judge the old conditional takeover before acknowledged
+                    // reselect can replace a still-owned local carrier. A
+                    // hidden Released or absent row also needs authority judgment.
+                    store.prepare_succession(clock.as_ref())?;
+                } else {
+                    let selection = selection
+                        .ok_or(CoordinationError::Refused("IntentSelectedWriterMissing"))?;
+                    let row = granary_core::intent::ReadbackRow {
+                        writer: self.writer,
+                        epoch: selection.selected_receipt().epoch,
+                        generation: selection.selected_receipt().generation,
+                        root: selection.root_bytes(),
+                    };
+                    store.prepare_succession_from_row(&row, clock.as_ref(), verifies)?;
+                }
+            } else {
+                store.prepare_succession(clock.as_ref())?;
+            }
             prologue(
                 &mut store,
                 &mut delay.rng,
                 journal.is_some().then_some(deadline),
             )?;
             already_released = store.recovery_released();
+            if !boundary && !landing && !retained {
+                rule = store.recovery_rule()?;
+                rule.admitted()?;
+                if rule == RecoveryRule::Nothing {
+                    return Ok(RecoveryOutcome::NothingOwed);
+                }
+            }
         }
         if rule == RecoveryRule::ResumeRecovery && store.reconcile_terminal_publication()? {
             rule = store.recovery_rule()?;
@@ -588,7 +637,12 @@ impl<
                 })
                 .await
                 .map_err(|_| CoordinationError::Refused("SyncDeadline"))?
-            })
+            })?;
+            // The remote relation or an authenticated whole-tree boundary
+            // now covers this selection. Persist retirement before the next
+            // lane so a crash cannot restore an already discharged proof gate.
+            store.retire_proved_ordinary_recovery_evidence()?;
+            Ok::<(), RecoveryCommandError>(())
         };
         let action = |store: &mut WritableStore<P>,
                       secure: &mut (dyn SecureRandom + Send),
@@ -822,6 +876,7 @@ impl<
                             after_landing: || recover(RecoverEvent::FenceSettled("landed")),
                             may_publish: !already_released,
                             selection_transport: Some(self.transport),
+                            automatic_selected_proof: false,
                             keys: self.publisher_keys.clone(),
                             refuse: |error, _| WritableStartError::Coordination(error),
                         },

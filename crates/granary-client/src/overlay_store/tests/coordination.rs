@@ -16,6 +16,7 @@ use granary_core::rng::SeededRng;
 use granary_core::root::{RootDoc, RootSig, Timestamp};
 
 mod local_content;
+mod ordinary_recovery;
 mod release;
 
 struct Tick(u64);
@@ -2388,7 +2389,7 @@ fn sync_refusal_preserves_judged_authorization() {
         };
         assert_eq!(
             observations.last(),
-            Some(&(expected, S::Backend(mapped), true, true)),
+            Some(&(expected, S::Backend(mapped), true, status != 401)),
             "status={status}, token={token}, error={error:?}"
         );
     }

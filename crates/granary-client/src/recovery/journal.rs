@@ -160,7 +160,7 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
     }
 
     /// The root at `seq`, which must be `id`, with its signed binmap.
-    pub(super) async fn root_at(
+    pub(crate) async fn root_at(
         &self,
         volume: &VolumeName,
         seq: u64,

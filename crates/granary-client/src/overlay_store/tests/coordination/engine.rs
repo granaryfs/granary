@@ -1638,7 +1638,7 @@ fn registration_with_lost_reply(fixture: &Fixture, at: u64) -> PendingIntent {
 }
 
 #[tokio::test]
-async fn failed_ordinary_registration_reconcile_needs_no_commit_lane() {
+async fn judged_backend_ordinary_reconcile_returns_after_one_answer() {
     let fixture = Fixture::new().await;
     let request = registration_with_lost_reply(&fixture, 20_000_000);
     let eligible = fixture.pending_registrations()[0].eligible;
@@ -1654,8 +1654,17 @@ async fn failed_ordinary_registration_reconcile_needs_no_commit_lane() {
         .settle_registration(&request, TokioSyncRuntime.now() + Duration::from_secs(10))
         .await
         .map_err(|error| error.to_string());
-    assert_eq!(result, Ok(()));
-    assert_eq!(fixture.remote.attempts.lock().unwrap().len(), before + 2);
+    assert_eq!(
+        result,
+        Err("intent refused: IntentBackendDisagreement".to_owned())
+    );
+    assert_eq!(fixture.remote.attempts.lock().unwrap().len(), before + 1);
+    assert!(
+        fixture
+            .pending_registrations()
+            .iter()
+            .any(|pending| pending.body == request.bytes() && !pending.terminal)
+    );
 }
 
 /// Rejects ending at the first early admission, charging an attempt per wait,

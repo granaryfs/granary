@@ -128,15 +128,18 @@ where
         .metrics()
         .cloned()
         .unwrap_or_else(|| ClientMetrics::new(&mut *random));
-    let remote = session.remote_for_sync();
+    let sync_remote = session.remote_for_sync();
     let send_budget = crate::sync::commit_send_budget();
     #[cfg(test)]
     let send_budget = HOOKS
         .with_borrow(|hooks| hooks.budget)
         .unwrap_or(send_budget);
+    let selection_transport = mediator
+        .has_selected_ordinary_recovery_evidence()
+        .then_some(remote);
     super::shared_finish::finish_bound_store(
         super::shared_finish::FinishInputs {
-            remote,
+            remote: sync_remote,
             runtime,
             key,
             spare,
@@ -147,7 +150,8 @@ where
             send_budget: Some(send_budget),
             refuse: super::shared_finish::finish_refusal,
             may_publish: true,
-            selection_transport: None,
+            selection_transport,
+            automatic_selected_proof: selection_transport.is_some(),
             landing: None,
             after_landing: || {},
             keys: granary_store::crypto::TrustedKeys::new([public])

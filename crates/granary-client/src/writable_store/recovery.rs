@@ -119,6 +119,33 @@ impl SelectedRecovery {
         &self.root
     }
 
+    /// Bind a same-epoch selection to local ordinary Register evidence.
+    /// A newer epoch has already displaced those requests and is recoverable
+    /// only through the operator-acknowledged reselect path. Readback carries
+    /// no instance, so a same-epoch pending registration supplies the old one.
+    pub(crate) fn bind_ordinary<P: OverlayIo>(
+        mut self,
+        store: &WritableStore<P>,
+        verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+    ) -> Result<Self, CoordinationError> {
+        let current = intent::decode_receipt(&store.snapshot().current)
+            .map_err(|_| refused("IntentSnapshotMissing"))?;
+        if self.receipt.writer == current.writer
+            && self.receipt.epoch > current.epoch
+            && matches!(store.snapshot().phase, Phase::Unowned | Phase::Fenced)
+        {
+            return Ok(self);
+        }
+        let row = intent::ReadbackRow {
+            writer: self.receipt.writer,
+            epoch: self.receipt.epoch,
+            generation: self.receipt.generation,
+            root: &self.root,
+        };
+        self.receipt = store.ordinary_readback_receipt(&row, verify)?;
+        Ok(self)
+    }
+
     /// Select from a strictly judged authenticated readback using the configured scope.
     /// # Errors
     /// Invalid scope, reply, signature or missing selected writer.
@@ -567,7 +594,7 @@ impl<P: OverlayIo> WritableStore<P> {
                 RecoveryRule::Release
             }
             _ if !clean => RecoveryRule::DirtyJournal,
-            _ if !live => RecoveryRule::Nothing,
+            _ if !live && !self.has_unresolved_ordinary_registration() => RecoveryRule::Nothing,
             _ => RecoveryRule::Classify,
         })
     }

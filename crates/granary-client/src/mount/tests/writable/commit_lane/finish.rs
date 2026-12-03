@@ -27,6 +27,7 @@ type Readiness = crate::WritableReadiness<Authority, OverlayDisk>;
 
 mod release;
 
+mod ordinary_recovery;
 mod outage;
 mod recovery;
 mod residual;
@@ -58,6 +59,14 @@ pub(in crate::mount::tests::writable) fn recover_stopped(
     stopped: &Stopped,
     faults: crate::FaultControl,
 ) -> Result<(), crate::RecoveryCommandError> {
+    recover_stopped_with_ack(stopped, faults, None)
+}
+
+fn recover_stopped_with_ack(
+    stopped: &Stopped,
+    faults: crate::FaultControl,
+    acknowledge_takeover: Option<[u8; 16]>,
+) -> Result<(), crate::RecoveryCommandError> {
     let input = input(&stopped.tree, &stopped.paths);
     let (header, _) = captured_records(&stopped.paths, &input);
     let runtime = runtime();
@@ -82,7 +91,7 @@ pub(in crate::mount::tests::writable) fn recover_stopped(
         signer: &key,
         publisher_keys: &keys,
         writer: header.writer,
-        acknowledge_takeover: None,
+        acknowledge_takeover,
         acknowledge_resend: None,
         faults,
     }

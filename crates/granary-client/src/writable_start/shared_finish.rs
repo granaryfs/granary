@@ -14,6 +14,7 @@ use crate::{
 };
 use granary_core::{
     clock::Clock,
+    hash::GrainId,
     rng::Rng,
     root::{self, RootSig},
     secure_random::SecureRandom,
@@ -49,8 +50,10 @@ pub(crate) struct FinishInputs<'a, R, C> {
     pub(crate) after_landing: fn(),
     pub(crate) keys: TrustedKeys,
     pub(crate) may_publish: bool,
-    /// The command's authority is present for explicit recovery.
+    /// A transport for classifying a selected dirty-journal root.
     pub(crate) selection_transport: Option<&'a R>,
+    /// Automatic mount recovery must prove the selected root before serving.
+    pub(crate) automatic_selected_proof: bool,
     pub(crate) refuse: fn(CoordinationError, bool) -> WritableStartError,
 }
 
@@ -88,6 +91,7 @@ where
         keys,
         may_publish,
         selection_transport,
+        automatic_selected_proof,
         refuse,
     } = inputs;
     let settle_prepared = selection_transport.is_some();
@@ -112,6 +116,15 @@ where
         // network evidence stays.
         for capture in mediator.reopened_captures()? {
             mediator.fail_reopened_capture(&capture)?;
+        }
+        if automatic_selected_proof
+            && mediator.has_selected_ordinary_recovery_evidence()
+            && mediator.dirty_journal_base()?.is_some()
+            && mediator.retained_requests().iter().any(|request| {
+                request.operation() == granary_core::overlay_ownership::Operation::Register
+            })
+        {
+            return Err(refused("WritableRecoveryRequired").into());
         }
         for request in mediator
             .retained_requests()
@@ -159,8 +172,41 @@ where
         }
     };
 
+    // Explicit recovery may also have selected an ordinary Register. It can
+    // see a missing witness, so the proof gate must cover both entry points.
+    let selected_evidence = mediator.has_selected_ordinary_recovery_evidence()
+        && mediator.dirty_journal_base()?.is_some();
+    // An authenticated journal base can itself prove a selected root whose
+    // signed tree is exactly that base's tree. The existing boundary lane then
+    // proves the replacement candidate; no new selected content is invented.
+    let base_equivalent =
+        selected_evidence && selected_is_base_equivalent(&mediator, base, &public);
+    if base_equivalent {
+        mediator.retire_proved_ordinary_recovery_evidence()?;
+    }
+    // Every other selected root needs the journal's publication witness.
+    if selected_evidence
+        && !base_equivalent
+        && (lane
+            || landing.is_some()
+            || !may_publish
+            || mediator.snapshot().root.is_empty()
+            || mediator.recovery_rule()? != crate::RecoveryRule::DirtyJournal)
+    {
+        reason.set("selected-root-not-proved-published");
+        let error = refused("WritableRecoveryRequired").into();
+        report(
+            super::finish::error_outcome(&error),
+            &mediator,
+            false,
+            reason.get(),
+        );
+        return Err(error);
+    }
+
     // Classify the selection only after settling requests that may change it.
     if let Some(transport) = selection_transport
+        && !base_equivalent
         && !lane
         && landing.is_none()
         && may_publish
@@ -192,6 +238,36 @@ where
         };
         if let Some(witness) = witness {
             super::check_deadline(Some(deadline))?;
+            // Suffix proof may send its own Register. If this writer must
+            // hand off from a foreign witness, prove the exact selected root
+            // before that first possible send.
+            let selected_handoff = if selected_evidence
+                && root::decode_root(&witness.tree.view.base_bytes)
+                    .map_err(|_| refused("WritableRecoveryRequired"))?
+                    .writer_uuid
+                    != mediator.writer_uuid()
+            {
+                let selected = mediator.snapshot().root.clone();
+                let doc = root::decode_root(&selected)
+                    .map_err(|_| refused("WritableRecoveryRequired"))?;
+                let journal = crate::RecoveryJournal::new(&mut mediator, transport, &keys);
+                let (published, _) = super::run_before(
+                    runtime,
+                    Some(deadline),
+                    journal.root_at(&volume, doc.seq, GrainId::of(&selected)),
+                )
+                .and_then(|result| {
+                    result.map_err(|error| match error {
+                        crate::RecoveryError::RemoteIntegrity(
+                            "recovery root missing" | "recovery root mismatch",
+                        ) => refused("WritableRecoveryRequired").into(),
+                        error => CoordinationError::Recovery(error).into(),
+                    })
+                })?;
+                Some(published)
+            } else {
+                None
+            };
             // The whole-tree seal requires serving permission under the closed mutation gate.
             mediator.check_finish_obligations()?;
             mediator.enter_recovery_serving()?;
@@ -289,17 +365,56 @@ where
                             return Err(refused("WritableRecoveryRequired").into());
                         }
                         // A clean replacement may discard the selection's registration.
-                        // Select the proved, already published witness before switching.
-                        if suffix.retires_registration() {
+                        // Select a root whose exact bytes are already published
+                        // before the journal switches to the witness base.
+                        if suffix.retires_registration() || selected_evidence {
+                            let handoff = if root::decode_root(&witness.tree.view.base_bytes)
+                                .map_err(|_| refused("WritableRecoveryRequired"))?
+                                .writer_uuid
+                                == mediator.writer_uuid()
+                            {
+                                witness.tree.view.base_bytes.clone()
+                            } else {
+                                // A matching foreign descendant proves the
+                                // tree, but cannot be registered by this
+                                // writer. Only the exact selected root is a
+                                // valid local handoff when it is published.
+                                if let Some(published) = selected_handoff {
+                                    published
+                                } else {
+                                    let selected = mediator.snapshot().root.clone();
+                                    let doc = root::decode_root(&selected)
+                                        .map_err(|_| refused("WritableRecoveryRequired"))?;
+                                    let journal = crate::RecoveryJournal::new(
+                                        &mut mediator,
+                                        transport,
+                                        &keys,
+                                    );
+                                    let (published, _) = super::run_before(
+                                        runtime,
+                                        Some(deadline),
+                                        journal.root_at(&volume, doc.seq, GrainId::of(&selected)),
+                                    )
+                                    .and_then(|result| {
+                                        result.map_err(|error| match error {
+                                            crate::RecoveryError::RemoteIntegrity(
+                                                "recovery root missing" | "recovery root mismatch",
+                                            ) => refused("WritableRecoveryRequired").into(),
+                                            error => CoordinationError::Recovery(error).into(),
+                                        })
+                                    })?;
+                                    published
+                                }
+                            };
                             let request = mediator.prepare_registration(
-                                &witness.tree.view.base_bytes,
+                                &handoff,
                                 vec![],
                                 clock.as_ref(),
                                 |doc, prefix| verifies(&public, doc, prefix),
                             )?;
                             let generation =
                                 crate::writable_store::sync_engine::generation(&request)?;
-                            suffix.record_handoff(generation)?;
+                            suffix.record_handoff(generation, GrainId::of(&handoff))?;
                             drive(
                                 &mut mediator,
                                 remote.as_ref(),
@@ -311,6 +426,13 @@ where
                                 rng,
                                 Some(deadline),
                             )?;
+                            if selected_evidence {
+                                // The authority now selects the published
+                                // witness. Retire the old unanswered Register
+                                // before replacing the journal; either side
+                                // of that replacement can be retried.
+                                mediator.retire_proved_ordinary_recovery_evidence()?;
+                            }
                         }
                         base = install_recovered_suffix(&mut mediator, witness, suffix)?;
                     }
@@ -335,6 +457,16 @@ where
                     return Err(error);
                 }
             }
+        } else if selected_evidence {
+            reason.set("selected-root-not-proved-published");
+            let error = refused("WritableRecoveryRequired").into();
+            report(
+                super::finish::error_outcome(&error),
+                &mediator,
+                false,
+                reason.get(),
+            );
+            return Err(error);
         }
     }
     reason.set("publication");
@@ -934,6 +1066,37 @@ where
         }
     }
     Ok(())
+}
+
+/// Verify that the selected signed root contains exactly the authenticated
+/// journal base tree, at its next sequence and with that base as parent.
+fn selected_is_base_equivalent<P: OverlayIo>(
+    mediator: &WritableStore<P>,
+    base: (GrainId, u64),
+    public: &[u8; 32],
+) -> bool {
+    let Some(pin) = mediator.mount_pin() else {
+        return false;
+    };
+    if (pin.base_id, pin.base_seq) != base || GrainId::of(&pin.base_bytes) != base.0 {
+        return false;
+    }
+    let Ok(selected) = root::decode_root(&mediator.snapshot().root) else {
+        return false;
+    };
+    let Ok(published_base) = root::decode_root(&pin.base_bytes) else {
+        return false;
+    };
+    let Ok(prefix) = root::signing_prefix_of(&selected) else {
+        return false;
+    };
+    base.1
+        .checked_add(1)
+        .is_some_and(|next| next < u64::MAX && selected.seq == next)
+        && selected.parent == Some(base.0)
+        && selected.writer_uuid == mediator.writer_uuid()
+        && verifies(public, &selected, &prefix)
+        && super::same_tree(&selected, &published_base)
 }
 
 /// The base's tree re-signed at the base's next seq, as the start registers
