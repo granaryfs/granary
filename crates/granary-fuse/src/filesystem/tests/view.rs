@@ -643,11 +643,12 @@ fn rekeyed_path_gets_a_fresh_inode_and_old_handle_stays_detached() {
 }
 
 fn interleaved(
+    fs: GranaryFs<MutableBackend>,
     mutation: impl FnOnce(&GranaryFs<MutableBackend>, u64, FileHandle) -> Result<(), ReplyError>
     + Send
     + 'static,
 ) -> (Result<(), fuser::Errno>, usize) {
-    let fs = Arc::new(bound_adapter());
+    let fs = Arc::new(fs);
     let handle = Arc::new(fs.view_handle());
     let (g, g_fh) = open_file(&fs, 1, b"g");
     let (h, h_fh) = open_file(&fs, 1, b"h");
@@ -742,13 +743,23 @@ fn replaced_inode_mutations_answer_estale_before_preparation() {
         (Ok(()), Err(fuser::Errno::ENOTSUP)),
         "locally unlinked held file"
     );
-    let write = interleaved(|fs, g, fh| fs.write_overlay(INodeNo(g), fh, 0, b"x").map(|_| ()));
+    let write = interleaved(bound_adapter(), |fs, g, fh| {
+        fs.write_overlay(INodeNo(g), fh, 0, b"x").map(|_| ())
+    });
     assert_eq!(write, (stale, 0), "a write that waited for the install");
-    let truncate = interleaved(|fs, g, _| {
+    let truncate = interleaved(bound_adapter(), |fs, g, _| {
         fs.setattr_result(INodeNo(g), None, Some(1), false, None)
             .map(|_| ())
     });
     assert_eq!(truncate, (stale, 0), "an unbound truncate that waited");
+}
+
+#[test]
+fn path_bound_write_waiting_for_install_refuses_replaced_inode() {
+    let write = interleaved(mutable_adapter(true), |fs, g, fh| {
+        fs.write_overlay(INodeNo(g), fh, 0, b"x").map(|_| ())
+    });
+    assert_eq!(write, (Err(fuser::Errno::ESTALE), 0));
 }
 
 // Catches untouched ancestors, a local detachment that forgets the displaced
