@@ -3,23 +3,19 @@
 
 use std::env;
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio, exit};
+use std::process::{Command, ExitStatus, Output, Stdio, exit};
 
 const USAGE: &str =
     "Usage: cargo run --quiet --locked --package xtask -- <task>\nTasks: check  check-full  --help";
-const WORKSPACE_MARKERS: &[&str] = &[
-    "Cargo.toml",
-    "xtask/Cargo.toml",
-    "crates/granary-core/Cargo.toml",
-    "crates/granary-vfs/Cargo.toml",
-];
+const LOCATE_PROJECT: [&str; 4] = ["locate-project", "--workspace", "--message-format", "plain"];
 const REQUIRED_MEMBERS: &[(&str, &str)] = &[
     ("xtask/Cargo.toml", "xtask"),
     ("crates/granary-core/Cargo.toml", "granary-core"),
     ("crates/granary-vfs/Cargo.toml", "granary-vfs"),
 ];
+
 fn cargo_executable() -> PathBuf {
     // Cargo sets CARGO to its absolute executable path for `cargo run`. Reuse it
     // when relative PATH entries would change meaning after changing directory.
@@ -33,25 +29,43 @@ fn cargo_executable() -> PathBuf {
     PathBuf::from("cargo")
 }
 
-fn cargo_output(cwd: &Path, args: &[&str], cargo_executable: &Path) -> Option<String> {
-    let output = Command::new(cargo_executable)
+fn cargo_launch_failure(args: &[&str], err: &io::Error) -> ! {
+    eprintln!("could not launch cargo {}: {err}", args.join(" "));
+    exit(if err.kind() == ErrorKind::NotFound {
+        127
+    } else {
+        1
+    });
+}
+
+fn signal_and_exit_code(status: ExitStatus) -> Option<(i32, i32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.signal().map(|signal| (signal, 128 + signal))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+fn cargo_probe(cwd: &Path, args: &[&str], cargo_executable: &Path) -> Output {
+    Command::new(cargo_executable)
         .args(args)
         .current_dir(cwd)
         .stderr(Stdio::inherit())
         .output()
-        .unwrap_or_else(|err| {
-            eprintln!("could not launch cargo {}: {err}", args.join(" "));
-            exit(if err.kind() == ErrorKind::NotFound {
-                127
-            } else {
-                1
-            });
-        });
+        .unwrap_or_else(|err| cargo_launch_failure(args, &err))
+}
+
+fn cargo_output(cwd: &Path, args: &[&str], cargo_executable: &Path) -> Option<String> {
+    let output = cargo_probe(cwd, args, cargo_executable);
     if !output.status.success() {
-        #[cfg(unix)]
-        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&output.status) {
+        if let Some((signal, exit_code)) = signal_and_exit_code(output.status) {
             eprintln!("cargo {} terminated by signal {signal}", args.join(" "));
-            exit(128 + signal);
+            exit(exit_code);
         }
         return None;
     }
@@ -60,10 +74,12 @@ fn cargo_output(cwd: &Path, args: &[&str], cargo_executable: &Path) -> Option<St
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
+
 fn is_granary_workspace(root: &Path, manifest: &Path, cargo_executable: &Path) -> bool {
-    if !WORKSPACE_MARKERS
-        .iter()
-        .all(|marker| root.join(marker).is_file())
+    if !root.join("Cargo.toml").is_file()
+        || !REQUIRED_MEMBERS
+            .iter()
+            .all(|(marker, _)| root.join(marker).is_file())
     {
         return false;
     }
@@ -72,18 +88,9 @@ fn is_granary_workspace(root: &Path, manifest: &Path, cargo_executable: &Path) -
         let Some(member_manifest) = member_manifest.to_str() else {
             return false;
         };
-        let member_root = cargo_output(
-            root,
-            &[
-                "locate-project",
-                "--workspace",
-                "--message-format",
-                "plain",
-                "--manifest-path",
-                member_manifest,
-            ],
-            cargo_executable,
-        );
+        let mut locate = LOCATE_PROJECT.to_vec();
+        locate.extend(["--manifest-path", member_manifest]);
+        let member_root = cargo_output(root, &locate, cargo_executable);
         if member_root.as_deref() != manifest.to_str() {
             return false;
         }
@@ -112,25 +119,18 @@ fn is_granary_workspace(root: &Path, manifest: &Path, cargo_executable: &Path) -
     }
     true
 }
+
 fn cargo(root: &Path, args: &[&str], cargo_executable: &Path) {
     let status = Command::new(cargo_executable)
         .args(args)
         .current_dir(root)
         .env("CARGO_BUILD_WARNINGS", "deny")
         .status()
-        .unwrap_or_else(|err| {
-            eprintln!("could not launch cargo {}: {err}", args.join(" "));
-            exit(if err.kind() == ErrorKind::NotFound {
-                127
-            } else {
-                1
-            });
-        });
+        .unwrap_or_else(|err| cargo_launch_failure(args, &err));
     if !status.success() {
         eprintln!("cargo {} failed: {status}", args.join(" "));
-        #[cfg(unix)]
-        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-            exit(128 + signal);
+        if let Some((_, exit_code)) = signal_and_exit_code(status) {
+            exit(exit_code);
         }
         exit(status.code().unwrap_or(1));
     }
@@ -168,25 +168,11 @@ fn main() {
         exit(1);
     });
     let cargo_executable = cargo_executable();
-    let locate = ["locate-project", "--workspace", "--message-format", "plain"];
-    let lookup = Command::new(&cargo_executable)
-        .args(locate)
-        .current_dir(&cwd)
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap_or_else(|err| {
-            eprintln!("could not launch cargo {}: {err}", locate.join(" "));
-            exit(if err.kind() == ErrorKind::NotFound {
-                127
-            } else {
-                1
-            });
-        });
+    let lookup = cargo_probe(&cwd, &LOCATE_PROJECT, &cargo_executable);
     if !lookup.status.success() {
         eprintln!("cannot find workspace root from {}", cwd.display());
-        #[cfg(unix)]
-        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&lookup.status) {
-            exit(128 + signal);
+        if let Some((_, exit_code)) = signal_and_exit_code(lookup.status) {
+            exit(exit_code);
         }
         exit(1);
     }
