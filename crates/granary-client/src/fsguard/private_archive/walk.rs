@@ -116,7 +116,7 @@ impl PrivateArchiveParent {
         let Ok(names) = directory_components(&self.path) else {
             return false;
         };
-        let Ok(reopened) = open_walk(&names) else {
+        let Ok(reopened) = open_output_walk(&names, &[], None) else {
             return false;
         };
         let Some(last) = reopened.last() else {
