@@ -291,7 +291,7 @@ def check_workflow(name, text, public=False, path=None, raw=None):
     return len(blocks), own
 
 
-PUBLIC_HOSTED = {"ubuntu-24.04", "macos-26", "macos-15"}
+PUBLIC_HOSTED = {"ubuntu-24.04", "ubuntu-24.04-arm", "macos-26", "macos-15"}
 CANDIDATE_WORKFLOW = "./.github/workflows/public-ci-candidate.yml"
 CANARY_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ready-pr-metadata-canary.yml"
 CANARY_SHA256 = "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98fc"
@@ -601,7 +601,7 @@ jobs:
         cases += 1
         print(f"public fork guard self-test: {label} PASS")
     case("read-only hosted", fixture)
-    for runner in ("macos-15", "macos-26"):
+    for runner in ("ubuntu-24.04-arm", "macos-15", "macos-26"):
         case(runner, fixture.replace("runs-on: ubuntu-24.04", "runs-on: " + runner))
     for runner in ("[self-hosted, linux]", "[granary]", "${{ matrix.os }}", "ubuntu-24.04-8-cores", "ubuntu-latest"):
         case("runner " + runner, fixture.replace("runs-on: ubuntu-24.04", "runs-on: " + runner), "literal standard hosted")
@@ -721,7 +721,7 @@ jobs:
     freshness = (Path(__file__).resolve().parent.parent / ".github/workflows/ci-freshness.yml").read_text()
     case("scheduled scoped read token", freshness, name="ci-freshness.yml")
     case("quoted context names are data", context_env("${{ format('github.token', 'github') }}"))
-    if cases != 106:
+    if cases != 107:
         raise RuntimeError(f"public guard controls missing: {cases}")
     print(f"public fork guard self-test: {cases}/{cases} fixture controls passed")
     witness_self_test()

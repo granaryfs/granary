@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+name: container-smoke
+on:
+  pull_request:
+    # Run the two native builds when packaging inputs or this smoke change.
+    paths: ['.github/workflows/container-smoke.yml', '.cargo/config.toml', '.dockerignore', 'Containerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/test-container-image.py']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: docker build -f Containerfile -t granary:smoke .
+      - run: python3 -I scripts/test-container-image.py docker granary:smoke amd64
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: docker build -f Containerfile -t granary:smoke .
+      - run: python3 -I scripts/test-container-image.py docker granary:smoke arm64

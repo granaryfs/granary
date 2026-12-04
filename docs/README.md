@@ -5,6 +5,7 @@
 
 | Task | Guide |
 |---|---|
+| Try the CLI in a container | [Container quickstart](trying-a-container.md) |
 | Set up a development environment | [Development setup](dev-environment.md) |
 | Run a client mount | [Operating a mount](operating-a-mount.md) |
 | Configure and run the server | [Operating the server](operating-the-server.md) |
