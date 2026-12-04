@@ -298,9 +298,9 @@ CANARY_SHA256 = "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98f
 EVENT_CANARY_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ready-pr-metadata-event-canary.yml"
 EVENT_CANARY_SHA256 = "c77d50ed791d5866d5467df41f79ed1da57f48553ce74cd7c405eb7da64f2640"
 EVENT_CANARY_DEPENDENCIES = {
-    "scripts/run-ready-pr-event-canary.py": "a321d37f7a17e050ce009f0e3f39579ad040c439049987dce6cc1b254af75e95",
-    "scripts/run-ready-pr-canary.py": "a470fae8045354834da9ceb767e703b00f2d088cae051a1c43642dc4ede4f936",
-    "scripts/check-ready-pr-metadata.py": "474772c731b33e4f36d79cd4eeb83975fdff7ea551857fe6574e85e98635f34c",
+    "scripts/run-ready-pr-event-canary.py": "10211dd7fdf193a5c2bd4951bb2bb127033c72e7825f0038cf8eb77339dd87be",
+    "scripts/run-ready-pr-canary.py": "606f54be3d9ca866afa68c31f4d41eb77da178043448f7accb2e996120dd0c07",
+    "scripts/check-ready-pr-metadata.py": "f6019af534939a94075c1397fe4c571623d1dd1a5ef79da146ee5678bbb8d8a9",
     "scripts/ready-pr-metadata-requirements.txt": "66589ddea2313b020e74f9a23dea13b4781dbd186454d5d844103bb909291452",
 }
 
