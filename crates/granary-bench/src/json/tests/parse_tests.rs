@@ -65,6 +65,31 @@ fn a_committed_record_snippet_parses() {
     assert_eq!(v.get("novel_pct"), Some(&Json::Num(22.518_511)));
 }
 
+#[test]
+fn invalid_json_number_spellings_are_refused() {
+    let spellings = ["01", "-01", "01.5", "20.", "20.e1", "-.5"];
+    assert_eq!(
+        spellings.map(|text| Json::parse(text).is_err()),
+        [true; 6],
+        "{spellings:?}"
+    );
+}
+
+#[test]
+fn valid_json_number_spellings_keep_their_values() {
+    for (text, expected) in [
+        ("0", Json::UInt(0)),
+        ("-0", Json::Int(0)),
+        ("0.5", Json::Num(0.5)),
+        ("-0.5", Json::Num(-0.5)),
+        ("2e1", Json::Num(20.0)),
+        ("2E+1", Json::Num(20.0)),
+        ("2e-1", Json::Num(0.2)),
+    ] {
+        assert_eq!(Json::parse(text), Ok(expected), "{text}");
+    }
+}
+
 /// NEGATIVE: malformed input is refused with an offset, not folded.
 #[test]
 fn garbage_is_refused_with_an_offset() {
