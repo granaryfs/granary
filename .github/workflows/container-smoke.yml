@@ -18,7 +18,7 @@ jobs:
       - run: docker build -f Containerfile -t granary:smoke .
       - run: python3 -I scripts/test-container-image.py docker granary:smoke amd64
       - run: |
-          docker build --target demo --label "org.opencontainers.image.revision=$GITHUB_SHA" -t granary:demo .
+          docker build -f Containerfile --target demo --label "org.opencontainers.image.revision=$GITHUB_SHA" -t granary:demo .
           result=$(docker run --rm --network none granary:demo)
           printf '%s\n' "$result"
           test "$result" = "$(printf '%s\n' 'Published a signed sample.' 'Read hello back over TLS:' 'Hello from Granary')"
@@ -43,7 +43,7 @@ jobs:
       - run: docker build -f Containerfile -t granary:smoke .
       - run: python3 -I scripts/test-container-image.py docker granary:smoke arm64
       - run: |
-          docker build --target demo --label "org.opencontainers.image.revision=$GITHUB_SHA" -t granary:demo .
+          docker build -f Containerfile --target demo --label "org.opencontainers.image.revision=$GITHUB_SHA" -t granary:demo .
           result=$(docker run --rm --network none granary:demo)
           printf '%s\n' "$result"
           test "$result" = "$(printf '%s\n' 'Published a signed sample.' 'Read hello back over TLS:' 'Hello from Granary')"

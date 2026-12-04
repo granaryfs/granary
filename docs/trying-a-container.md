@@ -60,7 +60,7 @@ podman run --rm --network none localhost/granary:demo
 ```
 
 ```sh
-docker build --target demo -t granary:demo .
+docker build -f Containerfile --target demo -t granary:demo .
 docker run --rm --network none granary:demo
 ```
 
