@@ -13,10 +13,11 @@ Granary takes inspiration from AFS.
 **Pre-release.** Build from source to try it. The CLI and any formats or
 protocols still in development may change.
 
-## Try the CLI
+## Try Granary
 
-To build and try Granary with Podman or Docker, follow the
-[container quickstart](docs/trying-a-container.md).
+The [container quickstart](docs/trying-a-container.md) shows how to use
+your own files, try a signed publish and readback, and demo a Granary
+filesystem mount.
 
 For a native build, install Rust with rustup and run this from the repository
 root. The checkout selects the pinned toolchain. See
