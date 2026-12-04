@@ -3,11 +3,13 @@
 
 [package]
 name = "xtask"
-version = "0.1.0"
+version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
+description = "local Granary contributor check runner"
 
 [lints]
 workspace = true

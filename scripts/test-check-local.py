@@ -121,8 +121,21 @@ if args[:1] == ['locate-project'] and '--manifest-path' in args and e.get('MEMBE
     print(e['MEMBER_LOCATE_OUTPUT'])
     print('member locate-project: deliberately invalid workspace', file=sys.stderr)
     sys.exit(42)
+if args[:1] == ['locate-project'] and '--manifest-path' in args:
+    if e.get('MEMBER_LOCATE_MODE') == 'non-utf8':
+        sys.stdout.buffer.write(bytes([255]))
+        sys.exit(0)
+    if e.get('MEMBER_LOCATE_MODE') == 'padded':
+        print('  ' + e['MEMBER_LOCATE_OUTPUT'] + '  ')
+        sys.exit(0)
 if args == ['locate-project', '--workspace', '--message-format', 'plain']:
     if e.get('LOCATE_MODE') == 'empty':
+        sys.exit(0)
+    if e.get('LOCATE_MODE') == 'non-utf8':
+        sys.stdout.buffer.write(bytes([255]))
+        sys.exit(0)
+    if e.get('LOCATE_MODE') == 'padded':
+        print('  ' + e['LOCATE_MANIFEST'] + '  ')
         sys.exit(0)
     if e.get('LOCATE_MODE') == 'nonzero':
         print(e['LOCATE_MANIFEST'])
@@ -135,7 +148,7 @@ if args[:1] == ['pkgid'] and e.get('PKGID_MODE') == 'empty':
     print('   ')
     sys.exit(0)
 if args[:1] == ['pkgid'] and e.get('PKGID_MODE') == 'nonzero':
-    print('path+file:///plausible#xtask@0.1.0')
+    print('path+file:///plausible#xtask@0.0.1')
     print('pkgid: deliberately malformed manifest', file=sys.stderr)
     sys.exit(42)
 if e.get('PROBE_SIGNAL') == args[0] and args[0] in ('pkgid', 'locate-project'):
@@ -267,6 +280,7 @@ class CargoRunTests(ProbeCase):
             'members = ["xtask", "crates/granary-core", "crates/granary-vfs"]\n'
             '[workspace.package]\nedition = "2024"\nrust-version = "1.97"\n'
             'license = "Apache-2.0"\npublish = false\n'
+            'repository = "https://github.com/granaryfs/granary"\n'
             '[workspace.lints.rust]\nunsafe_code = "forbid"\n',
             encoding='utf-8')
         for name in ('rust-toolchain.toml', 'xtask/Cargo.toml', 'xtask/src/main.rs'):
@@ -538,6 +552,29 @@ class DriverTests(ProbeCase):
         self.assertIn('lookup refused', result.stderr)
         self.assertIn('cannot find workspace root', result.stderr)
         self.assert_calls([], ROOT)
+
+    def test_non_utf8_lookup_retains_root_and_member_diagnostics(self):
+        for control, diagnostic in (
+                ('LOCATE_MODE', 'cargo locate-project returned a non-UTF-8 path'),
+                ('MEMBER_LOCATE_MODE', 'not a Granary workspace')):
+            with self.subTest(control=control):
+                result = self.invoke([self.driver, 'check'], ROOT, **{control: 'non-utf8'})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assert_calls([], ROOT)
+
+    def test_only_member_lookup_trims_padding(self):
+        manifest = str(ROOT / 'Cargo.toml')
+        result = self.invoke([self.driver, 'check'], ROOT,
+                             LOCATE_MODE='padded', LOCATE_MANIFEST=manifest)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('invalid workspace manifest', result.stderr)
+        self.assert_calls([], ROOT)
+
+        result = self.invoke([self.driver, 'check'], ROOT,
+                             MEMBER_LOCATE_MODE='padded', MEMBER_LOCATE_OUTPUT=manifest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_calls(QUICK, ROOT)
 
     def test_empty_pkgid_output_stops_before_checks(self):
         result = self.invoke([self.driver, 'check'], ROOT, PKGID_MODE='empty')
