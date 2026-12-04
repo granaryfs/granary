@@ -90,6 +90,7 @@ use granary_core::hash::GrainId;
 
 use crate::chunk::{Arm, Span};
 use crate::corpus::{Corpus, Node, NodeKind};
+use crate::share;
 use crate::sweep::{FileClass, SweepError};
 use crate::tuple::{FACTORIAL_MINS, GrainTuple, NormalizationLevel};
 
@@ -459,17 +460,6 @@ fn read(corpus: &Corpus, node: &Node) -> Result<Vec<u8>, SweepError> {
         path: corpus.path_of(node),
         source,
     })
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "byte counts below 2^53; the result is a reported ratio"
-)]
-fn share(part: u64, whole: u64) -> f64 {
-    if whole == 0 {
-        return 0.0;
-    }
-    part as f64 / whole as f64
 }
 
 #[expect(

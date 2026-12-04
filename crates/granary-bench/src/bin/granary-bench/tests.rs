@@ -18,6 +18,36 @@
 use super::*;
 use granary_bench::sweep::MaxPolicy;
 
+#[test]
+fn metadata_preserves_the_registered_record_kind_and_versions() {
+    let flags = [
+        ("date", "2026-01-01"),
+        ("granary-git-sha", "test-sha"),
+        ("machine", "test-machine"),
+        ("os", "test-os"),
+        ("filesystem", "test-fs"),
+        ("dataset", "test-dataset"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect();
+    let deciding = (
+        PathBuf::from("fixtures/older"),
+        PathBuf::from("fixtures/newer"),
+        "fixture".to_owned(),
+    );
+    for (suite, expected_kind) in [
+        (SuiteKind::AverageSweep, "m3-grain-sweep"),
+        (SuiteKind::Factorial, "m4-floor-normalization-factorial"),
+    ] {
+        let record = metadata(&flags, &deciding, suite).expect("metadata should be valid");
+        assert_eq!(record.kind(), expected_kind);
+        let fields = record.to_json();
+        assert_eq!(fields.get("version_older"), Some(&Json::s("older")));
+        assert_eq!(fields.get("version_newer"), Some(&Json::s("newer")));
+    }
+}
+
 fn dummy_metrics(arm: &str, manifest_status: ManifestStatus) -> ArmMetrics {
     ArmMetrics {
         arm: arm.to_owned(),

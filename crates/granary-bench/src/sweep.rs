@@ -42,6 +42,7 @@ use crate::chunk::{Arm, Span};
 use crate::compress::GrainCompressor;
 use crate::corpus::{Corpus, Node, NodeKind};
 use crate::manifest_bytes::{self, Entry, ManifestError, ManifestNodes, Payload};
+use crate::share;
 use crate::tuple::SWEEP_AVGS;
 
 /// Pre-registered class tables.
@@ -420,8 +421,8 @@ pub fn run_arm(
             bytes: new.cdc_bytes,
             raw_chunks: new.cdc_raw_chunks,
             unique_chunks: new.cdc_grains.len() as u64,
-            realized_mean_span: per(new.cdc_bytes, new.cdc_raw_chunks),
-            realized_mean_grain: per(
+            realized_mean_span: share(new.cdc_bytes, new.cdc_raw_chunks),
+            realized_mean_grain: share(
                 new.cdc_grains.values().sum::<u64>(),
                 new.cdc_grains.len() as u64,
             ),
@@ -789,19 +790,6 @@ fn mean(lens: &[u64]) -> f64 {
         return 0.0;
     }
     lens.iter().sum::<u64>() as f64 / lens.len() as f64
-}
-
-/// `total / count`, or 0 when nothing was counted — the same shape as
-/// [`mean`], for accumulators kept as running totals rather than lists.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "byte and chunk counts below 2^53; the result is a reported mean"
-)]
-fn per(total: u64, count: u64) -> f64 {
-    if count == 0 {
-        return 0.0;
-    }
-    total as f64 / count as f64
 }
 
 fn median(mut lens: Vec<u64>) -> u64 {

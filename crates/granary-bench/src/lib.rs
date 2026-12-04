@@ -33,3 +33,16 @@ pub mod reproduce;
 pub mod sweep;
 pub mod tuple;
 pub mod wallclock;
+
+/// Divide two benchmark counts, returning zero for an empty denominator.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "benchmark byte and object counts are below 2^53 and the ratio is reported as f64"
+)]
+pub fn share(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    part as f64 / whole as f64
+}

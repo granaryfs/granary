@@ -16,6 +16,7 @@ use std::path::Path;
 
 use crate::control::{ControlsPassed, SuiteKind, outcomes_json};
 use crate::json::Json;
+use crate::share;
 use crate::sweep::{ArmMetrics, CdcRelevant, ManifestStatus, MaxPolicy};
 
 /// Every field a record must carry, in emitted order. Adding a field
@@ -376,17 +377,6 @@ fn manifest_num(m: &ArmMetrics, v: u64) -> Json {
     } else {
         Json::Null
     }
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "byte counts below 2^53; the result is a recorded ratio"
-)]
-fn share(part: u64, whole: u64) -> f64 {
-    if whole == 0 {
-        return 0.0;
-    }
-    part as f64 / whole as f64
 }
 
 #[cfg(test)]
