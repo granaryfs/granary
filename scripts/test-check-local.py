@@ -363,6 +363,16 @@ class CargoRunTests(ProbeCase):
         self.assert_calls(FULL[:2], ROOT)
 
 
+def stage_driver_checkout(checkout):
+    for path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml',
+                 'xtask/Cargo.toml', 'xtask/src/main.rs',
+                 'crates/granary-core/Cargo.toml', 'crates/granary-core/src/lib.rs',
+                 'crates/granary-vfs/Cargo.toml', 'crates/granary-vfs/src/lib.rs'):
+        marker = checkout / path
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, marker)
+
+
 class DriverTests(ProbeCase):
     @classmethod
     def setUpClass(cls):
@@ -378,14 +388,7 @@ class DriverTests(ProbeCase):
         cls.driver = target / host / 'debug' / ('xtask.exe' if os.name == 'nt' else 'xtask')
         # A driver hard-coding its build checkout must not pass the member test.
         cls.other = cls.temp / 'checkout'
-        for path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml',
-                     'xtask/Cargo.toml',
-                     'crates/granary-core/Cargo.toml', 'crates/granary-vfs/Cargo.toml',
-                     'crates/granary-core/src/lib.rs', 'crates/granary-vfs/src/lib.rs',
-                     'xtask/src/main.rs'):
-            marker = cls.other / path
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / path, marker)
+        stage_driver_checkout(cls.other)
         cls.member = cls.other / 'crates' / 'granary-core'
         cls.member.mkdir(parents=True, exist_ok=True)
 
@@ -454,14 +457,7 @@ class DriverTests(ProbeCase):
     def test_nested_xtask_manifest_does_not_shadow_workspace(self):
         with TemporaryDirectory(dir=self.temp) as temp:
             checkout = Path(temp) / 'checkout'
-            for path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'xtask/Cargo.toml',
-                         'crates/granary-core/Cargo.toml',
-                         'crates/granary-vfs/Cargo.toml',
-                         'crates/granary-core/src/lib.rs', 'crates/granary-vfs/src/lib.rs',
-                         'xtask/src/main.rs'):
-                marker = checkout / path
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / path, marker)
+            stage_driver_checkout(checkout)
             member = checkout / 'crates' / 'granary-core'
             nested = member / 'xtask' / 'Cargo.toml'
             nested.parent.mkdir()
@@ -474,14 +470,7 @@ class DriverTests(ProbeCase):
     def test_complete_nested_marker_set_does_not_shadow_workspace(self):
         with TemporaryDirectory(dir=self.temp) as temp:
             checkout = Path(temp) / 'checkout'
-            for path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'xtask/Cargo.toml',
-                         'crates/granary-core/Cargo.toml',
-                         'crates/granary-vfs/Cargo.toml',
-                         'crates/granary-core/src/lib.rs', 'crates/granary-vfs/src/lib.rs',
-                         'xtask/src/main.rs'):
-                marker = checkout / path
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / path, marker)
+            stage_driver_checkout(checkout)
             member = checkout / 'crates' / 'granary-core'
             for path in ('xtask/Cargo.toml', 'crates/granary-core/Cargo.toml',
                          'crates/granary-vfs/Cargo.toml'):
@@ -495,14 +484,7 @@ class DriverTests(ProbeCase):
     def test_edited_relocated_manifest_still_finds_workspace(self):
         with TemporaryDirectory(dir=self.temp) as temp:
             checkout = Path(temp) / 'checkout'
-            for path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'xtask/Cargo.toml',
-                         'crates/granary-core/Cargo.toml',
-                         'crates/granary-vfs/Cargo.toml',
-                         'crates/granary-core/src/lib.rs', 'crates/granary-vfs/src/lib.rs',
-                         'xtask/src/main.rs'):
-                marker = checkout / path
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / path, marker)
+            stage_driver_checkout(checkout)
             manifest = checkout / 'Cargo.toml'
             manifest.write_text(manifest.read_text(encoding='utf-8')
                                 + '\n# local manifest edit\n', encoding='utf-8')
