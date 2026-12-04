@@ -11,7 +11,7 @@ COPY crates/ crates/
 COPY xtask/ xtask/
 RUN cargo build --locked --release -p granary-cli -p granary-server
 
-FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 LABEL org.opencontainers.image.source="https://github.com/granaryfs/granary"
 COPY --from=build /src/target/release/gran /src/target/release/granary-server /usr/local/bin/
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -19,3 +19,16 @@ COPY README.md LICENSING.md LICENSE-APACHE LICENSE-AGPL /usr/share/doc/granary/
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/gran"]
 CMD ["thresh", "/usr/share/doc/granary/README.md"]
+
+FROM runtime AS demo
+USER 0:0
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssl \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/granary-demo.sh /usr/local/bin/granary-demo
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/granary-demo"]
+CMD []
+
+# Keep builds without --target on the regular runtime image.
+FROM runtime AS release
