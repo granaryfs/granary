@@ -10,14 +10,23 @@ FUSE and opt into writable mounts backed by the publication authority.
 
 Granary takes inspiration from AFS.
 
-**Pre-release.** Build from source to try it. The CLI and any formats or
-protocols still in development may change.
+**Pre-release.** The CLI and any formats or protocols still in development may
+change.
 
 ## Try Granary
 
-The [container quickstart](docs/trying-a-container.md) shows how to use
-your own files, try a signed publish and readback, and demo a Granary
-filesystem mount.
+Run the public demo with Podman. With Docker, use `docker run`.
+
+```sh
+podman run --rm --network none ghcr.io/granaryfs/granary:demo-b2b46a78a2d7
+```
+
+The demo starts a temporary server inside the container, publishes a signed
+sample, and reads it back over TLS.
+[GitHub package](https://github.com/granaryfs/granary/pkgs/container/granary)
+
+The [container quickstart](docs/trying-a-container.md) shows how to use your
+own files and [demo a Granary filesystem mount](docs/trying-a-container.md#demo-a-granary-filesystem-mount).
 
 For a native build, install Rust with rustup and run this from the repository
 root. The checkout selects the pinned toolchain. See
