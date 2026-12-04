@@ -7,6 +7,10 @@ The image builds the `gran` client and the `granary-server` binary from the
 checkout. The runtime image contains the binaries, the sample README and
 licence files. Run the commands from the repository root.
 
+Install either [Podman](https://podman.io/docs/installation) or
+[Docker](https://docs.docker.com/get-docker/). On macOS or Windows, start
+your Podman machine or Docker Desktop before building the image.
+
 ## Build and run with Podman
 
 ```sh

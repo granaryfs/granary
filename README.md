@@ -15,9 +15,12 @@ protocols still in development may change.
 
 ## Try the CLI
 
-Install Rust with rustup and run this from the repository root. The checkout
-selects the pinned toolchain. See [development setup](docs/dev-environment.md)
-for native build tools.
+To build and try Granary with Podman or Docker, follow the
+[container quickstart](docs/trying-a-container.md).
+
+For a native build, install Rust with rustup and run this from the repository
+root. The checkout selects the pinned toolchain. See
+[development setup](docs/dev-environment.md) for native build tools.
 
 ```sh
 cargo run --locked -p granary-cli -- thresh README.md
