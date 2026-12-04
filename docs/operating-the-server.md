@@ -32,7 +32,7 @@ authority fenced. An observed fence takes precedence over deadline expiry and cl
 | `GRANARY_STORE_ENDPOINT` | with `s3:` | the endpoint URL; its scheme (`http://` or `https://`, any case) decides plaintext |
 | `GRANARY_STORE_REGION` | with `s3:` | the region |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | no | store credentials; absent, the store's own provider chain is used. No other `AWS_*` variable is read |
-| `RUST_LOG` | no | log filter; `info` by default. Logs are JSON lines on stderr |
+| `RUST_LOG` | no | log filter, defaulting to `info` when unset or empty. Malformed values refuse startup. Runtime logs are JSON lines on stderr |
 
 `GRANARY_WIRE_SNAPSHOT`, `GRANARY_WIRE_RUN_ID` and `GRANARY_WIRE_ROLE` are test
 harness instrumentation, all three or none outside authority mode; setting any
