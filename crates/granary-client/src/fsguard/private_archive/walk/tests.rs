@@ -299,6 +299,28 @@ mod linux_attacks {
     use super::*;
 
     #[test]
+    fn search_only_ancestor_rebinds_unchanged_output_parent() {
+        let scratch = Scratch::new();
+        let gate = scratch.0.join("gate");
+        let parent = gate.join("out");
+        std::fs::create_dir(&gate).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let search_only = std::fs::read_dir(&gate).is_err();
+
+        let rebound = prepare_private_archive_parent(
+            &parent.join("bundle.gsb"),
+            ArchiveSources::new(&[], None),
+            scratch.uid(),
+        )
+        .map(|prepared| prepared.rebound());
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(search_only, "premise: gate is search-only");
+        assert!(rebound.unwrap(), "unchanged output parent must rebind");
+    }
+
+    #[test]
     fn row_3_parent_symlink_is_refused() {
         let scratch = Scratch::new();
         let real = scratch.0.join("real");
