@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 use granary_bench::chunk::{all_arms, factorial_arms, validate_factorial_arms};
 use granary_bench::compress::{self, GrainCompressor, ZSTD_API, ZSTD_LEVEL};
-use granary_bench::control;
+use granary_bench::control::{self, SuiteKind};
 use granary_bench::corpus;
 use granary_bench::cost::{
     self, Candidate, Cell, CellMeasure, Decision, FactorialDecision, PairBand, PairGrid, Replay,
@@ -26,6 +26,7 @@ use granary_bench::covariates::{self, C1, C2, C2_UNIT_NOTE};
 use granary_bench::json::Json;
 use granary_bench::report::{RunMetadata, arm_json, write_record};
 use granary_bench::reproduce;
+use granary_bench::share;
 use granary_bench::sweep::{self, ArmMetrics, ManifestStatus};
 use granary_bench::tuple::{GrainTuple, SWEEP_AVGS};
 use granary_bench::wallclock;
@@ -403,7 +404,7 @@ fn cmd_sweep(flags: &Flags) -> Result<(), String> {
         replications.push(parse_pair(spec)?);
     }
     let out_path = PathBuf::from(need(flags, "out")?);
-    let meta = metadata(flags, &deciding)?;
+    let meta = metadata(flags, &deciding, SuiteKind::AverageSweep)?;
 
     let mut comp = GrainCompressor::new().map_err(|e| format!("zstd: {e}"))?;
     let mut pair_json = Vec::new();
@@ -470,10 +471,18 @@ fn load(path: &Path) -> Result<corpus::Corpus, String> {
     corpus::load(path).map_err(|e| e.to_string())
 }
 
-fn metadata(flags: &Flags, deciding: &(PathBuf, PathBuf, String)) -> Result<RunMetadata, String> {
+fn metadata(
+    flags: &Flags,
+    deciding: &(PathBuf, PathBuf, String),
+    suite: SuiteKind,
+) -> Result<RunMetadata, String> {
+    let kind = match suite {
+        SuiteKind::AverageSweep => "m3-grain-sweep",
+        SuiteKind::Factorial => "m4-floor-normalization-factorial",
+    };
     let pairs = vec![
         ("record_version".to_owned(), "2".to_owned()),
-        ("kind".to_owned(), "m3-grain-sweep".to_owned()),
+        ("kind".to_owned(), kind.to_owned()),
         ("date".to_owned(), need(flags, "date")?.clone()),
         (
             "granary_git_sha".to_owned(),
@@ -622,7 +631,7 @@ fn cmd_factorial(flags: &Flags) -> Result<(), String> {
         other => return Err(format!("--covariates must be `on` or `off`, got `{other}`")),
     };
     let out_path = PathBuf::from(need(flags, "out")?);
-    let meta = factorial_metadata(flags, &deciding)?;
+    let meta = metadata(flags, &deciding, SuiteKind::Factorial)?;
 
     // The arm list about to measure, validated as the registered design
     // (the controls validated their OWN list; this is the one the sweep
@@ -805,61 +814,6 @@ fn cell_measures(measured: &[ArmMetrics]) -> Vec<CellMeasure> {
             })
         })
         .collect()
-}
-
-fn factorial_metadata(
-    flags: &Flags,
-    deciding: &(PathBuf, PathBuf, String),
-) -> Result<RunMetadata, String> {
-    let pairs = vec![
-        ("record_version".to_owned(), "2".to_owned()),
-        (
-            "kind".to_owned(),
-            "m4-floor-normalization-factorial".to_owned(),
-        ),
-        ("date".to_owned(), need(flags, "date")?.clone()),
-        (
-            "granary_git_sha".to_owned(),
-            need(flags, "granary-git-sha")?.clone(),
-        ),
-        ("machine".to_owned(), need(flags, "machine")?.clone()),
-        ("os".to_owned(), need(flags, "os")?.clone()),
-        ("filesystem".to_owned(), need(flags, "filesystem")?.clone()),
-        (
-            "support_tier".to_owned(),
-            "n/a (chunk-level analysis, no wall-clock claim)".to_owned(),
-        ),
-        ("dataset".to_owned(), need(flags, "dataset")?.clone()),
-        (
-            "version_older".to_owned(),
-            base(&deciding.0.display().to_string()),
-        ),
-        (
-            "version_newer".to_owned(),
-            base(&deciding.1.display().to_string()),
-        ),
-        (
-            "chunker_algorithm".to_owned(),
-            granary_core::thresh::CHUNKER_SPEC.algorithm.to_owned(),
-        ),
-        (
-            "chunker_crate_version".to_owned(),
-            granary_core::thresh::CHUNKER_SPEC.crate_version.to_owned(),
-        ),
-        (
-            "zstd_crate_version".to_owned(),
-            compress::ZSTD_CRATE_VERSION.to_owned(),
-        ),
-        (
-            "zstd_library_version".to_owned(),
-            compress::library_version(),
-        ),
-        (
-            "zstd_level_and_api".to_owned(),
-            format!("{ZSTD_LEVEL} / {ZSTD_API}"),
-        ),
-    ];
-    RunMetadata::new(&pairs).map_err(|e| e.to_string())
 }
 
 fn cell_json(c: Cell) -> Json {
@@ -1153,17 +1107,6 @@ fn decision_json(d: &Decision) -> Json {
             ),
         ]),
     }
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "byte counts below 2^53; the result is a printed ratio"
-)]
-fn share(part: u64, whole: u64) -> f64 {
-    if whole == 0 {
-        return 0.0;
-    }
-    part as f64 / whole as f64
 }
 
 /// The whole-file retention ceiling — `1 / novel_share` — as three

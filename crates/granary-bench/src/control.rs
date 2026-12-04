@@ -105,6 +105,7 @@ use std::collections::BTreeSet;
 
 use crate::chunk::{Arm, Span, all_arms, factorial_arms, validate_factorial_arms};
 use crate::json::Json;
+use crate::share;
 use crate::tuple::{FACTORIAL_AVG, SWEEP_AVGS};
 
 /// Degenerate controls (identical / disjoint) are size-insensitive;
@@ -751,15 +752,8 @@ where
     (novel_bytes, novel_grains, newer.len() as u64)
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "control buffers are megabytes; the result is a reported percentage"
-)]
 fn pct(part: u64, whole: u64) -> f64 {
-    if whole == 0 {
-        return 0.0;
-    }
-    (part as f64 / whole as f64) * 100.0
+    share(part, whole) * 100.0
 }
 
 /// Render the outcomes for a result file.
