@@ -4,7 +4,7 @@ name: container-smoke
 on:
   pull_request:
     # Run the two native builds when packaging inputs or this smoke change.
-    paths: ['.github/workflows/container-smoke.yml', '.cargo/config.toml', '.dockerignore', 'Containerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/test-container-image.py']
+    paths: ['.github/workflows/container-smoke.yml', '.cargo/config.toml', '.dockerignore', 'Containerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/granary-demo.sh', 'scripts/test-container-image.py']
   workflow_dispatch:
 permissions: {}
 jobs:
@@ -17,6 +17,22 @@ jobs:
         with: { persist-credentials: false }
       - run: docker build -f Containerfile -t granary:smoke .
       - run: python3 -I scripts/test-container-image.py docker granary:smoke amd64
+      - run: |
+          docker build -f Containerfile --target demo --label "org.opencontainers.image.revision=$GITHUB_SHA" -t granary:demo .
+          result=$(docker run --rm --network none granary:demo)
+          printf '%s\n' "$result"
+          test "$result" = "$(printf '%s\n' 'Published a signed sample.' 'Read hello back over TLS:' 'Hello from Granary')"
+      - if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: |
+          docker save --output granary-demo-amd64.tar granary:demo
+          sha256sum granary-demo-amd64.tar > granary-demo-amd64.tar.sha256
+      - if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: granary-demo-amd64
+          path: granary-demo-amd64.tar*
+          if-no-files-found: error
+          retention-days: 7
   arm64:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 35
@@ -26,3 +42,19 @@ jobs:
         with: { persist-credentials: false }
       - run: docker build -f Containerfile -t granary:smoke .
       - run: python3 -I scripts/test-container-image.py docker granary:smoke arm64
+      - run: |
+          docker build -f Containerfile --target demo --label "org.opencontainers.image.revision=$GITHUB_SHA" -t granary:demo .
+          result=$(docker run --rm --network none granary:demo)
+          printf '%s\n' "$result"
+          test "$result" = "$(printf '%s\n' 'Published a signed sample.' 'Read hello back over TLS:' 'Hello from Granary')"
+      - if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: |
+          docker save --output granary-demo-arm64.tar granary:demo
+          sha256sum granary-demo-arm64.tar > granary-demo-arm64.tar.sha256
+      - if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: granary-demo-arm64
+          path: granary-demo-arm64.tar*
+          if-no-files-found: error
+          retention-days: 7

@@ -50,15 +50,19 @@ With Docker, use `docker run` and the `granary:local` tag.
 
 ## Try publishing and reading a file
 
-With Python 3 and OpenSSL installed, run this from the checkout after building
-the image. The smoke test starts a temporary TLS server, publishes a signed
-sample and reads it back over container loopback.
+Build the demo image and run it with Podman or Docker. It generates its own
+TLS certificate, starts a temporary server, publishes a signed file, and
+reads it back over container loopback.
 
 ```sh
-python3 -I scripts/test-container-image.py podman localhost/granary:local
+podman build --target demo -t localhost/granary:demo .
+podman run --rm --network none localhost/granary:demo
 ```
 
-With Docker, use `docker` and the `granary:local` tag.
+```sh
+docker build -f Containerfile --target demo -t granary:demo .
+docker run --rm --network none granary:demo
+```
 
 ## Run a server
 
@@ -69,9 +73,9 @@ entry point and provide the TLS files, listener and store configuration.
 
 ## Demo a Granary filesystem mount
 
-Add `--fuse` to the smoke test to mount the published sample as a read-only
-filesystem inside the demo container. It reads `hello` through the mount
-and then unmounts the volume.
+With Python 3 and OpenSSL installed, run the smoke test with `--fuse`
+against the regular runtime image. The test mounts the published sample as
+a read-only filesystem, reads `hello` through it, and unmounts the volume.
 
 ```sh
 python3 -I scripts/test-container-image.py podman localhost/granary:local --fuse
@@ -81,7 +85,8 @@ The container engine's Linux host or VM must provide `/dev/fuse`. The demo
 runs the mount as root in a separate disposable container with that device
 and `CAP_SYS_ADMIN`. The two containers share an isolated loopback
 network. The server and publisher run as the image's non-root user with
-their normal capabilities. The FUSE demo was verified with Podman.
+their normal capabilities. The FUSE demo was verified on Linux arm64 with
+rootless Podman and Docker Engine.
 [Docker FUSE flags](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities)
 
 For a persistent mount on Linux, including writable setup, use the
