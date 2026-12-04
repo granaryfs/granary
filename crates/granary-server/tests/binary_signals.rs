@@ -37,7 +37,7 @@ mod mounted;
 mod process;
 
 use std::io::{BufRead as _, BufReader};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use granary_net::alpn::ALPN_HTTP11;
-use granary_server::EXIT_DRAINED;
+use granary_server::{EXIT_DRAINED, EXIT_STARTUP_FAILED};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject as _;
@@ -78,6 +78,98 @@ fn sigterm_drains_the_shipped_binary() {
 #[test]
 fn sigint_drains_the_shipped_binary() {
     drains_on("INT");
+}
+
+#[tokio::test]
+async fn rejects_malformed_rust_log_before_readiness() {
+    let dir = scratch("binary-rust-log");
+    let (chain, key) = mint_into(&dir);
+    let connector = tls_connector(&chain);
+    let reserved = TcpListener::bind("127.0.0.1:0")
+        .unwrap_or_else(|error| panic!("reserve a loopback address: {error}"));
+    let addr = reserved
+        .local_addr()
+        .unwrap_or_else(|error| panic!("reserved address: {error}"));
+    drop(reserved);
+
+    let stderr = dir.join("stderr");
+    for (value, rejects) in [
+        (Some("probe=debug"), false),
+        (Some("probe=debug,other=notalevel"), true),
+        (Some("probe=debug, é=notalevel"), true),
+        (None, false),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_granary-server"));
+        command
+            .env("GRANARY_STORE", "memory:")
+            .env("GRANARY_LISTEN", addr.to_string())
+            .env("GRANARY_TLS_CERT", &chain)
+            .env("GRANARY_TLS_KEY", &key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(
+                std::fs::File::create(&stderr)
+                    .unwrap_or_else(|error| panic!("open fixture stderr: {error}")),
+            );
+        if let Some(value) = value {
+            command.env("RUST_LOG", value);
+        } else {
+            command.env_remove("RUST_LOG");
+        }
+        let mut child = process::ChildGuard(
+            command
+                .spawn()
+                .unwrap_or_else(|error| panic!("spawn server with RUST_LOG={value:?}: {error}")),
+        );
+        let status = tokio::time::timeout(
+            WALL_BOUND,
+            wait_for_tls_or_exit(&mut child, addr, &connector),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("RUST_LOG={value:?}: server neither became ready nor exited"));
+        let log = std::fs::read_to_string(&stderr)
+            .unwrap_or_else(|error| panic!("read fixture stderr: {error}"));
+        if rejects {
+            let status = status.unwrap_or_else(|| {
+                panic!("RUST_LOG={value:?} reached readiness\n{log}");
+            });
+            assert_eq!(status.code(), Some(EXIT_STARTUP_FAILED), "{log}");
+            assert!(log.contains("malformed RUST_LOG"), "{log}");
+            assert!(!log.contains(READY_KEY), "{log}");
+        } else {
+            assert!(
+                status.is_none(),
+                "RUST_LOG={value:?} exited: {status:?}\n{log}"
+            );
+        }
+    }
+}
+
+/// `probe=debug` filters out the readiness log. Use the fixture certificate
+/// to authenticate the listener on the released loopback port.
+async fn wait_for_tls_or_exit(
+    child: &mut process::ChildGuard,
+    addr: SocketAddr,
+    connector: &TlsConnector,
+) -> Option<ExitStatus> {
+    let mut poll = tokio::time::interval(Duration::from_millis(10));
+    loop {
+        poll.tick().await;
+        // Bound each handshake so a listener without the fixture certificate
+        // cannot prevent the child exit check.
+        if let Ok(Ok(_stream)) =
+            tokio::time::timeout(Duration::from_millis(100), tls_connect(addr, connector)).await
+        {
+            return None;
+        }
+        if let Some(status) = child
+            .0
+            .try_wait()
+            .unwrap_or_else(|error| panic!("poll server exit: {error}"))
+        {
+            return Some(status);
+        }
+    }
 }
 
 /// SIGTERM still drains when stderr is BACKPRESSURED — the pipe held
@@ -366,7 +458,9 @@ fn sigterm_drains_during_an_in_flight_upload() {
     // away is a connection the server could legitimately have finished
     // with.
     let held = runtime.block_on(async {
-        let mut stream = tls_connect(addr, &chain).await;
+        let mut stream = tls_connect(addr, &tls_connector(&chain))
+            .await
+            .unwrap_or_else(|error| panic!("TLS connect {addr}: {error}"));
         let head = format!(
             "PUT /bin/{GRAIN_ID} HTTP/1.1\r\nhost: {HOST}\r\ntransfer-encoding: chunked\r\n\r\n"
         );
@@ -420,7 +514,7 @@ fn sigterm_drains_during_an_in_flight_upload() {
 /// A TLS-1.3 client trusting exactly the anchor `mint_into` wrote, and
 /// offering exactly `http/1.1` — the accept path refuses a connection
 /// whose negotiated token it does not admit, so the ALPN is not optional.
-async fn tls_connect(addr: SocketAddr, trust: &Path) -> tokio_rustls::client::TlsStream<TcpStream> {
+fn tls_connector(trust: &Path) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     let anchors = CertificateDer::pem_file_iter(trust)
         .unwrap_or_else(|error| panic!("opening {}: {error}", trust.display()));
@@ -434,15 +528,17 @@ async fn tls_connect(addr: SocketAddr, trust: &Path) -> tokio_rustls::client::Tl
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
-
-    let name = ServerName::try_from(HOST).unwrap_or_else(|error| panic!("server name: {error}"));
-    let stream = TcpStream::connect(addr)
-        .await
-        .unwrap_or_else(|error| panic!("connect {addr}: {error}"));
     TlsConnector::from(Arc::new(config))
-        .connect(name, stream)
+}
+
+async fn tls_connect(
+    addr: SocketAddr,
+    connector: &TlsConnector,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let name = ServerName::try_from(HOST).unwrap_or_else(|error| panic!("server name: {error}"));
+    connector
+        .connect(name, TcpStream::connect(addr).await?)
         .await
-        .unwrap_or_else(|error| panic!("tls connect: {error}"))
 }
 
 /// Start the shipped binary, wait for it to say it is listening, deliver

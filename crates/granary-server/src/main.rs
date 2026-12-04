@@ -48,6 +48,7 @@
 // one sanctioned construction.
 #![deny(clippy::disallowed_types)]
 
+use std::ffi::OsStr;
 use std::future::Future as _;
 use std::io::Write as _;
 use std::net::ToSocketAddrs as _;
@@ -71,6 +72,7 @@ use granary_store::backend::GranaryStore;
 use granary_store::crypto::TrustedKeys;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 /// Where to listen: `host:port`.
 ///
@@ -87,6 +89,8 @@ const TLS_CERT: &str = "GRANARY_TLS_CERT";
 
 /// The PEM file holding the private key.
 const TLS_KEY: &str = "GRANARY_TLS_KEY";
+
+const RUST_LOG: &str = "RUST_LOG";
 
 /// This server's configured `{base}` (§4.1) is empty. The plumbing exists so
 /// the configuration surface has somewhere to land.
@@ -206,6 +210,32 @@ fn presence<T>(value: Option<&T>) -> &'static str {
     if value.is_some() { "set" } else { "unset" }
 }
 
+fn startup_log_filter(value: Option<&OsStr>) -> Result<EnvFilter, &'static str> {
+    let value = value
+        .unwrap_or_default()
+        .to_str()
+        .ok_or("malformed RUST_LOG: expected Unicode")?;
+    // The tracing parser takes offsets from trimmed directives and slices
+    // the original text. Align those offsets without dropping blank directives.
+    let directives = value
+        .split(',')
+        .map(|directive| {
+            let leading_trimmed = directive.trim_start();
+            if leading_trimmed.is_empty() {
+                directive
+            } else {
+                leading_trimmed
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    // Keep the refusal independent of the operator-supplied directive text.
+    EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .parse(directives)
+        .map_err(|_| "malformed RUST_LOG: invalid filter directive")
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "composition preserves startup ordering and ownership across the two host branches"
@@ -267,6 +297,8 @@ fn main() {
             startup_failure(&format!("drawing server incarnation: {error}"))
         })
     };
+    let filter = startup_log_filter(std::env::var_os(RUST_LOG).as_deref())
+        .unwrap_or_else(|reason| startup_failure(reason));
     // The LOSSY stderr sink, not a bare `std::io::stderr`: every log
     // line here is written from a runtime worker, and a synchronous
     // write to a backpressured stderr blocks that worker — enough of
@@ -275,13 +307,7 @@ fn main() {
     // lines are counted and reported in-stream. Logs still land on
     // stderr (the process tests read the readiness line there).
     let sink = granary_server::lossy_stderr();
-    let (capture, subscriber) = grant_host.subscriber(
-        tracing_subscriber::EnvFilter::builder()
-            .with_default_directive(tracing_subscriber::filter::LevelFilter::INFO.into())
-            .from_env_lossy(),
-        sink,
-        authority.is_some(),
-    );
+    let (capture, subscriber) = grant_host.subscriber(filter, sink, authority.is_some());
     tracing_subscriber::util::SubscriberInitExt::init(subscriber);
 
     // Inside a runtime context, and the guard is load-bearing rather than
@@ -933,3 +959,50 @@ mod lifecycle_dispatch_tests;
 
 #[cfg(test)]
 mod intent_maintenance_tests;
+
+#[cfg(test)]
+mod startup_log_tests {
+    use super::startup_log_filter;
+    use std::ffi::OsStr;
+    use std::sync::{Arc, Mutex};
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+
+    struct RecordLevels(Arc<Mutex<Vec<Level>>>);
+
+    impl<S: Subscriber> Layer<S> for RecordLevels {
+        fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+            self.0
+                .lock()
+                .unwrap_or_else(|error| panic!("record event level: {error}"))
+                .push(*event.metadata().level());
+        }
+    }
+
+    #[test]
+    fn startup_log_filter_preserves_info_default_and_enables_configured_debug() {
+        let info: &[Level] = &[Level::INFO];
+        let debug: &[Level] = &[Level::INFO, Level::DEBUG];
+        for (value, expected) in [
+            (None, info),
+            (Some(""), info),
+            (Some("probe=debug"), debug),
+            (Some("info, probe=debug"), debug),
+        ] {
+            let filter = startup_log_filter(value.map(OsStr::new))
+                .unwrap_or_else(|reason| panic!("RUST_LOG={value:?}: {reason}"));
+            let levels = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = tracing_subscriber::registry()
+                .with(RecordLevels(Arc::clone(&levels)))
+                .with(filter);
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(target: "probe", "info event");
+                tracing::debug!(target: "probe", "debug event");
+            });
+            let recorded = levels
+                .lock()
+                .unwrap_or_else(|error| panic!("read recorded levels: {error}"));
+            assert_eq!(recorded.as_slice(), expected, "RUST_LOG={value:?}");
+        }
+    }
+}
