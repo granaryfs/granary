@@ -427,6 +427,22 @@ fn unparseable_bytes_are_refused() {
 }
 
 #[test]
+fn invalid_json_number_spellings_in_artifacts_are_parse_errors() {
+    let text = base().to_pretty();
+    assert!(wallclock::verify(&text).is_ok());
+    let replacements = [
+        (r#""artifact_version": 1,"#, r#""artifact_version": 01,"#),
+        (r#""cpu": 20.000000"#, r#""cpu": 20."#),
+    ];
+    let refused = replacements.map(|(valid, invalid)| {
+        let altered = text.replacen(valid, invalid, 1);
+        assert_ne!(altered, text, "fixture must contain {valid}");
+        matches!(wallclock::verify(&altered), Err(VerifyError::Parse(_)))
+    });
+    assert_eq!(refused, [true, true], "{replacements:?}");
+}
+
+#[test]
 fn a_reserved_key_anywhere_is_refused() {
     for key in RESERVED_KEYS {
         let mut top = base();

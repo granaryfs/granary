@@ -368,11 +368,32 @@ fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<Json, ParseError> {
     if bytes.get(*pos) == Some(&b'-') {
         *pos += 1;
     }
+    match bytes.get(*pos) {
+        Some(b'0') if bytes.get(*pos + 1).is_some_and(u8::is_ascii_digit) => {
+            return Err(ParseError {
+                at: *pos + 1,
+                why: "leading zero in number",
+            });
+        }
+        Some(b'0'..=b'9') => {}
+        _ => {
+            return Err(ParseError {
+                at: start,
+                why: "expected digits",
+            });
+        }
+    }
     let mut float = false;
     while let Some(&c) = bytes.get(*pos) {
         if c.is_ascii_digit() {
             *pos += 1;
         } else if c == b'.' || c == b'e' || c == b'E' || c == b'+' || c == b'-' {
+            if c == b'.' && !bytes.get(*pos + 1).is_some_and(u8::is_ascii_digit) {
+                return Err(ParseError {
+                    at: *pos + 1,
+                    why: "expected a digit after the decimal point",
+                });
+            }
             // `-` only re-appears in an exponent; the writer never emits
             // one, but a hand-edited record might.
             float = true;
@@ -382,12 +403,6 @@ fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<Json, ParseError> {
         }
     }
     let text = core::str::from_utf8(bytes.get(start..*pos).unwrap_or_default()).unwrap_or_default();
-    if text.is_empty() || text == "-" {
-        return Err(ParseError {
-            at: start,
-            why: "expected digits",
-        });
-    }
     if float {
         return text.parse::<f64>().map(Json::Num).map_err(|_| ParseError {
             at: start,
