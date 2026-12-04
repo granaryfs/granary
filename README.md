@@ -5,12 +5,50 @@
 
 Granary is a distributed filesystem for software distribution. It uses a global
 namespace and content-addressed storage. A publish makes a complete version of
-a tree available atomically. Clients can mount a version through FUSE on Linux.
+a tree available atomically. On Linux, clients can mount published trees through
+FUSE and opt into writable mounts backed by the publication authority.
 
 Granary takes inspiration from AFS.
 
-**Status:** Pre-release. Build from source to try it. The command line, on-disk
-formats and wire protocol may change.
+**Pre-release.** Build from source to try it. The CLI and any formats or
+protocols still in development may change.
+
+## Try the CLI
+
+Install Rust with rustup and run this from the repository root. The checkout
+selects the pinned toolchain. See [development setup](docs/dev-environment.md)
+for native build tools.
+
+```sh
+cargo run --locked -p granary-cli -- thresh README.md
+```
+
+This prints the content identifier and length of each chunk in the file. It
+runs locally without a server. The following command builds the `gran` client
+and the `granary-server` binary.
+
+```sh
+cargo build --locked -p granary-cli -p granary-server
+```
+
+## Run a server or mount a volume
+
+The server serves over TLS with an in-memory or S3-backed object store. Its
+publication authority runs on Linux and coordinates publication and writable
+mounts. [Operating the server](docs/operating-the-server.md) ·
+[Authority setup and recovery](docs/operating-the-authority-lifecycle.md)
+
+Mounts default to read-only. A writable mount uses a local overlay and requires
+an initialized authority volume with a published base, enrolled client TLS
+credentials, and the matching publisher signing key. Mounting requires Linux
+with access to `/dev/fuse`. For unprivileged mounts, install the FUSE mount
+helper (`fusermount3` on systems with the `fuse3` package). The Linux build uses
+the pure-Rust FUSE backend and needs no libfuse C library.
+[Operating a mount](docs/operating-a-mount.md) ·
+[Client enrollment](docs/operating-enrollment.md)
+
+See the [documentation index](docs/README.md) for development setup,
+troubleshooting, and recovery guides.
 
 ## Layout
 
@@ -23,31 +61,13 @@ formats and wire protocol may change.
 | `granary-fuse` | the FUSE shim (Linux) | Apache-2.0 |
 | `granary-net` | HTTP transport plumbing and TLS configuration for both sides | Apache-2.0 |
 | `granary-store` | object-store adapters — bins and the root CAS | Apache-2.0 |
-| `granary-server` | verify-ingest, serve, CAS | **AGPL-3.0-or-later** |
+| `granary-server` | TLS server, verified ingest and publication authority | **AGPL-3.0-or-later** |
 | `granary-bench`, `granary-conformance`, `granary-sim` | the dedup benchmark harness, the differential oracle for the FUSE reader, and the deterministic simulator | Apache-2.0 |
 
 The server is AGPL-3.0-or-later. The client and shared crates are Apache-2.0.
 Each file's SPDX identifier states its licence. See
 [LICENSING.md](LICENSING.md) and the
 [licensing rationale](docs/licensing-rationale.md).
-
-## Try the CLI
-
-Install Rust with rustup. The checkout selects the pinned toolchain.
-
-```sh
-cargo run --locked -p granary-cli -- thresh README.md
-```
-
-The command prints the content identifier and length of each chunk in the file.
-It runs locally without a server.
-
-The mount needs Linux with access to `/dev/fuse`. For unprivileged mounts,
-install the FUSE mount helper (`fusermount3` on systems with the `fuse3` package).
-The Linux build uses the pure-Rust FUSE backend and needs no libfuse C library. See
-[development setup](docs/dev-environment.md),
-[operating a mount](docs/operating-a-mount.md), and the
-[documentation index](docs/README.md).
 
 ## Contributing
 
