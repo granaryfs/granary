@@ -7,6 +7,10 @@ The image builds the `gran` client and the `granary-server` binary from the
 checkout. The runtime image contains the binaries, the sample README and
 licence files. Run the commands from the repository root.
 
+Install either [Podman](https://podman.io/docs/installation) or
+[Docker](https://docs.docker.com/get-docker/). On macOS or Windows, start
+your Podman machine or Docker Desktop before building the image.
+
 ## Build and run with Podman
 
 ```sh
@@ -31,7 +35,54 @@ podman run --rm -it --network none --entrypoint /bin/sh localhost/granary:local 
 You can run `gran thresh /usr/share/doc/granary/README.md` at the prompt.
 Type `exit` to leave. With Docker, use `docker run` and the `granary:local` tag.
 
-To serve from the image, select `/usr/local/bin/granary-server` as the entry
-point and provide the TLS files, listener and store configuration. For native
-Linux mounts, follow the mount guide. [Operating the server](operating-the-server.md) ·
-[Operating a mount](operating-a-mount.md)
+## Use your own files
+
+Open a shell in a folder containing `example.txt` that your container engine
+can access. The file must be readable by the image's non-root user. Bind the
+folder read-only at `/input` and pass the client command after the image name.
+
+```sh
+podman run --rm --network none --volume "$PWD:/input:ro" \
+  localhost/granary:local thresh /input/example.txt
+```
+
+With Docker, use `docker run` and the `granary:local` tag.
+
+## Try publishing and reading a file
+
+With Python 3 and OpenSSL installed, run this from the checkout after building
+the image. The smoke test starts a temporary TLS server, publishes a signed
+sample and reads it back over container loopback.
+
+```sh
+python3 -I scripts/test-container-image.py podman localhost/granary:local
+```
+
+With Docker, use `docker` and the `granary:local` tag.
+
+## Run a server
+
+For a long-running server, select `/usr/local/bin/granary-server` as the
+entry point and provide the TLS files, listener and store configuration.
+[Operating the server](operating-the-server.md) ·
+[Publishing through the client](operating-the-server.md#publishing-through-the-client)
+
+## Demo a Granary filesystem mount
+
+Add `--fuse` to the smoke test to mount the published sample as a read-only
+filesystem inside the demo container. It reads `hello` through the mount
+and then unmounts the volume.
+
+```sh
+python3 -I scripts/test-container-image.py podman localhost/granary:local --fuse
+```
+
+The container engine's Linux host or VM must provide `/dev/fuse`. The demo
+runs the mount as root in a separate disposable container with that device
+and `CAP_SYS_ADMIN`. The two containers share an isolated loopback
+network. The server and publisher run as the image's non-root user with
+their normal capabilities. The FUSE demo was verified with Podman.
+[Docker FUSE flags](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities)
+
+For a persistent mount on Linux, including writable setup, use the
+[mount guide](operating-a-mount.md).

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the bundled CLI and a signed publish/read on container loopback."""
+"""Try the bundled CLI, signed publication, and an optional FUSE mount."""
 
 import argparse
 import base64
@@ -26,6 +26,50 @@ printf 'Hello from Granary\n' > "$HOME/source/hello"
 gran publish "$HOME/store" "$HOME/source" example --publish-mode legacy-server \
   --endpoint "$1" --pin "$2" --key-seed "$HOME/seed"
 '''
+READ_MOUNT = r'''
+test -c /dev/fuse
+scratch=$(mktemp -d)
+mkdir "$scratch/view" "$scratch/cache"
+gran mount example "$scratch/view" --endpoint "$1" --pin "$2" \
+  --root-key "$3" --cache-dir "$scratch/cache" --foreground >&2 &
+reader=$!
+trap 'kill -TERM "$reader" 2>/dev/null || :; wait "$reader" || :' EXIT
+
+mounted() {
+    awk -v view="$scratch/view" '$5 == view && $0 ~ / - fuse/ {
+        found=1
+    } END {exit !found}' /proc/self/mountinfo
+}
+
+attempt=0
+until mounted; do
+    if ! kill -0 "$reader" 2>/dev/null || test "$attempt" -ge 50; then
+        echo "Granary FUSE mount did not come up" >&2
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+done
+if ! awk -v view="$scratch/view" '$5 == view && $6 ~ /^ro(,|$)/ {
+    found=1
+} END {exit !found}' /proc/self/mountinfo; then
+    echo "Granary volume was not mounted read-only" >&2
+    exit 1
+fi
+cat "$scratch/view/hello"
+if touch "$scratch/view/write-probe" 2>/dev/null; then
+    echo "Read-only Granary volume allowed a write" >&2
+    exit 1
+fi
+kill -TERM "$reader"
+wait "$reader"
+trap - EXIT
+if mounted; then
+    echo "Granary volume is still mounted after shutdown" >&2
+    exit 1
+fi
+'''
+SAMPLE = b'Hello from Granary\n'
 
 
 def run(*args, input=None):
@@ -57,7 +101,25 @@ def wait_for_listener(engine, name):
     raise ValueError('granary-server did not announce its loopback listener')
 
 
-def check_server(engine, image):
+def check_mount(engine, image, server, pin, root_key):
+    name = f'{server}-fuse'
+    run(engine, 'create', '--network', f'container:{server}', '--name', name,
+        '--device', '/dev/fuse:/dev/fuse:rw', '--cap-drop', 'ALL',
+        '--cap-add', 'SYS_ADMIN', '--user', '0:0', '--entrypoint', '/bin/sh',
+        image, '-ec', READ_MOUNT, 'sh', ENDPOINT, pin, root_key)
+    try:
+        mounted = run(engine, 'start', '--attach', name).stdout
+        code = run(engine, 'inspect', '--format', '{{.State.ExitCode}}', name).stdout.strip()
+        if code != b'0' or mounted != SAMPLE:
+            raise ValueError('FUSE demo did not read the published sample and unmount cleanly')
+    finally:
+        run(engine, 'rm', '--force', name)
+    print('Mounted the read-only example volume and read hello:')
+    print(mounted.decode('utf-8'), end='')
+    print('Unmounted the volume cleanly.')
+
+
+def check_server(engine, image, fuse):
     with TemporaryDirectory(prefix='granary-container-smoke-') as temp:
         tls = Path(temp) / 'tls'
         tls.mkdir()
@@ -81,11 +143,13 @@ def check_server(engine, image):
                             publication.stdout + publication.stderr, re.MULTILINE)
             if key is None:
                 raise ValueError('sample publish did not report its public key')
+            root_key = 'ed25519:' + key[1].decode('ascii')
             fetched = run(engine, 'exec', name, 'gran', 'cat', 'example', 'hello',
-                          '--endpoint', ENDPOINT, '--pin', pin,
-                          '--root-key', 'ed25519:' + key[1].decode('ascii')).stdout
-            if fetched != b'Hello from Granary\n':
+                          '--endpoint', ENDPOINT, '--pin', pin, '--root-key', root_key).stdout
+            if fetched != SAMPLE:
                 raise ValueError('readback did not match the published sample')
+            if fuse:
+                check_mount(engine, image, name, pin, root_key)
             run(engine, 'stop', '-t', '12', name)
             code = run(engine, 'inspect', '--format', '{{.State.ExitCode}}', name).stdout.strip()
             if code != b'0':
@@ -99,19 +163,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('engine', choices=('docker', 'podman'))
     parser.add_argument('image')
-    parser.add_argument('architecture', choices=('amd64', 'arm64'))
+    parser.add_argument('architecture', nargs='?', choices=('amd64', 'arm64'),
+                        help='expected architecture (defaults to the host architecture)')
+    parser.add_argument('--fuse', action='store_true',
+                        help='demo a read-only mount using /dev/fuse and CAP_SYS_ADMIN')
     args = parser.parse_args()
     host = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine())
-    if host != args.architecture:
-        raise ValueError(f'expected a native {args.architecture} test host, got {platform.machine()}')
+    architecture = args.architecture or host
+    if architecture is None:
+        raise ValueError(f'unsupported host architecture: {platform.machine()}')
+    if host != architecture:
+        raise ValueError(f'expected a native {architecture} test host, got {platform.machine()}')
     image_platform = run(args.engine, 'image', 'inspect', '--format',
                          '{{.Os}}/{{.Architecture}}', args.image).stdout.decode().strip()
-    if image_platform != f'linux/{args.architecture}':
+    if image_platform != f'linux/{architecture}':
         raise ValueError(f'unexpected image platform: {image_platform}')
     output = run(args.engine, 'run', '--rm', '--network', 'none', args.image).stdout
     if b'blake3:' not in output or b'grains,' not in output:
         raise ValueError('bundled CLI example did not report its chunk table')
-    check_server(args.engine, args.image)
+    check_server(args.engine, args.image, args.fuse)
     print(f'Container smoke passed on {image_platform}')
 
 
