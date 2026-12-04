@@ -385,9 +385,9 @@ impl<B: MountBackend> GranaryFs<B> {
     fn prepare_file(&self, ino: INodeNo, fh: Option<FileHandle>) -> Result<(), ReplyError> {
         let mut planning = self.take_slot()?;
         let inner = planning.inner.as_mut().ok_or(fuser::Errno::EIO)?;
-        let path = Self::bound_path(inner, ino, fh, true)?;
         // An install may have replaced the inode while this waited for the slot.
         Self::refuse_replaced(inner, ino)?;
+        let path = Self::bound_path(inner, ino, fh, true)?;
         if let Some(object) = fh
             .and_then(|fh| inner.object_handles.get(&u64::from(fh)))
             .copied()
