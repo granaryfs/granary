@@ -37,6 +37,7 @@ use granary_net::secure_random::OsSecureRandom;
 use tracing_subscriber::EnvFilter;
 
 use crate::admission::{ProcessCredentials, process_credentials};
+use crate::terminal::Color;
 
 /// The flags this module owns, in the order the usage text lists them.
 pub(crate) const FLAGS: [&str; 5] = [
@@ -71,6 +72,8 @@ pub(crate) const SINK_LOSS: &str = "log.sink_loss";
 /// What the command line named, before any validation.
 #[derive(Default)]
 pub(crate) struct Flags {
+    quiet: bool,
+    color: Option<Color>,
     paths: Option<OsString>,
     format: Option<OsString>,
     file: Option<OsString>,
@@ -84,22 +87,55 @@ impl std::fmt::Debug for Flags {
     }
 }
 
+/// Split only an attached long option. Its value can be a native path.
+pub(crate) fn split_attached_long_option(arg: &OsStr) -> Option<(&str, &OsStr)> {
+    let mut parts = arg.as_bytes().splitn(2, |&byte| byte == b'=');
+    let name = std::str::from_utf8(parts.next()?).ok()?;
+    if name.len() <= 2 || !name.starts_with("--") {
+        return None;
+    }
+    Some((name, OsStr::from_bytes(parts.next()?)))
+}
+
+fn global_option(arg: &OsStr) -> Option<(&str, Option<&OsStr>)> {
+    let (name, value) = match split_attached_long_option(arg) {
+        Some((name, value)) => (name, Some(value)),
+        None => (arg.to_str()?, None),
+    };
+    (name.starts_with("--log-") || matches!(name, "--quiet" | "--color")).then_some((name, value))
+}
+
 impl Flags {
-    /// Take the leading `--log-*` options off `args`, returning them and the
+    /// Take the leading global options off `args`, returning them and the
     /// remaining arguments (the verb and its own operands).
     ///
-    /// Only the four names in [`FLAGS`] are accepted; any other `--log-`
+    /// Only the logging names in [`FLAGS`] are accepted; any other `--log-`
     /// option, a repeated one and one without a value are refused.
-    pub(crate) fn split(args: Vec<OsString>) -> Result<(Self, Vec<OsString>), String> {
+    pub(crate) fn split(
+        args: impl IntoIterator<Item = OsString>,
+    ) -> Result<(Self, Vec<OsString>), String> {
         let mut flags = Self::default();
         let mut rest = args.into_iter().peekable();
-        while let Some(name) = rest
-            .peek()
-            .and_then(|first| first.to_str())
-            .filter(|name| name.starts_with("--log-"))
-            .map(str::to_owned)
-        {
-            let slot = match name.as_str() {
+        while let Some(arg) = rest.next() {
+            let Some((name, attached)) = global_option(&arg) else {
+                return Ok((flags, std::iter::once(arg).chain(rest).collect()));
+            };
+            if name == "--quiet" {
+                if attached.is_some() {
+                    return Err("--quiet: does not take a value".into());
+                }
+                flags.quiet = true;
+                continue;
+            }
+            if name == "--color" {
+                let value = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| rest.next())
+                    .ok_or("--color: needs a value")?;
+                flags.color = Some(Color::parse(&value)?);
+                continue;
+            }
+            let slot = match name {
                 "--log-format" => &mut flags.format,
                 "--log-file" => &mut flags.file,
                 "--log-filter" => &mut flags.filter,
@@ -119,8 +155,8 @@ impl Flags {
                     format!("{name}: given more than once")
                 });
             }
-            rest.next();
             if name == "--log-paths"
+                && attached.is_none()
                 && rest
                     .peek()
                     .is_none_or(|next| next.to_str().is_some_and(|s| s.starts_with("--")))
@@ -128,11 +164,68 @@ impl Flags {
                 return Err("log paths (flag): missing value".to_owned());
             }
             *slot = Some(
-                rest.next()
+                attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| rest.next())
                     .ok_or_else(|| format!("{name}: needs a value"))?,
             );
         }
-        Ok((flags, rest.collect()))
+        Ok((flags, Vec::new()))
+    }
+
+    /// The arguments after the leading global options, read the way
+    /// [`Self::split`] reads them but past a malformed one: each malformed
+    /// option drops only itself (an unknown `--log-*`, a switch with an
+    /// attached value, a value option with no value left), a repeated logging
+    /// option drops itself and a separate value that is not dash-prefixed,
+    /// and a well-formed
+    /// one drops with its value. A set-ID run, which strips its logging
+    /// options unread, uses it to see the request a refused option stood
+    /// before (`--log-unknown -h` is a help request, never `-h` as a value).
+    pub(crate) fn rest_after(args: &[OsString]) -> &[OsString] {
+        let mut index = 0;
+        let mut seen: Vec<&str> = Vec::new();
+        while let Some((name, attached)) = args.get(index).and_then(|arg| global_option(arg)) {
+            index += 1;
+            let known_value = name == "--color" || FLAGS.contains(&name);
+            // `split` refuses a repeated logging option before it reads a
+            // value. The repeat still drops the separate value it was given
+            // (`--log-format json` twice), but a dash-prefixed word after it
+            // is read as the request it stands before, never as its value
+            // (`--log-format --version`). `--color` is not refused when
+            // repeated: it reads its value.
+            let repeated = FLAGS.contains(&name) && seen.contains(&name);
+            seen.push(name);
+            if !known_value || attached.is_some() {
+                continue;
+            }
+            let next = args.get(index);
+            if repeated {
+                if next.is_some_and(|next| !next.as_bytes().starts_with(b"-")) {
+                    index += 1;
+                }
+                continue;
+            }
+            let missing = next.is_none()
+                || (name == "--log-paths"
+                    && next.is_some_and(|next| next.to_str().is_some_and(|s| s.starts_with("--"))));
+            if !missing {
+                index += 1;
+            }
+        }
+        args.get(index..).unwrap_or_default()
+    }
+
+    pub(crate) fn color(&self) -> Color {
+        self.color.unwrap_or_default()
+    }
+
+    pub(crate) fn has_log_options(&self) -> bool {
+        self.paths.is_some()
+            || self.format.is_some()
+            || self.file.is_some()
+            || self.filter.is_some()
+            || self.config.is_some()
     }
 }
 
@@ -626,6 +719,10 @@ pub(crate) struct Destination<E: Write> {
     format: LogFormat,
     paths: granary_client::LogPaths,
     history: granary_client::BundleHistory,
+    /// Set while telemetry goes to standard error: from the start without a
+    /// file, and from a failed file write on. The stderr presentation policy
+    /// (quiet, color) reads it.
+    on_stderr: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<E: Write> std::fmt::Debug for Destination<E> {
@@ -658,13 +755,21 @@ impl<E: Write> Destination<E> {
             file.history = history.clone();
             file.format = format;
         }
+        let on_stderr = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(file.is_none()));
         Self {
             standard_error,
             file,
             format,
             paths,
             history,
+            on_stderr,
         }
+    }
+
+    /// Whether telemetry currently goes to standard error, shared with the
+    /// presentation policy that is applied before the sink's queue.
+    pub(crate) fn on_stderr(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.on_stderr)
     }
 
     pub(crate) fn history(&self) -> granary_client::BundleHistory {
@@ -722,6 +827,8 @@ impl<E: Write> Write for Destination<E> {
                 .project_log_file(self.format, self.paths, &file.path);
             self.history.record(bundle);
             self.file = None;
+            self.on_stderr
+                .store(true, std::sync::atomic::Ordering::Release);
             self.standard_error.write_all(rendered.as_bytes())?;
             self.standard_error.write_all(bytes)
         }
@@ -746,6 +853,8 @@ pub(crate) struct Prepared {
     pub(crate) complaint: Option<(FilterRejection, granary_client::FilterDetail)>,
     /// The arguments left for the verb.
     pub(crate) args: Vec<OsString>,
+    pub(crate) quiet: bool,
+    pub(crate) color: Color,
 }
 
 impl std::fmt::Debug for Prepared {
@@ -796,6 +905,46 @@ pub(crate) fn prepare(
     )
 }
 
+/// A logging value that was not accepted is a usage error: one line naming
+/// it, with the pointer every other usage error carries, and exit 2.
+pub(crate) fn refuse_value(message: &dyn std::fmt::Display) -> ExitCode {
+    crate::usage(format_args!("gran: {message}"), "gran --help")
+}
+
+/// Check the logging options given on the command line, without opening a
+/// log file, for a command answered before logging starts (help, version,
+/// completion). A value refused here is refused exactly as [`prepare`]
+/// refuses it. The `GRANARY_LOG_*` environment is not consulted: an
+/// information request never starts logging, so a stale setting there must
+/// not block help. A set-ID run, which [`prepare`] lets ignore every logging
+/// option, still has each explicit value checked, but never opens the
+/// configuration file it names: a privileged process reads no file the
+/// invoker chose.
+///
+/// # Errors
+/// The refusal, already written, as exit 2.
+pub(crate) fn check_values(flags: &Flags) -> Result<(), ExitCode> {
+    check_values_as(&process_credentials(), flags)
+}
+
+/// [`check_values`] for a given process identity, so a test can present a
+/// set-ID process.
+pub(crate) fn check_values_as(
+    credentials: &ProcessCredentials,
+    flags: &Flags,
+) -> Result<(), ExitCode> {
+    let checked = if credentials.set_id_tainted {
+        // A set-ID process never opens a file the invoker named: the
+        // configuration path is checked (a nonempty path) but read as empty.
+        resolve(flags, &|_| None, &|_| Ok(String::new()))
+    } else {
+        resolve(flags, &|_| None, &|path| {
+            read_config_file(path, credentials.euid)
+        })
+    };
+    checked.map(drop).map_err(|e| refuse_value(&e))
+}
+
 /// [`prepare`] with the process identity, `RUST_LOG` and the environment
 /// passed in, so a test can present a set-ID process.
 pub(crate) fn prepare_with(
@@ -807,6 +956,9 @@ pub(crate) fn prepare_with(
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Prepared, ExitCode> {
     let refuse = |code: u8, message: &dyn std::fmt::Display| {
+        if code == 2 {
+            return refuse_value(message);
+        }
         crate::terminal::write_line(format_args!("gran: {message}"));
         ExitCode::from(code)
     };
@@ -814,15 +966,14 @@ pub(crate) fn prepare_with(
         (Flags::default(), all_args)
     } else if credentials.set_id_tainted {
         let mut args = all_args.into_iter().peekable();
-        while args
-            .peek()
-            .and_then(|a| a.to_str())
-            .is_some_and(|a| a.starts_with("--log-"))
-        {
+        while let Some((name, attached)) = args.peek().and_then(|arg| global_option(arg)) {
+            let switch = name == "--quiet";
+            let takes_value = !switch && attached.is_none();
             args.next();
-            if args
-                .peek()
-                .is_some_and(|a| !a.to_str().is_some_and(|a| a.starts_with("--")))
+            if takes_value
+                && args
+                    .peek()
+                    .is_some_and(|a| !a.to_str().is_some_and(|a| a.starts_with("--")))
             {
                 args.next();
             }
@@ -870,6 +1021,12 @@ pub(crate) fn prepare_with(
         settings,
         file,
         filter,
+        quiet: flags.quiet,
+        color: if mount_gran || credentials.set_id_tainted {
+            Color::Never
+        } else {
+            flags.color()
+        },
         complaint: complaint.map(|detail| {
             (
                 match detail {

@@ -89,3 +89,89 @@ fn every_diagnostic_schema_admits_its_typed_constructor_in_both_formats() {
         }
     }
 }
+
+/// Records which events the encoder marks as routine progress, the class
+/// `--quiet` hides on a terminal.
+#[derive(Clone, Default)]
+struct RoutineCapture(std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>);
+
+impl super::super::RecordWriter for RoutineCapture {
+    fn write_record(&self, _record: &super::super::LogRecord) {}
+
+    fn write_event(
+        &self,
+        record: &super::super::LogRecord,
+        _level: tracing::Level,
+        routine_progress: bool,
+    ) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((
+                String::from_utf8_lossy(record.as_bytes()).into_owned(),
+                routine_progress,
+            ));
+    }
+}
+
+/// Only the structure walk's `need`/`done` steps are routine progress among
+/// the operator diagnostics; every other one reports a result, a warning or
+/// a failure, the mount teardown counters included, so `--quiet` keeps it.
+#[test]
+fn only_structure_walk_steps_are_routine_progress() {
+    let output = RoutineCapture::default();
+    let subscriber =
+        super::super::closed_subscriber(LogFormat::Text, EnvFilter::new("trace"), output.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        for event in fixtures::diagnostics() {
+            event.emit();
+        }
+    });
+    let routine = output
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(routine.len(), 106, "every diagnostic reached the writer");
+    let teardown = routine
+        .iter()
+        .filter(|(line, _)| line.contains("teardown.read.path.counters"))
+        .collect::<Vec<_>>();
+    assert_eq!(teardown.len(), 1, "the teardown counters premise");
+    let routine = routine
+        .iter()
+        .filter(|(_, routine)| *routine)
+        .map(|(line, _)| line.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        routine.iter().all(|line| line.contains("structure walk")),
+        "only structure walk steps are routine progress: {routine:?}"
+    );
+}
+
+/// The overlay sweep reports a completed cleanup (files and bytes removed),
+/// a result, so `--quiet` keeps it; the startup `log.config` restatement is
+/// routine progress.
+#[test]
+fn the_overlay_sweep_is_a_result_and_log_config_is_progress() {
+    let output = RoutineCapture::default();
+    let subscriber =
+        super::super::closed_subscriber(LogFormat::Text, EnvFilter::new("trace"), output.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        crate::observe::overlay_sweep(3, 4096);
+        crate::observe::log_config(LogFormat::Text, crate::observe::LogDestination::Stderr);
+    });
+    let captured = output
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let routine = |needle: &str| {
+        captured
+            .iter()
+            .find(|(line, _)| line.contains(needle))
+            .map(|(_, routine)| *routine)
+    };
+    assert_eq!(routine("overlay"), Some(false), "{captured:?}");
+    assert_eq!(routine("log"), Some(true), "{captured:?}");
+}

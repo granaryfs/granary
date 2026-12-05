@@ -7,7 +7,8 @@
 # Being followed by a return never licenses a bare write.
 #
 # Inventory derived from the CLI dispatch and its local callees:
-#   main.rs: dispatch, usage, pins/origin/wire arguments, clock, snapshot exit;
+#   main.rs: dispatch, pins/origin/wire arguments, clock, snapshot exit;
+#   command.rs and command/completion.rs: help, version and completion;
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
@@ -38,7 +39,9 @@
 # scanned by default, including nested functions and impl methods.
 # Real stderr handles are accepted ONLY in the bounded-direct implementation's
 # exact write_line_to call and sink_to's owned destination construction in main.
-# Neither site licenses another handle, even inside the same enclosing item.
+# Help, version and completion own one stdout handle in command.rs's
+# write_information. No output site licenses another writer, even inside the
+# same item.
 # Imports of standard-stream constructors, renamed I/O modules and constructor
 # calls under any namespace refuse too. Only dot-prefixed methods are exempt:
 # Command::stderr configures a child's stream instead of writing to ours.
@@ -77,6 +80,7 @@ PRODUCTION = {
     "attach/control/support.rs",
     "attach/control/transport.rs",
     "attach/metrics_export.rs",
+    "command.rs", "command/completion.rs",
 "main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs"}
 # Overlay commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
@@ -127,7 +131,9 @@ REQUIRED = {
     "attach/control/support.rs": {"answer", "request", "serve", "Support::start"},
     "attach/control/transport.rs": {"allocate_body"},
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
-    "main.rs": {"main", "usage", "usage_text", "cmd_mount_gran", "env_filter_from",
+    "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information"},
+    "command/completion.rs": {"candidates", "invoke"},
+    "main.rs": {"main", "usage", "cmd_mount_gran", "env_filter_from",
                 "pins_from", "cache_origin", "wire_snapshot_args", "parse_cat_seq",
                 "write_wire_snapshot_if_requested"},
     "attach.rs": {"mount_attempt_with_credentials", "run_fuse_daemon", "cmd_mount",
@@ -430,7 +436,8 @@ def scan():
         need(bool(find_all(t, values("#![cfg(test)]"))), f"test boundary changed: {name}")
     for name, source in sources.items():
         t = source.t
-        unique(t, "#[cfg(test)] mod tests;", f"{name} out-of-line tests")
+        if name not in {"command.rs", "command/completion.rs"}:
+            unique(t, "#[cfg(test)] mod tests;", f"{name} out-of-line tests")
         # This is a closed physical source inventory, not a macro expander.
         need(not find_all(t, values("#[path")), f"remapped source boundary: {name}")
         for attribute in find_all(t, ["#", "["]):
@@ -524,7 +531,7 @@ def scan():
         "verify": 'Some("verify") => match parse_verify(rest) {',
         "mount": 'Some("mount") => match parse_mount(rest) {',
         "umount": 'Some("umount") => match parse_umount(rest) {',
-        "fallback": '_ => usage()',
+        "fallback": '_ => command::invalid_top_level(args.first())',
     }
     seen = set()
     for start, end in arms:
@@ -537,9 +544,12 @@ def scan():
         if key not in ("mount", "umount", "fallback"):
             exclusions["main.rs"].append((start, end))
     need(seen == set(headers), "missing main verb arm anchor")
-    sink_statement = "let (log_sink, _log_worker) = sink::sink_to(logging::Destination::with_policy(original_stderr, log_file, log_settings.format, log_settings.paths, bundle_history.clone(),));"
+    sink_statement = "let destination = logging::Destination::with_policy(original_stderr, log_file, log_settings.format, log_settings.paths, bundle_history.clone(),);"
     sink_start = unique(main.t, sink_statement, "owned sink destination in main")
     need(a < sink_start < dispatch, "moved sink destination boundary")
+    sink_owner = unique(main.t, "let (log_sink, _log_worker) = sink::sink_to(destination);",
+                        "sink owning the destination in main")
+    need(sink_start < sink_owner < dispatch, "the sink must own the destination it was built from")
     capture_statement = "let original_stderr = match logging::capture_stderr(&std::io::stderr()) {"
     capture_start = unique(main.t, capture_statement, "captured original stderr")
     need(a < capture_start < sink_start, "original stderr must precede sink construction")
@@ -554,7 +564,12 @@ def scan():
     need(start < direct_start < end, "moved bounded direct destination boundary")
     direct_handle = unique(direct.t[direct_start:direct_start+len(values(direct_statement))],
                            "stderr()", "bounded direct destination handle") + direct_start
-    owned_handles = {("main.rs", sink_handle), ("terminal.rs", direct_handle)}
+    information = sources["command.rs"]
+    start, end = information.item("write_information")
+    info_handle = unique(information.t, "stdout()", "information stdout destination")
+    need(start < info_handle < end, "moved information stdout destination boundary")
+    owned_handles = {("main.rs", sink_handle), ("terminal.rs", direct_handle),
+                     ("command.rs", info_handle)}
     violations = []
     for name in sorted(PRODUCTION):
         source = sources[name]
@@ -1003,22 +1018,26 @@ def self_test(shard=0, shards=1):
         replace("attach.rs", adapter_refusal, adapter_refusal + '\n            eprintln!("PLANTED");')
         expect("bare adapter refusal", 1, refusal)
         restore("attach.rs")
-        duplicate_usage = '''fn usage() -> ExitCode {
-    terminal::write_line(format_args!("{}", usage_text()));
+        usage_anchor = "fn usage(diagnostic: std::fmt::Arguments<'_>, help: &str) -> ExitCode {"
+        duplicate_usage = usage_anchor + '''
+    terminal::write_line(format_args!("{diagnostic}; run '{help}' for usage."));
     ExitCode::from(2)
 }'''
-        replace("main.rs", "fn usage_text() -> String {",
-                "fn usage_text() -> String {\n" + duplicate_usage)
+        replace("main.rs", usage_anchor, usage_anchor + "\n" + duplicate_usage)
         expect("duplicate nested item", 2, blind + ": duplicate guarded item name: main.rs::usage")
         restore("main.rs")
         with (root / SRC / "main.rs").open("a") as out:
             out.write("\nstruct Planted;\nimpl Planted {\n" + duplicate_usage + "\n}\n")
         expect("duplicate method name", 2, blind + ": duplicate guarded item name: main.rs::usage")
         restore("main.rs")
-        replace("main.rs", "fn usage_text() -> String {",
-                "fn usage_text() -> String {\nfn usage_text() -> String { String::new() }")
-        expect("duplicate required-only item", 2, blind + ": duplicate guarded item name: main.rs::usage_text")
-        restore("main.rs")
+        help_anchor = "fn help_for(path: &[OsString]) -> Option<String> {"
+        replace("command.rs", help_anchor, help_anchor + "\n" + help_anchor + " None }")
+        expect("duplicate required-only item", 2, blind + ": duplicate guarded item name: command.rs::help_for")
+        restore("command.rs")
+        info_site = "let mut stdout = std::io::stdout().lock();"
+        replace("command.rs", info_site, info_site + "\n    std::io::stderr();")
+        expect("information stdout does not license stderr", 1, refusal)
+        restore("command.rs")
         for label, attribute in (
             ("conditional module path", '#[cfg_attr(unix, path = "elsewhere.rs")]'),
             ("nested conditional module path", '#[cfg_attr(unix, cfg_attr(test, path = "elsewhere.rs"))]'),

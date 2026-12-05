@@ -573,6 +573,73 @@ impl granary_client::RecordWriter for Sink {
     }
 }
 
+/// Presentation policy for tracing events on the ordinary text stderr path.
+///
+/// `quiet` and `color` are the policy for text on standard error. They apply
+/// only while `on_stderr` is set: from the start when no log file was
+/// chosen, and from the moment a failed log file write moves the destination
+/// to standard error. A log file never receives either.
+#[derive(Clone)]
+pub(crate) struct TerminalTelemetry {
+    sink: Sink,
+    quiet: bool,
+    color: bool,
+    on_stderr: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Sink {
+    pub(crate) fn terminal_telemetry(
+        &self,
+        quiet: bool,
+        color: bool,
+        on_stderr: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> TerminalTelemetry {
+        TerminalTelemetry {
+            sink: self.clone(),
+            quiet,
+            color,
+            on_stderr,
+        }
+    }
+}
+
+impl granary_client::RecordWriter for TerminalTelemetry {
+    fn write_record(&self, record: &granary_client::LogRecord) {
+        self.sink.write_record(record);
+    }
+
+    fn write_event(
+        &self,
+        record: &granary_client::LogRecord,
+        level: tracing::Level,
+        routine_progress: bool,
+    ) {
+        if !self.on_stderr.load(std::sync::atomic::Ordering::Acquire) {
+            self.write_record(record);
+            return;
+        }
+        if self.quiet && routine_progress {
+            return;
+        }
+        if self.color {
+            let color = match level {
+                tracing::Level::ERROR => b"\x1b[31m",
+                tracing::Level::WARN => b"\x1b[33m",
+                tracing::Level::INFO => b"\x1b[32m",
+                tracing::Level::DEBUG => b"\x1b[36m",
+                tracing::Level::TRACE => b"\x1b[35m",
+            };
+            // Keep the color reset inside the same queued record.
+            if let Some(line) = record.as_bytes().strip_suffix(b"\n") {
+                let bytes = [color.as_slice(), line, b"\x1b[0m\n"].concat();
+                let _admitted = self.sink.submit(Stream::Telemetry, bytes);
+                return;
+            }
+        }
+        self.write_record(record);
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

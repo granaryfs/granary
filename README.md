@@ -44,6 +44,41 @@ and the `granary-server` binary.
 cargo build --locked -p granary-cli -p granary-server
 ```
 
+Use `gran --help` to list commands, `gran help mount` or `gran mount --help`
+for a command's options, and `gran --version` to identify the binary. The
+short form of `--help` is `-h`. To pass a file named `--help` or `-h`
+as an operand, use `./--help` or `./-h`.
+
+Pass `--quiet` before the command to hide routine progress from text logs on
+stderr. Use `--color auto|always|never` to style help output and to style
+text logs sent to stderr. Auto uses color on a terminal unless `NO_COLOR` is
+set to a nonempty value or `TERM` is `dumb`. Use `always` to override those
+preferences for one run. JSON logs and log files are never colored.
+Global options that take values accept both `--name value` and
+`--name=value` before the command.
+
+With `gran` on your `PATH`, load completions for the current shell:
+
+| Shell | Setup |
+| --- | --- |
+| Bash | `eval "$(gran completion bash)"` |
+| Zsh | Initialize completion with `autoload -Uz compinit && compinit`, then run `source <(gran completion zsh)`. |
+| Fish | `gran completion fish \| source` |
+
+In Bash, gran completes commands, options and option values, and leaves
+file names to Bash's own file name completion, so a file name is
+completed and quoted as it is for any other command. Bash 4 and later
+offer no file names where gran expects a value such as `--color`; Bash
+3.2 cannot turn that fallback off, so an unmatched value there may be
+completed to a file name. In every shell, a word that starts with `-` is
+completed as an option, except as the value of an option that takes a
+file, such as `--log-file`, where it is completed as a file name: elsewhere,
+complete a file whose name starts with `-` as `./-name`.
+
+For automatic loading, save the Zsh script as `_gran` in an `fpath`
+directory before running `compinit`, or save the Fish script as
+`~/.config/fish/completions/gran.fish`.
+
 ## Run a server or mount a volume
 
 The server serves over TLS with an in-memory or S3-backed object store. Its

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2170
-// @file-disposition: SPLIT — The crate root keeps argument parsing, command dispatch and the subjects not cut out as children; each separated subject is its own child module. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink whose writes never block on the destination, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
+// @file-disposition-lines: 2128
+// @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink whose writes never block on the destination, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the granary CLI. `gran thresh <file>` prints the grain
 //! table (offset, length, grain id) and the pinned chunker algorithm, version and parameters.
@@ -34,7 +34,7 @@
 // refuses it through its source scanner.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{IsTerminal as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -75,8 +75,7 @@ mod keys;
 
 mod attach;
 use attach::{
-    MOUNT_HELP, cmd_mount, cmd_umount, invoked_as_mount_gran, parse_mount, parse_mount_gran,
-    parse_umount,
+    cmd_mount, cmd_umount, invoked_as_mount_gran, parse_mount, parse_mount_gran, parse_umount,
 };
 
 // Filesystem separation: its OUTBOUND reach into the crate ROOT is ZERO.
@@ -108,6 +107,8 @@ mod terminal;
 // destination it builds is the writer the sink above drains; it changes
 // nothing about the sink itself.
 mod logging;
+
+mod command;
 
 /// Build the CLI's log filter from a raw `RUST_LOG` value, WITHOUT writing
 /// anything, and hand any complaint back to the caller instead of printing it.
@@ -188,25 +189,19 @@ fn main() -> ExitCode {
     let argv0 = process_args.next().unwrap_or_default();
     let mount_gran = invoked_as_mount_gran(&argv0);
     let process_args = process_args.collect::<Vec<_>>();
-    if !mount_gran
-        && let Ok((_, support_args)) = logging::Flags::split(process_args.clone())
-        && support_args
-            .first()
-            .and_then(|arg| arg.to_str())
-            .is_some_and(|arg| arg == "support-bundle")
-    {
-        return match support_bundle::parse(support_args.get(1..).unwrap_or_default()) {
-            Ok(args) => support_bundle::invoke(&args),
-            Err(error) => {
-                terminal::write_line(format_args!("gran: support bundle: {error}"));
-                ExitCode::from(2)
-            }
-        };
+    if !mount_gran && let Some(exit) = early_command(&process_args) {
+        return exit;
     }
-    // Offline overlay refusals use fixed redacted JSON on stderr.
-    if !mount_gran && process_args.first().is_some_and(|arg| arg == "overlay") {
-        return overlay_discard::invoke(process_args.get(1..).unwrap_or_default());
-    }
+    // Kept for the cases early dispatch cannot answer: a set-ID run, whose
+    // logging options are stripped unread below, with a malformed one before
+    // an information request (help, version, completion), `overlay` or
+    // `support-bundle`.
+    let logging_refusal = logging::Flags::split(process_args.iter().cloned()).err();
+    // What the refused options stood before, read past each malformed one
+    // alone, so a request after them is still seen as that request.
+    let after_refused = logging_refusal
+        .is_some()
+        .then(|| logging::Flags::rest_after(&process_args).to_vec());
     let prepared = match logging::prepare(mount_gran, process_args, env_filter_from) {
         Ok(prepared) => prepared,
         Err(exit) => return exit,
@@ -216,8 +211,24 @@ fn main() -> ExitCode {
         file: log_file,
         filter: env_filter,
         complaint: filter_complaint,
+        quiet,
+        color,
         args,
     } = prepared;
+    // Reached only when early dispatch could not split the logging options
+    // and a set-ID run then stripped them unread. An information request is
+    // refused with the logging problem, as an ordinary run's is, never read
+    // as the verb's own operands (`mount --help` is not a value).
+    // `mount.gran` has no verb: its first operand is a device, which may be
+    // named `overlay` or `support-bundle`.
+    if !mount_gran
+        && let Some(exit) = after_stripped_logging(
+            after_refused.as_deref().unwrap_or(&args),
+            logging_refusal.as_deref(),
+        )
+    {
+        return exit;
+    }
     // The sink, installed BEFORE the subscriber that writes through it. Its
     // worker is held for the whole of `main`: dropping it closes and drains
     // within a bound, so an ordinary return flushes what is queued while a
@@ -226,14 +237,20 @@ fn main() -> ExitCode {
         Ok(stderr) => stderr,
         Err(exit) => return exit,
     };
+    // Quiet and color are the text-on-stderr policy. With a log file they
+    // apply only after a failed file write moves telemetry to stderr.
+    let text = log_settings.format == granary_client::LogFormat::Text;
+    let color_stderr = text && color.enabled(original_stderr.is_terminal());
     let bundle_history = granary_client::BundleHistory::default();
-    let (log_sink, _log_worker) = sink::sink_to(logging::Destination::with_policy(
+    let destination = logging::Destination::with_policy(
         original_stderr,
         log_file,
         log_settings.format,
         log_settings.paths,
         bundle_history.clone(),
-    ));
+    );
+    let on_stderr = destination.on_stderr();
+    let (log_sink, _log_worker) = sink::sink_to(destination);
     if let Err(exit) = log_sink.install_local_reports() {
         return exit;
     }
@@ -254,7 +271,7 @@ fn main() -> ExitCode {
     if let Err(error) = logging::install_with_history(
         &log_settings,
         env_filter,
-        log_sink.clone(),
+        log_sink.terminal_telemetry(text && quiet, color_stderr, on_stderr),
         bundle_history.clone(),
     ) {
         terminal::write_line(format_args!("gran: cannot install logging: {error}"));
@@ -293,11 +310,23 @@ fn main() -> ExitCode {
     match args.first().and_then(|c| c.to_str()) {
         Some("thresh") => match rest {
             [path] => cmd_thresh(Path::new(path)),
-            _ => usage(),
+            _ => usage(
+                format_args!(
+                    "gran thresh: expected 1 positional argument (file), got {}",
+                    rest.len()
+                ),
+                "gran thresh --help",
+            ),
         },
         Some("harvest") => match rest {
             [src, store_dir] => cmd_harvest(Path::new(src), Path::new(store_dir)),
-            _ => usage(),
+            _ => usage(
+                format_args!(
+                    "gran harvest: expected 2 positional arguments (source-dir, store-dir), got {}",
+                    rest.len()
+                ),
+                "gran harvest --help",
+            ),
         },
         Some("publish") => {
             let mut json = false;
@@ -309,33 +338,30 @@ fn main() -> ExitCode {
                 &mut json,
             ) {
                 Ok(args) => cmd_publish(&args),
-                Err(error) => publication_report::InvocationReport::usage(error).render(
+                // The JSON report is the whole answer; text gets the same
+                // one line every other usage error prints.
+                Err(error) if json => publication_report::InvocationReport::usage(error).render(
                     json,
                     &mut std::io::stdout(),
                     &mut std::io::stderr(),
+                ),
+                Err(error) => usage(
+                    format_args!("gran publish: usage-error: {error}"),
+                    "gran publish --help",
                 ),
             }
         }
         Some("recover") => match recover::parse(rest, &|name| std::env::var(name).ok()) {
             Ok(args) => recover::invoke(&args, log_settings.paths),
-            Err(error) => {
-                terminal::write_line(format_args!("gran recover: {error}"));
-                usage()
-            }
+            Err(error) => usage(format_args!("gran recover: {error}"), "gran recover --help"),
         },
         Some("cat") => match parse_cat(rest) {
             Ok(args) => cmd_cat(&args),
-            Err(e) => {
-                terminal::write_line(format_args!("gran cat: {e}"));
-                usage()
-            }
+            Err(e) => usage(format_args!("gran cat: {e}"), "gran cat --help"),
         },
         Some("verify") => match parse_verify(rest) {
             Ok(root) => cmd_verify(&root),
-            Err(e) => {
-                terminal::write_line(format_args!("gran verify: {e}"));
-                usage()
-            }
+            Err(e) => usage(format_args!("gran verify: {e}"), "gran verify --help"),
         },
         Some("mount") => match parse_mount(rest) {
             Ok(mut margs) => {
@@ -343,157 +369,89 @@ fn main() -> ExitCode {
                 cmd_mount(&margs, &mut mount_log)
             }
             Err(e) => {
-                report_mount_argument_refusal(rest, &e, &terminal::write_line);
-                usage()
+                report_mount_argument_refusal(rest, &e, &|diagnostic| {
+                    usage(diagnostic, "gran mount --help");
+                });
+                ExitCode::from(2)
             }
         },
         Some("umount") => match parse_umount(rest) {
             Ok(mountpoint) => cmd_umount(&mountpoint, &mut mount_log),
-            Err(e) => {
-                terminal::write_line(format_args!("gran umount: {e}"));
-                usage()
-            }
+            Err(e) => usage(format_args!("gran umount: {e}"), "gran umount --help"),
         },
-        _ => usage(),
+        _ => command::invalid_top_level(args.first()),
     }
 }
 
-/// `gran cat`'s help, HOISTED OUT of [`usage`] so a row can read it.
-///
-/// **The honest-guarantee rule binds this text.** It says
-/// it in as many words: neither the CLI's help nor its output
-/// may claim signature verification on the no-key path — and
-/// no mode may claim FRESHNESS, since the seq comes from
-/// the untrusted store's `max_seq`. The runtime warning in
-/// [`reader_verifier`] is checked against exactly that list of forbidden
-/// words because its sink is a parameter; an inline `eprintln!` literal
-/// is unreachable from any assertion, which is how a claim gets added
-/// here and stays. So the literal moves out and the same loop runs over
-/// it.
-const CAT_HELP: &str = "\x20      gran cat <volume> <path> --endpoint <url> --pin sha256/... \
-     [--root-key ed25519:<64 hex>] [--seq N] [--cache-dir <path>]\n\
-     \x20        WITH --root-key: the content, the structure AND the root \
-     SIGNATURE are checked.\n\
-     \x20        WITHOUT it: content and structure only — the bytes are what \
-     SOME writer\n\
-     \x20        published, not a writer you trust. Neither mode says the head \
-     is the\n\
-     \x20        newest one: the seq comes from the store being read.\n\
-     \x20        --seq N reads exactly seq N instead of the head — the manual \
-     way out of\n\
-     \x20        a volume whose head one planted root has made unreadable. It \
-     never\n\
-     \x20        engages by itself: without it, a head that will not resolve \
-     stays an\n\
-     \x20        error rather than becoming a quiet read of an older tree.\n\
-     \x20        --cache-dir <path> caches fetched objects and roots on disk, \
-     reused\n\
-     \x20        across runs. It is bound to ONE trust configuration — the \
-     endpoint, the\n\
-     \x20        pin set, and whether --root-key was given — and naming a \
-     different one\n\
-     \x20        against the same directory is refused rather than silently \
-     mixed. When\n\
-     \x20        the transport is unreachable and this cache already holds a \
-     resolvable\n\
-     \x20        head, a --root-key reader is served the cached tree instead of \
-     failing:\n\
-     \x20        every object is re-hashed on read, the served head is \
-     possibly stale,\n\
-     \x20        and the read is always announced on stderr. A reader with no \
-     --root-key\n\
-     \x20        never degrades this way — with no key to check a cached root \
-     against,\n\
-     \x20        it reports the transport failure instead.";
-
-/// `gran verify`'s help, HOISTED OUT the same way [`CAT_HELP`] is.
-/// States the two root-type/mode splits and, in the operator's own
-/// terms, the one thing that most needs saying: this verb REPORTS and
-/// REPAIRS NOTHING, in either mode. A cache's corrupt object is
-/// refetchable and could in principle be reclaimed, but reclaiming it
-/// means naming it by a path rebuilt after the walk, which is exactly
-/// the operation this crate cannot yet perform safely — so the help
-/// says what verify does, not what a later version will.
-const VERIFY_HELP: &str = "\x20      gran verify <store-or-cache-root>\n\
-     \x20        Root-type detection: a store marker selects STORE mode, a cache \
-     marker\n\
-     \x20        selects CACHE mode; both present, neither, or either one \
-     unreadable\n\
-     \x20        is cannot-open (exit 2).\n\
-     \x20        VERIFY REPORTS WHAT IS WRONG AND REPAIRS NOTHING. It never \
-     deletes,\n\
-     \x20        rewrites or reclaims anything under the root, in either mode. A \
-     corrupt\n\
-     \x20        object is reported and LEFT ON DISK; a cache reclaims one on its \
-     own\n\
-     \x20        next read of it, or you can remove the cache directory outright.\n\
-     \x20        STORE mode re-hashes every object and reports corrupt, foreign \
-     and\n\
-     \x20        oversized files.\n\
-     \x20        CACHE mode does the same and, when the writer lock is free AND \
-     the\n\
-     \x20        snapshot/journal pair is trustworthy, additionally COMPARES the \
-     index:\n\
-     \x20        dropped (indexed, file gone), adopted (on disk, unindexed) and \
-     size-\n\
-     \x20        mismatch. If the lock is held by another process, or the index \
-     itself\n\
-     \x20        cannot be read, that comparison is skipped — the unreadable index \
-     file\n\
-     \x20        is reported as a finding of its own, never as a clean run. Verify \
-     never\n\
-     \x20        blocks waiting for the lock.\n\
-     \x20        One finding per line on stdout: \
-     <kind>\\t<encoded-path>\\t<expected>\\t<actual>.\n\
-     \x20        Diagnostics on stderr. Exit 0 clean / 1 findings / 2 \
-     cannot-open.";
-
-/// The whole usage message, BUILT rather than printed, so a row can
-/// assert that what [`CAT_HELP`] says is what an operator is shown — a
-/// const that is never printed is the "exists and is never called"
-/// shape wearing different clothes.
-fn usage_text() -> String {
-    format!(
-        "usage: gran [--log-format text|json] [--log-file <path>] [--log-filter <directives>] [--log-paths redacted|full] \
-         [--log-config <path>] <command> ...\n\
-         \x20        The logging options come first. The same settings are read from \
-         GRANARY_LOG_FORMAT,\n\
-         \x20        GRANARY_LOG_FILE, GRANARY_LOG_FILTER and GRANARY_LOG_CONFIG; a flag \
-         beats the\n\
-         \x20        environment, which beats the configuration file. A value that is not \
-         understood\n\
-         \x20        is refused.\n\
-         \x20      gran thresh <file>\n\
-         \x20      gran harvest <source-dir> <store-dir>\n\
-         \x20      gran publish <store-dir> <source-dir> <volume> \
-         --endpoint <url> [--key-seed <file>] \
-         [--pin sha256/... | --direct-s3 --bucket <name>] \
-         [--cache-dir <path>] [--publish-mode auto|authority|legacy-server]\n\
-         \x20        [--client-cert FILE --client-key FILE] [--credential-context NAME]\n\
-         \x20        [--publisher-key ed25519:<64 lowercase hex>] [--json]\n\
-         \x20        [--new | --recover ID | --abandon ID --acknowledge-may-land]\n\
-         \x20        --key-seed is required except for local abandonment.\n\
-         {CAT_HELP}\n\
-         {recover_help}\n\
-         \x20      gran overlay discard --help | gran overlay reconcile --help\n\
-         {VERIFY_HELP}\n\
-         {MOUNT_HELP}\n\
-         \x20      gran umount <mountpoint>\n\
-         \x20        Detach a granary mount from a DIFFERENT process than the one \
-         serving\n\
-         \x20        it: closes nothing itself, detaches the kernel mount, then \
-         verifies\n\
-         \x20        it is actually gone. Linux only.\n\
-         \x20      gran support-bundle <mountpoint> --output <file>\n\
-         \x20      gran support-bundle --output <file> --offline \
-         --cache-dir <dir|none> --overlay-dir <dir|none> \
-         --store-dir <dir|none> --mountpoint <dir|unknown>",
-        recover_help = recover::HELP,
-    )
+/// The answer for arguments early dispatch could not take because their
+/// logging options did not split, after a set-ID run stripped those options
+/// unread: an information request is refused with the logging problem, and
+/// so are `overlay` and `support-bundle`, which are answered before logging
+/// starts and otherwise would be routed as unknown commands. Anything else
+/// runs on. Without a refusal there is nothing to answer here: options that
+/// split leave every such request, `overlay` and `support-bundle` to
+/// [`early_command`].
+fn after_stripped_logging(args: &[OsString], logging_refusal: Option<&str>) -> Option<ExitCode> {
+    let refusal = logging_refusal?;
+    let early_verb = matches!(
+        args.first().and_then(|first| first.to_str()),
+        Some("overlay" | "support-bundle")
+    );
+    (early_verb || command::request(args).is_some()).then(|| logging::refuse_value(&refusal))
 }
 
-fn usage() -> ExitCode {
-    terminal::write_line(format_args!("{}", usage_text()));
+fn early_command(args: &[OsString]) -> Option<ExitCode> {
+    let (flags, args) = logging::Flags::split(args.iter().cloned()).ok()?;
+    // Offline overlay refusals use fixed redacted JSON on stderr, so the
+    // logging options that would reroute stderr are refused by name, before
+    // any help request is answered.
+    if args.first().is_some_and(|command| command == "overlay") && flags.has_log_options() {
+        return Some(usage(
+            format_args!("gran overlay: logging options are not accepted"),
+            "gran overlay --help",
+        ));
+    }
+    // An information request (help, version, completion) is answered here,
+    // before logging starts, so its explicit logging values are checked first,
+    // as a normal run checks them: a refused value is never silently ignored.
+    // Anything else runs as on main: an ordinary verb checks them when logging
+    // starts (a set-ID run ignores them there), and the offline support bundle
+    // has never read them.
+    if let Some(request) = command::request(&args) {
+        if let Err(exit) = logging::check_values(&flags) {
+            return Some(exit);
+        }
+        // A set-ID run ignores the invoker's color choice, as logging does.
+        let color = if process_credentials().set_id_tainted {
+            terminal::Color::Never
+        } else {
+            flags.color()
+        };
+        return Some(command::answer(request, color));
+    }
+    let [command, operands @ ..] = args.as_slice() else {
+        return None;
+    };
+    if command == "support-bundle" {
+        return Some(match support_bundle::parse(operands) {
+            Ok(args) => support_bundle::invoke(&args),
+            Err(error) => usage(
+                format_args!("gran: support bundle: {error}"),
+                "gran support-bundle --help",
+            ),
+        });
+    }
+    if command == "overlay" {
+        return Some(overlay_discard::invoke(operands));
+    }
+    None
+}
+
+fn usage(diagnostic: std::fmt::Arguments<'_>, help: &str) -> ExitCode {
+    // An argument or path quoted in the diagnostic may carry a newline or a
+    // terminal escape: escaped, so a usage error stays one line.
+    let diagnostic = terminal::one_line(&diagnostic.to_string());
+    terminal::write_line(format_args!("{diagnostic}; run '{help}' for usage."));
     ExitCode::from(2)
 }
 
@@ -801,7 +759,7 @@ const DEFAULT_CACHE_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// re-read from the `.pub` sidecar `load_or_create_key` just wrote). One
 /// cache dir shared between an integrity-only `cat` and a `publish` is
 /// therefore `CacheError::Incompatible` by construction, which is
-/// correct and stated in [`CAT_HELP`].
+/// correct and stated in the `cat` help.
 fn cache_origin(endpoint: &str, pins: &[SpkiPin], root_key: Option<&[u8; 32]>) -> CacheOrigin {
     CacheOrigin {
         endpoint_url: endpoint.to_owned(),
@@ -1708,8 +1666,8 @@ fn cmd_mount_gran_with_support(
             cmd_mount(&margs, log)
         }
         Err(e) => {
-            terminal::write_line(format_args!("mount.gran: {e}"));
-            usage()
+            let detail = e.strip_prefix("mount.gran: ").unwrap_or(&e);
+            usage(format_args!("mount.gran: {detail}"), "gran mount --help")
         }
     }
 }

@@ -5,6 +5,37 @@
 
 use super::*;
 
+/// A complete reconcile invocation: every required option once.
+fn complete_flags() -> Vec<OsString> {
+    let pin = granary_net::config::render_tls_pin(&[1; 32]);
+    let scope = "11".repeat(32);
+    let writer = "22".repeat(16);
+    let incarnation = "33".repeat(32);
+    let public = format!("ed25519:{}", "44".repeat(32));
+    [
+        "--store-dir",
+        "/store",
+        "--scope",
+        &scope,
+        "--volume",
+        "vol",
+        "--writer",
+        &writer,
+        "--journal-incarnation",
+        &incarnation,
+        "--endpoint",
+        "https://authority.example",
+        "--pin",
+        &pin,
+        "--credential-context",
+        "writer",
+        "--publisher-key",
+        &public,
+    ]
+    .map(OsString::from)
+    .to_vec()
+}
+
 #[test]
 fn exact_selection_and_authority_options() {
     let pin = granary_net::config::render_tls_pin(&[1; 32]);
@@ -33,11 +64,11 @@ fn exact_selection_and_authority_options() {
         &public,
     ]
     .map(OsString::from);
-    assert!(parse(&flags, &|_| None).is_some());
+    assert!(parse(&flags, &|_| None).is_ok());
     for index in (0..flags.len()).step_by(2) {
         let mut missing = flags.to_vec();
         missing.drain(index..index + 2);
-        assert!(parse(&missing, &|_| None).is_none(), "{index}");
+        assert!(parse(&missing, &|_| None).is_err(), "{index}");
     }
     for extra in [
         vec!["--plan"],
@@ -52,7 +83,7 @@ fn exact_selection_and_authority_options() {
     ] {
         let mut bad = flags.to_vec();
         bad.extend(extra.into_iter().map(OsString::from));
-        assert!(parse(&bad, &|_| None).is_none());
+        assert!(parse(&bad, &|_| None).is_err(), "{bad:?}");
     }
 }
 
@@ -137,4 +168,56 @@ fn reconcile_output_failures_refuse_for_durability() {
         );
         assert_eq!((out.bytes.as_slice(), out.flushes), (bytes, flushes));
     }
+}
+
+/// An option reconcile does not know is reported as unknown, never as one
+/// that needs a value, wherever it appears.
+#[test]
+fn an_unknown_option_is_unknown_before_any_value() {
+    for flags in [
+        &["--typo"][..],
+        &["--typo", "value"],
+        &["--store-dir", "/s", "--typo"],
+    ] {
+        let flags = flags.iter().map(OsString::from).collect::<Vec<_>>();
+        let problem = parse(&flags, &|_| None).map(drop).unwrap_err().to_string();
+        assert_eq!(problem, "unknown option --typo", "{flags:?}");
+    }
+}
+
+/// A client certificate without its key, or the reverse, names both
+/// options rather than a generic inconsistency, and echoes no value.
+#[test]
+fn an_incomplete_client_credential_pair_names_both_options() {
+    let base = complete_flags();
+    for half in [
+        ["--client-cert", "/secret-cert"],
+        ["--client-key", "/secret-key"],
+    ] {
+        let flags = base
+            .iter()
+            .cloned()
+            .chain(half.iter().map(OsString::from))
+            .collect::<Vec<_>>();
+        let problem = parse(&flags, &|_| None).map(drop).unwrap_err().to_string();
+        assert_eq!(
+            problem, "--client-cert and --client-key must be given together",
+            "{half:?}"
+        );
+        assert!(!problem.contains("secret"), "{problem}");
+    }
+}
+
+/// A reconcile without `--publisher-key` names the missing option (Sol
+/// round 8), not an unreadable key.
+#[test]
+fn a_missing_publisher_key_is_named_as_missing() {
+    let mut flags = complete_flags();
+    let at = flags
+        .iter()
+        .position(|flag| flag == "--publisher-key")
+        .expect("the complete invocation names --publisher-key");
+    flags.drain(at..at + 2);
+    let problem = parse(&flags, &|_| None).map(drop).unwrap_err().to_string();
+    assert_eq!(problem, "missing --publisher-key");
 }

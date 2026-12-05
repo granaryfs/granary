@@ -1,0 +1,559 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::{IsTerminal as _, Write as _};
+use std::process::ExitCode;
+
+use crate::{
+    attach::MOUNT_HELP,
+    overlay_discard, recover,
+    terminal::{self, Color},
+};
+
+mod completion;
+
+use completion::Value::{self, Choices, Path, Switch, Word};
+
+struct Command {
+    name: &'static str,
+    help: &'static str,
+    summary: &'static str,
+    options: &'static [(&'static str, Value)],
+    positionals: &'static [Value],
+    children: Option<&'static [Self]>,
+}
+
+impl Command {
+    const fn new(
+        name: &'static str,
+        help: &'static str,
+        summary: &'static str,
+        options: &'static [(&'static str, Value)],
+        positionals: &'static [Value],
+    ) -> Self {
+        Self {
+            name,
+            help,
+            summary,
+            options,
+            positionals,
+            children: None,
+        }
+    }
+}
+
+const DESCRIPTION: &str = "Granary distributes versioned filesystem trees.";
+const SYNOPSIS: &str = "gran [options] <command>";
+
+const PUBLISH_HELP: &str = "\x20      gran publish <store-dir> <source-dir> <volume> \
+         --endpoint <url> [--key-seed <file>] \
+         [--pin sha256/... | --direct-s3 --bucket <name>] \
+         [--cache-dir <path>] [--publish-mode auto|authority|legacy-server]\n\
+         \x20        [--client-cert FILE --client-key FILE] [--credential-context NAME]\n\
+         \x20        [--publisher-key ed25519:<64 lowercase hex>] [--json]\n\
+         \x20        [--new | --recover ID | --abandon ID --acknowledge-may-land]\n\
+         \x20        --key-seed is required except for local abandonment.";
+const UMOUNT_HELP: &str = "\x20      gran umount <mountpoint>\n\
+         \x20        Detach a granary mount from a DIFFERENT process than the one \
+         serving\n\
+         \x20        it: closes nothing itself, detaches the kernel mount, then \
+         verifies\n\
+         \x20        it is actually gone. Linux only.";
+const SUPPORT_HELP: &str = "\x20      gran support-bundle <mountpoint> --output <file>\n\
+         \x20      gran support-bundle --output <file> --offline \
+         --cache-dir <dir|none> --overlay-dir <dir|none> \
+         --store-dir <dir|none> --mountpoint <dir|unknown>";
+
+const CAT_OPTIONS: &[(&str, Value)] = &[
+    ("--endpoint", Word),
+    ("--pin", Word),
+    ("--root-key", Word),
+    ("--seq", Word),
+    ("--cache-dir", Path),
+    ("--wire-snapshot", Path),
+    ("--wire-run-id", Word),
+    ("--wire-role", Word),
+];
+
+const COMMANDS: &[Command] = &[
+    Command::new(
+        "thresh",
+        "       gran thresh <file>",
+        "Print chunk identifiers and sizes for a file",
+        &[],
+        &[Path],
+    ),
+    Command::new(
+        "harvest",
+        "       gran harvest <source-dir> <store-dir>",
+        "Write a local source tree to an object store",
+        &[],
+        &[Path, Path],
+    ),
+    Command::new(
+        "publish",
+        PUBLISH_HELP,
+        "Publish a version of a tree",
+        &[
+            (
+                "--publish-mode",
+                Choices(&["auto", "authority", "legacy-server"]),
+            ),
+            ("--endpoint", Word),
+            ("--pin", Word),
+            ("--bucket", Word),
+            ("--direct-s3", Switch),
+            ("--key-seed", Path),
+            ("--cache-dir", Path),
+            ("--client-cert", Path),
+            ("--client-key", Path),
+            ("--credential-context", Word),
+            ("--publisher-key", Word),
+            ("--new", Switch),
+            ("--recover", Word),
+            ("--abandon", Word),
+            ("--acknowledge-may-land", Switch),
+            ("--json", Switch),
+            ("--wire-snapshot", Path),
+            ("--wire-run-id", Word),
+            ("--wire-role", Word),
+        ],
+        &[Path, Path, Word],
+    ),
+    Command::new(
+        "cat",
+        CAT_HELP,
+        "Read a file from a published version",
+        CAT_OPTIONS,
+        &[Word, Word],
+    ),
+    Command::new(
+        "recover",
+        recover::HELP,
+        "Recover a writable journal after disk loss",
+        &[
+            ("--writer", Word),
+            ("--key-seed", Path),
+            ("--endpoint", Word),
+            ("--pin", Word),
+            ("--construction-workspace-mib", Word),
+            ("--overlay-cap-bytes", Word),
+            ("--acknowledge-takeover", Word),
+            ("--acknowledge-resend", Word),
+            ("--client-cert", Path),
+            ("--client-key", Path),
+            ("--credential-context", Word),
+            ("--publisher-key", Word),
+        ],
+        &[Path, Word],
+    ),
+    Command {
+        children: Some(OVERLAY_COMMANDS),
+        ..Command::new(
+            "overlay",
+            "gran overlay <command>\n\
+             \n\
+             \x20  discard    Plan or perform an overlay discard\n\
+             \x20  reconcile  Reconcile a retained publication\n\
+             \n\
+             Run 'gran overlay discard --help' or 'gran overlay reconcile --help'.",
+            "Inspect, discard, or reconcile local overlays",
+            &[],
+            &[],
+        )
+    },
+    Command::new(
+        "verify",
+        VERIFY_HELP,
+        "Check the integrity of a store or cache",
+        &[],
+        &[Path],
+    ),
+    Command::new(
+        "mount",
+        MOUNT_HELP,
+        "Mount a volume on Linux",
+        &[
+            ("--endpoint", Word),
+            ("--pin", Word),
+            ("--root-key", Word),
+            ("--manifest-root", Word),
+            ("--trust-server", Switch),
+            ("--cache-dir", Path),
+            ("--foreground", Switch),
+            ("--seq", Word),
+            ("--uid", Word),
+            ("--gid", Word),
+            ("--allow-other", Switch),
+            ("--support-bundle", Switch),
+            ("--reset-floor", Switch),
+            ("--force", Switch),
+            ("--metrics-listen", Word),
+            ("--metrics-token-file", Path),
+            ("--metrics-tls-cert", Path),
+            ("--metrics-tls-key", Path),
+            ("--writable", Switch),
+            ("--commit-on-sync", Switch),
+            ("--view", Choices(&["strict"])),
+            ("--contention-rate", Word),
+            ("--construction-workspace-mib", Word),
+            ("--overlay-cap-bytes", Word),
+            ("--shutdown-bound", Word),
+            ("--key-seed", Path),
+            ("--store-dir", Path),
+            ("--client-cert", Path),
+            ("--client-key", Path),
+            ("--credential-context", Word),
+            ("--wire-snapshot", Path),
+            ("--wire-run-id", Word),
+            ("--wire-role", Word),
+        ],
+        &[Word, Path],
+    ),
+    Command::new(
+        "umount",
+        UMOUNT_HELP,
+        "Detach a mounted volume",
+        &[],
+        &[Path],
+    ),
+    Command::new(
+        "support-bundle",
+        SUPPORT_HELP,
+        "Collect a redacted support archive",
+        &[
+            ("--output", Path),
+            ("--offline", Switch),
+            ("--cache-dir", Path),
+            ("--overlay-dir", Path),
+            ("--store-dir", Path),
+            ("--mountpoint", Path),
+        ],
+        &[Path],
+    ),
+    Command::new(
+        "completion",
+        "       gran completion bash|zsh|fish",
+        "Print a shell completion script",
+        &[],
+        &[Choices(completion::SHELLS)],
+    ),
+];
+
+const OVERLAY_COMMANDS: &[Command] = &[
+    Command::new(
+        "discard",
+        overlay_discard::HELP,
+        "Plan or perform an overlay discard",
+        &[
+            ("--plan", Switch),
+            ("--store-dir", Path),
+            ("--scope", Word),
+            ("--volume", Word),
+            ("--writer", Word),
+            ("--journal-incarnation", Word),
+            ("--acknowledge-unsynced-loss", Switch),
+            ("--acknowledge-may-land", Switch),
+        ],
+        &[],
+    ),
+    Command::new(
+        "reconcile",
+        overlay_discard::RECONCILE_HELP,
+        "Reconcile a retained publication",
+        &[
+            ("--store-dir", Path),
+            ("--scope", Word),
+            ("--volume", Word),
+            ("--writer", Word),
+            ("--journal-incarnation", Word),
+            ("--endpoint", Word),
+            ("--pin", Word),
+            ("--client-cert", Path),
+            ("--client-key", Path),
+            ("--credential-context", Word),
+            ("--publisher-key", Word),
+        ],
+        &[],
+    ),
+];
+
+pub(super) fn invalid_top_level(arg: Option<&OsString>) -> ExitCode {
+    let detail = match arg {
+        None => "a command is required",
+        Some(arg) if arg == "help" => "unknown help topic",
+        Some(arg) if is_help(arg) || is_version(arg) => "unexpected arguments",
+        Some(arg) if arg.as_encoded_bytes().starts_with(b"-") => "unknown option",
+        Some(_) => "unknown command",
+    };
+    super::usage(format_args!("gran: {detail}"), "gran --help")
+}
+
+/// Recognize only complete information requests. Arguments to ordinary
+/// invocations still go to their verb, including a help-like option value.
+/// What an information request asks for; see [`request`].
+pub(super) enum Request<'a> {
+    Version,
+    RootHelp,
+    CommandHelp(String),
+    Completion(&'a [OsString]),
+}
+
+/// Recognize an information request (version, help in every spelling,
+/// completion) without answering it, so a caller can check what must be
+/// checked first. Anything else is `None` and runs as an ordinary command,
+/// including a trailing `--help` that is not a help form (an option's value).
+pub(super) fn request(args: &[OsString]) -> Option<Request<'_>> {
+    Some(match args {
+        [version] if is_version(version) => Request::Version,
+        [help] if help == "help" || is_help(help) => Request::RootHelp,
+        [alias, help] if alias == "help" && is_help(help) => Request::RootHelp,
+        [alias, path @ ..] if alias == "help" => Request::CommandHelp(help_for(path)?),
+        [command, operands @ ..] if command == "completion" => {
+            if matches!(operands, [help] if is_help(help)) {
+                Request::CommandHelp(find_command(COMMANDS, command)?.help.trim_start().into())
+            } else {
+                Request::Completion(operands)
+            }
+        }
+        [path @ .., help] if is_help(help) => Request::CommandHelp(help_for(path)?),
+        _ => return None,
+    })
+}
+
+/// Answer a recognized [`request`].
+pub(super) fn answer(request: Request<'_>, color: Color) -> ExitCode {
+    let style = |terminal| HelpStyle(color.enabled(terminal));
+    match request {
+        Request::Version => write_information(|_| concat!("gran ", env!("CARGO_PKG_VERSION"))),
+        Request::RootHelp => write_information(|terminal| root_help(style(terminal))),
+        Request::CommandHelp(help) => {
+            write_information(|terminal| style(terminal).command_help(help))
+        }
+        Request::Completion(operands) => completion::invoke(operands),
+    }
+}
+
+fn is_help(arg: &OsString) -> bool {
+    arg == "--help" || arg == "-h"
+}
+
+fn is_version(arg: &OsString) -> bool {
+    arg == "--version" || arg == "-V" || arg == "version"
+}
+
+#[derive(Clone, Copy)]
+struct HelpStyle(bool);
+
+impl HelpStyle {
+    fn heading(self, text: &str) -> String {
+        self.paint("1;32", text)
+    }
+
+    fn accent(self, text: &str) -> String {
+        self.paint("1;36", text)
+    }
+
+    fn paint(self, sgr: &str, text: &str) -> String {
+        if self.0 {
+            format!("\x1b[{sgr}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn command_help(self, help: String) -> String {
+        if !self.0 {
+            return help;
+        }
+        help.split('\n')
+            .map(|line| {
+                if line.trim_start().starts_with("gran ") {
+                    self.accent(line)
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn root_help(style: HelpStyle) -> String {
+    const OPTIONS: &[(&str, &str)] = &[
+        ("-h, --help", "Show help"),
+        ("-V, --version", "Print the version"),
+        ("--quiet", "Hide routine progress in terminal text logs"),
+        (
+            "--color <mode>",
+            "Style help and terminal logs (auto, always, never)",
+        ),
+        ("--log-format <format>", "Select text or JSON logs"),
+        ("--log-file <path>", "Write logs to a file"),
+        ("--log-filter <directives>", "Select logging directives"),
+        ("--log-paths <policy>", "Choose redacted or full paths"),
+        (
+            "--log-config <path>",
+            "Read logging configuration from a file",
+        ),
+    ];
+    let mut message = format!(
+        "{DESCRIPTION}\n\n{}\n  {} [arguments]\n\n{}\n",
+        style.heading("Usage"),
+        style.accent(SYNOPSIS),
+        style.heading("Commands"),
+    );
+    for command in COMMANDS {
+        let _ = writeln!(
+            message,
+            "  {} {}",
+            style.accent(&format!("{:<16}", command.name)),
+            command.summary
+        );
+    }
+    let _ = writeln!(message, "\n{}", style.heading("Options"));
+    for (option, description) in OPTIONS {
+        let _ = writeln!(
+            message,
+            "  {} {description}",
+            style.accent(&format!("{option:<25}"))
+        );
+    }
+    message.push_str("\nOptions come before the command. Use --color never or --color=never.\nAuto color honors NO_COLOR and TERM=dumb. Logging flags override the\nGRANARY_LOG_* environment and config file.");
+    let _ = write!(
+        message,
+        "\n\n{}\n  {}\n  {}\n\nRun '{}' for command details.",
+        style.heading("Examples"),
+        style.accent("gran thresh README.md"),
+        style.accent("gran help mount"),
+        style.accent("gran help <command>"),
+    );
+    message
+}
+
+pub(super) fn help_for(path: &[OsString]) -> Option<String> {
+    let mut commands = COMMANDS;
+    for (index, name) in path.iter().enumerate() {
+        let command = find_command(commands, name)?;
+        if index + 1 == path.len() {
+            return Some(command.help.trim_start().into());
+        }
+        commands = command.children?;
+    }
+    None
+}
+
+fn find_command<'a>(commands: &'a [Command], name: &OsString) -> Option<&'a Command> {
+    commands.iter().find(|command| name == command.name)
+}
+
+fn write_information<T: AsRef<str>>(render: impl FnOnce(bool) -> T) -> ExitCode {
+    let mut stdout = std::io::stdout().lock();
+    let rendered = render(stdout.is_terminal());
+    let message = rendered.as_ref();
+    if message.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    match writeln!(stdout, "{message}").and_then(|()| stdout.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        // A reader that stopped early (`gran --help | head -1`) is not a
+        // failure: help and version are best effort, as overlay help was.
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            terminal::write_line(format_args!("gran: cannot write stdout: {error}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `gran cat`'s help, HOISTED OUT of [`crate::usage`] so a row can read it.
+///
+/// **The honest-guarantee rule binds this text.** It says
+/// it in as many words: neither the CLI's help nor its output
+/// may claim signature verification on the no-key path — and
+/// no mode may claim FRESHNESS, since the seq comes from
+/// the untrusted store's `max_seq`. The runtime warning in
+/// [`crate::reader_verifier`] is checked against exactly that list of forbidden
+/// words because its sink is a parameter; an inline `eprintln!` literal
+/// is unreachable from any assertion, which is how a claim gets added
+/// here and stays. So the literal moves out and the same loop runs over
+/// it.
+pub(super) const CAT_HELP: &str = "\x20      gran cat <volume> <path> --endpoint <url> --pin sha256/... \
+     [--root-key ed25519:<64 hex>] [--seq N] [--cache-dir <path>]\n\
+     \x20        WITH --root-key: the content, the structure AND the root \
+     SIGNATURE are checked.\n\
+     \x20        WITHOUT it: content and structure only — the bytes are what \
+     SOME writer\n\
+     \x20        published, not a writer you trust. Neither mode says the head \
+     is the\n\
+     \x20        newest one: the seq comes from the store being read.\n\
+     \x20        --seq N reads exactly seq N instead of the head — the manual \
+     way out of\n\
+     \x20        a volume whose head one planted root has made unreadable. It \
+     never\n\
+     \x20        engages by itself: without it, a head that will not resolve \
+     stays an\n\
+     \x20        error rather than becoming a quiet read of an older tree.\n\
+     \x20        --cache-dir <path> caches fetched objects and roots on disk, \
+     reused\n\
+     \x20        across runs. It is bound to ONE trust configuration — the \
+     endpoint, the\n\
+     \x20        pin set, and whether --root-key was given — and naming a \
+     different one\n\
+     \x20        against the same directory is refused rather than silently \
+     mixed. When\n\
+     \x20        the transport is unreachable and this cache already holds a \
+     resolvable\n\
+     \x20        head, a --root-key reader is served the cached tree instead of \
+     failing:\n\
+     \x20        every object is re-hashed on read, the served head is \
+     possibly stale,\n\
+     \x20        and the read is always announced on stderr. A reader with no \
+     --root-key\n\
+     \x20        never degrades this way — with no key to check a cached root \
+     against,\n\
+     \x20        it reports the transport failure instead.";
+
+/// `gran verify`'s help, HOISTED OUT the same way [`CAT_HELP`] is.
+/// States the two root-type/mode splits and, in the operator's own
+/// terms, the one thing that most needs saying: this verb REPORTS and
+/// REPAIRS NOTHING, in either mode. A cache's corrupt object is
+/// refetchable and could in principle be reclaimed, but reclaiming it
+/// means naming it by a path rebuilt after the walk, which is exactly
+/// the operation this crate cannot yet perform safely — so the help
+/// says what verify does, not what a later version will.
+const VERIFY_HELP: &str = "\x20      gran verify <store-or-cache-root>\n\
+     \x20        Root-type detection: a store marker selects STORE mode, a cache \
+     marker\n\
+     \x20        selects CACHE mode; both present, neither, or either one \
+     unreadable\n\
+     \x20        is cannot-open (exit 2).\n\
+     \x20        VERIFY REPORTS WHAT IS WRONG AND REPAIRS NOTHING. It never \
+     deletes,\n\
+     \x20        rewrites or reclaims anything under the root, in either mode. A \
+     corrupt\n\
+     \x20        object is reported and LEFT ON DISK; a cache reclaims one on its \
+     own\n\
+     \x20        next read of it, or you can remove the cache directory outright.\n\
+     \x20        STORE mode re-hashes every object and reports corrupt, foreign \
+     and\n\
+     \x20        oversized files.\n\
+     \x20        CACHE mode does the same and, when the writer lock is free AND \
+     the\n\
+     \x20        snapshot/journal pair is trustworthy, additionally COMPARES the \
+     index:\n\
+     \x20        dropped (indexed, file gone), adopted (on disk, unindexed) and \
+     size-\n\
+     \x20        mismatch. If the lock is held by another process, or the index \
+     itself\n\
+     \x20        cannot be read, that comparison is skipped — the unreadable index \
+     file\n\
+     \x20        is reported as a finding of its own, never as a clean run. Verify \
+     never\n\
+     \x20        blocks waiting for the lock.\n\
+     \x20        One finding per line on stdout: \
+     <kind>\\t<encoded-path>\\t<expected>\\t<actual>.\n\
+     \x20        Diagnostics on stderr. Exit 0 clean / 1 findings / 2 \
+     cannot-open.";

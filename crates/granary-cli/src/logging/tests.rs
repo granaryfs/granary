@@ -35,6 +35,50 @@ fn no_file(_path: &Path) -> Result<String, String> {
     Err("no configuration file expected".to_owned())
 }
 
+#[test]
+fn attached_log_values_keep_native_bytes_and_later_equals() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let raw = OsStr::from_bytes(b"gran=raw-\xff");
+    let attached = OsStr::from_bytes(b"--log-file=gran=raw-\xff");
+    let (separate, _) = Flags::split([os("--log-file"), raw.to_owned()]).unwrap();
+    let (joined, rest) = Flags::split([attached.to_owned(), os("thresh"), os("f")]).unwrap();
+    assert_eq!(joined.file, separate.file);
+    assert_eq!(rest, args(&["thresh", "f"]));
+
+    let (joined, rest) = Flags::split(args(&[
+        "--log-format=json",
+        "--log-paths=full",
+        "--log-config=synthetic=config",
+        "--log-filter=granary_client=info",
+        "thresh",
+    ]))
+    .unwrap();
+    assert_eq!(rest, args(&["thresh"]));
+    assert_eq!(joined.format, Some(os("json")));
+    assert_eq!(joined.paths, Some(os("full")));
+    assert_eq!(joined.filter, Some(os("granary_client=info")));
+    let (separate, _) = Flags::split(args(&["--log-config", "synthetic=config"])).unwrap();
+    let (attached, _) = Flags::split(args(&["--log-config=synthetic=config"])).unwrap();
+    for flags in [separate, attached] {
+        let reader = |path: &Path| {
+            assert_eq!(path, Path::new("synthetic=config"));
+            Ok("format = json\n".to_owned())
+        };
+        assert_eq!(
+            resolve(&flags, &no_env, &reader).unwrap().format,
+            LogFormat::Json
+        );
+        assert!(resolve(&flags, &no_env, &|_| Ok("format = invalid\n".to_owned())).is_err());
+    }
+
+    let (flags, rest) =
+        Flags::split(args(&["--log-file", "--color=never", "thresh", "f"])).unwrap();
+    assert_eq!(flags.file, Some(os("--color=never")));
+    assert!(flags.color.is_none());
+    assert_eq!(rest, args(&["thresh", "f"]));
+}
+
 fn euid() -> u32 {
     process_credentials().euid
 }
@@ -165,6 +209,8 @@ fn assert_debug_class(value: &impl std::fmt::Debug, class: &str) {
 #[test]
 fn logging_debug_retains_no_configuration_paths_arguments_or_nested_state() {
     let flags = Flags {
+        quiet: true,
+        color: Some(Color::Always),
         paths: Some(os("sentinel-path-policy")),
         format: Some(os("sentinel-format")),
         file: Some(os("sentinel-directory/sentinel-name")),
@@ -208,6 +254,8 @@ fn logging_debug_retains_no_configuration_paths_arguments_or_nested_state() {
         "nested Debug must not run"
     );
     let prepared = Prepared {
+        quiet: true,
+        color: Color::Always,
         settings,
         file: destination.file,
         filter: EnvFilter::new("sentinel_filter_target=trace"),
@@ -1206,6 +1254,14 @@ fn prepared(credentials: &ProcessCredentials, list: &[&str], rust_log: Option<&s
     .unwrap_or_else(|_| panic!("preparation was refused"))
 }
 
+/// A set-ID run strips a switch given a value (`--quiet=x`) like any other
+/// logging option and goes on, so the verb after it is still the verb.
+#[test]
+fn a_set_id_process_strips_a_switch_given_a_value_and_goes_on() {
+    let tainted = prepared(&credentials(true), &["--quiet=x", "thresh", "f"], None);
+    assert_eq!(tainted.args, args(&["thresh", "f"]));
+}
+
 #[test]
 fn a_set_id_process_ignores_the_logging_environment_and_rust_log() {
     // Control: an ordinary process takes both.
@@ -1233,6 +1289,30 @@ fn a_set_id_process_drops_the_logging_flags_unread_and_dispatches_the_verb() {
     assert_eq!(tainted.args, args(&["thresh", "f"]));
     assert_eq!(tainted.settings.format, LogFormat::Text);
     assert!(tainted.settings.file.is_none() && tainted.file.is_none());
+    for list in [
+        &[
+            "--color=always",
+            "--log-config=/missing",
+            "--log-file=/missing",
+            "--log-unknown=secret",
+            "thresh",
+            "f",
+        ][..],
+        &["--log-file", "--color=never", "thresh", "f"],
+    ] {
+        let tainted = prepared(&credentials(true), list, None);
+        assert_eq!(tainted.args, args(&["thresh", "f"]));
+        assert!(matches!(tainted.color, Color::Never));
+        assert!(tainted.file.is_none());
+    }
+    for list in [&["--bogus=x", "thresh", "f"][..], &["--=x", "thresh", "f"]] {
+        assert_eq!(prepared(&credentials(true), list, None).args, args(list));
+    }
+    assert!(
+        prepared(&credentials(true), &["--log-file"], None)
+            .args
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1489,6 +1569,22 @@ fn set_id_path_policy_is_unread_and_mount_helper_uses_the_normal_environment_rou
     )
     .unwrap();
     assert_eq!(mounted.settings.paths, LogPaths::Full);
+    for list in [
+        &["volume", "/mnt", "-o", "arbitrary=value"][..],
+        &["--log-paths=full", "/mnt"],
+    ] {
+        let mounted = prepare_with(
+            &credentials(false),
+            true,
+            args(list),
+            crate::env_filter_from,
+            Err(std::env::VarError::NotPresent),
+            &no_env,
+        )
+        .unwrap();
+        assert_eq!(mounted.args, args(list));
+        assert_eq!(mounted.settings.paths, LogPaths::Redacted);
+    }
 }
 
 #[test]
@@ -1664,30 +1760,17 @@ fn worker_notice_seeded_sweep_checks_log_file_class_and_independent_bundle() {
 }
 
 #[test]
-fn equals_spellings_of_every_logging_option_get_the_same_unknown_option_refusal() {
-    for option in [
-        "--log-format=json",
-        "--log-file=synthetic-name",
-        "--log-filter=info",
-        "--log-config=synthetic-name",
-        "--log-paths=full",
-        "--log-paths=redacted",
-        "--log-pathsfull",
-    ] {
-        let refused = Flags::split(args(&[option, "thresh"])).expect_err("equals spelling");
-        assert!(
-            refused
-                == format!(
-                    "{option}: not a logging option; the options are {}",
-                    FLAGS.join(", ")
-                ),
-            "wrong refusal for the equals spelling"
+fn unknown_logging_options_are_refused_without_echoing_attached_values() {
+    for option in ["--log-pathsfull", "--log-pathsfull=private-value"] {
+        let refused = Flags::split(args(&[option, "thresh"])).expect_err("unknown logging name");
+        assert_eq!(
+            refused,
+            format!(
+                "--log-pathsfull: not a logging option; the options are {}",
+                FLAGS.join(", ")
+            )
         );
     }
-    assert!(
-        Flags::split(args(&["--log-paths", "full", "thresh"])).is_ok(),
-        "the separate-word spelling stays accepted"
-    );
 }
 
 #[test]
@@ -1813,4 +1896,86 @@ fn bundle_filter_source_keeps_configured_filter_over_rust_log() {
         cases += 1;
     }
     assert_eq!(cases, 3, "configured-source controls must execute");
+}
+
+/// The stderr presentation policy (quiet, color) follows the destination: a
+/// log file never receives it, and a failed file write that moves telemetry
+/// to standard error turns it on for every record submitted after that.
+#[test]
+fn stderr_policy_follows_a_failed_log_file_to_standard_error() {
+    use granary_client::{ClientEvent, OverlayRefusal, RecordWriter as _};
+    use std::sync::atomic::Ordering;
+
+    let dir = ScratchDir::new();
+    let stderr = open_gate();
+    let mut destination =
+        Destination::new(stderr.clone(), Some(unwritable_file(&dir)), LogFormat::Text);
+    let on_stderr = destination.on_stderr();
+    assert!(
+        !on_stderr.load(Ordering::Acquire),
+        "a log file starts off stderr"
+    );
+    destination.write_all(b"first\n").unwrap();
+    assert!(
+        on_stderr.load(Ordering::Acquire),
+        "a failed file write moves telemetry to stderr"
+    );
+    assert!(
+        Destination::new(open_gate(), None, LogFormat::Text)
+            .on_stderr()
+            .load(Ordering::Acquire),
+        "without a file telemetry starts on stderr"
+    );
+
+    let record = ClientEvent::overlay_discard_refused(OverlayRefusal::SetId)
+        .project()
+        .0;
+    for fell_back in [false, true] {
+        let gate = open_gate();
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(fell_back));
+        let (sink, mut worker) = sink_to(Destination::new(gate.clone(), None, LogFormat::Text));
+        let telemetry = sink.terminal_telemetry(true, true, flag);
+        telemetry.write_event(&record, tracing::Level::INFO, true);
+        telemetry.write_event(&record, tracing::Level::WARN, false);
+        worker.close();
+        assert!(worker.drained(), "worker completion premise failed");
+        let plain = String::from_utf8(record.as_bytes().to_vec()).unwrap();
+        let written = gate.text();
+        if fell_back {
+            assert!(
+                written.starts_with("\x1b[33m") && written.matches(plain.trim_end()).count() == 1,
+                "on stderr: routine progress dropped, the rest colored: {written:?}"
+            );
+        } else {
+            assert_eq!(
+                written,
+                format!("{plain}{plain}"),
+                "bound for a file: neither quiet nor color applies"
+            );
+        }
+    }
+}
+
+/// A set-ID run still has explicit logging values checked before help is
+/// answered, but the configuration file it names is never opened.
+#[test]
+fn a_set_id_help_check_refuses_a_bad_value_without_reading_the_configuration() {
+    let flags = |list: &[&str]| {
+        Flags::split(args(list))
+            .unwrap_or_else(|e| panic!("split {list:?}: {e}"))
+            .0
+    };
+    let bogus = flags(&["--log-format=bogus", "support-bundle", "--help"]);
+    assert!(check_values_as(&credentials(true), &bogus).is_err());
+    assert!(check_values_as(&credentials(false), &bogus).is_err());
+    // A configuration path that does not exist is refused only where it is
+    // read: an ordinary run opens it, a set-ID run never does.
+    let config = flags(&["--log-config=/nonexistent-granary/log.toml", "--help"]);
+    assert!(check_values_as(&credentials(true), &config).is_ok());
+    assert!(check_values_as(&credentials(false), &config).is_err());
+    // An empty configuration path needs no file access to refuse, so a
+    // set-ID run refuses it too.
+    let empty = flags(&["--log-config=", "--help"]);
+    assert!(check_values_as(&credentials(true), &empty).is_err());
+    assert!(check_values_as(&credentials(false), &empty).is_err());
 }

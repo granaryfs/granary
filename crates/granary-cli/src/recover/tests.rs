@@ -830,7 +830,10 @@ fn recovery_pin_environment_is_a_fallback_and_missing_fields_refuse() {
         malformed.drain(index..index + 2);
         assert_eq!(parse(&malformed, &|_| None).err().unwrap(), refusal);
     }
-    assert!(crate::usage_text().contains(HELP));
+    assert_eq!(
+        crate::command::help_for(&[OsString::from("recover")]).as_deref(),
+        Some(HELP.trim_start())
+    );
 }
 
 #[test]

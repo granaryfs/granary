@@ -12,6 +12,66 @@ use std::time::Duration;
 /// without letting a stalled destination hold process termination indefinitely.
 const WRITE_BOUND: Duration = Duration::from_millis(500);
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Color {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl Color {
+    pub(crate) const VALUES: &[&str] = &["auto", "always", "never"];
+
+    pub(crate) fn parse(value: &std::ffi::OsStr) -> Result<Self, String> {
+        match value.to_str() {
+            Some("auto") => Ok(Self::Auto),
+            Some("always") => Ok(Self::Always),
+            Some("never") => Ok(Self::Never),
+            _ => Err("--color: expected auto, always, or never".into()),
+        }
+    }
+
+    pub(crate) fn enabled(self, terminal: bool) -> bool {
+        self.enabled_with(terminal, |name| std::env::var_os(name))
+    }
+
+    /// `auto` colors a terminal unless a nonempty `NO_COLOR` or `TERM=dumb`
+    /// is set; `always` and `never` ignore both.
+    fn enabled_with(
+        self,
+        terminal: bool,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => {
+                terminal
+                    && env("NO_COLOR").is_none_or(|value| value.is_empty())
+                    && env("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
+            }
+        }
+    }
+}
+
+/// `text` with every control character (newline, carriage return, escape,
+/// next line U+0085, and the rest) and the Unicode line and paragraph
+/// separators (U+2028, U+2029) written as their Rust escapes, so it prints
+/// as one line for terminals and for Unicode-aware line splitting alike, and
+/// cannot drive the terminal. Printable text, non-ASCII included, is kept.
+pub(crate) fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 /// Write a terminal diagnostic to stderr, including its trailing newline.
 pub(crate) fn write_line(message: fmt::Arguments<'_>) {
     write_line_to(std::io::stderr(), message, WRITE_BOUND);

@@ -73,13 +73,9 @@
 #    their scratch dir at $HOME and one calls mkfifo, so the nonroot lane
 #    needs a real HOME on a non-virtiofs filesystem (a container-local dir),
 #    chmod 700 (validate_seed_ancestor refuses a group-writable HOME too).
-#  - `gran` has no `--version` flag (a hand-rolled arg parser, no clap): it
-#    prints its usage banner and exits 2 for ANY unrecognized invocation,
-#    --version included. `mount`'s ELF/loader acceptance check therefore
-#    accepts "exit 2 with the usage banner present" as proof the binary
-#    RAN, rather than requiring exit 0 -- a genuine loader failure (wrong
-#    ISA, a missing shared library) would print no such banner at all. See
-#    the `mount` subcommand.
+#  - `mount` verifies that the container-built executable runs in the bare
+#    VM. The probe accepts a successful `gran --version` line and the exit-2
+#    usage banner produced by earlier versions.
 #
 # SHELL DISCIPLINE, binding: every gate captures `rc=$?` on its own line,
 # never through a pipe (`cmd | tail || true` binds `||` to the pipeline's
@@ -1856,6 +1852,33 @@ vm_mountinfo() {
   podman machine ssh -- 'cat /proc/self/mountinfo'
 }
 
+# The bare-VM execution proof's acceptance: exit 0 with stdout exactly one
+# line `gran <version>`, a strict SemVer 2.0.0 version (no leading zeros in a
+# numeric identifier, prerelease included; build metadata allowed) and
+# nothing else, or the exit-2 usage banner older gran binaries print, at the
+# start of a stderr line. stderr may also carry the ssh transport's own
+# lines, so the version is read from stdout alone, from its file. Arguments:
+# exit status, stdout file, stderr file.
+gran_version_accepted() {
+  local num='(0|[1-9][0-9]*)'
+  local pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+  local build='[0-9A-Za-z-]+'
+  local version="^gran $num\.$num\.$num(-$pre(\.$pre)*)?(\+$build(\.$build)*)?$"
+  local line
+  if [ "$1" -eq 0 ]; then
+    # The first line must match, and that line plus its newline must equal
+    # stdout byte for byte (`cmp`): a NUL, a missing newline or anything
+    # after the line makes them differ.
+    IFS= read -r line <"$2" || return 1
+    # In a subshell with nocasematch off: an inherited `shopt -s nocasematch`
+    # (exported BASHOPTS) would make the match case-insensitive.
+    (shopt -u nocasematch; [[ $line =~ $version ]]) &&
+      printf '%s\n' "$line" | cmp -s - "$2"
+  else
+    [ "$1" -eq 2 ] && grep -q '^usage: gran ' "$3"
+  fi
+}
+
 vm_run_gran_version() {
   local target="$1"
   assert_safe_for_remote_shell "target dir" "$target"
@@ -2736,20 +2759,15 @@ cmd_mount() {
   echo "linux-container: mount -- running the container-built gran as the unprivileged core user (ELF/loader acceptance proof)"
   version_log="$CLEANUP_DIR/gran-version.log"
   set +e
-  vm_run_gran_version "$target" >"$version_log" 2>&1
+  vm_run_gran_version "$target" >"$version_log" 2>"$version_log.err"
   version_rc=$?
   set -e
-  # gran has no --version flag (see the script header) -- it prints its own
-  # usage banner and exits 2 for any unrecognized invocation. The proof this
-  # step exists for is that the ELF LOADS AND RUNS on Fedora CoreOS, not
-  # that it recognizes this flag: a genuine loader failure (wrong ISA, a
-  # missing shared library) would print no such banner at all, so the
-  # banner's presence -- not the exit code -- is the acceptance proof.
-  if ! grep -q 'usage: gran' "$version_log"; then
-    cat "$version_log" >&2
-    die "mount: refused -- 'gran --version' produced no output resembling gran's own usage banner (rc=$version_rc). The ELF/loader acceptance proof failed: the Debian-built binary may not run on Fedora CoreOS."
+  # A version or legacy usage response proves the binary loaded on the VM.
+  if ! gran_version_accepted "$version_rc" "$version_log" "$version_log.err"; then
+    cat "$version_log" "$version_log.err" >&2
+    die "mount: refused -- 'gran --version' produced neither a version line nor gran's legacy usage banner (rc=$version_rc). The ELF/loader acceptance proof failed: the Debian-built binary may not run on Fedora CoreOS."
   fi
-  echo "linux-container: gran executed on the bare VM (rc=$version_rc, usage banner present) -- ELF/loader acceptance proof OK"
+  echo "linux-container: gran executed on the bare VM (rc=$version_rc) -- ELF/loader acceptance proof OK"
 
   set +e
   extract="$(vm_mktemp_dir "linux-container-mount-extract")"
@@ -3723,9 +3741,66 @@ cmd_self_test() {
   printf 'not an ELF -- a plain text file standing in for a broken build\n' >"$s12b_target/debug/gran"
   chmod 644 "$s12b_target/debug/gran"
   expect_refusal S12-gran-exec "the REAL cmd_mount with a debug/gran that CANNOT EXECUTE (no +x bit)" \
-    "mount: refused -- 'gran --version' produced no output resembling gran's own usage banner" \
+    "mount: refused -- 'gran --version' produced neither a version line nor gran's legacy usage banner" \
     selftest_mount_with_target "$s12b_target"
   rm -rf "$s12b_target"
+
+  # ---- S12-gran-version: the version acceptance itself, on fixture output.
+  # A version line is accepted only alone on stdout, byte for byte, with exit
+  # 0 and without leading zeros (a NUL or a missing newline is refused); the
+  # legacy banner only with exit 2 at a stderr line start.
+  local gv_dir gv_case gv_rc gv_out gv_err gv_want gv_got
+  gv_dir="$(mktemp -d "${TMPDIR:-/tmp}/linux-container-selftest-gv.XXXXXX")"
+  for gv_case in \
+    'accept|0|gran 0.0.1|' \
+    'accept|0|gran 1.20.3-rc.1+b.5|ssh: warning on stderr' \
+    'accept|2||usage: gran [--log-format text or json] <command>' \
+    'accept|0|gran 1.2.3-alpha.0.x-y+001.sha|' \
+    'refuse|0|gran 01.2.3+--|' \
+    'refuse|0|gran 1.2.3-01|' \
+    'refuse|0|gran 1.2.3-rc..1|' \
+    'refuse|0|gran 0.0.1\n|' \
+    'refuse|0|gran 0.0.1\nmore|' \
+    'refuse|0|gran 0.0.1\0|' \
+    'refuse|0|raw:gran 0.0.1\0|' \
+    'refuse|0|raw:gran 0.0.1|' \
+    'refuse|0||gran 0.0.1' \
+    'refuse|2||wrapper: check usage: gran for details' \
+    'refuse|1||usage: gran x'; do
+    IFS='|' read -r gv_want gv_rc gv_out gv_err <<<"$gv_case"
+    # A raw: case prints its text with no newline after it.
+    case $gv_out in
+      raw:*) printf '%b' "${gv_out#raw:}" ;;
+      ?*) printf '%b\n' "$gv_out" ;;
+    esac >"$gv_dir/out"
+    if [ -n "$gv_err" ]; then printf '%s\n' "$gv_err"; fi >"$gv_dir/err"
+    if gran_version_accepted "$gv_rc" "$gv_dir/out" "$gv_dir/err"; then
+      gv_got=accept
+    else
+      gv_got=refuse
+    fi
+    if [ "$gv_got" = "$gv_want" ]; then
+      record_case "S12-gran-version" "OK" "$gv_want rc=$gv_rc out=[$gv_out] err=[$gv_err]"
+    else
+      echo "[S12-gran-version] wanted $gv_want, got $gv_got: rc=$gv_rc out=[$gv_out] err=[$gv_err]"
+      record_case "S12-gran-version" "FAILED" "$gv_want rc=$gv_rc out=[$gv_out] err=[$gv_err]"
+      SELFTEST_FAIL=1
+    fi
+  done
+  # An inherited nocasematch must not make the lowercase prefix match.
+  printf 'GRAN 1.2.3\n' >"$gv_dir/out"
+  : >"$gv_dir/err"
+  shopt -s nocasematch
+  if gran_version_accepted 0 "$gv_dir/out" "$gv_dir/err"; then gv_got=accept; else gv_got=refuse; fi
+  shopt -u nocasematch
+  if [ "$gv_got" = refuse ]; then
+    record_case "S12-gran-version" "OK" "refuse rc=0 out=[GRAN 1.2.3] under nocasematch"
+  else
+    echo "[S12-gran-version] wanted refuse, got accept: GRAN 1.2.3 under nocasematch"
+    record_case "S12-gran-version" "FAILED" "refuse rc=0 out=[GRAN 1.2.3] under nocasematch"
+    SELFTEST_FAIL=1
+  fi
+  rm -rf "$gv_dir"
 
   # ---- S13 -- the REAL cmd_test end to end, unpoisoned -------------
   # Also doubles as an overall smoke test of both production lanes, and is

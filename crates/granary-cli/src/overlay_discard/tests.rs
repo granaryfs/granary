@@ -14,10 +14,10 @@ fn plan_and_discard_require_distinct_exact_flags() {
         .to_vec();
     args.push("11".repeat(32).into());
     args.extend(["--volume", "vol"].map(OsString::from));
-    assert!(parse(&args).is_none());
+    assert!(parse(&args).is_err());
     let mut plan = args.clone();
     plan.push("--plan".into());
-    assert!(parse(&plan).is_some_and(|args| args.selection.is_none()));
+    assert!(parse(&plan).is_ok_and(|args| args.selection.is_none()));
     args.extend(
         [
             "--writer",
@@ -28,11 +28,11 @@ fn plan_and_discard_require_distinct_exact_flags() {
         ]
         .map(OsString::from),
     );
-    assert!(parse(&args).is_none());
+    assert!(parse(&args).is_err());
     args.push("--acknowledge-may-land".into());
-    assert!(parse(&args).is_some_and(|args| args.selection.is_some()));
+    assert!(parse(&args).is_ok_and(|args| args.selection.is_some()));
     args.push("--plan".into());
-    assert!(parse(&args).is_none());
+    assert!(parse(&args).is_err());
 }
 
 #[test]
@@ -87,4 +87,77 @@ fn discard_plan_refusal_probe() {
         .as_bytes()
     );
     println!("{PROBE_COMPLETED}");
+}
+
+/// A refused discard names its problem, never a value the caller typed.
+#[test]
+fn discard_refusals_name_the_problem_without_values() {
+    let words = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+    let scope = "11".repeat(32);
+    let problem = |args: &[&str]| parse(&words(args)).map(drop).unwrap_err().to_string();
+    assert_eq!(
+        problem(&["discard", "--plan"]),
+        "missing --store-dir, --scope, --volume"
+    );
+    assert_eq!(
+        problem(&[
+            "discard",
+            "--store-dir",
+            "/secret/a",
+            "--store-dir",
+            "/secret/b"
+        ]),
+        "--store-dir given more than once"
+    );
+    assert_eq!(
+        problem(&["discard", "--store-dir"]),
+        "--store-dir needs a value"
+    );
+    assert_eq!(
+        problem(&["discard", "--frobnicate"]),
+        "unknown option --frobnicate"
+    );
+    let operand = problem(&["discard", "/secret/path"]);
+    assert_eq!(operand, "unexpected argument");
+    assert_eq!(
+        problem(&[
+            "discard",
+            "--plan",
+            "--store-dir",
+            "/s",
+            "--scope",
+            "zz",
+            "--volume",
+            "v"
+        ]),
+        "invalid value for --scope"
+    );
+    assert_eq!(
+        problem(&[
+            "discard",
+            "--plan",
+            "--store-dir",
+            "/s",
+            "--scope",
+            &scope,
+            "--volume",
+            "v",
+            "--writer",
+            &"22".repeat(16)
+        ]),
+        "--writer not accepted with --plan"
+    );
+    assert_eq!(
+        problem(&[
+            "discard",
+            "--store-dir",
+            "/s",
+            "--scope",
+            &scope,
+            "--volume",
+            "v"
+        ]),
+        "missing --writer, --journal-incarnation, --acknowledge-unsynced-loss, --acknowledge-may-land"
+    );
+    assert!(!operand.contains("secret"), "{operand}");
 }
