@@ -300,7 +300,8 @@ EVENT_CANARY_SHA256 = "c77d50ed791d5866d5467df41f79ed1da57f48553ce74cd7c405eb7da
 EVENT_CANARY_DEPENDENCIES = {
     "scripts/run-ready-pr-event-canary.py": "10211dd7fdf193a5c2bd4951bb2bb127033c72e7825f0038cf8eb77339dd87be",
     "scripts/run-ready-pr-canary.py": "606f54be3d9ca866afa68c31f4d41eb77da178043448f7accb2e996120dd0c07",
-    "scripts/check-ready-pr-metadata.py": "f6019af534939a94075c1397fe4c571623d1dd1a5ef79da146ee5678bbb8d8a9",
+    "scripts/check-ready-pr-metadata.py": "a6e2190e14c58c449a24a0692f481826a2478c7ca62145dd6e7926c6d6293e48",
+    "scripts/check-pr-message.py": "42b53fa92c0633f6874972d5a935e71e066dfdfd8115e22a35a182223b73ed32",
     "scripts/ready-pr-metadata-requirements.txt": "66589ddea2313b020e74f9a23dea13b4781dbd186454d5d844103bb909291452",
 }
 

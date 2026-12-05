@@ -488,7 +488,8 @@ class EventCanaryTests(unittest.TestCase):
         raw = workflow.read_bytes()
         self.assertEqual(set(guard.EVENT_CANARY_DEPENDENCIES), {
             "scripts/run-ready-pr-event-canary.py", "scripts/run-ready-pr-canary.py",
-            "scripts/check-ready-pr-metadata.py", "scripts/ready-pr-metadata-requirements.txt"})
+            "scripts/check-ready-pr-metadata.py", "scripts/check-pr-message.py",
+            "scripts/ready-pr-metadata-requirements.txt"})
         self.assertEqual(hashlib.sha256(raw).hexdigest(), guard.EVENT_CANARY_SHA256)
         self.assertEqual(guard.check_workflow(workflow.name, raw.decode(), public=True, path=workflow), (1, 0))
         with self.assertRaisesRegex(ValueError, "reviewed bytes"):
