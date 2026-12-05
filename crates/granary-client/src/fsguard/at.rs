@@ -1,0 +1,295 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! Descriptor-relative READS under a held directory descriptor.
+//!
+//! The path-based primitives in the parent refuse a symlink at the FINAL
+//! component only; every intermediate component is resolved again by name
+//! on every call. These take a held directory and ONE leaf name, so a
+//! caller that anchors a root once and descends one component at a time
+//! never resolves a component by name twice: a directory renamed or
+//! replaced after it was opened is not the one read. Every open carries
+//! `O_NOFOLLOW` and `O_CLOEXEC`; a regular-file open also carries
+//! `O_NONBLOCK`, so a FIFO fails promptly instead of blocking.
+//!
+//! Errors keep the parent's shapes and wording: an absent leaf is
+//! `NotFound`, a symlink fails `ELOOP`, and a leaf that opens but is not a
+//! regular file is `InvalidData` naming `display`, the path the caller
+//! shows the operator.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
+
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag, openat};
+use nix::sys::stat::{Mode, fstatat};
+
+mod stream;
+
+const NOFOLLOW: OFlag = OFlag::O_NOFOLLOW.union(OFlag::O_CLOEXEC).union(LARGEFILE);
+
+/// 32-bit glibc's `openat` is the narrow-offset ABI: without
+/// `O_LARGEFILE` a file larger than 2 GiB fails to open with `EOVERFLOW`.
+/// nix 0.31.3 calls `libc::openat` with the flags as given, where the
+/// `std::fs::File::open` this replaced calls `open64`, so the flag is
+/// added here. Every other target has 64-bit offsets already.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "32"))]
+const LARGEFILE: OFlag = OFlag::O_LARGEFILE;
+#[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "32")))]
+const LARGEFILE: OFlag = OFlag::empty();
+
+/// How a directory that is only TRAVERSED is opened: for search, so the
+/// open needs search permission on it and never read permission, as a
+/// path-based lookup through it needed. Linux has `O_PATH`, Apple
+/// platforms `O_SEARCH`; elsewhere (FreeBSD, illumos and other unix
+/// targets, none of which CI builds) a plain read-only open is the
+/// fallback, so there a root or `index/` with search but no read
+/// permission is refused where the path-based walk read it. A directory
+/// that is LISTED is opened with [`directory`].
+///
+/// Search access is checked when the directory is opened and held by the
+/// descriptor from then on: on macOS a later `chmod` that revokes search
+/// permission does not stop lookups through an `O_SEARCH` descriptor, where
+/// a path-based lookup would then fail with `EACCES`. That is by design:
+/// the anchored directory is the one judged, as it was when anchored.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SEARCH: OFlag = OFlag::O_PATH;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const SEARCH: OFlag = OFlag::O_SEARCH;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+const SEARCH: OFlag = OFlag::O_RDONLY;
+
+/// What a directory entry is, decided without following it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Directory,
+    Regular,
+    Symlink,
+    /// A FIFO, socket, device or anything else that is none of the above.
+    Other,
+}
+
+/// One entry of [`list`]: its name, and its kind or the error that left
+/// the kind undetermined.
+pub(crate) type Listed = (OsString, io::Result<EntryKind>);
+
+/// Open `path` as a directory to anchor descriptor-relative work.
+/// `follow` decides only the FINAL component: `false` refuses a symlink
+/// there (`ELOOP`), `true` resolves it once, as a path-based caller always
+/// has. Either way the result is pinned: later work never resolves `path`
+/// again.
+///
+/// # Errors
+/// Whatever the open reports, including `ENOTDIR` for anything that is
+/// not a directory.
+pub(crate) fn anchor(path: &Path, follow: bool) -> io::Result<File> {
+    let flags = SEARCH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | LARGEFILE;
+    if follow {
+        return Ok(File::from(retrying(|| {
+            nix::fcntl::open(path, flags, Mode::empty())
+        })?));
+    }
+    // A trailing slash makes the kernel resolve a final symlink even under
+    // `O_NOFOLLOW` (`link/` names the link's target), so it is removed
+    // first; `/` itself stays `/`.
+    let bytes = path.as_os_str().as_bytes();
+    let trimmed = match bytes.iter().rposition(|&byte| byte != b'/') {
+        Some(last) => bytes.get(..=last).unwrap_or(bytes),
+        None if bytes.is_empty() => bytes,
+        None => b"/",
+    };
+    // A final `.` or `..` after another component (`link/.`, `link/..`)
+    // is not a symlink, so `O_NOFOLLOW` would not bind and the kernel
+    // would resolve `link` on the way: refused rather than followed.
+    if trimmed.ends_with(b"/.") || trimmed.ends_with(b"/..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a path ending in `/.` or `/..` cannot be anchored without following",
+        ));
+    }
+    let trimmed = Path::new(OsStr::from_bytes(trimmed));
+    Ok(File::from(retrying(|| {
+        nix::fcntl::open(trimmed, flags | OFlag::O_NOFOLLOW, Mode::empty())
+    })?))
+}
+
+/// Open the directory `name` directly under `parent` for search only,
+/// refusing a symlink: for a directory whose files are opened by name but
+/// which is never listed (see [`SEARCH`]).
+///
+/// # Errors
+/// Whatever `openat` reports: `NotFound`, `ELOOP` (or `ENOTDIR` under
+/// `O_PATH`) for a symlink, `ENOTDIR` for anything that is not a
+/// directory.
+pub(crate) fn search_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    Ok(File::from(retrying(|| {
+        openat(
+            parent,
+            name,
+            NOFOLLOW | SEARCH | OFlag::O_DIRECTORY,
+            Mode::empty(),
+        )
+    })?))
+}
+
+/// Open the directory `name` directly under `parent`, refusing a symlink.
+///
+/// # Errors
+/// Whatever `openat` reports: `NotFound`, `ELOOP` for a symlink,
+/// `ENOTDIR` for anything that is not a directory.
+pub(crate) fn directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    Ok(File::from(retrying(|| {
+        openat(
+            parent,
+            name,
+            NOFOLLOW | OFlag::O_RDONLY | OFlag::O_DIRECTORY,
+            Mode::empty(),
+        )
+    })?))
+}
+
+/// Open the regular file `name` directly under `parent` for reading,
+/// with the parent's [`super::open_regular_read`] discipline.
+///
+/// # Errors
+/// Whatever `openat` reports (including `NotFound` and `ELOOP`), or
+/// `InvalidData` naming `display` when the descriptor is not a regular
+/// file.
+pub(crate) fn regular_read(parent: &File, name: &OsStr, display: &Path) -> io::Result<File> {
+    let file = File::from(retrying(|| {
+        openat(
+            parent,
+            name,
+            NOFOLLOW | OFlag::O_RDONLY | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        )
+    })?);
+    super::refuse_non_regular(file, display)
+}
+
+/// The kind of `name` under `parent`, from a non-following `fstatat`.
+///
+/// On 32-bit glibc targets whose libc build keeps 32-bit time and file
+/// offsets (libc 0.2's default there), nix's `fstatat` reaches the narrow
+/// `fstatat`, which fails with `EOVERFLOW` for an inode number or size
+/// that does not fit, where Rust std uses `statx` or `fstatat64`. No such
+/// target is built or tested; the error is reported like any other.
+///
+/// # Errors
+/// Whatever `fstatat` reports, `NotFound` included.
+pub(crate) fn kind(parent: &File, name: &OsStr) -> io::Result<EntryKind> {
+    let stat = retrying(|| fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW))?;
+    Ok(match stat.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => EntryKind::Directory,
+        libc::S_IFREG => EntryKind::Regular,
+        libc::S_IFLNK => EntryKind::Symlink,
+        _ => EntryKind::Other,
+    })
+}
+
+/// Whether `name` directly under `parent` is a symlink, without following
+/// it. An absent `name` is `Ok(false)`: the structural-directory guards
+/// that share this let a missing directory through to the caller's own
+/// handling. Every other `fstatat` failure is the caller's to refuse —
+/// treating one as "not a symlink" would fail open.
+///
+/// # Errors
+/// Whatever `fstatat` reports, except `NotFound`.
+pub(crate) fn is_symlink(parent: &File, name: &OsStr) -> io::Result<bool> {
+    match kind(parent, name) {
+        Ok(found) => Ok(found == EntryKind::Symlink),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Every entry of `directory` except `.` and `..`, with each entry's kind
+/// from the directory stream or, when the stream does not say, from a
+/// non-following [`kind`] relative to the same descriptor. An entry the
+/// stream itself failed to produce is an `Err` in the outer list, so a
+/// caller can report it rather than lose it; the listing ends at that
+/// first failure and reads nothing after it (see [`through_first_error`]).
+///
+/// `directory` must have been opened for reading ([`directory`]). The
+/// listing reads through a close-on-exec duplicate of it (see
+/// [`stream`]): the duplicate shares the held descriptor's position, so
+/// each listing rewinds it to the start first, and two listings of the
+/// same descriptor must not run at once. Verify lists each directory it
+/// opens once, from one thread.
+///
+/// # Errors
+/// The duplicate failed, or `fdopendir` refused it.
+pub(crate) fn list(directory: &File) -> io::Result<Vec<io::Result<Listed>>> {
+    let mut listed = Vec::new();
+    for entry in through_first_error(stream::open(directory)?) {
+        match entry {
+            Err(error) => listed.push(Err(error)),
+            Ok(stream::Entry { name, kind: found }) => {
+                let found = match found {
+                    Some(found) => Ok(found),
+                    None => kind(directory, &name),
+                };
+                listed.push(Ok((name, found)));
+            }
+        }
+    }
+    Ok(listed)
+}
+
+/// Yield `entries` up to and including the first `Err`, then stop
+/// without asking the source for another item.
+///
+/// The directory reader already ends at its first failure, as
+/// `std::fs::ReadDir` does; this makes the rule the listing's own, so a
+/// reader that retried after a failure (nix's does) could neither loop on
+/// a persistent one (`EIO`, `ESTALE`) nor block on a hung filesystem after
+/// it. The failure itself is still yielded for the caller to report.
+fn through_first_error<T, E, I: IntoIterator<Item = Result<T, E>>>(
+    entries: I,
+) -> ThroughFirstError<I::IntoIter> {
+    ThroughFirstError {
+        entries: entries.into_iter(),
+        failed: false,
+    }
+}
+
+/// [`through_first_error`]'s iterator.
+struct ThroughFirstError<I> {
+    entries: I,
+    failed: bool,
+}
+
+impl<T, E, I: Iterator<Item = Result<T, E>>> Iterator for ThroughFirstError<I> {
+    type Item = Result<T, E>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        let entry = self.entries.next()?;
+        self.failed = entry.is_err();
+        Some(entry)
+    }
+}
+
+/// Make `call` again while it fails with `EINTR`, as std's own opens do
+/// (`cvt_r`): an interrupted open or stat is not a refusal.
+fn retrying<T>(mut call: impl FnMut() -> nix::Result<T>) -> nix::Result<T> {
+    loop {
+        match call() {
+            Err(Errno::EINTR) => {}
+            done => return done,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

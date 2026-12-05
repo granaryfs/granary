@@ -28,21 +28,21 @@
 //! `O_NOFOLLOW|O_DIRECTORY`, act relative to the pinned directory), so
 //! that no intermediate component is ever re-resolved by name.
 //!
-//! **The residual that remains, stated because it is the same shape
-//! one level up.** Every open here carries `O_NOFOLLOW`, and that
-//! binds the FINAL component only. An attacker who swaps
-//! `objects/<fanout>` for a symlink after this walk has enumerated it
-//! redirects everything that follows — and the sink is larger than a
-//! single file. `fs::read_dir` on the reconstructed fanout path FOLLOWS
-//! the swapped component, so the redirected listing yields one
-//! `foreign` line per entry: the complete NAME LIST of an
-//! operator-readable directory anywhere on the filesystem, and the
-//! attacker gets 256 independent shots at the window (one per fanout)
-//! in a walk that takes seconds. The impact is DISCLOSURE — directory
-//! listings, paths and digests on stdout — and never a write, because
-//! there are no writes. Closing it needs the same descriptor-relative
-//! reader that repair needs, which is why the two are one register row
-//! and not two.
+//! **The READ path is now that shape.** A run anchors its root ONCE
+//! ([`VerifyRoot`]) and makes every read relative to a held directory
+//! descriptor, one component at a time, never following a symlink: the
+//! markers, the cache's `lock`, `index/` and its two files, `objects/`,
+//! each fanout (opened from the held `objects/` descriptor and listed
+//! through its own) and each object (opened from its held fanout). So
+//! the two path-resolution residuals this header used to record are
+//! closed for reads. A root renamed away after anchoring is still the
+//! one verified and one renamed INTO its path is never read; and an
+//! `objects/<fanout>` swapped for a symlink after the listing fails
+//! `ELOOP` at its open and is reported as an unreadable fanout, so the
+//! walk can no longer list an operator-readable directory elsewhere and
+//! print its names as `foreign`. What stays path-based is the ROOT's
+//! own anchoring: `gran verify <path>` resolves `<path>` once, a final
+//! symlink included, as it always has.
 //!
 //! The HARD-LINK case is tracked separately and is only PARTLY closed.
 //! A leaf with more than one link is refused outright (see
@@ -55,14 +55,15 @@
 //! definition, and mode, uid, birthtime and inode describe present
 //! state rather than creation history. Closing it needs trusted
 //! creation-time provenance or prevention, not another `fstat`
-//! predicate. Register row, owner: the descriptor-relative *at migration.
+//! predicate. Register row: trusted creation-time provenance for objects.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use granary_core::hash::{DIGEST_LEN, GrainId, HashAlgorithm};
@@ -166,7 +167,7 @@ fn encode_finding_line(f: &Finding) -> String {
 #[derive(Debug)]
 enum ScanOutcome {
     /// Name/fanout/regular-file violation, OR a validated name (64-hex,
-    /// correct fanout, regular per `DirEntry::file_type`) that failed
+    /// correct fanout, regular per the listing's kind) that failed
     /// to open/stat/read for a reason other than `NotFound`. `claimed`
     /// carries the id in the second case (the name IS a real,
     /// determinable grain id — just transiently unreadable) and is
@@ -188,8 +189,8 @@ enum ScanOutcome {
     /// unseen this run; a cross-referencing caller must not conclude
     /// `dropped` for indexed ids under this prefix on that evidence.
     FanoutUnreadable { dir_hex: String },
-    /// A `DirEntry` at the TOP level of `objects/` (the fanout listing
-    /// itself) came back an `Err` from the `read_dir` iterator — before
+    /// An entry at the TOP level of `objects/` (the fanout listing
+    /// itself) came back an `Err` from the directory stream — before
     /// even a name could be read, so there is no `dir_hex` to scope the
     /// doubt to the way [`Self::FanoutUnreadable`] does. Any fanout
     /// could be the one this entry would have named; a
@@ -197,7 +198,7 @@ enum ScanOutcome {
     /// indexed id this run on that evidence.
     TopLevelUnreadable,
     /// Opened; its size (via the OPEN DESCRIPTOR's own metadata, never
-    /// the enumeration-time `DirEntry`'s, so the size checked and the
+    /// the listing's, so the size checked and the
     /// bytes hashed always come from the same open) exceeds
     /// [`META_MAX_BYTES`].
     Oversized { claimed: GrainId, actual_size: u64 },
@@ -217,27 +218,29 @@ struct ScanEntry {
 
 /// Fail-closed guard for the walk's OWN structural-directory safety,
 /// independent of whatever the root's open-time check already
-/// confirmed: `read_dir` follows a symlinked INTERMEDIATE path
-/// component regardless of any `O_NOFOLLOW` a later file open under it
-/// might carry (`O_NOFOLLOW` guards only the LAST component), so a
-/// caller that relied solely on an earlier, one-time check would still
-/// be exposed to a link swapped in afterward, or to any future call
-/// site that reaches this function without running that check at all —
-/// a guard that only ever runs once, elsewhere, is not a guard.
-/// Exhaustive on the `lstat` result and FAIL CLOSED on the unexpected
-/// arm: `is_ok_and` would treat a transient lstat error (`EIO`,
-/// `EACCES`) as "not a symlink" and fall through to a `read_dir` a
-/// genuinely-planted link could then be walked straight through.
-fn refuse_symlinked_objects_dir(root: &Path) -> Result<(), String> {
-    let path = root.join("objects");
-    match fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_symlink() => Err(format!(
+/// confirmed, so that a symlinked `objects/` is refused with its own
+/// diagnostic rather than reaching the walk at all — a guard that only
+/// ever runs once, elsewhere, is not a guard. The walk's own
+/// non-following open of `objects/` is the backstop for a link swapped
+/// in after this check. Exhaustive on the `fstatat` result and FAIL
+/// CLOSED on the unexpected arm: `is_ok_and` would treat a transient
+/// error (`EIO`, `EACCES`) as "not a symlink".
+fn refuse_symlinked_objects_dir(root: &VerifyRoot) -> Result<(), String> {
+    refuse_symlinked_at(root, OsStr::new("objects"))
+}
+
+/// [`refuse_symlinked_objects_dir`]'s check of one `name` directly under
+/// the anchored root: a non-following `fstatat` relative to the held
+/// descriptor, never a path resolved again.
+fn refuse_symlinked_at(root: &VerifyRoot, name: &OsStr) -> Result<(), String> {
+    let path = root.display.join(name);
+    match fsguard::at::is_symlink(&root.dir, name) {
+        Ok(true) => Err(format!(
             "{} is a symlink; gran verify refuses to walk through a symlinked structural \
              directory",
             path.display()
         )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(false) => Ok(()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
@@ -261,83 +264,84 @@ fn refuse_symlinked_objects_dir(root: &Path) -> Result<(), String> {
               would scatter the exhaustive outcome list this function's \
               own doc promises across helpers"
 )]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "both read_dir calls walk this verify pass's own subject tree — the top-level one \
-              is reached only after refuse_symlinked_objects_dir already refused a symlinked \
-              objects/, and the fanout-level one is over dir_path, which this same loop just \
-              classified via file_type() (not a followed stat) as dir_file_type.is_dir() — a \
-              read-only enumeration, this module never writes"
-)]
-fn scan_objects(root: &Path, err: &mut impl Write) -> Result<Vec<ScanEntry>, String> {
+fn scan_objects(root: &VerifyRoot, err: &mut impl Write) -> Result<Vec<ScanEntry>, String> {
     refuse_symlinked_objects_dir(root)?;
-    let objects_dir = root.join("objects");
+    let objects_display = root.display.join("objects");
     let mut out = Vec::new();
-    let top = match fs::read_dir(&objects_dir) {
-        Ok(top) => top,
+    // Opened relative to the anchored root and WITHOUT following a
+    // symlink: one swapped in after the refusal above fails `ELOOP`
+    // here and is the same refusal.
+    let objects = match fsguard::at::directory(&root.dir, OsStr::new("objects")) {
+        Ok(objects) => objects,
         // Absent objects/: a legitimately empty store/cache, nothing to
         // scan.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
         // Anything else (a regular file where a directory belongs,
-        // EACCES, ...) is a REFUSAL, never a silent empty result: verify
-        // must not report a tree clean that it could not even read.
-        Err(e) => return Err(format!("{}: {e}", objects_dir.display())),
+        // EACCES, a symlink, ...) is a REFUSAL, never a silent empty
+        // result: verify must not report a tree clean that it could not
+        // even read.
+        Err(e) => return Err(format!("{}: {e}", objects_display.display())),
     };
+    let top =
+        fsguard::at::list(&objects).map_err(|e| format!("{}: {e}", objects_display.display()))?;
+    #[cfg(test)]
+    after_top_level_listing();
     for dir_entry in top {
-        let Ok(dir_entry) = dir_entry else {
-            // The `read_dir` iterator itself failed to produce this
-            // entry (a transient I/O error reading the directory
-            // stream) — no name was ever read, so there is no `dir_hex`
-            // to record. Reported, never silently skipped: silence here
-            // is exactly what let `find_dropped()` conclude `dropped`
-            // for an indexed id whose fanout this entry might have
-            // named.
+        let Ok((dir_name, dir_kind)) = dir_entry else {
+            // The directory stream itself failed to produce this entry
+            // (a transient I/O error reading it) — no name was ever
+            // read, so there is no `dir_hex` to record. Reported, never
+            // silently skipped: silence here is exactly what let
+            // `find_dropped()` conclude `dropped` for an indexed id
+            // whose fanout this entry might have named.
             out.push(ScanEntry {
                 rel_path: b"objects/?".to_vec(),
                 outcome: ScanOutcome::TopLevelUnreadable,
             });
             continue;
         };
-        let dir_name = dir_entry.file_name();
         let dir_hex = dir_name.to_str().filter(|s| is_lower_hex(s, 2));
-        let Ok(dir_file_type) = dir_entry.file_type() else {
-            let mut rel = b"objects/".to_vec();
-            rel.extend_from_slice(dir_name.as_bytes());
+        let mut dir_rel = b"objects/".to_vec();
+        dir_rel.extend_from_slice(dir_name.as_bytes());
+        let Ok(dir_kind) = dir_kind else {
             out.push(ScanEntry {
-                rel_path: rel,
+                rel_path: dir_rel,
                 outcome: unknown_type_top_level_outcome(dir_hex),
             });
             continue;
         };
-        let Some(dir_hex) = dir_hex.filter(|_| dir_file_type.is_dir()) else {
-            let mut rel = b"objects/".to_vec();
-            rel.extend_from_slice(dir_name.as_bytes());
+        let Some(dir_hex) = dir_hex.filter(|_| dir_kind == fsguard::at::EntryKind::Directory)
+        else {
             out.push(ScanEntry {
-                rel_path: rel,
+                rel_path: dir_rel,
                 outcome: ScanOutcome::Foreign { claimed: None },
             });
             continue;
         };
-        let dir_path = dir_entry.path();
-        let sub = match fs::read_dir(&dir_path) {
-            Ok(sub) => sub,
+        // The fanout is opened relative to the HELD `objects/`
+        // descriptor and without following a symlink, then listed
+        // through that descriptor. A fanout swapped for a symlink after
+        // the listing above fails `ELOOP` here, so the walk never lists
+        // a directory outside the root.
+        let listed = open_and_list_fanout(
+            fsguard::at::directory(&objects, &dir_name),
+            fsguard::at::list,
+        );
+        let (fanout, sub) = match listed {
+            FanoutListing::Listed(fanout, sub) => (fanout, sub),
             // The fanout dir vanished between the top-level listing and
             // this open: a concurrent removal, not a finding — mirrors
             // `classify_object_file()`'s own `NotFound` arm for a single
             // object.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            // Any OTHER error means the fanout dir EXISTS but could not
-            // be enumerated: any object that would live under it may
-            // still be on disk, just unseen this run. Report it (never
-            // silent) but as its own outcome — never `Foreign` with a
-            // derived id and never left to `find_dropped()` to conclude
-            // `dropped` for ids under this prefix, which would report
-            // objects this run never actually looked at.
-            Err(_) => {
-                let mut rel = b"objects/".to_vec();
-                rel.extend_from_slice(dir_hex.as_bytes());
+            FanoutListing::Removed => continue,
+            // Something EXISTS there that could not be enumerated safely
+            // (see `open_and_list_fanout`): its objects may be on disk,
+            // unseen. Reported as its own outcome — never `Foreign` with a
+            // derived id, never left to `find_dropped()` to call them
+            // `dropped`.
+            FanoutListing::Unreadable => {
                 out.push(ScanEntry {
-                    rel_path: rel,
+                    rel_path: dir_rel,
                     outcome: ScanOutcome::FanoutUnreadable {
                         dir_hex: dir_hex.to_owned(),
                     },
@@ -346,20 +350,18 @@ fn scan_objects(root: &Path, err: &mut impl Write) -> Result<Vec<ScanEntry>, Str
             }
         };
         for file_entry in sub {
-            let Ok(file_entry) = file_entry else {
-                // The `read_dir` iterator failed to produce this ONE
-                // entry inside an otherwise-enumerable fanout dir — the
-                // name was never read, so there is no way to know
-                // which id (if any) it would have named. Treated the
-                // same as the whole fanout being unreadable
+            let Ok((file_name, file_kind)) = file_entry else {
+                // The directory stream failed to produce this ONE entry
+                // inside an otherwise-enumerable fanout dir — the name
+                // was never read, so there is no way to know which id
+                // (if any) it would have named. Treated the same as the
+                // whole fanout being unreadable
                 // (`ScanOutcome::FanoutUnreadable`): reported, and the
                 // prefix is marked so `find_dropped()` cannot conclude
                 // `dropped` for an indexed id that might be exactly
                 // this unread entry.
-                let mut rel = b"objects/".to_vec();
-                rel.extend_from_slice(dir_hex.as_bytes());
-                rel.push(b'/');
-                rel.push(b'?');
+                let mut rel = dir_rel.clone();
+                rel.extend_from_slice(b"/?");
                 out.push(ScanEntry {
                     rel_path: rel,
                     outcome: ScanOutcome::FanoutUnreadable {
@@ -368,19 +370,17 @@ fn scan_objects(root: &Path, err: &mut impl Write) -> Result<Vec<ScanEntry>, Str
                 });
                 continue;
             };
-            let file_name = file_entry.file_name();
-            let mut rel = b"objects/".to_vec();
-            rel.extend_from_slice(dir_hex.as_bytes());
+            let mut rel = dir_rel.clone();
             rel.push(b'/');
             rel.extend_from_slice(file_name.as_bytes());
 
             // The NAME is decoded BEFORE the entry's kind is consulted,
-            // and the order matters: a `file_type()` that FAILS must
-            // still be able to say WHICH id it could not classify.
+            // and the order matters: a kind that could not be determined
+            // must still be able to say WHICH id it could not classify.
             // Reported with no id, `find_dropped()` concludes `dropped`
             // for an object that is sitting right there — the same
-            // false-report class the `DirEntry`-iterator arms already
-            // close; `file_type()` failure needs that protection too.
+            // false-report class the stream-error arms already close;
+            // an undetermined kind needs that protection too.
             let claimed = file_name
                 .to_str()
                 .filter(|s| is_lower_hex(s, DIGEST_LEN * 2))
@@ -388,7 +388,7 @@ fn scan_objects(root: &Path, err: &mut impl Write) -> Result<Vec<ScanEntry>, Str
                 .and_then(decode_hex_digest)
                 .map(|digest| GrainId::from_parts(HashAlgorithm::Blake3, digest));
 
-            let Ok(file_type) = file_entry.file_type() else {
+            let Ok(file_kind) = file_kind else {
                 out.push(ScanEntry {
                     rel_path: rel,
                     // `claimed` and not `None`: see above. No helper —
@@ -405,25 +405,26 @@ fn scan_objects(root: &Path, err: &mut impl Write) -> Result<Vec<ScanEntry>, Str
             //
             // **This is ASYMMETRIC with the open-time refusals below,
             // and the asymmetry is the intended answer rather than an
-            // oversight.** A symlink or FIFO that `file_type()` can
-            // SEE at this name means the object is definitively not
-            // there: `foreign` here plus `dropped` from
-            // `find_dropped()` is two true statements about one id, and
-            // an operator needs both (the path is occupied AND the
-            // object is missing). A symlink or FIFO that appears only
-            // between this check and `classify_object_file`'s open is a
-            // different state of knowledge — a regular file with the
-            // right name was there a moment ago — so that path stays
-            // conservative and reports `foreign` alone, never inventing
-            // a `dropped` for an object it last saw present.
-            let Some(claimed) = claimed.filter(|_| file_type.is_file()) else {
+            // oversight.** A symlink or FIFO that the listing can SEE at
+            // this name means the object is definitively not there:
+            // `foreign` here plus `dropped` from `find_dropped()` is two
+            // true statements about one id, and an operator needs both
+            // (the path is occupied AND the object is missing). A
+            // symlink or FIFO that appears only between the listing and
+            // `classify_object_file`'s open is a different state of
+            // knowledge — a regular file with the right name was there a
+            // moment ago — so that path stays conservative and reports
+            // `foreign` alone, never inventing a `dropped` for an object
+            // it last saw present.
+            let Some(claimed) = claimed.filter(|_| file_kind == fsguard::at::EntryKind::Regular)
+            else {
                 out.push(ScanEntry {
                     rel_path: rel,
                     outcome: ScanOutcome::Foreign { claimed: None },
                 });
                 continue;
             };
-            let outcome = classify_object_file(&file_entry.path(), claimed, err, &rel);
+            let outcome = classify_object_file(&fanout, &file_name, claimed, err, &rel);
             if matches!(outcome, ScanOutcome::Vanished) {
                 continue; // a concurrent eviction, never a finding
             }
@@ -436,8 +437,38 @@ fn scan_objects(root: &Path, err: &mut impl Write) -> Result<Vec<ScanEntry>, Str
     Ok(out)
 }
 
-/// What a TOP-LEVEL `objects/` entry becomes when
-/// `DirEntry::file_type()` itself fails — the kind could not be
+/// What opening and listing one fanout directory found.
+enum FanoutListing<F, E> {
+    /// Opened and listed: the held descriptor and its entries.
+    Listed(F, E),
+    /// Absent when opened: removed concurrently since the top-level
+    /// listing.
+    Removed,
+    /// Present but not enumerable.
+    Unreadable,
+}
+
+/// Classify one fanout's open and its listing. Only a `NotFound` from
+/// the OPEN is a concurrent removal. Once the directory is held, any
+/// failure to list it — `NotFound` from setting up the stream included —
+/// means it exists and was not read, so it is unreadable, never skipped.
+fn open_and_list_fanout<F, E>(
+    opened: io::Result<F>,
+    list: impl FnOnce(&F) -> io::Result<E>,
+) -> FanoutListing<F, E> {
+    match opened {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => FanoutListing::Removed,
+        Err(_) => FanoutListing::Unreadable,
+        Ok(fanout) => match list(&fanout) {
+            Ok(entries) => FanoutListing::Listed(fanout, entries),
+            Err(_) => FanoutListing::Unreadable,
+        },
+    }
+}
+
+/// What a TOP-LEVEL `objects/` entry becomes when its kind cannot be
+/// determined (the directory stream gave no type and the non-following
+/// `fstatat` fallback failed) — the kind could not be
 /// determined, so the entry was never enumerated as a fanout dir.
 ///
 /// A valid two-hex NAME is the whole question. If this entry might
@@ -449,9 +480,9 @@ fn scan_objects(root: &Path, err: &mut impl Write) -> Result<Vec<ScanEntry>, Str
 /// line, so nothing is hidden. A name that is not two hex digits can
 /// hold no indexed id at all, so plain `Foreign` is honest there.
 ///
-/// Split out as a pure function because a FAILING
-/// `DirEntry::file_type()` is not constructible portably — on APFS and
-/// ext4 the kind comes from `readdir`'s `d_type` and never stats — so
+/// Split out as a pure function because a FAILING kind lookup is not
+/// constructible portably — on APFS and ext4 the kind comes from
+/// `readdir`'s `d_type` and never stats — so
 /// the DECISION is what a test can pin; the call site is verified by
 /// reading.
 fn unknown_type_top_level_outcome(dir_hex: Option<&str>) -> ScanOutcome {
@@ -465,8 +496,8 @@ fn unknown_type_top_level_outcome(dir_hex: Option<&str>) -> ScanOutcome {
 
 /// Open, size-check and hash ONE already-validated candidate: the
 /// caller has already confirmed the name is 64-hex, matches its fanout
-/// dir, and the entry is a regular file (per its own, non-following
-/// `DirEntry::file_type`) — this function's only job is the open+hash
+/// dir, and the entry is a regular file (per the listing's own,
+/// non-following kind) — this function's only job is the open+hash
 /// step, and its `NotFound` arm is what makes the case of a live writer
 /// unlinking an object between enumeration and open safe: a vanished
 /// file is [`ScanOutcome::Vanished`], never `Foreign`, so a healthy
@@ -482,14 +513,15 @@ fn unknown_type_top_level_outcome(dir_hex: Option<&str>) -> ScanOutcome {
 /// cross-reference, never ALSO reported `dropped` and evicted for the
 /// very object it just failed to open.
 fn classify_object_file(
-    path: &Path,
+    fanout: &fs::File,
+    name: &OsStr,
     claimed: GrainId,
     err: &mut impl Write,
     rel_for_log: &[u8],
 ) -> ScanOutcome {
-    // `fsguard`, not a bare `File::open`. The caller's
-    // `DirEntry::file_type()` was honest when it ran, but this is a
-    // FRESH open by RECONSTRUCTED path: between the two, whoever can
+    // `fsguard`, not a bare `File::open`. The listing's kind was honest
+    // when it was read, but this is a FRESH open of the leaf name
+    // (relative to the held fanout descriptor): between the two, whoever can
     // write into `objects/<fanout>/` can swap the leaf for a SYMLINK
     // (a plain open follows it and verify would hash and report bytes
     // from outside the root) or for a FIFO (a plain `O_RDONLY` open
@@ -497,7 +529,8 @@ fn classify_object_file(
     // reported nothing). `O_NOFOLLOW` and `O_NONBLOCK` refuse both,
     // and the `Err(_)` arm below classifies them the same way it
     // already classifies `EACCES`: foreign, and still SEEN.
-    match fsguard::open_regular_read(path) {
+    let display = Path::new(OsStr::from_bytes(rel_for_log));
+    match fsguard::at::regular_read(fanout, name, display) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let _ = writeln!(
                 err,
@@ -528,9 +561,8 @@ fn classify_object_file(
             // its exact length. Both land on stdout, under an
             // operator's privileges rather than theirs.
             //
-            // Refused here rather than deferred with the other
-            // path-resolution residuals, because the planned
-            // descriptor-relative fix does NOT close it:
+            // Refused here, because the descriptor-relative walk
+            // does NOT close it:
             // `openat(fanout_fd, name, O_NOFOLLOW)` opens a hard link
             // exactly as `open` does. Safe by construction: every
             // object this project writes is staged under `txn/` and
@@ -617,7 +649,7 @@ fn classify_object_file(
 /// # Errors
 /// A `String` describing why `objects/` is unsafe to walk at all (see
 /// [`refuse_symlinked_objects_dir`]) — never partial output.
-fn report_only_walk(root: &Path, err: &mut impl Write) -> Result<Vec<Finding>, String> {
+fn report_only_walk(root: &VerifyRoot, err: &mut impl Write) -> Result<Vec<Finding>, String> {
     let mut findings = Vec::new();
     for entry in scan_objects(root, err)? {
         match entry.outcome {
@@ -678,7 +710,7 @@ fn report_only_walk(root: &Path, err: &mut impl Write) -> Result<Vec<Finding>, S
 /// classified, so a refusal means nothing was reported out of a tree
 /// this walk could not trust.
 fn audit_cache_against_index(
-    root: &Path,
+    root: &VerifyRoot,
     index_entries: Vec<(GrainId, u32)>,
     err: &mut impl Write,
 ) -> Result<Vec<Finding>, String> {
@@ -688,7 +720,7 @@ fn audit_cache_against_index(
     for entry in scan_objects(root, err)? {
         acc.handle_entry(entry, &index_map);
     }
-    acc.find_dropped(root, &index_map);
+    acc.find_dropped(&root.display, &index_map);
 
     Ok(acc.findings)
 }
@@ -714,7 +746,7 @@ struct AuditAccumulator {
     /// these, since the run never actually looked at that part of the
     /// disk.
     unreadable_fanouts: std::collections::BTreeSet<String>,
-    /// Set once by [`ScanOutcome::TopLevelUnreadable`] — a `DirEntry`
+    /// Set once by [`ScanOutcome::TopLevelUnreadable`] — an entry
     /// at the top of `objects/` itself could not be read, before any
     /// name (so no `dir_hex`) was available. Unlike `unreadable_fanouts`,
     /// this has no prefix to scope the doubt to: [`Self::find_dropped`]
@@ -865,8 +897,8 @@ impl AuditAccumulator {
 /// has no index, so `corrupt`, `foreign` and `oversized` are the only
 /// kinds it can produce. A refused walk (a symlinked `objects/`) is
 /// cannot-open, exit 2 — never reported as a clean or partial run.
-fn run_store(root: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
-    if let Err(e) = crate::store::Store::open_for_verify(root) {
+fn run_store(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    if let Err(e) = crate::store::Store::open_for_verify(&root.dir, &root.display) {
         let _ = writeln!(err, "gran verify: {e}");
         return 2;
     }
@@ -888,8 +920,8 @@ fn run_store(root: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
 /// A refused walk (a symlinked `objects/`) is cannot-open, exit 2 —
 /// the same rule `run_store()` follows, never reported as a clean or
 /// partial run.
-fn run_cache(root: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
-    match Cache::open_for_verify(root) {
+fn run_cache(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match Cache::open_for_verify(&root.dir, &root.display) {
         Ok(VerifyCache::WithIndex { index, .. }) => match index {
             VerifyIndex::Trusted(index) => {
                 match audit_cache_against_index(root, index.entries, err) {
@@ -963,88 +995,188 @@ fn write_findings(out: &mut impl Write, findings: &[Finding]) -> u8 {
     u8::from(!findings.is_empty())
 }
 
-/// Which root kind [`detect_root_kind`] found.
-enum RootKind {
+/// The marker [`VerifyRoot::kind`] found at a verification root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootKind {
+    /// A granary store: STORE mode.
     Store,
+    /// A granary cache: CACHE mode.
     Cache,
 }
 
-/// Root-type detection: a store marker selects STORE
-/// mode; a cache marker selects CACHE mode; BOTH present → cannot-open
-/// (exit 2, ambiguous — a dual-marker directory would otherwise let the
-/// store silently win, and STORE mode cannot report the three index
-/// findings a cache root's operator is running this for); EITHER one
-/// unreadable → cannot-open, because the root's TYPE is then
-/// undetermined and dispatching on the other runs the wrong
-/// verification; neither → cannot-open.
-fn detect_root_kind(root: &Path, err: &mut impl Write) -> Option<RootKind> {
-    let store_marker = store::probe_store_marker(&root.join(store::MARKER_NAME));
-    let cache_marker = cache::probe_cache_marker(&root.join(cache::MARKER_NAME));
-    match (store_marker, cache_marker) {
-        // UNREADABLE IS CHECKED FIRST, and that ordering is load-bearing.
-        // An unreadable marker of either kind leaves the root's TYPE
-        // undetermined, so dispatching on the OTHER one runs the wrong
-        // verification against a directory this process could not
-        // classify — an over-cap cache marker beside a valid store
-        // marker would select STORE mode in silence. "I could not
-        // read it" is not "it is not there".
-        (MarkerProbe::Unreadable, _) => {
-            let _ = writeln!(
-                err,
-                "gran verify: {}'s store marker exists and could not be read (over the size \
-                 bound, not utf-8, not a regular file, or a symlink) — the root's type is \
-                 undetermined, refusing",
-                root.display()
-            );
-            None
-        }
-        (_, MarkerProbe::Unreadable) => {
-            let _ = writeln!(
-                err,
-                "gran verify: {}'s cache marker exists and could not be read (over the size \
-                 bound, not utf-8, not a regular file, or a symlink) — the root's type is \
-                 undetermined, refusing",
-                root.display()
-            );
-            None
-        }
-        (MarkerProbe::Present, MarkerProbe::Present) => {
-            let _ = writeln!(
-                err,
-                "gran verify: {} holds BOTH a store marker and a cache marker — ambiguous, \
-                 refusing",
-                root.display()
-            );
-            None
-        }
-        (MarkerProbe::Present, MarkerProbe::Absent) => Some(RootKind::Store),
-        (MarkerProbe::Absent, MarkerProbe::Present) => Some(RootKind::Cache),
-        (MarkerProbe::Absent, MarkerProbe::Absent) => {
-            let _ = writeln!(
-                err,
-                "gran verify: {} is neither a granary store nor a granary cache (no \
-                 recognizable marker)",
-                root.display()
-            );
-            None
+/// A verification root anchored ONCE: an open descriptor for the
+/// directory, plus the path it was opened by, kept only to name it in
+/// diagnostics. Every read a verify run makes — the markers, the cache's
+/// `lock`, `index/` and its two files, `objects/`, each fanout and each
+/// object — is relative to this descriptor, one component at a time and
+/// never following a symlink, so the directory verified is the directory
+/// anchored: one renamed away afterwards is still the one read, and one
+/// renamed INTO the path is never read at all.
+#[derive(Debug)]
+pub struct VerifyRoot {
+    dir: fs::File,
+    display: PathBuf,
+}
+
+impl VerifyRoot {
+    /// Anchor the directory at `path`, refusing a symlink at its final
+    /// component (`ELOOP`) and anything that is not a directory
+    /// (`ENOTDIR`). For a caller that has already judged that exact
+    /// directory — an interactive picker — and must not be redirected.
+    ///
+    /// # Errors
+    /// Whatever the open reports.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::anchor(path, false)
+    }
+
+    /// `gran verify`'s own anchor: a symlink at the final component is
+    /// resolved ONCE, as the path-based command always has, and the
+    /// result is pinned like any other.
+    fn open_following(path: &Path) -> io::Result<Self> {
+        Self::anchor(path, true)
+    }
+
+    fn anchor(path: &Path, follow: bool) -> io::Result<Self> {
+        Ok(Self {
+            dir: fsguard::at::anchor(path, follow)?,
+            display: path.to_owned(),
+        })
+    }
+
+    /// The anchored directory's `(device, inode)`, from the held
+    /// descriptor, for a caller comparing it with what it listed.
+    ///
+    /// # Errors
+    /// The `fstat` failed.
+    pub fn identity(&self) -> io::Result<(u64, u64)> {
+        let meta = self.dir.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    /// The path this root was anchored by. It names the root in
+    /// diagnostics only and is never resolved again.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.display
+    }
+
+    /// Root-type detection, without scanning: a store marker selects
+    /// STORE mode; a cache marker selects CACHE mode; neither is
+    /// `Ok(None)`.
+    ///
+    /// # Errors
+    /// The refusal `gran verify` reports, without its `gran verify: `
+    /// prefix: BOTH markers present (ambiguous — a dual-marker directory
+    /// would otherwise let the store silently win, and STORE mode cannot
+    /// report the three index findings a cache root's operator is running
+    /// this for), or EITHER one unreadable, because the root's TYPE is
+    /// then undetermined and dispatching on the other runs the wrong
+    /// verification.
+    pub fn kind(&self) -> Result<Option<RootKind>, String> {
+        let store_marker = store::probe_store_marker_at(&self.dir, &self.display);
+        let cache_marker = cache::probe_cache_marker_at(&self.dir, &self.display);
+        match (store_marker, cache_marker) {
+            // UNREADABLE IS CHECKED FIRST, and that ordering is
+            // load-bearing. An unreadable marker of either kind leaves
+            // the root's TYPE undetermined, so dispatching on the OTHER
+            // one runs the wrong verification against a directory this
+            // process could not classify — an over-cap cache marker
+            // beside a valid store marker would select STORE mode in
+            // silence. "I could not read it" is not "it is not there".
+            (MarkerProbe::Unreadable, _) => Err(unreadable_marker(&self.display, "store")),
+            (_, MarkerProbe::Unreadable) => Err(unreadable_marker(&self.display, "cache")),
+            (MarkerProbe::Present, MarkerProbe::Present) => Err(format!(
+                "{} holds BOTH a store marker and a cache marker — ambiguous, refusing",
+                self.display.display()
+            )),
+            (MarkerProbe::Present, MarkerProbe::Absent) => Ok(Some(RootKind::Store)),
+            (MarkerProbe::Absent, MarkerProbe::Present) => Ok(Some(RootKind::Cache)),
+            (MarkerProbe::Absent, MarkerProbe::Absent) => Ok(None),
         }
     }
+}
+
+fn unreadable_marker(root: &Path, kind: &str) -> String {
+    format!(
+        "{}'s {kind} marker exists and could not be read (over the size bound, not utf-8, not \
+         a regular file, or a symlink) — the root's type is undetermined, refusing",
+        root.display()
+    )
+}
+
+fn neither_marker(root: &Path) -> String {
+    format!(
+        "{} is neither a granary store nor a granary cache (no recognizable marker)",
+        root.display()
+    )
+}
+
+/// [`VerifyRoot::kind`], reported the way `gran verify` reports it.
+fn detect_root_kind(root: &VerifyRoot, err: &mut impl Write) -> Option<RootKind> {
+    let refusal = match root.kind() {
+        Ok(Some(kind)) => return Some(kind),
+        Ok(None) => neither_marker(&root.display),
+        Err(message) => message,
+    };
+    let _ = writeln!(err, "gran verify: {refusal}");
+    None
 }
 
 /// A symlinked structural directory (`objects/` for either root kind,
 /// `index/` for a cache root) is a REFUSAL, never a finding: verify
 /// must not walk, hash or report through one at all.
-/// [`store::Store::open_for_verify`] and [`Cache::open_for_verify`]
-/// each refuse it before touching the directory, and [`scan_objects`]
-/// refuses it again on its own — see [`refuse_symlinked_objects_dir`].
+/// `Store::open_for_verify` and `Cache::open_for_verify` each refuse it
+/// before touching the directory, and the object walk (`scan_objects`)
+/// refuses it again on its own (`refuse_symlinked_objects_dir`).
 /// A refusal is cannot-open (exit 2), the same class an incompatible
 /// marker already is, never reported as clean (exit 0) or as ordinary
 /// findings (exit 1).
-fn run_verify_with(root: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
+///
+/// Exit status: 0 clean, 1 findings, 2 cannot-open.
+#[must_use]
+pub fn run_verify_root(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u8 {
     match detect_root_kind(root, err) {
         None => 2,
         Some(RootKind::Store) => run_store(root, out, err),
         Some(RootKind::Cache) => run_cache(root, out, err),
+    }
+}
+
+/// Anchor `root` and verify it. A root that cannot be anchored is
+/// cannot-open. An absent one has no marker of either kind, as before;
+/// any other open failure (not a directory, no search permission) is
+/// named with the OS error, because no marker was ever read.
+fn run_verify_with(root: &Path, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match VerifyRoot::open_following(root) {
+        Ok(anchored) => run_verify_root(&anchored, out, err),
+        Err(e) => {
+            let refusal = if e.kind() == io::ErrorKind::NotFound {
+                neither_marker(root)
+            } else {
+                format!(
+                    "{} cannot be opened as a directory ({e}) — refusing",
+                    root.display()
+                )
+            };
+            let _ = writeln!(err, "gran verify: {refusal}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, between `objects/`'s listing and the first fanout
+    /// open, so a test can swap a fanout at exactly that moment.
+    pub(super) static AFTER_TOP_LEVEL_LISTING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn after_top_level_listing() {
+    if let Some(hook) = AFTER_TOP_LEVEL_LISTING.with_borrow_mut(Option::take) {
+        hook();
     }
 }
 

@@ -127,6 +127,29 @@ fn write_object(root: &Path, bytes: &[u8]) -> GrainId {
     id
 }
 
+/// Anchor `root` the way `gran verify` does.
+fn anchored(root: &Path) -> VerifyRoot {
+    VerifyRoot::open_following(root).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`classify_object_file`] on the leaf at `path`, opened relative to its
+/// held fanout directory the way the walk opens it.
+fn classify_path(
+    path: &Path,
+    claimed: GrainId,
+    err: &mut impl Write,
+    rel_for_log: &[u8],
+) -> ScanOutcome {
+    let parent = path
+        .parent()
+        .unwrap_or_else(|| panic!("{} has no parent", path.display()));
+    let fanout = crate::fsguard::at::anchor(parent, false).unwrap_or_else(|e| panic!("{e}"));
+    let name = path
+        .file_name()
+        .unwrap_or_else(|| panic!("{} has no name", path.display()));
+    classify_object_file(&fanout, name, claimed, err, rel_for_log)
+}
+
 fn run_capture(root: &Path) -> (u8, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -147,7 +170,7 @@ fn a_healthy_object_is_hashed_with_matching_digests() {
     let hex = id.digest_hex();
     let path = dir.0.join("objects").join(&hex[..2]).join(&hex);
     let mut err = Vec::new();
-    let outcome = classify_object_file(&path, id, &mut err, b"objects/xx/yy");
+    let outcome = classify_path(&path, id, &mut err, b"objects/xx/yy");
     match outcome {
         ScanOutcome::Hashed {
             claimed,
@@ -171,7 +194,7 @@ fn a_corrupted_object_hashes_to_a_different_digest_than_claimed() {
     let path = dir.0.join("objects").join(&hex[..2]).join(&hex);
     fs::write(&path, b"tampered!").unwrap_or_else(|e| panic!("{e}"));
     let mut err = Vec::new();
-    let outcome = classify_object_file(&path, id, &mut err, b"objects/xx/yy");
+    let outcome = classify_path(&path, id, &mut err, b"objects/xx/yy");
     match outcome {
         ScanOutcome::Hashed {
             claimed,
@@ -193,7 +216,7 @@ fn an_oversized_object_is_classified_oversized_not_hashed() {
     let hex = id.digest_hex();
     let path = dir.0.join("objects").join(&hex[..2]).join(&hex);
     let mut err = Vec::new();
-    let outcome = classify_object_file(&path, id, &mut err, b"objects/xx/yy");
+    let outcome = classify_path(&path, id, &mut err, b"objects/xx/yy");
     assert!(
         matches!(outcome, ScanOutcome::Oversized { .. }),
         "expected Oversized, got {outcome:?}"
@@ -208,7 +231,7 @@ fn a_vanished_path_is_classified_vanished_and_logged() {
     let dir = ScratchDir::new();
     let id = GrainId::of(b"never existed");
     let mut err = Vec::new();
-    let outcome = classify_object_file(
+    let outcome = classify_path(
         &dir.0.join("nonexistent"),
         id,
         &mut err,
@@ -236,7 +259,7 @@ fn scan_objects_marks_a_non_hex_name_and_a_mismatched_fanout_as_foreign() {
     fs::write(dir.0.join("objects").join("stray.txt"), b"y").unwrap_or_else(|e| panic!("{e}"));
 
     let mut err = Vec::new();
-    let entries = scan_objects(&dir.0, &mut err).unwrap_or_else(|e| panic!("{e}"));
+    let entries = scan_objects(&anchored(&dir.0), &mut err).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         entries.len(),
         3,
@@ -667,7 +690,7 @@ fn a_hashed_outcome_reports_the_length_of_the_bytes_it_actually_hashed() {
     let path = crate::cache::object_path(&dir.0, &id);
 
     let mut err = Vec::new();
-    match classify_object_file(&path, id, &mut err, b"objects/x") {
+    match classify_path(&path, id, &mut err, b"objects/x") {
         ScanOutcome::Hashed {
             actual_digest,
             actual_size,
@@ -864,7 +887,7 @@ fn a_hard_linked_object_leaf_is_foreign_and_is_never_hashed() {
     fs::hard_link(&secret, &planted).unwrap_or_else(|e| panic!("hard_link: {e}"));
 
     let mut err = Vec::new();
-    let outcome = classify_object_file(&planted, chosen, &mut err, b"objects/x");
+    let outcome = classify_path(&planted, chosen, &mut err, b"objects/x");
     match outcome {
         ScanOutcome::Foreign { claimed } => assert_eq!(claimed, Some(chosen)),
         other => panic!(
@@ -884,7 +907,7 @@ fn a_hard_linked_object_leaf_is_foreign_and_is_never_hashed() {
     let honest_path = crate::cache::object_path(&dir.0, &honest);
     assert!(
         matches!(
-            classify_object_file(&honest_path, honest, &mut err, b"objects/y"),
+            classify_path(&honest_path, honest, &mut err, b"objects/y"),
             ScanOutcome::Hashed { .. }
         ),
         "a normal single-linked object must still be hashed"
@@ -1322,7 +1345,7 @@ fn classify_object_file_refuses_a_fifo_promptly_instead_of_blocking() {
     let outcome =
         crate::fsguard::testutil::within_deadline("classify_object_file on a FIFO", move || {
             let mut err = Vec::new();
-            classify_object_file(&path, id, &mut err, b"objects/x")
+            classify_path(&path, id, &mut err, b"objects/x")
         });
     match outcome {
         ScanOutcome::Foreign { claimed } => assert_eq!(
@@ -1353,7 +1376,7 @@ fn classify_object_file_refuses_a_symlinked_leaf_instead_of_hashing_its_target()
     std::os::unix::fs::symlink(&victim, &path).unwrap_or_else(|e| panic!("{e}"));
 
     let mut err = Vec::new();
-    match classify_object_file(&path, id, &mut err, b"objects/x") {
+    match classify_path(&path, id, &mut err, b"objects/x") {
         ScanOutcome::Foreign { claimed } => assert_eq!(claimed, Some(id)),
         other => {
             panic!("a symlinked leaf must be refused, never followed and hashed: {other:?}")
@@ -1406,24 +1429,22 @@ fn a_fifo_under_objects_is_reported_and_the_run_terminates() {
 
 // ------------------------------------------- symlink-refusal exhaustiveness
 
-/// The exhaustive `lstat` match in [`refuse_symlinked_objects_dir`]
+/// The exhaustive `fstatat` match in [`refuse_symlinked_objects_dir`]
 /// must REFUSE on any unexpected error, not just on a symlink — a
 /// fail-open `is_ok_and` rewrite would instead treat any error
 /// (including this one) as "not a symlink" and let the walk
-/// proceed. A path component past `NAME_MAX` makes `lstat` fail
-/// with a non-`NotFound` error regardless of whether anything
-/// actually exists on disk at this path, so no fixture needs to be
-/// created to exercise it.
+/// proceed. A name past `NAME_MAX` makes `fstatat` fail with a
+/// non-`NotFound` error regardless of whether anything exists under the
+/// anchored root, so no fixture needs to be created to exercise it.
 #[test]
 fn refuse_symlinked_objects_dir_refuses_on_a_non_notfound_lstat_error() {
     let dir = ScratchDir::new();
     let huge_component = "x".repeat(300);
-    let root = dir.0.join(huge_component);
-    let result = refuse_symlinked_objects_dir(&root);
+    let result = refuse_symlinked_at(&anchored(&dir.0), OsStr::new(&huge_component));
     assert!(
         result.is_err(),
-        "a non-NotFound lstat error on objects/ must be refused, never treated as \"not a \
-         symlink\": {result:?}"
+        "a non-NotFound fstatat error must be refused, never treated as \"not a symlink\": \
+         {result:?}"
     );
 }
 
@@ -1551,7 +1572,7 @@ fn scan_objects_refuses_a_symlinked_objects_dir_independently_of_the_open_time_c
     std::os::unix::fs::symlink(&victim.0, dir.0.join("objects")).unwrap_or_else(|e| panic!("{e}"));
 
     let mut err = Vec::new();
-    let result = scan_objects(&dir.0, &mut err);
+    let result = scan_objects(&anchored(&dir.0), &mut err);
     match result {
         Err(_) => {}
         Ok(entries) => panic!(
@@ -1570,7 +1591,7 @@ fn a_store_marker_alone_selects_store_mode() {
     crate::store::Store::open(&dir.0).unwrap_or_else(|e| panic!("{e}"));
     let mut err = Vec::new();
     assert!(matches!(
-        detect_root_kind(&dir.0, &mut err),
+        detect_root_kind(&anchored(&dir.0), &mut err),
         Some(RootKind::Store)
     ));
 }
@@ -1581,7 +1602,7 @@ fn a_cache_marker_alone_selects_cache_mode() {
     drop(Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}")));
     let mut err = Vec::new();
     assert!(matches!(
-        detect_root_kind(&dir.0, &mut err),
+        detect_root_kind(&anchored(&dir.0), &mut err),
         Some(RootKind::Cache)
     ));
 }
@@ -1600,7 +1621,7 @@ fn both_markers_present_is_cannot_open() {
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let mut err = Vec::new();
-    assert!(detect_root_kind(&dir.0, &mut err).is_none());
+    assert!(detect_root_kind(&anchored(&dir.0), &mut err).is_none());
     assert!(err.iter().any(|_| true)); // some diagnostic was written
     let (code, _out, _err2) = run_capture(&dir.0);
     assert_eq!(code, 2);
@@ -1750,4 +1771,403 @@ fn an_absent_snapshot_beside_a_present_journal_is_untrusted_not_empty() {
         out.contains("foreign\tindex/snapshot"),
         "the snapshot is the half that is missing, so it is the half reported: {out:?}"
     );
+}
+
+// ------------------------------------------------- the anchored root
+
+fn run_root_capture(root: &VerifyRoot) -> (u8, String, String) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_verify_root(root, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    )
+}
+
+/// #87's invariant, at the library: once a root is anchored, renaming a
+/// DIFFERENT root into its path changes nothing about what is verified.
+/// The replacement is a CACHE holding a corrupt object, so a run that
+/// re-read any marker by path would classify the root as a cache, and a
+/// run that re-resolved `objects/` would report the corrupt object. It
+/// also holds a corrupt file under the SAME name as the selected store's
+/// object, so a run that listed the anchor but opened a leaf by path
+/// would hash the replacement's bytes and report them corrupt. The
+/// anchored original is a clean store.
+#[test]
+fn an_anchored_root_replaced_by_rename_is_never_the_one_verified() {
+    let parent = ScratchDir::new();
+    let selected = parent.0.join("selected");
+    let replacement = parent.0.join("replacement");
+    fs::create_dir(&selected).unwrap_or_else(|e| panic!("{e}"));
+    drop(crate::store::Store::open(&selected).unwrap_or_else(|e| panic!("{e}")));
+    let selected_hex = write_object(&selected, b"the selected store's clean object").digest_hex();
+    fs::create_dir(&replacement).unwrap_or_else(|e| panic!("{e}"));
+    Cache::open(&replacement, 1_000_000, &cache_origin())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .close()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let id = write_object(&replacement, b"the replacement's object");
+    let hex = id.digest_hex();
+    fs::write(
+        replacement.join("objects").join(&hex[..2]).join(&hex),
+        b"corrupted in the replacement",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let same_name = replacement.join("objects").join(&selected_hex[..2]);
+    fs::create_dir_all(&same_name).unwrap_or_else(|e| panic!("{e}"));
+    fs::write(
+        same_name.join(&selected_hex),
+        b"the replacement's bytes under the selected object's name",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let (control, control_out, _) = run_capture(&replacement);
+    assert_ne!(
+        (control, control_out.as_str()),
+        (0, ""),
+        "control: the replacement must not verify clean on its own"
+    );
+
+    let root = VerifyRoot::open(&selected).unwrap_or_else(|e| panic!("{e}"));
+    fs::rename(&selected, parent.0.join("moved-away")).unwrap_or_else(|e| panic!("{e}"));
+    fs::rename(&replacement, &selected).unwrap_or_else(|e| panic!("{e}"));
+
+    assert_eq!(
+        root.kind(),
+        Ok(Some(RootKind::Store)),
+        "markers are read from the anchor"
+    );
+    let (code, out, err) = run_root_capture(&root);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, ""),
+        "the anchored (clean) store must be the one verified, never the cache \
+         renamed into its path: stderr {err:?}"
+    );
+    assert_eq!(
+        err, "",
+        "no object of the anchored store was skipped or reported as vanished"
+    );
+}
+
+/// The cache form of the root replacement: the anchored cache's own lock
+/// and index are the ones used. The replacement renamed into its path has
+/// its writer lock HELD and an undecodable snapshot, so a lock or index
+/// opened by path would report the lock busy or the index untrusted.
+#[test]
+fn an_anchored_cache_replaced_by_rename_uses_its_own_lock_and_index() {
+    let parent = ScratchDir::new();
+    let selected = parent.0.join("selected");
+    let replacement = parent.0.join("replacement");
+    let id = GrainId::of(b"the anchored cache's object");
+    let mut anchored =
+        Cache::open(&selected, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    anchored.insert(&id, b"the anchored cache's object");
+    anchored.close().unwrap_or_else(|e| panic!("{e}"));
+    // The insert must really have landed: a free-space guard that skipped
+    // it would leave an empty cache, and the run below would pass vacuously.
+    assert!(
+        crate::cache::object_path(&selected, &id).is_file(),
+        "the anchored cache's object must be on disk before the swap"
+    );
+    let anchored_root =
+        crate::fsguard::at::anchor(&selected, false).unwrap_or_else(|e| panic!("{e}"));
+    match Cache::open_for_verify(&anchored_root, &selected) {
+        Ok(VerifyCache::WithIndex {
+            index: VerifyIndex::Trusted(state),
+            ..
+        }) => assert!(
+            state.entries.iter().any(|(entry, _)| *entry == id),
+            "the anchored cache's index must record the object before the swap"
+        ),
+        other => panic!("the anchored cache must open with a trusted index: {other:?}"),
+    }
+    drop(anchored_root);
+    let held =
+        Cache::open(&replacement, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    fs::write(
+        replacement.join("index").join("snapshot"),
+        b"not a snapshot at all",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    let root = VerifyRoot::open(&selected).unwrap_or_else(|e| panic!("{e}"));
+    fs::rename(&selected, parent.0.join("moved-away")).unwrap_or_else(|e| panic!("{e}"));
+    fs::rename(&replacement, &selected).unwrap_or_else(|e| panic!("{e}"));
+
+    assert_eq!(root.kind(), Ok(Some(RootKind::Cache)));
+    let (_, _, control_err) = run_capture(&selected);
+    assert!(
+        control_err.contains("writer lock is held"),
+        "control: a run by path reaches the replacement's held lock: {control_err:?}"
+    );
+    let (code, out, err) = run_root_capture(&root);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "", ""),
+        "the anchored cache, with its free lock and trusted index, is the one verified"
+    );
+    drop(held);
+}
+
+/// The disclosure residual this module's header used to record: after
+/// the top-level listing, `objects/<fanout>` is swapped for a symlink to
+/// a directory outside the root. A walk that re-resolves the fanout by
+/// path lists the victim directory and prints its names as `foreign`.
+#[test]
+fn a_fanout_swapped_for_a_symlink_after_listing_is_never_followed() {
+    let dir = ScratchDir::new();
+    drop(crate::store::Store::open(&dir.0).unwrap_or_else(|e| panic!("{e}")));
+    let id = write_object(&dir.0, b"a clean object whose fanout is swapped");
+    let fanout = id.digest_hex()[..2].to_owned();
+    let victim = ScratchDir::new();
+    fs::write(victim.0.join("victim-secret-name"), b"never listed")
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let fanout_path = dir.0.join("objects").join(&fanout);
+    let aside = dir.0.join("fanout-aside");
+    let target = victim.0.clone();
+    AFTER_TOP_LEVEL_LISTING.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            fs::rename(&fanout_path, &aside).unwrap_or_else(|e| panic!("{e}"));
+            std::os::unix::fs::symlink(&target, &fanout_path).unwrap_or_else(|e| panic!("{e}"));
+        }));
+    });
+
+    let (code, out, err) = run_capture(&dir.0);
+    assert!(
+        !out.contains("victim-secret-name") && !err.contains("victim-secret-name"),
+        "a fanout swapped for a symlink must never be listed through: stdout {out:?} \
+         stderr {err:?}"
+    );
+    assert_eq!(
+        out,
+        format!("foreign\tobjects/{fanout}\t-\t-\n"),
+        "the swapped fanout is reported as one that could not be read safely"
+    );
+    assert_eq!(code, 1);
+}
+
+/// A root that is not a directory is cannot-open, and the refusal says
+/// so with the OS error instead of naming a marker that was never read.
+#[test]
+fn a_root_that_is_not_a_directory_names_the_open_failure() {
+    let dir = ScratchDir::new();
+    let file = dir.0.join("a-file");
+    fs::write(&file, b"not a root\n").unwrap_or_else(|e| panic!("{e}"));
+    let (code, out, err) = run_capture(&file);
+    assert_eq!(code, 2, "out={out:?} err={err:?}");
+    assert!(out.is_empty(), "no findings may be reported: {out:?}");
+    assert!(
+        err.contains("cannot be opened as a directory") && !err.contains("marker"),
+        "the refusal must name the open failure: {err:?}"
+    );
+}
+
+/// Whether this process bypasses permission checks (root in a
+/// container): a directory with no permissions at all is still listable.
+fn bypasses_permissions() -> bool {
+    let probe = ScratchDir::new();
+    fs::set_permissions(&probe.0, fs::Permissions::from_mode(0o000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let bypass = fs::read_dir(&probe.0).is_ok();
+    fs::set_permissions(&probe.0, fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("{e}"));
+    bypass
+}
+
+/// Run `gran verify` with `path` set to `mode`, restoring 0755 after.
+fn run_with_mode(root: &Path, path: &Path, mode: u32) -> (u8, String, String) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap_or_else(|e| panic!("{e}"));
+    let result = run_capture(root);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap_or_else(|e| panic!("{e}"));
+    result
+}
+
+/// Directories verify only TRAVERSES need search permission, never read
+/// permission, as the path-based walk needed: a store root and a cache's
+/// `index/` with mode 0311 verify clean.
+#[test]
+fn traversed_directories_need_no_read_permission() {
+    let store = ScratchDir::new();
+    drop(crate::store::Store::open(&store.0).unwrap_or_else(|e| panic!("{e}")));
+    write_object(&store.0, b"a clean object under a search-only root");
+    assert_eq!(
+        run_with_mode(&store.0, &store.0, 0o311),
+        (0, String::new(), String::new()),
+        "a search-only store root"
+    );
+
+    let cache = ScratchDir::new();
+    Cache::open(&cache.0, 1_000_000, &cache_origin())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .close()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (code, out, err) = run_with_mode(&cache.0, &cache.0.join("index"), 0o311);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, ""),
+        "a search-only index/ with readable files: stderr {err:?}"
+    );
+}
+
+/// Directories verify LISTS need read permission only, as `read_dir`
+/// needed: an empty `objects/` with mode 0400 is a clean store.
+#[test]
+fn a_read_only_empty_objects_dir_is_clean() {
+    let store = ScratchDir::new();
+    drop(crate::store::Store::open(&store.0).unwrap_or_else(|e| panic!("{e}")));
+    let objects = store.0.join("objects");
+    fs::create_dir_all(&objects).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        run_with_mode(&store.0, &objects, 0o400),
+        (0, String::new(), String::new())
+    );
+}
+
+/// A root with no permissions at all is cannot-open (exit 2, nothing on
+/// stdout), as on the path-based walk.
+#[test]
+fn a_root_with_no_permissions_is_cannot_open() {
+    if bypasses_permissions() {
+        return;
+    }
+    let store = ScratchDir::new();
+    drop(crate::store::Store::open(&store.0).unwrap_or_else(|e| panic!("{e}")));
+    let (code, out, err) = run_with_mode(&store.0, &store.0, 0o000);
+    assert_eq!((code, out.as_str()), (2, ""), "stderr {err:?}");
+}
+
+/// `VerifyRoot::open` refuses a symlink at the final component however
+/// it is spelled: Linux follows `link/` even under `O_NOFOLLOW`.
+#[test]
+fn an_anchor_refuses_a_symlink_spelled_with_trailing_slashes() {
+    let dir = ScratchDir::new();
+    let store = dir.0.join("store");
+    fs::create_dir(&store).unwrap_or_else(|e| panic!("{e}"));
+    drop(crate::store::Store::open(&store).unwrap_or_else(|e| panic!("{e}")));
+    let link = dir.0.join("link");
+    std::os::unix::fs::symlink(&store, &link).unwrap_or_else(|e| panic!("{e}"));
+    let mut spelled = link.as_os_str().to_owned();
+    for _ in 0..2 {
+        spelled.push("/");
+        assert!(
+            VerifyRoot::open(Path::new(&spelled)).is_err(),
+            "{spelled:?} must be refused as a symlink"
+        );
+    }
+    // A final `.` or `..` would resolve the link on the way to it.
+    for tail in ["/.", "/..", "/./", "/../"] {
+        let mut dotted = link.as_os_str().to_owned();
+        dotted.push(tail);
+        assert!(
+            VerifyRoot::open(Path::new(&dotted)).is_err(),
+            "{dotted:?} must be refused, never resolved through the link"
+        );
+    }
+    let mut store_slash = store.as_os_str().to_owned();
+    store_slash.push("/");
+    assert!(
+        VerifyRoot::open(Path::new(&store_slash)).is_ok(),
+        "a real directory spelled with a trailing slash is still anchored"
+    );
+}
+
+/// An empty path names no directory. The path-based walk joined marker
+/// names onto it and so verified the current directory; the anchored walk
+/// refuses it (exit 2, nothing on stdout). The binary-level test in
+/// granary-cli's `harvest_integration` runs it inside a store, where the
+/// path-based walk exited 0.
+#[test]
+fn an_empty_root_path_is_cannot_open() {
+    let (code, out, _err) = run_capture(Path::new(""));
+    assert_eq!((code, out.as_str()), (2, ""));
+}
+
+/// A fanout with read but no search permission keeps the path-based
+/// walk's shape: it is listed, and each entry, which cannot be opened, is
+/// one `foreign` finding.
+#[test]
+fn a_read_only_fanout_reports_each_entry() {
+    if bypasses_permissions() {
+        return;
+    }
+    let store = ScratchDir::new();
+    drop(crate::store::Store::open(&store.0).unwrap_or_else(|e| panic!("{e}")));
+    let hex = write_object(&store.0, b"an object in a read-only fanout").digest_hex();
+    let fanout = store.0.join("objects").join(&hex[..2]);
+    let (code, out, err) = run_with_mode(&store.0, &fanout, 0o400);
+    assert_eq!(
+        (code, out),
+        (1, format!("foreign\tobjects/{}/{hex}\t-\t-\n", &hex[..2])),
+        "stderr {err:?}"
+    );
+}
+
+/// A root whose own path fits `PATH_MAX` but whose marker path would not
+/// is verified: every read is relative to the anchored root, so no path
+/// longer than the root's is ever formed. The path-based walk joined the
+/// marker name onto the root and refused it (exit 2, `ENAMETOOLONG`); one
+/// whose markers fit but whose object paths did not reported those
+/// objects `foreign` (exit 1).
+#[test]
+fn a_root_near_path_max_is_verified_through_its_anchor() {
+    let scratch = ScratchDir::new();
+    // Budget against the path the kernel resolves: Darwin spells the
+    // temporary directory `/var/...` and resolves it to `/private/var/...`.
+    let base = fs::canonicalize(&scratch.0).unwrap_or_else(|e| panic!("{e}"));
+    let store = base.join("s");
+    drop(crate::store::Store::open(&store).unwrap_or_else(|e| panic!("{e}")));
+    // Populated, so the fanout and object opens run at depth too: a valid
+    // object must verify, and a corrupt one must be read and reported.
+    write_object(&store, b"a valid object at depth");
+    let corrupt = write_object(&store, b"an object corrupted at depth").digest_hex();
+    let corrupt_rel = format!("objects/{}/{corrupt}", &corrupt[..2]);
+    fs::write(store.join(&corrupt_rel), b"not the hashed bytes").unwrap_or_else(|e| panic!("{e}"));
+    let path_max = usize::try_from(libc::PATH_MAX).unwrap_or_else(|e| panic!("{e}"));
+    // The root path is PATH_MAX - 2 bytes long (room for its NUL), so
+    // `<root>/granary-store` exceeds PATH_MAX.
+    let target = path_max - 2;
+    let mut deep = base.clone();
+    while deep.as_os_str().len() + 1 + 200 + 1 + 1 < target {
+        deep.push("d".repeat(200));
+        fs::create_dir(&deep).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let last = target - deep.as_os_str().len() - 1;
+    assert!((1..=255).contains(&last), "final component length {last}");
+    let root = deep.join("r".repeat(last));
+    assert_eq!(root.as_os_str().len(), target);
+    assert!(root.as_os_str().len() + 1 + crate::store::MARKER_NAME.len() > path_max);
+    fs::rename(&store, &root).unwrap_or_else(|e| panic!("{e}"));
+    let (code, out, err) = run_capture(&root);
+    assert_eq!(code, 1, "stdout {out:?} stderr {err:?}");
+    let findings: Vec<&str> = out.lines().collect();
+    assert_eq!(findings.len(), 1, "exactly the corrupt object: {out:?}");
+    assert!(
+        findings
+            .first()
+            .is_some_and(|line| line.starts_with("corrupt\t") && line.contains(&corrupt_rel)),
+        "the corrupt object is read and reported, the valid one verifies: {out:?}"
+    );
+}
+
+/// Only a fanout absent at its OPEN is a concurrent removal. A fanout that
+/// was opened but whose listing failed — `NotFound` from setting up the
+/// stream included — is unreadable, so its objects are never skipped
+/// silently or concluded `dropped`.
+#[test]
+fn a_fanout_whose_listing_fails_after_open_is_unreadable_not_removed() {
+    let not_found = || io::Error::from(io::ErrorKind::NotFound);
+    let removed = open_and_list_fanout::<(), ()>(Err(not_found()), |()| Ok(()));
+    assert!(matches!(removed, FanoutListing::Removed));
+    let unopenable = open_and_list_fanout::<(), ()>(
+        Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        |()| Ok(()),
+    );
+    assert!(matches!(unopenable, FanoutListing::Unreadable));
+    let stream_gone = open_and_list_fanout::<(), ()>(Ok(()), |()| Err(not_found()));
+    assert!(matches!(stream_gone, FanoutListing::Unreadable));
+    let listed = open_and_list_fanout::<(), u8>(Ok(()), |()| Ok(7));
+    assert!(matches!(listed, FanoutListing::Listed((), 7)));
 }

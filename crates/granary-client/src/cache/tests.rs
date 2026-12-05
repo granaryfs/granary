@@ -4972,7 +4972,7 @@ fn open_for_verify_loads_a_trusted_index_when_the_lock_is_free() {
     cache.insert(&id1, &b1);
     cache.close().unwrap_or_else(|e| panic!("{e}"));
 
-    let vc = Cache::open_for_verify(&dir.0).unwrap_or_else(|e| panic!("{e}"));
+    let vc = open_for_verify_path(&dir.0).unwrap_or_else(|e| panic!("{e}"));
     let VerifyCache::WithIndex { index, .. } = vc else {
         panic!("expected index mode when the lock is free");
     };
@@ -4987,7 +4987,7 @@ fn open_for_verify_is_report_only_when_the_lock_is_held() {
     let dir = ScratchDir::new();
     let holder = open(&dir.0, 1_000_000); // keep the writer lock held
 
-    let vc = Cache::open_for_verify(&dir.0).unwrap_or_else(|e| panic!("{e}"));
+    let vc = open_for_verify_path(&dir.0).unwrap_or_else(|e| panic!("{e}"));
     assert!(
         matches!(vc, VerifyCache::ReportOnly),
         "a held lock must yield report-only, never a block or a mutation"
@@ -4998,7 +4998,7 @@ fn open_for_verify_is_report_only_when_the_lock_is_held() {
 #[test]
 fn open_for_verify_creates_nothing_on_a_bare_directory() {
     let dir = ScratchDir::new(); // exists, but no marker/lock/etc.
-    let err = Cache::open_for_verify(&dir.0)
+    let err = open_for_verify_path(&dir.0)
         .expect_err("a bare directory with no cache marker must be refused");
     assert!(
         matches!(err, CacheError::Incompatible { .. }),
@@ -5031,7 +5031,7 @@ fn a_foreign_tuple_is_refused_through_open_for_verify() {
     );
     fs::write(&marker_path, tampered).unwrap_or_else(|e| panic!("{e}"));
 
-    let err = Cache::open_for_verify(&dir.0)
+    let err = open_for_verify_path(&dir.0)
         .expect_err("a foreign chunker tuple must be refused through open_for_verify");
     assert!(
         matches!(err, CacheError::Incompatible { .. }),
@@ -5053,7 +5053,7 @@ fn open_for_verify_ignores_the_origin_value() {
     };
     drop(open_with(&dir.0, 1_000_000, &odd_origin).unwrap_or_else(|e| panic!("{e}")));
 
-    let vc = Cache::open_for_verify(&dir.0)
+    let vc = open_for_verify_path(&dir.0)
         .unwrap_or_else(|e| panic!("an unusual-but-well-formed origin must still open: {e}"));
     assert!(matches!(vc, VerifyCache::WithIndex { .. }));
 }
@@ -5068,7 +5068,7 @@ fn open_for_verify_refuses_a_missing_origin_line() {
     fs::write(&marker_path, tuple_only).unwrap_or_else(|e| panic!("{e}"));
 
     let err =
-        Cache::open_for_verify(&dir.0).expect_err("a marker with no origin line must be refused");
+        open_for_verify_path(&dir.0).expect_err("a marker with no origin line must be refused");
     assert!(
         matches!(err, CacheError::Incompatible { .. }),
         "got {err:?}"
@@ -5086,7 +5086,7 @@ fn open_for_verify_refuses_a_symlinked_lock() {
     std::os::unix::fs::symlink(&outside_file, dir.0.join("lock")).unwrap_or_else(|e| panic!("{e}"));
 
     let err =
-        Cache::open_for_verify(&dir.0).expect_err("a symlinked lock must be refused (O_NOFOLLOW)");
+        open_for_verify_path(&dir.0).expect_err("a symlinked lock must be refused (O_NOFOLLOW)");
     assert!(matches!(err, CacheError::Io { .. }), "got {err:?}");
     assert_eq!(
         fs::read(&outside_file).unwrap_or_else(|e| panic!("{e}")),
@@ -5106,8 +5106,8 @@ fn open_for_verify_refuses_a_symlinked_objects_dir() {
     std::os::unix::fs::symlink(&elsewhere.0, dir.0.join("objects"))
         .unwrap_or_else(|e| panic!("{e}"));
 
-    let err = Cache::open_for_verify(&dir.0)
-        .expect_err("a symlinked objects/ must be refused, not walked");
+    let err =
+        open_for_verify_path(&dir.0).expect_err("a symlinked objects/ must be refused, not walked");
     assert!(matches!(err, CacheError::Io { .. }), "got {err:?}");
 }
 
@@ -5120,7 +5120,7 @@ fn open_for_verify_refuses_a_symlinked_index_dir() {
     let elsewhere = ScratchDir::new();
     std::os::unix::fs::symlink(&elsewhere.0, dir.0.join("index")).unwrap_or_else(|e| panic!("{e}"));
 
-    let err = Cache::open_for_verify(&dir.0)
+    let err = open_for_verify_path(&dir.0)
         .expect_err("a symlinked index/ must be refused, not read or written through");
     assert!(matches!(err, CacheError::Io { .. }), "got {err:?}");
 }
@@ -5142,7 +5142,7 @@ fn open_for_verify_refuses_a_symlinked_txn_dir() {
     fs::write(&victim, b"untouched").unwrap_or_else(|e| panic!("{e}"));
     std::os::unix::fs::symlink(&elsewhere.0, dir.0.join("txn")).unwrap_or_else(|e| panic!("{e}"));
 
-    let err = Cache::open_for_verify(&dir.0)
+    let err = open_for_verify_path(&dir.0)
         .expect_err("a symlinked txn/ must be refused, not staged through");
     assert!(matches!(err, CacheError::Io { .. }), "got {err:?}");
     assert!(
@@ -5167,7 +5167,7 @@ fn load_index_read_only_never_rewrites_a_corrupt_snapshot() {
 
     // NOT "folds to empty" any more — that WAS the false-clean.
     // A snapshot that exists and cannot be decoded is reported.
-    match load_index_read_only(&dir.0) {
+    match load_index_read_only_path(&dir.0).unwrap_or_else(|e| panic!("{e}")) {
         VerifyIndex::Untrusted { rel_path, .. } => assert_eq!(rel_path, "index/snapshot"),
         VerifyIndex::Trusted(state) => panic!(
             "a corrupt snapshot must never read as a trustworthy index — folding it to \
@@ -5177,6 +5177,36 @@ fn load_index_read_only_never_rewrites_a_corrupt_snapshot() {
     }
     let after = fs::read(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(before, after, "load_index_read_only must never write");
+}
+
+/// `index/` swapped for a symlink after `open_for_verify`'s structural
+/// check is the same tamper that check refuses, so the loader refuses it
+/// too (cannot-open), rather than reporting `index/snapshot` as an
+/// untrustworthy finding and exiting 1. An absent `index/` stays the
+/// legitimate empty state.
+#[test]
+fn load_index_read_only_refuses_an_index_symlinked_after_the_structural_check() {
+    let dir = ScratchDir::new();
+    let mut cache = open(&dir.0, 1_000_000);
+    let (id1, b1) = id_of(72);
+    cache.insert(&id1, &b1);
+    cache.close().unwrap_or_else(|e| panic!("{e}"));
+    let elsewhere = ScratchDir::new();
+    fs::rename(dir.0.join("index"), elsewhere.0.join("index")).unwrap_or_else(|e| panic!("{e}"));
+    std::os::unix::fs::symlink(elsewhere.0.join("index"), dir.0.join("index"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    match load_index_read_only_path(&dir.0) {
+        Err(CacheError::Io { context, .. }) => assert_eq!(context, "verify: stat index/"),
+        other => panic!("a symlinked index/ must be refused, got {other:?}"),
+    }
+
+    let absent = ScratchDir::new();
+    drop(open(&absent.0, 1_000_000));
+    fs::remove_dir_all(absent.0.join("index")).unwrap_or_else(|e| panic!("{e}"));
+    match load_index_read_only_path(&absent.0) {
+        Ok(VerifyIndex::Trusted(state)) => assert!(state.entries.is_empty()),
+        other => panic!("an absent index/ is the empty state, got {other:?}"),
+    }
 }
 
 /// A TORN TAIL is not the same as an untrustworthy journal.
@@ -5206,7 +5236,9 @@ fn a_torn_journal_tail_is_trusted_up_to_its_clean_prefix() {
     fs::write(&journal_path, &bytes).unwrap_or_else(|e| panic!("{e}"));
 
     let before = fs::read(&journal_path).unwrap_or_else(|e| panic!("{e}"));
-    let VerifyIndex::Trusted(index) = load_index_read_only(&dir.0) else {
+    let VerifyIndex::Trusted(index) =
+        load_index_read_only_path(&dir.0).unwrap_or_else(|e| panic!("{e}"))
+    else {
         panic!("a torn TAIL is a decodable prefix, not an untrustworthy journal");
     };
     assert!(
@@ -5285,4 +5317,15 @@ fn bundle_projection_uses_writer_counters_or_degraded_tag_without_io() {
         cache.bundle_projection() == BundleCache::ReadOnlyDegraded,
         "degraded cache invented writer counters"
     );
+}
+
+/// The verify open anchored the way `gran verify` anchors it.
+fn open_for_verify_path(root: &Path) -> Result<VerifyCache, CacheError> {
+    let anchored = crate::fsguard::at::anchor(root, true).unwrap_or_else(|e| panic!("{e}"));
+    Cache::open_for_verify(&anchored, root)
+}
+
+fn load_index_read_only_path(root: &Path) -> Result<VerifyIndex, CacheError> {
+    let anchored = crate::fsguard::at::anchor(root, true).unwrap_or_else(|e| panic!("{e}"));
+    load_index_read_only(&anchored, root)
 }

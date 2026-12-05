@@ -164,12 +164,14 @@ hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 # tables, every line, with two divergences in the rust lint table:
 # `unsafe_code = "deny"` in place of `"forbid"`, and `linker_messages`
 # (its reason is beside it). `deny` still refuses unsafe code
-# everywhere in the crate EXCEPT the six named `#[expect(unsafe_code,
+# everywhere in the crate EXCEPT the seven named `#[expect(unsafe_code,
 # reason = "...")]` sites: one in `cache/write.rs` (the macOS
 # plain-`fsync` call), two in `cache/space.rs` (the two `FreeSpace`
 # platform calls), and one in `custody.rs` (the Apple-only extended-ACL
 # probe, shared by the CLI's seed and the TLS client's key), and two
-# in `publication_store/archive.rs` (Linux/macOS no-replace rename). The
+# in `publication_store/archive.rs` (Linux/macOS no-replace rename),
+# and one in `fsguard/at/stream.rs` (the directory reader on every unix target,
+# which reads `dirent` fields by raw pointer as std does). The
 # process-credential and set-ID-taint snapshot is `granary-cli`'s. No gate
 # reads this prose, so its count and ownership need manual checking when
 # these sites move.

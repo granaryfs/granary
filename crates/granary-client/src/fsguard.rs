@@ -54,6 +54,7 @@ use std::io;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
+pub(crate) mod at;
 mod private_archive;
 pub use private_archive::{
     ArchiveSources, MountedNamespace, PrivateArchiveError, PrivateArchiveErrorClass,

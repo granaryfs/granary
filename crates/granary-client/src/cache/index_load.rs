@@ -40,7 +40,7 @@ use granary_store::bounds::META_MAX_BYTES;
 
 use crate::fsguard;
 
-use super::paths::{decode_hex_digest, io_err, is_lower_hex};
+use super::paths::{decode_hex_digest, io_err, is_lower_hex, symlinked_structural_dir};
 use super::space::free_space_precheck;
 use super::write::atomic_write;
 use super::{CacheError, FreeSpace, INDEX_FILE_MAX_BYTES, VerifyIndex, walk_adoption_cap};
@@ -378,7 +378,18 @@ pub(super) enum IndexFileRead {
 /// identical discipline) — still refusing an over-cap file before any
 /// content read.
 pub(super) fn read_index_file_bounded(path: &Path, what: &'static str) -> IndexFileRead {
-    let f = match fsguard::open_regular_read(path) {
+    read_opened_index_file(fsguard::open_regular_read(path), path, what)
+}
+
+/// [`read_index_file_bounded`]'s classification of one open, shared with
+/// the descriptor-relative verify read so the two cannot drift. `path`
+/// only names the file in the over-bound diagnostic.
+fn read_opened_index_file(
+    opened: io::Result<std::fs::File>,
+    path: &Path,
+    what: &'static str,
+) -> IndexFileRead {
+    let f = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return IndexFileRead::Absent,
         // Includes ELOOP (a symlink) and `InvalidData` (a FIFO, socket
@@ -613,15 +624,63 @@ pub(super) fn load_index(
 /// option of a `pub(crate) use` re-export from the parent, which compiles
 /// against a `pub(crate)` item and is refused against a `pub(super)` one
 /// (`E0364`). Nothing outside `cache` calls this function.
-pub(super) fn load_index_read_only(root: &Path) -> VerifyIndex {
-    let snapshot_path = root.join("index").join("snapshot");
-    let journal_path = root.join("index").join("journal");
+///
+/// Both files are read relative to `root`, the verify run's anchored root
+/// descriptor, through one held `index/` descriptor opened for search
+/// only (so, like the path-based reads, it needs no read permission on
+/// `index/`) and without following a symlink. An `index/` absent there
+/// reads as two absent files. One that is a symlink — swapped in after
+/// `Cache::open_for_verify`'s structural check — is refused with that
+/// check's own error (cannot-open), never read through or reported as a
+/// finding. Any other failure to open it as a directory (a regular file,
+/// `EACCES`) reads as two untrustworthy files, the class a path-based
+/// read of the two files reached.
+///
+/// What holds under concurrent replacement: `index/` is never read
+/// through a symlink, whatever is swapped in when. A symlink seen by the
+/// failed open's own error (`ELOOP`) or by the non-following stat after
+/// it is refused. If a symlink at the open is replaced by a regular file
+/// before that stat, the run reports an untrustworthy index (exit 1)
+/// rather than the refusal (exit 2); either way nothing behind the link
+/// was read.
+///
+/// # Errors
+/// `index/` is a symlink.
+pub(super) fn load_index_read_only(
+    root: &std::fs::File,
+    display_root: &Path,
+) -> Result<VerifyIndex, CacheError> {
+    let index_display = display_root.join("index");
+    let index_name = std::ffi::OsStr::new("index");
+    let index_dir = fsguard::at::search_directory(root, index_name);
+    // A non-following directory open of a symlink fails with `ELOOP`, or
+    // `ENOTDIR` under `O_PATH`, which a regular file also gives: a
+    // non-following stat tells them apart.
+    if let Err(e) = &index_dir
+        && e.kind() != io::ErrorKind::NotFound
+        && (e.raw_os_error() == Some(libc::ELOOP)
+            || matches!(fsguard::at::is_symlink(root, index_name), Ok(true)))
+    {
+        return Err(symlinked_structural_dir("verify: stat index/"));
+    }
+    let read = |name: &str, what: &'static str| match &index_dir {
+        Ok(dir) => {
+            let display = index_display.join(name);
+            read_opened_index_file(
+                fsguard::at::regular_read(dir, std::ffi::OsStr::new(name), &display),
+                &display,
+                what,
+            )
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => IndexFileRead::Absent,
+        Err(_) => IndexFileRead::Untrustworthy,
+    };
 
     // BOTH reads happen before the decision, exactly as `load_index`
     // does it — the pair is what is trustworthy or not, never one file
     // considered alone.
-    let snapshot_read = read_index_file_bounded(&snapshot_path, "snapshot");
-    let journal_read = read_index_file_bounded(&journal_path, "journal");
+    let snapshot_read = read("snapshot", "snapshot");
+    let journal_read = read("journal", "journal");
 
     let untrusted_snapshot = |detail: &'static str| VerifyIndex::Untrusted {
         rel_path: "index/snapshot",
@@ -634,7 +693,7 @@ pub(super) fn load_index_read_only(root: &Path) -> VerifyIndex {
 
     let snap_entries = match snapshot_read {
         IndexFileRead::Absent => {
-            return match journal_read {
+            return Ok(match journal_read {
                 // The only legitimate empty state: nothing has ever
                 // been written here. Every object on disk is then
                 // reported `adopted`, which is TRUE.
@@ -647,18 +706,20 @@ pub(super) fn load_index_read_only(root: &Path) -> VerifyIndex {
                 // run has no rebuild, so it reports rather than
                 // pretending the index is empty.
                 _ => untrusted_snapshot("snapshot absent beside a present journal"),
-            };
+            });
         }
         IndexFileRead::Untrustworthy => {
-            return untrusted_snapshot("snapshot unreadable or over the size bound");
+            return Ok(untrusted_snapshot(
+                "snapshot unreadable or over the size bound",
+            ));
         }
         IndexFileRead::Present(bytes) => match cacheindex::decode_snapshot(&bytes) {
             Ok(entries) => entries,
-            Err(_) => return untrusted_snapshot("snapshot failed to decode"),
+            Err(_) => return Ok(untrusted_snapshot("snapshot failed to decode")),
         },
     };
 
-    match journal_read {
+    Ok(match journal_read {
         // The documented creation-crash window (snapshot present, no
         // journal) — the snapshot stands on its own.
         IndexFileRead::Absent => VerifyIndex::Trusted(cacheindex::fold(snap_entries, &[])),
@@ -674,7 +735,7 @@ pub(super) fn load_index_read_only(root: &Path) -> VerifyIndex {
             // path has no writer.
             Ok((records, _tail)) => VerifyIndex::Trusted(cacheindex::fold(snap_entries, &records)),
         },
-    }
+    })
 }
 
 #[cfg(test)]

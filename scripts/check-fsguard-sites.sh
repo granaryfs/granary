@@ -860,6 +860,12 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # The regular-file unmerged custody row licenses replacing its fixture's
 # unmerged/ directory with a file and reading that file back unchanged.
 # Thus 233 + 1 = 234.
+# `gran verify`'s object walk no longer needs its read_dir licence: it lists
+# `objects/` and each fanout through held descriptors (fsguard::at) instead
+# of re-resolving them by path. Thus 234 - 1 = 233.
+# `fsguard/at/tests.rs` (`#![cfg(test)]`) adds one file-scoped licence for
+# the listing rows' fixtures on their own scratch directories. Thus
+# 233 + 1 = 234.
 EXPECTED_LICENSED_SITES=234
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's

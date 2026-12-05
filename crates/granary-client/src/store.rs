@@ -126,7 +126,16 @@ pub fn is_store_marker(path: &Path) -> bool {
 /// (`gran harvest`'s source check) keeps the boolean.
 #[must_use]
 pub(crate) fn probe_store_marker(path: &Path) -> MarkerProbe {
-    match read_marker_bounded(path) {
+    marker_probe(read_marker_bounded(path))
+}
+
+/// [`probe_store_marker`] relative to an anchored verify root.
+pub(crate) fn probe_store_marker_at(root: &File, display_root: &Path) -> MarkerProbe {
+    marker_probe(read_marker_bounded_at(root, display_root))
+}
+
+fn marker_probe(read: io::Result<MarkerRead>) -> MarkerProbe {
+    match read {
         Ok(MarkerRead::Present(found)) => {
             if found
                 .lines()
@@ -182,7 +191,24 @@ fn read_marker_bounded(path: &Path) -> io::Result<MarkerRead> {
     // process rebuilds under a directory it may not own, so the open
     // must refuse a symlink and must not BLOCK on a FIFO. See that
     // module for why a byte cap is no defence against the second.
-    let f = match fsguard::open_regular_read(path) {
+    read_opened_marker(fsguard::open_regular_read(path))
+}
+
+/// [`read_marker_bounded`] under an anchored root: the marker is opened
+/// relative to the held descriptor, never by a path resolved again.
+fn read_marker_bounded_at(root: &File, display_root: &Path) -> io::Result<MarkerRead> {
+    read_opened_marker(fsguard::at::regular_read(
+        root,
+        std::ffi::OsStr::new(MARKER_NAME),
+        &display_root.join(MARKER_NAME),
+    ))
+}
+
+/// Classify one marker open and read it bounded. Shared by the path and
+/// descriptor forms so the two cannot drift on what counts as absent,
+/// foreign or unreadable.
+fn read_opened_marker(opened: io::Result<File>) -> io::Result<MarkerRead> {
+    let f = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(MarkerRead::Absent),
         // BOTH spellings of "this is not a regular file". `fsguard`
@@ -547,10 +573,12 @@ impl Store {
     /// size bound, not UTF-8, or disagrees with this build's store version, chunker specification or hash algorithm;
     /// [`StoreError::Io`] for anything else, including a symlinked
     /// `objects/`.
-    pub(crate) fn open_for_verify(root: &Path) -> Result<(), StoreError> {
-        let marker = root.join(MARKER_NAME);
+    ///
+    /// Every read is relative to `root`, the verify run's anchored root
+    /// descriptor; `display_root` only names it in diagnostics.
+    pub(crate) fn open_for_verify(root: &File, display_root: &Path) -> Result<(), StoreError> {
         let expected = marker_contents();
-        match read_marker_bounded(&marker).map_err(io_err("read marker"))? {
+        match read_marker_bounded_at(root, display_root).map_err(io_err("read marker"))? {
             MarkerRead::Present(found) if found == expected => {}
             MarkerRead::Present(found) => {
                 return Err(StoreError::Incompatible {
@@ -578,7 +606,7 @@ impl Store {
                 });
             }
         }
-        refuse_symlinked_verify_dir(&root.join("objects"), "verify: stat objects/")
+        refuse_symlinked_verify_dir(root, "objects", "verify: stat objects/")
     }
 
     fn object_path(&self, id: &GrainId) -> PathBuf {
@@ -969,23 +997,24 @@ fn create_structural_dir(path: &Path, context: impl Into<String>) -> Result<(), 
 /// The verify path's own structural-directory guard: refuses a symlink
 /// the same way [`create_structural_dir`] does, but never creates
 /// anything — a verify open must not repair a missing directory, only
-/// classify or refuse it. `read_dir` follows a symlinked INTERMEDIATE
-/// path component regardless of any `O_NOFOLLOW` a later, final-
-/// component file open under it might carry, so this closes what a
-/// per-file `O_NOFOLLOW` cannot: a symlinked `objects/` itself.
-/// Exhaustive on the lstat result and FAIL CLOSED on the unexpected
-/// arm — `is_ok_and` would treat a transient lstat error (`EIO`,
-/// `EACCES`) as "not a symlink" and let the caller proceed as if the
-/// directory were safe.
-fn refuse_symlinked_verify_dir(path: &Path, context: impl Into<String>) -> Result<(), StoreError> {
+/// classify or refuse it. A non-following `fstatat` of `name` directly
+/// under the anchored `root` descriptor, so a symlinked `objects/` is
+/// refused with this diagnostic before the walk's own non-following open.
+/// Exhaustive on the result and FAIL CLOSED on the unexpected arm —
+/// `is_ok_and` would treat a transient error (`EIO`, `EACCES`) as "not a
+/// symlink" and let the caller proceed as if the directory were safe.
+fn refuse_symlinked_verify_dir(
+    root: &File,
+    name: &str,
+    context: impl Into<String>,
+) -> Result<(), StoreError> {
     let context = context.into();
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(io_err(context)(io::Error::other(
+    match fsguard::at::is_symlink(root, std::ffi::OsStr::new(name)) {
+        Ok(true) => Err(io_err(context)(io::Error::other(
             "a verify-path structural store directory is a symlink; refusing to walk or write \
              through it",
         ))),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(false) => Ok(()),
         Err(e) => Err(io_err(context)(e)),
     }
 }
