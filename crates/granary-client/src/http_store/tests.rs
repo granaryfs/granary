@@ -419,3 +419,83 @@ fn intent_scope_accepts_unsorted_duplicate_configured_pins() {
         "different pin set remains refused"
     );
 }
+
+/// #94: a port that is not a number in 1..=65535 is refused before any
+/// connection, so it never reaches a connector that would dial the default
+/// HTTPS port (out of range, not a number) or port 0 instead. The refusal
+/// renders none of the rejected port's bytes. An empty port (`https://h:`)
+/// is valid URL syntax for the default port and stays accepted.
+#[test]
+fn check_base_refuses_an_invalid_or_zero_port() {
+    let mut wrong = Vec::new();
+    for (base, port) in [
+        ("https://h:65536", "65536"),
+        ("https://h:99999", "99999"),
+        ("https://h:abc", "abc"),
+        ("https://h:0", "0"),
+        ("https://[::1]:0", "0"),
+        ("https://[::1]:abc", "abc"),
+    ] {
+        match check_base(base) {
+            Err(HttpStoreError::BadBase { reason })
+                if reason.contains("one to five digits") && !reason.contains(port) => {}
+            got => wrong.push(format!(
+                "{base}: expected a port BadBase without the port's bytes, got {got:?}"
+            )),
+        }
+    }
+    // Stray brackets let the URI parser keep an authority whose written
+    // host or port the connector would not dial.
+    for base in [
+        "https://example.com:8443[::1]",
+        "https://example.com:8443[]",
+        "https://127.0.0.1:65536[::1]",
+        "https://[::1]x:1",
+    ] {
+        match check_base(base) {
+            Err(HttpStoreError::BadBase { reason }) if reason.contains("brackets") => {}
+            got => wrong.push(format!(
+                "{base}: expected a BadBase naming the brackets, got {got:?}"
+            )),
+        }
+    }
+    // Spellings the URI parser reads as a valid port: longer than five
+    // digits (zero-padded) or signed.
+    for base in ["https://h:000001", "https://h:+443"] {
+        match check_base(base) {
+            Err(HttpStoreError::BadBase { reason }) if reason.contains("one to five digits") => {}
+            got => wrong.push(format!("{base}: expected a port BadBase, got {got:?}")),
+        }
+    }
+    // Brackets around a name or a scoped address, and an empty host.
+    for (base, reason_part) in [
+        ("https://[localhost]:8443", "IPv6"),
+        ("https://[127.0.0.1]:8443", "IPv6"),
+        ("https://[fe80::1%25en0]:8443", "IPv6"),
+        ("https://[]", "IPv6"),
+        ("https://[]:8443", "IPv6"),
+        ("https://:8443", "must name a host"),
+        ("https://:", "must name a host"),
+    ] {
+        match check_base(base) {
+            Err(HttpStoreError::BadBase { reason }) if reason.contains(reason_part) => {}
+            got => wrong.push(format!(
+                "{base}: expected a BadBase naming {reason_part:?}, got {got:?}"
+            )),
+        }
+    }
+    for base in [
+        "https://h",
+        "https://h:",
+        "https://h:443",
+        "https://h:8443",
+        "https://[::1]",
+        "https://[::1]:8443",
+    ] {
+        let got = check_base(base);
+        if got.as_deref().ok() != Some(base) {
+            wrong.push(format!("control {base}: expected Ok, got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
