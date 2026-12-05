@@ -2168,3 +2168,87 @@ async fn selected_recovery_merges_identical_concurrent_additions() {
         vec![b"other".to_vec(), b"x".to_vec()]
     );
 }
+
+/// The REOPENED carrier's phase and its Release request, if any, as
+/// (attempts, terminal, answered).
+fn reopened_carrier(scratch: &Scratch, io: &SimIo) -> (Phase, Option<(u32, bool, bool)>) {
+    let store = WritableStore::new(
+        Store::open(&scratch.0).unwrap(),
+        settings(scratch),
+        io.clone(),
+        &mut Entropy(91),
+        crate::FaultControl::default(),
+        |_, _| true,
+    )
+    .unwrap();
+    let release = store
+        .snapshot()
+        .pending
+        .iter()
+        .find(|p| p.operation == granary_core::overlay_ownership::Operation::Release)
+        .map(|p| (p.attempts, p.terminal, p.answered));
+    (store.snapshot().phase, release)
+}
+
+/// #89: an acknowledged takeover on a store with no journal publishes the
+/// selected root exactly, then releases the writer. A publication that
+/// spends the whole 30 s entry budget must not strand that Release: the
+/// command succeeds, the Release is sent and answered, the authority row
+/// ends Released, and a reopened store keeps a released carrier with its
+/// answered Release. The no-delay control takes the same path in time.
+#[test]
+fn no_journal_release_is_sent_after_a_publication_spends_the_entry_budget() {
+    for delay in [None, Some(std::time::Duration::from_secs(31))] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let fx = runtime.block_on(Fixture::new());
+        let prepared = runtime.block_on(one_file(&fx.remote, b"a", b"recovered a", WRITER));
+        let (scratch, _selection, authority) = selection(&prepared);
+        *fx.remote.authority.lock().unwrap() = authority;
+        *fx.remote.probe_delay.lock().unwrap() = delay;
+        let io = SimIo::default();
+        let sends_before = fx.remote.recovery_sends.load(Ordering::Relaxed);
+        let started = crate::TokioSyncRuntime.now();
+        let result = command_on_with_io(
+            &scratch,
+            &fx.remote,
+            &runtime,
+            WRITER,
+            Some(WRITER),
+            io.clone(),
+        );
+        let elapsed = started.elapsed();
+        if delay.is_some() {
+            assert!(
+                elapsed > std::time::Duration::from_secs(30),
+                "premise: the publication spent the entry budget, elapsed {elapsed:?}"
+            );
+        }
+        assert!(result.is_ok(), "delay {delay:?}: {result:?}");
+        assert_eq!(
+            fx.remote.publication_sends.lock().unwrap().len(),
+            1,
+            "delay {delay:?}: exactly one publication"
+        );
+        assert_eq!(
+            fx.remote.recovery_sends.load(Ordering::Relaxed) - sends_before,
+            2,
+            "delay {delay:?}: the takeover and the Release were both sent"
+        );
+        assert_eq!(
+            fx.remote.authority.lock().unwrap().row.unwrap().state,
+            ReceiptState::Released,
+            "delay {delay:?}: the authority row ends Released"
+        );
+        let (phase, release) = reopened_carrier(&scratch, &io);
+        assert_eq!(phase, Phase::Released, "delay {delay:?}: reopened carrier");
+        assert!(
+            matches!(release, Some((attempts, true, true)) if attempts >= 1),
+            "delay {delay:?}: reopened carrier keeps its answered Release: {release:?}"
+        );
+    }
+}
