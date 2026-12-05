@@ -22,6 +22,7 @@ SPEC = importlib.util.spec_from_file_location('ready_metadata_checker', CHECK)
 CHECKER = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = CHECKER
 SPEC.loader.exec_module(CHECKER)
+REPO = 'granaryfs/granary'
 BODY = 'Explain why the runner check needs a timeout.'
 CLASS = 'Class: E'
 ASSISTED = 'Assisted-by: none'
@@ -35,7 +36,7 @@ class ReadyMetadataTests(unittest.TestCase):
         self.event = Path(temp.name) / 'event.json'
         environment = patch.dict('os.environ', {
             'GITHUB_EVENT_NAME': 'pull_request',
-            'GITHUB_REPOSITORY': 'granaryfs/granary',
+            'GITHUB_REPOSITORY': REPO,
         })
         environment.start()
         self.addCleanup(environment.stop)
@@ -47,10 +48,10 @@ class ReadyMetadataTests(unittest.TestCase):
         pr = dict(event['pull_request'])
         event['pull_request'] = pr
         event.setdefault('action', 'opened')
-        event.setdefault('repository', {'full_name': 'granaryfs/granary'})
+        event.setdefault('repository', {'full_name': REPO})
         event.setdefault('number', 9)
         pr.setdefault('number', 9)
-        pr.setdefault('base', {'repo': {'full_name': 'granaryfs/granary'}})
+        pr.setdefault('base', {'repo': {'full_name': REPO}})
         return event
 
     def fetch_viewer(self, event):
@@ -445,19 +446,12 @@ class ReadyMetadataTests(unittest.TestCase):
                 CHECKER.local_origin(body)
 
     def test_missing_viewer_credential_refuses(self):
-        repo = 'granaryfs/granary'
-        event = {
-            'action': 'opened',
-            'repository': {'full_name': repo},
-            'number': 9,
-            'pull_request': {
-                'number': 9, 'draft': False, 'body': f'{BODY}\n\n{FIELDS}',
-                'base': {'repo': {'full_name': repo}},
-            },
-        }
+        event = self.with_identity({
+            'pull_request': {'draft': False, 'body': f'{BODY}\n\n{FIELDS}'},
+        })
         with patch.dict('os.environ', {
             'GITHUB_EVENT_NAME': 'pull_request',
-            'GITHUB_REPOSITORY': repo,
+            'GITHUB_REPOSITORY': REPO,
             'GITHUB_TOKEN': '',
         }, clear=True):
             with self.assertRaises(CHECKER.Unavailable) as caught:
@@ -510,16 +504,8 @@ class ReadyMetadataTests(unittest.TestCase):
         self.ready('Class: E\nAssisted-by: 🤖', 'visible')
 
     def test_graphql_response_boundary(self):
-        repo = 'granaryfs/granary'
         body = f'{BODY}\n\n{FIELDS}'
-        event = {
-            'action': 'opened',
-            'repository': {'full_name': repo}, 'number': 9,
-            'pull_request': {
-                'number': 9, 'draft': False, 'body': body,
-                'base': {'repo': {'full_name': repo}},
-            },
-        }
+        event = self.with_identity({'pull_request': {'draft': False, 'body': body}})
 
         class Headers:
             def __init__(self, content_type, content_length=None):
@@ -555,7 +541,7 @@ class ReadyMetadataTests(unittest.TestCase):
             pull = {'number': 9, 'body': body, 'bodyHTML': good_html}
             pull.update(changes)
             return json.dumps({'data': {'repository': {
-                'nameWithOwner': repo, 'pullRequest': pull,
+                'nameWithOwner': REPO, 'pullRequest': pull,
             }}}).encode()
 
         def run(payload, through_event=False, status=200,
@@ -588,7 +574,7 @@ class ReadyMetadataTests(unittest.TestCase):
 
             with patch.dict('os.environ', {
                 'GITHUB_EVENT_NAME': 'pull_request',
-                'GITHUB_REPOSITORY': repo,
+                'GITHUB_REPOSITORY': REPO,
                 'GITHUB_TOKEN': 'test-token',
             }, clear=True), patch.object(CHECKER.http.client, 'HTTPSConnection', Connection):
                 if through_event:
@@ -636,12 +622,7 @@ class ReadyMetadataTests(unittest.TestCase):
             run(oversized)
 
     def test_fetcher_event_identity_guard(self):
-        repo = 'granaryfs/granary'
-        good = {
-            'action': 'opened',
-            'repository': {'full_name': repo}, 'number': 9,
-            'pull_request': {'number': 9, 'base': {'repo': {'full_name': repo}}},
-        }
+        good = self.with_identity({'pull_request': {}})
         changes = (
             ('event type', {'GITHUB_EVENT_NAME': 'pull_request_target'}, good),
             ('missing action', {}, {key: value for key, value in good.items()
@@ -655,13 +636,13 @@ class ReadyMetadataTests(unittest.TestCase):
             ('number is Boolean', {}, {**good, 'number': True}),
             ('number is zero', {}, {**good, 'number': 0}),
             ('PR number mismatch', {}, {**good, 'pull_request': {
-                'number': 10, 'base': {'repo': {'full_name': repo}},
+                'number': 10, 'base': {'repo': {'full_name': REPO}},
             }}),
         )
         for name, env_delta, event in changes:
             with self.subTest(case=name):
                 env = {'GITHUB_EVENT_NAME': 'pull_request',
-                       'GITHUB_REPOSITORY': repo, 'GITHUB_TOKEN': 'test-token'}
+                       'GITHUB_REPOSITORY': REPO, 'GITHUB_TOKEN': 'test-token'}
                 env.update(env_delta)
                 with patch.dict('os.environ', env, clear=True), patch.object(
                     CHECKER.http.client, 'HTTPSConnection',
