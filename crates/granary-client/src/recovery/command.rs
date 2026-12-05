@@ -330,7 +330,14 @@ impl<
             .now()
             .checked_add(crate::sync::DEFAULT_SHUTDOWN_BOUND)
             .ok_or(CoordinationError::Refused("SyncDeadline"))?;
-        let prologue = |store: &mut WritableStore<P>, rng: &mut _, enclosing| {
+        // A Release is driven under `release_deadline`: the entry deadline
+        // wherever that budget is still the one being shared, or `None` for
+        // the Release that follows the no-journal publication, which takes
+        // its own resolution bound from `drive_inner`.
+        let prologue = |store: &mut WritableStore<P>,
+                        rng: &mut _,
+                        enclosing,
+                        release_deadline: Option<tokio::time::Instant>| {
             let result = crate::writable_start::settle_recovery(
                 store,
                 clock.as_ref(),
@@ -346,7 +353,7 @@ impl<
                         rng,
                         landed,
                         if request.operation() == Operation::Release {
-                            Some(deadline)
+                            release_deadline
                         } else {
                             enclosing
                         },
@@ -443,6 +450,7 @@ impl<
             &mut store,
             &mut delay.rng,
             journal.is_some().then_some(deadline),
+            Some(deadline),
         )?;
         if store.snapshot().phase != Phase::Fenced {
             for capture in store.reopened_captures()? {
@@ -509,6 +517,7 @@ impl<
                 &mut store,
                 &mut delay.rng,
                 journal.is_some().then_some(deadline),
+                Some(deadline),
             )?;
         }
         let mut already_released = store.recovery_released();
@@ -580,6 +589,7 @@ impl<
                 &mut store,
                 &mut delay.rng,
                 journal.is_some().then_some(deadline),
+                Some(deadline),
             )?;
             already_released = store.recovery_released();
             if !boundary && !landing && !retained {
@@ -951,7 +961,7 @@ impl<
                     store.prepare_recovery_release(clock.as_ref(), remaining)?;
                     crate::overlay_store::point(&self.faults, "recover.release", "prepared", 0)
                         .map_err(CoordinationError::from)?;
-                    prologue(&mut store, &mut delay.rng, Some(deadline))?;
+                    prologue(&mut store, &mut delay.rng, Some(deadline), Some(deadline))?;
                     crate::overlay_store::point(&self.faults, "recover.release", "confirmed", 0)
                         .map_err(CoordinationError::from)?;
                     crate::writable_start::check_deadline(Some(deadline))?;
@@ -1022,8 +1032,16 @@ impl<
             });
         }
         action(&mut store, secure, &mut delay)?;
+        // The publication above runs without a deadline and may outlast the
+        // entry deadline. The Release it owes is prepared with a full
+        // resolution bound and driven under its own bound, not the spent
+        // entry deadline, and it must be durable before success is reported.
         store.prepare_recovery_release(clock.as_ref(), crate::DEFAULT_RESOLUTION_BOUND)?;
-        prologue(&mut store, &mut delay.rng, None).map(|()| RecoveryOutcome::NothingOwed)
+        prologue(&mut store, &mut delay.rng, None, None)?;
+        if !store.recovery_released() {
+            return Err(CoordinationError::Refused("RecoveryJournalBlocked").into());
+        }
+        Ok(RecoveryOutcome::NothingOwed)
     }
 
     /// One readback, and `--writer`'s row in it. A transport failure is
