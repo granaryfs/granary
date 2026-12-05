@@ -9,7 +9,6 @@
 
 The explicit public mode retains the private fixture controls and adds hosted
 runner, permission, checkout, reusable witness and failure-propagation checks.
-The reviewed event-canary exception in rule 2 applies in either mode.
 The public reader accepts a narrow canonical YAML subset and rejects unknown
 representations. It is a static check of committed files, not the runner access
 boundary: a fork can edit its own guard. Repository and runner-group settings
@@ -30,10 +29,7 @@ Four rules over every workflow file:
      GUARD itself, and its first step is exactly REFUSAL_STEP, failing a fork
      with "needs maintainer import"; nothing in it or its workflow may let
      that step fail softly (`continue-on-error`, `defaults`).
-  2. No non-comment line may name `pull_request_target` except in
-     `.github/workflows/ready-pr-metadata-event-canary.yml` at its canonical
-     path, with the exact reviewed workflow bytes and all four trusted
-     dependency pins matching.
+  2. No non-comment line may name `pull_request_target`.
   3. A workflow that names a pull request's head anywhere
      (`github.event.pull_request.head.` outside GUARD and FORK,
      `github.head_ref`, `refs/pull/`) names no secret anywhere, in any key
@@ -227,23 +223,6 @@ def check_job(job, body, name):
 
 def check_workflow(name, text, public=False, path=None, raw=None):
     """Refuse a rule breach with ValueError; return (jobs, own-runner jobs)."""
-    # This elevated trigger is admitted only as one reviewed, regular file.
-    # A changed byte is a refusal even if its generic public syntax looks safe.
-    if path is not None and Path(path) == EVENT_CANARY_WORKFLOW:
-        if (Path(path).is_symlink() or not Path(path).is_file()
-                or Path(path).resolve(strict=True) != Path(path)):
-            raise ValueError(f"{name}: event canary workflow must be a regular file")
-        actual = Path(path).read_bytes()
-        supplied = raw if raw is not None else text.encode("utf-8")
-        if supplied != actual or hashlib.sha256(actual).hexdigest() != EVENT_CANARY_SHA256:
-            raise ValueError(f"{name}: event canary workflow differs from reviewed bytes")
-        root = Path(__file__).resolve().parent.parent
-        for relative, expected in EVENT_CANARY_DEPENDENCIES.items():
-            source = root / relative
-            if (source.is_symlink() or not source.is_file() or source.resolve(strict=True) != source
-                    or hashlib.sha256(source.read_bytes()).hexdigest() != expected):
-                raise ValueError(f"{name}: event canary trusted dependency differs: {relative}")
-        return 1, 0
     lines = uncommented(text)
     if any("pull_request_target" in line for line in lines):
         raise ValueError(f"{name}: names pull_request_target")
@@ -295,15 +274,6 @@ PUBLIC_HOSTED = {"ubuntu-24.04", "ubuntu-24.04-arm", "macos-26", "macos-15"}
 CANDIDATE_WORKFLOW = "./.github/workflows/public-ci-candidate.yml"
 CANARY_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ready-pr-metadata-canary.yml"
 CANARY_SHA256 = "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98fc"
-EVENT_CANARY_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ready-pr-metadata-event-canary.yml"
-EVENT_CANARY_SHA256 = "c77d50ed791d5866d5467df41f79ed1da57f48553ce74cd7c405eb7da64f2640"
-EVENT_CANARY_DEPENDENCIES = {
-    "scripts/run-ready-pr-event-canary.py": "80eea803485333a4f1f3d0c326ac2bca9e048214ea1d8a72a39a69859cf0e3b9",
-    "scripts/run-ready-pr-canary.py": "26a2d3ec9377a064e70e660279850e2889aceb9dc7033da6d6e9f734ddf91610",
-    "scripts/check-ready-pr-metadata.py": "5f897cdef0381d0113d3fba2367183b051dc71b05fc3b0f3e5575a075e3a550c",
-    "scripts/check-pr-message.py": "42b53fa92c0633f6874972d5a935e71e066dfdfd8115e22a35a182223b73ed32",
-    "scripts/ready-pr-metadata-requirements.txt": "66589ddea2313b020e74f9a23dea13b4781dbd186454d5d844103bb909291452",
-}
 
 
 def public_permissions(body, indent, canary=False):
@@ -727,7 +697,6 @@ jobs:
     print(f"public fork guard self-test: {cases}/{cases} fixture controls passed")
     witness_self_test()
     canary_self_test()
-    event_canary_self_test()
 
 
 def canary_self_test():
@@ -766,87 +735,6 @@ def canary_self_test():
         print("public fork guard self-test: canary copied path refused PASS")
     else:
         raise RuntimeError("canary copied path accepted")
-
-
-def event_canary_self_test():
-    """Only exact event-canary bytes at the one path can bypass the target ban."""
-    import shutil
-    import subprocess
-    import tempfile
-
-    text = EVENT_CANARY_WORKFLOW.read_text()
-    check_workflow(EVENT_CANARY_WORKFLOW.name, text, public=True, path=EVENT_CANARY_WORKFLOW)
-    for relative, expected in EVENT_CANARY_DEPENDENCIES.items():
-        EVENT_CANARY_DEPENDENCIES[relative] = "0" * 64
-        try:
-            try:
-                check_workflow(EVENT_CANARY_WORKFLOW.name, text, public=True, path=EVENT_CANARY_WORKFLOW)
-            except ValueError as exc:
-                if "trusted dependency differs" not in str(exc):
-                    raise RuntimeError(f"event canary {relative}: wrong dependency refusal") from exc
-            else:
-                raise RuntimeError(f"event canary {relative}: accepted changed dependency pin")
-        finally:
-            EVENT_CANARY_DEPENDENCIES[relative] = expected
-        print(f"public fork guard self-test: event canary dependency ({relative}) refused PASS")
-    changes = (
-        ("extra byte", text + "\n"),
-        ("extra trigger", text.replace("  pull_request_target:", "  push:\n  pull_request_target:", 1)),
-        ("wider permission", text.replace("pull-requests: read", "pull-requests: write", 1)),
-        ("moved token", text.replace("GITHUB_TOKEN: ${{ github.token }}",
-                                      "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}", 1)),
-        ("head checkout", text.replace("ref: ${{ github.sha }}",
-                                       "ref: ${{ github.event.pull_request.head.sha }}", 1)),
-        ("unpinned action", text.replace("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                                          "actions/checkout@v7", 1)),
-    )
-    for label, changed in changes:
-        if changed == text:
-            raise RuntimeError(f"event canary {label}: mutation did not change workflow")
-        try:
-            check_workflow(EVENT_CANARY_WORKFLOW.name, changed, public=True, path=EVENT_CANARY_WORKFLOW)
-        except ValueError as exc:
-            if f"{EVENT_CANARY_WORKFLOW.name}: event canary workflow differs from reviewed bytes" not in str(exc):
-                raise RuntimeError(f"event canary {label}: unexpected refusal {exc}") from exc
-            print(f"public fork guard self-test: event canary byte change ({label}) refused PASS")
-        else:
-            raise RuntimeError(f"event canary {label}: accepted changed workflow")
-    try:
-        check_workflow("other.yml", text, public=True, path=EVENT_CANARY_WORKFLOW.with_name("other.yml"))
-    except ValueError as exc:
-        if "other.yml: names pull_request_target" not in str(exc):
-            raise RuntimeError(f"event canary copied path: unexpected refusal {exc}") from exc
-        print("public fork guard self-test: event canary copied path refused PASS")
-    else:
-        raise RuntimeError("event canary copied path accepted")
-
-    script = Path(__file__).resolve()
-    repo = script.parent.parent
-    guard = script.relative_to(repo)
-    workflow = EVENT_CANARY_WORKFLOW.relative_to(repo)
-    with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp)
-        for relative in (guard, CANARY_WORKFLOW.relative_to(repo), workflow, *EVENT_CANARY_DEPENDENCIES):
-            target = root / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(repo / relative, target)
-
-        def run_guard():
-            return subprocess.run([sys.executable, "-I", str(root / guard), "--public"],
-                                  capture_output=True, stdin=subprocess.DEVNULL,
-                                  timeout=10, env={})
-
-        result = run_guard()
-        if result.returncode != 0:
-            raise RuntimeError(f"event canary unchanged on disk: {result}")
-        print("public fork guard self-test: event canary unchanged on disk accepted PASS")
-        with (root / workflow).open("ab") as stream:
-            stream.write(b"\n")
-        result = run_guard()
-        if (result.returncode != 1 or b"differs from reviewed bytes" not in result.stderr
-                or b"Traceback" in result.stderr):
-            raise RuntimeError(f"event canary on-disk byte change: {result}")
-        print("public fork guard self-test: event canary on-disk byte change refused PASS")
 
 
 def witness_self_test():
