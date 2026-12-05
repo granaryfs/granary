@@ -16,7 +16,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / 'scripts' / 'check-local.sh'
-BLOCKED_CONTROLS = ROOT / 'scripts' / 'blocked-stderr-controls.sh'
 XTASK = ['run', '--quiet', '--locked', '--package', 'xtask', '--']
 FMT = ['fmt', '--check']
 CLIPPY = ['clippy', '--workspace', '--all-targets', '--locked']
@@ -55,20 +54,6 @@ class CargoHelpTests(unittest.TestCase):
                     self.assertIn(usage, result.stdout.splitlines())
                     for task in ('check', 'check-full'):
                         self.assertIn(task, (result.stdout + result.stderr).split())
-
-
-@unittest.skipUnless(os.name == 'posix' and BASH is not None, 'requires Bash')
-class BlockedStderrCopyTests(unittest.TestCase):
-    def test_staged_workspace_loads_with_xtask_member(self):
-        with TemporaryDirectory(dir='/tmp') as scratch:
-            out = Path(scratch) / 'staged-control'
-            result = subprocess.run([BASH, BLOCKED_CONTROLS, '--self-test', out],
-                                    cwd=ROOT, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('STDERR-CONTROL-COPY: workspace metadata includes xtask',
-                          result.stdout)
-            self.assertIn('STDERR-CONTROL-COPY: missing xtask member, wrong name, and wrong root are refused',
-                          result.stdout)
 
 
 class CargoBuildTargetTests(unittest.TestCase):

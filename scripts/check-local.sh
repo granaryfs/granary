@@ -9,6 +9,10 @@ if (( $# != 0 )); then
     exit 2
 fi
 
+# Resolve the script's own symlinks before taking its directory, unlike the
+# plain dirname in stack.sh: a link to this script elsewhere still checks the
+# checkout the link targets. readlink -n plus a sentinel keeps a trailing
+# newline in a target, and a failed readlink stops before Cargo runs.
 script=${BASH_SOURCE[0]}
 [[ $script == /* ]] || script=./$script
 for (( links=0; links<40; links++ )); do
