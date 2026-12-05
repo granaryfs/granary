@@ -127,6 +127,7 @@ class ReadyMetadataTests(unittest.TestCase):
         self.ready('Class: E\nAssisted-by: agent one\n'
                    'Signed-off-by: Pat Example <pat&docs@example.com>')
         self.ready('Class: E\nAssisted-by: agent one\nReviewed-by:\tX')
+        self.ready(f'{FIELDS}\n \t\n\n')
         self.ready('Task: Granary #5\nTask: Granary #6\nClass: I\nAssisted-by: Codex',
                    'ready PR')
         self.ready('Task:  \nClass: I\nAssisted-by: Codex', 'ready PR')
@@ -701,6 +702,20 @@ class ReadyMetadataTests(unittest.TestCase):
         self.assertIn('unavailable:', api_unavailable.stderr)
         self.assertIn('GitHub credential is unavailable', api_unavailable.stderr)
         self.assertNotIn('Traceback', api_unavailable.stderr)
+
+    def test_missing_message_checker_is_unavailable(self):
+        self.event.write_text(json.dumps(self.with_identity({'pull_request': {
+            'draft': False, 'body': f'{BODY}\n\n{FIELDS}',
+        }})), encoding='utf-8')
+        with patch.object(CHECKER, 'MESSAGE', None):
+            self.run_check('check-pr-message.py helpers', CHECKER.Unavailable)
+        alone = self.event.with_name('check-ready-pr-metadata.py')
+        alone.write_bytes(CHECK.read_bytes())
+        result = subprocess.run([sys.executable, '-I', str(alone), str(self.event)],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('unavailable: required check-pr-message.py helpers', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
 
 
 if __name__ == '__main__':

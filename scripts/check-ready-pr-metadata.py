@@ -7,6 +7,7 @@ from html.parser import HTMLParser
 from dataclasses import dataclass, field
 from contextlib import closing
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,11 +24,21 @@ except Exception:
     cmarkgfm = None
     Options = None
 
+# The draft message checker owns the mechanical trailer-block reading. Its
+# policy differs: this checker adds the ready-only limits and source spans.
+try:
+    MESSAGE_SPEC = importlib.util.spec_from_file_location(
+        "ready_pr_message_checker", Path(__file__).resolve().with_name("check-pr-message.py"))
+    MESSAGE = importlib.util.module_from_spec(MESSAGE_SPEC)
+    sys.modules[MESSAGE_SPEC.name] = MESSAGE
+    MESSAGE_SPEC.loader.exec_module(MESSAGE)
+except Exception:
+    MESSAGE = None
+
 
 BODY_BYTES = 128 * 1024
 HTML_CHARS = 2 * 1024 * 1024
 CLASS = re.compile(r"Class: [EIPSR]")
-TRAILER = re.compile(r"[A-Za-z0-9-]+[ \t]*:.*")
 TASK = re.compile(r"Task: [A-Za-z0-9#./-][A-Za-z0-9 #./-]*")
 AUTOLINK = re.compile(
     r"<(?:https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+|"
@@ -73,6 +84,8 @@ class Unavailable(RuntimeError):
 
 def terminal(body):
     """Return normalized body and the source line range of its trailer block."""
+    if MESSAGE is None:
+        raise Unavailable("required check-pr-message.py helpers are unavailable")
     if not isinstance(body, str):
         raise Refused("body must be a string")
     try:
@@ -86,17 +99,11 @@ def terminal(body):
         raise Refused("body contains a lone carriage return, NUL or BOM")
     if any(char in OTHER_LINE_BREAKS for char in body):
         raise Refused("body contains an unsupported line separator")
-    lines = body.split("\n")
-    while lines and not lines[-1].strip(" \t"):
-        lines.pop()
-    end = len(lines)
-    start = end
-    while start and lines[start - 1].strip(" \t"):
-        start -= 1
-    block = lines[start:end]
-    if not block or any(not TRAILER.fullmatch(line) for line in block):
+    prose, block = MESSAGE.terminal_paragraph(body)
+    start, end = len(prose), len(prose) + len(block)
+    if not block or any(not MESSAGE.TRAILER_LINE.fullmatch(line) for line in block):
         raise Refused("body must end with a standalone trailer block")
-    keys = [line.partition(":")[0].rstrip(" \t").lower() for line in block]
+    keys = [MESSAGE.trailer_parts(line)[0] for line in block]
     if keys.count("class") != 1 or keys.count("assisted-by") != 1:
         raise Refused("terminal block needs one Class and one Assisted-by")
     class_at, assisted_at = keys.index("class"), keys.index("assisted-by")
