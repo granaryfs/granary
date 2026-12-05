@@ -198,7 +198,7 @@ def inventory(workflow, workers, detector=None, public=False):
     if step_conditions(linux) != [
             ("name: verify local xtask runner contract", "matrix.partition == 1"),
             ("name: Require the Linux metrics listener rows", "matrix.partition == 1"),
-            ("name: Self-test the resolved license gate", "matrix.partition == 2"),
+            ("name: Self-test the resolved licence gate", "matrix.partition == 2"),
             ("run: python3 -I scripts/check-licence-resolved.py", "matrix.partition == 2"),
             ("run: cargo test --doc --locked", "matrix.partition == 2"),
             ("name: no server may survive this job", "always()")]:

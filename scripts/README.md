@@ -59,7 +59,8 @@ does not drive `cmd_unit`; the unit check runs only through `linux-container.sh 
   [`linux-container.sh mount`](linux-container.sh) and CI's `fuse` job. Its `--check-log` mode requires
   every named witness; `--self-test-witnesses` rejects deletions and duplicates.
   [`blocked-stderr-controls.sh`](blocked-stderr-controls.sh) builds the optional single-site mutants in scratch
-  source copies using `blocked-stderr-controls/*.patch`.
+  source copies using `blocked-stderr-controls/*.patch`. Its `--self-test` checks the staged copy without
+  building; [`test-blocked-stderr-controls.py`](test-blocked-stderr-controls.py) runs it in CI's Linux test job.
 - **[`demo.sh`](demo.sh)** (+ **[`demo-self-check.sh`](demo-self-check.sh)**) — the demo body and its own
   self-check, behind [`linux-container.sh demo`](linux-container.sh).
 - **[`unit-check.sh`](unit-check.sh)** — the systemd unit check, run under sudo on a real
