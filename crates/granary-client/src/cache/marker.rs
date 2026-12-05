@@ -48,18 +48,26 @@ use super::{CacheError, CacheOrigin, MARKER_MAX_BYTES, MARKER_NAME};
 pub(super) const CACHE_VERSION: u32 = 1;
 
 /// The cache marker's first key — mirrors `store::MARKER_KEY`'s
-/// identical role, for [`probe_cache_marker`]'s positive
+/// identical role, for [`probe_cache_marker_at`]'s positive
 /// identification.
 const CACHE_MARKER_KEY: &str = "granary-cache-version ";
 
-/// Probe `path` for a granary CACHE marker, for `gran verify`'s
+/// Probe an anchored root for a granary CACHE marker, for `gran verify`'s
 /// root-type detection. Mirrors `store::probe_store_marker`'s exact
 /// shape and rationale: bounded, first-line-only, and opened with the
-/// hostile-root discipline ([`fsguard::open_regular_read`]) so a FIFO
+/// hostile-root discipline ([`fsguard::at::regular_read`]) so a FIFO
 /// planted at the marker name cannot hang the probe instead of
 /// failing it.
-pub(crate) fn probe_cache_marker(path: &Path) -> MarkerProbe {
-    let f = match fsguard::open_regular_read(path) {
+///
+/// The marker is opened relative to `root`, the verify run's anchored
+/// root descriptor; `display_root` only names it.
+pub(crate) fn probe_cache_marker_at(root: &std::fs::File, display_root: &Path) -> MarkerProbe {
+    let opened = fsguard::at::regular_read(
+        root,
+        std::ffi::OsStr::new(MARKER_NAME),
+        &display_root.join(MARKER_NAME),
+    );
+    let f = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return MarkerProbe::Absent,
         Err(_) => return MarkerProbe::Unreadable,
@@ -232,12 +240,20 @@ fn origin_line_is_well_formed(line: &str) -> bool {
 /// is `Incompatible`, the same class a mismatched one is. Never creates
 /// the marker — a verify open must not repair a missing one, only
 /// classify or refuse it.
-pub(super) fn check_marker_for_verify(root: &Path) -> Result<(), CacheError> {
-    let marker = root.join(MARKER_NAME);
+pub(super) fn check_marker_for_verify(
+    root: &std::fs::File,
+    display_root: &Path,
+) -> Result<(), CacheError> {
     // `fsguard`, not a bare `File::open`: verify is pointed at roots
     // this process does not own, and a FIFO at the marker name would
-    // block this open forever rather than fail it.
-    let f = fsguard::open_regular_read(&marker).map_err(|e| {
+    // block this open forever rather than fail it. Relative to the
+    // anchored root, so the marker read is the selected directory's.
+    let f = fsguard::at::regular_read(
+        root,
+        std::ffi::OsStr::new(MARKER_NAME),
+        &display_root.join(MARKER_NAME),
+    )
+    .map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             CacheError::Incompatible {
                 detail: "marker absent (no writer has initialized this cache dir)".to_owned(),

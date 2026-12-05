@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+#![cfg(test)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test module: fixtures use bare fs calls on their own scratch directories; disallowed_methods has no allow-in-tests knob"
+)]
+
+use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
+
+use nix::errno::Errno;
+
+use super::{EntryKind, directory, list, retrying, through_first_error};
+
+/// A directory stream whose `readdir` keeps failing (nix retries after
+/// every failure) still ends: the first failure is yielded and nothing
+/// after it is read.
+#[test]
+fn a_persistently_failing_stream_ends_at_its_first_failure() {
+    let entries = [Ok(1), Ok(2)]
+        .into_iter()
+        .chain(std::iter::repeat_with(|| Err("EIO")));
+    let listed: Vec<Result<i32, &str>> = through_first_error(entries).collect();
+    assert_eq!(listed, vec![Ok(1), Ok(2), Err("EIO")]);
+}
+
+/// A stream with no failure is yielded whole.
+#[test]
+fn a_clean_stream_is_yielded_whole() {
+    let listed: Vec<Result<i32, &str>> = through_first_error([Ok(1), Ok(2), Ok(3)]).collect();
+    assert_eq!(listed, vec![Ok(1), Ok(2), Ok(3)]);
+}
+
+/// Nothing is read after the first failure: a stream that could still
+/// produce entries after an error (or block on a hung filesystem) is not
+/// asked for another one.
+#[test]
+fn nothing_is_pulled_after_the_first_failure() {
+    let pulls = std::cell::Cell::new(0_u32);
+    let source = std::iter::from_fn(|| {
+        pulls.set(pulls.get() + 1);
+        Some(match pulls.get() {
+            1 | 2 => Ok(pulls.get()),
+            3 => Err("EIO"),
+            _ => Ok(99),
+        })
+    });
+    let listed: Vec<Result<u32, &str>> = through_first_error(source).collect();
+    assert_eq!(listed, vec![Ok(1), Ok(2), Err("EIO")]);
+    assert_eq!(
+        pulls.get(),
+        3,
+        "the stream was read again after its failure"
+    );
+}
+
+/// An interrupted call is made again, as std's `cvt_r` does; any other
+/// failure is returned at once.
+#[test]
+fn an_interrupted_call_is_retried_and_other_failures_are_not() {
+    let calls = std::cell::Cell::new(0_u32);
+    let result = retrying(|| {
+        calls.set(calls.get() + 1);
+        if calls.get() < 3 {
+            Err(Errno::EINTR)
+        } else {
+            Ok(calls.get())
+        }
+    });
+    assert_eq!((result, calls.get()), (Ok(3), 3));
+
+    calls.set(0);
+    let result: nix::Result<u32> = retrying(|| {
+        calls.set(calls.get() + 1);
+        Err(Errno::EACCES)
+    });
+    assert_eq!((result, calls.get()), (Err(Errno::EACCES), 1));
+}
+
+use crate::overlay_test_support::ScratchDir;
+
+/// `root`, opened for reading through its parent, as verify opens a
+/// directory it lists.
+fn held(root: &ScratchDir) -> fs::File {
+    let parent = super::anchor(root.0.parent().unwrap_or_else(|| panic!("no parent")), true)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let name = root.0.file_name().unwrap_or_else(|| panic!("no name"));
+    directory(&parent, name).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Every entry's name and kind, sorted, failing the test on any error.
+fn names_and_kinds(held: &fs::File) -> Vec<(Vec<u8>, EntryKind)> {
+    let mut names: Vec<(Vec<u8>, EntryKind)> = list(held)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .into_iter()
+        .map(|entry| {
+            let (name, kind) = entry.unwrap_or_else(|e| panic!("{e}"));
+            (
+                name.as_bytes().to_vec(),
+                kind.unwrap_or_else(|e| panic!("{e}")),
+            )
+        })
+        .collect();
+    names.sort_by(|left, right| left.0.cmp(&right.0));
+    names
+}
+
+/// A listing names every entry once with its kind, never `.` or `..`, and
+/// a second listing of the same held descriptor starts from the beginning.
+#[test]
+fn a_listing_names_each_entry_with_its_kind_and_repeats() {
+    let root = ScratchDir::new();
+    fs::create_dir(root.0.join("sub")).unwrap_or_else(|e| panic!("{e}"));
+    fs::write(root.0.join("file"), b"x").unwrap_or_else(|e| panic!("{e}"));
+    std::os::unix::fs::symlink("file", root.0.join("link")).unwrap_or_else(|e| panic!("{e}"));
+    let held = held(&root);
+    let expected = vec![
+        (b"file".to_vec(), EntryKind::Regular),
+        (b"link".to_vec(), EntryKind::Symlink),
+        (b"sub".to_vec(), EntryKind::Directory),
+    ];
+    assert_eq!(names_and_kinds(&held), expected);
+    assert_eq!(
+        names_and_kinds(&held),
+        expected,
+        "a second listing must start from the beginning"
+    );
+}
+
+/// Names are bytes, not text: a name that is not UTF-8 is listed exactly.
+/// Linux only: APFS refuses names that are not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_listing_keeps_names_that_are_not_utf8() {
+    use std::ffi::OsStr;
+
+    let root = ScratchDir::new();
+    fs::write(root.0.join(OsStr::from_bytes(b"odd-\xff")), b"x").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        names_and_kinds(&held(&root)),
+        vec![(b"odd-\xff".to_vec(), EntryKind::Regular)]
+    );
+}
+
+/// A record's `d_type` is taken as stated only for the seven named types;
+/// `DT_UNKNOWN`, `DT_WHT` (14 on BSD and macOS) and any value this libc
+/// does not name fall back to a non-following stat, as Rust std does.
+#[test]
+fn only_named_d_types_are_taken_as_stated() {
+    use super::stream::kind_of;
+    assert_eq!(kind_of(libc::DT_DIR), Some(EntryKind::Directory));
+    assert_eq!(kind_of(libc::DT_REG), Some(EntryKind::Regular));
+    assert_eq!(kind_of(libc::DT_LNK), Some(EntryKind::Symlink));
+    for other in [libc::DT_FIFO, libc::DT_CHR, libc::DT_BLK, libc::DT_SOCK] {
+        assert_eq!(kind_of(other), Some(EntryKind::Other), "d_type {other}");
+    }
+    for fallback in [libc::DT_UNKNOWN, 14, 200, u8::MAX] {
+        assert_eq!(
+            kind_of(fallback),
+            None,
+            "d_type {fallback} must fall back to a stat"
+        );
+    }
+}

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2665
+// @file-disposition-lines: 2677
 // @file-disposition: SPLIT — DISCHARGED. All five children landed (paths, write,
 // marker, anchor, index_load); cache.rs is under the 3,000-line trigger and
 // owes no directive. Kept to say the split is finished rather than pending.
@@ -323,7 +323,8 @@ impl CacheError {
 mod paths;
 use paths::{
     anchor_path, create_structural_dir, io_err, mount_anchor_path, refuse_foreign_object_fanout,
-    refuse_symlinked_structural_dir, root_bytes_path, unlink_object_leaf,
+    refuse_symlinked_structural_dir, refuse_symlinked_structural_dir_at, root_bytes_path,
+    unlink_object_leaf,
 };
 pub(crate) use paths::{decode_hex_digest, is_lower_hex, object_path};
 
@@ -337,7 +338,7 @@ mod write;
 use write::{StagedWrite, atomic_write, fsync_directory, fsync_file};
 
 mod marker;
-pub(crate) use marker::probe_cache_marker;
+pub(crate) use marker::probe_cache_marker_at;
 use marker::{
     check_marker, check_marker_for_verify, marker_contents, sweep_orphaned_txn_files,
     validate_origin_grammar,
@@ -2085,8 +2086,14 @@ impl Cache {
     /// size bound, not UTF-8, or its tuple/origin-shape disagrees;
     /// [`CacheError::Io`] for anything else, including a symlinked
     /// `lock`, `objects/` or `index/`.
-    pub(crate) fn open_for_verify(root: &Path) -> Result<VerifyCache, CacheError> {
-        check_marker_for_verify(root)?;
+    ///
+    /// Every read is relative to `root`, the verify run's anchored root
+    /// descriptor; `display_root` only names it in diagnostics.
+    pub(crate) fn open_for_verify(
+        root: &File,
+        display_root: &Path,
+    ) -> Result<VerifyCache, CacheError> {
+        check_marker_for_verify(root, display_root)?;
         // A symlinked structural directory is a refusal here, before
         // `lock` is even opened: `objects/` is walked later by
         // `verify::scan_objects` and `index/` is read by
@@ -2094,8 +2101,8 @@ impl Cache {
         // INTERMEDIATE directory regardless of the `O_NOFOLLOW` their
         // own final-component file opens already carry, and reading
         // through one lets a planted link choose what verify REPORTS.
-        refuse_symlinked_structural_dir(&root.join("objects"), "verify: stat objects/")?;
-        refuse_symlinked_structural_dir(&root.join("index"), "verify: stat index/")?;
+        refuse_symlinked_structural_dir_at(root, "objects", "verify: stat objects/")?;
+        refuse_symlinked_structural_dir_at(root, "index", "verify: stat index/")?;
         // `txn/` too, and it is now the clearest case of the rule
         // rather than of a demonstrated primitive: verify writes
         // nothing at all, so it never stages anything under `txn/`. The
@@ -2105,12 +2112,17 @@ impl Cache {
         // structural directory gets the same treatment, uniformly,
         // whether or not an exploit has been written for it yet — the
         // one-at-a-time alternative is what recurred eight times.
-        refuse_symlinked_structural_dir(&root.join("txn"), "verify: stat txn/")?;
-        let lock = fsguard::open_regular_read(&root.join("lock")).map_err(io_err("open lock"))?;
+        refuse_symlinked_structural_dir_at(root, "txn", "verify: stat txn/")?;
+        let lock = fsguard::at::regular_read(
+            root,
+            std::ffi::OsStr::new("lock"),
+            &display_root.join("lock"),
+        )
+        .map_err(io_err("open lock"))?;
         match lock.try_lock() {
             Ok(()) => Ok(VerifyCache::WithIndex {
                 _lock: lock,
-                index: load_index_read_only(root),
+                index: load_index_read_only(root, display_root)?,
             }),
             Err(TryLockError::WouldBlock) => Ok(VerifyCache::ReportOnly),
             Err(TryLockError::Error(e)) => Err(io_err("flock")(e)),

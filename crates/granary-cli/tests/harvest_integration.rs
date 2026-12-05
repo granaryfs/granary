@@ -830,3 +830,25 @@ fn harvest_at_400_levels_of_nesting_returns_a_root_not_a_stack_overflow() {
         "the manifest a 400-level harvest builds"
     );
 }
+
+/// `gran verify ""` names no directory and is refused, even when the
+/// current directory is a store a path-based walk would have verified.
+#[test]
+fn verify_refuses_an_empty_root_inside_a_store() {
+    let source = ScratchDir::new();
+    let store = ScratchDir::new();
+    write_basic_tree(&source.0);
+    run_harvest(&source.0, &store.0);
+    let verify = |root: &str| {
+        Command::new(env!("CARGO_BIN_EXE_gran"))
+            .current_dir(&store.0)
+            .args(["verify", root])
+            .output()
+            .unwrap_or_else(|error| panic!("spawn gran verify: {error}"))
+    };
+    let control = verify(".");
+    assert_eq!(control.status.code(), Some(0), "{control:?}");
+    let empty = verify("");
+    assert_eq!(empty.status.code(), Some(2), "{empty:?}");
+    assert!(empty.stdout.is_empty(), "{empty:?}");
+}

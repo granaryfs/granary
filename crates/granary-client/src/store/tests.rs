@@ -1145,8 +1145,11 @@ fn open_for_verify_refuses_a_symlinked_objects_dir() {
     std::os::unix::fs::symlink(&elsewhere.0, dir.0.join("objects"))
         .unwrap_or_else(|e| panic!("{e}"));
 
-    let err = Store::open_for_verify(&dir.0)
-        .expect_err("a symlinked objects/ must be refused, not walked");
+    let err = Store::open_for_verify(
+        &crate::fsguard::at::anchor(&dir.0, true).unwrap_or_else(|e| panic!("{e}")),
+        &dir.0,
+    )
+    .expect_err("a symlinked objects/ must be refused, not walked");
     assert!(matches!(err, StoreError::Io { .. }), "got {err:?}");
 }
 

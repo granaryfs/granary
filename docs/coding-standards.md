@@ -22,11 +22,12 @@ and ADR identifiers are append-only.
    deny, and a `// SAFETY:` comment on every block naming the invariant
    it upholds. `granary-client` already carries this shape:
    its own in-crate copy of the workspace lint table sets
-   `unsafe_code = "deny"`, scoped to exactly six named
+   `unsafe_code = "deny"`, scoped to exactly seven named
    `#[expect(unsafe_code, reason = "…")]` sites (the client cache's
    `statfs`/`statvfs` free-space seam and its macOS plain-`fsync` call,
-   the macOS extended-ACL probe, and Linux/macOS native no-replace
-   archive renames). `scripts/check-unsafe-sites.sh` pins this inventory.
+   the macOS extended-ACL probe, Linux/macOS native no-replace
+   archive renames, and the directory reader, on every unix target, that lists a held
+   descriptor by reading `dirent` fields through raw pointers). `scripts/check-unsafe-sites.sh` pins this inventory.
    A scheduled nightly-toolchain CI lane will run
    `cargo miri nextest run` scoped to any crate containing `unsafe` —
    the lane is created with the first unsafe crate. Implementing a filesystem

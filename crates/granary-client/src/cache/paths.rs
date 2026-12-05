@@ -91,12 +91,33 @@ pub(super) fn refuse_symlinked_structural_dir(
     context: &'static str,
 ) -> Result<(), CacheError> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(io_err(context)(io::Error::other(
-            "a structural cache directory is a symlink; refusing to read, write, or remove \
-             through it",
-        ))),
+        Ok(m) if m.file_type().is_symlink() => Err(symlinked_structural_dir(context)),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(context)(e)),
+    }
+}
+
+/// The refusal for a structural directory that is a symlink, shared by
+/// both structural checks and the verify index read that finds `index/`
+/// swapped for one after the check.
+pub(super) fn symlinked_structural_dir(context: &'static str) -> CacheError {
+    io_err(context)(io::Error::other(
+        "a structural cache directory is a symlink; refusing to read, write, or remove through it",
+    ))
+}
+
+/// [`refuse_symlinked_structural_dir`] for the verify open, relative to
+/// the anchored root descriptor: a non-following `fstatat` of `name`
+/// directly under `root`, failing closed on any error but `NotFound`.
+pub(super) fn refuse_symlinked_structural_dir_at(
+    root: &std::fs::File,
+    name: &str,
+    context: &'static str,
+) -> Result<(), CacheError> {
+    match crate::fsguard::at::is_symlink(root, std::ffi::OsStr::new(name)) {
+        Ok(true) => Err(symlinked_structural_dir(context)),
+        Ok(false) => Ok(()),
         Err(e) => Err(io_err(context)(e)),
     }
 }
