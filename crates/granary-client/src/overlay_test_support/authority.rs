@@ -7,6 +7,8 @@ use super::{PublishedTree, remote_handle, vol};
 #[cfg(test)]
 use crate::SyncRuntime as _;
 use crate::authority_transport::{AuthorityError, StatusRefusal, StatusResponse};
+#[cfg(test)]
+use crate::sync::{InstantClock, MonotonicClock as _, MonotonicToken};
 use crate::writable_start::WritableAuthority;
 use crate::{
     AuthorityTransport, IntentReply, IntentTransportError, MountMetrics, PendingIntent,
@@ -23,15 +25,6 @@ use granary_core::rootstore::{RootStore, RootStoreError};
 use object_store::memory::InMemory;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-
-#[cfg(test)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the deadline fixture compares real elapsed time across a paused Tokio clock"
-)]
-fn wall_now_for_test() -> std::time::Instant {
-    std::time::Instant::now()
-}
 
 #[derive(Default)]
 #[expect(
@@ -69,9 +62,9 @@ pub(crate) struct AuthorityState {
     /// Keep a selected test probe pending until its enclosing deadline cancels it.
     #[cfg(test)]
     pub(crate) probe_pending_at_limit: bool,
-    /// Wall-clock entry time of the first blocked test probe.
+    /// Monotonic clock and start token for the first blocked test probe.
     #[cfg(test)]
-    pub(crate) probe_wait_started: Option<std::time::Instant>,
+    pub(crate) probe_wait_started: Option<(InstantClock, MonotonicToken)>,
     /// Refuse this many publications as rate limited before answering any.
     pub(crate) publish_refusals: usize,
     #[cfg(test)]
@@ -525,9 +518,11 @@ impl Authority {
                 #[cfg(test)]
                 {
                     state.probe_waits += 1;
-                    state
-                        .probe_wait_started
-                        .get_or_insert_with(wall_now_for_test);
+                    state.probe_wait_started.get_or_insert_with(|| {
+                        let clock = InstantClock::default();
+                        let start = clock.start().unwrap();
+                        (clock, start)
+                    });
                     pending = state.probe_pending_at_limit;
                 }
             }

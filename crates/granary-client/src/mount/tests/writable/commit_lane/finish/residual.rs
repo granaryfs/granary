@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::sync::MonotonicClock as _;
 use granary_core::{manifest::Name, retained_submission as submission};
 use granary_fuse::OverlayMutation as M;
 use object_store::ObjectStoreExt as _;
@@ -473,17 +474,18 @@ fn residual_stalled_read_obeys_both_entry_deadlines() {
                 finish_hooks_for_test(FinishHooks::default());
                 result
             };
-            let ended = std::time::Instant::now();
             let state = stopped.state.lock().unwrap();
             assert_eq!(state.probe_waits, 1, "the stalled read must stay pending");
-            let entered = state.probe_wait_started.unwrap();
+            let (clock, entered) = state.probe_wait_started.as_ref().unwrap();
+            // Explicit recovery pauses Tokio. The implicit row measures real
+            // elapsed time with the monotonic clock from the stalled probe.
+            let within_bound = explicit
+                || clock.elapsed(entered).unwrap() <= bound + std::time::Duration::from_millis(250);
             drop(state);
             rows.push((
                 explicit,
                 result,
-                explicit
-                    || ended.saturating_duration_since(entered)
-                        <= bound + std::time::Duration::from_millis(250),
+                within_bound,
                 store_bytes(&stopped.paths.store) == before,
                 sends(&stopped) == sends_before,
             ));
