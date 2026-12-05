@@ -298,9 +298,24 @@ pub(crate) async fn settle_recovery_boundary_reporting<
         && super::probe::possibly_written_candidates(&record)
             .next()
             .is_some();
+    // A rerun that resumes an archived boundary (an earlier run archived its
+    // refusal and was cut before the journal finished) reports the refusal
+    // saved in that boundary's own archive, read above by its publication
+    // ID and checked against its initial root. Only the two refusals the
+    // archive settles are reported; any other saved answer reports nothing.
+    let own_archive_refusal = || {
+        let refusal = archived_refusal(&record).filter(|_| archived)?;
+        CoordinationError::admission_refusal(
+            crate::PublishResponse::Refused(refusal),
+            *publication_id,
+            uncertain,
+        )
+    };
     Ok((
         conflict,
-        admission_error(uncertain).map(|error| error.to_string()),
+        admission_error(uncertain)
+            .or_else(own_archive_refusal)
+            .map(|error| error.to_string()),
     ))
 }
 
@@ -327,13 +342,7 @@ pub(super) fn archived_admission_refusals<P: OverlayIo>(
         {
             return None;
         }
-        let (refusal, _) = super::coordinator::saved_admission_refusal(&record)?;
-        if !matches!(
-            refusal,
-            crate::PublishRefusal::InvalidReference | crate::PublishRefusal::PublishWorkLimit
-        ) {
-            return None;
-        }
+        let refusal = archived_refusal(&record)?;
         CoordinationError::admission_refusal(
             crate::PublishResponse::Refused(refusal),
             record.publication_id,
@@ -342,6 +351,17 @@ pub(super) fn archived_admission_refusals<P: OverlayIo>(
         .map(|error| error.to_string())
     });
     Ok(refusals)
+}
+
+/// The refusal an archived submission reports: its saved answer, when that
+/// answer is one of the two refusals an archive settles.
+fn archived_refusal(record: &Submission) -> Option<crate::PublishRefusal> {
+    let (refusal, _) = super::coordinator::saved_admission_refusal(record)?;
+    matches!(
+        refusal,
+        crate::PublishRefusal::InvalidReference | crate::PublishRefusal::PublishWorkLimit
+    )
+    .then_some(refusal)
 }
 
 fn finish_landed_boundary<P: OverlayIo>(

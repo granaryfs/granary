@@ -64,11 +64,15 @@ and writer release. `recover.journal_blocked` gives one of `replay`,
 `selected-root-not-proved-published`.
 
 A successful `JournalFinished` reports the saved `invalid-reference` or
-`publish-work-limit` token when recovery settles that refusal. It also reports
-settled refusal tokens from archived mount publications for the journal base
-that recovery started with. That report is read after completion is durable. If
-the archived publications cannot be listed or an archived publication for that
-base cannot be read, recovery still exits 0. It prints
+`publish-work-limit` token when recovery settles that refusal, including when
+an interrupted recovery or writable mount had already archived the refusal and
+its boundary is still open: recovery then reports the token saved in that
+boundary's own archive. That archive must be readable before the journal can
+finish; if it is not, recovery exits 1 without `JournalFinished`. Recovery also
+reports settled refusal tokens from archived mount publications for the journal
+base that recovery started with. That report is read after completion is
+durable. If those archived publications cannot be listed or one for that base
+cannot be read, recovery still exits 0. It prints
 `gran recover: archived publication refusal report unavailable: <reason>` after
 any refusal-token lines and before the `JournalFinished:` line. An empty report
 proves there were no archived refusals only when the unavailable line is not
