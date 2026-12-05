@@ -298,9 +298,9 @@ CANARY_SHA256 = "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98f
 EVENT_CANARY_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ready-pr-metadata-event-canary.yml"
 EVENT_CANARY_SHA256 = "c77d50ed791d5866d5467df41f79ed1da57f48553ce74cd7c405eb7da64f2640"
 EVENT_CANARY_DEPENDENCIES = {
-    "scripts/run-ready-pr-event-canary.py": "10211dd7fdf193a5c2bd4951bb2bb127033c72e7825f0038cf8eb77339dd87be",
-    "scripts/run-ready-pr-canary.py": "606f54be3d9ca866afa68c31f4d41eb77da178043448f7accb2e996120dd0c07",
-    "scripts/check-ready-pr-metadata.py": "a6e2190e14c58c449a24a0692f481826a2478c7ca62145dd6e7926c6d6293e48",
+    "scripts/run-ready-pr-event-canary.py": "80eea803485333a4f1f3d0c326ac2bca9e048214ea1d8a72a39a69859cf0e3b9",
+    "scripts/run-ready-pr-canary.py": "26a2d3ec9377a064e70e660279850e2889aceb9dc7033da6d6e9f734ddf91610",
+    "scripts/check-ready-pr-metadata.py": "5f897cdef0381d0113d3fba2367183b051dc71b05fc3b0f3e5575a075e3a550c",
     "scripts/check-pr-message.py": "42b53fa92c0633f6874972d5a935e71e066dfdfd8115e22a35a182223b73ed32",
     "scripts/ready-pr-metadata-requirements.txt": "66589ddea2313b020e74f9a23dea13b4781dbd186454d5d844103bb909291452",
 }
@@ -750,13 +750,19 @@ def canary_self_test():
             raise RuntimeError(f"canary {label}: mutation did not change workflow")
         try:
             check_workflow(CANARY_WORKFLOW.name, changed, public=True, path=CANARY_WORKFLOW)
-        except ValueError:
+        except ValueError as exc:
+            if f"{CANARY_WORKFLOW.name}: canary workflow differs from reviewed bytes" not in str(exc):
+                raise RuntimeError(f"canary {label}: unexpected refusal {exc}") from exc
             print(f"public fork guard self-test: canary byte change ({label}) refused PASS")
         else:
             raise RuntimeError(f"canary {label}: accepted changed workflow")
+    # The scheduled workflow may read pull requests only at its pinned path;
+    # a copy is refused by that permission rule.
     try:
         check_workflow("other.yml", text, public=True, path=CANARY_WORKFLOW.with_name("other.yml"))
-    except ValueError:
+    except ValueError as exc:
+        if "public permissions must be explicit and read-only" not in str(exc):
+            raise RuntimeError(f"canary copied path: unexpected refusal {exc}") from exc
         print("public fork guard self-test: canary copied path refused PASS")
     else:
         raise RuntimeError("canary copied path accepted")
@@ -799,13 +805,17 @@ def event_canary_self_test():
             raise RuntimeError(f"event canary {label}: mutation did not change workflow")
         try:
             check_workflow(EVENT_CANARY_WORKFLOW.name, changed, public=True, path=EVENT_CANARY_WORKFLOW)
-        except ValueError:
+        except ValueError as exc:
+            if f"{EVENT_CANARY_WORKFLOW.name}: event canary workflow differs from reviewed bytes" not in str(exc):
+                raise RuntimeError(f"event canary {label}: unexpected refusal {exc}") from exc
             print(f"public fork guard self-test: event canary byte change ({label}) refused PASS")
         else:
             raise RuntimeError(f"event canary {label}: accepted changed workflow")
     try:
         check_workflow("other.yml", text, public=True, path=EVENT_CANARY_WORKFLOW.with_name("other.yml"))
-    except ValueError:
+    except ValueError as exc:
+        if "other.yml: names pull_request_target" not in str(exc):
+            raise RuntimeError(f"event canary copied path: unexpected refusal {exc}") from exc
         print("public fork guard self-test: event canary copied path refused PASS")
     else:
         raise RuntimeError("event canary copied path accepted")

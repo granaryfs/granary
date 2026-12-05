@@ -508,23 +508,28 @@ class ReadyMetadataTests(unittest.TestCase):
         body = f'{BODY}\n\n{FIELDS}'
         event = self.with_identity({'pull_request': {'draft': False, 'body': body}})
 
+        reads = []
+
         class Headers:
-            def __init__(self, content_type, content_length=None):
+            def __init__(self, content_type, content_length=None, encoding=None):
                 self.content_type = content_type
-                self.content_length = content_length
+                self.fields = {'Content-Length': content_length, 'Content-Encoding': encoding}
 
             def get_content_type(self):
                 return self.content_type
 
             def get(self, name):
-                return self.content_length if name == 'Content-Length' else None
+                return self.fields.get(name)
+
+            def get_all(self, name):
+                return [value for value in (self.fields.get(name) or '').split('\n') if value] or None
 
         class Response:
             def __init__(self, payload, status=200, content_type='application/json',
-                         content_length=None):
+                         content_length=None, encoding=None):
                 self.payload = payload
                 self.status = status
-                self.headers = Headers(content_type, content_length)
+                self.headers = Headers(content_type, content_length, encoding)
 
             def __enter__(self):
                 return self
@@ -533,6 +538,7 @@ class ReadyMetadataTests(unittest.TestCase):
                 return False
 
             def read(self, limit):
+                reads.append(limit)
                 return self.payload[:limit]
 
         good_html = ('<p dir="auto">Explain why the runner check needs a timeout.</p>'
@@ -546,15 +552,15 @@ class ReadyMetadataTests(unittest.TestCase):
             }}}).encode()
 
         def run(payload, through_event=False, status=200,
-                content_type='application/json', content_length=None):
+                content_type='application/json', content_length=None, encoding=None):
             class Connection:
                 def __init__(self, host, timeout, context):
                     if host != 'api.github.com' or timeout != 5 or context is None:
                         raise AssertionError('viewer query used an unexpected HTTPS destination')
 
                 def request(self, method, path, payload, headers):
-                    if (method, path, headers['Authorization']) != (
-                        'POST', '/graphql', 'Bearer test-token',
+                    if (method, path, headers['Authorization'], headers['User-Agent']) != (
+                        'POST', '/graphql', 'Bearer test-token', 'granary-ready-pr-metadata',
                     ):
                         raise AssertionError('viewer query used an unexpected request')
                     request = json.loads(payload)
@@ -568,7 +574,7 @@ class ReadyMetadataTests(unittest.TestCase):
                         raise AssertionError('viewer query addressed the wrong PR or field')
 
                 def getresponse(self):
-                    return Response(payload, status, content_type, content_length)
+                    return Response(payload, status, content_type, content_length, encoding)
 
                 def close(self):
                     pass
@@ -618,9 +624,62 @@ class ReadyMetadataTests(unittest.TestCase):
             with self.subTest(payload=payload[:40]):
                 with self.assertRaises(CHECKER.Unavailable):
                     run(payload)
-        oversized = reply() + b' ' * (CHECKER.HTML_CHARS + 1)
+        for encoding in ('identity', None):
+            with self.subTest(encoding=encoding):
+                self.assertEqual(run(reply(), encoding=encoding), (body, good_html))
+        for encoding in ('gzip', 'identity\ngzip'):
+            with self.subTest(encoding=encoding):
+                with self.assertRaisesRegex(CHECKER.Unavailable, 'identity-encoded'):
+                    run(reply(), encoding=encoding)
+        # Status and media type are checked before any length or body read.
+        for status, content_type in ((500, 'application/json'), (200, 'text/html')):
+            with self.subTest(status=status, content_type=content_type):
+                reads.clear()
+                with self.assertRaisesRegex(CHECKER.Unavailable, 'query failed'):
+                    run(reply(), status=status, content_type=content_type,
+                        content_length='not-a-number', encoding='gzip')
+                self.assertEqual(reads, [])
+        reads.clear()
+        run(reply())
+        self.assertEqual(reads, [CHECKER.RESPONSE_BYTES + 1])
+        # The whole response has its own limit, above the bodyHTML limit.
+        padded = reply() + b' ' * (CHECKER.HTML_BYTES + 1)
+        self.assertEqual(run(padded), (body, good_html))
+        oversized = reply() + b' ' * (CHECKER.RESPONSE_BYTES + 1)
         with self.assertRaisesRegex(CHECKER.Unavailable, 'response exceeds byte limit'):
             run(oversized)
+        with self.assertRaisesRegex(CHECKER.Unavailable, 'invalid length'):
+            run(reply(), content_length=str(CHECKER.RESPONSE_BYTES + 1))
+        multibyte = json.dumps({'data': {'repository': {
+            'nameWithOwner': REPO, 'pullRequest': {
+                'number': 9, 'body': body, 'bodyHTML': '€' * (CHECKER.HTML_BYTES // 3 + 1),
+            },
+        }}}, ensure_ascii=False).encode()
+        self.assertLess(len(multibyte), CHECKER.RESPONSE_BYTES)
+        with self.assertRaisesRegex(CHECKER.Unavailable, 'invalid HTML'):
+            run(multibyte)
+
+    def test_html_limit_counts_utf8_bytes(self):
+        limit = CHECKER.HTML_BYTES
+        _normalized, _first, _last, block, class_at = CHECKER.terminal(f'{BODY}\n\n{FIELDS}')
+        fits = '€' * (limit // 3) + 'a' * (limit % 3)
+        self.assertEqual((len(fits.encode()), CHECKER.html_fits(fits)), (limit, True))
+        for html in (fits + 'a', '€' * (limit // 3 + 1), '\ud800', 'a\0'):
+            with self.subTest(chars=len(html)):
+                self.assertFalse(CHECKER.html_fits(html))
+                with self.assertRaisesRegex(CHECKER.Refused, 'invalid or too large'):
+                    CHECKER.check_body_html(html, block, class_at)
+        # Fewer characters than the limit, but over it in UTF-8 bytes.
+        self.assertLess(len('€' * (limit // 3 + 1)), limit)
+
+    def test_unencodable_body_is_refused(self):
+        body = f'{BODY} \ud800\n\n{FIELDS}'
+        html = cmarkgfm.github_flavored_markdown_to_html(
+            f'{BODY}\n\n{FIELDS}', Options.CMARK_OPT_UNSAFE | Options.CMARK_OPT_HARDBREAKS)
+        with self.assertRaisesRegex(CHECKER.Refused, 'body is not UTF-8 encodable'):
+            CHECKER.check_ready_body(body, lambda: html)
+        self.check({'pull_request': {'draft': False, 'body': body}},
+                   'ready PR body is not UTF-8 encodable')
 
     def test_fetcher_event_identity_guard(self):
         good = self.with_identity({'pull_request': {}})
