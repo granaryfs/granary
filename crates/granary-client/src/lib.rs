@@ -129,6 +129,7 @@ pub(crate) mod mount;
 pub(crate) mod netid;
 pub(crate) mod observe;
 pub(crate) mod overlay_discard;
+pub(crate) mod published;
 pub use overlay_discard::{
     ArchiveReconciliation, DiscardError, OverlayRefusal, ReconcileRow, discard_overlay,
 };
@@ -230,10 +231,17 @@ pub use observe::{
 // blocks up. `TrustMode` and `Preamble` do NOT escape: nothing outside
 // `open`'s own body ever needs to name either.
 pub use mount::{FloorKind, MountError, MountMetrics, MountOptions, MountSession};
+// The published-revision browser crosses the crate boundary the same
+// way, for `gran explore`: one reader type and the plain values its
+// methods return. `resolve_root`, `Preamble` and the fetcher stay inside.
 pub use publish::{
     BinmapWork, Policy, Prepared, PublishError, PublishSummary, commit, prepare,
     prepare_excluding_file, prepare_excluding_files, prepare_from_manifest, publish,
     publish_excluding_file, publish_excluding_files,
+};
+pub use published::{
+    BrowseError, Listing, ListingKind, ListingPage, OpenError, PREVIEW_MAX_BYTES, Preview,
+    PreviewPlan, PublishedRevision, RevisionInfo,
 };
 pub use resolve::{
     AnchorError, EmitSink, ResolveError, ResolveOutcome, ResolveTarget, RootVerifier, resolve_at,

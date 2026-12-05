@@ -744,6 +744,35 @@ fn land_long_link(tree: &PublishedTree) -> u64 {
     remote_seq(&writer.tree, &writer.runtime)
 }
 
+/// The published-revision reader serves no kernel reply, so it opens and
+/// lists the head a mount refuses for its 4096-byte symlink target. The
+/// test sits here because this module lands that head.
+#[test]
+fn the_published_reader_lists_a_symlink_target_no_mount_can_return() {
+    let fixture = BoundMount::new();
+    let head = land_long_link(&fixture.tree);
+    let verifier = crate::RootVerifier::trusting(*fixture.tree.key.public_key()).unwrap();
+    let revision = crate::PublishedRevision::open(
+        remote_handle(&fixture.tree.mem),
+        fixture.tree.volume.clone(),
+        head,
+        &verifier,
+    )
+    .unwrap();
+    let page = revision.list(&[], 0, 100).unwrap();
+    let link = page
+        .entries
+        .iter()
+        .find(|entry| entry.name == b"long-link")
+        .unwrap();
+    assert_eq!(
+        link.kind,
+        crate::ListingKind::Symlink {
+            target: vec![b't'; 4096]
+        }
+    );
+}
+
 /// An equivocating cached root at the head's seq closes the view, and the
 /// revocation is sent once admission is released.
 #[test]
