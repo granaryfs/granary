@@ -303,8 +303,7 @@ class ReadyCanaryTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             GUARD.canary_self_test()
         original = GUARD.check_workflow
-        for message in ("an unrelated refusal",
-                        "ready-pr-metadata-event-canary.yml: event canary workflow differs from reviewed bytes"):
+        for message in ("an unrelated refusal", "other.yml: canary workflow differs from reviewed bytes"):
             def other_refusal(name, text, **kwargs):
                 if text == WORKFLOW.read_text() and kwargs.get("path") == WORKFLOW:
                     return original(name, text, **kwargs)
