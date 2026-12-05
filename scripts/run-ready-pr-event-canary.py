@@ -163,8 +163,7 @@ def read_event(path):
     if len(raw) > MAX_EVENT or CHECKER is None:
         raise InputError
     try:
-        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=CHECKER.unique_object,
-                             parse_constant=CHECKER.invalid_constant)
+        payload = CHECKER.decode_json(raw)
         if type(payload) is not dict:
             raise InputError
         return payload

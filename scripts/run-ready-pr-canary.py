@@ -61,8 +61,7 @@ def decode(status, content_type, raw):
     if status != 200 or content_type != "application/json" or len(raw) > MAX_RESPONSE:
         raise Unavailable("response")
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=CHECKER.unique_object,
-                          parse_constant=CHECKER.invalid_constant)
+        data = CHECKER.decode_json(raw)
     except (UnicodeError, ValueError, RecursionError) as exc:
         raise Unavailable("response") from exc
     if not isinstance(data, dict) or "errors" in data or not isinstance(data.get("data"), dict):

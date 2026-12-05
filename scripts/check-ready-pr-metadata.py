@@ -412,6 +412,12 @@ def invalid_constant(_value):
     raise Refused("JSON has an invalid constant")
 
 
+def decode_json(raw):
+    """Decode UTF-8 API and event JSON with the same refusal rules."""
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                      parse_constant=invalid_constant)
+
+
 def event_identity(event):
     """Validate a GitHub pull_request snapshot without making an API call."""
     try:
@@ -476,8 +482,7 @@ def fetch_viewer(event):
                     raise Refused("GitHub viewer response is incomplete")
         if len(data) > HTML_CHARS:
             raise Refused("GitHub viewer response exceeds byte limit")
-        reply = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
-                           parse_constant=invalid_constant)
+        reply = decode_json(data)
         if not isinstance(reply, dict) or "errors" in reply or not isinstance(reply.get("data"), dict):
             raise Refused("GitHub viewer returned an error")
         repository = reply["data"]["repository"]
@@ -499,8 +504,7 @@ def fetch_viewer(event):
 
 def check_event(path, fetcher=fetch_viewer):
     try:
-        event = json.loads(path.read_bytes().decode("utf-8"),
-                           object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        event = decode_json(path.read_bytes())
     except Refused as exc:
         raise Unavailable(str(exc)) from exc
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
