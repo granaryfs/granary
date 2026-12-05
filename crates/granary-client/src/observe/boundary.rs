@@ -2827,6 +2827,12 @@ impl ProjectionContext {
 pub trait RecordWriter {
     /// Submit one whole approved record.
     fn write_record(&self, record: &LogRecord);
+
+    /// Submit a registered event with its presentation class.
+    /// Destinations that retain logs can use the same encoding for every class.
+    fn write_event(&self, record: &LogRecord, _level: Level, _routine_progress: bool) {
+        self.write_record(record);
+    }
 }
 impl<W> RecordWriter for W
 where
@@ -2850,6 +2856,26 @@ where
         self.writer.write_record(record);
     }
 }
+fn routine_progress(meta: &Metadata<'_>, fields: &[Scalar]) -> bool {
+    match meta.name() {
+        // Routine progress is what a run says about itself on the way to its
+        // result, and `--quiet` drops only that. `log.config` restates the
+        // output configuration at startup. A structure walk's `need` and
+        // `done` mark each directory walk resolving; its `error` is a failure
+        // and stays. Results stay too: the mount teardown counters and the
+        // overlay sweep's removed files and bytes report completed work.
+        "log.config" => true,
+        "client.structure.walk" => {
+            let outcome = meta
+                .fields()
+                .field("outcome")
+                .and_then(|field| fields.get(field.index()));
+            matches!(outcome, Some(Scalar::Text(value)) if value == "need" || value == "done")
+        }
+        _ => false,
+    }
+}
+
 impl<S, W> Layer<S> for Encoder<W>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -2894,12 +2920,12 @@ where
                 .flat_map(tracing_subscriber::registry::Scope::from_root)
                 .filter_map(|span| span.extensions().get::<Vec<Scalar>>().cloned())
                 .collect();
-            self.write(&LogRecord(encode(
-                event.metadata(),
-                &fields,
-                &spans,
-                self.format,
-            )));
+            let meta = event.metadata();
+            self.writer.write_event(
+                &LogRecord(encode(meta, &fields, &spans, self.format)),
+                *meta.level(),
+                routine_progress(meta, &fields),
+            );
         }
     }
 }

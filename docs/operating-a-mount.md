@@ -42,8 +42,14 @@ flushed the result row. An operational refusal returns exit 1. Discard
 attempts to report the refusal as a redacted `overlay.discard_refused`
 JSON record on stderr even if writing the terminal diagnostic fails or
 times out. A caller with a broken stderr can still use the exit status.
-Discard help writes to stdout and returns exit 0. Invalid arguments print
-usage to stderr and return exit 2. Both messages are best effort.
+Discard help (`gran overlay discard --help` or `gran help overlay discard`)
+writes to stdout and returns exit 0, also when the reader has already gone.
+Invalid arguments print one line to stderr that names the problem (a missing,
+repeated or unknown option, or an invalid value, by option name) and points
+to `gran overlay discard --help`, return exit 2, and never echo the values
+given; logging options placed before
+`overlay` are refused the same way, even with `--help`. Both messages are
+best effort.
 
 Reconcile with the same tuple and the authority's retained endpoint,
 TLS pins and credential context. Supply the publisher public keys and the TLS

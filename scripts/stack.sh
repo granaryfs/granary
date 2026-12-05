@@ -17,6 +17,33 @@ usage() {
   echo "       $0 stop --state-dir DIR" >&2
 }
 
+# The gran execution probe's acceptance: exit 0 with stdout exactly one line
+# `gran <version>`, a strict SemVer 2.0.0 version (no leading zeros in a
+# numeric identifier, prerelease included; build metadata allowed) and
+# nothing else, or the exit-2 usage banner older gran binaries print, at the
+# start of a line on stderr. Stdout is compared byte for byte from its file,
+# never through a command substitution that would drop NUL bytes or trailing
+# blank lines. Arguments: exit status, stdout file, stderr file.
+gran_version_accepted() {
+  local num='(0|[1-9][0-9]*)'
+  local pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+  local build='[0-9A-Za-z-]+'
+  local version="^gran $num\.$num\.$num(-$pre(\.$pre)*)?(\+$build(\.$build)*)?$"
+  local line
+  if [ "$1" -eq 0 ]; then
+    # The first line must match, and that line plus its newline must equal
+    # stdout byte for byte (`cmp`): a NUL, a missing newline or anything
+    # after the line makes them differ.
+    IFS= read -r line <"$2" || return 1
+    # In a subshell with nocasematch off: an inherited `shopt -s nocasematch`
+    # (exported BASHOPTS) would make the match case-insensitive.
+    (shopt -u nocasematch; [[ $line =~ $version ]]) &&
+      printf '%s\n' "$line" | cmp -s - "$2"
+  else
+    [ "$1" -eq 2 ] && grep -q '^usage: gran ' "$3"
+  fi
+}
+
 die() {
   echo "stack: $*" >&2
   exit 1
@@ -304,7 +331,7 @@ start_stack() {
   local source_input="" volume="" state_input="" source_dir state_dir
   local minio_dir tls_dir cert_pem key_pem key_seed store_dir server_log
   local minio_port minio_pid minio_rc tls_rc addr endpoint pin_digest pin
-  local publish_rc root_key_hex root_key gran_probe gran_probe_rc
+  local publish_rc root_key_hex root_key gran_probe_rc
   local server_probe server_probe_rc
 
   while [ "$#" -gt 0 ]; do
@@ -338,21 +365,20 @@ start_stack() {
   # +x proves only a mode bit. In particular, a macOS Mach-O retains +x when
   # bind-mounted into Linux and then fails at exec. Positively execute each
   # binary before starting anything, requiring a diagnostic only that binary
-  # emits. The two exact `fake ...` alternatives are the process-owning bash
-  # fixtures in stack-self-check.sh:180-272; they likewise prove exec(2)
-  # reached the planted file without weakening the real-binary signatures.
-  if gran_probe="$("$GRAN" --version 2>&1)"; then
+  # emits. Older gran binaries report usage for this invocation.
+  local gran_probe_dir gran_probe_ok=0
+  gran_probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/stack-gran-probe.XXXXXX")"
+  if "$GRAN" --version >"$gran_probe_dir/out" 2>"$gran_probe_dir/err"; then
     gran_probe_rc=0
   else
     gran_probe_rc=$?
   fi
-  case "$gran_probe" in
-    *'usage: gran '*) ;;
-    'unexpected fake gran invocation: --version') ;;
-    *)
-      die "gran client failed its execution probe (rc=$gran_probe_rc): it printed neither gran's usage banner nor the self-check fixture's exact banner. The file may be for the wrong OS/architecture: $GRAN"
-      ;;
-  esac
+  gran_version_accepted "$gran_probe_rc" "$gran_probe_dir/out" "$gran_probe_dir/err" \
+    && gran_probe_ok=1
+  rm -rf "$gran_probe_dir"
+  if [ "$gran_probe_ok" -ne 1 ]; then
+    die "gran client failed its execution probe (rc=$gran_probe_rc): expected gran's version or legacy usage banner. The file may be for the wrong OS/architecture: $GRAN"
+  fi
 
   # granary-server has no CLI help surface; with its first composition-root
   # variable deliberately absent, its own stable startup refusal is the

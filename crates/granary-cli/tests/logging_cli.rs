@@ -60,8 +60,9 @@ impl Drop for ScratchDir {
 /// Configure `gran <args>` with no logging variable inherited, then the given ones.
 fn gran_command(args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gran"));
-    // Text on standard error is coloured unless NO_COLOR is set, even into a
-    // pipe; the assertions read plain text.
+    // `--color auto` colors only a terminal, so these piped runs are plain
+    // already; NO_COLOR keeps them plain should a test ever give gran a
+    // terminal, and pins the behaviour these assertions read.
     command.env("NO_COLOR", "1");
     for name in [
         "RUST_LOG",
@@ -90,9 +91,6 @@ fn cat_and_verify_argument_refusals_preserve_usage_exit_when_stderr_fails() {
         process::Stdio,
     };
 
-    let usage = gran(&[], &[]);
-    assert_eq!(usage.status.code(), Some(2));
-    assert!(usage.stderr.starts_with(b"usage: gran "));
     let mut failed_stream_results = Vec::new();
     for (verb, diagnostic) in [
         (
@@ -109,7 +107,11 @@ fn cat_and_verify_argument_refusals_preserve_usage_exit_when_stderr_fails() {
         assert!(healthy.stdout.is_empty(), "{verb}");
         assert_eq!(
             healthy.stderr,
-            [diagnostic.as_bytes(), &usage.stderr].concat(),
+            format!(
+                "{}; run 'gran {verb} --help' for usage.\n",
+                diagnostic.trim_end()
+            )
+            .as_bytes(),
             "{verb}"
         );
 
@@ -511,7 +513,7 @@ fn paths_sources_pair_valid_startup_with_fixed_refusal_exit_and_no_activation() 
     let refuse = |run: Output, expected: &str| {
         assert!(run.status.code() == Some(2), "paths refusal exit changed");
         assert!(
-            run.stderr == format!("gran: {expected}\n").as_bytes(),
+            run.stderr == format!("gran: {expected}; run 'gran --help' for usage.\n").as_bytes(),
             "paths refusal text changed or disclosed input"
         );
         assert!(
@@ -704,7 +706,10 @@ fn non_unicode_paths_sources_refuse_without_opening_the_log() {
         );
         assert!(
             run.stderr
-                == format!("gran: log paths ({source}): value is not valid UTF-8\n").as_bytes(),
+                == format!(
+                        "gran: log paths ({source}): value is not valid UTF-8; run 'gran --help' for usage.\n"
+                    )
+                    .as_bytes(),
             "non-Unicode paths refusal disclosed input"
         );
     }
@@ -977,4 +982,119 @@ fn a_closed_standard_error_still_starts_and_keeps_telemetry_in_the_log_file() {
         written.contains("\"event\":\"log.config\""),
         "telemetry must reach the file, and only telemetry: {written}"
     );
+}
+
+#[test]
+fn quiet_suppresses_routine_terminal_progress_and_preserves_results_and_logs() {
+    let dir = ScratchDir::new();
+    let operand = input(&dir);
+    let path = operand.to_str().unwrap();
+    let normal = gran(&["--log-filter", "debug", "thresh", path], &[]);
+    assert!(normal.status.success() && !normal.stdout.is_empty());
+    assert!(text(&normal.stderr).contains("log.config"));
+
+    let quiet = gran(&["--log-filter", "debug", "--quiet", "thresh", path], &[]);
+    assert!(
+        quiet.status.success() && quiet.stderr.is_empty(),
+        "{quiet:?}"
+    );
+    assert_eq!(quiet.stdout, normal.stdout);
+
+    let warned = gran(&["--quiet", "thresh", path], &[("RUST_LOG", "====")]);
+    assert!(warned.status.success());
+    assert!(text(&warned.stderr).contains("log.filter_rejected"));
+    assert_eq!(warned.stdout, normal.stdout);
+
+    let json = gran(
+        &[
+            "--quiet",
+            "--log-format",
+            "json",
+            "--log-filter",
+            "debug",
+            "thresh",
+            path,
+        ],
+        &[],
+    );
+    assert!(json.status.success());
+    assert!(text(&json.stderr).contains("\"event\":\"log.config\""));
+    assert_eq!(json.stdout, normal.stdout);
+
+    let log = dir.path().join("progress.log");
+    let file = gran(
+        &[
+            "--quiet",
+            "--log-file",
+            log.to_str().unwrap(),
+            "--log-filter",
+            "debug",
+            "thresh",
+            path,
+        ],
+        &[],
+    );
+    assert!(file.status.success() && file.stderr.is_empty(), "{file:?}");
+    assert!(fs::read_to_string(log).unwrap().contains("log.config"));
+    assert_eq!(file.stdout, normal.stdout);
+
+    let missing = dir.path().join("missing");
+    let args = ["thresh", missing.to_str().unwrap()];
+    let ordinary_error = gran(&args, &[]);
+    let quiet_error = gran(&["--quiet", args[0], args[1]], &[]);
+    assert_eq!(quiet_error.status.code(), Some(1));
+    assert_eq!(quiet_error.stderr, ordinary_error.stderr);
+}
+
+#[test]
+fn color_applies_only_to_text_telemetry_on_stderr() {
+    let dir = ScratchDir::new();
+    let operand = input(&dir);
+    let path = operand.to_str().unwrap();
+    let warning = [("RUST_LOG", "===="), ("NO_COLOR", "1")];
+    let plain = gran(&["thresh", path], &warning);
+    assert!(plain.status.success() && !plain.stderr.contains(&0x1b));
+    assert!(text(&plain.stderr).contains("log.filter_rejected"));
+
+    let dumb = [("RUST_LOG", "===="), ("TERM", "dumb")];
+    for env in [&warning[..], &dumb[..]] {
+        for (mode, ansi) in [("always", true), ("never", false), ("auto", false)] {
+            let run = gran(&["--color", mode, "thresh", path], env);
+            assert!(run.status.success(), "{run:?}");
+            assert_eq!(run.stdout, plain.stdout);
+            assert_eq!(run.stderr.contains(&0x1b), ansi, "{env:?} {run:?}");
+            assert!(text(&run.stderr).contains("log.filter_rejected"));
+        }
+    }
+
+    let json = gran(
+        &["--color", "always", "--log-format", "json", "thresh", path],
+        &warning,
+    );
+    assert!(
+        json.status.success() && !json.stderr.contains(&0x1b),
+        "{json:?}"
+    );
+    assert!(text(&json.stderr).contains("\"event\":\"log.filter_rejected\""));
+
+    let log = dir.path().join("plain.log");
+    let file = gran(
+        &[
+            "--color",
+            "always",
+            "--log-file",
+            log.to_str().unwrap(),
+            "thresh",
+            path,
+        ],
+        &warning,
+    );
+    assert!(file.status.success() && file.stderr.is_empty(), "{file:?}");
+    let bytes = fs::read(log).unwrap();
+    assert!(text(&bytes).contains("log.filter_rejected") && !bytes.contains(&0x1b));
+
+    let invalid = gran(&["--color", "blue", "thresh", path], &[]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert!(text(&invalid.stderr).contains("auto, always, or never"));
 }

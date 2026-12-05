@@ -355,3 +355,57 @@ fn direct_panic_hook_ignores_backtrace_setting_with_logging_off() {
         );
     }
 }
+
+#[test]
+fn color_modes_follow_terminal_no_color_and_dumb_term() {
+    let env = |no_color: Option<&'static str>, term: Option<&'static str>| {
+        move |name: &str| match name {
+            "NO_COLOR" => no_color.map(std::ffi::OsString::from),
+            "TERM" => term.map(std::ffi::OsString::from),
+            _ => None,
+        }
+    };
+    for (no_color, term, auto_on_terminal) in [
+        (None, None, true),
+        (None, Some("xterm-256color"), true),
+        (Some(""), None, true),
+        (Some("1"), None, false),
+        (None, Some("dumb"), false),
+        (Some("1"), Some("dumb"), false),
+    ] {
+        let case = format!("NO_COLOR={no_color:?} TERM={term:?}");
+        assert_eq!(
+            Color::Auto.enabled_with(true, env(no_color, term)),
+            auto_on_terminal,
+            "{case}"
+        );
+        assert!(
+            !Color::Auto.enabled_with(false, env(no_color, term)),
+            "{case}"
+        );
+        for terminal in [true, false] {
+            assert!(
+                Color::Always.enabled_with(terminal, env(no_color, term)),
+                "{case}"
+            );
+            assert!(
+                !Color::Never.enabled_with(terminal, env(no_color, term)),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_line_escapes_control_characters_and_keeps_printable_text() {
+    assert_eq!(
+        super::one_line("gran verify: unknown flag --bad\nextra\r\u{1b}[31m\tend"),
+        "gran verify: unknown flag --bad\\nextra\\r\\u{1b}[31m\\tend"
+    );
+    assert_eq!(super::one_line("café ünïcode – ok"), "café ünïcode – ok");
+    assert_eq!(
+        super::one_line("a\u{85}b\u{2028}c\u{2029}d"),
+        "a\\u{85}b\\u{2028}c\\u{2029}d"
+    );
+    assert_eq!(super::one_line("a\u{2028}b").lines().count(), 1);
+}

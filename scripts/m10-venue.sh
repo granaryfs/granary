@@ -58,7 +58,9 @@ cd "$(dirname "$0")/.."
 # Install strace for manual FUSE diagnostics. The harness measures file
 # availability and leaves strace to the operator. Counting FUSE operations
 # would require decoding opcodes because one read can carry a batch of replies.
-PACKAGES="fuse3 gcc perl-Digest-SHA strace"
+# The gran execution probe compares its stdout byte for byte with cmp, which a
+# minimal image may lack (diffutils).
+PACKAGES="diffutils fuse3 gcc perl-Digest-SHA strace"
 REMOTE_DIR="granary"
 FROM_HEAD=0
 MODE="${1:-}"
@@ -184,9 +186,29 @@ on_venue "cd '$REMOTE_DIR' && export PATH=\"\$HOME/.cargo/bin:\$PATH\" &&
 
 banner "execution probes"
 on_venue "cd '$REMOTE_DIR'
+  num='(0|[1-9][0-9]*)'
+  pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+  build='[0-9A-Za-z-]+'
+  gran_version_pattern=\"gran \$num\\.\$num\\.\$num(-\$pre(\\.\$pre)*)?(\\+\$build(\\.\$build)*)?\"
+  out_file='' err_file=''
+  trap 'rm -f \"\$out_file\" \"\$err_file\"' EXIT
+  out_file=\"\$(mktemp)\" && err_file=\"\$(mktemp)\" || exit 1
   for p in release debug; do
-    out=\"\$(./target/\$p/gran --version 2>&1 || true)\"
-    case \"\$out\" in *'usage: gran '*) ;; *) echo \"m10-venue: refused -- target/\$p/gran did not print gran's usage banner: \$out\" >&2; exit 1 ;; esac
+    # exit 0 with stdout exactly one line \`gran <SemVer 2.0.0>\` and nothing
+    # else (that line plus its newline equals stdout byte for byte, so a NUL,
+    # a missing newline or a further line is refused), or the exit-2 usage
+    # banner of older binaries at the start of a stderr line.
+    rc=0
+    ./target/\$p/gran --version >\"\$out_file\" 2>\"\$err_file\" || rc=\$?
+    line=''
+    if ! { { [ \"\$rc\" -eq 0 ] &&
+             IFS= read -r line <\"\$out_file\" &&
+             printf '%s\n' \"\$line\" | grep -Eqx \"\$gran_version_pattern\" &&
+             printf '%s\n' \"\$line\" | cmp -s - \"\$out_file\"; } ||
+           { [ \"\$rc\" -eq 2 ] && grep -q '^usage: gran ' \"\$err_file\"; }; }; then
+      echo \"m10-venue: refused -- target/\$p/gran did not report its version or legacy usage (rc=\$rc): \$(cat \"\$out_file\" \"\$err_file\")\" >&2
+      exit 1
+    fi
     out=\"\$(env -u GRANARY_LISTEN GRANARY_STORE=probe GRANARY_STORE_BUCKET=probe GRANARY_STORE_ENDPOINT=probe GRANARY_STORE_REGION=probe AWS_ACCESS_KEY_ID=probe AWS_SECRET_ACCESS_KEY=probe GRANARY_TLS_CERT=probe GRANARY_TLS_KEY=probe ./target/\$p/granary-server 2>&1 || true)\"
     case \"\$out\" in *'startup failed: GRANARY_LISTEN:'*) ;; *) echo \"m10-venue: refused -- target/\$p/granary-server did not print its GRANARY_LISTEN startup refusal: \$out\" >&2; exit 1 ;; esac
   done"

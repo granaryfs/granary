@@ -8,7 +8,7 @@
 //! `attach/tests.rs`: the parent keeps its path
 //! and declares `#[cfg(test)] mod tests;`.
 //!
-//! The two `cmd_mount_gran` rows and the `usage_text` row stay with their
+//! The two `cmd_mount_gran` rows and the catalog help check stay with their
 //! subjects in the crate root. `MountScratchDir` has no production dependency;
 //! it lives with the attachment rows and is re-exported for the dispatch row.
 #![cfg(test)]
@@ -2060,7 +2060,13 @@ fn mount_exit_code_runtime_failure_is_one() {
 
 #[test]
 fn mount_exit_code_usage_matches_usage_fn() {
-    assert_eq!(mount_exit_code(MountOutcome::Usage), usage());
+    assert_eq!(
+        mount_exit_code(MountOutcome::Usage),
+        usage(
+            format_args!("gran mount: invalid arguments"),
+            "gran mount --help"
+        )
+    );
     assert_eq!(mount_exit_code(MountOutcome::Usage), ExitCode::from(2));
 }
 

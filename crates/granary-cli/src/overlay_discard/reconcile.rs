@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // @file-disposition: STAYS — Reconciliation argument admission and dispatch over the pinned server route.
 
+use super::Problem;
 use crate::{
     NoPinsRemedy, admission, pins_from,
     publish_config::{self, PublishConfiguration},
@@ -16,7 +17,7 @@ use granary_net::config::ENV_TLS_PINS;
 use granary_store::crypto::TrustedKeys;
 use std::{collections::BTreeSet, ffi::OsString, fmt, io::Write, process::ExitCode};
 
-pub(super) const HELP: &str = "\
+pub(crate) const HELP: &str = "\
 gran overlay reconcile --store-dir DIR --scope S --volume V --writer W \\
   --journal-incarnation I --endpoint URL --pin sha256/... --credential-context NAME \\
   --publisher-key ed25519:... [--client-cert FILE --client-key FILE]";
@@ -29,34 +30,63 @@ struct Args {
     keys: TrustedKeys,
 }
 
-fn parse(flags: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Option<Args> {
+/// The route options reconcile takes beyond the shared selection: the
+/// endpoint, its pins and the publication configuration flags.
+pub(super) fn is_route_option(flag: &str) -> bool {
+    matches!(flag, "--endpoint" | "--pin") || publish_config::FLAGS.contains(&flag)
+}
+
+fn parse(flags: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Result<Args, Problem> {
     let mut configuration = PublishConfiguration::default();
     let mut endpoint = None;
     let mut pins = Vec::new();
     let mut singles = BTreeSet::new();
     let selection = super::parse_selection(flags, true, |flag, value| {
+        let invalid = || Problem::Invalid(flag.to_owned());
         if !matches!(flag, "--pin" | "--publisher-key") && !singles.insert(flag.to_owned()) {
-            return None;
+            return Err(Problem::Repeated(flag.to_owned()));
         }
         match flag {
-            "--endpoint" => endpoint = Some(value.to_str()?.to_owned()),
-            "--pin" => pins.extend(parse_pins("--pin", value.to_str()?)?),
+            "--endpoint" => endpoint = Some(value.to_str().ok_or_else(invalid)?.to_owned()),
+            "--pin" => pins.extend(
+                parse_pins("--pin", value.to_str().ok_or_else(invalid)?).ok_or_else(invalid)?,
+            ),
             flag if publish_config::FLAGS.contains(&flag) => {
-                configuration.option(flag, Some(value)).ok()?;
+                configuration
+                    .option(flag, Some(value))
+                    .map_err(|_| invalid())?;
             }
-            _ => return None,
+            _ => return Err(Problem::Unknown(Some(flag.to_owned()))),
         }
-        Some(())
+        Ok(())
     })?;
-    configuration.validate(false).ok()?;
-    let endpoint = endpoint?;
-    let context = configuration.context.as_ref()?;
-    if pins.is_empty() {
-        pins = parse_pins(ENV_TLS_PINS, &env(ENV_TLS_PINS)?)?;
+    if configuration.certificate.is_some() != configuration.key.is_some() {
+        return Err(Problem::CredentialPair);
     }
-    let route = publication_scope(&endpoint, &pins, context).ok()?;
-    let keys = configuration.publishers.read_keys().ok()?;
-    Some(Args {
+    configuration
+        .validate(false)
+        .map_err(|_| Problem::Configuration)?;
+    let endpoint = endpoint.ok_or_else(|| Problem::Missing(vec!["--endpoint"]))?;
+    let context = configuration
+        .context
+        .as_ref()
+        .ok_or_else(|| Problem::Missing(vec!["--credential-context"]))?;
+    if pins.is_empty() {
+        let raw = env(ENV_TLS_PINS).ok_or(Problem::NoPins)?;
+        pins = parse_pins(ENV_TLS_PINS, &raw)
+            .ok_or_else(|| Problem::Invalid(ENV_TLS_PINS.to_owned()))?;
+    }
+    let route = publication_scope(&endpoint, &pins, context).map_err(|_| Problem::Route)?;
+    // Required like the endpoint and context: name the missing option
+    // rather than report a key that could not be read.
+    if !configuration.publishers.is_explicit() {
+        return Err(Problem::Missing(vec!["--publisher-key"]));
+    }
+    let keys = configuration
+        .publishers
+        .read_keys()
+        .map_err(|_| Problem::PublisherKeys)?;
+    Ok(Args {
         selection,
         route,
         endpoint,
@@ -70,13 +100,16 @@ fn parse_pins(source: &str, raw: &str) -> Option<Vec<granary_net::pin::SpkiPin>>
 }
 
 pub(super) fn invoke(flags: &[OsString], log: &impl RecordWriter) -> ExitCode {
-    if matches!(flags, [help] if help == "--help") {
-        let _ = writeln!(std::io::stdout().lock(), "{HELP}");
-        return ExitCode::SUCCESS;
-    }
-    let Some(args) = parse(flags, &|name| std::env::var(name).ok()) else {
-        terminal::write_line(format_args!("{HELP}"));
-        return ExitCode::from(2);
+    let args = match parse(flags, &|name| std::env::var(name).ok()) {
+        Ok(args) => args,
+        // One line naming the problem, and no operand echoed (see the
+        // discard refusal).
+        Err(problem) => {
+            return crate::usage(
+                format_args!("gran overlay reconcile: {problem}"),
+                "gran overlay reconcile --help",
+            );
+        }
     };
     match run(&args, log) {
         Ok(exit) => exit,

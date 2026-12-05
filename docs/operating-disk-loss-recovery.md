@@ -43,9 +43,9 @@ The optional flags are:
 | `--acknowledge-takeover "$WRITER"` | Consent to take over the exact authority row selected by `--writer`. The values must match. Without consent, recovery reports the selected epoch, generation, root and parent sequence and changes no local state. Inspect those public identifiers before retrying with consent. |
 | `--acknowledge-resend "$PUBLICATION_ID"` | Permit one exact resend of the named live publication after `RecoveryUnresolved` or `missing-reference`. Archived evidence is ineligible. Any existing fence still requires settlement. |
 
-The top-level `gran --help` output contains the shipped recovery synopsis.
-`gran recover --help` is not a subcommand help form in this release; it is an
-unknown recovery option and exits 2.
+`gran recover --help`, `gran recover -h` and `gran help recover` print the
+recovery synopsis on stdout and exit 0. `gran --help` lists `recover` among the
+commands.
 
 ## Exit codes and completion
 
@@ -54,7 +54,7 @@ unknown recovery option and exits 2.
 | `NothingOwed` | 0 | The store owes no recovery action. For an `Unowned` carrier, readback also found no Live row for this writer. A Released row can still exist. No completion line is printed. |
 | `JournalFinished` | 0 | All admitted journal work is durable, the journal is clean, retained obligations are absent, and release is durably confirmed. Start the writable mount with this store. |
 | Any recovery refusal or runtime error | 1 | Recovery did not complete. Preserve the store and use the refusal table below. A settlement action may already be durable. |
-| Invalid syntax, missing required flags, invalid flag values, or `--help` | 2 | Correct the invocation. No recovery run starts. |
+| Invalid syntax, missing required flags, or invalid flag values | 2 | Correct the invocation; stderr names the problem and points to `gran recover --help`. No recovery run starts. |
 
 `recover.fence_settled` reports a durable settlement or landing-install action;
 it is not overall success. An invocation may emit it and still exit 1. Only exit

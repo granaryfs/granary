@@ -57,7 +57,9 @@ repeated key is refused. It must be a regular file owned by the user running
 through a final symbolic link. A process that entered through set-ID handling
 reads no logging flag, environment variable (`RUST_LOG` included) or file,
 and runs at the default filter; its leading `--log-*` arguments are removed
-unread, so the command it names prints its own set-ID refusal. The file is
+unread, so the command it names prints its own set-ID refusal. A help,
+version or completion request is the exception: a malformed leading logging
+option before it is refused with the logging diagnostic (exit 2). The file is
 opened without waiting, so a named pipe at its path is refused at once.
 
 ### Destinations
@@ -81,7 +83,15 @@ opened without waiting, so a named pipe at its path is refused at once.
   write to the file fails, `gran` moves to standard error for the rest of the
   process, writes one line there saying so (`cannot write the log file ...`)
   and writes the line that failed to standard error too. In JSON these two
-  lines are `log.line` objects.
+  lines are `log.line` objects. From then on, text lines on standard error
+  follow `--quiet` and `--color` as they would without a log file. The line
+  that failed, and any line already waiting to be written, keep the form
+  they were prepared in for the file.
+- **`--quiet` and `--color`** apply to text logs on standard error only.
+  `--quiet` drops routine progress there: the startup `log.config` line and
+  each structure walk's `need` and `done` steps. Results (such as
+  `overlay.sweep` and the mount teardown counters), warnings, errors, JSON
+  logs and log files are unchanged. A log file is never colored.
 
 ### The output does not slow the mount
 
@@ -119,12 +129,28 @@ The sink's counts become `log.sink_loss` directly, without parsing text.
 
 Not everything is written through the queue. Text that `gran` writes directly
 to standard error stays plain text in every format: a refusal of a logging
-option or of a configuration file or log file (`gran: ...`), the usage text
-and a command's argument-error message, a set-ID refusal, a panic report and a
+option or of a configuration file or log file (`gran: ...`), a usage error's
+one line (its diagnostic and a pointer to the command's help), a set-ID refusal, a panic report and a
 command's own report (`gran publish --json` writes its own JSON report, in its
 own schema). A refused namespace recovery writes its complete B5 stage inventory
 as plain text directly to standard output. That inventory is never telemetry or
 bundle input. These reports appear before the queue exists or outside it.
+
+Logging starts before a command's arguments are checked, as it always has.
+So with a filter that admits debug events (`--log-filter debug`), log lines
+such as `log.config` can accompany a usage error's line. A `gran mount` whose
+`--writable` or `--metrics-*` arguments are refused also records its
+`op.failed` event (`kind=session`, `class=refused`) at the default filter,
+so its usage error is accompanied by that ERROR line on text stderr, in
+either order (the event is queued, the usage line is written directly): the
+refusal of a writable or metrics session is a loud failure, recorded as one,
+as before. A log file that cannot be opened is reported, exit 1, before any
+usage error in the arguments after it. A `RUST_LOG` value inherited from the
+environment that the filter refuses is reported as a `log.filter_rejected`
+line at the default filter, so it too can accompany a usage error's line
+(the queued warning may print just after it).
+Help, version and completion requests are answered before logging starts and
+write no log lines.
 
 Counters and other metrics do not read the log filter: turning verbosity up or
 down changes which lines are written and never what is counted.

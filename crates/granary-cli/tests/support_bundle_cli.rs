@@ -72,7 +72,10 @@ fn offline_support_usage_errors_exit_two_with_closed_reasons() {
             (output.status.code(), stderr.as_str()),
             (
                 Some(2),
-                format!("gran: support bundle: {reason}\n").as_str()
+                format!(
+                    "gran: support bundle: {reason}; run 'gran support-bundle --help' for usage.\n"
+                )
+                .as_str()
             ),
             "reason={reason}, status={:?}, stderr={stderr}",
             output.status.code()
@@ -90,7 +93,7 @@ fn support_dispatch_precedes_logging_and_never_echoes_its_operands() {
             "--log-filter",
             "private_operand=trace",
             "support-bundle",
-            "-h",
+            "--unknown-option",
         ])
         .env("GRANARY_LOG_FILE", secret)
         .output()
@@ -102,7 +105,11 @@ fn support_dispatch_precedes_logging_and_never_echoes_its_operands() {
             stderr.as_str(),
             stderr.contains(secret)
         ),
-        (Some(2), "gran: support bundle: unknown option\n", false)
+        (
+            Some(2),
+            "gran: support bundle: unknown option; run 'gran support-bundle --help' for usage.\n",
+            false
+        )
     );
 }
 

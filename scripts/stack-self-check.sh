@@ -210,6 +210,10 @@ chmod +x "$FIXTURE_REPO/target/debug/granary-server"
 cat > "$FIXTURE_REPO/target/debug/gran" <<'FAKE_GRAN'
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "${1:-}" = "--version" ]; then
+  printf '%s\n' 'gran 0.0.1'
+  exit 0
+fi
 [ "${1:-}" = "publish" ] || { echo "unexpected fake gran invocation: $*" >&2; exit 2; }
 store="$2"
 source_dir="$3"
@@ -675,6 +679,63 @@ assert "the gran execution probe names the failure" \
   grep -q "gran client failed its execution probe" "$SCRATCH/probe-gran.err"
 assert "a failed gran probe emits no partial env contract" \
   test ! -s "$SCRATCH/probe-gran.env"
+
+# The version acceptance is exact: one stdout line, no leading zeros, and the
+# legacy banner only at the start of a stderr line with exit 2.
+# A case named *-raw prints its text with no newline after it; NUL bytes
+# and a missing newline must be refused, not dropped on the way to a match.
+for case in leading-zero:0:'gran 01.2.3+--' prerelease-zero:0:'gran 1.2.3-01' \
+            blank-line:0:'gran 0.0.1\n' extra-line:0:'gran 0.0.1\nmore' \
+            nul-line:0:'gran 0.0.1\0' nul-raw:0:'gran 0.0.1\0' \
+            no-newline-raw:0:'gran 0.0.1' \
+            uppercase-nocase:0:'GRAN 1.2.3' \
+            loose-banner:2:'wrapper: check usage: gran for details'; do
+  name=${case%%:*}
+  rest=${case#*:}
+  format='%b\n'
+  case $name in *-raw) format='%b' ;; esac
+  printf '#!/usr/bin/env bash\nprintf %q %q %s\nexit %s\n' \
+    "$format" "${rest#*:}" "$([ "${rest%%:*}" -eq 2 ] && echo '>&2')" "${rest%%:*}" \
+    > "$PROBE_REPO/target/debug/gran"
+  chmod +x "$PROBE_REPO/target/debug/gran"
+  # A *-nocase case runs stack.sh with nocasematch inherited (exported
+  # BASHOPTS), which must not make the lowercase `gran` prefix match.
+  bashopts=''
+  case $name in *-nocase) bashopts=nocasematch ;; esac
+  set +e
+  env PATH="$FIXTURE_REPO/fake-bin:$PATH" GRANARY_SELFTEST_TRACE_DIR="$TRACE" \
+    ${bashopts:+BASHOPTS=$bashopts} \
+    "$PROBE_REPO/scripts/stack.sh" start \
+    --source-dir "$SCRATCH/source-a" --volume "volume-probe-$name" \
+    --state-dir "$SCRATCH/state-probe-$name" \
+    > "$SCRATCH/probe-$name.env" 2> "$SCRATCH/probe-$name.err"
+  probe_rc=$?
+  set -e
+  assert "start refuses a gran whose --version answer is $name" \
+    test "$probe_rc" -ne 0
+  assert "the $name refusal names the gran execution probe" \
+    grep -q "gran client failed its execution probe" "$SCRATCH/probe-$name.err"
+done
+
+# Green control: an older gran that answers --version with its usage banner
+# on stderr and exit 2 still passes the probe and starts the stack.
+cp "$FIXTURE_REPO/target/debug/gran" "$SCRATCH/gran-current"
+cat > "$FIXTURE_REPO/target/debug/gran" <<LEGACY_GRAN
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then
+  echo "usage: gran [--log-format text|json] <command> ..." >&2
+  exit 2
+fi
+exec "$SCRATCH/gran-current" "\$@"
+LEGACY_GRAN
+chmod +x "$FIXTURE_REPO/target/debug/gran"
+STATE_LEGACY="$SCRATCH/state-legacy-banner"
+run_start "$SCRATCH/source-a" "volume-legacy-banner" "$STATE_LEGACY" \
+  "$SCRATCH/legacy-banner.env" "$SCRATCH/legacy-banner.err"
+assert "start accepts an older gran's exit-2 usage banner" test "$RUN_RC" -eq 0
+run_stop "$STATE_LEGACY" "$SCRATCH/legacy-banner-stop.out" "$SCRATCH/legacy-banner-stop.err"
+assert "the legacy-banner stack stops" test "$RUN_RC" -eq 0
+cp "$SCRATCH/gran-current" "$FIXTURE_REPO/target/debug/gran"
 
 cp "$FIXTURE_REPO/target/debug/gran" "$PROBE_REPO/target/debug/gran"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$PROBE_REPO/target/debug/granary-server"

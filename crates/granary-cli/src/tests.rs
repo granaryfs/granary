@@ -34,6 +34,7 @@ use crate::attach::{MountOutcome, MountScratchDir, mount_exit_code};
 #[cfg(feature = "conformance-breakage")]
 use crate::attach::{MountRefusal, mount_attempt_with_credentials};
 use crate::keys::SeedScratchDir;
+use crate::{attach::MOUNT_HELP, command::CAT_HELP};
 use std::fs::File;
 // Test-only: the combined `prepare`+`commit` convenience wrapper.
 // `cmd_publish` calls the two separately, so this
@@ -1572,11 +1573,7 @@ fn report_publish_fails_rather_than_report_a_truncated_record() {
 /// CLI's help nor its output may claim signature verification on
 /// the no-key path.
 ///
-/// It was correct and unreadable — an inline `eprintln!` literal in
-/// [`usage`], which no assertion could reach. Hoisting it to
-/// [`CAT_HELP`] is what lets the same table run over it, and
-/// [`usage_text`] is what keeps the hoisted const from becoming a
-/// second text nobody is shown.
+/// The catalog must serve the same [`CAT_HELP`] that the tests check.
 #[test]
 fn the_cat_help_claims_no_more_than_either_mode_delivers() {
     for forbidden in OVERCLAIMS {
@@ -1603,8 +1600,8 @@ fn the_cat_help_claims_no_more_than_either_mode_delivers() {
     );
     // The const is what an operator actually sees.
     assert!(
-        usage_text().contains(CAT_HELP),
-        "a help const that `usage` does not print is a second text nobody reads"
+        command::help_for(&[osstr("cat")]).as_deref() == Some(CAT_HELP.trim_start()),
+        "the catalog must serve the tested cat help"
     );
 }
 
@@ -1645,8 +1642,10 @@ fn the_cat_help_names_cache_dir_and_says_what_a_degraded_read_is() {
          — keyed and keyless invocations cannot share it: {CAT_HELP}"
     );
     assert!(
-        usage_text().contains("--cache-dir"),
-        "a flag `usage` does not print is a flag nobody finds"
+        command::help_for(&[osstr("cat")])
+            .unwrap()
+            .contains("--cache-dir"),
+        "the catalog must document the cache flag"
     );
 }
 
@@ -1825,7 +1824,7 @@ fn parse_verify_refuses_an_unknown_flag() {
 
 #[test]
 fn the_verify_help_tells_an_operator_that_nothing_is_repaired() {
-    let text = usage_text();
+    let text = command::help_for(&[osstr("verify")]).unwrap();
     assert!(
         text.contains("gran verify"),
         "the usage text must show the verb"
@@ -2046,8 +2045,10 @@ fn the_cat_help_names_the_seq_flag_and_says_it_is_manual() {
         );
     }
     assert!(
-        usage_text().contains("--seq"),
-        "a flag `usage` does not print is a flag nobody finds"
+        command::help_for(&[osstr("cat")])
+            .unwrap()
+            .contains("--seq"),
+        "the catalog must document the sequence flag"
     );
 }
 
@@ -2337,22 +2338,29 @@ fn cmd_mount_gran_forwards_a_parsed_invocation_into_cmd_mount() {
 
 /// The OTHER half of the same mutation: replacing the whole function
 /// body ALSO replaces the parse-failure arm, so a malformed
-/// invocation would have reported 0 (`Clean`) too, not `usage()`'s
+/// invocation would have reported 0 (`Clean`) too, instead of
 /// exit 2. `parse_mount_gran`'s own tests already prove the parser
 /// itself refuses this; this proves `cmd_mount_gran` still turns
 /// that refusal into the right exit code rather than swallowing it.
 #[test]
 fn cmd_mount_gran_reports_usage_on_an_unparseable_invocation() {
     let args: Vec<OsString> = vec![osstr("only-one-positional")];
-    assert_eq!(cmd_mount_gran(&args, &mut Vec::new()), usage());
+    assert_eq!(cmd_mount_gran(&args, &mut Vec::new()), ExitCode::from(2));
 }
 
 #[test]
-fn usage_text_includes_mount_help() {
+fn catalog_includes_mount_and_umount_help() {
     // The same "never printed is never called" property CAT_HELP's
     // own doc comment names, pinned for MOUNT_HELP too.
-    assert!(usage_text().contains(MOUNT_HELP));
-    assert!(usage_text().contains("gran umount <mountpoint>"));
+    assert_eq!(
+        command::help_for(&[osstr("mount")]).as_deref(),
+        Some(MOUNT_HELP.trim_start())
+    );
+    assert!(
+        command::help_for(&[osstr("umount")])
+            .unwrap()
+            .contains("gran umount <mountpoint>")
+    );
 }
 
 // ------------------------------------- set-ID refusals for harvest, thresh, verify and cat
@@ -3146,4 +3154,179 @@ fn recovery_dispatch_passes_the_configured_path_policy() {
             .count(),
         1
     );
+}
+
+/// A set-ID run strips logging options unread; one it could not split
+/// before `overlay` or `support-bundle` is a usage error naming the logging
+/// problem (exit 2), never routed to "unknown command". Options that split
+/// leave both verbs to early dispatch, so without a refusal nothing is
+/// answered here (GLM round 8: the former no-refusal arm was unreachable).
+#[test]
+fn an_early_verb_reached_after_stripped_logging_is_a_usage_error() {
+    for verb in ["overlay", "support-bundle"] {
+        let args = [OsString::from(verb), OsString::from("discard")];
+        assert_eq!(
+            after_stripped_logging(&args, Some("--log-x: not a logging option")),
+            Some(std::process::ExitCode::from(2))
+        );
+        assert_eq!(after_stripped_logging(&args, None), None);
+        // The invariant that leaves nothing to answer without a refusal:
+        // options that split hand both verbs to early dispatch (an unknown
+        // operand, so neither verb does any work).
+        let split = [
+            OsString::from("--quiet"),
+            OsString::from(verb),
+            OsString::from("--no-such-option"),
+        ];
+        assert_eq!(early_command(&split), Some(std::process::ExitCode::from(2)));
+    }
+}
+
+/// After a set-ID run strips logging options it could not split, every
+/// information request (help, version, completion) is refused with the
+/// logging problem, never parsed as the verb's operands (Sol round 5:
+/// `gran --log-paths=redacted --log-paths=full mount --help` reported
+/// `--help needs a value`). An ordinary verb runs on to its own checks.
+#[test]
+fn an_information_request_after_stripped_logging_names_the_logging_problem() {
+    let refusal = Some("--log-paths: given more than once");
+    for request in [
+        &["mount", "--help"][..],
+        &["help", "mount"],
+        &["--version"],
+        &["completion", "bash"],
+        &["thresh", "-h"],
+    ] {
+        let args: Vec<OsString> = request.iter().map(OsString::from).collect();
+        assert_eq!(
+            after_stripped_logging(&args, refusal),
+            Some(std::process::ExitCode::from(2)),
+            "{request:?}"
+        );
+    }
+    let ordinary: Vec<OsString> = ["thresh", "input.bin"].iter().map(OsString::from).collect();
+    assert_eq!(after_stripped_logging(&ordinary, refusal), None);
+    let help: Vec<OsString> = ["mount", "--help"].iter().map(OsString::from).collect();
+    assert_eq!(after_stripped_logging(&help, None), None);
+}
+
+/// A set-ID run reads past each malformed logging option alone, so the
+/// request after it is still that request (Sol round 6: `--log-unknown -h`
+/// consumed `-h` as a value and reported that a command is required; GLM
+/// round 6: `--quiet=x --help` was left as an unknown option). Each case
+/// is decided on what `rest_after` leaves.
+#[test]
+fn a_request_after_a_malformed_logging_option_is_still_that_request() {
+    let os = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+    for (given, rest) in [
+        (&["--log-unknown", "-h"][..], &["-h"][..]),
+        (
+            &["--log-unknown", "completion", "bash"],
+            &["completion", "bash"],
+        ),
+        (&["--quiet=x", "--help"], &["--help"]),
+        (&["--quiet=x", "version"], &["version"]),
+        (
+            &["--quiet", "--log-unknown", "mount", "--help"],
+            &["mount", "--help"],
+        ),
+        (&["--log-format", "json", "--log-x=1", "-V"], &["-V"]),
+        (&["--color=never", "--log-paths", "--help"], &["--help"]),
+        (&["--log-format"], &[]),
+        (
+            &["--log-unknown", "thresh", "input.bin"],
+            &["thresh", "input.bin"],
+        ),
+        // A repeated logging option is refused before its value is read
+        // (Sol round 7), so a dash-prefixed word after it is the request;
+        // a separate value it was given drops with it (Sol round 8:
+        // `--log-format json` twice left `json` as an unexpected argument).
+        (
+            &["--log-format=text", "--log-format", "--version"],
+            &["--version"],
+        ),
+        (&["--log-paths", "full", "--log-paths", "-h"], &["-h"]),
+        (
+            &["--log-format=text", "--log-format", "json", "--version"],
+            &["--version"],
+        ),
+        (
+            &["--log-format=text", "--log-format", "json", "-h"],
+            &["-h"],
+        ),
+        (
+            &["--log-file", "a", "--log-file", "b", "completion", "bash"],
+            &["completion", "bash"],
+        ),
+        // `--color` reads its value even when repeated.
+        (&["--color=never", "--color", "always", "-V"], &["-V"]),
+    ] {
+        let given = os(given);
+        let left = logging::Flags::rest_after(&given);
+        assert_eq!(left, os(rest).as_slice(), "{given:?}");
+        let refusal = Some("the saved logging problem");
+        let expected = command::request(left)
+            .is_some()
+            .then_some(std::process::ExitCode::from(2));
+        assert_eq!(after_stripped_logging(left, refusal), expected, "{given:?}");
+    }
+    // The information requests among them are refused with the logging
+    // problem; the ordinary command runs on to its own set-ID refusal.
+    for given in [
+        &["--log-unknown", "-h"][..],
+        &["--log-unknown", "completion", "bash"],
+        &["--quiet=x", "--help"],
+        &["--quiet=x", "version"],
+        &["--log-format=text", "--log-format", "--version"],
+        &["--log-format=text", "--log-format", "json", "--version"],
+        &["--log-file", "a", "--log-file", "b", "completion", "bash"],
+    ] {
+        let given = os(given);
+        assert_eq!(
+            after_stripped_logging(logging::Flags::rest_after(&given), Some("bad")),
+            Some(std::process::ExitCode::from(2)),
+            "{given:?}"
+        );
+    }
+    let ordinary = os(&["--log-unknown", "thresh", "input.bin"]);
+    assert_eq!(
+        after_stripped_logging(logging::Flags::rest_after(&ordinary), Some("bad")),
+        None
+    );
+}
+
+/// Only an information request is answered before logging starts, so only
+/// it has its logging values checked there. A trailing `--help` that an
+/// option consumes as its value is not a help form: that invocation runs as
+/// an ordinary command, as on main. An ordinary verb is not a request either,
+/// so a set-ID run reaches the verb's own set-ID refusal.
+#[test]
+fn only_information_requests_are_answered_early() {
+    let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    for request in [
+        &["--version"][..],
+        &["help"],
+        &["help", "verify"],
+        &["verify", "--help"],
+        &["support-bundle", "--help"],
+        &["support-bundle", "-h"],
+        &["completion", "bash"],
+    ] {
+        assert!(command::request(&args(request)).is_some(), "{request:?}");
+    }
+    for ordinary in [
+        &["thresh", "x"][..],
+        &["support-bundle", "--output", "--help"],
+        &[
+            "support-bundle",
+            "--offline",
+            "--cache-dir",
+            "none",
+            "--output",
+            "-h",
+        ],
+        &["verify", "--", "--help"],
+    ] {
+        assert!(command::request(&args(ordinary)).is_none(), "{ordinary:?}");
+    }
 }

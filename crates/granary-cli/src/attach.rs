@@ -128,7 +128,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::MountScratchDir;
 
-/// `gran mount`'s help, HOISTED OUT the same way [`crate::CAT_HELP`] is,
+/// `gran mount`'s help, HOISTED OUT the same way [`crate::command::CAT_HELP`] is,
 /// so a row can assert over the text rather than trust that prose
 /// written once stays true.
 ///
