@@ -612,6 +612,23 @@ where
     .await
 }
 
+#[derive(Clone, Copy)]
+struct PausedClock;
+
+impl PivotClock for PausedClock {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read the runtime's paused clock at the PivotClock seam"
+    )]
+    fn now(&self) -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+
+    fn wait_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        WallClock.wait_until(deadline)
+    }
+}
+
 #[derive(Clone)]
 struct FakePivotClock {
     origin: Instant,
@@ -950,34 +967,14 @@ async fn authority_measurement_pivot_keeps_slow_requests_in_flight() {
 
 #[tokio::test(start_paused = true)]
 async fn authority_measurement_pivot_refuses_busy_or_rate_limited_streams() {
-    #[derive(Clone, Copy)]
-    struct TestClock;
-
-    impl PivotClock for TestClock {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "read the runtime's paused clock at the PivotClock seam"
-        )]
-        fn now(&self) -> Instant {
-            tokio::time::Instant::now().into_std()
-        }
-
-        fn wait_until(
-            &self,
-            deadline: Instant,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-            WallClock.wait_until(deadline)
-        }
-    }
-
     let issue = |_| async {
-        TestClock
-            .wait_until(TestClock.now() + Duration::from_millis(30))
+        PausedClock
+            .wait_until(PausedClock.now() + Duration::from_millis(30))
             .await;
         Ok(())
     };
     let single = run_open_loop(
-        TestClock,
+        PausedClock,
         4,
         OfferedRate::new(46, 1),
         1,
@@ -998,7 +995,7 @@ async fn authority_measurement_pivot_refuses_busy_or_rate_limited_streams() {
     assert_eq!(single.first_refusal.unwrap().kind, "overlap");
     assert_eq!(single.sent_count, 1, "the first overlap must stop the run");
     let rotated = run_open_loop(
-        TestClock,
+        PausedClock,
         4,
         OfferedRate::new(46, 1),
         2,
@@ -1013,7 +1010,7 @@ async fn authority_measurement_pivot_refuses_busy_or_rate_limited_streams() {
     );
 
     let limited = run_open_loop(
-        TestClock,
+        PausedClock,
         1,
         OfferedRate::new(10, 1),
         1,
@@ -1026,7 +1023,7 @@ async fn authority_measurement_pivot_refuses_busy_or_rate_limited_streams() {
     assert_eq!(limited.rate_limited_count, 1);
 
     let conflicted = run_open_loop(
-        TestClock,
+        PausedClock,
         4,
         OfferedRate::new(10, 1),
         4,
@@ -1094,17 +1091,17 @@ fn authority_measurement_pivot_first_refusal_is_write_once() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn authority_measurement_pivot_sorts_samples_and_excludes_failures() {
     let run = run_open_loop(
-        WallClock,
+        PausedClock,
         3,
         OfferedRate::new(100, 1),
         3,
         Duration::from_secs(1),
         |index| async move {
-            WallClock
-                .wait_until(super::stopwatch() + Duration::from_millis((3 - index) as u64 * 20))
+            PausedClock
+                .wait_until(PausedClock.now() + Duration::from_millis((3 - index) as u64 * 20))
                 .await;
             if index == 1 {
                 Err(RequestFailure::Other("request failed"))
