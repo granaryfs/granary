@@ -37,7 +37,12 @@ except Exception:
 
 
 BODY_BYTES = 128 * 1024
-HTML_CHARS = 2 * 1024 * 1024
+# GitHub's bodyHTML is measured in UTF-8 bytes. A whole GraphQL response
+# carries it and the body, JSON-escaped, so it has its own limit. The local
+# rendering keeps its character bound.
+HTML_BYTES = 2 * 1024 * 1024
+RESPONSE_BYTES = 4 * 1024 * 1024
+LOCAL_HTML_CHARS = 2 * 1024 * 1024
 CLASS = re.compile(r"Class: [EIPSR]")
 TASK = re.compile(r"Task: [A-Za-z0-9#./-][A-Za-z0-9 #./-]*")
 AUTOLINK = re.compile(
@@ -80,6 +85,16 @@ class Refused(ValueError):
 
 class Unavailable(RuntimeError):
     """The remote viewer could not be verified; retry the gate later."""
+
+
+def html_fits(html):
+    """Whether HTML is NUL-free text within HTML_BYTES when encoded as UTF-8."""
+    if not isinstance(html, str) or "\0" in html:
+        return False
+    try:
+        return len(html.encode("utf-8", "strict")) <= HTML_BYTES
+    except UnicodeEncodeError:
+        return False
 
 
 def terminal(body):
@@ -171,7 +186,7 @@ def local_origin(body):
         html = cmarkgfm.github_flavored_markdown_to_html(text, options=options)
     except Exception as exc:
         raise Unavailable("local GFM conversion failed") from exc
-    if not isinstance(html, str) or len(html) > HTML_CHARS:
+    if not isinstance(html, str) or len(html) > LOCAL_HTML_CHARS:
         raise Refused("local GFM output is invalid or too large")
     roots = RootBlocks()
     try:
@@ -361,7 +376,7 @@ def is_declaration(line, label, rtl_paragraph=False):
 
 def check_body_html(html, raw_block, class_at):
     """Require the exact terminal declarations in the GitHub viewer output."""
-    if not isinstance(html, str) or len(html) > HTML_CHARS or "\0" in html:
+    if not html_fits(html):
         raise Refused("viewer HTML is invalid or too large")
     viewer = ViewerHTML()
     try:
@@ -454,6 +469,57 @@ def event_identity(event):
         raise Unavailable("event identity is invalid") from exc
 
 
+def graphql_reply(raw):
+    """Decode one complete GraphQL response body that reports no errors."""
+    if len(raw) > RESPONSE_BYTES:
+        raise Refused("GitHub viewer response exceeds byte limit")
+    try:
+        reply = decode_json(raw)
+    except Refused:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise Refused("GitHub viewer query could not be verified") from exc
+    if not isinstance(reply, dict) or "errors" in reply or not isinstance(reply.get("data"), dict):
+        raise Refused("GitHub viewer returned an error")
+    return reply
+
+
+def graphql(query, variables, token, user_agent):
+    """Send one authenticated GitHub GraphQL query over a bounded identity response.
+
+    A response that fails a check here usually raises Refused with a fixed
+    diagnostic. Connection, HTTP, length-parsing and recursion errors
+    (OSError, HTTPException, ValueError, RecursionError) can propagate.
+    Each caller reports either as unavailable evidence in its own output form.
+    """
+    payload = json.dumps({"query": query, "variables": variables}).encode("ascii")
+    with closing(http.client.HTTPSConnection(
+        "api.github.com", timeout=5, context=ssl.create_default_context(),
+    )) as connection:
+        connection.request("POST", "/graphql", payload, headers={
+            "Authorization": "Bearer " + token,
+            "User-Agent": user_agent,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+        })
+        with connection.getresponse() as response:
+            if response.status != 200 or response.headers.get_content_type() != "application/json":
+                raise Refused("GitHub viewer query failed")
+            if any(value != "identity" for value in response.headers.get_all("Content-Encoding") or ()):
+                raise Refused("GitHub viewer response is not identity-encoded")
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None and (
+                not re.fullmatch(r"[0-9]+", content_length)
+                or int(content_length) > RESPONSE_BYTES
+            ):
+                raise Refused("GitHub viewer response has invalid length")
+            data = response.read(RESPONSE_BYTES + 1)
+            if content_length is not None and len(data) != int(content_length):
+                raise Refused("GitHub viewer response is incomplete")
+            return graphql_reply(data)
+
+
 def fetch_viewer(event):
     """Fetch the current PR body and its GitHub-rendered HTML in one response."""
     repo, number = event_identity(event)
@@ -462,36 +528,8 @@ def fetch_viewer(event):
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,4096}", token):
             raise Refused("GitHub credential is unavailable")
         owner, name = repo.split("/")
-        payload = json.dumps({"query": QUERY, "variables": {
-            "owner": owner, "name": name, "number": number,
-        }}).encode("ascii")
-        with closing(http.client.HTTPSConnection(
-            "api.github.com", timeout=5, context=ssl.create_default_context(),
-        )) as connection:
-            connection.request("POST", "/graphql", payload, headers={
-                "Authorization": "Bearer " + token,
-                "User-Agent": "granary-ready-pr-metadata",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Accept-Encoding": "identity",
-            })
-            with connection.getresponse() as response:
-                if response.status != 200 or response.headers.get_content_type() != "application/json":
-                    raise Refused("GitHub viewer query failed")
-                content_length = response.headers.get("Content-Length")
-                if content_length is not None and (
-                    not re.fullmatch(r"[0-9]+", content_length)
-                    or int(content_length) > HTML_CHARS
-                ):
-                    raise Refused("GitHub viewer response has invalid length")
-                data = response.read(HTML_CHARS + 1)
-                if content_length is not None and len(data) != int(content_length):
-                    raise Refused("GitHub viewer response is incomplete")
-        if len(data) > HTML_CHARS:
-            raise Refused("GitHub viewer response exceeds byte limit")
-        reply = decode_json(data)
-        if not isinstance(reply, dict) or "errors" in reply or not isinstance(reply.get("data"), dict):
-            raise Refused("GitHub viewer returned an error")
+        reply = graphql(QUERY, {"owner": owner, "name": name, "number": number},
+                        token, "granary-ready-pr-metadata")
         repository = reply["data"]["repository"]
         pull = repository["pullRequest"]
         if repository["nameWithOwner"] != repo or type(pull["number"]) is not int or pull["number"] != number:
@@ -499,7 +537,7 @@ def fetch_viewer(event):
         body, html = pull["body"], pull["bodyHTML"]
         if not isinstance(body, str) or not isinstance(html, str):
             raise Refused("GitHub viewer returned malformed body fields")
-        if "\0" in html or len(html) > HTML_CHARS:
+        if not html_fits(html):
             raise Refused("GitHub viewer returned invalid HTML")
         return body, html
     except Refused as exc:
@@ -507,6 +545,20 @@ def fetch_viewer(event):
     except (KeyError, TypeError, ValueError, OSError, RecursionError,
             http.client.HTTPException) as exc:
         raise Unavailable("GitHub viewer query could not be verified") from exc
+
+
+def check_ready_body(body, viewer_html):
+    """Apply the ready policy to a body and its GitHub-rendered HTML.
+
+    The source is checked before viewer_html() is called, so a local refusal
+    needs no viewer query. Refused means the metadata is ambiguous or invalid,
+    including a body that is not UTF-8 encodable. Returns the terminal
+    paragraph's span.
+    """
+    origin = local_origin(body)
+    _normalized, _first, _last, block, class_at = terminal(body)
+    check_body_html(viewer_html(), block, class_at)
+    return origin
 
 
 def check_event(path, fetcher=fetch_viewer):
@@ -531,13 +583,14 @@ def check_event(path, fetcher=fetch_viewer):
         return
     try:
         raw_body = pr.get("body")
-        origin = local_origin(raw_body)
-        _normalized, _first, _last, block, class_at = terminal(raw_body)
-        returned_body, html = fetcher(event)
-        if returned_body != raw_body:
-            raise Unavailable("GitHub viewer body differs from the event body")
-        check_body_html(html, block, class_at)
-        return origin
+
+        def viewer_html():
+            returned_body, html = fetcher(event)
+            if returned_body != raw_body:
+                raise Unavailable("GitHub viewer body differs from the event body")
+            return html
+
+        return check_ready_body(raw_body, viewer_html)
     except Refused as exc:
         raise Refused(f"ready PR {exc}") from exc
 

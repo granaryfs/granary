@@ -261,7 +261,7 @@ class EventCanaryTests(unittest.TestCase):
                 self.assertNotIn("secret marker", output)
 
     def test_malformed_pair_is_query(self):
-        limit = SCHEDULED.CHECKER.HTML_CHARS
+        limit = SCHEDULED.CHECKER.HTML_BYTES
         for field, value in (("bodyHTML", "x" * (limit + 1)), ("bodyHTML", "<p>bad\0</p>"),
                              ("bodyHTML", "é" * (limit // 2 + 1)), ("bodyHTML", "\ud800"),
                              ("body", "\ud800"), ("state", "BOGUS"),

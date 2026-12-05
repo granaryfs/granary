@@ -110,7 +110,10 @@ def current_snapshot(reply, scheduled):
                 or type(pull["body"]) is not str or type(pull["bodyHTML"]) is not str
                 ):
             raise QueryError
-        scheduled.validate_pair_text(pull["body"], pull["bodyHTML"])
+        scheduled.validate_pair_html(pull["bodyHTML"])
+        # This row hashes the event and current bodies, so unencodable current
+        # text stays UNAVAILABLE/QUERY here (event input refuses it as CONTEXT).
+        pull["body"].encode("utf-8", "strict")
         return (repo["nameWithOwner"], pull["number"], pull["state"], pull["isDraft"],
                 pull["headRefOid"], pull["baseRefOid"], pull["baseRefName"],
                 pull["body"], pull["bodyHTML"])

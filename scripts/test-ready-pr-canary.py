@@ -131,8 +131,8 @@ class ReadyCanaryTests(unittest.TestCase):
                 self.headers["Content-Type"] = content_type
                 if length is not None:
                     self.headers["Content-Length"] = length
-                if encoding is not None:
-                    self.headers["Content-Encoding"] = encoding
+                for value in () if encoding is None else encoding.split("\n"):
+                    self.headers["Content-Encoding"] = value
             def __enter__(self): return self
             def __exit__(self, *_args): return False
             def read(self, amount):
@@ -144,22 +144,24 @@ class ReadyCanaryTests(unittest.TestCase):
                 self.request_data = (method, path, payload, headers)
             def getresponse(self): return self.response
             def close(self): pass
+        limit = CANARY.CHECKER.RESPONSE_BYTES
         def call(response):
             conn = Connection(response)
-            with patch.object(CANARY.http.client, "HTTPSConnection", return_value=conn), \
-                 patch.object(CANARY.ssl, "create_default_context", return_value=object()):
+            with patch.object(CANARY.CHECKER.http.client, "HTTPSConnection", return_value=conn), \
+                 patch.object(CANARY.CHECKER.ssl, "create_default_context", return_value=object()):
                 result = CANARY.fetch(CANARY.LIST_QUERY, {"owner": "granaryfs", "name": "granary"},
                                       "synthetic-token")
             return result, conn
         result, conn = call(Response(length=str(len(raw))))
         self.assertEqual(result, listing([]))
         self.assertEqual(conn.request_data[:2], ("POST", "/graphql"))
-        self.assertEqual(conn.response.requested, CANARY.MAX_RESPONSE + 1)
+        self.assertEqual(conn.request_data[3]["User-Agent"], "granary-ready-pr-canary")
+        self.assertEqual(conn.response.requested, limit + 1)
         for response in (Response(status=302), Response(status=500),
                          Response(content_type="text/html"), Response(length="wrong"),
-                         Response(length="1"), Response(length=str(CANARY.MAX_RESPONSE + 1)),
-                         Response(encoding="gzip"),
-                         Response(body=b"{" * (CANARY.MAX_RESPONSE + 1))):
+                         Response(length="1"), Response(length=str(limit + 1)),
+                         Response(encoding="gzip"), Response(encoding="identity\ngzip"),
+                         Response(body=b"{" * (limit + 1))):
             with self.subTest(response=response.__dict__), self.assertRaises(CANARY.Unavailable):
                 call(response)
 
@@ -229,20 +231,19 @@ class ReadyCanaryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, diagnostic):
                     GUARD.check_workflow(WORKFLOW.name, changed, public=True, path=WORKFLOW)
 
+    def test_transport_recursion_outside_decoding_is_not_a_query_row(self):
+        with patch.object(CANARY.CHECKER.http.client, "HTTPSConnection", side_effect=RecursionError), \
+             self.assertRaises(RecursionError):
+            CANARY.fetch(CANARY.LIST_QUERY, {"owner": "granaryfs", "name": "granary"}, "synthetic-token")
+
     def test_decode_requires_complete_unambiguous_json(self):
-        self.assertEqual(CANARY.decode(200, "application/json", b'{"data":{}}'), {"data": {}})
-        for status, content_type, raw in (
-            (301, "application/json", b'{}'),
-            (200, "text/html", b'{}'),
-            (200, "application/json", b'\xff'),
-            (200, "application/json", b'{"data":{},"data":{}}'),
-            (200, "application/json", b'{"data":{"x":1,"x":2}}'),
-            (200, "application/json", b'{"data":NaN}'),
-            (200, "application/json", b'{"errors":[{}],"data":{}}'),
-            (200, "application/json", b'{}'),
-        ):
-            with self.subTest(status=status, raw=raw), self.assertRaises(CANARY.Unavailable):
-                CANARY.decode(status, content_type, raw)
+        decode = CANARY.CHECKER.graphql_reply
+        self.assertEqual(decode(b'{"data":{}}'), {"data": {}})
+        for raw in (b'\xff', b'{"data":{},"data":{}}', b'{"data":{"x":1,"x":2}}', b'{"data":NaN}',
+                    b'{"errors":[{}],"data":{}}', b'{}', b'[' * 100000,
+                    b'{"data":{}}' + b' ' * CANARY.CHECKER.RESPONSE_BYTES):
+            with self.subTest(raw=raw[:20]), self.assertRaises(CANARY.CHECKER.Refused):
+                decode(raw)
 
     def test_listing_must_be_complete_and_distinct(self):
         self.assertEqual(CANARY.parse_listing(listing([]), "granaryfs/granary"), ())
@@ -274,11 +275,45 @@ class ReadyCanaryTests(unittest.TestCase):
                 CANARY.parse_pair(value, "granaryfs/granary", 7)
         with self.assertRaises(CANARY.Unavailable):
             CANARY.parse_pair(pair(7, state="BOGUS"), "granaryfs/granary", 7)
-        for html in ("é" * (CANARY.CHECKER.HTML_CHARS // 2 + 1), "<p>bad\0</p>"):
+        limit = CANARY.CHECKER.HTML_BYTES
+        for html in ("é" * (limit // 2 + 1), "€" * (limit // 3) + "abc", "\ud800", "<p>bad\0</p>"):
             value = pair(7)
             value["data"]["repository"]["pullRequest"]["bodyHTML"] = html
             with self.subTest(length=len(html)), self.assertRaises(CANARY.Unavailable):
                 CANARY.parse_pair(value, "granaryfs/granary", 7)
+
+    def test_unencodable_body_is_policy_refusal(self):
+        body = VALID.replace("Canary", "Canary \ud800")
+        def query(name, _variables):
+            if name == "list":
+                return listing([{"number": 7, "isDraft": False}])
+            reply = pair(7)
+            reply["data"]["repository"]["pullRequest"]["body"] = body
+            return reply
+        output = io.StringIO()
+        self.assertEqual(CANARY.run(query, "granaryfs/granary", output), 1)
+        row = json.loads(output.getvalue())
+        self.assertEqual((row["status"], row["reason"]), ("REFUSED", "POLICY"))
+        self.assertEqual(row["body_sha256"],
+                         hashlib.sha256(body.encode("utf-8", "surrogatepass")).hexdigest())
+        with self.assertRaisesRegex(CANARY.CHECKER.Refused, "body is not UTF-8 encodable"):
+            CANARY.CHECKER.check_ready_body(body, lambda: rendered(VALID))
+
+    def test_canary_guard_self_test_checks_diagnostics(self):
+        with redirect_stdout(io.StringIO()):
+            GUARD.canary_self_test()
+        original = GUARD.check_workflow
+        for message in ("an unrelated refusal",
+                        "ready-pr-metadata-event-canary.yml: event canary workflow differs from reviewed bytes"):
+            def other_refusal(name, text, **kwargs):
+                if text == WORKFLOW.read_text() and kwargs.get("path") == WORKFLOW:
+                    return original(name, text, **kwargs)
+                raise ValueError(message)
+            with self.subTest(message=message), \
+                 patch.object(GUARD, "check_workflow", side_effect=other_refusal), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "unexpected refusal"):
+                    GUARD.canary_self_test()
 
     def test_oversized_body_is_policy_refusal_after_valid_transport(self):
         body = "A" * (CANARY.CHECKER.BODY_BYTES + 1) + "\n\nClass: E\nAssisted-by: Test tool"
