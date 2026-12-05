@@ -49,10 +49,19 @@ use crate::overlay_test_support::{WritableFixtureCore, writable_fixture_core};
 /// return (every call takes `remote` by value) — rows 5 and 13
 /// both need the count AFTER `open` has already returned `Err`.
 #[derive(Default)]
-struct Counts {
-    root: AtomicU64,
-    meta: AtomicU64,
-    bin: AtomicU64,
+pub(crate) struct Counts {
+    pub(crate) root: AtomicU64,
+    pub(crate) meta: AtomicU64,
+    pub(crate) bin: AtomicU64,
+    /// Head DISCOVERY calls (`read_hint`, `max_seq`, `max_seq_above`),
+    /// kept out of [`Self::total`] for the reason given there. A reader
+    /// that must never discover asserts this stays zero.
+    pub(crate) discovery: AtomicU64,
+    /// The seq of the most recent `get_root` call.
+    pub(crate) last_root_seq: AtomicU64,
+    /// Set by every `get_bin_range` call, so a test can hand it to a
+    /// reader as a cancel flag that rises during a fetch.
+    pub(crate) raised_by_bin: AtomicBool,
     fail_root: AtomicBool,
     shed_root: AtomicBool,
 }
@@ -80,7 +89,7 @@ impl Counts {
     /// assert. Widening this to "every call" would make row 5's
     /// expected count depend on whether the test discovered or named
     /// its seq, which is not the property either row is about.
-    fn total(&self) -> u64 {
+    pub(crate) fn total(&self) -> u64 {
         self.root.load(Ordering::SeqCst)
             + self.meta.load(Ordering::SeqCst)
             + self.bin.load(Ordering::SeqCst)
@@ -91,7 +100,7 @@ impl Counts {
 /// call by kind, and able to fail `get_root` on demand — this file's
 /// rows 5, 10 and 13 all need to observe or control exactly how
 /// many, and which, store calls a mount made.
-struct CountingRemote<'a, R> {
+pub(crate) struct CountingRemote<'a, R> {
     inner: &'a R,
     counts: Arc<Counts>,
     metrics: Option<crate::ClientMetrics>,
@@ -101,7 +110,7 @@ impl<'a, R> CountingRemote<'a, R> {
     /// Returns the wrapper (to hand to `MountSession::open`,
     /// consuming it) alongside a `Counts` handle the caller keeps
     /// for itself.
-    fn new(inner: &'a R) -> (Self, Arc<Counts>) {
+    pub(crate) fn new(inner: &'a R) -> (Self, Arc<Counts>) {
         let counts = Arc::new(Counts::default());
         (
             Self {
@@ -126,6 +135,7 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
 
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
         self.counts.root.fetch_add(1, Ordering::SeqCst);
+        self.counts.last_root_seq.store(seq, Ordering::SeqCst);
         if self.counts.fail_root.load(Ordering::SeqCst) {
             return Err(RootStoreError::Backend(
                 "CountingRemote: get_root armed to fail".to_owned(),
@@ -145,6 +155,7 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
         volume: &str,
         cached: Option<&granary_core::rootstore::HintToken>,
     ) -> Result<granary_core::rootstore::HintRead, RootStoreError> {
+        self.counts.discovery.fetch_add(1, Ordering::SeqCst);
         self.inner.read_hint(volume, cached).await
     }
 
@@ -153,10 +164,12 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
     }
 
     async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
+        self.counts.discovery.fetch_add(1, Ordering::SeqCst);
         self.inner.max_seq(volume).await
     }
 
     async fn max_seq_above(&self, volume: &str, floor: u64) -> Result<Option<u64>, RootStoreError> {
+        self.counts.discovery.fetch_add(1, Ordering::SeqCst);
         self.inner.max_seq_above(volume, floor).await
     }
 }
@@ -191,6 +204,7 @@ impl<R: BinStore> BinStore for CountingRemote<'_, R> {
         len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
         self.counts.bin.fetch_add(1, Ordering::SeqCst);
+        self.counts.raised_by_bin.store(true, Ordering::SeqCst);
         if let Some(metrics) = &self.metrics {
             metrics.record_transport(crate::ByteDirection::Up, 7);
         }
@@ -1403,7 +1417,7 @@ const PLANTED_SEQ: u64 = 10_000_000_000;
 /// `manifest_root`/`binmap_index`/`sheaf_head` — a stranger's `PUT
 /// root` needs no signature and no key to do this (create-if-
 /// absent, validates nothing).
-fn plant_forged_root_at(tree: &PublishedTree, planted_seq: u64) {
+pub(crate) fn plant_forged_root_at(tree: &PublishedTree, planted_seq: u64) {
     let forged = RootDoc {
         volume: tree.volume.clone(),
         seq: planted_seq,

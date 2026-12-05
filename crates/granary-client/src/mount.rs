@@ -381,7 +381,100 @@ impl From<ResolveError> for MountError {
 }
 
 /// A binmap's entries and its bin table, which the entries index by ordinal.
-type Binmap<'a> = (&'a BTreeMap<GrainId, ShardEntry>, &'a [[u8; 32]]);
+pub(crate) type Binmap<'a> = (&'a BTreeMap<GrainId, ShardEntry>, &'a [[u8; 32]]);
+
+/// The ranged wire read that fetches `id` at its declared `unpacked_len`,
+/// located through a binmap's entries and bin table. Shared by the
+/// mount's grain seam and [`crate::PublishedRevision`]'s preview, so the
+/// two cannot disagree on how a mapped grain is addressed.
+pub(crate) fn binmap_want(
+    (entries, bins): Binmap<'_>,
+    id: &GrainId,
+    unpacked_len: u32,
+) -> Result<Want, GrainUnavailable> {
+    let entry = *entries
+        .get(id)
+        .ok_or_else(|| GrainUnavailable::new(format!("{id} is not in the resolved binmap")))?;
+    let ordinal = usize::try_from(entry.bin_ordinal).map_err(|_| {
+        GrainUnavailable::new(format!(
+            "{id} names bin ordinal {}, past what this platform can index",
+            entry.bin_ordinal
+        ))
+    })?;
+    let digest = *bins.get(ordinal).ok_or_else(|| {
+        GrainUnavailable::new(format!(
+            "{id} names bin ordinal {ordinal}, past the bin table"
+        ))
+    })?;
+    Ok(Want::BinRange {
+        id: *id,
+        digest,
+        offset: entry.offset,
+        comp_len: entry.comp_len,
+        unpacked_len,
+    })
+}
+
+/// Fetch the one grain `want` names through `fetcher`, then hold the
+/// bytes to the grain seam's contract ([`check_fetched_grain`]). Shared
+/// by the mount's grain seam and [`crate::PublishedRevision`]'s preview.
+/// The caller chooses `cache`, so each keeps its own rule for where bytes
+/// may come from: the mount refuses before calling this once its cache is
+/// gone (`None` here is a silent, successful wire read), and the published
+/// reader never has a cache.
+pub(crate) fn fetch_checked_grain<R: BinStore>(
+    runtime: &tokio::runtime::Runtime,
+    mut fetcher: Fetcher<'_, R>,
+    cache: Option<&mut Cache>,
+    want: Want,
+    id: &GrainId,
+    unpacked_len: u32,
+) -> Result<Vec<u8>, GrainUnavailable> {
+    let mut results = runtime
+        .block_on(fetcher.fetch(cache, [want]))
+        .map_err(|e| GrainUnavailable::new(e.to_string()))?;
+    let outcome = results
+        .remove(id)
+        .ok_or_else(|| GrainUnavailable::new(format!("{id}: the fetch produced no outcome")))?;
+    let bytes = outcome.map_err(|e| GrainUnavailable::new(e.to_string()))?;
+    check_fetched_grain(id, unpacked_len, bytes)
+}
+
+/// The grain seam's contract, checked on the bytes a fetch returned for
+/// `id`.
+fn check_fetched_grain(
+    id: &GrainId,
+    unpacked_len: u32,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, GrainUnavailable> {
+    // Verify the returned bytes hash to the id before returning
+    // them — the fetcher already does this on BOTH delivery paths
+    // (`finish`'s own hash check on the wire; `Cache::get`'s, which
+    // is what makes a hit's id honest, on a cache hit), and doing it
+    // again here is the seam's stated
+    // contract: one hash on a path that just did a network round
+    // trip, in exchange for never trusting a borrowed invariant
+    // across a crate boundary this function is the edge of.
+    if GrainId::of(&bytes) != *id {
+        return Err(GrainUnavailable::new(format!(
+            "{id}: fetched bytes do not hash to the id that named them"
+        )));
+    }
+    // The contract names TWO things: the bytes hash to `id`, AND their
+    // length is what the manifest declared. The fetcher rejects a grain
+    // LONGER than declared but not a SHORT one, and neither the mount nor
+    // the published reader runs `emit_target`, which is where `gran cat`'s
+    // own exact length check (`GrainLenMismatch`) lives. The VFS reader
+    // catches a short grain downstream too, but a seam answers for its own
+    // contract.
+    if bytes.len() != unpacked_len as usize {
+        return Err(GrainUnavailable::new(format!(
+            "{id}: fetched {} bytes where the manifest declares {unpacked_len}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
 
 /// One mount's whole session: what it resolved at open, and what it
 /// needs to keep answering `GrainFetch`-shaped reads for as long as it
@@ -1573,28 +1666,11 @@ impl<R: RootStore + BinStore> MountSession<R> {
         id: &GrainId,
         unpacked_len: u32,
     ) -> Result<Vec<u8>, GrainUnavailable> {
-        let (entries, bins) = mapping.unwrap_or((&self.pre.entries, self.pre.bins.as_slice()));
-        let entry = *entries
-            .get(id)
-            .ok_or_else(|| GrainUnavailable::new(format!("{id} is not in the resolved binmap")))?;
-        let ordinal = usize::try_from(entry.bin_ordinal).map_err(|_| {
-            GrainUnavailable::new(format!(
-                "{id} names bin ordinal {}, past what this platform can index",
-                entry.bin_ordinal
-            ))
-        })?;
-        let digest = *bins.get(ordinal).ok_or_else(|| {
-            GrainUnavailable::new(format!(
-                "{id} names bin ordinal {ordinal}, past the bin table"
-            ))
-        })?;
-        let want = Want::BinRange {
-            id: *id,
-            digest,
-            offset: entry.offset,
-            comp_len: entry.comp_len,
+        let want = binmap_want(
+            mapping.unwrap_or((&self.pre.entries, self.pre.bins.as_slice())),
+            id,
             unpacked_len,
-        };
+        )?;
 
         // `shutdown` takes the cache (`Cache::close` consumes it), so a
         // read that arrives after shutdown finds `None` here. This must
@@ -1613,43 +1689,14 @@ impl<R: RootStore + BinStore> MountSession<R> {
         // itself (its own admission loop checks the cache before ever
         // seating a wire slot, and `finish` inserts on a wire hit), so
         // this call site does not duplicate that lookaside.
-        let mut fetcher = Fetcher::new(self.remote.as_ref(), &mut self.fetch_state);
-        let mut results = self
-            .runtime
-            .block_on(fetcher.fetch(Some(cache), [want]))
-            .map_err(|e| GrainUnavailable::new(e.to_string()))?;
-        let outcome = results
-            .remove(id)
-            .ok_or_else(|| GrainUnavailable::new(format!("{id}: the fetch produced no outcome")))?;
-        let bytes = outcome.map_err(|e| GrainUnavailable::new(e.to_string()))?;
-
-        // Verify the returned bytes hash to the id before returning
-        // them — the fetcher already does this on BOTH delivery paths
-        // (`finish`'s own hash check on the wire; `Cache::get`'s, which
-        // is what makes a hit's id honest, on a cache hit), and doing it
-        // again here is the seam's stated
-        // contract: one hash on a path that just did a network round
-        // trip, in exchange for never trusting a borrowed invariant
-        // across a crate boundary this method is the edge of.
-        if GrainId::of(&bytes) != *id {
-            return Err(GrainUnavailable::new(format!(
-                "{id}: fetched bytes do not hash to the id that named them"
-            )));
-        }
-        // The contract names TWO things: the bytes hash to `id`, AND their
-        // length is what the manifest declared. The fetcher rejects a grain
-        // LONGER than declared but not a SHORT one, and the mount skips
-        // `emit_target`, which is where `gran cat`'s own exact length check
-        // (`GrainLenMismatch`) lives — so dropping the chain walk silently
-        // dropped this too. The reader catches a short grain downstream as
-        // EIO, but a seam answers for its own contract.
-        if bytes.len() != unpacked_len as usize {
-            return Err(GrainUnavailable::new(format!(
-                "{id}: fetched {} bytes where the manifest declares {unpacked_len}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
+        fetch_checked_grain(
+            &self.runtime,
+            Fetcher::new(self.remote.as_ref(), &mut self.fetch_state),
+            Some(cache),
+            want,
+            id,
+            unpacked_len,
+        )
     }
 
     /// The equivocation record, if this mount saw one — the cached
@@ -1764,4 +1811,4 @@ impl<R: RootStore + BinStore> MountSession<R> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

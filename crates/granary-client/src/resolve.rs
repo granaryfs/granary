@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2418
+// @file-disposition-lines: 2430
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -2269,18 +2269,30 @@ async fn check_chain<R: RootStore + BinStore>(
         }
     }
 
-    // The base of the chain. The ROOT at seq 1 needs nothing here —
-    // `decode_root`'s parent/seq cross-rule already refuses a seq-1 root
-    // carrying a parent, and every root above went through that decoder.
-    // No decoder can say the same for a SHEAF: the format admits a
-    // parent at any position, so "a first commit descends from nothing"
-    // is enforceable only from here, and without it the walk stops one
-    // link short of the bottom on every volume.
-    if child_sheaf_parent.is_some() {
+    check_chain_base(child_sheaf_parent)
+}
+
+/// The base of the chain: the sheaf at seq 1 must name no parent.
+/// `first_sheaf_parent` is the `parent` of the sheaf at seq 1.
+///
+/// The ROOT at seq 1 needs nothing here — `decode_root`'s parent/seq
+/// cross-rule already refuses a seq-1 root carrying a parent, and every
+/// root above went through that decoder. No decoder can say the same for
+/// a SHEAF: the format admits a parent at any position, so "a first
+/// commit descends from nothing" is enforceable only from here, and
+/// without it the walk stops one link short of the bottom on every
+/// volume. It reads nothing, so [`crate::PublishedRevision`], which does
+/// not walk the chain, still applies it when it opens seq 1.
+///
+/// # Errors
+/// [`ResolveError::SheafChainMismatch`] at seq 1 when the sheaf names a
+/// parent.
+pub(crate) fn check_chain_base(first_sheaf_parent: Option<GrainId>) -> Result<(), ResolveError> {
+    if first_sheaf_parent.is_some() {
         return Err(ResolveError::SheafChainMismatch {
             seq: 1,
             expected: None,
-            found: child_sheaf_parent,
+            found: first_sheaf_parent,
         });
     }
     Ok(())

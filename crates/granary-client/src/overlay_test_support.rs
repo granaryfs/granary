@@ -442,18 +442,23 @@ pub(crate) fn remote_handle(mem: &Arc<InMemory>) -> GranaryStore<Arc<InMemory>> 
 #[cfg(test)]
 impl PublishedTree {
     pub(crate) fn publish(volume_name: &str) -> Self {
-        Self::publish_shape(volume_name, false)
+        Self::publish_shape(volume_name, false, &[])
     }
 
     pub(crate) fn publish_nested(volume_name: &str) -> Self {
-        Self::publish_shape(volume_name, true)
+        Self::publish_shape(volume_name, true, &[])
+    }
+
+    /// [`Self::publish`] with extra top-level files beside `f.txt`.
+    pub(crate) fn publish_with_files(volume_name: &str, files: &[(&str, &[u8])]) -> Self {
+        Self::publish_shape(volume_name, false, files)
     }
 
     #[expect(
         clippy::disallowed_methods,
         reason = "publish a fixture-owned source through the real publication path"
     )]
-    fn publish_shape(volume_name: &str, nested: bool) -> Self {
+    fn publish_shape(volume_name: &str, nested: bool, files: &[(&str, &[u8])]) -> Self {
         let scratch = ScratchDir::new();
         let source = scratch.0.join("source");
         let store_dir = scratch.0.join("publication");
@@ -464,6 +469,9 @@ impl PublishedTree {
             std::fs::create_dir_all(source.join("sub")).unwrap_or_else(|error| panic!("{error}"));
             std::fs::write(source.join("sub").join("g.txt"), FILE_CONTENT)
                 .unwrap_or_else(|error| panic!("{error}"));
+        }
+        for (name, bytes) in files {
+            std::fs::write(source.join(name), bytes).unwrap_or_else(|error| panic!("{error}"));
         }
         publish_tree(&source, &store_dir, volume_name)
     }
