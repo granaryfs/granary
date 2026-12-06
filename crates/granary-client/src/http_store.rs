@@ -1295,7 +1295,9 @@ pub(crate) fn check_base(base: &str) -> Result<String, HttpStoreError> {
 /// leading IPv6 address followed by nothing or by `:` and a port: the URI
 /// parser accepts stray brackets (`h:8443[::1]`, `[::1]x:1`) and any text
 /// inside them (`[localhost]`), and the connector then dials a host or
-/// port other than the written ones.
+/// port other than the written ones. The port after a bracketed host is
+/// not checked for brackets here: the parser already rejects one there
+/// (`[::1]:8[`), and [`check_base`]'s port check would refuse it.
 fn split_authority(authority: &str) -> Result<(&str, Option<&str>), AuthorityRefusal> {
     if let Some(bracketed) = authority.strip_prefix('[') {
         let (host, after) = bracketed
@@ -1310,9 +1312,6 @@ fn split_authority(authority: &str) -> Result<(&str, Option<&str>), AuthorityRef
         let port = after
             .strip_prefix(':')
             .ok_or(AuthorityRefusal::StrayBracket)?;
-        if port.contains(['[', ']']) {
-            return Err(AuthorityRefusal::StrayBracket);
-        }
         return Ok((host, Some(port)));
     }
     if authority.contains(['[', ']']) {

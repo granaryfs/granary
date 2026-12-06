@@ -469,11 +469,11 @@ fn check_base_refuses_an_invalid_or_zero_port() {
     }
     // Brackets around a name or a scoped address, and an empty host.
     for (base, reason_part) in [
-        ("https://[localhost]:8443", "IPv6"),
-        ("https://[127.0.0.1]:8443", "IPv6"),
-        ("https://[fe80::1%25en0]:8443", "IPv6"),
-        ("https://[]", "IPv6"),
-        ("https://[]:8443", "IPv6"),
+        ("https://[localhost]:8443", "must be an IPv6 address"),
+        ("https://[127.0.0.1]:8443", "must be an IPv6 address"),
+        ("https://[fe80::1%25en0]:8443", "must be an IPv6 address"),
+        ("https://[]", "must be an IPv6 address"),
+        ("https://[]:8443", "must be an IPv6 address"),
         ("https://:8443", "must name a host"),
         ("https://:", "must name a host"),
     ] {
