@@ -59,7 +59,13 @@ impl Size {
 #[derive(PartialEq, Eq)]
 pub(super) enum Key {
     Character(char),
-    Paste(String),
+    // A bracketed paste: `search` keeps its printable ASCII for the search
+    // field; `path` is the pasted text as typed, if it was whole, UTF-8
+    // and free of control characters, for a path editor.
+    Paste {
+        search: String,
+        path: Option<String>,
+    },
     Clear,
     Tab,
     Enter,
@@ -379,6 +385,7 @@ struct Decoder {
 struct Paste {
     bytes: Vec<u8>,
     ending: Vec<u8>,
+    truncated: bool,
 }
 
 impl Paste {
@@ -388,6 +395,8 @@ impl Paste {
             let head = self.ending.remove(0);
             if self.bytes.len() < PASTE_LIMIT {
                 self.bytes.push(head);
+            } else {
+                self.truncated = true;
             }
         }
         if self.ending == PASTE_END {
@@ -413,7 +422,12 @@ impl Paste {
                     text.push(char::from(byte));
                 }
             }
-            Some(Key::Paste(text))
+            let path = (!self.truncated)
+                .then(|| std::str::from_utf8(&self.bytes).ok())
+                .flatten()
+                .filter(|value| !value.chars().any(char::is_control))
+                .map(str::to_owned);
+            Some(Key::Paste { search: text, path })
         } else {
             None
         }

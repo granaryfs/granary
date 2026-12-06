@@ -58,7 +58,7 @@
 //! predicate. Register row: trusted creation-time provenance for objects.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -1016,14 +1016,78 @@ pub enum RootKind {
     Cache,
 }
 
+/// A bounded listing of a held verification directory.
+#[derive(Debug)]
+pub struct VerifyChildren {
+    /// The entries in directory stream order, excluding `.` and `..`.
+    pub entries: Vec<VerifyChild>,
+    /// Whether the stream contained more names than the requested limit.
+    pub capped: bool,
+}
+
+/// A child name and the result of statting it without following symlinks.
+#[derive(Debug)]
+pub struct VerifyChild {
+    /// The native name directly under the listed directory.
+    pub name: OsString,
+    /// Metadata at the time of the stat, or that entry's stat error.
+    pub metadata: io::Result<VerifyChildMetadata>,
+}
+
+/// A child's kind and display metadata from a single no-follow stat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyChildMetadata {
+    /// A directory.
+    Directory {
+        /// The observed `(device, inode)`, for stale-row detection.
+        identity: (u64, u64),
+    },
+    /// A regular file.
+    Regular {
+        /// The length in bytes.
+        size: u64,
+    },
+    /// A symlink.
+    Symlink,
+    /// A FIFO, socket, device or other file type.
+    Other,
+}
+
+impl VerifyChildMetadata {
+    #[expect(
+        clippy::unnecessary_cast,
+        reason = "stat field widths vary across targets"
+    )]
+    #[cfg_attr(
+        target_vendor = "apple",
+        expect(
+            clippy::cast_sign_loss,
+            reason = "match MetadataExt::dev's sign extension"
+        )
+    )]
+    fn from_stat(stat: &nix::sys::stat::FileStat) -> io::Result<Self> {
+        Ok(match fsguard::at::stat_kind(stat) {
+            fsguard::at::EntryKind::Directory => Self::Directory {
+                identity: (stat.st_dev as u64, stat.st_ino as u64),
+            },
+            fsguard::at::EntryKind::Regular => Self::Regular {
+                size: u64::try_from(stat.st_size)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+            },
+            fsguard::at::EntryKind::Symlink => Self::Symlink,
+            fsguard::at::EntryKind::Other => Self::Other,
+        })
+    }
+}
+
 /// A verification root anchored ONCE: an open descriptor for the
-/// directory, plus the path it was opened by, kept only to name it in
-/// diagnostics. Every read a verify run makes — the markers, the cache's
-/// `lock`, `index/` and its two files, `objects/`, each fanout and each
-/// object — is relative to this descriptor, one component at a time and
-/// never following a symlink, so the directory verified is the directory
-/// anchored: one renamed away afterwards is still the one read, and one
-/// renamed INTO the path is never read at all.
+/// directory, plus a display path for diagnostics. Every read a verify
+/// run makes — the markers, the cache's `lock`, `index/` and its two
+/// files, `objects/`, each fanout and each object — is relative to this
+/// descriptor, one component at a time and never following a symlink, so
+/// the directory verified is the directory anchored: one renamed away
+/// afterwards is still the one read, and one renamed INTO the path is
+/// never read at all.
 #[derive(Debug)]
 pub struct VerifyRoot {
     dir: fs::File,
@@ -1056,6 +1120,70 @@ impl VerifyRoot {
         })
     }
 
+    /// List up to `limit` children of this directory using a fresh reader.
+    ///
+    /// Each child keeps its own stat error. Each listing opens a readable
+    /// descriptor relative to this root and has its own stream offset.
+    ///
+    /// # Errors
+    /// Opening or reading the directory stream failed.
+    pub fn children(&self, limit: usize) -> io::Result<VerifyChildren> {
+        let reader = fsguard::at::directory(&self.dir, OsStr::new("."))?;
+        let (entries, capped) = fsguard::at::list_bounded(&reader, limit)?;
+        let entries = entries
+            .into_iter()
+            .map(|(name, stat)| VerifyChild {
+                name,
+                metadata: stat.and_then(|stat| VerifyChildMetadata::from_stat(&stat)),
+            })
+            .collect();
+        Ok(VerifyChildren { entries, capped })
+    }
+
+    /// Open the directory currently named by a single child name.
+    ///
+    /// The lookup is relative to this descriptor and refuses symlinks.
+    ///
+    /// # Errors
+    /// `InvalidInput` for an empty name, `.`, `..` or a name containing
+    /// a slash. Otherwise whatever the open reports.
+    pub fn open_child(&self, name: &OsStr) -> io::Result<Self> {
+        let bytes = name.as_bytes();
+        if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&b'/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a child name",
+            ));
+        }
+        Ok(Self {
+            dir: fsguard::at::search_directory(&self.dir, name)?,
+            display: self.path().join(name),
+        })
+    }
+
+    /// Open the parent of this held directory.
+    ///
+    /// The lexical parent is used as the display label if it opens to the
+    /// same directory. Otherwise the label appends `/..` to this root's.
+    ///
+    /// # Errors
+    /// The descriptor-relative parent open failed.
+    pub fn open_parent(&self) -> io::Result<Self> {
+        let mut parent = Self {
+            dir: fsguard::at::search_directory(&self.dir, OsStr::new(".."))?,
+            display: self.path().join(".."),
+        };
+        if let Some(label) = self.path().parent()
+            && let Ok(id) = parent.identity()
+            && Self::open(label)
+                .and_then(|root| root.identity())
+                .is_ok_and(|found| found == id)
+        {
+            label.clone_into(&mut parent.display);
+        }
+        Ok(parent)
+    }
+
     /// The anchored directory's `(device, inode)`, from the held
     /// descriptor, for a caller comparing it with what it listed.
     ///
@@ -1066,8 +1194,7 @@ impl VerifyRoot {
         Ok((meta.dev(), meta.ino()))
     }
 
-    /// The path this root was anchored by. It names the root in
-    /// diagnostics only and is never resolved again.
+    /// The root's display path, used in diagnostics.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.display
@@ -1106,6 +1233,21 @@ impl VerifyRoot {
             (MarkerProbe::Absent, MarkerProbe::Present) => Ok(Some(RootKind::Cache)),
             (MarkerProbe::Absent, MarkerProbe::Absent) => Ok(None),
         }
+    }
+
+    /// Verify this directory and return the exit status and the kind used.
+    ///
+    /// The status is the same as [`run_verify_root`]. If marker detection
+    /// refused the directory, the kind is `None`.
+    #[must_use]
+    pub fn verify(&self, out: &mut impl Write, err: &mut impl Write) -> (u8, Option<RootKind>) {
+        let kind = detect_root_kind(self, err);
+        let status = match kind {
+            None => 2,
+            Some(RootKind::Store) => run_store(self, out, err),
+            Some(RootKind::Cache) => run_cache(self, out, err),
+        };
+        (status, kind)
     }
 }
 
@@ -1149,11 +1291,7 @@ fn detect_root_kind(root: &VerifyRoot, err: &mut impl Write) -> Option<RootKind>
 /// not be written.
 #[must_use]
 pub fn run_verify_root(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u8 {
-    match detect_root_kind(root, err) {
-        None => 2,
-        Some(RootKind::Store) => run_store(root, out, err),
-        Some(RootKind::Cache) => run_cache(root, out, err),
-    }
+    root.verify(out, err).0
 }
 
 /// Anchor `root` and verify it. A root that cannot be anchored is

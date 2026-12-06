@@ -74,7 +74,7 @@ impl Details {
         }
     }
 
-    fn side_viewport(size: Size, row: usize) -> Viewport {
+    pub(super) fn side_viewport(size: Size, row: usize) -> Viewport {
         let column = Self::side_column(size);
         Viewport {
             row,
@@ -84,13 +84,23 @@ impl Details {
         }
     }
 
-    fn full_viewport(size: Size) -> Viewport {
+    pub(super) fn full_viewport(size: Size) -> Viewport {
+        Self::stacked_viewport(size, 1)
+    }
+
+    /// The full width below `row`, keeping the last row free.
+    pub(super) fn stacked_viewport(size: Size, row: usize) -> Viewport {
         Viewport {
-            row: 1,
+            row,
             column: 1,
             width: size.cols - 1,
-            height: size.rows - 2,
+            height: size.rows - row - 1,
         }
+    }
+
+    /// Whether `body` is longer than `viewport` and would scroll.
+    pub(super) fn needs_scroll(viewport: Viewport, body: &str) -> bool {
+        wrap_help(body, viewport.width).len() > viewport.height
     }
 
     pub(super) fn scroll(&mut self, key: &Key, viewport: Viewport, body: &str) {
@@ -115,8 +125,7 @@ impl Details {
             .min(last)
     }
 
-    /// Draw the heading and the visible rows of `body`; true when the body
-    /// is longer than the viewport and can scroll.
+    /// Draw the heading and the visible rows of `body`.
     pub(super) fn draw(
         &self,
         frame: &mut String,
@@ -124,7 +133,7 @@ impl Details {
         heading: &str,
         body: &str,
         color: bool,
-    ) -> bool {
+    ) -> DrawnDetails {
         let Viewport {
             row,
             column,
@@ -142,8 +151,18 @@ impl Details {
         {
             line_at(frame, row + 1 + index, column, width, text, false);
         }
-        last != 0
+        DrawnDetails {
+            last_row: row + rows.len().min(height),
+            scrollable: last != 0,
+        }
     }
+}
+
+/// What [`Details::draw`] drew: its last row, and whether the body is
+/// longer than the viewport and can scroll.
+pub(super) struct DrawnDetails {
+    pub(super) last_row: usize,
+    pub(super) scrollable: bool,
 }
 
 #[derive(Clone, Copy)]

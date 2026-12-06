@@ -883,9 +883,18 @@ EXPECTED_LICENSED_SITES=235
 # TLS certificate. The read uses that same descriptor after checking its type.
 # Its tests add one file-scoped licence for custody fixtures in their owned
 # scratch directory. These two licences raise the CLI source count to 50.
+# gran explore's folder picker (command/explore/picker.rs) licenses the
+# one-time resolution of a path ending in `..` before its no-follow open.
+# The picker lists through VerifyRoot's descriptor-relative API. Its tests
+# (picker/tests.rs) add seven function-scoped licences for fixtures inside
+# their own scratch directories. The verify view's tests (verify/tests.rs)
+# add two for moving and replacing a pinned store and changing a root's
+# marker inside their own fixtures: 50 + 1 + 7 + 2 = 60.
+# The stale picker label test adds one licence to move and replace its
+# browsed fixture directory: 60 + 1 = 61.
 # Each production site states its custody rule; test licences cover only their
 # owned fixtures.
-EXPECTED_CLI_LICENSED_SITES=50
+EXPECTED_CLI_LICENSED_SITES=61
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

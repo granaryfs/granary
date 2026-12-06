@@ -41,7 +41,8 @@
 # exact write_line_to call and sink_to's owned destination construction in main.
 # Help, version and completion own one stdout handle in command.rs's
 # write_information, and the explore console owns one in explore.rs's invoke,
-# which it lends to its terminal session. No output site licenses another
+# which it lends to its terminal session; its folder picker and verify view
+# draw only through that session. No output site licenses another
 # writer, even inside the same item.
 # Imports of standard-stream constructors, renamed I/O modules and constructor
 # calls under any namespace refuse too. Only dot-prefixed methods are exempt:
@@ -83,6 +84,8 @@ PRODUCTION = {
     "attach/metrics_export.rs",
     "command.rs", "command/completion.rs", "command/explore.rs",
     "command/explore/details.rs", "command/explore/status.rs", "command/explore/tty.rs",
+    "command/explore/picker.rs", "command/explore/picker/presentation.rs",
+    "command/explore/verify.rs",
 "main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs"}
 # Overlay commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
@@ -115,6 +118,8 @@ TESTS = {
     "logging/tests.rs", "sink/tests/fixtures.rs", "tests/observability_scan.rs",
     "command/explore/tests.rs", "command/explore/details/tests.rs", "command/explore/status/tests.rs",
     "command/explore/tty/tests.rs",
+    "command/explore/picker/tests.rs", "command/explore/picker/presentation/tests.rs",
+    "command/explore/verify/tests.rs",
 }
 # These are item identities, never spans. Their bodies belong to other verbs.
 OUTSIDE = {

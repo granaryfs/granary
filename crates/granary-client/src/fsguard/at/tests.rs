@@ -7,8 +7,8 @@
     reason = "test module: fixtures use bare fs calls on their own scratch directories; disallowed_methods has no allow-in-tests knob"
 )]
 
-use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
+use std::{fs, io};
 
 use nix::errno::Errno;
 
@@ -163,4 +163,39 @@ fn only_named_d_types_are_taken_as_stated() {
             "d_type {fallback} must fall back to a stat"
         );
     }
+}
+
+#[test]
+fn bounded_stats_keep_a_vanished_entry_and_stop_at_a_stream_error() {
+    let root = ScratchDir::new();
+    fs::write(root.0.join("present"), b"x").unwrap_or_else(|e| panic!("{e}"));
+    let dir = held(&root);
+    let entries = [
+        Ok("vanished".into()),
+        Ok("present".into()),
+        Err(io::Error::other("directory read failed")),
+    ]
+    .into_iter()
+    .chain(std::iter::from_fn(|| {
+        panic!("read after the stream failed")
+    }));
+    assert_eq!(
+        super::stat_bounded(&dir, entries, 3)
+            .unwrap_err()
+            .to_string(),
+        "directory read failed"
+    );
+
+    let (rows, capped) =
+        super::stat_bounded(&dir, [Ok("vanished".into()), Ok("present".into())], 2)
+            .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!capped);
+    let mut rows = rows.into_iter();
+    let (name, failed) = rows.next().unwrap_or_else(|| panic!("no entry"));
+    assert_eq!(name, "vanished");
+    assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::NotFound);
+    let (name, stat) = rows.next().unwrap_or_else(|| panic!("no entry"));
+    assert_eq!(name, "present");
+    assert_eq!(stat.unwrap_or_else(|e| panic!("{e}")).st_size, 1);
+    assert!(rows.next().is_none());
 }

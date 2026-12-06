@@ -3,12 +3,23 @@
 
 #![cfg(test)]
 
-use super::{Appearance, BADGE, BADGE_COLUMNS, BadgeColors, Key, Palette, Size};
+use super::{Appearance, BADGE, BADGE_COLUMNS, BadgeColors, Key, Palette, Size, line_at};
 
 fn type_text(palette: &mut Palette, text: &str) {
     for ch in text.chars() {
         assert!(!palette.handle(Key::Character(ch)));
     }
+}
+
+#[test]
+fn line_at_keeps_the_cursor_style_and_sanitized_cells() {
+    let mut frame = String::new();
+    line_at(&mut frame, 2, 3, 4, "a—\x1b'b", false);
+    assert_eq!(frame, "\x1b[2;3Ha- '");
+
+    frame.clear();
+    line_at(&mut frame, 2, 3, 4, "a—\x1b'b", true);
+    assert_eq!(frame, "\x1b[2;3H\x1b[1;33ma- '\x1b[0m");
 }
 
 #[test]
@@ -49,7 +60,10 @@ fn shortcuts_are_scoped_to_the_palette() {
     );
 
     let mut palette = Palette::new();
-    assert!(!palette.handle(Key::Paste("/quit".into())));
+    assert!(!palette.handle(Key::Paste {
+        search: "/quit".into(),
+        path: None,
+    }));
     assert!(!palette.search.slash);
     assert!(!palette.handle(Key::Enter));
     assert!(palette.matches().is_empty());

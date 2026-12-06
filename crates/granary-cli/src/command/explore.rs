@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use super::{COMMANDS, visit_catalog};
@@ -10,8 +11,10 @@ use crate::admission::{process_credentials, set_id_refusal};
 use crate::terminal::{self, Color};
 
 mod details;
+mod picker;
 mod status;
 mod tty;
+mod verify;
 
 pub(super) use status::{
     OPTIONS as STATUS_OPTIONS, parse as parse_status, requested as status_requested,
@@ -21,6 +24,8 @@ use details::{Details, Panel};
 use tty::{Event, Key, Size};
 
 const QUERY_LIMIT: usize = 256;
+// The longest path the verify views accept or display, in bytes.
+const PATH_LIMIT: usize = 4096;
 // The refusal for a run without an interactive terminal.
 const UNAVAILABLE: &str = "gran explore: needs an interactive terminal on stdin and stdout; use --list to list commands or --help for usage";
 
@@ -127,23 +132,28 @@ struct Palette {
 pub(super) enum Start {
     Palette,
     Status(status::Target),
+    Verify(PathBuf),
 }
 
 /// A start whose local inputs are ready.
 enum Opened {
     Palette,
     Status(status::Target, std::sync::Arc<granary_client::HttpStore>),
+    Verify(PathBuf),
 }
 
-/// Open the console on an interactive terminal: the palette, or a server
-/// volume's status. It runs no command and opens no log file. Without a
-/// terminal on both standard input and standard output, under a set-ID run,
-/// or with a status endpoint or pin the transport refuses, it writes one line
-/// on stderr and exits 2.
+/// Open the console on an interactive terminal: the palette, a server
+/// volume's status, or the verify view of a local root. It runs no command
+/// other than the read-only verification the user starts, and opens no log
+/// file. Without a terminal on both standard input and standard output,
+/// under a set-ID run, with a status endpoint or pin the transport refuses,
+/// or with a verify root that is not a directory, it writes one line on
+/// stderr and exits 2.
 pub(super) fn invoke(color: Color, start: Start) -> ExitCode {
     let input = std::io::stdin();
     let mut output = std::io::stdout().lock();
-    // A set-ID run is refused, with the reason, as the local commands refuse it.
+    // A set-ID run is refused, with the reason, as the local commands refuse
+    // it: before any folder is listed or any marker read.
     if let Some(error) = set_id_refusal(&process_credentials()) {
         terminal::write_line(format_args!("gran explore: {error}"));
         return ExitCode::from(2);
@@ -159,6 +169,7 @@ pub(super) fn invoke(color: Color, start: Start) -> ExitCode {
             }
         },
         Start::Palette => Opened::Palette,
+        Start::Verify(path) => Opened::Verify(path),
     };
     if !input.is_terminal() || !output.is_terminal() {
         match &start {
@@ -166,9 +177,28 @@ pub(super) fn invoke(color: Color, start: Start) -> ExitCode {
             Opened::Status(..) => terminal::write_line(format_args!(
                 "gran explore: --status requires an interactive terminal on stdin and stdout"
             )),
+            Opened::Verify(_) => terminal::write_line(format_args!(
+                "gran explore: --verify needs an interactive terminal on stdin and stdout; use 'gran verify -- PATH' for scripts"
+            )),
         }
         return ExitCode::from(2);
     }
+    // The root is anchored here, before the console opens, so a path that
+    // names no directory is a usage error and the view checks only the
+    // directory anchored now.
+    let verify_root = match &start {
+        Opened::Verify(path) => match verify::anchor(path) {
+            Ok(root) => Some(root),
+            Err(error) => {
+                terminal::write_line(format_args!(
+                    "gran explore: --verify {}: {error}",
+                    verify::escaped_path(path)
+                ));
+                return ExitCode::from(2);
+            }
+        },
+        Opened::Palette | Opened::Status(..) => None,
+    };
     // The console draws by moving the cursor, which a dumb terminal cannot.
     if std::env::var_os("TERM").is_none_or(|term| term.is_empty() || term == "dumb") {
         terminal::write_line(format_args!(
@@ -184,9 +214,12 @@ pub(super) fn invoke(color: Color, start: Start) -> ExitCode {
         }
     };
     let appearance = Appearance::detect(color);
-    let result = match start {
-        Opened::Status(target, store) => status::drive(&mut session, appearance, &target, &store),
-        Opened::Palette => drive(&mut session, appearance),
+    let result = match (start, verify_root) {
+        (Opened::Status(target, store), _) => {
+            status::drive(&mut session, appearance, &target, &store)
+        }
+        (Opened::Verify(_), Some(root)) => verify::drive(&mut session, appearance, root),
+        (Opened::Palette | Opened::Verify(_), _) => drive(&mut session, appearance),
     };
     let restore = session.restore();
     match result.and_then(|code| restore.map(|()| code)) {
@@ -200,6 +233,7 @@ pub(super) fn invoke(color: Color, start: Start) -> ExitCode {
 
 fn drive(session: &mut tty::Session<'_>, appearance: Appearance) -> io::Result<ExitCode> {
     let mut palette = Palette::new();
+    let mut picker = picker::Picker::default();
     let mut size = session.size()?;
     loop {
         if !size.is_zero() {
@@ -215,7 +249,12 @@ fn drive(session: &mut tty::Session<'_>, appearance: Appearance) -> io::Result<E
             Event::Exit(code) => return Ok(ExitCode::from(code)),
             Event::Key(Key::Escape) if size.is_small() => return Ok(ExitCode::SUCCESS),
             Event::Key(key) if !size.is_small() => {
-                if palette.handle_at(key, size, appearance) {
+                if palette.opens_picker(&key, size) {
+                    if let Some(code) = picker.drive(session, appearance)? {
+                        return Ok(code);
+                    }
+                    size = session.size()?;
+                } else if palette.handle_at(key, size, appearance) {
                     return Ok(ExitCode::SUCCESS);
                 }
             }
@@ -288,6 +327,18 @@ impl Palette {
             .iter()
             .filter(|choice| choice.name.starts_with(&self.search.query))
             .collect()
+    }
+
+    /// Enter on `verify` opens the folder picker instead of its help.
+    fn opens_picker(&self, key: &Key, size: Size) -> bool {
+        *key == Key::Enter
+            && self.help.is_none()
+            && !self.search.slash
+            && self.details.panel(size) != Panel::Full
+            && self
+                .matches()
+                .get(self.search.selected)
+                .is_some_and(|choice| choice.name == "verify")
     }
 
     fn selected_usage(&self) -> Option<&'static str> {
@@ -387,7 +438,7 @@ impl Palette {
                 self.search.insert("/");
             }
             Key::Character(ch) => self.search.insert(&ch.to_string()),
-            Key::Paste(text) => self.search.insert(&text),
+            Key::Paste { search, .. } => self.search.insert(&search),
             Key::Backspace if self.search.cursor > 0 => {
                 self.search.cursor -= 1;
                 self.search.query.remove(self.search.cursor);
@@ -469,13 +520,16 @@ impl Palette {
             && !self.search.slash
             && let Some(choice) = self.matches().get(self.search.selected)
         {
-            let scrollable = self.details.draw(
-                &mut frame,
-                self.details.viewport(size, 1),
-                &format!("Details  {}", choice.name),
-                choice.usage,
-                color,
-            );
+            let scrollable = self
+                .details
+                .draw(
+                    &mut frame,
+                    self.details.viewport(size, 1),
+                    &format!("Details  {}", choice.name),
+                    choice.usage,
+                    color,
+                )
+                .scrollable;
             line(
                 &mut frame,
                 size.rows,
@@ -526,6 +580,11 @@ impl Palette {
         let matches = self.matches();
         let details_available = !self.search.slash && !matches.is_empty();
         let selected = self.search.selected;
+        // Enter on verify browses folders; Shift-H still shows its help.
+        let opens_verify = !self.search.slash
+            && matches
+                .get(selected)
+                .is_some_and(|entry| entry.name == "verify");
         let first = visible_first(self.search.first, selected, available);
         if matches.is_empty() {
             line(frame, search_row + 1, cols, "No matching commands", false);
@@ -534,13 +593,16 @@ impl Palette {
             && self.details.panel(size) == Panel::Side
             && let Some(choice) = matches.get(selected)
         {
-            let clipped = self.details.draw(
-                frame,
-                self.details.viewport(size, search_row + 1),
-                &format!("Details  {}", choice.name),
-                choice.usage,
-                color,
-            );
+            let clipped = self
+                .details
+                .draw(
+                    frame,
+                    self.details.viewport(size, search_row + 1),
+                    &format!("Details  {}", choice.name),
+                    choice.usage,
+                    color,
+                )
+                .scrollable;
             let enter = if clipped {
                 "Enter full help"
             } else {
@@ -550,6 +612,11 @@ impl Palette {
         } else {
             (cols, "Enter help")
         };
+        let enter = if opens_verify {
+            "Enter Browse  H Help"
+        } else {
+            enter
+        };
         let hint = self.details.hint(size);
         let footer = match (self.search.slash, details_available, cols) {
             (true, _, 63..) => "Up/Down select  Tab complete  Enter choose  Esc back".into(),
@@ -557,7 +624,9 @@ impl Palette {
             (false, true, 79..) => {
                 format!("{hint}  Up/Down select  Tab complete  {enter}  ? Help  Esc Quit")
             }
+            (false, true, 32..) if opens_verify => format!("{hint}  {enter}"),
             (false, true, 38..) => format!("{hint}  Enter help  ? Help  Esc Quit"),
+            (false, true, _) if opens_verify => format!("{hint}  Enter"),
             (false, true, _) => format!("{hint}  ? Help"),
             (false, false, _) => "? Help  Esc Quit".into(),
         };
@@ -656,12 +725,23 @@ fn line(frame: &mut String, row: usize, width: usize, text: &str, color: bool) {
 }
 
 fn line_at(frame: &mut String, row: usize, column: usize, width: usize, text: &str, color: bool) {
+    let style = if color { "\x1b[1;33m" } else { "" };
+    styled_line_at(frame, row, column, width, text, style);
+}
+
+/// [`line_at`], drawn in `style` (an SGR sequence, or none).
+fn styled_line_at(
+    frame: &mut String,
+    row: usize,
+    column: usize,
+    width: usize,
+    text: &str,
+    style: &str,
+) {
     let _ = write!(frame, "\x1b[{row};{column}H");
-    if color {
-        frame.push_str("\x1b[1;33m");
-    }
+    frame.push_str(style);
     frame.extend(text.chars().map(terminal_char).take(width));
-    if color {
+    if !style.is_empty() {
         frame.push_str("\x1b[0m");
     }
 }
