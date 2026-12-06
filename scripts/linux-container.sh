@@ -2058,7 +2058,7 @@ cmd_conform() {
     # deliberately brittle: a reworded control has to be re-listed, and that is
     # the price of a deleted control being visible.
     'VERIFY: name-byte-0xff FAIL: no name contains byte 0xff'
-    'gran mount: unknown flag --breakage'
+    "gran mount: unknown flag --breakage; run 'gran mount --help' for usage."
     'CONTRACT: REFUSED line-count'
     'CONTRACT: REFUSED name-order'
     'CONTRACT: REFUSED assignment-shape'
