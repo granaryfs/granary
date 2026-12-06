@@ -1075,7 +1075,7 @@ capture_all "$WORK/baseline-breakage-refusal.log" \
 baseline_refusal_rc=$CAPTURE_RC
 cat "$WORK/baseline-breakage-refusal.log"
 require_refusal_line "$WORK/baseline-breakage-refusal.log" \
-  'gran mount: unknown flag --breakage' "$baseline_refusal_rc" \
+  "gran mount: unknown flag --breakage; run 'gran mount --help' for usage." "$baseline_refusal_rc" \
   "feature-off gran breakage control"
 [ "$baseline_refusal_rc" -eq 2 ] \
   || die "feature-off gran printed the exact refusal but returned rc=$baseline_refusal_rc, want 2"
