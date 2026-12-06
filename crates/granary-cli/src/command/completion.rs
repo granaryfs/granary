@@ -28,7 +28,12 @@ impl Value {
 }
 
 pub(super) const SHELLS: &[&str] = &["bash", "zsh", "fish"];
+
+/// The commands whose parsers take `--` before their operands
+/// (`main.rs`: thresh and harvest arms, `parse_verify`).
+const OPERAND_MARKER_COMMANDS: &[&str] = &["thresh", "harvest", "verify"];
 pub(super) const GLOBAL_OPTIONS: &[(&str, Value)] = &[
+    ("-q", Value::Switch),
     ("--quiet", Value::Switch),
     ("--color", Value::Choices(terminal::Color::VALUES)),
     ("--log-format", Value::Choices(&["text", "json"])),
@@ -63,78 +68,160 @@ pub(super) fn invoke(args: &[OsString]) -> ExitCode {
 /// `--color=ne`, gets whole words (`--color=never`); for a path value it gets
 /// the marker `:files:<option>=`, telling the shell to complete file names
 /// after that text.
-/// The option name and value of `word` in `--name=value` form, where
-/// `scope` accepts that form: the global options, and `gran explore`'s
-/// Status options.
-fn attached_option<'a>(scope: &Scope, word: &'a OsStr) -> Option<(&'a str, &'a OsStr)> {
-    match scope {
-        Scope::Root => split_attached_long_option(word),
-        Scope::Command(command) if command.name == "explore" => split_attached_long_option(word)
-            .filter(|(name, _)| super::explore::STATUS_OPTIONS.contains(name)),
-        _ => None,
-    }
-}
-
 fn candidates(prefix: &OsString, previous: &[OsString]) -> Vec<String> {
     let prefix = prefix.to_str().unwrap_or_default();
-    let mut scope = Scope::Root;
-    let mut positional = 0;
-    let mut value = None;
-    let mut started = false;
-    // `overlay` refuses logging options, so it is not offered after one.
-    let mut logging = false;
-    for word in previous {
-        if value.take().is_some() {
-            continue;
-        }
-        let attached = attached_option(&scope, word);
-        if let Some((name, kind)) = scope
-            .options()
-            .iter()
-            .find(|(name, _)| attached.map_or_else(|| word == name, |(option, _)| option == *name))
-        {
-            logging |= matches!(scope, Scope::Root) && name.starts_with("--log-");
-            if attached.is_some() {
-                if matches!(kind, Value::Switch) {
-                    return Vec::new();
-                }
-                started = true;
+    let Some(walk) = Walk::over(previous) else {
+        return Vec::new();
+    };
+    if walk.value.is_none()
+        && let Some(candidates) = attached_value_candidates(&walk.scope, prefix)
+    {
+        return candidates;
+    }
+    walk.offered(prefix)
+}
+
+/// Where the words before the cursor leave the command line.
+struct Walk {
+    scope: Scope,
+    /// Operands seen in the current command.
+    positional: usize,
+    /// The kind of value the next word is, after a separate value option.
+    value: Option<Value>,
+    /// Whether the current command has had any word after its name.
+    started: bool,
+    /// `overlay` refuses logging options, so it is not offered after one.
+    logging: bool,
+    /// After `--` (thresh, harvest, verify) every word is an operand.
+    operands_only: bool,
+}
+
+impl Walk {
+    /// Read `previous` in order, or `None` when a word leaves nothing to
+    /// offer (an unknown command or option, a switch given a value).
+    fn over(previous: &[OsString]) -> Option<Self> {
+        let mut walk = Self {
+            scope: Scope::Root,
+            positional: 0,
+            value: None,
+            started: false,
+            logging: false,
+            operands_only: false,
+        };
+        for word in previous {
+            // A global option is never a separate value: `gran` reads it as
+            // the option it is (`--log-file --quiet` leaves --log-file
+            // without one).
+            if walk.value.take().is_some()
+                && !(matches!(walk.scope, Scope::Root) && crate::logging::is_global_option(word))
+            {
                 continue;
             }
-            if !matches!(kind, Value::Switch) {
-                value = Some(*kind);
+            walk.step(word)?;
+        }
+        Some(walk)
+    }
+
+    fn step(&mut self, word: &OsString) -> Option<()> {
+        if self.operands_only {
+            self.positional += 1;
+            return Some(());
+        }
+        // thresh and harvest read `--` only before their first operand;
+        // verify reads it anywhere.
+        if word == "--"
+            && let Scope::Command(command) = self.scope
+            && OPERAND_MARKER_COMMANDS.contains(&command.name)
+            && (self.positional == 0 || command.name == "verify")
+        {
+            self.operands_only = true;
+            self.started = true;
+            return Some(());
+        }
+        let attached = self.scope.attached_option(word);
+        if let Some((name, kind)) =
+            self.scope.options().iter().find(|(name, _)| {
+                attached.map_or_else(|| word == name, |(option, _)| option == *name)
+            })
+        {
+            self.logging |= matches!(self.scope, Scope::Root) && name.starts_with("--log-");
+            if attached.is_some() && matches!(kind, Value::Switch) {
+                return None;
             }
-        } else if matches!(scope, Scope::Root) && word == "help" {
-            scope = Scope::Help(Some(COMMANDS));
-            continue;
-        } else if let Some(commands) = scope.children() {
-            let Some(command) = find_command(commands, word) else {
-                return Vec::new();
-            };
-            if logging && matches!(scope, Scope::Root) && command.name == "overlay" {
-                return Vec::new();
+            if attached.is_none() && !matches!(kind, Value::Switch) {
+                self.value = Some(*kind);
             }
-            scope = if matches!(scope, Scope::Help(_)) {
+        } else if matches!(self.scope, Scope::Root) && word == "help" {
+            self.scope = Scope::Help(Some(COMMANDS));
+            return Some(());
+        } else if let Some(commands) = self.scope.children() {
+            let command = find_command(commands, word)?;
+            if self.logging && matches!(self.scope, Scope::Root) && command.name == "overlay" {
+                return None;
+            }
+            self.scope = if matches!(self.scope, Scope::Help(_)) {
                 Scope::Help(command.children)
             } else {
                 Scope::Command(command)
             };
-            started = false;
-            continue;
+            self.started = false;
+            return Some(());
         } else if word.as_encoded_bytes().starts_with(b"--") {
-            return Vec::new();
+            return None;
         } else {
-            positional += 1;
+            self.positional += 1;
         }
-        started = true;
+        self.started = true;
+        Some(())
     }
 
-    if value.is_none()
-        && matches!(scope, Scope::Root)
-        && let Some((name, typed)) = split_attached_long_option(std::ffi::OsStr::new(prefix))
-    {
-        let typed = typed.to_str().unwrap_or_default();
-        return match GLOBAL_OPTIONS.iter().find(|(option, _)| *option == name) {
+    /// The words offered for `prefix` at this point.
+    fn offered(&self, prefix: &str) -> Vec<String> {
+        let scope = &self.scope;
+        let mut results = Vec::new();
+        if let Some(kind) = self.value {
+            // A separate value spelled like an option is refused by some
+            // parsers (`--store-dir --x` needs a value), so no file name is
+            // offered for it: `./--x` is the spelling every parser accepts.
+            if !(matches!(kind, Value::Path) && prefix.starts_with('-')) {
+                results.extend(kind.suggestions());
+            }
+        } else {
+            results.extend(scope.options().iter().map(|(name, _)| *name));
+            if matches!(scope, Scope::Root) || (!self.started && matches!(scope, Scope::Command(_)))
+            {
+                results.extend(["--help", "-h"]);
+            }
+            if matches!(scope, Scope::Root) {
+                results.extend(["--version", "-V", "version", "help"]);
+            }
+            if let Some(commands) = scope.children() {
+                let root = matches!(scope, Scope::Root);
+                results.extend(
+                    commands
+                        .iter()
+                        .map(|command| command.name)
+                        .filter(|name| !(root && self.logging && *name == "overlay")),
+                );
+            } else if let Scope::Command(command) = scope
+                && (self.operands_only || !prefix.starts_with('-'))
+                && let Some(kind) = command.positionals.get(self.positional)
+            {
+                results.extend(kind.suggestions());
+            }
+        }
+        results.retain(|candidate| *candidate == ":files" || candidate.starts_with(prefix));
+        results.into_iter().map(str::to_owned).collect()
+    }
+}
+
+/// The candidates for a partly typed `--name=value` in `scope`, or `None`
+/// when `prefix` is not one there.
+fn attached_value_candidates(scope: &Scope, prefix: &str) -> Option<Vec<String>> {
+    let (name, typed) = scope.attached_option(OsStr::new(prefix))?;
+    let typed = typed.to_str().unwrap_or_default();
+    Some(
+        match scope.options().iter().find(|(option, _)| *option == name) {
             Some((_, Value::Path)) => vec![format!(":files:{name}=")],
             Some((_, kind)) => kind
                 .suggestions()
@@ -143,37 +230,8 @@ fn candidates(prefix: &OsString, previous: &[OsString]) -> Vec<String> {
                 .map(|choice| format!("{name}={choice}"))
                 .collect(),
             None => Vec::new(),
-        };
-    }
-
-    let mut results = Vec::new();
-    if let Some(kind) = value {
-        results.extend(kind.suggestions());
-    } else {
-        results.extend(scope.options().iter().map(|(name, _)| *name));
-        if matches!(scope, Scope::Root) || (!started && matches!(scope, Scope::Command(_))) {
-            results.extend(["--help", "-h"]);
-        }
-        if matches!(scope, Scope::Root) {
-            results.extend(["--version", "-V", "version", "help"]);
-        }
-        if let Some(commands) = scope.children() {
-            let root = matches!(scope, Scope::Root);
-            results.extend(
-                commands
-                    .iter()
-                    .map(|command| command.name)
-                    .filter(|name| !(root && logging && *name == "overlay")),
-            );
-        } else if let Scope::Command(command) = scope
-            && !prefix.starts_with('-')
-            && let Some(kind) = command.positionals.get(positional)
-        {
-            results.extend(kind.suggestions());
-        }
-    }
-    results.retain(|candidate| *candidate == ":files" || candidate.starts_with(prefix));
-    results.into_iter().map(str::to_owned).collect()
+        },
+    )
 }
 
 enum Scope {
@@ -188,6 +246,19 @@ impl Scope {
             Self::Root => GLOBAL_OPTIONS,
             Self::Command(command) => command.options,
             Self::Help(_) => &[],
+        }
+    }
+
+    /// The option name and value of `word` in `--name=value` form, where
+    /// this scope accepts that form: the global options, `gran cat`'s, and
+    /// `gran explore`'s Status options.
+    fn attached_option<'a>(&self, word: &'a OsStr) -> Option<(&'a str, &'a OsStr)> {
+        match self {
+            Self::Root => split_attached_long_option(word),
+            Self::Command(command) if command.name == "cat" => split_attached_long_option(word),
+            Self::Command(command) if command.name == "explore" => split_attached_long_option(word)
+                .filter(|(name, _)| super::explore::STATUS_OPTIONS.contains(name)),
+            Self::Command(_) | Self::Help(_) => None,
         }
     }
 
@@ -209,7 +280,9 @@ const BASH_SCRIPT: &str = r#"# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@a
 
 # The word as gran sees it: shell quotes removed, as the shell will remove
 # them when the command runs. Inside double quotes a backslash escapes only
-# $, `, ", \ and a newline; before any other character bash keeps it.
+# $, `, ", \ and a newline; before any other character bash keeps it. A
+# backslash and newline outside single quotes are a line continuation: bash
+# removes both.
 _gran_dequote() {
     local in=$1 quote='' index char next
     _gran_word=''
@@ -220,8 +293,9 @@ _gran_dequote() {
         elif [[ $quote == '"' ]]; then
             if [[ $char == '\' ]]; then
                 next=${in:index+1:1}
-                if [[ $next == '$' || $next == '`' || $next == '"' || $next == '\' \
-                    || $next == $'\n' ]]; then
+                if [[ $next == $'\n' ]]; then
+                    index=$((index + 1))
+                elif [[ $next == '$' || $next == '`' || $next == '"' || $next == '\' ]]; then
                     index=$((index + 1))
                     _gran_word+=$next
                 else
@@ -234,7 +308,9 @@ _gran_dequote() {
             fi
         elif [[ $char == '\' ]]; then
             index=$((index + 1))
-            _gran_word+=${in:index:1}
+            if [[ ${in:index:1} != $'\n' ]]; then
+                _gran_word+=${in:index:1}
+            fi
         elif [[ $char == "'" || $char == '"' ]]; then
             quote=$char
         else
@@ -279,11 +355,37 @@ _gran_complete() {
             return 0
         fi
     done
+    # A redirection that starts a word (`2>/dev/null`, `> out`, `&>>log`) is
+    # the shell's, not an argument: it and a separate target are dropped. An
+    # fd number prefixes only a `<` or `>` operator, and so does a {name}
+    # from Bash 4.1, where it allocates a descriptor (before that, `{fd}` is
+    # an argument). A process substitution (`<(cmd)`, `2>(cmd)`) is an
+    # argument. A redirection under the cursor, or its target, is left to
+    # bash (the process substitution test runs first: the last `=~` sets
+    # BASH_REMATCH). One attached to the end of a word (`thresh>out`) is not
+    # separated, and a process substitution containing a space is not
+    # rejoined.
+    local fd='[0-9]+'
+    if [[ ${BASH_VERSINFO[0]} -gt 4 || ( ${BASH_VERSINFO[0]} -eq 4 && ${BASH_VERSINFO[1]} -ge 1 ) ]]; then
+        fd='[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}'
+    fi
+    local redirect="^(($fd)?(<<<|<<-|<<|<>|<&|<|>>|>&|>\\||>)|&>>|&>)(.*)\$"
+    local procsub="^($fd)?[<>]\\("
+    local target=0
     for (( index=1; index<${#raw[@]}-1; index++ )); do
-        _gran_dequote "${raw[index]}"
-        previous+=("$_gran_word")
+        if [[ $target == 1 ]]; then
+            target=0
+        elif [[ ! ${raw[index]} =~ $procsub && ${raw[index]} =~ $redirect ]]; then
+            if [[ -z ${BASH_REMATCH[4]} ]]; then target=1; fi
+        else
+            _gran_dequote "${raw[index]}"
+            previous+=("$_gran_word")
+        fi
     done
     rawcur=${raw[${#raw[@]}-1]}
+    if [[ $target == 1 ]] || [[ ! $rawcur =~ $procsub && $rawcur =~ $redirect ]]; then
+        return 0
+    fi
     _gran_dequote "$rawcur"
     current=$_gran_word
     # Readline replaces only the text it handed over ($2: the raw, still

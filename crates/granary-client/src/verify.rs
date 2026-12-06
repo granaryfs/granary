@@ -903,7 +903,7 @@ fn run_store(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u
         return 2;
     }
     match report_only_walk(root, err) {
-        Ok(findings) => write_findings(out, &findings),
+        Ok(findings) => write_findings(out, err, &findings),
         Err(msg) => {
             let _ = writeln!(err, "gran verify: {msg}");
             2
@@ -925,7 +925,7 @@ fn run_cache(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u
         Ok(VerifyCache::WithIndex { index, .. }) => match index {
             VerifyIndex::Trusted(index) => {
                 match audit_cache_against_index(root, index.entries, err) {
-                    Ok(findings) => write_findings(out, &findings),
+                    Ok(findings) => write_findings(out, err, &findings),
                     Err(msg) => {
                         let _ = writeln!(err, "gran verify: {msg}");
                         2
@@ -956,7 +956,7 @@ fn run_cache(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u
                             "-",
                         )];
                         findings.extend(walk_findings);
-                        write_findings(out, &findings)
+                        write_findings(out, err, &findings)
                     }
                     Err(msg) => {
                         let _ = writeln!(err, "gran verify: {msg}");
@@ -974,7 +974,7 @@ fn run_cache(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u
                  during compaction). Never blocks."
             );
             match report_only_walk(root, err) {
-                Ok(findings) => write_findings(out, &findings),
+                Ok(findings) => write_findings(out, err, &findings),
                 Err(msg) => {
                     let _ = writeln!(err, "gran verify: {msg}");
                     2
@@ -988,9 +988,21 @@ fn run_cache(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u
     }
 }
 
-fn write_findings(out: &mut impl Write, findings: &[Finding]) -> u8 {
-    for f in findings {
-        let _ = writeln!(out, "{}", encode_finding_line(f));
+/// The findings on `out`: exit 1 with findings, 0 without. A report that
+/// cannot be written (a closed pipe, a full disk) is cannot-complete, exit 2,
+/// with the reason on `err`: the findings were not delivered, so neither
+/// clean nor findings is true of what the caller saw.
+fn write_findings(out: &mut impl Write, err: &mut impl Write, findings: &[Finding]) -> u8 {
+    if findings.is_empty() {
+        return 0;
+    }
+    let written = findings
+        .iter()
+        .try_for_each(|f| writeln!(out, "{}", encode_finding_line(f)))
+        .and_then(|()| out.flush());
+    if let Err(e) = written {
+        let _ = writeln!(err, "gran verify: cannot write findings to stdout: {e}");
+        return 2;
     }
     u8::from(!findings.is_empty())
 }
@@ -1133,7 +1145,8 @@ fn detect_root_kind(root: &VerifyRoot, err: &mut impl Write) -> Option<RootKind>
 /// marker already is, never reported as clean (exit 0) or as ordinary
 /// findings (exit 1).
 ///
-/// Exit status: 0 clean, 1 findings, 2 cannot-open.
+/// Exit status: 0 clean, 1 findings, 2 cannot-open or the findings could
+/// not be written.
 #[must_use]
 pub fn run_verify_root(root: &VerifyRoot, out: &mut impl Write, err: &mut impl Write) -> u8 {
     match detect_root_kind(root, err) {
@@ -1180,13 +1193,26 @@ fn after_top_level_listing() {
     }
 }
 
-/// `gran verify <store-or-cache-root>`'s library entry point.
-/// Exit code: 0 clean, 1 findings, 2 cannot-open.
+/// `gran verify <store-or-cache-root>`'s library entry point: the report on
+/// stdout, diagnostics on stderr, written directly: a stderr that never
+/// drains can block it, including on the line saying the findings could not
+/// be written. A caller that needs a bound passes its own writer to
+/// [`run_verify_reporting`], as `gran verify` does.
+/// Exit code: 0 clean, 1 findings, 2 cannot-open or the findings could not
+/// be written.
 #[must_use]
 pub fn run_verify(root: &Path) -> ExitCode {
+    run_verify_reporting(root, &mut io::stderr())
+}
+
+/// [`run_verify`] with its diagnostics on `err`, for a caller that delivers
+/// them itself (`gran verify` bounds each line it writes to stderr).
+/// Exit code: 0 clean, 1 findings, 2 cannot-open or the findings could not
+/// be written.
+#[must_use]
+pub fn run_verify_reporting(root: &Path, err: &mut impl Write) -> ExitCode {
     let mut stdout = io::stdout();
-    let mut stderr = io::stderr();
-    ExitCode::from(run_verify_with(root, &mut stdout, &mut stderr))
+    ExitCode::from(run_verify_with(root, &mut stdout, err))
 }
 
 #[cfg(test)]

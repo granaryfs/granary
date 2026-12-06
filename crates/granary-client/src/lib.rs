@@ -258,7 +258,9 @@ pub use route::{
     PublishRoute, RouteError, open_publish_route, open_publish_route_with_client_credential,
 };
 pub use store::{MARKER_NAME, Store, StoreError, is_store_marker};
-pub use verify::{RootKind as VerifyRootKind, VerifyRoot, run_verify, run_verify_root};
+pub use verify::{
+    RootKind as VerifyRootKind, VerifyRoot, run_verify, run_verify_reporting, run_verify_root,
+};
 pub use wire_snapshot::{
     ClientTotals, PublishFields, SnapshotError, wire_snapshot_trio_is_valid, write_client_snapshot,
 };

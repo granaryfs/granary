@@ -852,3 +852,228 @@ fn verify_refuses_an_empty_root_inside_a_store() {
     assert_eq!(empty.status.code(), Some(2), "{empty:?}");
     assert!(empty.stdout.is_empty(), "{empty:?}");
 }
+
+/// A leading `--` marks `gran thresh`, `harvest` and `verify` operands, so a
+/// path spelled like an option or a help request is still that path. For
+/// thresh and harvest a lone `--` at the usual arity is still a path.
+#[test]
+fn a_leading_double_dash_marks_operands() {
+    let scratch = ScratchDir::new();
+    let dir = scratch.path();
+    fs::write(dir.join("-h"), b"hello\n").unwrap_or_else(|e| panic!("{e}"));
+    fs::write(dir.join("--"), b"x\n").unwrap_or_else(|e| panic!("{e}"));
+    write_basic_tree(&dir.join("--source"));
+    let gran = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gran"))
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("spawn gran {args:?}: {error}"))
+    };
+    for (args, bytes) in [
+        (&["thresh", "--", "-h"][..], "6 bytes"),
+        (&["thresh", "--"], "2 bytes"),
+    ] {
+        let output = gran(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("1 grains, {bytes}")),
+            "{args:?}: {stdout}"
+        );
+    }
+    let harvest = gran(&["harvest", "--", "--source", "--store"]);
+    assert_eq!(harvest.status.code(), Some(0), "{harvest:?}");
+    assert!(String::from_utf8_lossy(&harvest.stdout).starts_with("manifest-root "));
+    let verified = gran(&["verify", "--", "--store"]);
+    assert_eq!(verified.status.code(), Some(0), "{verified:?}");
+    // `-- --help` is a root named `--help`, not a help request.
+    let named_help = gran(&["verify", "--", "--help"]);
+    assert_eq!(named_help.status.code(), Some(2), "{named_help:?}");
+    assert!(named_help.stdout.is_empty(), "{named_help:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&named_help.stderr),
+        "gran verify: --help is neither a granary store nor a granary cache (no recognizable marker)\n"
+    );
+    for (args, diagnostic) in [
+        (
+            &["thresh", "--", "a", "b"][..],
+            "gran thresh: expected 1 positional argument (file), got 3",
+        ),
+        (
+            &["verify", "--"],
+            "gran verify: expected 1 positional argument (store-or-cache root), got 0",
+        ),
+    ] {
+        let output = gran(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).starts_with(diagnostic),
+            "{args:?}: {output:?}"
+        );
+    }
+}
+
+/// `gran <args>` with stdout a socket whose reader is closed, so every
+/// write fails with `EPIPE` (the runtime ignores `SIGPIPE`).
+fn gran_to_closed_stdout(dir: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let (closed, writer) =
+        UnixStream::pair().unwrap_or_else(|error| panic!("socket pair: {error}"));
+    drop(closed);
+    Command::new(env!("CARGO_BIN_EXE_gran"))
+        .current_dir(dir)
+        .args(args)
+        .stdout(std::process::Stdio::from(OwnedFd::from(writer)))
+        .output()
+        .unwrap_or_else(|error| panic!("spawn gran {args:?}: {error}"))
+}
+
+/// A report `gran thresh`, `harvest` or `verify` cannot write to stdout is
+/// a one-line diagnostic, never a panic: thresh and harvest exit 1 (harvest
+/// names the manifest root it wrote), verify exits 2 because its findings
+/// were not delivered.
+#[test]
+fn a_report_that_cannot_reach_stdout_is_one_line_not_a_panic() {
+    let scratch = ScratchDir::new();
+    let dir = scratch.path();
+    let source = dir.join("source");
+    let store = dir.join("store");
+    write_basic_tree(&source);
+    fs::write(dir.join("file"), b"hello\n").unwrap_or_else(|e| panic!("{e}"));
+    let os = std::ffi::OsStr::new;
+
+    let thresh = gran_to_closed_stdout(dir, &[os("thresh"), os("file")]);
+    assert_eq!(thresh.status.code(), Some(1), "{thresh:?}");
+    let stderr = String::from_utf8_lossy(&thresh.stderr);
+    assert!(
+        stderr.starts_with("gran thresh: cannot write report to stdout: "),
+        "{stderr:?}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+
+    let harvest =
+        gran_to_closed_stdout(dir, &[os("harvest"), source.as_os_str(), store.as_os_str()]);
+    assert_eq!(harvest.status.code(), Some(1), "{harvest:?}");
+    let stderr = String::from_utf8_lossy(&harvest.stderr);
+    assert!(
+        stderr.starts_with("gran harvest: completed with manifest-root blake3:"),
+        "{stderr:?}"
+    );
+    assert!(
+        stderr.contains(", but cannot write report to stdout: "),
+        "{stderr:?}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+
+    // One corrupt object gives verify a finding to write.
+    let object = walk_files(&store.join("objects"))
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("the harvested store holds an object"));
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o644))
+        .unwrap_or_else(|e| panic!("{e}"));
+    fs::write(&object, b"not the object's bytes").unwrap_or_else(|e| panic!("{e}"));
+    let control = Command::new(env!("CARGO_BIN_EXE_gran"))
+        .args([os("verify"), store.as_os_str()])
+        .output()
+        .unwrap_or_else(|error| panic!("spawn gran verify: {error}"));
+    assert_eq!(control.status.code(), Some(1), "{control:?}");
+    assert!(!control.stdout.is_empty(), "{control:?}");
+    let verify = gran_to_closed_stdout(dir, &[os("verify"), store.as_os_str()]);
+    assert_eq!(verify.status.code(), Some(2), "{verify:?}");
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(
+        stderr.starts_with("gran verify: cannot write findings to stdout: "),
+        "{stderr:?}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+}
+
+/// A verify whose findings cannot reach stdout still exits 2 promptly when
+/// stderr is full and never drained: its diagnostics go through gran's
+/// bounded writer (Sol r3: the line saying so could block forever).
+#[test]
+fn verify_exits_when_stdout_is_closed_and_stderr_is_stalled() {
+    use std::io::Write as _;
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let scratch = ScratchDir::new();
+    let source = scratch.path().join("source");
+    let store = scratch.path().join("store");
+    write_basic_tree(&source);
+    assert!(run_harvest(&source, &store).success);
+    let object = walk_files(&store.join("objects"))
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("the harvested store holds an object"));
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o644))
+        .unwrap_or_else(|e| panic!("{e}"));
+    fs::write(&object, b"not the object's bytes").unwrap_or_else(|e| panic!("{e}"));
+
+    // The corrupt store (one failure line), and a missing root whose name
+    // holds 160 newlines: its refusal is 161 lines, and a stalled stderr must
+    // cost one bound, not one per line (Sol and Neon r4).
+    let many_lines = scratch.path().join("missing\n".repeat(160));
+    for root in [&store, &many_lines] {
+        let (closed, stdout) =
+            UnixStream::pair().unwrap_or_else(|error| panic!("socket pair: {error}"));
+        drop(closed);
+        // stderr: a socket filled until a write would block, whose reader
+        // stays open and never reads.
+        let (_reader, mut stderr) =
+            UnixStream::pair().unwrap_or_else(|error| panic!("socket pair: {error}"));
+        stderr
+            .set_nonblocking(true)
+            .unwrap_or_else(|e| panic!("{e}"));
+        while stderr.write(&[b'x'; 4096]).is_ok() {}
+        stderr
+            .set_nonblocking(false)
+            .unwrap_or_else(|e| panic!("{e}"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test's own watchdog: wall time bounds how long it waits for a child \
+                      that must exit promptly; nothing in the product reads it"
+        )]
+        let started = std::time::Instant::now();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gran"))
+            .arg("verify")
+            .arg(root)
+            .stdout(std::process::Stdio::from(OwnedFd::from(stdout)))
+            .stderr(std::process::Stdio::from(OwnedFd::from(stderr)))
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn gran verify: {error}"));
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap_or_else(|e| panic!("{e}")) {
+                break status;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(10) {
+                let _ = child.kill();
+                panic!("gran verify {root:?} did not exit within 10 s with stderr stalled");
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "polls the child's exit every 50 ms under the watchdog above; the \
+                          product under test never sleeps on this path"
+            )]
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(2), "{root:?}");
+    }
+}
+
+/// Every regular file under `dir`, recursively.
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .flatten()
+    {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(walk_files(&path));
+        } else if path.is_file() {
+            files.push(path);
+        }
+    }
+    files
+}

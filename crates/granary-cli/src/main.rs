@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2148
+// @file-disposition-lines: 2247
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink whose writes never block on the destination, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the granary CLI. `gran thresh <file>` prints the grain
@@ -222,8 +222,9 @@ fn main() -> ExitCode {
     // `mount.gran` has no verb: its first operand is a device, which may be
     // named `overlay` or `support-bundle`.
     if !mount_gran
-        && let Some(exit) = after_stripped_logging(
+        && let Some(exit) = after_stripped_logging_either(
             after_refused.as_deref().unwrap_or(&args),
+            &args,
             logging_refusal.as_deref(),
         )
     {
@@ -308,8 +309,11 @@ fn main() -> ExitCode {
     }
     let rest = args.get(1..).unwrap_or_default();
     match args.first().and_then(|c| c.to_str()) {
+        // A leading `--` marks the rest as operands only when it adds an
+        // argument, so a lone `--` keeps naming a path at the usual arity.
         Some("thresh") => match rest {
             [path] => cmd_thresh(Path::new(path)),
+            [marker, path] if marker == "--" => cmd_thresh(Path::new(path)),
             _ => usage(
                 format_args!(
                     "gran thresh: expected 1 positional argument (file), got {}",
@@ -320,6 +324,9 @@ fn main() -> ExitCode {
         },
         Some("harvest") => match rest {
             [src, store_dir] => cmd_harvest(Path::new(src), Path::new(store_dir)),
+            [marker, src, store_dir] if marker == "--" => {
+                cmd_harvest(Path::new(src), Path::new(store_dir))
+            }
             _ => usage(
                 format_args!(
                     "gran harvest: expected 2 positional arguments (source-dir, store-dir), got {}",
@@ -400,8 +407,29 @@ fn after_stripped_logging(args: &[OsString], logging_refusal: Option<&str>) -> O
     (early_verb || command::request(args).is_some()).then(|| logging::refuse_value(&refusal))
 }
 
+/// [`after_stripped_logging`] on both readings of the stripped options: read
+/// past one by one ([`logging::Flags::rest_after`]), and as the set-ID strip
+/// left them. They differ on a dash-prefixed word after a repeated value
+/// option (`--log-file=a --log-file -backup --version`): the strip takes it
+/// as the value, so the request after it must still be refused with the
+/// logging problem (Sol r10).
+fn after_stripped_logging_either(
+    read_past: &[OsString],
+    stripped: &[OsString],
+    logging_refusal: Option<&str>,
+) -> Option<ExitCode> {
+    after_stripped_logging(read_past, logging_refusal)
+        .or_else(|| after_stripped_logging(stripped, logging_refusal))
+}
+
 fn early_command(args: &[OsString]) -> Option<ExitCode> {
     let (flags, args) = logging::Flags::split(args.iter().cloned()).ok()?;
+    // Bare `gran` (or with only `--quiet`/`--color`) is a first contact, not
+    // a mistake in a command: a short orientation instead of the one-line
+    // usage error. A logging option without a command is still that error.
+    if args.is_empty() && !flags.has_log_options() {
+        return Some(command::brief_usage());
+    }
     // Offline overlay refusals use fixed redacted JSON on stderr, so the
     // logging options that would reroute stderr are refused by name, before
     // any help request is answered.
@@ -508,13 +536,36 @@ fn cmd_harvest_with_credentials(
     };
     match harvest(source, &store) {
         Ok((manifest_root, s)) => {
-            println!("manifest-root {manifest_root}");
-            println!("dirs {} files {} symlinks {}", s.dirs, s.files, s.symlinks);
-            println!(
-                "grains {} novel {} bytes {} novel {}",
-                s.grains_total, s.grains_novel, s.bytes_total, s.bytes_novel
-            );
-            println!("manifest nodes {} novel {}", s.nodes_total, s.nodes_novel);
+            let mut out = std::io::stdout().lock();
+            let report = writeln!(
+                out,
+                "manifest-root {manifest_root}\n\
+                 dirs {} files {} symlinks {}\n\
+                 grains {} novel {} bytes {} novel {}\n\
+                 manifest nodes {} novel {}",
+                s.dirs,
+                s.files,
+                s.symlinks,
+                s.grains_total,
+                s.grains_novel,
+                s.bytes_total,
+                s.bytes_novel,
+                s.nodes_total,
+                s.nodes_novel,
+            )
+            .and_then(|()| out.flush());
+            // The store was written; only the report was lost. Exit 1 says
+            // so, and the manifest root is named on stderr so the work is
+            // not lost with it.
+            // Through the bounded terminal writer: a stalled stderr must not
+            // hold the exit after the store is written.
+            if let Err(e) = report {
+                terminal::write_line(format_args!(
+                    "gran harvest: completed with manifest-root {manifest_root}, but cannot write \
+                     report to stdout: {e}"
+                ));
+                return ExitCode::FAILURE;
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1452,12 +1503,30 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
     let mut wire_role: Option<String> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        // `--name=value`, split on bytes, so a native value that is not
+        // UTF-8 is still that option's value; an unknown name is refused
+        // under its name alone, without its value.
+        let attached = logging::split_attached_long_option(arg);
         let text = arg.to_str().unwrap_or_default();
-        if text.starts_with("--") {
-            let value = it
-                .next()
+        if attached.is_some() || text.starts_with("--") || arg.as_bytes().starts_with(b"--=") {
+            let (text, attached) = match attached {
+                Some((name, value)) if command::cat_accepts_attached_value(name) => {
+                    (name, Some(value))
+                }
+                Some((name, _)) => return Err(format!("unknown flag {name}")),
+                // `--=value`, in any bytes: no name to split on; refused
+                // without its value.
+                None if arg.as_bytes().starts_with(b"--=") || text.contains('=') => {
+                    let name = text.split('=').next().filter(|name| !name.is_empty());
+                    let name = name.unwrap_or("--");
+                    return Err(format!("unknown flag {name}"));
+                }
+                None => (text, None),
+            };
+            let value = attached
+                .or_else(|| it.next().map(OsString::as_os_str))
                 .ok_or_else(|| format!("{text} needs a value"))?
-                .clone();
+                .to_os_string();
             let as_string = || {
                 value
                     .to_str()
@@ -1582,15 +1651,20 @@ fn parse_cat_seq(value: &str) -> Result<u64, String> {
     Ok(seq)
 }
 
-/// `gran verify <store-or-cache-root>`. Modeled on [`parse_cat`]:
+/// `gran verify [--] <store-or-cache-root>`. Modeled on [`parse_cat`]:
 /// exactly one positional, no endpoint/pins (verify never touches the
 /// network), unknown flags refused rather than ignored — a mistyped
 /// flag must not silently run verify against the wrong assumptions.
 fn parse_verify(args: &[OsString]) -> Result<PathBuf, String> {
     let mut positional: Vec<&OsString> = Vec::new();
+    let mut operands_only = false;
     for arg in args {
         let text = arg.to_str().unwrap_or_default();
-        if text.starts_with("--") {
+        if !operands_only && text == "--" {
+            operands_only = true;
+            continue;
+        }
+        if !operands_only && text.starts_with("--") {
             return Err(format!("unknown flag {text}"));
         }
         positional.push(arg);
@@ -1685,9 +1759,14 @@ fn cmd_mount_gran_with_support(
             }
             cmd_mount(&margs, log)
         }
+        // mount.gran's own synopsis, not `gran mount`'s: mount(8) runs it
+        // with a device, a directory and `-o` options.
         Err(e) => {
-            let detail = e.strip_prefix("mount.gran: ").unwrap_or(&e);
-            usage(format_args!("mount.gran: {detail}"), "gran mount --help")
+            let detail = terminal::one_line(e.strip_prefix("mount.gran: ").unwrap_or(&e));
+            terminal::write_line(format_args!(
+                "mount.gran: {detail}; usage: mount.gran <device> <dir> [-o options]"
+            ));
+            ExitCode::from(2)
         }
     }
 }
@@ -2025,21 +2104,31 @@ fn reader_verifier(
 ///
 /// **It refuses with exit 2, not 1.** `run_verify`'s contract is 0 clean, 1
 /// FINDINGS, 2 cannot-open; refusing with 1 would report a corrupt store.
+/// Verify's diagnostics reach stderr through the bounded terminal writer,
+/// line by line, and stop at the first line that does not finish in time: a
+/// stalled stderr can lose them but holds the exit for at most one bound,
+/// including the line that says the findings could not be written.
 fn cmd_verify(root: &Path) -> ExitCode {
     let credentials = process_credentials();
-    cmd_verify_with_credentials(root, &credentials, &mut std::io::stderr())
+    let mut err = terminal::BoundedLines::new(|line: std::fmt::Arguments<'_>| {
+        terminal::write_line(line);
+        !terminal::stderr_stalled()
+    });
+    let exit = cmd_verify_with_credentials(root, &credentials, &mut err);
+    let _ = err.flush();
+    exit
 }
 
 fn cmd_verify_with_credentials(
     root: &Path,
     credentials: &ProcessCredentials,
-    err: &mut dyn std::io::Write,
+    mut err: &mut dyn std::io::Write,
 ) -> ExitCode {
     if let Some(e) = set_id_refusal(credentials) {
         let _ = writeln!(err, "gran verify: {e}");
         return ExitCode::from(2);
     }
-    granary_client::run_verify(root)
+    granary_client::run_verify_reporting(root, &mut err)
 }
 
 /// The argument is a REGULAR FILE — the operator's own spelling of one,
@@ -2109,27 +2198,37 @@ fn cmd_thresh_with_credentials(
             return ExitCode::FAILURE;
         }
     };
-    println!("{:>12}  {:>9}  grain", "offset", "length");
+    // Through the bounded terminal writer, like the panic message this
+    // replaces: a stalled stderr must not hold the exit.
+    if let Err(e) = write_thresh_report(file, &mut std::io::stdout().lock()) {
+        terminal::write_line(format_args!("gran thresh: {e}"));
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// The grain table, written to `out`. A read error and a failed write
+/// (a closed pipe, a full disk) each end the report with a one-line
+/// reason instead of a panic. Rust's stdout reports a write to a closed
+/// descriptor (`EBADF`) as success, so that loss is not seen, as on main.
+fn write_thresh_report(file: std::fs::File, out: &mut impl Write) -> Result<(), String> {
+    let report_error = |e: std::io::Error| format!("cannot write report to stdout: {e}");
+    writeln!(out, "{:>12}  {:>9}  grain", "offset", "length").map_err(report_error)?;
     let mut count: u64 = 0;
     let mut total: u64 = 0;
     for grain in thresh::grains_streaming(file) {
-        match grain {
-            Ok(g) => {
-                println!("{}", format_grain_line(&g));
-                count += 1;
-                total += g.length as u64;
-            }
-            Err(e) => {
-                eprintln!("gran thresh: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
+        let grain = grain.map_err(|e| e.to_string())?;
+        writeln!(out, "{}", format_grain_line(&grain)).map_err(report_error)?;
+        count += 1;
+        total += grain.length as u64;
     }
-    println!(
+    writeln!(
+        out,
         "{count} grains, {total} bytes, chunker {}",
         thresh::CHUNKER_SPEC
-    );
-    ExitCode::SUCCESS
+    )
+    .and_then(|()| out.flush())
+    .map_err(report_error)
 }
 
 /// One grain-table row: offset, length, id — fixed-width numeric columns.

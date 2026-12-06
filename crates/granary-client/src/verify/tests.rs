@@ -301,6 +301,63 @@ fn verify_reports_a_flipped_byte_and_exits_one_for_a_store() {
     assert!(path.exists(), "a store must NEVER delete a corrupt object");
 }
 
+/// Findings that cannot be written to `out` are cannot-complete, exit 2,
+/// with one line on `err`: neither clean (0) nor findings (1) is true of
+/// what the caller received. A clean run writes and flushes nothing, so it
+/// still exits 0 on a writer whose writes and flushes all fail.
+#[test]
+fn findings_that_cannot_be_written_exit_two_with_the_reason() {
+    struct Failing;
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+    // A writer that takes the findings and fails to deliver them on flush.
+    struct FailsOnFlush;
+    impl Write for FailsOnFlush {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+    let dir = ScratchDir::new();
+    crate::store::Store::open(&dir.0).unwrap_or_else(|e| panic!("{e}"));
+    let id = write_object(&dir.0, b"store object bytes");
+    let mut err = Vec::new();
+    assert_eq!(
+        run_verify_with(&dir.0, &mut Failing, &mut err),
+        0,
+        "a clean store writes nothing"
+    );
+    let hex = id.digest_hex();
+    let path = dir.0.join("objects").join(&hex[..2]).join(&hex);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap_or_else(|e| panic!("{e}"));
+    fs::write(&path, b"not the object").unwrap_or_else(|e| panic!("{e}"));
+    let mut err = Vec::new();
+    assert_eq!(run_verify_with(&dir.0, &mut Failing, &mut err), 2);
+    let mut flush_err = Vec::new();
+    assert_eq!(
+        run_verify_with(&dir.0, &mut FailsOnFlush, &mut flush_err),
+        2
+    );
+    assert!(
+        String::from_utf8_lossy(&flush_err).starts_with("gran verify: cannot write findings"),
+        "{flush_err:?}"
+    );
+    let err = String::from_utf8_lossy(&err);
+    assert!(
+        err.starts_with("gran verify: cannot write findings to stdout: "),
+        "{err:?}"
+    );
+    assert_eq!(err.lines().count(), 1, "{err:?}");
+}
+
 #[test]
 fn a_clean_store_exits_zero() {
     let dir = ScratchDir::new();

@@ -72,11 +72,18 @@ fn attached_log_values_keep_native_bytes_and_later_equals() {
         assert!(resolve(&flags, &no_env, &|_| Ok("format = invalid\n".to_owned())).is_err());
     }
 
-    let (flags, rest) =
-        Flags::split(args(&["--log-file", "--color=never", "thresh", "f"])).unwrap();
+    // A value spelled like a global option is taken only attached: as a
+    // separate word it is that option (GLM r10), and the value is missing.
+    let (flags, rest) = Flags::split(args(&["--log-file=--color=never", "thresh", "f"])).unwrap();
     assert_eq!(flags.file, Some(os("--color=never")));
     assert!(flags.color.is_none());
     assert_eq!(rest, args(&["thresh", "f"]));
+    assert_eq!(
+        Flags::split(args(&["--log-file", "--color=never", "thresh", "f"]))
+            .err()
+            .as_deref(),
+        Some("--log-file: needs a value")
+    );
 }
 
 fn euid() -> u32 {
@@ -1260,6 +1267,79 @@ fn prepared(credentials: &ProcessCredentials, list: &[&str], rust_log: Option<&s
 fn a_set_id_process_strips_a_switch_given_a_value_and_goes_on() {
     let tainted = prepared(&credentials(true), &["--quiet=x", "thresh", "f"], None);
     assert_eq!(tainted.args, args(&["thresh", "f"]));
+}
+
+/// The set-ID strip reads `-q` as `--quiet`, never takes a global option as a
+/// separate value, and takes a dash-prefixed word after a value option as
+/// that option's value (`-backup`), as `split` would.
+#[test]
+fn a_set_id_process_strips_short_quiet_and_never_swallows_a_global_option() {
+    for (given, left) in [
+        (&["-q", "thresh", "f"][..], &["thresh", "f"][..]),
+        (&["--log-file", "-q", "thresh", "f"], &["thresh", "f"]),
+        (
+            &["--log-file", "--color=never", "thresh", "f"],
+            &["thresh", "f"],
+        ),
+        (
+            &["--log-file=first", "--log-file", "-backup", "--version"],
+            &["--version"],
+        ),
+    ] {
+        assert_eq!(
+            prepared(&credentials(true), given, None).args,
+            args(left),
+            "{given:?}"
+        );
+    }
+}
+
+/// `split` refuses a repeated `--quiet` (either spelling) or `--color`, and a
+/// value option whose separate value would be another global option.
+#[test]
+fn split_refuses_repeated_switches_and_swallowed_global_options() {
+    for (given, refusal) in [
+        (
+            &["--quiet", "-q", "thresh"][..],
+            "--quiet: given more than once",
+        ),
+        (
+            &["--color=never", "--color", "auto", "thresh"],
+            "--color: given more than once",
+        ),
+        (
+            &["--log-file", "--quiet", "thresh"],
+            "--log-file: needs a value",
+        ),
+        (
+            &["--log-config", "-q", "thresh"],
+            "--log-config: needs a value",
+        ),
+        // --log-paths keeps its own missing-value diagnostic for both spellings.
+        (
+            &["--log-paths", "-q", "thresh"],
+            "log paths (flag): missing value",
+        ),
+        (
+            &["--log-paths", "--quiet", "thresh"],
+            "log paths (flag): missing value",
+        ),
+        (
+            &["--color", "--log-format=json", "thresh"],
+            "--color: needs a value",
+        ),
+    ] {
+        assert_eq!(
+            Flags::split(args(given)).err().as_deref(),
+            Some(refusal),
+            "{given:?}"
+        );
+    }
+    let (flags, rest) = Flags::split(args(&["-q", "--log-file=--quiet", "thresh"]))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(flags.quiet);
+    assert_eq!(flags.file.as_deref(), Some(os("--quiet").as_os_str()));
+    assert_eq!(rest, args(&["thresh"]));
 }
 
 #[test]

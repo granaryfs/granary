@@ -47,15 +47,20 @@ cargo build --locked -p granary-cli -p granary-server
 Use `gran --help` to list commands, `gran help mount` or `gran mount --help`
 for a command's options, and `gran --version` to identify the binary. The
 short form of `--help` is `-h`. To pass a file named `--help` or `-h`
-as an operand, use `./--help` or `./-h`.
+as an operand, use `./--help` or `./-h`. `gran thresh`, `gran harvest` and
+`gran verify` also accept `--` before their operands (`gran verify -- -dir`).
+`gran` with no command prints a short orientation and exits 2.
 
-Pass `--quiet` before the command to hide routine progress from text logs on
-stderr. Use `--color auto|always|never` to style help output and to style
+Pass `--quiet` (or `-q`) before the command to hide routine progress from
+text logs on stderr. Use `--color auto|always|never` to style help output and to style
 text logs sent to stderr. Auto uses color on a terminal unless `NO_COLOR` is
 set to a nonempty value or `TERM` is `dumb`. Use `always` to override those
 preferences for one run. JSON logs and log files are never colored.
 Global options that take values accept both `--name value` and
-`--name=value` before the command.
+`--name=value` before the command, as do `gran cat`'s options. Each global
+option is given at most once, and a value option does not take another
+global option as its value (`--log-file --quiet` is refused; write
+`--log-file=--quiet` or `./--quiet`).
 
 In an interactive terminal, `gran explore` opens a read-only palette of the
 commands: type to filter, use the arrow keys to select and Tab to complete,
@@ -82,9 +87,11 @@ completed and quoted as it is for any other command. Bash 4 and later
 offer no file names where gran expects a value such as `--color`; Bash
 3.2 cannot turn that fallback off, so an unmatched value there may be
 completed to a file name. In every shell, a word that starts with `-` is
-completed as an option, except as the value of an option that takes a
-file, such as `--log-file`, where it is completed as a file name: elsewhere,
-complete a file whose name starts with `-` as `./-name`.
+completed as an option, and gran offers no file name for it even as the
+value of an option that takes a file (Bash 3.2's own fallback still may):
+complete a file whose name starts with `-` as `./-name`, or after `--` for
+`gran thresh`, `harvest` and `verify`. Bash completion ignores a
+redirection such as `2>/dev/null` that starts a word.
 
 For automatic loading, save the Zsh script as `_gran` in an `fpath`
 directory before running `compinit`, or save the Fish script as

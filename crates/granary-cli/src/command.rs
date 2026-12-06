@@ -48,6 +48,16 @@ impl Command {
 const DESCRIPTION: &str = "Granary distributes versioned filesystem trees.";
 const SYNOPSIS: &str = "gran [options] <command>";
 
+/// Bare `gran`: a short orientation on stderr, plain, exit 2. Its synopsis
+/// line starts `Usage:`, never the legacy banner's `usage: gran ` that the
+/// version probes accept from older binaries.
+pub(super) fn brief_usage() -> ExitCode {
+    terminal::write_line(format_args!(
+        "{DESCRIPTION}\nUsage: {SYNOPSIS}\nRun 'gran --help' for commands and options."
+    ));
+    ExitCode::from(2)
+}
+
 const PUBLISH_HELP: &str = "\x20      gran publish <store-dir> <source-dir> <volume> \
          --endpoint <url> [--key-seed <file>] \
          [--pin sha256/... | --direct-s3 --bucket <name>] \
@@ -78,17 +88,24 @@ const CAT_OPTIONS: &[(&str, Value)] = &[
     ("--wire-role", Word),
 ];
 
+/// Whether `gran cat` takes `name` with an attached value (`--seq=7`).
+pub(super) fn cat_accepts_attached_value(name: &str) -> bool {
+    CAT_OPTIONS
+        .iter()
+        .any(|(option, kind)| *option == name && !matches!(kind, Switch))
+}
+
 const COMMANDS: &[Command] = &[
     Command::new(
         "thresh",
-        "       gran thresh <file>",
+        "       gran thresh [--] <file>",
         "Print chunk identifiers and sizes for a file",
         &[],
         &[Path],
     ),
     Command::new(
         "harvest",
-        "       gran harvest <source-dir> <store-dir>",
+        "       gran harvest [--] <source-dir> <store-dir>",
         "Write a local source tree to an object store",
         &[],
         &[Path, Path],
@@ -460,7 +477,7 @@ fn root_help(style: HelpStyle) -> String {
     const OPTIONS: &[(&str, &str)] = &[
         ("-h, --help", "Show help"),
         ("-V, --version", "Print the version"),
-        ("--quiet", "Hide routine progress in terminal text logs"),
+        ("-q, --quiet", "Hide routine progress in terminal text logs"),
         (
             "--color <mode>",
             "Style help and terminal logs (auto, always, never)",
@@ -617,7 +634,7 @@ const EXPLORE_HELP: &str = "\x20      gran explore\n\
 /// means naming it by a path rebuilt after the walk, which is exactly
 /// the operation this crate cannot yet perform safely — so the help
 /// says what verify does, not what a later version will.
-const VERIFY_HELP: &str = "\x20      gran verify <store-or-cache-root>\n\
+const VERIFY_HELP: &str = "\x20      gran verify [--] <store-or-cache-root>\n\
      \x20        Root-type detection: a store marker selects STORE mode, a cache \
      marker\n\
      \x20        selects CACHE mode; both present, neither, or either one \
@@ -649,4 +666,5 @@ const VERIFY_HELP: &str = "\x20      gran verify <store-or-cache-root>\n\
      \x20        One finding per line on stdout: \
      <kind>\\t<encoded-path>\\t<expected>\\t<actual>.\n\
      \x20        Diagnostics on stderr. Exit 0 clean / 1 findings / 2 \
-     cannot-open.";
+     cannot-open,\n\
+     \x20        or the findings could not be written to stdout.";

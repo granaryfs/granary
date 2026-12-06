@@ -134,7 +134,7 @@ on_venue "sudo dnf install -y -q $PACKAGES >/dev/null"
 # single-call form could not fail unless EVERY tool was missing, so the check
 # that was supposed to prove `strace` had arrived would have passed with it
 # absent.
-on_venue 'rc=0; for t in gcc fusermount3 shasum strace; do command -v "$t" >/dev/null 2>&1 || { echo "MISSING $t"; rc=1; }; done; exit $rc' \
+on_venue 'rc=0; for t in gcc fusermount3 shasum strace cmp; do command -v "$t" >/dev/null 2>&1 || { echo "MISSING $t"; rc=1; }; done; exit $rc' \
   || { echo "m10-venue: refused -- a required tool is still absent after the install (named above)" >&2; exit 1; }
 
 banner "toolchain $CHANNEL"
@@ -203,7 +203,7 @@ on_venue "cd '$REMOTE_DIR'
     line=''
     if ! { { [ \"\$rc\" -eq 0 ] &&
              IFS= read -r line <\"\$out_file\" &&
-             printf '%s\n' \"\$line\" | grep -Eqx \"\$gran_version_pattern\" &&
+             printf '%s\n' \"\$line\" | LC_ALL=C grep -Eqx \"\$gran_version_pattern\" &&
              printf '%s\n' \"\$line\" | cmp -s - \"\$out_file\"; } ||
            { [ \"\$rc\" -eq 2 ] && grep -q '^usage: gran ' \"\$err_file\"; }; }; then
       echo \"m10-venue: refused -- target/\$p/gran did not report its version or legacy usage (rc=\$rc): \$(cat \"\$out_file\" \"\$err_file\")\" >&2

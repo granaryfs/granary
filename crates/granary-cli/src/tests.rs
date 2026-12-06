@@ -644,6 +644,38 @@ fn parse_cat_accepts_cache_dir_and_is_absent_by_default() {
     );
 }
 
+/// `gran cat` takes a known value option attached, split on bytes: a native
+/// value that is not UTF-8 stays that option's value, never a positional
+/// operand (Sol r1). A non-UTF-8 attached value of a text option is refused
+/// as that option's value.
+#[test]
+fn parse_cat_takes_attached_values_with_native_bytes() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let native = OsString::from_vec(b"--cache-dir=cache-\xff".to_vec());
+    let mut argv = cat_argv(&["--pin", &a_pin()]);
+    argv.push(native);
+    let parsed = parse_cat(&argv).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        parsed.cache_dir.map(PathBuf::into_os_string),
+        Some(OsString::from_vec(b"cache-\xff".to_vec()))
+    );
+    let mut argv = cat_argv(&["--pin", &a_pin()]);
+    argv.push(OsString::from_vec(b"--seq=\xff".to_vec()));
+    assert_eq!(
+        parse_cat(&argv).err().as_deref(),
+        Some("--seq: value is not valid UTF-8")
+    );
+    let mut argv = cat_argv(&["--pin", &a_pin()]);
+    argv.push(OsString::from_vec(b"--=\xff".to_vec()));
+    assert_eq!(parse_cat(&argv).err().as_deref(), Some("unknown flag --"));
+    let mut argv = cat_argv(&["--pin", &a_pin()]);
+    argv.push(OsString::from_vec(b"--bogus=\xff".to_vec()));
+    assert_eq!(
+        parse_cat(&argv).err().as_deref(),
+        Some("unknown flag --bogus")
+    );
+}
+
 /// Same flag, same shape, on `gran publish` — the
 /// flag exists on BOTH parsers even though the demo only ever passes
 /// it to `cat`.
@@ -3258,8 +3290,21 @@ fn a_request_after_a_malformed_logging_option_is_still_that_request() {
             &["--log-file", "a", "--log-file", "b", "completion", "bash"],
             &["completion", "bash"],
         ),
-        // `--color` reads its value even when repeated.
+        // A repeated `--color` drops itself and its separate value, as a
+        // repeated logging option does.
         (&["--color=never", "--color", "always", "-V"], &["-V"]),
+        // `-q` is `--quiet`; a global option is never a separate value.
+        (&["-q", "--log-unknown", "-h"], &["-h"]),
+        (&["--log-x", "--log-file", "--quiet", "-V"], &["-V"]),
+        (&["--log-x", "--log-file", "-q", "help"], &["help"]),
+        // Rows main reads differently: a repeated `--color` before a
+        // dash-prefixed word, and a value option before another global
+        // option that takes a value.
+        (&["--color=never", "--color", "-V"], &["-V"]),
+        (
+            &["--log-x", "--log-file", "--color", "never", "-V"],
+            &["-V"],
+        ),
     ] {
         let given = os(given);
         let left = logging::Flags::rest_after(&given);
@@ -3291,6 +3336,33 @@ fn a_request_after_a_malformed_logging_option_is_still_that_request() {
     let ordinary = os(&["--log-unknown", "thresh", "input.bin"]);
     assert_eq!(
         after_stripped_logging(logging::Flags::rest_after(&ordinary), Some("bad")),
+        None
+    );
+}
+
+/// A set-ID run's two readings of refused logging options agree that the
+/// request after them is refused with the logging problem (Sol r10:
+/// `--log-file=first --log-file -backup --version`, where the strip takes
+/// `-backup` as the value and leaves `--version`, while the read-past view
+/// leaves `-backup --version`). An ordinary command runs on in both.
+#[test]
+fn either_reading_of_stripped_logging_refuses_the_request_after_it() {
+    let os = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+    let given = os(&["--log-file=first", "--log-file", "-backup", "--version"]);
+    let refusal = logging::Flags::split(given.clone()).err();
+    assert_eq!(refusal.as_deref(), Some("--log-file: given more than once"));
+    let read_past = logging::Flags::rest_after(&given);
+    assert_eq!(read_past, os(&["-backup", "--version"]).as_slice());
+    // What the set-ID strip leaves (pinned in logging's own tests).
+    let stripped = os(&["--version"]);
+    assert_eq!(after_stripped_logging(read_past, refusal.as_deref()), None);
+    assert_eq!(
+        after_stripped_logging_either(read_past, &stripped, refusal.as_deref()),
+        Some(std::process::ExitCode::from(2))
+    );
+    let ordinary = os(&["thresh", "input.bin"]);
+    assert_eq!(
+        after_stripped_logging_either(&ordinary, &ordinary, refusal.as_deref()),
         None
     );
 }

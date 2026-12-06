@@ -36,8 +36,10 @@ gran_version_accepted() {
     # after the line makes them differ.
     IFS= read -r line <"$2" || return 1
     # In a subshell with nocasematch off: an inherited `shopt -s nocasematch`
-    # (exported BASHOPTS) would make the match case-insensitive.
-    (shopt -u nocasematch; [[ $line =~ $version ]]) &&
+    # (exported BASHOPTS) would make the match case-insensitive. And in the C
+    # locale: elsewhere a range such as [A-Za-z] follows the locale's
+    # collation (glibc sv_SE.UTF-8 admits `e` with an accent and `ß`).
+    (shopt -u nocasematch; LC_ALL=C; [[ $line =~ $version ]]) &&
       printf '%s\n' "$line" | cmp -s - "$2"
   else
     [ "$1" -eq 2 ] && grep -q '^usage: gran ' "$3"

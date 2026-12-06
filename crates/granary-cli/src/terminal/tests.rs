@@ -23,6 +23,46 @@ impl Write for BlockForever {
     }
 }
 
+/// Each complete line is reported once, without its newline, however the
+/// writes split it; a final partial line is reported on flush.
+#[test]
+fn bounded_lines_reports_each_complete_line() {
+    let mut lines = Vec::new();
+    {
+        let mut writer = BoundedLines::new(|line: fmt::Arguments<'_>| {
+            lines.push(line.to_string());
+            true
+        });
+        write!(writer, "gran verify: a").unwrap();
+        writeln!(writer, "b").unwrap();
+        writer.write_all(b"second\nthird\npart").unwrap();
+        writer.write_all(b"ial \xff").unwrap();
+        writer.flush().unwrap();
+        writer.flush().unwrap();
+    }
+    assert_eq!(
+        lines,
+        ["gran verify: ab", "second", "third", "partial \u{fffd}"]
+    );
+}
+
+/// After one line does not finish in time, later lines are dropped without
+/// waiting again: the writer's total wait is one bound.
+#[test]
+fn bounded_lines_stops_at_the_first_stalled_line() {
+    let mut attempts = Vec::new();
+    {
+        let mut writer = BoundedLines::new(|line: fmt::Arguments<'_>| {
+            attempts.push(line.to_string());
+            attempts.len() < 2
+        });
+        writer.write_all(b"one\ntwo\nthree\nfour\n").unwrap();
+        writer.write_all(b"five").unwrap();
+        writer.flush().unwrap();
+    }
+    assert_eq!(attempts, ["one", "two"]);
+}
+
 #[test]
 fn blocked_direct_write_returns_within_bound() {
     let (entered, writes) = mpsc::channel();
