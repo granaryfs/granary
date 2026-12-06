@@ -303,6 +303,43 @@ fn invalid_arguments_point_to_relevant_help_without_dumping_usage() {
             "gran thresh: expected 1 positional argument (file), got 0",
             "gran thresh --help",
         ),
+        // mount, umount and recover refuse these while parsing, so nothing
+        // is mounted, unmounted or opened. The mount rows leave --writable
+        // off, which keeps mount's op.failed event off stderr. mount reads a
+        // value for every unknown `--flag`, so the first row gives one and
+        // is refused as unknown rather than as "--bogus needs a value".
+        (
+            &["mount", "--bogus", "private-value"][..],
+            "gran mount: unknown flag --bogus",
+            "gran mount --help",
+        ),
+        (
+            &["mount", "volume"][..],
+            "gran mount: expected 2 positional arguments (volume, mountpoint), got 1",
+            "gran mount --help",
+        ),
+        (
+            &["umount", "--bogus"][..],
+            "gran umount: unknown flag --bogus",
+            "gran umount --help",
+        ),
+        (
+            &["umount"][..],
+            "gran umount: expected 1 positional argument (mountpoint), got 0",
+            "gran umount --help",
+        ),
+        (
+            &["recover", "--bogus"][..],
+            "gran recover: unknown recover option",
+            "gran recover --help",
+        ),
+        // recover checks --credential-context before its operand count, so a
+        // valid context is supplied to let this row reach the arity refusal.
+        (
+            &["recover", "store", "--credential-context", "ctxt"][..],
+            "gran recover: expected 2 positional arguments (store-dir, volume), got 1",
+            "gran recover --help",
+        ),
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
