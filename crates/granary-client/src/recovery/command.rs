@@ -57,6 +57,14 @@ pub enum RecoveryOutcome {
     JournalFinished {
         base_seq: u64,
     },
+    /// This run released the writer row without finishing a journal.
+    /// `landed_seq` is the sequence of the last publication this run saw
+    /// land before the release: one it sent, or a retained publication from
+    /// an earlier run that it confirmed. It is `None` when no publication
+    /// landed in this run.
+    Released {
+        landed_seq: Option<u64>,
+    },
     /// Journal completion with the authority's saved admission refusal.
     JournalFinishedAfterRefusal {
         base_seq: u64,
@@ -429,6 +437,17 @@ impl<
         if store.writer_uuid() != self.writer {
             return Err(CoordinationError::Refused("IntentSelectionBinding").into());
         }
+        // A Release this run completes, even one a previous run left
+        // pending, is work done: the early returns below report it as
+        // `Released` rather than `NothingOwed`.
+        let released_at_entry = store.carrier_released();
+        let nothing_left = |store: &WritableStore<P>| {
+            if !released_at_entry && store.carrier_released() {
+                RecoveryOutcome::Released { landed_seq: None }
+            } else {
+                RecoveryOutcome::NothingOwed
+            }
+        };
         super::preflight_residual(
             &mut store,
             self.transport,
@@ -476,7 +495,7 @@ impl<
             )?;
             store.check_acquisition_cursor(cursor)?;
             let Some(selection) = selection else {
-                return Ok(RecoveryOutcome::NothingOwed);
+                return Ok(nothing_left(&store));
             };
             if self.acknowledge_takeover != Some(self.writer) {
                 return Err(unacknowledged(&selection));
@@ -537,7 +556,7 @@ impl<
             rule.admitted()?;
         }
         if rule == RecoveryRule::Nothing {
-            return Ok(RecoveryOutcome::NothingOwed);
+            return Ok(nothing_left(&store));
         }
         if existing
             && !reselected
@@ -596,7 +615,7 @@ impl<
                 rule = store.recovery_rule()?;
                 rule.admitted()?;
                 if rule == RecoveryRule::Nothing {
-                    return Ok(RecoveryOutcome::NothingOwed);
+                    return Ok(nothing_left(&store));
                 }
             }
         }
@@ -604,7 +623,7 @@ impl<
             rule = store.recovery_rule()?;
             rule.admitted()?;
             if rule == RecoveryRule::Nothing {
-                return Ok(RecoveryOutcome::NothingOwed);
+                return Ok(nothing_left(&store));
             }
         }
         let reason = std::cell::Cell::new("replay");
@@ -658,6 +677,7 @@ impl<
                       secure: &mut (dyn SecureRandom + Send),
                       delay: &mut (dyn super::RecoveryDelay + Send)| {
             let mut action_rule = rule;
+            let mut landed_seq = None;
             loop {
                 if !boundary && !landing && !retained && action_rule != RecoveryRule::DirtyJournal {
                     let bytes = store.snapshot().root.clone();
@@ -705,6 +725,7 @@ impl<
                                 .into());
                             };
                             recover(RecoverEvent::Landed(done.seq));
+                            landed_seq = Some(done.seq);
                         }
                         RecoveryRule::Classify => {
                             let result = crate::writable_start::run_before(
@@ -745,8 +766,12 @@ impl<
                                     )
                                     .into());
                                 }
-                                SelectedPublication::Subsumed { .. }
-                                | SelectedPublication::Driven(_) => (),
+                                SelectedPublication::Driven(result) => {
+                                    if let PublicationOutcome::Landed(done) = result.outcome {
+                                        landed_seq = Some(done.seq);
+                                    }
+                                }
+                                SelectedPublication::Subsumed { .. } => (),
                             }
                         }
                         RecoveryRule::Release => (),
@@ -769,7 +794,7 @@ impl<
                     return Err(CoordinationError::Refused("WritableRecoveryRequired").into());
                 }
             }
-            Ok::<(), RecoveryCommandError>(())
+            Ok::<Option<u64>, RecoveryCommandError>(landed_seq)
         };
         if journal.is_some() {
             store.close_mutations();
@@ -1031,7 +1056,7 @@ impl<
                 }
             });
         }
-        action(&mut store, secure, &mut delay)?;
+        let landed_seq = action(&mut store, secure, &mut delay)?;
         // The publication above runs without a deadline and may outlast the
         // entry deadline. The Release it owes is prepared with a full
         // resolution bound and driven under its own bound, not the spent
@@ -1041,7 +1066,7 @@ impl<
         if !store.recovery_released() {
             return Err(CoordinationError::Refused("RecoveryJournalBlocked").into());
         }
-        Ok(RecoveryOutcome::NothingOwed)
+        Ok(RecoveryOutcome::Released { landed_seq })
     }
 
     /// One readback, and `--writer`'s row in it. A transport failure is

@@ -766,9 +766,7 @@ impl<P: OverlayIo> WritableStore<P> {
     }
 
     pub(crate) fn recovery_released(&self) -> bool {
-        let released = self.carrier.phase == Phase::Released
-            && intent::decode_receipt(&self.carrier.current)
-                .is_ok_and(|receipt| receipt.state == ReceiptState::Released);
+        let released = self.carrier_released();
         #[cfg(any(test, feature = "overlay-fault-tests"))]
         let released = released
             && self
@@ -776,6 +774,13 @@ impl<P: OverlayIo> WritableStore<P> {
                 .point("recover.postcondition", "release", 0)
                 .is_none();
         released
+    }
+    /// Whether the carrier holds a durable released receipt, without the
+    /// `recover.postcondition` fault point `recovery_released` consults.
+    pub(crate) fn carrier_released(&self) -> bool {
+        self.carrier.phase == Phase::Released
+            && intent::decode_receipt(&self.carrier.current)
+                .is_ok_and(|receipt| receipt.state == ReceiptState::Released)
     }
     pub(super) fn released_recovery_permission(
         &self,

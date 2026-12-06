@@ -12,22 +12,34 @@ use crate::tests::InventoryWriter;
 use std::os::unix::fs::PermissionsExt as _;
 
 fn invoke_for_test(result: Result<RecoveryOutcome, String>) -> ExitCode {
-    invoke_result(
+    invoke_capturing_stdout(result).0
+}
+
+/// The exit code and what was written to the stdout handle.
+fn invoke_capturing_stdout(result: Result<RecoveryOutcome, String>) -> (ExitCode, Vec<u8>) {
+    let mut stdout = Vec::new();
+    let code = invoke_result(
         result.map_err(RecoverRunError::Message),
         LogPaths::Redacted,
-        &mut Vec::new(),
-    )
+        &mut stdout,
+    );
+    (code, stdout)
 }
 
 fn recovery_probe_stderr(probe: &str) -> (bool, String) {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", probe, "--nocapture"])
-        .output()
-        .unwrap();
+    let output = recovery_probe(probe);
     (
         output.status.success(),
         String::from_utf8(output.stderr).unwrap(),
     )
+}
+
+/// One probe test run alone in a child test process.
+fn recovery_probe(probe: &str) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", probe, "--nocapture"])
+        .output()
+        .unwrap()
 }
 
 #[test]
@@ -123,6 +135,10 @@ fn recovery_cli_and_event_contract_match_observed_completion() {
     for outcome in [
         RecoveryOutcome::NothingOwed,
         RecoveryOutcome::JournalFinished { base_seq: 7 },
+        RecoveryOutcome::Released {
+            landed_seq: Some(2),
+        },
+        RecoveryOutcome::Released { landed_seq: None },
     ] {
         assert_eq!(
             invoke_for_test(Ok(outcome.clone())),
@@ -169,7 +185,7 @@ fn recovery_cli_and_event_contract_match_observed_completion() {
             Some("gran recover: intent refused: IntentFreshInstanceRequired"),
             Some("Preserve this store; do not delete its overlay area. An earlier run prepared this writer's release and it is unconfirmed, so recovery cannot own the writer again. No in-place repair is available.")), "{stderr}");
     cases += 4;
-    assert_eq!(cases, 9);
+    assert_eq!(cases, 11);
 }
 
 #[test]
@@ -559,6 +575,83 @@ fn recovery_outcome_output_probe() {
     ] {
         assert_eq!(invoke_for_test(Err(error.to_owned())), ExitCode::FAILURE);
     }
+}
+
+/// Work without a journal prints one completion line on stderr; a
+/// genuine no-op prints none.
+#[test]
+fn recovery_released_prints_its_completion_line() {
+    // A probe that writes nothing itself: its stdout is the test harness's
+    // own, the same for every probe once the name and timing are removed.
+    let control = "recover::tests::recovery_silent_probe";
+    let control_stdout = recovery_probe(control).stdout;
+    for (probe, expected) in [
+        (
+            "recover::tests::recovery_released_after_publication_probe",
+            vec![
+                "Released: A recovery publication landed at seq 2 and recovery released the writer row. Start the writable mount with this store.",
+            ],
+        ),
+        (
+            "recover::tests::recovery_released_only_probe",
+            vec![
+                "Released: Recovery released the writer row; no publication landed in this run. Start the writable mount with this store.",
+            ],
+        ),
+        ("recover::tests::recovery_nothing_owed_probe", vec![]),
+    ] {
+        let output = recovery_probe(probe);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            (
+                output.status.success(),
+                stderr.lines().collect::<Vec<_>>(),
+                harness_stdout(probe, &output.stdout)
+            ),
+            (true, expected, harness_stdout(control, &control_stdout)),
+            "{probe}: {stderr}"
+        );
+    }
+}
+
+/// A probe child's stdout with its own test name and the timing removed.
+fn harness_stdout(probe: &str, stdout: &[u8]) -> String {
+    let stdout = String::from_utf8(stdout.to_vec())
+        .unwrap()
+        .replace(probe, "PROBE");
+    match stdout.find("finished in ") {
+        Some(at) => stdout[..at].to_owned(),
+        None => stdout,
+    }
+}
+
+#[test]
+fn recovery_silent_probe() {}
+
+#[test]
+fn recovery_released_after_publication_probe() {
+    assert_eq!(
+        invoke_capturing_stdout(Ok(RecoveryOutcome::Released {
+            landed_seq: Some(2)
+        })),
+        (ExitCode::SUCCESS, Vec::new())
+    );
+}
+
+#[test]
+fn recovery_released_only_probe() {
+    assert_eq!(
+        invoke_capturing_stdout(Ok(RecoveryOutcome::Released { landed_seq: None })),
+        (ExitCode::SUCCESS, Vec::new())
+    );
+}
+
+#[test]
+fn recovery_nothing_owed_probe() {
+    assert_eq!(
+        invoke_capturing_stdout(Ok(RecoveryOutcome::NothingOwed)),
+        (ExitCode::SUCCESS, Vec::new())
+    );
 }
 
 #[test]

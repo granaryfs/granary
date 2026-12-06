@@ -178,9 +178,20 @@ fn expired_unanswered_release_is_confirmed_by_exact_replay() {
     );
     let [sent] = release_sends(&stopped).try_into().unwrap();
     stopped.state.lock().unwrap().tick += 100_000;
-    recover_stopped(&stopped, crate::FaultControl::default()).unwrap();
+    let outcome =
+        super::recover_stopped_outcome(&stopped, crate::FaultControl::default(), None).unwrap();
     assert_eq!(classify(&stopped), crate::RecoveryRule::Nothing);
     assert_eq!(release_sends(&stopped), [sent.clone(), sent]);
+    // Completing a Release a previous run left unanswered is work done.
+    assert_eq!(
+        outcome,
+        crate::RecoveryOutcome::Released { landed_seq: None }
+    );
+    // Rerun with nothing left: a genuine no-op.
+    assert_eq!(
+        super::recover_stopped_outcome(&stopped, crate::FaultControl::default(), None).unwrap(),
+        crate::RecoveryOutcome::NothingOwed
+    );
 }
 
 #[test]

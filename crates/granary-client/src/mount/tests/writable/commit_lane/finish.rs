@@ -67,6 +67,15 @@ fn recover_stopped_with_ack(
     faults: crate::FaultControl,
     acknowledge_takeover: Option<[u8; 16]>,
 ) -> Result<(), crate::RecoveryCommandError> {
+    recover_stopped_outcome(stopped, faults, acknowledge_takeover).map(|_| ())
+}
+
+/// [`recover_stopped_with_ack`], keeping the command's outcome.
+pub(in crate::mount::tests::writable) fn recover_stopped_outcome(
+    stopped: &Stopped,
+    faults: crate::FaultControl,
+    acknowledge_takeover: Option<[u8; 16]>,
+) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
     let input = input(&stopped.tree, &stopped.paths);
     let (header, _) = captured_records(&stopped.paths, &input);
     let runtime = runtime();
@@ -101,7 +110,6 @@ fn recover_stopped_with_ack(
         &mut Entropy(130),
         granary_core::rng::SeededRng::new(2),
     )
-    .map(|_| ())
 }
 
 #[test]
