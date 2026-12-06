@@ -77,6 +77,9 @@ pub(super) enum Event {
     Suspend,
     Eof,
     Exit(u8),
+    /// No input, signal or redraw within one poll bound, reported only to a
+    /// caller that asked to be woken while it waits on other work.
+    Idle,
 }
 
 pub(super) struct Session<'a> {
@@ -299,7 +302,10 @@ impl<'a> Session<'a> {
         }
     }
 
-    pub(super) fn event(&mut self) -> io::Result<Event> {
+    /// The next event. With `yield_when_idle`, a poll round that decodes no
+    /// event returns [`Event::Idle`], so a view waiting on a background
+    /// result can check it at least once per poll bound.
+    pub(super) fn event(&mut self, yield_when_idle: bool) -> io::Result<Event> {
         loop {
             match Signals::take() {
                 Some(libc::SIGINT) => return Ok(Event::Exit(130)),
@@ -344,6 +350,11 @@ impl<'a> Session<'a> {
                 if self.entered {
                     return Ok(Event::Resize);
                 }
+            }
+            // Input that decoded to nothing yet (a paste still arriving)
+            // yields too, so a waiting caller is never starved by it.
+            if yield_when_idle && self.decoder.events.is_empty() {
+                return Ok(Event::Idle);
             }
         }
     }

@@ -10,7 +10,12 @@ use crate::admission::{process_credentials, set_id_refusal};
 use crate::terminal::{self, Color};
 
 mod details;
+mod status;
 mod tty;
+
+pub(super) use status::{
+    OPTIONS as STATUS_OPTIONS, parse as parse_status, requested as status_requested,
+};
 
 use details::{Details, Panel};
 use tty::{Event, Key, Size};
@@ -118,10 +123,24 @@ struct Palette {
     details: Details,
 }
 
-/// Open the palette on an interactive terminal. It runs no command and
-/// opens no log file. Without a terminal on both standard input and standard
-/// output, or under a set-ID run, it writes one line on stderr and exits 2.
-pub(super) fn invoke(color: Color) -> ExitCode {
+/// What the console opens on.
+pub(super) enum Start {
+    Palette,
+    Status(status::Target),
+}
+
+/// A start whose local inputs are ready.
+enum Opened {
+    Palette,
+    Status(status::Target, std::sync::Arc<granary_client::HttpStore>),
+}
+
+/// Open the console on an interactive terminal: the palette, or a server
+/// volume's status. It runs no command and opens no log file. Without a
+/// terminal on both standard input and standard output, under a set-ID run,
+/// or with a status endpoint or pin the transport refuses, it writes one line
+/// on stderr and exits 2.
+pub(super) fn invoke(color: Color, start: Start) -> ExitCode {
     let input = std::io::stdin();
     let mut output = std::io::stdout().lock();
     // A set-ID run is refused, with the reason, as the local commands refuse it.
@@ -129,11 +148,28 @@ pub(super) fn invoke(color: Color) -> ExitCode {
         terminal::write_line(format_args!("gran explore: {error}"));
         return ExitCode::from(2);
     }
+    // Build the transport first: it makes no connection, and a refused
+    // endpoint or pin set is a usage error whether or not a terminal exists.
+    let start = match start {
+        Start::Status(target) => match status::connect(&target) {
+            Ok(store) => Opened::Status(target, store),
+            Err(error) => {
+                terminal::write_line(format_args!("gran explore: {error}"));
+                return ExitCode::from(2);
+            }
+        },
+        Start::Palette => Opened::Palette,
+    };
     if !input.is_terminal() || !output.is_terminal() {
-        terminal::write_line(format_args!("{UNAVAILABLE}"));
+        match &start {
+            Opened::Palette => terminal::write_line(format_args!("{UNAVAILABLE}")),
+            Opened::Status(..) => terminal::write_line(format_args!(
+                "gran explore: --status requires an interactive terminal on stdin and stdout"
+            )),
+        }
         return ExitCode::from(2);
     }
-    // The palette draws by moving the cursor, which a dumb terminal cannot.
+    // The console draws by moving the cursor, which a dumb terminal cannot.
     if std::env::var_os("TERM").is_none_or(|term| term.is_empty() || term == "dumb") {
         terminal::write_line(format_args!(
             "gran explore: needs a terminal type that can move the cursor; TERM is unset, empty or dumb"
@@ -148,7 +184,10 @@ pub(super) fn invoke(color: Color) -> ExitCode {
         }
     };
     let appearance = Appearance::detect(color);
-    let result = drive(&mut session, appearance);
+    let result = match start {
+        Opened::Status(target, store) => status::drive(&mut session, appearance, &target, &store),
+        Opened::Palette => drive(&mut session, appearance),
+    };
     let restore = session.restore();
     match result.and_then(|code| restore.map(|()| code)) {
         Ok(code) => code,
@@ -166,7 +205,7 @@ fn drive(session: &mut tty::Session<'_>, appearance: Appearance) -> io::Result<E
         if !size.is_zero() {
             session.draw(&palette.frame(size, appearance))?;
         }
-        match session.event()? {
+        match session.event(false)? {
             Event::Resize => size = session.size()?,
             Event::Suspend => {
                 session.suspend()?;
@@ -180,7 +219,7 @@ fn drive(session: &mut tty::Session<'_>, appearance: Appearance) -> io::Result<E
                     return Ok(ExitCode::SUCCESS);
                 }
             }
-            Event::Key(_) => {}
+            Event::Key(_) | Event::Idle => {}
         }
     }
 }

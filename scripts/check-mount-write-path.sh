@@ -82,7 +82,7 @@ PRODUCTION = {
     "attach/control/transport.rs",
     "attach/metrics_export.rs",
     "command.rs", "command/completion.rs", "command/explore.rs",
-    "command/explore/details.rs", "command/explore/tty.rs",
+    "command/explore/details.rs", "command/explore/status.rs", "command/explore/tty.rs",
 "main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs"}
 # Overlay commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
@@ -113,7 +113,8 @@ TESTS = {
     "terminal/tests.rs", "publication/tests.rs", "publication_report/tests.rs", "recover/tests.rs",
     "overlay_discard/tests.rs", "overlay_discard/reconcile/tests.rs",
     "logging/tests.rs", "sink/tests/fixtures.rs", "tests/observability_scan.rs",
-    "command/explore/tests.rs", "command/explore/details/tests.rs", "command/explore/tty/tests.rs",
+    "command/explore/tests.rs", "command/explore/details/tests.rs", "command/explore/status/tests.rs",
+    "command/explore/tty/tests.rs",
 }
 # These are item identities, never spans. Their bodies belong to other verbs.
 OUTSIDE = {

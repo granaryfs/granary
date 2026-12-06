@@ -3116,7 +3116,11 @@ CLIENT_TARGET_PATHS_AUDITED="src/lib.rs"
 # carries `rcgen`, which is dev-only, so dev-dependencies are in scope
 # for both). `granary-client` heads it: the whole point of the split is
 # that the binary reaches the library's world through that one edge.
-CLI_DEPS_AUDITED="fuser granary-client granary-core granary-fuse granary-net granary-store granary-vfs libc object_store tokio tracing tracing-subscriber"
+# The six dev-only entries http-body-util, hyper, hyper-util, rcgen, rustls
+# and tokio-rustls serve the explore Status terminal test's pinned-TLS
+# fixture. Each is already in the client's audited set above, with the same
+# finding: none is a proc-macro crate.
+CLI_DEPS_AUDITED="fuser granary-client granary-core granary-fuse granary-net granary-store granary-vfs http-body-util hyper hyper-util libc object_store rcgen rustls tokio tokio-rustls tracing tracing-subscriber"
 CLI_TARGET_PATHS_AUDITED="src/main.rs"
 CLIENT_FUZZ_TARGET_PATHS_AUDITED="fuzz_targets/anchor_decode.rs fuzz_targets/authority_validate.rs"
 

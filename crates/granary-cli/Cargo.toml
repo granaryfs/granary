@@ -38,7 +38,7 @@ granary-store = { path = "../granary-store" }
 granary-vfs = { path = "../granary-vfs" }
 fuser = { workspace = true }
 libc = { workspace = true }
-tokio = { workspace = true, features = ["time", "sync", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "net", "io-util"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
@@ -51,6 +51,15 @@ tracing-subscriber = { workspace = true }
 # belongs in `[dev-dependencies]`.
 object_store = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "test-util"] }
+# The explore Status terminal test serves the authority status wire over
+# pinned TLS from an in-test certificate, as granary-client's HTTP harness
+# does. Every crate is already in Cargo.lock: zero new packages.
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
+http-body-util = { workspace = true }
 
 # Forwards granary-fuse's feature exactly as the incumbent did: this crate
 # owns `gran mount --breakage <name>`'s cfg'd parse arm, `breakage_banner`

@@ -83,6 +83,37 @@ fn attached_global_values_keep_completion_in_scope() {
     );
 }
 
+#[test]
+fn explore_completion_accepts_the_status_parsers_attached_values() {
+    for option in [
+        "--status=photos",
+        "--endpoint=https://example.test",
+        "--pin=sha256/example",
+    ] {
+        assert_eq!(
+            stdout(run(&[
+                "completion",
+                "--candidates",
+                "--end",
+                "explore",
+                option
+            ])),
+            "--endpoint\n",
+            "{option}"
+        );
+    }
+    assert!(
+        stdout(run(&[
+            "completion",
+            "--candidates",
+            "--end",
+            "explore",
+            "--list=x"
+        ]))
+        .is_empty()
+    );
+}
+
 /// A reader that went away is best effort: help and version exit 0 with
 /// nothing on stderr, as overlay help always did.
 #[test]
