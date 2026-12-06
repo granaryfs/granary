@@ -176,7 +176,63 @@ fn parse_requires_an_explicit_volume_endpoint_and_pin() {
     assert!(!requested(&args(&["--root-key=x"])));
     assert!(!requested(&args(&["--statusx", "v"])));
     assert!(requested(&args(&["--pin", "x", "--status=v"])));
+    assert!(requested(&args(&["--endpoint="])));
+    assert!(!requested(&args(&["--=x"])));
     assert!(!requested(&args(&["--list", "status"])));
+}
+
+/// Attached values, split by the helper gran's global options use: an
+/// empty one, an unknown option and non-UTF-8 bytes; and `--=value`, which
+/// names no option and so is not split.
+#[test]
+fn attached_values_are_split_like_global_options() {
+    // An empty attached value is the same refusal as a separate one.
+    let error = parse(&args(&["--status", "v", "--endpoint="]))
+        .map_or_else(|error| error, |_| panic!("--endpoint="));
+    let separate = parse(&args(&["--status", "v", "--endpoint", ""]))
+        .map_or_else(|error| error, |_| panic!("--endpoint ''"));
+    assert_eq!(error, separate);
+    assert_eq!(error, "--endpoint needs a non-empty URL");
+
+    // `--=x` and `--=` name no option: refused as `--`, without the value.
+    for operand in ["--=x", "--="] {
+        let error = parse(&args(&["--status", "v", operand]))
+            .map_or_else(|error| error, |_| panic!("{operand}"));
+        assert_eq!(error, "unknown option -- with --status");
+    }
+
+    // An option written without a value and with nothing after it.
+    let error = parse(&args(&["--status", "v", "--endpoint"]))
+        .map_or_else(|error| error, |_| panic!("--endpoint"));
+    assert_eq!(error, "--endpoint needs a value");
+
+    // An attached unknown option is refused under its name alone.
+    let error = parse(&args(&["--status", "v", "--statusx=v"]))
+        .map_or_else(|error| error, |_| panic!("--statusx=v"));
+    assert_eq!(error, "unknown option --statusx with --status");
+
+    // A non-UTF-8 operand is refused whole; a non-UTF-8 attached value of a
+    // known option is refused under that option's name.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8 = OsString::from_vec(vec![0xff]);
+        let error = parse(&[OsString::from("--status"), OsString::from("v"), non_utf8])
+            .map_or_else(|error| error, |_| panic!("non-UTF-8 operand"));
+        assert_eq!(error, "arguments must be valid UTF-8");
+
+        let attached = OsString::from_vec(b"--endpoint=\xff".to_vec());
+        let error = parse(&[OsString::from("--status"), OsString::from("v"), attached])
+            .map_or_else(|error| error, |_| panic!("non-UTF-8 attached value"));
+        assert_eq!(error, "--endpoint: value is not valid UTF-8");
+
+        // An unknown option is refused by name before its value is read.
+        let unknown = OsString::from_vec(b"--unknown=\xff".to_vec());
+        let error = parse(&[OsString::from("--status"), OsString::from("v"), unknown])
+            .map_or_else(|error| error, |_| panic!("non-UTF-8 unknown option value"));
+        assert_eq!(error, "unknown option --unknown with --status");
+    }
 }
 
 #[test]

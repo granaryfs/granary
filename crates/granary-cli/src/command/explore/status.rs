@@ -24,7 +24,7 @@ use granary_core::root::VolumeName;
 use granary_core::sheaf::Timestamp;
 use granary_net::pin::SpkiPin;
 
-use crate::publication_report::hex;
+use crate::{logging::split_attached_long_option, publication_report::hex};
 
 use super::{Appearance, Event, Key, Size, line, terminal_char, tty};
 
@@ -52,13 +52,9 @@ impl std::fmt::Debug for Target {
 /// reported by name rather than as an unknown explore invocation.
 pub(in crate::command) fn requested(operands: &[OsString]) -> bool {
     operands.iter().any(|operand| {
-        let bytes = operand.as_encoded_bytes();
-        OPTIONS.iter().any(|option| {
-            bytes == option.as_bytes()
-                || bytes
-                    .strip_prefix(option.as_bytes())
-                    .is_some_and(|rest| rest.starts_with(b"="))
-        })
+        let name = split_attached_long_option(operand)
+            .map_or_else(|| operand.to_str().unwrap_or_default(), |(name, _)| name);
+        OPTIONS.contains(&name)
     })
 }
 
@@ -74,12 +70,15 @@ pub(in crate::command) fn parse(operands: &[OsString]) -> Result<Target, String>
     let mut pins = Vec::new();
     let mut it = operands.iter();
     while let Some(operand) = it.next() {
-        let text = operand
-            .to_str()
-            .ok_or_else(|| "arguments must be valid UTF-8".to_owned())?;
-        let (name, attached) = match text.split_once('=') {
-            Some((name, value)) if name.starts_with("--") => (name, Some(value)),
-            _ => (text, None),
+        let (name, attached) = if let Some((name, value)) = split_attached_long_option(operand) {
+            (name, Some(value))
+        } else {
+            let text = operand
+                .to_str()
+                .ok_or_else(|| "arguments must be valid UTF-8".to_owned())?;
+            // `--=value` names no option, so the helper does not split it:
+            // it is refused as `--`, without its value, as before.
+            (if text.starts_with("--=") { "--" } else { text }, None)
         };
         if !OPTIONS.contains(&name) {
             return Err(if name.starts_with('-') {
@@ -89,7 +88,9 @@ pub(in crate::command) fn parse(operands: &[OsString]) -> Result<Target, String>
             });
         }
         let value = match attached {
-            Some(value) => value,
+            Some(value) => value
+                .to_str()
+                .ok_or_else(|| format!("{name}: value is not valid UTF-8"))?,
             None => it
                 .next()
                 .map(|value| {
