@@ -192,3 +192,82 @@ fn palette_with_one_side_redirected_exits_2_and_creates_no_log_file() {
 fn thresh_and_verify_on_a_terminal_match_redirected_runs() {
     terminal_case("other-commands");
 }
+
+#[test]
+fn explore_verify_needs_one_path_and_a_terminal() {
+    for args in [
+        &["explore", "--verify"][..],
+        &["explore", "--verify", ""],
+        &["explore", "--verify", "one", "two"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "gran explore: --verify takes one non-empty store or cache path; run 'gran explore --help' for usage.\n",
+        );
+    }
+    // Outside a terminal, before the path is even looked at.
+    let output = run(&["explore", "--verify", "private-operand"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "gran explore: --verify needs an interactive terminal on stdin and stdout; use 'gran verify -- PATH' for scripts\n",
+    );
+}
+
+#[test]
+fn verify_from_the_palette_browses_checks_and_returns_to_the_same_selection() {
+    let output = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            include_str!("fixtures/verify_picker_pty.py"),
+            env!("CARGO_BIN_EXE_gran"),
+        ])
+        .output()
+        .unwrap_or_else(|error| panic!("launch the verify terminal test: {error}"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// One case of `fixtures/explore_verify_pty.py`, which raises on a failed
+/// check.
+fn verify_case(case: &str) {
+    let output = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            include_str!("fixtures/explore_verify_pty.py"),
+            env!("CARGO_BIN_EXE_gran"),
+            case,
+        ])
+        .output()
+        .unwrap_or_else(|error| panic!("launch verify case {case}: {error}"));
+    assert!(
+        output.status.success(),
+        "{case}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn explore_verify_on_a_terminal_refuses_a_missing_path_before_drawing() {
+    verify_case("missing");
+}
+
+#[test]
+fn explore_verify_shows_a_corrupt_object_as_a_finding() {
+    verify_case("corrupt");
+}
+
+#[test]
+fn explore_verify_refuses_both_markers_and_neither_as_gran_verify_does() {
+    verify_case("both-markers");
+    verify_case("neither");
+}

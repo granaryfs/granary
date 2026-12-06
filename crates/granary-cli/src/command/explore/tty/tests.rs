@@ -62,7 +62,7 @@ fn bracketed_paste_produces_edit_text_instead_of_actions() {
         decoder.feed(byte, start);
     }
     assert!(
-        matches!(decoder.events.pop_front(), Some(Event::Key(Key::Paste(search))) if search == "/quit ?")
+        matches!(decoder.events.pop_front(), Some(Event::Key(Key::Paste { search, .. })) if search == "/quit ?")
     );
     assert!(decoder.events.is_empty());
 }
@@ -99,7 +99,7 @@ fn ctrl_c_quits_inside_a_paste_and_a_stalled_paste_is_dropped() {
         decoder.feed(byte, Duration::from_secs(2));
     }
     assert!(
-        matches!(decoder.events.pop_front(), Some(Event::Key(Key::Paste(search))) if search == "abc")
+        matches!(decoder.events.pop_front(), Some(Event::Key(Key::Paste { search, .. })) if search == "abc")
     );
     assert!(decoder.events.is_empty());
 }
@@ -120,7 +120,7 @@ fn typed_unicode_is_a_character_and_a_paste_keeps_its_ascii_text() {
     ));
     assert!(matches!(
         decoder.events.pop_front(),
-        Some(Event::Key(Key::Paste(search))) if search == "cache /dir"
+        Some(Event::Key(Key::Paste { search, .. })) if search == "cache /dir"
     ));
     assert!(decoder.events.is_empty());
 }

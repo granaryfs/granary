@@ -254,12 +254,13 @@ const COMMANDS: &[Command] = &[
     Command::new(
         "explore",
         EXPLORE_HELP,
-        "Browse commands, or read a server volume's status",
+        "Browse commands, read volume status, or verify a local root",
         &[
             ("--list", Switch),
             ("--status", Word),
             ("--endpoint", Word),
             ("--pin", Word),
+            ("--verify", Path),
         ],
         &[Word],
     ),
@@ -354,8 +355,8 @@ pub(super) fn request(args: &[OsString]) -> Option<Request<'_>> {
 }
 
 /// `gran explore`'s operands, after the options before the command: the
-/// palette, a server volume's status with `--status`, or the catalog with
-/// `--list`. Help is an information request,
+/// palette, a server volume's status with `--status`, the verify view of a
+/// local root with `--verify`, or the catalog with `--list`. Help is an information request,
 /// answered before this.
 pub(super) fn explore(operands: &[OsString], color: Color) -> ExitCode {
     match operands {
@@ -366,6 +367,14 @@ pub(super) fn explore(operands: &[OsString], color: Color) -> ExitCode {
                 super::usage(format_args!("gran explore: {error}"), "gran explore --help")
             }
         },
+        [verify, path] if verify == "--verify" && !path.is_empty() => explore::invoke(
+            color,
+            explore::Start::Verify(std::path::PathBuf::from(path)),
+        ),
+        [verify, ..] if verify == "--verify" => super::usage(
+            format_args!("gran explore: --verify takes one non-empty store or cache path"),
+            "gran explore --help",
+        ),
         [list] if list == "--list" => write_information(|_| render_catalog(COMMANDS, "")),
         [list, prefix] if list == "--list" => match prefix.to_str() {
             // A command name never starts with '-': an option here (say
@@ -609,7 +618,7 @@ pub(super) const CAT_HELP: &str = "\x20      gran cat <volume> <path> --endpoint
      \x20        it reports the transport failure instead.";
 
 /// `gran explore`'s help.
-const EXPLORE_HELP: &str = "\x20      gran explore\n\
+const EXPLORE_HELP: &str = "\x20      gran explore [--verify <store-or-cache-root>]\n\
      \x20      gran explore --status <volume> --endpoint <url> --pin sha256/...\n\
      \x20      gran explore --list [<prefix>]\n\
      \x20        Opens a read-only palette of gran's commands on an interactive\n\
@@ -617,6 +626,12 @@ const EXPLORE_HELP: &str = "\x20      gran explore\n\
      \x20        ? for keys. It runs no command and writes no file. It must run in\n\
      \x20        the foreground, with standard input and output on the terminal\n\
      \x20        and TERM set and not dumb; otherwise it exits 2.\n\
+     \x20        Choosing verify in the palette browses folders, says whether\n\
+     \x20        the one selected is a store or a cache, and runs the read-only\n\
+     \x20        integrity check of gran verify on it with V.\n\
+     \x20        --verify opens that check for <store-or-cache-root> directly.\n\
+     \x20        The console checks the directory it opened, never a\n\
+     \x20        replacement at the same path.\n\
      \x20        --list prints the commands whose names start with <prefix>, or\n\
      \x20        every command, one per line with its summary.\n\
      \x20        --status opens a read-only view of a server volume's status, read\n\

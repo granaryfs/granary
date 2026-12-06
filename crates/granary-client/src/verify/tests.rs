@@ -1832,6 +1832,83 @@ fn an_absent_snapshot_beside_a_present_journal_is_untrusted_not_empty() {
 
 // ------------------------------------------------- the anchored root
 
+#[test]
+fn children_and_child_open_follow_the_held_folder_after_rename() {
+    let scratch = ScratchDir::new();
+    let original = scratch.0.join("original");
+    let moved = scratch.0.join("moved");
+    fs::create_dir_all(original.join("sub")).unwrap_or_else(|e| panic!("{e}"));
+    fs::write(original.join("file"), b"123").unwrap_or_else(|e| panic!("{e}"));
+    std::os::unix::fs::symlink("sub", original.join("link")).unwrap_or_else(|e| panic!("{e}"));
+    let root = VerifyRoot::open(&original).unwrap_or_else(|e| panic!("{e}"));
+    fs::rename(&original, &moved).unwrap_or_else(|e| panic!("{e}"));
+    fs::create_dir_all(original.join("replacement")).unwrap_or_else(|e| panic!("{e}"));
+
+    for _ in 0..2 {
+        let children = root.children(3).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!children.capped);
+        let mut entries: BTreeMap<_, _> = children
+            .entries
+            .into_iter()
+            .map(|entry| (entry.name, entry.metadata.unwrap_or_else(|e| panic!("{e}"))))
+            .collect();
+        assert_eq!(
+            entries.remove(OsStr::new("sub")),
+            Some(VerifyChildMetadata::Directory {
+                identity: root
+                    .open_child(OsStr::new("sub"))
+                    .unwrap_or_else(|e| panic!("{e}"))
+                    .identity()
+                    .unwrap_or_else(|e| panic!("{e}"))
+            })
+        );
+        assert_eq!(
+            entries.remove(OsStr::new("file")),
+            Some(VerifyChildMetadata::Regular { size: 3 })
+        );
+        assert_eq!(
+            entries.remove(OsStr::new("link")),
+            Some(VerifyChildMetadata::Symlink)
+        );
+        assert!(entries.is_empty());
+    }
+
+    let limited = root.children(1).unwrap_or_else(|e| panic!("{e}"));
+    assert!(limited.capped);
+    assert_eq!(limited.entries.len(), 1);
+    let empty = root.children(0).unwrap_or_else(|e| panic!("{e}"));
+    assert!(empty.capped);
+    assert!(empty.entries.is_empty());
+    assert!(root.open_child(OsStr::new("link")).is_err());
+    for invalid in ["", ".", "..", "a/b", "/"] {
+        assert_eq!(
+            root.open_child(OsStr::new(invalid)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "{invalid:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn children_keep_native_non_utf8_names() {
+    let scratch = ScratchDir::new();
+    let name = OsStr::from_bytes(b"raw-\xff");
+    fs::create_dir(scratch.0.join(name)).unwrap_or_else(|e| panic!("{e}"));
+    let root = VerifyRoot::open(&scratch.0).unwrap_or_else(|e| panic!("{e}"));
+    let children = root.children(1).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!children.capped);
+    assert_eq!(
+        children
+            .entries
+            .first()
+            .unwrap_or_else(|| panic!("no entry"))
+            .name,
+        name
+    );
+    assert!(root.open_child(name).is_ok());
+}
+
 fn run_root_capture(root: &VerifyRoot) -> (u8, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();

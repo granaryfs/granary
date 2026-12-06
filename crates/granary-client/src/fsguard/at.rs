@@ -25,7 +25,7 @@ use std::path::Path;
 
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat};
-use nix::sys::stat::{Mode, fstatat};
+use nix::sys::stat::{FileStat, Mode, fstatat};
 
 mod stream;
 
@@ -186,13 +186,22 @@ pub(crate) fn regular_read(parent: &File, name: &OsStr, display: &Path) -> io::R
 /// # Errors
 /// Whatever `fstatat` reports, `NotFound` included.
 pub(crate) fn kind(parent: &File, name: &OsStr) -> io::Result<EntryKind> {
-    let stat = retrying(|| fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW))?;
-    Ok(match stat.st_mode & libc::S_IFMT {
+    Ok(stat_kind(&stat(parent, name)?))
+}
+
+fn stat(parent: &File, name: &OsStr) -> io::Result<FileStat> {
+    Ok(retrying(|| {
+        fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+    })?)
+}
+
+pub(crate) fn stat_kind(stat: &FileStat) -> EntryKind {
+    match stat.st_mode & libc::S_IFMT {
         libc::S_IFDIR => EntryKind::Directory,
         libc::S_IFREG => EntryKind::Regular,
         libc::S_IFLNK => EntryKind::Symlink,
         _ => EntryKind::Other,
-    })
+    }
 }
 
 /// Whether `name` directly under `parent` is a symlink, without following
@@ -242,6 +251,36 @@ pub(crate) fn list(directory: &File) -> io::Result<Vec<io::Result<Listed>>> {
         }
     }
     Ok(listed)
+}
+
+type Statted = (OsString, io::Result<FileStat>);
+
+/// Stat up to `limit` entries from the readable descriptor, excluding
+/// `.` and `..`. An extra name marks the list as capped without statting it.
+/// As with [`list`], the stream shares this descriptor's offset.
+///
+/// # Errors
+/// The stream failed to open or read. Each entry keeps its own stat error.
+pub(crate) fn list_bounded(directory: &File, limit: usize) -> io::Result<(Vec<Statted>, bool)> {
+    let names = stream::open(directory)?.map(|entry| entry.map(|entry| entry.name));
+    stat_bounded(directory, names, limit)
+}
+
+fn stat_bounded(
+    directory: &File,
+    names: impl IntoIterator<Item = io::Result<OsString>>,
+    limit: usize,
+) -> io::Result<(Vec<Statted>, bool)> {
+    let mut listed = Vec::new();
+    for name in through_first_error(names) {
+        let name = name?;
+        if listed.len() == limit {
+            return Ok((listed, true));
+        }
+        let stat = stat(directory, &name);
+        listed.push((name, stat));
+    }
+    Ok((listed, false))
 }
 
 /// Yield `entries` up to and including the first `Err`, then stop
