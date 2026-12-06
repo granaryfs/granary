@@ -371,7 +371,9 @@ fn status_outside_a_terminal_and_bad_arguments_are_usage_errors() {
             "gran explore: unknown option --root-key with --status",
         ),
         // The transport is built before the terminal check and makes no
-        // connection, so a refused endpoint is a usage error here too.
+        // connection, so a refused endpoint is a usage error here too. Its
+        // whole line, with the usage pointer, is asserted by
+        // `status_refuses_a_refused_endpoint_or_pin_set_as_a_usage_error`.
         (
             vec![
                 "--status",
@@ -381,7 +383,7 @@ fn status_outside_a_terminal_and_bad_arguments_are_usage_errors() {
                 "--pin",
                 &pin,
             ],
-            "gran explore: ",
+            "gran explore: base url: must be an absolute https:// URL",
         ),
     ] {
         let output = run(&args);
@@ -403,4 +405,46 @@ fn status_outside_a_terminal_and_bad_arguments_are_usage_errors() {
         String::from_utf8_lossy(&help.stdout)
             .contains("gran explore --status <volume> --endpoint <url> --pin sha256/...")
     );
+}
+
+#[test]
+fn status_refuses_a_refused_endpoint_or_pin_set_as_a_usage_error() {
+    // The transport is built before the terminal check and makes no
+    // connection, so neither refusal needs a terminal, and both end in the
+    // pointer to --help that explore's argument parsing errors carry.
+    let pin = format!("sha256/{}", granary_net::b64::encode_pin(&[7; 32]));
+    let all_zero = format!("sha256/{}", granary_net::b64::encode_pin(&[0; 32]));
+    for (endpoint, pin, expected) in [
+        (
+            "http://127.0.0.1:9",
+            pin.as_str(),
+            "gran explore: base url: must be an absolute https:// URL; run 'gran explore --help' for usage.\n",
+        ),
+        (
+            "https://127.0.0.1:9",
+            all_zero.as_str(),
+            "gran explore: tls pin set: pin set contains the all-zero digest; run 'gran explore --help' for usage.\n",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+            .args([
+                "explore",
+                "--status",
+                "photos",
+                "--endpoint",
+                endpoint,
+                "--pin",
+                pin,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| panic!("gran explore --status: {error}"));
+        assert_eq!(output.status.code(), Some(2), "{endpoint}: {output:?}");
+        assert!(output.stdout.is_empty(), "{endpoint}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            expected,
+            "{endpoint}"
+        );
+    }
 }

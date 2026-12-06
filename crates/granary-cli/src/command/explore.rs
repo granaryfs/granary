@@ -159,13 +159,14 @@ pub(super) fn invoke(color: Color, start: Start) -> ExitCode {
         return ExitCode::from(2);
     }
     // Build the transport first: it makes no connection, and a refused
-    // endpoint or pin set is a usage error whether or not a terminal exists.
+    // endpoint or pin set is a usage error whether or not a terminal exists,
+    // reported with the pointer to --help that explore's argument
+    // parsing errors carry.
     let start = match start {
         Start::Status(target) => match status::connect(&target) {
             Ok(store) => Opened::Status(target, store),
             Err(error) => {
-                terminal::write_line(format_args!("gran explore: {error}"));
-                return ExitCode::from(2);
+                return crate::usage(format_args!("gran explore: {error}"), "gran explore --help");
             }
         },
         Start::Palette => Opened::Palette,
