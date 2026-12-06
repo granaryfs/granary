@@ -271,9 +271,8 @@ fn help_skips_log_initialization_and_leaves_usage_failures_on_stderr() {
 #[test]
 fn invalid_arguments_point_to_relevant_help_without_dumping_usage() {
     for (args, diagnostic, help) in [
-        (&[][..], "gran: a command is required", "gran --help"),
         (
-            &["--color", "never"],
+            &["--log-format", "json"][..],
             "gran: a command is required",
             "gran --help",
         ),
@@ -344,7 +343,142 @@ fn mount_helper_usage_diagnostics_name_the_helper_once() {
         assert!(output.stdout.is_empty(), "{output:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            format!("mount.gran: {diagnostic}; run 'gran mount --help' for usage.\n")
+            format!("mount.gran: {diagnostic}; usage: mount.gran <device> <dir> [-o options]\n")
+        );
+    }
+}
+
+/// Bare `gran`, alone or with only `--quiet`, `-q` or `--color`, prints a
+/// short orientation on stderr and exits 2; a logging option without a
+/// command is still the one-line usage error.
+#[test]
+fn bare_gran_prints_a_short_orientation() {
+    for args in [
+        &[][..],
+        &["--quiet"],
+        &["-q"],
+        &["--color", "always"],
+        &["--color=never"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Granary distributes versioned filesystem trees.\n\
+             Usage: gran [options] <command>\n\
+             Run 'gran --help' for commands and options.\n",
+            "{args:?}"
+        );
+    }
+}
+
+/// `-q` is `--quiet`. Each global option is given at most once, and a
+/// value-taking global option does not take another global option as its
+/// separate value: it is refused as missing, so `--quiet` is never a log
+/// file's name and is never silently dropped.
+#[test]
+fn global_options_are_given_once_and_never_swallow_each_other() {
+    assert_eq!(stdout(run(&["-q", "--version"])), "gran 0.0.1\n");
+    for (args, diagnostic) in [
+        (
+            &["--quiet", "--quiet", "--version"][..],
+            "--quiet: given more than once",
+        ),
+        (
+            &["-q", "--quiet", "--version"],
+            "--quiet: given more than once",
+        ),
+        (
+            &["--color", "never", "--color=always", "--version"],
+            "--color: given more than once",
+        ),
+        (
+            &["--log-file", "--quiet", "--version"],
+            "--log-file: needs a value",
+        ),
+        (
+            &["--log-file", "-q", "--version"],
+            "--log-file: needs a value",
+        ),
+        (
+            &["--log-format", "--color=never", "--version"],
+            "--log-format: needs a value",
+        ),
+        (
+            &["--log-filter", "--log-paths=full", "--version"],
+            "--log-filter: needs a value",
+        ),
+        (
+            &["--color", "--quiet", "--version"],
+            "--color: needs a value",
+        ),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("gran: {diagnostic}; run 'gran --help' for usage.\n"),
+            "{args:?}"
+        );
+    }
+}
+
+/// `gran cat` takes its value options attached too (`--seq=7`); an unknown
+/// attached option is named without its value.
+#[test]
+fn cat_takes_attached_option_values() {
+    for (args, diagnostic) in [
+        (
+            &["cat", "--seq=0", "v", "p"][..],
+            "gran cat: --seq: seq 0 is never a head",
+        ),
+        (
+            &["cat", "v", "p", "--seq="],
+            "gran cat: --seq: \"\" is not a decimal seq",
+        ),
+        (
+            &["cat", "--endpoint=https://example.invalid", "v", "p"],
+            "gran cat: --pin sha256/... is required",
+        ),
+        (
+            &["cat", "--bogus=private-value", "v", "p"],
+            "gran cat: unknown flag --bogus;",
+        ),
+        (
+            &["cat", "--=private-value", "v", "p"],
+            "gran cat: unknown flag --;",
+        ),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with(diagnostic), "{args:?}: {stderr:?}");
+        assert!(!stderr.contains("private-value"), "{args:?}: {stderr:?}");
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr:?}");
+    }
+}
+
+/// `gran overlay reconcile` names a discard-only switch as unknown before
+/// it checks its own required options (Sol r10: `--plan` was reported as
+/// five missing options).
+#[test]
+fn reconcile_names_a_discard_switch_before_missing_options() {
+    for switch in [
+        "--plan",
+        "--acknowledge-unsynced-loss",
+        "--acknowledge-may-land",
+    ] {
+        let output = run(&["overlay", "reconcile", switch]);
+        assert_eq!(output.status.code(), Some(2), "{switch}");
+        assert!(output.stdout.is_empty(), "{switch}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "gran overlay reconcile: unknown option {switch}; run 'gran overlay reconcile --help' for usage.\n"
+            ),
         );
     }
 }
@@ -385,6 +519,28 @@ fn completion_scripts_and_queries_use_the_command_tree() {
             "--log-format=text\n--log-format=json\n",
         ),
         ("--log-file=REA", &[][..], ":files:--log-file=\n"),
+        // `-q` is a switch like `--quiet`; `cat`'s options complete attached
+        // too, and an attached value does not stop later options.
+        ("ve", &["-q"][..], "version\nverify\n"),
+        ("--seq=", &["cat"][..], ""),
+        // A global option is never another's separate value: here
+        // `--log-format=json` is read as the logging option it is, so
+        // overlay is not offered.
+        ("ov", &["--color", "--log-format=json"][..], ""),
+        // After `--`, thresh, harvest and verify complete operands, even a
+        // dash-prefixed one, and only as many as they take.
+        ("", &["verify", "--"][..], ":files\n"),
+        ("-", &["thresh", "--"][..], ":files\n"),
+        ("", &["thresh", "--", "a"][..], ""),
+        // After a first operand, thresh and harvest read `--` as a path.
+        ("", &["harvest", "src", "--"][..], ""),
+        ("--cache-dir=x", &["cat"][..], ":files:--cache-dir=\n"),
+        ("--pi", &["cat", "--seq=3"][..], "--pin\n"),
+        // A separate file value spelled like an option is not completed as
+        // a file name (`./-x` is the spelling every parser accepts).
+        ("-", &["--log-file"][..], ""),
+        ("--da", &["overlay", "discard", "--store-dir"][..], ""),
+        ("", &["overlay", "discard", "--store-dir"][..], ":files\n"),
         ("--quiet=", &[][..], ""),
         // Overlay refuses logging options, so it is not offered after one.
         ("ov", &[][..], "overlay\n"),
@@ -652,11 +808,143 @@ fn bash_completion_handles_escaped_values_under_nounset() {
     );
 }
 
+/// The shell's own syntax around the words: a backslash-newline line
+/// continuation, and redirections, which are never arguments.
+#[test]
+fn bash_completion_reads_continuations_and_skips_redirections() {
+    drive_bash_rows(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        "",
+        &[
+            // Sol r10: a backslash and a newline are a line continuation,
+            // inside double quotes and out: bash removes both, so the value
+            // is `ne` and completes.
+            BashRow::new(
+                "gran --color=\"n\\\ne",
+                "n\\\ne",
+                &["gran", "--color=\"n\\\ne"],
+                &["gran", "--color", "=", "\"n\\\ne"],
+                "never\n",
+            ),
+            BashRow::new(
+                "gran --color=n\\\ne",
+                "n\\\ne",
+                &["gran", "--color=n\\\ne"],
+                &["gran", "--color", "=", "n\\\ne"],
+                "never\n",
+            ),
+            // Sol r10: a redirection is the shell's, never an argument, with
+            // its target attached or separate.
+            BashRow::new(
+                "gran 2>/dev/null --color=ne",
+                "ne",
+                &["gran", "2>/dev/null", "--color=ne"],
+                &["gran", "2", ">", "/dev/null", "--color", "=", "ne"],
+                "never\n",
+            ),
+            BashRow::new(
+                "gran > out --color=ne",
+                "ne",
+                &["gran", ">", "out", "--color=ne"],
+                &["gran", ">", "out", "--color", "=", "ne"],
+                "never\n",
+            ),
+            // A process substitution is an argument, with an fd prefix too:
+            // here the value of --log-config, so commands are offered.
+            BashRow::new(
+                "gran --log-config 2>(true) ver",
+                "ver",
+                &["gran", "--log-config", "2>(true)", "ver"],
+                &["gran", "--log-config", "2", ">", "(", "true)", "ver"],
+                "version\nverify\n",
+            ),
+            BashRow::new(
+                "gran --log-config <(true) ver",
+                "ver",
+                &["gran", "--log-config", "<(true)", "ver"],
+                &["gran", "--log-config", "<", "(", "true)", "ver"],
+                "version\nverify\n",
+            ),
+        ],
+    );
+}
+
+/// A redirection or its target under the cursor gets no reply and keeps
+/// bash's file name fallback: `compopt` (stubbed here to print its call) is
+/// not run, where a control line on Bash 4 and later runs it.
+#[test]
+fn bash_completion_leaves_a_redirection_target_to_bash() {
+    let stub = "compopt() { printf 'compopt %s\\n' \"$*\"; }\n";
+    let control = BashRow::new(
+        "gran --color=ne",
+        "ne",
+        &["gran", "--color=ne"],
+        &["gran", "--color", "=", "ne"],
+        "",
+    );
+    let redirections = [
+        BashRow::new(
+            "gran 2>/dev/nu",
+            "/dev/nu",
+            &["gran", "2>/dev/nu"],
+            &["gran", "2", ">", "/dev/nu"],
+            "",
+        ),
+        BashRow::new(
+            "gran > ver",
+            "ver",
+            &["gran", ">", "ver"],
+            &["gran", ">", "ver"],
+            "",
+        ),
+    ];
+    for bash in bash_shells() {
+        let modern = Command::new(&bash)
+            .args(["-c", "[ \"${BASH_VERSINFO[0]}\" -ge 4 ]"])
+            .status()
+            .is_ok_and(|status| status.success());
+        let control_output = drive_bash_row(&bash, stub, &control, control.whole);
+        assert_eq!(
+            control_output.contains("compopt +o default"),
+            modern,
+            "{}: {control_output:?}",
+            bash.display()
+        );
+        for row in &redirections {
+            for words in [row.whole, row.split] {
+                assert_eq!(
+                    drive_bash_row(&bash, stub, row, words),
+                    "",
+                    "{}: {}",
+                    bash.display(),
+                    row.line
+                );
+            }
+        }
+    }
+}
+
 /// Drive each row through `_gran_complete` in both `COMP_WORDS` shapes with
 /// every Bash found here, from `dir`, after `prelude`.
 fn drive_bash_rows(dir: &std::path::Path, prelude: &str, rows: &[BashRow]) {
-    // The usual locations, then every `bash` on PATH; each runnable one is
-    // driven once. Finding none is a failure, never a vacuous pass.
+    for bash in bash_shells() {
+        for row in rows {
+            for words in [row.whole, row.split] {
+                assert_eq!(
+                    drive_bash_row_in(dir, &bash, prelude, row, words),
+                    row.expected,
+                    "{}: {} as {words:?}",
+                    bash.display(),
+                    row.line
+                );
+            }
+        }
+    }
+}
+
+/// Every runnable bash: the usual locations, then every `bash` on PATH,
+/// each once. Finding none is a failure, never a vacuous pass.
+fn bash_shells() -> Vec<std::path::PathBuf> {
     let mut candidates: Vec<std::path::PathBuf> = [
         "/bin/bash",
         "/usr/bin/bash",
@@ -684,6 +972,29 @@ fn drive_bash_rows(dir: &std::path::Path, prelude: &str, rows: &[BashRow]) {
         !shells.is_empty(),
         "no runnable bash in the usual locations or on PATH: the bash completion rows cannot run"
     );
+    shells
+}
+
+/// `drive_bash_row_in` from the crate directory.
+fn drive_bash_row(bash: &std::path::Path, prelude: &str, row: &BashRow, words: &[&str]) -> String {
+    drive_bash_row_in(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        bash,
+        prelude,
+        row,
+        words,
+    )
+}
+
+/// One row through `_gran_complete` with `words` as `COMP_WORDS`, from
+/// `dir`, after `prelude`: what it prints (its replies, one per line).
+fn drive_bash_row_in(
+    dir: &std::path::Path,
+    bash: &std::path::Path,
+    prelude: &str,
+    row: &BashRow,
+    words: &[&str],
+) -> String {
     let gran_dir = std::path::Path::new(env!("CARGO_BIN_EXE_gran"))
         .parent()
         .unwrap_or_else(|| panic!("gran has a directory"))
@@ -696,39 +1007,29 @@ COMP_WORDS=("$@"); COMP_CWORD=$(( ${{#COMP_WORDS[@]}} - 1 ))
 _gran_complete gran "$text" "${{COMP_WORDS[COMP_CWORD-1]}}"
 for reply in ${{COMPREPLY[@]+"${{COMPREPLY[@]}}"}}; do printf '%s\n' "$reply"; done"#
     );
-    for bash in &shells {
-        for BashRow {
-            line,
-            text,
-            whole,
-            split,
-            expected,
-        } in rows
-        {
-            for words in [whole, split] {
-                let output = Command::new(bash)
-                    .current_dir(dir)
-                    .env(
-                        "PATH",
-                        format!(
-                            "{}:{}",
-                            gran_dir.display(),
-                            std::env::var("PATH").unwrap_or_default()
-                        ),
-                    )
-                    .args(["-c", &driver, "drive", line, text])
-                    .args(*words)
-                    .output()
-                    .unwrap_or_else(|error| panic!("run {}: {error}", bash.display()));
-                assert_eq!(
-                    String::from_utf8_lossy(&output.stdout),
-                    *expected,
-                    "{}: {line} as {words:?}: {output:?}",
-                    bash.display()
-                );
-            }
-        }
-    }
+    let output = Command::new(bash)
+        .current_dir(dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                gran_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args(["-c", &driver, "drive", row.line, row.text])
+        .args(words)
+        .output()
+        .unwrap_or_else(|error| panic!("run {}: {error}", bash.display()));
+    // A shell error (a nounset abort, a bad regex) must not pass as an
+    // empty reply.
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{}: {} as {words:?}: {output:?}",
+        bash.display(),
+        row.line
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 #[test]

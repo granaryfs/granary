@@ -689,6 +689,7 @@ for case in leading-zero:0:'gran 01.2.3+--' prerelease-zero:0:'gran 1.2.3-01' \
             nul-line:0:'gran 0.0.1\0' nul-raw:0:'gran 0.0.1\0' \
             no-newline-raw:0:'gran 0.0.1' \
             uppercase-nocase:0:'GRAN 1.2.3' \
+            nonascii-build-locale:0:'gran 1.2.3+\0303\0251' \
             loose-banner:2:'wrapper: check usage: gran for details'; do
   name=${case%%:*}
   rest=${case#*:}
@@ -702,9 +703,29 @@ for case in leading-zero:0:'gran 01.2.3+--' prerelease-zero:0:'gran 1.2.3-01' \
   # BASHOPTS), which must not make the lowercase `gran` prefix match.
   bashopts=''
   case $name in *-nocase) bashopts=nocasematch ;; esac
+  # A *-locale case runs stack.sh under a locale whose [A-Za-z] admits
+  # accented letters (glibc sv_SE.UTF-8 or cs_CZ.UTF-8), the first this
+  # host has; without one it runs in the ambient locale. The list is read
+  # whole first: `grep -q` closing a pipe early would kill `locale -a`.
+  locale_env=''
+  case $name in
+    *-locale)
+      installed_locales=$({ locale -a 2>/dev/null || :; } | tr '[:upper:]' '[:lower:]')
+      for candidate_locale in sv_SE cs_CZ; do
+        if grep -qx "$(printf '%s' "$candidate_locale" | tr '[:upper:]' '[:lower:]').utf-\{0,1\}8" \
+          <<<"$installed_locales"; then
+          locale_env=$candidate_locale.UTF-8
+          break
+        fi
+      done
+      if [ -z "$locale_env" ]; then
+        echo "# $name: no sv_SE or cs_CZ UTF-8 locale here; runs in the ambient locale"
+      fi
+      ;;
+  esac
   set +e
   env PATH="$FIXTURE_REPO/fake-bin:$PATH" GRANARY_SELFTEST_TRACE_DIR="$TRACE" \
-    ${bashopts:+BASHOPTS=$bashopts} \
+    ${bashopts:+BASHOPTS=$bashopts} ${locale_env:+LC_ALL=$locale_env} \
     "$PROBE_REPO/scripts/stack.sh" start \
     --source-dir "$SCRATCH/source-a" --volume "volume-probe-$name" \
     --state-dir "$SCRATCH/state-probe-$name" \

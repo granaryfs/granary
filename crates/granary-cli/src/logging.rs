@@ -102,15 +102,27 @@ fn global_option(arg: &OsStr) -> Option<(&str, Option<&OsStr>)> {
         Some((name, value)) => (name, Some(value)),
         None => (arg.to_str()?, None),
     };
-    (name.starts_with("--log-") || matches!(name, "--quiet" | "--color")).then_some((name, value))
+    (name.starts_with("--log-") || matches!(name, "-q" | "--quiet" | "--color"))
+        .then_some((name, value))
+}
+
+/// Whether `next`, the word after a value-taking global option, cannot be
+/// its separate value: another global option (`--log-file --quiet` would
+/// otherwise log to a file named `--quiet` and drop the switch). A value of
+/// that spelling can still be attached (`--log-file=--quiet`) or written as
+/// a path (`./--quiet`).
+pub(crate) fn is_global_option(next: &OsStr) -> bool {
+    global_option(next).is_some()
 }
 
 impl Flags {
     /// Take the leading global options off `args`, returning them and the
     /// remaining arguments (the verb and its own operands).
     ///
-    /// Only the logging names in [`FLAGS`] are accepted; any other `--log-`
-    /// option, a repeated one and one without a value are refused.
+    /// Only the logging names in [`FLAGS`], `--quiet` (`-q`) and `--color`
+    /// are accepted; any other `--log-` option, a repeated one and one
+    /// without a value are refused. Another global option is never taken as
+    /// a separate value: it leaves the option before it without one.
     pub(crate) fn split(
         args: impl IntoIterator<Item = OsString>,
     ) -> Result<(Self, Vec<OsString>), String> {
@@ -120,17 +132,23 @@ impl Flags {
             let Some((name, attached)) = global_option(&arg) else {
                 return Ok((flags, std::iter::once(arg).chain(rest).collect()));
             };
-            if name == "--quiet" {
+            if matches!(name, "-q" | "--quiet") {
                 if attached.is_some() {
                     return Err("--quiet: does not take a value".into());
+                }
+                if flags.quiet {
+                    return Err("--quiet: given more than once".into());
                 }
                 flags.quiet = true;
                 continue;
             }
             if name == "--color" {
+                if flags.color.is_some() {
+                    return Err("--color: given more than once".into());
+                }
                 let value = attached
                     .map(OsStr::to_os_string)
-                    .or_else(|| rest.next())
+                    .or_else(|| rest.next_if(|next| !is_global_option(next)))
                     .ok_or("--color: needs a value")?;
                 flags.color = Some(Color::parse(&value)?);
                 continue;
@@ -157,16 +175,16 @@ impl Flags {
             }
             if name == "--log-paths"
                 && attached.is_none()
-                && rest
-                    .peek()
-                    .is_none_or(|next| next.to_str().is_some_and(|s| s.starts_with("--")))
+                && rest.peek().is_none_or(|next| {
+                    next.to_str().is_some_and(|s| s.starts_with("--")) || is_global_option(next)
+                })
             {
                 return Err("log paths (flag): missing value".to_owned());
             }
             *slot = Some(
                 attached
                     .map(OsStr::to_os_string)
-                    .or_else(|| rest.next())
+                    .or_else(|| rest.next_if(|next| !is_global_option(next)))
                     .ok_or_else(|| format!("{name}: needs a value"))?,
             );
         }
@@ -176,7 +194,7 @@ impl Flags {
     /// The arguments after the leading global options, read the way
     /// [`Self::split`] reads them but past a malformed one: each malformed
     /// option drops only itself (an unknown `--log-*`, a switch with an
-    /// attached value, a value option with no value left), a repeated logging
+    /// attached value, a value option with no value left), a repeated value
     /// option drops itself and a separate value that is not dash-prefixed,
     /// and a well-formed
     /// one drops with its value. A set-ID run, which strips its logging
@@ -192,9 +210,9 @@ impl Flags {
             // value. The repeat still drops the separate value it was given
             // (`--log-format json` twice), but a dash-prefixed word after it
             // is read as the request it stands before, never as its value
-            // (`--log-format --version`). `--color` is not refused when
-            // repeated: it reads its value.
-            let repeated = FLAGS.contains(&name) && seen.contains(&name);
+            // (`--log-format --version`). A repeated `--color` is refused
+            // the same way.
+            let repeated = known_value && seen.contains(&name);
             seen.push(name);
             if !known_value || attached.is_some() {
                 continue;
@@ -206,7 +224,7 @@ impl Flags {
                 }
                 continue;
             }
-            let missing = next.is_none()
+            let missing = next.is_none_or(|next| is_global_option(next))
                 || (name == "--log-paths"
                     && next.is_some_and(|next| next.to_str().is_some_and(|s| s.starts_with("--"))));
             if !missing {
@@ -967,7 +985,9 @@ pub(crate) fn prepare_with(
     } else if credentials.set_id_tainted {
         let mut args = all_args.into_iter().peekable();
         while let Some((name, attached)) = args.peek().and_then(|arg| global_option(arg)) {
-            let switch = name == "--quiet";
+            // `-q` after a value option is stripped either way: as its value
+            // or as the switch it is.
+            let switch = matches!(name, "-q" | "--quiet");
             let takes_value = !switch && attached.is_none();
             args.next();
             if takes_value

@@ -1871,8 +1871,10 @@ gran_version_accepted() {
     # after the line makes them differ.
     IFS= read -r line <"$2" || return 1
     # In a subshell with nocasematch off: an inherited `shopt -s nocasematch`
-    # (exported BASHOPTS) would make the match case-insensitive.
-    (shopt -u nocasematch; [[ $line =~ $version ]]) &&
+    # (exported BASHOPTS) would make the match case-insensitive. And in the C
+    # locale: elsewhere a range such as [A-Za-z] follows the locale's
+    # collation (glibc sv_SE.UTF-8 admits `e` with an accent and `ß`).
+    (shopt -u nocasematch; LC_ALL=C; [[ $line =~ $version ]]) &&
       printf '%s\n' "$line" | cmp -s - "$2"
   else
     [ "$1" -eq 2 ] && grep -q '^usage: gran ' "$3"
@@ -3800,6 +3802,28 @@ cmd_self_test() {
     record_case "S12-gran-version" "FAILED" "refuse rc=0 out=[GRAN 1.2.3] under nocasematch"
     SELFTEST_FAIL=1
   fi
+  # Nor may an inherited locale: in glibc sv_SE.UTF-8 and cs_CZ.UTF-8 the
+  # range [A-Za-z] admits accented letters, so a non-ASCII build suffix must
+  # still be refused there. A locale this host lacks is skipped and named.
+  printf 'gran 1.2.3+\303\251\n' >"$gv_dir/out"
+  : >"$gv_dir/err"
+  # Names are compared lowercased with `utf-8` read as `utf8`: glibc lists
+  # sv_SE.utf8, macOS sv_SE.UTF-8. No `locale` at all lists nothing.
+  local gv_locale gv_locales
+  gv_locales="$({ locale -a 2>/dev/null || :; } | tr '[:upper:]' '[:lower:]' | sed 's/utf-8$/utf8/')"
+  for gv_locale in sv_SE.UTF-8 cs_CZ.UTF-8; do
+    if ! grep -qx "$(printf '%s' "$gv_locale" | tr '[:upper:]' '[:lower:]' | sed 's/utf-8$/utf8/')" <<<"$gv_locales"; then
+      record_case "S12-gran-version" "OK" "skipped: locale $gv_locale not installed"
+      continue
+    fi
+    if LC_ALL="$gv_locale" gran_version_accepted 0 "$gv_dir/out" "$gv_dir/err"; then
+      echo "[S12-gran-version] wanted refuse, got accept: non-ASCII build suffix under $gv_locale"
+      record_case "S12-gran-version" "FAILED" "refuse rc=0 out=[gran 1.2.3+e-acute] under $gv_locale"
+      SELFTEST_FAIL=1
+    else
+      record_case "S12-gran-version" "OK" "refuse rc=0 out=[gran 1.2.3+e-acute] under $gv_locale"
+    fi
+  done
   rm -rf "$gv_dir"
 
   # ---- S13 -- the REAL cmd_test end to end, unpoisoned -------------

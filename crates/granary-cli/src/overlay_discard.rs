@@ -137,7 +137,11 @@ fn parse_selection(
             "--store-dir" | "--scope" | "--volume" | "--writer" | "--journal-incarnation" => {
                 Some(value_of(flag, flags.next())?)
             }
-            "--plan" | "--acknowledge-unsynced-loss" | "--acknowledge-may-land" => None,
+            // Discard's own switches are unknown to reconcile at once, before
+            // its required options are checked.
+            "--plan" | "--acknowledge-unsynced-loss" | "--acknowledge-may-land" if !reconcile => {
+                None
+            }
             // An option reconcile does not know is unknown before any value
             // is looked for.
             _ if reconcile && reconcile::is_route_option(flag) => {
