@@ -237,8 +237,13 @@ const COMMANDS: &[Command] = &[
     Command::new(
         "explore",
         EXPLORE_HELP,
-        "Browse commands and their help",
-        &[("--list", Switch)],
+        "Browse commands, or read a server volume's status",
+        &[
+            ("--list", Switch),
+            ("--status", Word),
+            ("--endpoint", Word),
+            ("--pin", Word),
+        ],
         &[Word],
     ),
     Command::new(
@@ -332,11 +337,18 @@ pub(super) fn request(args: &[OsString]) -> Option<Request<'_>> {
 }
 
 /// `gran explore`'s operands, after the options before the command: the
-/// palette, or the catalog with `--list`. Help is an information request,
+/// palette, a server volume's status with `--status`, or the catalog with
+/// `--list`. Help is an information request,
 /// answered before this.
 pub(super) fn explore(operands: &[OsString], color: Color) -> ExitCode {
     match operands {
-        [] => explore::invoke(color),
+        [] => explore::invoke(color, explore::Start::Palette),
+        operands if explore::status_requested(operands) => match explore::parse_status(operands) {
+            Ok(target) => explore::invoke(color, explore::Start::Status(target)),
+            Err(error) => {
+                super::usage(format_args!("gran explore: {error}"), "gran explore --help")
+            }
+        },
         [list] if list == "--list" => write_information(|_| render_catalog(COMMANDS, "")),
         [list, prefix] if list == "--list" => match prefix.to_str() {
             // A command name never starts with '-': an option here (say
@@ -581,6 +593,7 @@ pub(super) const CAT_HELP: &str = "\x20      gran cat <volume> <path> --endpoint
 
 /// `gran explore`'s help.
 const EXPLORE_HELP: &str = "\x20      gran explore\n\
+     \x20      gran explore --status <volume> --endpoint <url> --pin sha256/...\n\
      \x20      gran explore --list [<prefix>]\n\
      \x20        Opens a read-only palette of gran's commands on an interactive\n\
      \x20        terminal: type to filter, Enter or Shift-H for a command's help,\n\
@@ -588,7 +601,13 @@ const EXPLORE_HELP: &str = "\x20      gran explore\n\
      \x20        the foreground, with standard input and output on the terminal\n\
      \x20        and TERM set and not dumb; otherwise it exits 2.\n\
      \x20        --list prints the commands whose names start with <prefix>, or\n\
-     \x20        every command, one per line with its summary.";
+     \x20        every command, one per line with its summary.\n\
+     \x20        --status opens a read-only view of a server volume's status, read\n\
+     \x20        from the authority over pinned TLS when the view opens and again\n\
+     \x20        only when R is pressed. The head it shows is the authority's\n\
+     \x20        observation, not a revision this client verified. --pin is\n\
+     \x20        required and GRANARY_TLS_PINS is not read; no client credential\n\
+     \x20        or cache is used.";
 
 /// `gran verify`'s help, HOISTED OUT the same way [`CAT_HELP`] is.
 /// States the two root-type/mode splits and, in the operator's own

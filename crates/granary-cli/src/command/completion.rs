@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{ffi::OsString, process::ExitCode};
+use std::{
+    ffi::{OsStr, OsString},
+    process::ExitCode,
+};
 
 use super::{COMMANDS, Command, find_command, write_information};
 use crate::{logging::split_attached_long_option, terminal};
@@ -60,6 +63,18 @@ pub(super) fn invoke(args: &[OsString]) -> ExitCode {
 /// `--color=ne`, gets whole words (`--color=never`); for a path value it gets
 /// the marker `:files:<option>=`, telling the shell to complete file names
 /// after that text.
+/// The option name and value of `word` in `--name=value` form, where
+/// `scope` accepts that form: the global options, and `gran explore`'s
+/// Status options.
+fn attached_option<'a>(scope: &Scope, word: &'a OsStr) -> Option<(&'a str, &'a OsStr)> {
+    match scope {
+        Scope::Root => split_attached_long_option(word),
+        Scope::Command(command) if command.name == "explore" => split_attached_long_option(word)
+            .filter(|(name, _)| super::explore::STATUS_OPTIONS.contains(name)),
+        _ => None,
+    }
+}
+
 fn candidates(prefix: &OsString, previous: &[OsString]) -> Vec<String> {
     let prefix = prefix.to_str().unwrap_or_default();
     let mut scope = Scope::Root;
@@ -72,11 +87,7 @@ fn candidates(prefix: &OsString, previous: &[OsString]) -> Vec<String> {
         if value.take().is_some() {
             continue;
         }
-        let attached = if matches!(scope, Scope::Root) {
-            split_attached_long_option(word)
-        } else {
-            None
-        };
+        let attached = attached_option(&scope, word);
         if let Some((name, kind)) = scope
             .options()
             .iter()

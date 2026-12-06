@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2140
+// @file-disposition-lines: 2148
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink whose writes never block on the destination, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the granary CLI. `gran thresh <file>` prints the grain
@@ -724,6 +724,9 @@ enum NoPinsRemedy {
     /// misname the command an operator is actually running.
     MountHasNoSecondRoute,
     RecoverHasNoSecondRoute,
+    /// `gran explore --status`: pins are the transport, as for `gran cat`,
+    /// and the advice names the command the operator ran.
+    ExploreHasNoSecondRoute,
 }
 
 impl NoPinsRemedy {
@@ -745,6 +748,11 @@ impl NoPinsRemedy {
                 ". `gran mount` reads only through a pinned granary server: there is no \
                  unpinned route to fall back to, and GRANARY_TLS_PINS is not read on \
                  this path"
+            }
+            Self::ExploreHasNoSecondRoute => {
+                ". `gran explore --status` reads only through a pinned granary server: \
+                 there is no unpinned route to fall back to, and GRANARY_TLS_PINS is not \
+                 read on this path"
             }
         }
     }
