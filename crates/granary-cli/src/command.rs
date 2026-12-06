@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod completion;
+mod explore;
 
 use completion::Value::{self, Choices, Path, Switch, Word};
 
@@ -234,6 +235,13 @@ const COMMANDS: &[Command] = &[
         &[Path],
     ),
     Command::new(
+        "explore",
+        EXPLORE_HELP,
+        "Browse commands and their help",
+        &[("--list", Switch)],
+        &[Word],
+    ),
+    Command::new(
         "completion",
         "       gran completion bash|zsh|fish",
         "Print a shell completion script",
@@ -321,6 +329,61 @@ pub(super) fn request(args: &[OsString]) -> Option<Request<'_>> {
         [path @ .., help] if is_help(help) => Request::CommandHelp(help_for(path)?),
         _ => return None,
     })
+}
+
+/// `gran explore`'s operands, after the options before the command: the
+/// palette, or the catalog with `--list`. Help is an information request,
+/// answered before this.
+pub(super) fn explore(operands: &[OsString], color: Color) -> ExitCode {
+    match operands {
+        [] => explore::invoke(color),
+        [list] if list == "--list" => write_information(|_| render_catalog(COMMANDS, "")),
+        [list, prefix] if list == "--list" => match prefix.to_str() {
+            // A command name never starts with '-': an option here (say
+            // `--list --help`) is a mistake, not a prefix that matches none.
+            Some(prefix) if !prefix.starts_with('-') => {
+                write_information(|_| render_catalog(COMMANDS, prefix))
+            }
+            _ => super::usage(
+                format_args!("gran explore: --list takes a command name prefix"),
+                "gran explore --help",
+            ),
+        },
+        _ => super::usage(
+            format_args!("gran explore: unexpected arguments"),
+            "gran explore --help",
+        ),
+    }
+}
+
+/// The catalog's command paths that start with `filter`, one per line with
+/// their summaries.
+fn render_catalog(commands: &[Command], filter: &str) -> String {
+    let mut output = String::new();
+    visit_catalog(commands, "", &mut |path, command| {
+        if path.starts_with(filter) {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            let _ = write!(output, "{path}  {}", command.summary);
+        }
+    });
+    output
+}
+
+/// Every command in `commands` and below, depth first, with its full path.
+fn visit_catalog(commands: &[Command], parent: &str, visit: &mut impl FnMut(&str, &Command)) {
+    for command in commands {
+        let path = if parent.is_empty() {
+            command.name.to_owned()
+        } else {
+            format!("{parent} {}", command.name)
+        };
+        visit(&path, command);
+        if let Some(children) = command.children {
+            visit_catalog(children, &path, visit);
+        }
+    }
 }
 
 /// Answer a recognized [`request`].
@@ -515,6 +578,17 @@ pub(super) const CAT_HELP: &str = "\x20      gran cat <volume> <path> --endpoint
      \x20        never degrades this way — with no key to check a cached root \
      against,\n\
      \x20        it reports the transport failure instead.";
+
+/// `gran explore`'s help.
+const EXPLORE_HELP: &str = "\x20      gran explore\n\
+     \x20      gran explore --list [<prefix>]\n\
+     \x20        Opens a read-only palette of gran's commands on an interactive\n\
+     \x20        terminal: type to filter, Enter or Shift-H for a command's help,\n\
+     \x20        ? for keys. It runs no command and writes no file. It must run in\n\
+     \x20        the foreground, with standard input and output on the terminal\n\
+     \x20        and TERM set and not dumb; otherwise it exits 2.\n\
+     \x20        --list prints the commands whose names start with <prefix>, or\n\
+     \x20        every command, one per line with its summary.";
 
 /// `gran verify`'s help, HOISTED OUT the same way [`CAT_HELP`] is.
 /// States the two root-type/mode splits and, in the operator's own

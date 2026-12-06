@@ -64,13 +64,14 @@ conformance-breakage = ["granary-fuse/conformance-breakage"]
 
 # This crate cannot inherit `[workspace.lints]` verbatim, for the same
 # reason granary-client cannot: `unsafe_code = "forbid"` is inherited and
-# per-site-unoverridable, and this crate carries ONE `#[expect(unsafe_code,
-# ...)]` site — the process-credential and set-ID-taint snapshot. **It lives
-# in `admission.rs`; `main.rs` and `keys.rs` carry NONE** (the Apple-only
-# extended-ACL probe is `granary-client`'s `custody.rs`), so a maintainer
-# auditing the divergence looks in that one file. `check-unsafe-sites.sh` counts PER CRATE, so no gate sees
-# a file name in here go stale. This is therefore this crate's OWN copy of
-# the root tables with exactly ONE divergence, `deny` in place of `forbid`.
+# per-site-unoverridable. This crate's `#[expect(unsafe_code, ...)]` sites
+# are the process-credential and set-ID-taint snapshot in `admission.rs` and
+# the explore console's terminal calls in `command/explore/tty.rs`; **`main.rs`
+# and `keys.rs` carry NONE** (the Apple-only extended-ACL probe is
+# `granary-client`'s `custody.rs`). `check-unsafe-sites.sh` pins the count PER
+# CRATE, so no gate sees a file name in here go stale. This is therefore this
+# crate's OWN copy of the root tables with exactly ONE divergence, `deny` in
+# place of `forbid`.
 # The cli needs its own FULL lint table, not
 # an inheritance — a partial copy silently changes the regime for the
 # whole crate.

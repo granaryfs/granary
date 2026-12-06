@@ -3157,13 +3157,13 @@ fn recovery_dispatch_passes_the_configured_path_policy() {
 }
 
 /// A set-ID run strips logging options unread; one it could not split
-/// before `overlay` or `support-bundle` is a usage error naming the logging
+/// before `overlay`, `support-bundle` or `explore` is a usage error naming the logging
 /// problem (exit 2), never routed to "unknown command". Options that split
-/// leave both verbs to early dispatch, so without a refusal nothing is
+/// leave these verbs to early dispatch, so without a refusal nothing is
 /// answered here (GLM round 8: the former no-refusal arm was unreachable).
 #[test]
 fn an_early_verb_reached_after_stripped_logging_is_a_usage_error() {
-    for verb in ["overlay", "support-bundle"] {
+    for verb in ["overlay", "support-bundle", "explore"] {
         let args = [OsString::from(verb), OsString::from("discard")];
         assert_eq!(
             after_stripped_logging(&args, Some("--log-x: not a logging option")),

@@ -57,6 +57,17 @@ preferences for one run. JSON logs and log files are never colored.
 Global options that take values accept both `--name value` and
 `--name=value` before the command.
 
+In an interactive terminal, `gran explore` opens a read-only palette of the
+commands: type to filter, use the arrow keys to select and Tab to complete,
+and press Enter or Shift-H for the selected command's help. Shift-I shows or
+hides the command's details beside the list on a roomy terminal, or in full
+on a compact one. Press `?` for shortcuts and Esc to go back or quit. The
+palette runs no command and writes no file. It must run in the foreground,
+with standard input and standard output on the terminal and `TERM` set to
+a type other than `dumb`; otherwise it exits with status 2. Use
+`gran explore --list` to print the command catalog, or
+`gran explore --list overlay` for the overlay commands.
+
 With `gran` on your `PATH`, load completions for the current shell:
 
 | Shell | Setup |

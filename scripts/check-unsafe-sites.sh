@@ -56,7 +56,7 @@ UNSAFE_LICENSED_CRATES=(
   # — the set mechanism and its five controls landed on a stable tree, before
   # the tree moved.
   "granary-client:7"   # cache x3, Apple extended ACL x1, descriptor-relative archive no-replace rename x2 (Linux syscall/macOS renameatx_np), directory reader on every unix target x1 (fsguard/at/stream.rs)
-  "granary-cli:1"      # the process-credential/set-ID-taint snapshot
+  "granary-cli:14"     # the process-credential/set-ID-taint snapshot, plus thirteen terminal sites in command/explore/tty.rs
 )
 
 # An EMPTY table is a refusal, not a run. Under `set -u` on bash 3.2 — the
