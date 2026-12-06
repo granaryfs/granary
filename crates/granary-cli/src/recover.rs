@@ -157,6 +157,17 @@ fn invoke_result(
         Ok(outcome) => {
             let (refusals, archive_report_error) = match outcome {
                 RecoveryOutcome::NothingOwed => return ExitCode::SUCCESS,
+                RecoveryOutcome::Released { landed_seq } => {
+                    match landed_seq {
+                        Some(seq) => terminal::write_line(format_args!(
+                            "Released: A recovery publication landed at seq {seq} and recovery released the writer row. Start the writable mount with this store."
+                        )),
+                        None => terminal::write_line(format_args!(
+                            "Released: Recovery released the writer row; no publication landed in this run. Start the writable mount with this store."
+                        )),
+                    }
+                    return ExitCode::SUCCESS;
+                }
                 RecoveryOutcome::JournalFinished { .. } => (Vec::new(), None),
                 RecoveryOutcome::JournalFinishedAfterRefusal { refusals, .. } => (refusals, None),
                 RecoveryOutcome::JournalFinishedWithUnavailableRefusalReport {

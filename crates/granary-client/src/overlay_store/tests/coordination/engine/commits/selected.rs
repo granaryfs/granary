@@ -863,6 +863,18 @@ fn command_on_with_io(
     acknowledge_takeover: Option<[u8; 16]>,
     io: SimIo,
 ) -> Result<(), String> {
+    command_outcome_with_io(scratch, remote, runtime, writer, acknowledge_takeover, io).map(|_| ())
+}
+
+/// `command_on_with_io`, returning the command's outcome.
+fn command_outcome_with_io(
+    scratch: &Scratch,
+    remote: &Remote,
+    runtime: &tokio::runtime::Runtime,
+    writer: [u8; 16],
+    acknowledge_takeover: Option<[u8; 16]>,
+    io: SimIo,
+) -> Result<crate::RecoveryOutcome, String> {
     let trusted = TrustedKeys::new([*signer().public_key()]).unwrap();
     crate::RecoveryCommand {
         construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
@@ -878,7 +890,6 @@ fn command_on_with_io(
         acknowledge_takeover,
     }
     .run(&remote.time, signer(), &mut Entropy(90), SeededRng::new(2))
-    .map(|_| ())
     .map_err(|error| error.to_string())
 }
 
@@ -938,7 +949,6 @@ fn recovery_command_resumes_the_retained_rebase_after_succession() {
         &mut Entropy(90),
         SeededRng::new(2),
     )
-    .map(|_| ())
     .map_err(|error| error.to_string());
     let root = fx.remote.published.lock().unwrap().get(&3).cloned();
     let names = root
@@ -952,8 +962,16 @@ fn recovery_command_resumes_the_retained_rebase_after_succession() {
             fx.remote.publication_sends.lock().unwrap().len(),
             names
         ),
-        (Ok(()), 0, 2, 1, Some(vec![b"a".to_vec(), b"b".to_vec()])),
-        "rule 3a must resume only after its own succession and release after landing"
+        (
+            Ok(crate::RecoveryOutcome::Released {
+                landed_seq: Some(3)
+            }),
+            0,
+            2,
+            1,
+            Some(vec![b"a".to_vec(), b"b".to_vec()])
+        ),
+        "rule 3a must resume only after its own succession, release after landing and report the landed seq"
     );
 }
 
@@ -2251,4 +2269,107 @@ fn no_journal_release_is_sent_after_a_publication_spends_the_entry_budget() {
             "delay {delay:?}: reopened carrier keeps its answered Release: {release:?}"
         );
     }
+}
+
+/// #91: an acknowledged exact-parent takeover that publishes and ends
+/// Released must be reported distinctly from a genuine no-op.
+#[test]
+fn a_published_and_released_takeover_is_not_reported_as_nothing_owed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Work: an exact-parent takeover that publishes the selected root.
+    let fx = runtime.block_on(Fixture::new());
+    let prepared = runtime.block_on(one_file(&fx.remote, b"a", b"recovered a", WRITER));
+    let (scratch, _selection, authority) = selection(&prepared);
+    *fx.remote.authority.lock().unwrap() = authority;
+    let io = SimIo::default();
+    let work = command_outcome_with_io(
+        &scratch,
+        &fx.remote,
+        &runtime,
+        WRITER,
+        Some(WRITER),
+        io.clone(),
+    );
+    let published = fx.remote.publication_sends.lock().unwrap().len();
+    let landed = fx.remote.published.lock().unwrap().get(&2).cloned() == Some(prepared.clone());
+    let row = fx.remote.authority.lock().unwrap().row.unwrap().state;
+    let (phase, release) = reopened_carrier(&scratch, &io);
+    // Control: a genuine no-op, the same store rerun after it released.
+    let sends = fx.remote.recovery_sends.load(Ordering::Relaxed);
+    let noop = command_outcome_with_io(
+        &scratch,
+        &fx.remote,
+        &runtime,
+        WRITER,
+        Some(WRITER),
+        io.clone(),
+    );
+    let noop_published = fx.remote.publication_sends.lock().unwrap().len() - published;
+    let noop_sends = fx.remote.recovery_sends.load(Ordering::Relaxed) - sends;
+    eprintln!(
+        "#91 work: outcome={work:?}, publication sends={published}, landed exact P at seq 2={landed}, row={row:?}, carrier=({phase:?}, release={release:?})"
+    );
+    eprintln!(
+        "#91 no-op control (rerun): outcome={noop:?}, publication sends={noop_published}, intent sends={noop_sends}"
+    );
+    assert_eq!(
+        (published, landed, row, phase, noop_published, noop_sends),
+        (1, true, ReceiptState::Released, Phase::Released, 0, 0),
+        "premise: the work run published P and released; the control did nothing"
+    );
+    assert_eq!(
+        (work, noop),
+        (
+            Ok(crate::RecoveryOutcome::Released {
+                landed_seq: Some(2)
+            }),
+            Ok(crate::RecoveryOutcome::NothingOwed)
+        ),
+        "the run that published and released is reported as Released at its seq; the rerun as NothingOwed"
+    );
+}
+
+/// #91: an acknowledged takeover whose selected root the remote already
+/// holds publishes nothing, releases, and reports `Released` without a
+/// landed seq.
+#[test]
+fn a_subsumed_takeover_reports_released_without_a_landing() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fx = runtime.block_on(Fixture::new());
+    let prepared = runtime.block_on(one_file(&fx.remote, b"a", b"recovered a", WRITER));
+    let (scratch, _selection, authority) = selection(&prepared);
+    *fx.remote.authority.lock().unwrap() = authority;
+    let io = SimIo::default();
+    assert_eq!(
+        command_outcome_with_io(&scratch, &fx.remote, &runtime, WRITER, Some(WRITER), io),
+        Ok(crate::RecoveryOutcome::Released {
+            landed_seq: Some(2)
+        }),
+        "premise: the first takeover publishes P at seq 2"
+    );
+    // The same Live selection again, on a fresh store: P is already the head.
+    let (fresh, _selection, authority) = selection(&prepared);
+    *fx.remote.authority.lock().unwrap() = authority;
+    let published = fx.remote.publication_sends.lock().unwrap().len();
+    let outcome = command_outcome_with_io(
+        &fresh,
+        &fx.remote,
+        &runtime,
+        WRITER,
+        Some(WRITER),
+        SimIo::default(),
+    );
+    assert_eq!(
+        (
+            outcome,
+            fx.remote.publication_sends.lock().unwrap().len() - published
+        ),
+        (Ok(crate::RecoveryOutcome::Released { landed_seq: None }), 0)
+    );
 }
