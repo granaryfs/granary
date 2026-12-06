@@ -40,8 +40,9 @@
 # Real stderr handles are accepted ONLY in the bounded-direct implementation's
 # exact write_line_to call and sink_to's owned destination construction in main.
 # Help, version and completion own one stdout handle in command.rs's
-# write_information. No output site licenses another writer, even inside the
-# same item.
+# write_information, and the explore console owns one in explore.rs's invoke,
+# which it lends to its terminal session. No output site licenses another
+# writer, even inside the same item.
 # Imports of standard-stream constructors, renamed I/O modules and constructor
 # calls under any namespace refuse too. Only dot-prefixed methods are exempt:
 # Command::stderr configures a child's stream instead of writing to ours.
@@ -80,7 +81,8 @@ PRODUCTION = {
     "attach/control/support.rs",
     "attach/control/transport.rs",
     "attach/metrics_export.rs",
-    "command.rs", "command/completion.rs",
+    "command.rs", "command/completion.rs", "command/explore.rs",
+    "command/explore/details.rs", "command/explore/tty.rs",
 "main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs"}
 # Overlay commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
@@ -111,6 +113,7 @@ TESTS = {
     "terminal/tests.rs", "publication/tests.rs", "publication_report/tests.rs", "recover/tests.rs",
     "overlay_discard/tests.rs", "overlay_discard/reconcile/tests.rs",
     "logging/tests.rs", "sink/tests/fixtures.rs", "tests/observability_scan.rs",
+    "command/explore/tests.rs", "command/explore/details/tests.rs", "command/explore/tty/tests.rs",
 }
 # These are item identities, never spans. Their bodies belong to other verbs.
 OUTSIDE = {
@@ -133,6 +136,7 @@ REQUIRED = {
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
     "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information"},
     "command/completion.rs": {"candidates", "invoke"},
+    "command/explore.rs": {"invoke"},
     "main.rs": {"main", "usage", "cmd_mount_gran", "env_filter_from",
                 "pins_from", "cache_origin", "wire_snapshot_args", "parse_cat_seq",
                 "write_wire_snapshot_if_requested"},
@@ -568,8 +572,15 @@ def scan():
     start, end = information.item("write_information")
     info_handle = unique(information.t, "stdout()", "information stdout destination")
     need(start < info_handle < end, "moved information stdout destination boundary")
+    console_statement = "let mut output = std::io::stdout().lock();"
+    console = sources["command/explore.rs"]
+    start, end = console.item("invoke")
+    console_start = unique(console.t, console_statement, "console stdout destination")
+    need(start < console_start < end, "moved console stdout destination boundary")
+    console_handle = unique(console.t[console_start:console_start+len(values(console_statement))],
+                            "stdout()", "console stdout handle") + console_start
     owned_handles = {("main.rs", sink_handle), ("terminal.rs", direct_handle),
-                     ("command.rs", info_handle)}
+                     ("command.rs", info_handle), ("command/explore.rs", console_handle)}
     violations = []
     for name in sorted(PRODUCTION):
         source = sources[name]
@@ -1038,6 +1049,13 @@ def self_test(shard=0, shards=1):
         replace("command.rs", info_site, info_site + "\n    std::io::stderr();")
         expect("information stdout does not license stderr", 1, refusal)
         restore("command.rs")
+        console_site = "let mut output = std::io::stdout().lock();"
+        replace("command/explore.rs", console_site, console_site + "\n    std::io::stderr();")
+        expect("console stdout does not license stderr", 1, refusal)
+        restore("command/explore.rs")
+        replace("command/explore.rs", console_site, "let mut output = std::io::stdout().lock(); let _ = std::io::stdout();")
+        expect("a second console stdout handle", 1, refusal)
+        restore("command/explore.rs")
         for label, attribute in (
             ("conditional module path", '#[cfg_attr(unix, path = "elsewhere.rs")]'),
             ("nested conditional module path", '#[cfg_attr(unix, cfg_attr(test, path = "elsewhere.rs"))]'),

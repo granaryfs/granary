@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2128
+// @file-disposition-lines: 2140
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink whose writes never block on the destination, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the granary CLI. `gran thresh <file>` prints the grain
@@ -386,16 +386,16 @@ fn main() -> ExitCode {
 /// The answer for arguments early dispatch could not take because their
 /// logging options did not split, after a set-ID run stripped those options
 /// unread: an information request is refused with the logging problem, and
-/// so are `overlay` and `support-bundle`, which are answered before logging
-/// starts and otherwise would be routed as unknown commands. Anything else
-/// runs on. Without a refusal there is nothing to answer here: options that
-/// split leave every such request, `overlay` and `support-bundle` to
-/// [`early_command`].
+/// so are `overlay`, `support-bundle` and `explore`, which are answered before
+/// logging starts and otherwise would be routed as unknown commands. Anything
+/// else runs on. Without a refusal there is nothing to answer here: options
+/// that split leave every such request, `overlay`, `support-bundle` and
+/// `explore` to [`early_command`].
 fn after_stripped_logging(args: &[OsString], logging_refusal: Option<&str>) -> Option<ExitCode> {
     let refusal = logging_refusal?;
     let early_verb = matches!(
         args.first().and_then(|first| first.to_str()),
-        Some("overlay" | "support-bundle")
+        Some("overlay" | "support-bundle" | "explore")
     );
     (early_verb || command::request(args).is_some()).then(|| logging::refuse_value(&refusal))
 }
@@ -421,17 +421,19 @@ fn early_command(args: &[OsString]) -> Option<ExitCode> {
         if let Err(exit) = logging::check_values(&flags) {
             return Some(exit);
         }
-        // A set-ID run ignores the invoker's color choice, as logging does.
-        let color = if process_credentials().set_id_tainted {
-            terminal::Color::Never
-        } else {
-            flags.color()
-        };
-        return Some(command::answer(request, color));
+        return Some(command::answer(request, early_color(&flags)));
     }
     let [command, operands @ ..] = args.as_slice() else {
         return None;
     };
+    // The console runs no command, so it is answered before logging starts
+    // and opens no log file, as an information request does.
+    if command == "explore" {
+        if let Err(exit) = logging::check_values(&flags) {
+            return Some(exit);
+        }
+        return Some(command::explore(operands, early_color(&flags)));
+    }
     if command == "support-bundle" {
         return Some(match support_bundle::parse(operands) {
             Ok(args) => support_bundle::invoke(&args),
@@ -445,6 +447,16 @@ fn early_command(args: &[OsString]) -> Option<ExitCode> {
         return Some(overlay_discard::invoke(operands));
     }
     None
+}
+
+/// The color choice for an answer given before logging starts. A set-ID run
+/// ignores the invoker's choice, as logging does.
+fn early_color(flags: &logging::Flags) -> terminal::Color {
+    if process_credentials().set_id_tainted {
+        terminal::Color::Never
+    } else {
+        flags.color()
+    }
 }
 
 fn usage(diagnostic: std::fmt::Arguments<'_>, help: &str) -> ExitCode {

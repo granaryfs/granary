@@ -91,6 +91,7 @@ fn help_to_a_closed_reader_is_best_effort() {
         &["--help"][..],
         &["--version"],
         &["overlay", "discard", "--help"],
+        &["explore", "--list"],
     ] {
         let (closed, writer) =
             UnixStream::pair().unwrap_or_else(|error| panic!("socket pair: {error}"));
@@ -105,8 +106,8 @@ fn help_to_a_closed_reader_is_best_effort() {
     }
 }
 
-/// Any other stdout write failure (here `/dev/full`, `ENOSPC`) is reported
-/// in one line, exit 1. Linux only: macOS has no `/dev/full`, and std treats
+/// Any other stdout write failure (here `/dev/full`, `ENOSPC`) of help or
+/// the catalog is reported in one line, exit 1. Linux only: macOS has no `/dev/full`, and std treats
 /// `EBADF` on stdout as a sink, so a read-only descriptor would not fail.
 #[cfg(target_os = "linux")]
 #[test]
@@ -119,18 +120,23 @@ fn help_reports_another_stdout_write_failure() {
         .write(true)
         .open("/dev/full")
         .unwrap_or_else(|error| panic!("open /dev/full: {error}"));
-    let output = Command::new(env!("CARGO_BIN_EXE_gran"))
-        .arg("--help")
-        .stdout(Stdio::from(full))
-        .output()
-        .unwrap_or_else(|error| panic!("run help with /dev/full as stdout: {error}"));
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.starts_with("gran: cannot write stdout"),
-        "{stderr:?}"
-    );
-    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    for args in [&["--help"][..], &["explore", "--list"]] {
+        let stdout = full
+            .try_clone()
+            .unwrap_or_else(|error| panic!("clone /dev/full: {error}"));
+        let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+            .args(args)
+            .stdout(Stdio::from(stdout))
+            .output()
+            .unwrap_or_else(|error| panic!("run {args:?} with /dev/full as stdout: {error}"));
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("gran: cannot write stdout"),
+            "{args:?}: {stderr:?}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr:?}");
+    }
 }
 
 #[test]
