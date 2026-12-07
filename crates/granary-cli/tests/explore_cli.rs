@@ -137,8 +137,12 @@ fn explore_refuses_a_bad_logging_value_before_anything_else() {
     let output = run(&["--log-format", "bogus", "explore"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("bogus"),
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "gran: --log-format: expected one of text, json; got \"bogus\"; run ",
+            "'gran --help' for usage.\n",
+        ),
         "{output:?}"
     );
 }

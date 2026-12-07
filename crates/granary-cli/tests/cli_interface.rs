@@ -54,14 +54,21 @@ fn attached_global_values_match_space_values() {
         ),
         (
             &["--log-unknown=private-value", "--help"],
-            "--log-unknown: not a logging option",
+            concat!(
+                "--log-unknown: not a logging option; the options are --log-format, ",
+                "--log-file, --log-filter, --log-config, --log-paths",
+            ),
         ),
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains(diagnostic), "{error}");
+        assert_eq!(
+            error,
+            format!("gran: {diagnostic}; run 'gran --help' for usage.\n"),
+            "{output:?}"
+        );
         assert!(!error.contains("private-value"), "{error}");
     }
 }
@@ -255,14 +262,22 @@ fn help_skips_log_initialization_and_leaves_usage_failures_on_stderr() {
         .unwrap_or_else(|error| panic!("run gran: {error}"));
     assert!(stdout(output).contains("gran cat <volume>"));
 
-    for args in [
-        &["unknown", "--help"][..],
-        &["overlay", "unknown", "--help"],
+    for (args, expected) in [
+        (
+            &["unknown", "--help"][..],
+            "gran: unknown command; run 'gran --help' for usage.\n",
+        ),
+        (
+            &["overlay", "unknown", "--help"],
+            "gran overlay: unknown command; run 'gran overlay --help' for usage.\n",
+        ),
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(
-            output.stdout.is_empty() && !output.stderr.is_empty(),
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            expected,
             "{output:?}"
         );
     }
@@ -466,33 +481,45 @@ fn global_options_are_given_once_and_never_swallow_each_other() {
 /// attached option is named without its value.
 #[test]
 fn cat_takes_attached_option_values() {
-    for (args, diagnostic) in [
+    for (args, expected) in [
         (
             &["cat", "--seq=0", "v", "p"][..],
-            "gran cat: --seq: seq 0 is never a head",
+            concat!(
+                "gran cat: --seq: seq 0 is never a head — a root cannot be stored there ",
+                "at all, so the usable seq range is 1 ..= 18446744073709551614; run ",
+                "'gran cat --help' for usage.\n",
+            ),
         ),
         (
             &["cat", "v", "p", "--seq="],
-            "gran cat: --seq: \"\" is not a decimal seq",
+            concat!(
+                "gran cat: --seq: \"\" is not a decimal seq — ASCII digits only, with no ",
+                "sign, separator or unit; run 'gran cat --help' for usage.\n",
+            ),
         ),
         (
             &["cat", "--endpoint=https://example.invalid", "v", "p"],
-            "gran cat: --pin sha256/... is required",
+            concat!(
+                "gran cat: --pin sha256/... is required: cat reads through a granary server ",
+                "over pinned TLS, and there is no unpinned route. GRANARY_TLS_PINS is NOT ",
+                "read on this path — an exported value does not supply this, deliberately ",
+                "(see `parse_cat`); run 'gran cat --help' for usage.\n",
+            ),
         ),
         (
             &["cat", "--bogus=private-value", "v", "p"],
-            "gran cat: unknown flag --bogus;",
+            "gran cat: unknown flag --bogus; run 'gran cat --help' for usage.\n",
         ),
         (
             &["cat", "--=private-value", "v", "p"],
-            "gran cat: unknown flag --;",
+            "gran cat: unknown flag --; run 'gran cat --help' for usage.\n",
         ),
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.starts_with(diagnostic), "{args:?}: {stderr:?}");
+        assert_eq!(stderr, expected, "{args:?}");
         assert!(!stderr.contains("private-value"), "{args:?}: {stderr:?}");
         assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr:?}");
     }
@@ -609,8 +636,16 @@ fn completion_scripts_and_queries_use_the_command_tree() {
         &["completion", "bash", "extra"],
     ] {
         let output = run(args);
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty() && !output.stderr.is_empty());
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            concat!(
+                "gran completion: expected bash, zsh, or fish; run ",
+                "'gran completion --help' for usage.\n",
+            ),
+            "{args:?}"
+        );
     }
 }
 
@@ -1169,7 +1204,14 @@ fn support_bundle_help_checks_logging_values_like_every_help_form() {
         assert!(output.stdout.is_empty(), "{args:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr:?}");
-        assert!(stderr.contains("--log-format"), "{args:?}: {stderr:?}");
+        assert_eq!(
+            stderr,
+            concat!(
+                "gran: --log-format: expected one of text, json; got \"bogus\"; run ",
+                "'gran --help' for usage.\n",
+            ),
+            "{args:?}"
+        );
     }
 }
 
