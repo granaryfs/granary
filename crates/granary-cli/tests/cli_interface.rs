@@ -225,6 +225,20 @@ fn help_and_version_succeed_on_stdout() {
     assert_eq!(stdout(run(&["help", "overlay"])), overlay);
 }
 
+/// `gran help --help`, `gran help -h` and `gran completion --help` are help
+/// requests too: each help alias answers exactly what `gran --help`
+/// answers, and completion help names the shells.
+#[test]
+fn help_request_spellings_answer_help_on_stdout() {
+    for args in [&["help", "--help"][..], &["help", "-h"]] {
+        assert_eq!(stdout(run(args)), stdout(run(&["--help"])), "{args:?}");
+    }
+    assert_eq!(
+        stdout(run(&["completion", "--help"])),
+        "gran completion bash|zsh|fish\n"
+    );
+}
+
 #[test]
 fn help_has_short_sections_and_color_respects_the_requested_mode() {
     let plain = stdout(run(&["--help"]));
@@ -1177,6 +1191,21 @@ fn publish_json_usage_errors_keep_one_report_on_stdout() {
     );
 }
 
+/// The text-mode twin of the JSON-mode `--bogus` row in
+/// [`publish_json_usage_errors_keep_one_report_on_stdout`] (the
+/// `--PRIVATE_SENTINEL` rows in `publish_configuration.rs` are JSON mode
+/// too): one usage line on stderr, exit 2, nothing on stdout.
+#[test]
+fn publish_text_unknown_option_is_one_usage_line() {
+    let output = run(&["publish", "store", "source", "vol", "--bogus"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "gran publish: usage-error: unknown publish option; run 'gran publish --help' for usage.\n"
+    );
+}
+
 /// A usage error stays one line even when the argument it quotes carries a
 /// newline or a terminal escape.
 #[test]
@@ -1231,6 +1260,34 @@ fn overlay_parse_failures_name_the_problem() {
         (
             &["overlay", "reconcile", "--store-dir"],
             "gran overlay reconcile: --store-dir needs a value; run 'gran overlay reconcile --help' for usage.\n",
+        ),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            expected,
+            "{args:?}"
+        );
+    }
+}
+
+/// An unknown discard option is named on one line, never echoed with a
+/// value the caller typed, as the parser unit test asserts
+/// (`overlay_discard/tests.rs`). An attached `--name=value` is not
+/// option-shaped, so it is refused as an operand and no part of the word
+/// is echoed.
+#[test]
+fn overlay_discard_refuses_an_unknown_option_by_name() {
+    for (args, expected) in [
+        (
+            &["overlay", "discard", "--frobnicate"][..],
+            "gran overlay discard: unknown option --frobnicate; run 'gran overlay discard --help' for usage.\n",
+        ),
+        (
+            &["overlay", "discard", "--frobnicate=private-value"],
+            "gran overlay discard: unexpected argument; run 'gran overlay discard --help' for usage.\n",
         ),
     ] {
         let output = run(args);
