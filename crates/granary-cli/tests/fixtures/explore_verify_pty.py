@@ -33,16 +33,18 @@ def resize(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def spawn(args, cwd=None, stderr=None):
+def spawn(args, cwd=None, stderr=None, term="xterm"):
     """Run args on a new pseudo-terminal, in `cwd`, with stderr on the write
-    end of a pipe when one is given. The child is the terminal's session
-    leader in its foreground, so gran finds a terminal it may open; it exits
-    111 if the terminal modes were not restored."""
+    end of a pipe when one is given and TERM set to `term`. The child is the
+    terminal's session leader in its foreground, so gran finds a terminal it
+    may open; it exits 111 if the terminal modes were not restored."""
     pid, fd = pty.fork()
     if pid == 0:
         resize(0, 100, 24)
         original = termios.tcgetattr(0)
-        result = subprocess.run(args, env=CHILD_ENV, cwd=cwd, stderr=stderr)
+        result = subprocess.run(
+            args, env={**CHILD_ENV, "TERM": term}, cwd=cwd, stderr=stderr
+        )
         os._exit(result.returncode if termios.tcgetattr(0) == original else 111)
     return pid, fd
 
@@ -126,7 +128,7 @@ def check_view(binary, root, *needles):
         close_terminal(pid, fd)
 
 
-def refuse(binary, cwd, path, shown_path, error):
+def refuse(binary, cwd, path, shown_path, error, term="xterm"):
     """Open the view on `cwd`/`path`, which cannot be anchored: exit 2 with
     one line on stderr naming the path and the anchor's error, and not one
     byte on the terminal. The child could have opened that terminal (it is
@@ -138,9 +140,13 @@ def refuse(binary, cwd, path, shown_path, error):
     exact text the line names it by, so a byte the path holds outside
     printable ASCII is pinned in its escaped form, not recomputed here.
     The child runs in `cwd` and is given a relative path, so no pinned line
-    depends on the name of the scratch directory, whatever TMPDIR is."""
+    depends on the name of the scratch directory, whatever TMPDIR is. `term`
+    is the child's TERM, so a row can pin a refusal that precedes the
+    terminal-type check."""
     read_end, write_end = os.pipe()
-    pid, fd = spawn([binary, "explore", "--verify", path], cwd=cwd, stderr=write_end)
+    pid, fd = spawn(
+        [binary, "explore", "--verify", path], cwd=cwd, stderr=write_end, term=term
+    )
     os.close(write_end)
     try:
         status, shown = read_until_exit(pid, fd)
@@ -175,6 +181,18 @@ with tempfile.TemporaryDirectory(prefix="gran-explore-verify-") as scratch:
     (source / "example.txt").write_text("granary\n")
     if case == "missing":
         refuse(binary, root, "missing", "missing", "No such file or directory (os error 2)")
+    elif case == "missing-dumb-term":
+        # The starting path is anchored before the terminal type is checked,
+        # so TERM=dumb does not replace the missing-path refusal with the
+        # terminal-type one.
+        refuse(
+            binary,
+            root,
+            "missing",
+            "missing",
+            "No such file or directory (os error 2)",
+            term="dumb",
+        )
     elif case == "non-ascii":
         # The operand as the child's argv holds it, so `é` reaches gran as
         # its two UTF-8 bytes; the line shows each as `\xHH`, not the
