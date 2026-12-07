@@ -17,16 +17,21 @@ fn recovery_dispatch_uses_checked_flags_and_redacts_signing_paths() {
     let seed = store.join("txn/PRIVATE_SEED_SENTINEL");
     std::fs::write(&seed, [0x55; 32]).unwrap();
     let mut cases = 0;
-    for (writer, code, refusal) in [
+    for (writer, code, refusal, full_line) in [
         (
             "01010101010101010101010101010101",
             1,
             "RecoveryManagedPaths: signing material and store must not nest",
+            None,
         ),
         (
             "bad",
             2,
             "--writer must contain exactly 32 lowercase hexadecimal digits",
+            Some(concat!(
+                "gran recover: --writer must contain exactly 32 lowercase hexadecimal ",
+                "digits; run 'gran recover --help' for usage.\n",
+            )),
         ),
     ] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_gran"))
@@ -58,6 +63,9 @@ fn recovery_dispatch_uses_checked_flags_and_redacts_signing_paths() {
             (Some(code), true, true, false, Ok(vec![0x55; 32])),
             "{stdout}{stderr}"
         );
+        if let Some(line) = full_line {
+            assert_eq!(stderr, line, "{stdout}{stderr}");
+        }
         cases += 1;
     }
     assert_eq!(cases, 2);

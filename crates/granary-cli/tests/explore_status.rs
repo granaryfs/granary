@@ -212,6 +212,34 @@ fn drive(fixture: &Fixture, journey: &str) {
     );
 }
 
+/// Build the `gran explore <args>` command the usage-error rows share:
+/// stdin closed, TERM a usable terminal type, and the fixture pin exported
+/// as `GRANARY_TLS_PINS`, so the missing-pin refusal names the environment
+/// it proves is not read. The caller's logging and color preferences are
+/// not inherited, as `cli_interface.rs` does it, so the rows always run
+/// with the same environment they assert against.
+fn explore_command(pin: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gran"));
+    for name in [
+        "RUST_LOG",
+        "GRANARY_LOG_FORMAT",
+        "GRANARY_LOG_FILE",
+        "GRANARY_LOG_FILTER",
+        "GRANARY_LOG_CONFIG",
+        "GRANARY_LOG_PATHS",
+        "NO_COLOR",
+        "TERM",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .arg("explore")
+        .stdin(Stdio::null())
+        .env("TERM", "xterm")
+        .env("GRANARY_TLS_PINS", pin);
+    command
+}
+
 #[test]
 fn status_reads_on_open_and_on_r_only_and_keeps_each_state_visible() {
     let fixture = serve(vec![
@@ -312,16 +340,6 @@ fn status_reports_a_server_that_stops_answering_as_a_failed_read() {
 #[test]
 fn status_outside_a_terminal_and_bad_arguments_are_usage_errors() {
     let pin = format!("sha256/{}", granary_net::b64::encode_pin(&[7; 32]));
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gran"))
-            .arg("explore")
-            .args(args)
-            .stdin(Stdio::null())
-            .env("TERM", "xterm")
-            .env("GRANARY_TLS_PINS", &pin)
-            .output()
-            .unwrap_or_else(|error| panic!("gran explore: {error}"))
-    };
     for (args, needle) in [
         (
             vec![
@@ -333,42 +351,6 @@ fn status_outside_a_terminal_and_bad_arguments_are_usage_errors() {
                 &pin,
             ],
             "gran explore: --status requires an interactive terminal",
-        ),
-        (
-            vec!["--status", "photos", "--endpoint", "https://127.0.0.1:9"],
-            "gran explore: --status needs --pin sha256/...",
-        ),
-        (
-            vec!["--status", "photos", "--pin", &pin],
-            "gran explore: --status needs --endpoint <url>",
-        ),
-        (
-            vec![
-                "--status",
-                "bad/name",
-                "--endpoint",
-                "https://h:1",
-                "--pin",
-                &pin,
-            ],
-            "gran explore: --status: ",
-        ),
-        (
-            vec!["--endpoint", "https://h:1", "--pin", &pin],
-            "gran explore: --status needs a volume name",
-        ),
-        (
-            vec![
-                "--status",
-                "v",
-                "--endpoint",
-                "https://h:1",
-                "--pin",
-                &pin,
-                "--root-key",
-                "ed25519:00",
-            ],
-            "gran explore: unknown option --root-key with --status",
         ),
         // The transport is built before the terminal check and makes no
         // connection, so a refused endpoint is a usage error here too. Its
@@ -386,7 +368,10 @@ fn status_outside_a_terminal_and_bad_arguments_are_usage_errors() {
             "gran explore: base url: must be an absolute https:// URL",
         ),
     ] {
-        let output = run(&args);
+        let output = explore_command(&pin)
+            .args(&args)
+            .output()
+            .unwrap_or_else(|error| panic!("gran explore: {error}"));
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -405,6 +390,67 @@ fn status_outside_a_terminal_and_bad_arguments_are_usage_errors() {
         String::from_utf8_lossy(&help.stdout)
             .contains("gran explore --status <volume> --endpoint <url> --pin sha256/...")
     );
+}
+
+/// Each `--status` parser refusal is one exact line ending in the pointer
+/// to --help, asserted whole rather than by prefix.
+#[test]
+fn status_parser_refusals_are_one_exact_line_with_the_usage_pointer() {
+    let pin = format!("sha256/{}", granary_net::b64::encode_pin(&[7; 32]));
+    for (args, expected) in [
+        (
+            vec!["--status", "photos", "--endpoint", "https://127.0.0.1:9"],
+            concat!(
+                "gran explore: --status needs --pin sha256/...: Status reads over pinned ",
+                "TLS only. GRANARY_TLS_PINS is not read here; run 'gran explore --help' ",
+                "for usage.\n",
+            ),
+        ),
+        (
+            vec!["--status", "photos", "--pin", &pin],
+            "gran explore: --status needs --endpoint <url>; run 'gran explore --help' for usage.\n",
+        ),
+        (
+            vec![
+                "--status",
+                "bad/name",
+                "--endpoint",
+                "https://h:1",
+                "--pin",
+                &pin,
+            ],
+            "gran explore: --status: volume name byte 0x2f (DNS-1123: [a-z0-9-]); run 'gran explore --help' for usage.\n",
+        ),
+        (
+            vec!["--endpoint", "https://h:1", "--pin", &pin],
+            "gran explore: --status needs a volume name; run 'gran explore --help' for usage.\n",
+        ),
+        (
+            vec![
+                "--status",
+                "v",
+                "--endpoint",
+                "https://h:1",
+                "--pin",
+                &pin,
+                "--root-key",
+                "ed25519:00",
+            ],
+            "gran explore: unknown option --root-key with --status; run 'gran explore --help' for usage.\n",
+        ),
+    ] {
+        let output = explore_command(&pin)
+            .args(&args)
+            .output()
+            .unwrap_or_else(|error| panic!("gran explore: {error}"));
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            expected,
+            "{args:?}"
+        );
+    }
 }
 
 #[test]

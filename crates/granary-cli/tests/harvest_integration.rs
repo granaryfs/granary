@@ -112,6 +112,28 @@ fn write_basic_tree(root: &Path) {
 
 // ------------------------------------------------------------- binary driver
 
+/// Build a `gran` command without inheriting a logging or color preference,
+/// as `cli_interface.rs` does, so the caller's environment cannot change
+/// what these rows read back: logging starts before the operand count is
+/// refused, so an inherited `GRANARY_LOG_FILTER=debug` would put the
+/// startup `log.config` event on stderr ahead of the usage line.
+fn gran_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gran"));
+    for name in [
+        "RUST_LOG",
+        "GRANARY_LOG_FORMAT",
+        "GRANARY_LOG_FILE",
+        "GRANARY_LOG_FILTER",
+        "GRANARY_LOG_CONFIG",
+        "GRANARY_LOG_PATHS",
+        "NO_COLOR",
+        "TERM",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
 struct HarvestOutput {
     success: bool,
     stdout: String,
@@ -601,7 +623,7 @@ fn extra_argument_is_a_usage_error() {
     let store = ScratchDir::new();
     let store_dir = store.path().join("store");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_gran"))
+    let out = gran_command()
         .arg("harvest")
         .arg(source.path())
         .arg(&store_dir)
@@ -613,6 +635,14 @@ fn extra_argument_is_a_usage_error() {
         Some(2),
         "extra argument must be a usage error, stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty(), "a usage error must not write stdout");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        concat!(
+            "gran harvest: expected 2 positional arguments (source-dir, store-dir), got 3; ",
+            "run 'gran harvest --help' for usage.\n",
+        )
     );
     assert!(
         !store_dir.exists(),
@@ -864,7 +894,7 @@ fn a_leading_double_dash_marks_operands() {
     fs::write(dir.join("--"), b"x\n").unwrap_or_else(|e| panic!("{e}"));
     write_basic_tree(&dir.join("--source"));
     let gran = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_gran"))
+        gran_command()
             .current_dir(dir)
             .args(args)
             .output()
@@ -895,20 +925,28 @@ fn a_leading_double_dash_marks_operands() {
         String::from_utf8_lossy(&named_help.stderr),
         "gran verify: --help is neither a granary store nor a granary cache (no recognizable marker)\n"
     );
-    for (args, diagnostic) in [
+    for (args, expected) in [
         (
             &["thresh", "--", "a", "b"][..],
-            "gran thresh: expected 1 positional argument (file), got 3",
+            concat!(
+                "gran thresh: expected 1 positional argument (file), got 3; run ",
+                "'gran thresh --help' for usage.\n",
+            ),
         ),
         (
             &["verify", "--"],
-            "gran verify: expected 1 positional argument (store-or-cache root), got 0",
+            concat!(
+                "gran verify: expected 1 positional argument (store-or-cache root), got 0; ",
+                "run 'gran verify --help' for usage.\n",
+            ),
         ),
     ] {
         let output = gran(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).starts_with(diagnostic),
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            expected,
             "{args:?}: {output:?}"
         );
     }

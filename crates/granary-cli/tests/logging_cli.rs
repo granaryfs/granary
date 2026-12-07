@@ -805,9 +805,12 @@ fn the_flag_source_selects_json_and_a_file_and_refuses_a_malformed_value() {
 
     let malformed = gran(&["--log-format", "xml", "thresh", input], &[]);
     assert_eq!(malformed.status.code(), Some(2));
-    assert!(
-        text(&malformed.stderr)
-            .contains("gran: --log-format: expected one of text, json; got \"xml\""),
+    assert_eq!(
+        text(&malformed.stderr),
+        concat!(
+            "gran: --log-format: expected one of text, json; got \"xml\"; run 'gran --help' ",
+            "for usage.\n",
+        ),
         "{}",
         text(&malformed.stderr)
     );
@@ -839,24 +842,34 @@ fn the_environment_source_selects_json_and_refuses_a_malformed_value() {
 
     let malformed = gran(&["thresh", input], &[("GRANARY_LOG_FORMAT", "xml")]);
     assert_eq!(malformed.status.code(), Some(2));
-    assert!(
-        text(&malformed.stderr)
-            .contains("gran: GRANARY_LOG_FORMAT: expected one of text, json; got \"xml\""),
+    assert_eq!(
+        text(&malformed.stderr),
+        concat!(
+            "gran: GRANARY_LOG_FORMAT: expected one of text, json; got \"xml\"; run ",
+            "'gran --help' for usage.\n",
+        ),
         "{}",
         text(&malformed.stderr)
     );
+    assert_eq!(text(&malformed.stdout), "", "a refused run does no work");
 
     let filter = gran(
         &["thresh", input],
         &[("GRANARY_LOG_FILTER", "granary_client=loud")],
     );
     assert_eq!(filter.status.code(), Some(2));
-    assert!(
-        text(&filter.stderr)
-            .contains("GRANARY_LOG_FILTER: \"granary_client=loud\" was not understood"),
+    assert_eq!(
+        text(&filter.stderr),
+        concat!(
+            "gran: GRANARY_LOG_FILTER: \"granary_client=loud\" was not understood ",
+            "(error parsing level filter: expected one of \"off\", \"error\", \"warn\", ",
+            "\"info\", \"debug\", \"trace\", or a number 0-5); run 'gran --help' for ",
+            "usage.\n",
+        ),
         "{}",
         text(&filter.stderr)
     );
+    assert_eq!(text(&filter.stdout), "", "a refused run does no work");
 }
 
 #[test]
@@ -875,22 +888,44 @@ fn the_file_source_selects_json_and_refuses_a_malformed_value() {
         text(&run.stderr)
     );
 
-    let malformed = config(&dir, "format = xml\n");
-    let malformed_arg = malformed.to_str().unwrap_or_default();
-    let run = gran(&["--log-config", malformed_arg, "thresh", input], &[]);
+    // Both refused rows name the configuration path, and the CLI escapes
+    // control characters and Unicode line separators in the diagnostic, so
+    // they run from the scratch directory and pass a relative `log.conf`: a
+    // spelling this test controls, not the TMPDIR-derived fixture path.
+    let in_dir = |args: &[&str], env: &[(&str, &str)]| {
+        gran_command(args, env)
+            .current_dir(dir.path())
+            .output()
+            .unwrap_or_else(|e| panic!("gran did not run: {e}"))
+    };
+    config(&dir, "format = xml\n");
+    let run = in_dir(&["--log-config", "log.conf", "thresh", input], &[]);
     assert_eq!(run.status.code(), Some(2));
-    let want = format!("gran: {malformed_arg}: format: expected one of text, json; got \"xml\"");
-    assert!(text(&run.stderr).contains(&want), "{}", text(&run.stderr));
-
-    fs::set_permissions(&valid, fs::Permissions::from_mode(0o666))
-        .unwrap_or_else(|e| panic!("{e}"));
-    let run = gran(&["thresh", input], &[("GRANARY_LOG_CONFIG", valid_arg)]);
-    assert_eq!(run.status.code(), Some(2));
-    assert!(
-        text(&run.stderr).contains("writable by group or other"),
+    assert_eq!(
+        text(&run.stderr),
+        concat!(
+            "gran: log.conf: format: expected one of text, json; got \"xml\"; run 'gran ",
+            "--help' for usage.\n",
+        ),
         "{}",
         text(&run.stderr)
     );
+    assert_eq!(text(&run.stdout), "", "a refused run does no work");
+
+    fs::set_permissions(&valid, fs::Permissions::from_mode(0o666))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let run = in_dir(&["thresh", input], &[("GRANARY_LOG_CONFIG", "log.conf")]);
+    assert_eq!(run.status.code(), Some(2));
+    assert_eq!(
+        text(&run.stderr),
+        concat!(
+            "gran: log.conf: the log configuration is writable by group or other; run ",
+            "'gran --help' for usage.\n",
+        ),
+        "{}",
+        text(&run.stderr)
+    );
+    assert_eq!(text(&run.stdout), "", "a refused run does no work");
 }
 
 #[test]
@@ -1096,5 +1131,13 @@ fn color_applies_only_to_text_telemetry_on_stderr() {
     let invalid = gran(&["--color", "blue", "thresh", path], &[]);
     assert_eq!(invalid.status.code(), Some(2));
     assert!(invalid.stdout.is_empty());
-    assert!(text(&invalid.stderr).contains("auto, always, or never"));
+    assert_eq!(
+        text(&invalid.stderr),
+        concat!(
+            "gran: --color: expected auto, always, or never; run 'gran --help' for ",
+            "usage.\n",
+        ),
+        "{}",
+        text(&invalid.stderr)
+    );
 }
