@@ -152,6 +152,40 @@ impl SinkWorker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Wait for the worker's own completion signal, then report whether the
+    /// drain finished.
+    ///
+    /// `close` waits only `CLOSE_BOUND` and then detaches a worker that is
+    /// still draining, so `drained` can be false while the drain proceeds. A
+    /// row that asserts the drain itself waits on `done` — the condvar the
+    /// worker notifies as its last act — with a generous bound so a regression
+    /// is a red rather than a hung suite. Safe after `close` even when `close`
+    /// detached the handle: the worker still holds `Arc<Shared>` and still
+    /// sets `finished` before it exits.
+    ///
+    /// Deliberately a copy of `close`'s wait — the same `finished` predicate
+    /// and the same poison handling — rather than a helper `close` calls
+    /// too: sharing the helper would move `close`'s wait into it and rewrite
+    /// production source, and this test-only change keeps production source
+    /// unchanged. The copy must keep matching `close`'s wait: a change to
+    /// the worker's completion signal belongs in both.
+    #[cfg(test)]
+    pub(crate) fn drained_wait(&self, bound: Duration) -> bool {
+        let guard = match self.shared.finished.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let (guard, _timeout) = match self
+            .shared
+            .done
+            .wait_timeout_while(guard, bound, |done| !*done)
+        {
+            Ok(pair) => pair,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard
+    }
+
     /// Stop accepting, drain what is queued, write any outstanding
     /// accounting, and wait for the worker to finish.
     ///
