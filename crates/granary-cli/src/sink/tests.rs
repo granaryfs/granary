@@ -102,6 +102,22 @@ impl Destination {
     }
 }
 
+/// A [`Destination`] released on drop.
+///
+/// The sweep subcase that keeps its destination held through `close` wraps it
+/// in one of these, so an assertion failure cannot leave the closer blocked
+/// in `join()` and the worker blocked in `write_all` for the rest of the test
+/// process.
+struct ReleaseOnDrop {
+    destination: Destination,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.destination.release();
+    }
+}
+
 impl Write for Destination {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.write_all(bytes)?;
@@ -1179,9 +1195,66 @@ fn every_event_seeded_sweep_inspects_held_queue_and_each_output_destination() {
                         );
                     }
                 }
-                original.release();
+                // One no-file subcase keeps the destination held through
+                // close(), so the worker is still blocked inside `write_all`
+                // and close() must wait out its bound and detach — the
+                // loaded-host path the other subcases hit only by luck.
+                // `close` runs on its own thread and this row receives its
+                // return with a bounded recv_timeout: an unconditional join
+                // never returns, so a close() called here would hang the row
+                // past its assertion instead of failing at it. The 20 s
+                // receive deadline covers scheduling the newly spawned closer
+                // and delivering its channel message as well as close()'s own
+                // bound — generous, not immune to a heavily throttled host.
+                // With the destination still held the worker cannot finish,
+                // so right after close() returns a short completion wait must
+                // still come back unfinished: the subcase observes the
+                // unfinished worker deterministically, without inspecting
+                // whether close() detached the handle. A guard releases the
+                // held destination on drop, so an assertion failure cannot
+                // leave the closer blocked in `join()` and the worker blocked
+                // in `write_all` for the rest of the test process; the
+                // subcase then waits out the drain on the worker's own
+                // completion signal rather than racing CLOSE_BOUND. One close
+                // bound and one short completion wait per sweep run.
+                let mut worker =
+                    if !to_file && format == LogFormat::Text && policy == LogPaths::Redacted {
+                        let release_on_drop = ReleaseOnDrop {
+                            destination: original.clone(),
+                        };
+                        let (returned, waiter) = mpsc::channel();
+                        let on_its_own_thread = std::thread::spawn(move || {
+                            worker.close();
+                            let _reported = returned.send(worker);
+                        });
+                        let outcome = waiter.recv_timeout(Duration::from_secs(20));
+                        assert!(
+                            outcome.is_ok(),
+                            "no close() return arrived within {:?} — the destination is \
+                             held, so the worker is blocked inside write_all and close() \
+                             must wait out its bound and detach; a join never returns",
+                            Duration::from_secs(20)
+                        );
+                        let worker = outcome.expect("checked above");
+                        assert!(
+                            !worker.drained_wait(Duration::from_millis(50)),
+                            "the destination is held, so the worker cannot finish: the \
+                             completion signal must stay unset for {:?} after close() \
+                             returns",
+                            Duration::from_millis(50)
+                        );
+                        let _joined = on_its_own_thread.join();
+                        drop(release_on_drop);
+                        worker
+                    } else {
+                        original.release();
+                        worker
+                    };
                 worker.close();
-                assert!(worker.drained(), "sweep must drain the actual destination");
+                assert!(
+                    worker.drained_wait(Duration::from_secs(20)),
+                    "sweep must drain the actual destination"
+                );
                 let local = original.written();
                 let outputs = if to_file {
                     assert!(
