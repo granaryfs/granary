@@ -116,6 +116,119 @@ fn lock_and_guard_keep_default_creation_and_reopen_modes() {
     }
 }
 
+/// A duplicate descriptor of the cache's writer lock: a second
+/// descriptor for the lock file's open file description, held open
+/// past the cache's own release point. What the rows below establish
+/// is the reference mechanism: a plain close leaves the flock held
+/// while another descriptor of the same open file description is
+/// open, and an explicit `LOCK_UN` releases it. A child launched by a
+/// concurrent test holding an inherited descriptor is the likely way
+/// such a reference existed in #110's intermittent `WouldBlock` —
+/// `std::process::Command` spawns the child with `posix_spawn`, or
+/// fork+exec when `posix_spawn` cannot run (a `pre_exec` closure,
+/// uid/gid or group changes, …), and either way the child inherits
+/// the parent's open descriptors until the exec applies
+/// close-on-exec — but the rows prove the mechanism, not the launch,
+/// and not which launch held the reference in either failure.
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "the `_lock` name is the field's own; the test reads it to duplicate the descriptor"
+)]
+fn duplicate_writer_lock(cache: &Cache) -> File {
+    let Mode::Writer(w) = &cache.mode else {
+        panic!("the cache must hold the writer lock");
+    };
+    w._lock
+        .file()
+        .try_clone()
+        .unwrap_or_else(|e| panic!("try_clone lock: {e}"))
+}
+
+/// The writer lock is released by the cache's destruction — really
+/// released, even while another descriptor for the lock file's open
+/// file description is still open. That is the lock-lifetime half of
+/// #110: `flock`'s `LOCK_UN` releases the lock while a duplicate
+/// descriptor holds it open, and a plain close leaves it held while
+/// one is; a cache dropped while such a duplicate exists (however it
+/// arose — [`duplicate_writer_lock`] gives the likely launch path)
+/// must not leave its flock held on that copy, or the next
+/// same-process open would see `WouldBlock` and degrade instead of
+/// taking the lock. This row holds the copy open, deterministically,
+/// while the cache drops.
+#[test]
+fn an_open_copy_of_the_lock_descriptor_does_not_keep_the_writer_lock_after_drop() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("cache");
+    let cache = open(&root, 1_000_000);
+    let inherited = duplicate_writer_lock(&cache);
+    drop(cache);
+    let reopened = open(&root, 1_000_000);
+    assert!(
+        !reopened.is_read_only_degraded(),
+        "the writer lock must be released when the cache is dropped, even while an open copy \
+         of its lock descriptor exists"
+    );
+    drop(reopened);
+    drop(inherited);
+}
+
+/// [`Cache::close`] is the same release point: it ends by dropping
+/// the writer state, so the explicit unlock must cover it exactly as
+/// it covers a bare drop.
+#[test]
+fn an_open_copy_of_the_lock_descriptor_does_not_keep_the_writer_lock_after_close() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("cache");
+    let cache = open(&root, 1_000_000);
+    let inherited = duplicate_writer_lock(&cache);
+    cache.close().unwrap_or_else(|e| panic!("{e}"));
+    let reopened = open(&root, 1_000_000);
+    assert!(
+        !reopened.is_read_only_degraded(),
+        "the writer lock must be released when the cache is closed, even while an open copy \
+         of its lock descriptor exists"
+    );
+    drop(reopened);
+    drop(inherited);
+}
+
+/// Verify's own lock has the same lifetime discipline: callers that
+/// verify twice (several verify tests run `run_capture` twice)
+/// reacquire it, so its release must not wait on a second descriptor
+/// of the same open file description either. The first verify's lock
+/// descriptor is duplicated while the lock is held, the verify ends,
+/// and the second verify must still take the lock — not degrade to
+/// report-only on the duplicate's account.
+#[test]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "the `_lock` name is the field's own; the test reads it to duplicate the descriptor"
+)]
+fn an_open_copy_of_the_lock_descriptor_does_not_keep_the_verify_lock_after_verify() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("cache");
+    let cache = open(&root, 1_000_000);
+    cache.close().unwrap_or_else(|e| panic!("{e}"));
+    let anchored = crate::fsguard::at::anchor(&root, false).unwrap_or_else(|e| panic!("{e}"));
+    let first = Cache::open_for_verify(&anchored, &root).unwrap_or_else(|e| panic!("{e}"));
+    let VerifyCache::WithIndex { _lock, .. } = &first else {
+        panic!("a freshly closed cache must verify with its index");
+    };
+    let inherited = _lock
+        .file()
+        .try_clone()
+        .unwrap_or_else(|e| panic!("try_clone lock: {e}"));
+    drop(first);
+    let second = Cache::open_for_verify(&anchored, &root).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        matches!(second, VerifyCache::WithIndex { .. }),
+        "verify's lock must be released when the verify ends, even while an open copy of its \
+         lock descriptor exists"
+    );
+    drop(second);
+    drop(inherited);
+}
+
 fn vol(s: &str) -> VolumeName {
     VolumeName::new(s.to_owned()).unwrap_or_else(|e| panic!("{e}"))
 }

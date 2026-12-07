@@ -124,6 +124,7 @@ pub mod fuzz_probe;
 pub(crate) mod harvest;
 pub(crate) mod head;
 pub(crate) mod http_store;
+pub(crate) mod lock;
 pub(crate) mod metrics;
 pub(crate) mod mount;
 pub(crate) mod netid;

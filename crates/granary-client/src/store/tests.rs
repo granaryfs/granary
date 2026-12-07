@@ -110,6 +110,36 @@ fn reopen_verifies() {
     drop(store);
 }
 
+/// The writer lock is released by the store's destruction — really
+/// released, even while another descriptor for the lock file's open
+/// file description is still open (the cache's `tests` module states
+/// the same discipline for its own lock). `try_clone` holds that copy
+/// open, deterministically, while the store drops; without the
+/// explicit unlock the reopen below would fail `Locked`. What the row
+/// establishes is the reference mechanism: a plain close leaves the
+/// lock held while the duplicate is open, an explicit unlock does
+/// not. A child launched while the store is held, inheriting the
+/// parent's open descriptors until its exec applies close-on-exec, is
+/// the likely way such a duplicate existed in the reported failures —
+/// likely, not established by this row.
+#[test]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "the `_lock` name is the field's own; the test reads it to duplicate the descriptor"
+)]
+fn an_open_copy_of_the_lock_descriptor_does_not_keep_the_store_lock_after_drop() {
+    let dir = ScratchDir::new();
+    let store = Store::open(&dir.0).unwrap_or_else(|e| panic!("{e}"));
+    let inherited = store
+        ._lock
+        .file()
+        .try_clone()
+        .unwrap_or_else(|e| panic!("try_clone lock: {e}"));
+    drop(store);
+    Store::open(&dir.0).unwrap_or_else(|e| panic!("reopen after drop: {e}"));
+    drop(inherited);
+}
+
 #[test]
 fn marker_tamper_rejected() {
     let dir = ScratchDir::new();
@@ -333,12 +363,13 @@ fn grain_source_get_on_tampered_bytes_is_corrupt() {
     assert!(GrainSource::has(&store, &id));
 }
 
-/// A derived `Debug` prints `_lock: File { fd: 3, path: … }` — an
-/// fd number that depends on how many files the process had open,
-/// and a second copy of the resolved path. Only the root is
-/// printed. The root is stripped before the fd check so a temp
-/// directory that happens to contain the letters `fd` cannot make
-/// this pass or fail by accident.
+/// A derived `Debug` prints
+/// `_lock: LockedFile(File { fd: 3, path: … })` — an fd number that
+/// depends on how many files the process had open, and a second copy
+/// of the resolved path. Only the root is printed. The root is
+/// stripped before the fd check so a temp directory that happens to
+/// contain the letters `fd` cannot make this pass or fail by
+/// accident.
 #[test]
 fn debug_prints_the_root_and_no_file_descriptor() {
     let dir = ScratchDir::new();

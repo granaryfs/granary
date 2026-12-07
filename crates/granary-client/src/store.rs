@@ -13,6 +13,7 @@ use std::os::unix::fs::{
 use std::path::{Component, Path, PathBuf};
 
 use crate::fsguard::{self, MarkerProbe};
+use crate::lock::LockedFile;
 
 use granary_core::grainsource::{GrainSource, GrainSourceError};
 use granary_core::hash::GrainId;
@@ -246,10 +247,18 @@ fn read_opened_marker(opened: io::Result<File>) -> io::Result<MarkerRead> {
 }
 
 /// An open store with the exclusive writer lock held (flock via
-/// `File::try_lock` — std, stable since 1.89). Dropping releases it.
+/// `File::try_lock` — std, stable since 1.89). Dropping releases it:
+/// `_lock`'s owner unlocks the flock explicitly before the descriptor
+/// closes, because a plain close leaves the lock held while another
+/// descriptor of the same open file description is open, and a
+/// same-process reopen right after the drop would otherwise observe
+/// `StoreError::Locked` (`File::unlock` releases the lock even while
+/// that other descriptor is open) — the window a concurrently
+/// launched process opens by inheriting the parent's descriptors
+/// until its exec applies close-on-exec.
 pub struct Store {
     root: PathBuf,
-    _lock: File,
+    _lock: LockedFile,
     pub(crate) publication_poisoned: bool,
     pub(crate) publication_temporary: u64,
     /// Every publication facade opened on this store fails its file syncs.
@@ -268,9 +277,10 @@ pub(crate) struct DirectoryFaults {
     pub(crate) read: Option<PathBuf>,
 }
 
-/// Hand-written: the derive would print `_lock: File { fd: 3, path: … }`,
-/// and the fd number depends on how many files the process had open,
-/// which is not a property of the store.
+/// Hand-written: the derive would print
+/// `_lock: LockedFile(File { fd: 3, path: … })`, and the fd number
+/// depends on how many files the process had open, which is not a
+/// property of the store.
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Store")
@@ -413,6 +423,10 @@ impl Store {
         let lock = fsguard::create_regular_lock(&root.join("lock"), true)
             .map_err(io_err(format!("create {}/lock", root.display())))?;
         lock_exclusive(&lock)?;
+        // Wrapped before any fallible work below, so a marker refusal
+        // or an `atomic_write`/sweep failure still releases the lock
+        // explicitly (`LockedFile`'s drop), not by close alone.
+        let lock = LockedFile::new(lock);
         let marker = root.join(MARKER_NAME);
         let expected = marker_contents();
         let create = match read_marker_bounded(&marker).map_err(io_err("read marker"))? {
@@ -527,6 +541,10 @@ impl Store {
         };
         let lock = open("lock", 0o600)?;
         lock_exclusive(&lock)?;
+        // Wrapped before the fallible marker read below for the same
+        // reason `open` wraps it: a custody or marker refusal must
+        // still release the lock explicitly, not by close alone.
+        let lock = LockedFile::new(lock);
         let mut bytes = Vec::new();
         open(MARKER_NAME, 0o444)?
             .take(MARKER_MAX_BYTES + 1)
@@ -540,7 +558,7 @@ impl Store {
         Ok((Self::locked(root, lock), directory))
     }
 
-    fn locked(root: PathBuf, lock: File) -> Self {
+    fn locked(root: PathBuf, lock: LockedFile) -> Self {
         Self {
             root,
             _lock: lock,
