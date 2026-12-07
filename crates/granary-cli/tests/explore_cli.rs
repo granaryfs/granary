@@ -257,8 +257,12 @@ fn verify_case(case: &str) {
 }
 
 #[test]
-fn explore_verify_on_a_terminal_refuses_a_missing_path_before_drawing() {
+fn explore_verify_on_a_terminal_refuses_a_root_it_cannot_anchor_before_drawing() {
     verify_case("missing");
+    verify_case("non-ascii");
+    verify_case("not-a-directory");
+    verify_case("symlink");
+    verify_case("ends-in-dotdot");
 }
 
 #[test]

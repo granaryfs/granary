@@ -25,21 +25,24 @@ BASE_ENV = {
     and key not in ("NO_COLOR", "COLORTERM", "TERM", "LANG")
 }
 
+# The environment of a `gran` run on the terminal.
+CHILD_ENV = {**BASE_ENV, "TERM": "xterm", "LANG": "C.UTF-8", "NO_COLOR": "1"}
+
 
 def resize(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def spawn(args):
-    """Run args on a new pseudo-terminal; the child exits 111 if the
-    terminal modes were not restored."""
+def spawn(args, cwd=None, stderr=None):
+    """Run args on a new pseudo-terminal, in `cwd`, with stderr on the write
+    end of a pipe when one is given. The child is the terminal's session
+    leader in its foreground, so gran finds a terminal it may open; it exits
+    111 if the terminal modes were not restored."""
     pid, fd = pty.fork()
     if pid == 0:
         resize(0, 100, 24)
         original = termios.tcgetattr(0)
-        result = subprocess.run(
-            args, env={**BASE_ENV, "TERM": "xterm", "LANG": "C.UTF-8", "NO_COLOR": "1"}
-        )
+        result = subprocess.run(args, env=CHILD_ENV, cwd=cwd, stderr=stderr)
         os._exit(result.returncode if termios.tcgetattr(0) == original else 111)
     return pid, fd
 
@@ -123,6 +126,39 @@ def check_view(binary, root, *needles):
         close_terminal(pid, fd)
 
 
+def refuse(binary, cwd, path, shown_path, error):
+    """Open the view on `cwd`/`path`, which cannot be anchored: exit 2 with
+    one line on stderr naming the path and the anchor's error, and not one
+    byte on the terminal. The child could have opened that terminal (it is
+    the session's foreground), so nothing drawn is what gran did, not what a
+    terminal refusing it forced; exit 2 also says the modes were restored
+    (`spawn` exits 111 otherwise). The line is read from a pipe of its own,
+    so the terminal must show nothing, not even the alternate screen's entry.
+    `path` is the operand as the child's argv holds it and `shown_path` the
+    exact text the line names it by, so a byte the path holds outside
+    printable ASCII is pinned in its escaped form, not recomputed here.
+    The child runs in `cwd` and is given a relative path, so no pinned line
+    depends on the name of the scratch directory, whatever TMPDIR is."""
+    read_end, write_end = os.pipe()
+    pid, fd = spawn([binary, "explore", "--verify", path], cwd=cwd, stderr=write_end)
+    os.close(write_end)
+    try:
+        status, shown = read_until_exit(pid, fd)
+    finally:
+        close_terminal(pid, fd)
+    # The write end is closed here and in the exited child: the pipe ends.
+    line = b""
+    while chunk := os.read(read_end, 65536):
+        line += chunk
+    os.close(read_end)
+    assert status == 2, (path, status, line, shown)
+    assert line == (
+        f"gran explore: --verify {shown_path}: {error}; run 'gran explore --help' for usage.\n".encode()
+    ), (path, line)
+    assert b"\x1b[?1049h" not in shown, (path, shown)
+    assert shown == b"", (path, shown)
+
+
 def harvest(binary, source, target):
     subprocess.run(
         [binary, "--quiet", "harvest", str(source), str(target)],
@@ -138,16 +174,42 @@ with tempfile.TemporaryDirectory(prefix="gran-explore-verify-") as scratch:
     source.mkdir()
     (source / "example.txt").write_text("granary\n")
     if case == "missing":
-        # Inside a terminal, a path that names no directory is still a
-        # usage error: exit 2 before the console draws, terminal untouched.
-        pid, fd = spawn([binary, "explore", "--verify", str(root / "absent")])
-        try:
-            status, data = read_until_exit(pid, fd)
-        finally:
-            close_terminal(pid, fd)
-        assert status == 2, (status, data)
-        assert b"\x1b[?1049h" not in data, data
-        assert b"gran explore: --verify " in data, data
+        refuse(binary, root, "missing", "missing", "No such file or directory (os error 2)")
+    elif case == "non-ascii":
+        # The operand as the child's argv holds it, so `é` reaches gran as
+        # its two UTF-8 bytes; the line shows each as `\xHH`, not the
+        # character and not a replacement.
+        refuse(
+            binary,
+            root,
+            "café/absent".encode(),
+            r"caf\xC3\xA9/absent",
+            "No such file or directory (os error 2)",
+        )
+    elif case == "not-a-directory":
+        refuse(
+            binary,
+            root,
+            "source/example.txt",
+            "source/example.txt",
+            "Not a directory (os error 20)",
+        )
+    elif case == "symlink":
+        # Refused, never resolved: the directory-only open reports a symlink
+        # as not a directory.
+        (root / "link").symlink_to(source)
+        refuse(binary, root, "link", "link", "Not a directory (os error 20)")
+    elif case == "ends-in-dotdot":
+        # Refused before any open: a final `.` or `..` is not a symlink, so
+        # O_NOFOLLOW would not bind, and `source` could be one. It is a real
+        # directory here, and the path is still refused.
+        refuse(
+            binary,
+            root,
+            "source/..",
+            "source/..",
+            "a path ending in `/.` or `/..` cannot be anchored without following",
+        )
     elif case == "corrupt":
         store = root / "store"
         harvest(binary, source, store)

@@ -185,17 +185,20 @@ pub(super) fn invoke(color: Color, start: Start) -> ExitCode {
         return ExitCode::from(2);
     }
     // The root is anchored here, before the console opens, so a path that
-    // names no directory is a usage error and the view checks only the
-    // directory anchored now.
+    // names no directory is a usage error, reported with the pointer to
+    // --help that explore's argument parsing errors carry, and the view
+    // checks only the directory anchored now.
     let verify_root = match &start {
         Opened::Verify(path) => match verify::anchor(path) {
             Ok(root) => Some(root),
             Err(error) => {
-                terminal::write_line(format_args!(
-                    "gran explore: --verify {}: {error}",
-                    verify::escaped_path(path)
-                ));
-                return ExitCode::from(2);
+                return crate::usage(
+                    format_args!(
+                        "gran explore: --verify {}: {error}",
+                        verify::escaped_path(path)
+                    ),
+                    "gran explore --help",
+                );
             }
         },
         Opened::Palette | Opened::Status(..) => None,
