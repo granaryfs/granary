@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2677
+// @file-disposition-lines: 2689
 // @file-disposition: SPLIT — DISCHARGED. All five children landed (paths, write,
 // marker, anchor, index_load); cache.rs is under the 3,000-line trigger and
 // owes no directive. Kept to say the split is finished rather than pending.
@@ -65,6 +65,7 @@ use granary_net::pin::{PIN_LEN, SpkiPin};
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 
 use crate::fsguard;
+use crate::lock::LockedFile;
 
 /// Not part of the curated crate surface (unlike `store::MARKER_NAME`)
 /// — nothing outside this module needs the marker's file name today.
@@ -395,7 +396,7 @@ type BySeqMap = BTreeMap<u64, GrainId>;
     )
 )]
 struct WriterState {
-    _lock: File,
+    _lock: LockedFile,
     /// The SAME path `Cache::root` holds for the `Cache` this state
     /// belongs to — set once, in `build_writer_state`, from that exact
     /// function's own `root: &Path` parameter (`Cache::open_with_free_space`'s
@@ -1753,7 +1754,7 @@ fn build_writer_state(
     root: &Path,
     quota_bytes: u64,
     free_space: Box<dyn FreeSpace>,
-    lock_file: File,
+    lock_file: LockedFile,
 ) -> Result<WriterState, CacheError> {
     let guard_path = root.join("guard");
     let guard_was_present = guard_path.exists();
@@ -1918,9 +1919,12 @@ pub(crate) enum VerifyCache {
     /// `size-mismatch`) on top of the object-integrity ones. The lock
     /// buys a coherent READ; nothing on this path writes.
     /// `_lock`: held only to keep the flock alive via RAII drop, never
-    /// read as a value (matches `Store`/`WriterState`'s identical
-    /// `_lock: File` convention).
-    WithIndex { _lock: File, index: VerifyIndex },
+    /// read as a value (matches `Store`/`WriterState`'s `_lock`
+    /// convention; [`LockedFile`] unlocks explicitly on drop).
+    WithIndex {
+        _lock: LockedFile,
+        index: VerifyIndex,
+    },
     /// The writer lock is HELD by another process — object-integrity
     /// findings alone (snapshot+journal have no generation permitting
     /// a coherent lockless read during compaction), never index
@@ -2041,8 +2045,13 @@ impl Cache {
 
         match lock_file.try_lock() {
             Ok(()) => {
+                // Wrapped before any fallible work below, so a marker
+                // mismatch or a `build_writer_state` failure still
+                // releases the lock explicitly (`LockedFile`'s drop),
+                // not by close alone.
+                let lock = LockedFile::new(lock_file);
                 check_marker(root, &expected_marker, true)?;
-                let state = build_writer_state(root, quota_bytes, free_space, lock_file)?;
+                let state = build_writer_state(root, quota_bytes, free_space, lock)?;
                 Ok(Self {
                     root: root.to_owned(),
                     mode: Mode::Writer(Box::new(state)),
@@ -2121,7 +2130,7 @@ impl Cache {
         .map_err(io_err("open lock"))?;
         match lock.try_lock() {
             Ok(()) => Ok(VerifyCache::WithIndex {
-                _lock: lock,
+                _lock: LockedFile::new(lock),
                 index: load_index_read_only(root, display_root)?,
             }),
             Err(TryLockError::WouldBlock) => Ok(VerifyCache::ReportOnly),
@@ -2625,11 +2634,14 @@ impl Cache {
     ///
     /// Consumes `self` and does nothing else: the descriptors it owns —
     /// the writer lock and the journal file — are closed by ordinary
-    /// destruction, which releases the `flock`, and the buffered journal
-    /// records are discarded unwritten. That is precisely a crash's own
-    /// semantics, and it is why this is a NAMED method rather than a
-    /// bare `drop`: the behaviour is a contract with a test, not an
-    /// accident of `Cache` currently having no `Drop`.
+    /// destruction, and the buffered journal records are discarded
+    /// unwritten. The journal and guard state is precisely a crash's own
+    /// (the reason this is a NAMED method rather than a bare `drop`: the
+    /// behaviour is a contract with a test, not an accident of `Cache`
+    /// currently having no `Drop`) — but the lock-release timing is not:
+    /// the writer lock's owning wrapper unlocks it explicitly on drop, while
+    /// a killed process never runs a destructor and can leave its flock
+    /// held until an inherited descriptor copy closes.
     pub fn abandon(self) {
         drop(self);
     }
