@@ -147,7 +147,7 @@ parking_lot v0.12.5
 parking_lot_core v0.9.12
 pem v4.0.0
 percent-encoding v2.3.2
-pin-project-lite v0.2.17
+pin-project-lite v0.2.19
 pkg-config v0.3.33
 potential_utf v0.1.6
 powerfmt v0.2.0
@@ -196,7 +196,7 @@ semver v1.0.28
 serde v1.0.229
 serde_core v1.0.229
 serde_derive v1.0.229 (proc-macro)
-serde_json v1.0.151
+serde_json v1.0.157
 serde_urlencoded v0.7.1
 sharded-slab v0.1.7
 shlex v1.3.0
