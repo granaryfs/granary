@@ -215,6 +215,40 @@ fn help_and_version_succeed_on_stdout() {
     assert_eq!(stdout(run(&["help", "overlay"])), overlay);
 }
 
+/// A command with several usage forms prints every form as a whole line
+/// starting at column 0, in both spellings of its help; only the
+/// description below the forms is indented.
+#[test]
+fn multi_form_usage_lines_start_at_column_zero() {
+    for (command, forms) in [
+        (
+            "explore",
+            concat!(
+                "gran explore [--verify <store-or-cache-root>]\n",
+                "gran explore --status <volume> --endpoint <url> --pin sha256/...\n",
+                "gran explore --list [<prefix>]\n",
+            ),
+        ),
+        (
+            "support-bundle",
+            concat!(
+                "gran support-bundle <mountpoint> --output <file>\n",
+                "gran support-bundle --output <file> --offline --cache-dir <dir|none> ",
+                "--overlay-dir <dir|none> --store-dir <dir|none> ",
+                "--mountpoint <dir|unknown>\n",
+            ),
+        ),
+    ] {
+        for args in [&["help", command][..], &[command, "--help"]] {
+            let help = stdout(run(args));
+            assert!(
+                help.starts_with(forms),
+                "{args:?} must start with the usage forms at column 0: {help}"
+            );
+        }
+    }
+}
+
 /// `gran help --help`, `gran help -h` and `gran completion --help` are help
 /// requests too: each help alias answers exactly what `gran --help`
 /// answers, and completion help names the shells.

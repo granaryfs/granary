@@ -925,7 +925,7 @@ fn recovery_pin_environment_is_a_fallback_and_missing_fields_refuse() {
     }
     assert_eq!(
         crate::command::help_for(&[OsString::from("recover")]).as_deref(),
-        Some(HELP.trim_start())
+        Some(HELP)
     );
 }
 
