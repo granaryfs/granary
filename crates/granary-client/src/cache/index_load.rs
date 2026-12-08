@@ -392,11 +392,9 @@ fn read_opened_index_file(
     let f = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return IndexFileRead::Absent,
-        // Includes ELOOP (a symlink) and `InvalidData` (a FIFO, socket
-        // or directory planted at the name — which would otherwise
-        // BLOCK this open indefinitely rather than fail it; see
-        // `fsguard`). All the SAME untrustworthy class any other
-        // unreadable index file is.
+        // Includes ELOOP for a symlink and InvalidData when the
+        // opened descriptor is not a regular file. Both are in the
+        // same untrustworthy class as any other unreadable index file.
         Err(_) => return IndexFileRead::Untrustworthy,
     };
     let Ok(meta) = f.metadata() else {
@@ -628,24 +626,23 @@ pub(super) fn load_index(
 /// Both files are read relative to `root`, the verify run's anchored root
 /// descriptor, through one held `index/` descriptor opened for search
 /// only (so, like the path-based reads, it needs no read permission on
-/// `index/`) and without following a symlink. An `index/` absent there
-/// reads as two absent files. One that is a symlink — swapped in after
-/// `Cache::open_for_verify`'s structural check — is refused with that
-/// check's own error (cannot-open), never read through or reported as a
-/// finding. Any other failure to open it as a directory (a regular file,
-/// `EACCES`) reads as two untrustworthy files, the class a path-based
-/// read of the two files reached.
+/// `index/`) and without following a symlink. An open that returns
+/// `NotFound` reads as two absent files. `ENOTDIR` means the open could
+/// not use the entry as a directory. A regular file gives the same error
+/// as a symlink on Linux and macOS.
 ///
-/// What holds under concurrent replacement: `index/` is never read
-/// through a symlink, whatever is swapped in when. A symlink seen by the
-/// failed open's own error (`ELOOP`) or by the non-following stat after
-/// it is refused. If a symlink at the open is replaced by a regular file
-/// before that stat, the run reports an untrustworthy index (exit 1)
-/// rather than the refusal (exit 2); either way nothing behind the link
-/// was read.
+/// Verify reports a symlink refusal (exit 2) if the open returns `ELOOP`
+/// or, after another failure besides `NotFound`, a non-following stat
+/// sees a symlink. The stat describes the entry at the time of the stat.
+/// If a symlink that caused `ENOTDIR` disappears or becomes a different
+/// kind of entry before the stat, the index is untrustworthy. A failed
+/// stat has the same outcome. If a symlink appears before the stat, verify
+/// refuses it. An untrustworthy index is a finding (exit 1 if the object
+/// walk and report succeed). The failed open reads nothing behind a link.
 ///
 /// # Errors
-/// `index/` is a symlink.
+/// The open returns `ELOOP` or a non-following stat after a failed open
+/// other than `NotFound` sees a symlink.
 pub(super) fn load_index_read_only(
     root: &std::fs::File,
     display_root: &Path,
@@ -653,9 +650,9 @@ pub(super) fn load_index_read_only(
     let index_display = display_root.join("index");
     let index_name = std::ffi::OsStr::new("index");
     let index_dir = fsguard::at::search_directory(root, index_name);
-    // A non-following directory open of a symlink fails with `ELOOP`, or
-    // `ENOTDIR` under `O_PATH`, which a regular file also gives: a
-    // non-following stat tells them apart.
+    // ENOTDIR also covers regular files. Except for NotFound and the
+    // direct ELOOP refusal, classify a failed open as a symlink refusal
+    // only if the non-following stat sees a symlink now.
     if let Err(e) = &index_dir
         && e.kind() != io::ErrorKind::NotFound
         && (e.raw_os_error() == Some(libc::ELOOP)

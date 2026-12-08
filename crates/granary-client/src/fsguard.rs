@@ -132,9 +132,9 @@ fn refuse_non_regular(f: File, path: &Path) -> io::Result<File> {
 }
 
 /// Open `path` for reading with the full discipline (see the module
-/// doc). A symlink fails `ELOOP`, a FIFO or socket fails
-/// `InvalidData` PROMPTLY rather than blocking, and an absent file
-/// still reports `NotFound` so callers can keep distinguishing it.
+/// doc). A final symlink fails with `ELOOP` when there is no trailing
+/// slash. A FIFO or socket is rejected promptly, and an absent file
+/// still reports `NotFound`.
 ///
 /// # Errors
 /// Whatever the open reports (including `NotFound` and `ELOOP`), or
@@ -155,13 +155,15 @@ pub fn open_regular_read(path: &Path) -> io::Result<File> {
     refuse_non_regular(f, path)
 }
 
-/// Open an existing directory without following a symlink at its final
-/// component. Used when a caller needs the directory descriptor itself,
-/// rather than a file beneath it.
+/// Open an existing directory. With no trailing slash, `O_NOFOLLOW`
+/// refuses a symlink at the final component. The path is passed through
+/// unchanged, so a trailing slash lets the kernel resolve a symlink to
+/// its directory target.
 ///
 /// # Errors
-/// Whatever the open reports, including `ELOOP` for a symlink and
-/// `ENOTDIR` for anything that is not a directory.
+/// Whatever the open reports, including `ENOTDIR` for a refused final
+/// symlink on Linux and macOS or for a regular file in the directory's
+/// place.
 #[doc(hidden)]
 #[expect(
     clippy::disallowed_methods,
@@ -208,8 +210,9 @@ fn before_directory_open(path: &Path) {
 /// message says which file must not be followed or linked.
 ///
 /// # Errors
-/// Whatever the open reports (including `NotFound` and `ELOOP`), or
-/// `InvalidData` when the opened descriptor is not a sole regular file.
+/// The open's errors, with `ELOOP` translated to `InvalidData`.
+/// An opened descriptor that is not a sole regular file also gives
+/// `InvalidData`.
 #[doc(hidden)]
 #[expect(
     clippy::disallowed_methods,

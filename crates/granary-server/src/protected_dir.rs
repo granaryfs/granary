@@ -635,8 +635,9 @@ pub(crate) const fn judge_file(stat: &Stat, owner: u32) -> Result<(), FileRuleBr
     Ok(())
 }
 
-/// Whether an open failed because a symbolic link sat at the name
-/// (`O_NOFOLLOW`'s `ELOOP`).
+/// Recognize `ELOOP` as a link refusal in a no-follow leaf open.
+/// On Linux and macOS a no-follow directory open (`O_DIRECTORY`)
+/// reports a symbolic link at that name as `ENOTDIR`.
 pub(crate) fn is_link_refusal(e: &io::Error) -> bool {
     e.raw_os_error() == Some(libc::ELOOP)
 }

@@ -374,10 +374,10 @@ fn write_body_and_publish(
 /// source rather than relying on that as the only backstop.)
 ///
 /// # Errors
-/// [`SnapshotError::Io`] naming `tmp`, for whatever the open reports —
-/// including `AlreadyExists` for a pre-existing name (symlink or
-/// regular file) and `ErrorKind::Other`/`ELOOP` should a TOCTOU still
-/// present a symlink at the exact instant of the open.
+/// [`SnapshotError::Io`] naming `tmp`, for whatever the open reports.
+/// `O_CREAT | O_EXCL` returns `EEXIST` (`AlreadyExists`) for an entry
+/// present at `tmp` when the open runs, including a symlink planted
+/// just before the open or a symlink whose target is absent.
 fn create_temp_exclusive(tmp: &Path) -> Result<std::fs::File, SnapshotError> {
     std::fs::OpenOptions::new()
         .write(true)
