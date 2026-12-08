@@ -41,10 +41,17 @@ def exercise(args, home, long_target):
         )
         os._exit(result.returncode if termios.tcgetattr(0) == original else 111)
 
+    data = b""
+    seen = 0
+
     def expect(*needles):
-        data = b""
+        nonlocal data, seen
         deadline = time.monotonic() + 8
-        while not all(needle in data.rsplit(b"\x1b[2J", 1)[-1] for needle in needles):
+        while True:
+            frame, _, end = snapshot(data)
+            if end > seen and all(needle in frame for needle in needles):
+                seen = end
+                return frame
             if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
                 raise AssertionError((needles, data[-1500:]))
             try:
@@ -55,7 +62,6 @@ def exercise(args, home, long_target):
                 raise AssertionError((needles, data[-1500:])) from error
             assert chunk, (needles, data[-1500:])
             data += chunk
-        return data.rsplit(b"\x1b[2J", 1)[-1]
 
     def send(keys):
         os.write(fd, keys)
@@ -142,7 +148,7 @@ def exercise(args, home, long_target):
         resize(fd, 120, 24)
         frame = expect(b"Name", b"Store root", b"V Verify", b"Root:")
         cells = re.findall(rb"\x1b\[\d+;(\d+)H([^\x1b]+)", frame)
-        pane = b"".join(text for column, text in cells if int(column) > 1 and text != b"|")
+        pane = b"".join(text for column, text in cells if int(column) > 1 and text.rstrip() != b"|")
         assert b"/browse/store one" in pane, pane
         assert b"> link" not in frame, "the check must not highlight a different path"
         send(b"\x1b")

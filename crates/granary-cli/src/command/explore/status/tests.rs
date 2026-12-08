@@ -15,7 +15,7 @@ use granary_core::sheaf::Timestamp;
 use crate::tests::a_pin;
 
 use super::{
-    Appearance, Failure, Key, Outcome, Reading, Size, StatusRefusal, StatusServiceReason,
+    Appearance, Failure, Frame, Key, Outcome, Reading, Size, StatusRefusal, StatusServiceReason,
     StatusView, Target, parse, requested, utc,
 };
 
@@ -65,7 +65,7 @@ fn wrap_words(body: &str, width: usize) -> Vec<String> {
 }
 
 /// The first body row of a frame: the line after the title and the state.
-fn top_body_row(frame: &str) -> String {
+fn top_body_row(frame: &Frame) -> String {
     plain(frame)
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -74,9 +74,10 @@ fn top_body_row(frame: &str) -> String {
         .to_owned()
 }
 
-fn plain(frame: &str) -> String {
+fn plain(frame: &Frame) -> String {
     let mut text = String::new();
-    let mut rest = frame;
+    let frame = frame.rendered();
+    let mut rest = frame.as_str();
     while let Some(start) = rest.find('\x1b') {
         text.push_str(rest.get(..start).unwrap_or_default());
         let tail = rest.get(start + 1..).unwrap_or_default();

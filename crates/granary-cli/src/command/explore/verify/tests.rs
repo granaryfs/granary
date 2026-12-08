@@ -81,7 +81,7 @@ fn narrow_view_can_scroll_the_escaped_root() {
     assert!(first.contains("Root: abc"));
     assert!(first.contains("Up/Down scroll"));
     assert!(!first.contains(r"\x1B"));
-    let mut last = String::new();
+    let mut last = Frame::default();
     for _ in 0..4 {
         view.handle_key(&Key::Down, |_| panic!("scroll must not start a scan"));
         last = view.frame(size, Appearance::Plain);

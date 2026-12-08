@@ -26,7 +26,7 @@ use granary_net::pin::SpkiPin;
 
 use crate::{logging::split_attached_long_option, publication_report::hex};
 
-use super::{Appearance, Event, Key, Size, line, terminal_char, tty};
+use super::{Appearance, Event, Frame, Key, Size, line, terminal_char, tty};
 
 const VALUE_COLUMN: usize = 12;
 pub(in crate::command) const OPTIONS: [&str; 3] = ["--status", "--endpoint", "--pin"];
@@ -169,7 +169,7 @@ pub(super) fn drive(
     let mut redraw = true;
     loop {
         if redraw && !size.is_zero() {
-            session.draw(&view.frame(size, appearance))?;
+            session.draw(view.frame(size, appearance), appearance)?;
         }
         if view.poll() {
             if view.queued {
@@ -527,8 +527,8 @@ impl StatusView {
         fields.render(width < 48)
     }
 
-    pub(super) fn frame(&mut self, size: Size, appearance: Appearance) -> String {
-        let mut frame = String::from("\x1b[?25l\x1b[H\x1b[2J");
+    pub(super) fn frame(&mut self, size: Size, appearance: Appearance) -> Frame {
+        let mut frame = Frame::default();
         let width = size.cols.saturating_sub(1);
         let color = matches!(appearance, Appearance::Color(_));
         let state = self.state();

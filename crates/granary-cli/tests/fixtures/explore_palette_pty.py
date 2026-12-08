@@ -3,8 +3,8 @@
 
 """Drive `gran explore` and other commands through a real Unix terminal.
 
-Usage: explore_palette_pty.py GRAN CASE [ARGS...]. Each case raises on a
-failed check and exits 0 when every check holds.
+The test harness loads explore_screen.py first and supplies GRAN and CASE.
+Each case raises on a failed check and exits 0 when every check holds.
 """
 
 import errno
@@ -30,7 +30,6 @@ BASE_ENV = {
 }
 
 
-ENTER = b"\x1b[?1049h"
 LEAVE = b"\x1b[?2004l\x1b[?25h\x1b[?1049l"
 
 
@@ -122,18 +121,16 @@ class Terminal:
         return bool(chunk)
 
     def expect(self, *needles, absent=(), entered=0):
-        """Wait until the last full frame holds every needle and none of
+        """Wait until the displayed rows hold every needle and none of
         `absent`, after the console entered the alternate screen at least
         `entered` times (so a frame from before a suspend cannot match)."""
         deadline = time.monotonic() + 8
         while True:
             screen = self.screen
-            if entered:
-                # Only a frame drawn after the latest entry counts.
-                screen = b"" if screen.count(ENTER) < entered else screen.rsplit(ENTER, 1)[-1]
-            frame = screen.rsplit(b"\x1b[2J", 1)[-1] if b"\x1b[2J" in screen else b""
-            if all(n in frame for n in needles) and not any(a in frame for a in absent):
-                return frame
+            if screen.count(ENTER) >= entered:
+                visible, update, _ = snapshot(screen)
+                if update and all(n in visible for n in needles) and not any(a in visible for a in absent):
+                    return update
             if time.monotonic() >= deadline or not self.read_some(deadline):
                 raise AssertionError((needles, absent, self.screen[-1500:]))
 
@@ -187,12 +184,18 @@ def env(**extra):
 def palette_plain():
     term = Terminal(["explore"], env(NO_COLOR="1"))
     frame = term.expect(b"granaryfs", b"> ", b"thresh", b"verify", b"explore")
+    assert b"\x1b[2J" in frame, frame
     assert b"\x1b[1;33m" not in frame and b"\x1b[38;" not in frame, frame
     # Filtering, then navigation within the filtered list.
+    mark = len(term.screen)
     term.send(b"over")
     term.expect(b"> over", b"> overlay ", b"overlay discard")
+    updates = term.screen[mark:]
+    assert updates.count(BEGIN_FRAME) == updates.count(END_FRAME), updates
     term.send(b"\x1b[B")
-    term.expect(b"> overlay discard")
+    frame = term.expect(b"> overlay discard")
+    assert b"\x1b[2J" not in frame and b"\x1b[K" in frame and b"\x1b[J" not in frame, frame
+    assert b"> over\x1b[" not in frame and b"granaryfs" not in frame, frame
     term.send(b"\x0e")  # Ctrl-N
     term.expect(b"> overlay reconcile")
     term.send(b"\x10")  # Ctrl-P
@@ -210,7 +213,8 @@ def palette_plain():
     # A small terminal shows only the resize notice; restoring the size
     # returns to the same selection.
     resize(term.fd, 16, 4)
-    term.expect(b"Resize", absent=(b"overlay",))
+    frame = term.expect(b"Resize", absent=(b"overlay",))
+    assert b"\x1b[2J" in frame, frame
     resize(term.fd, 80, 24)
     term.expect(b"> overlay discard", b"\x1b[2;1H> over\x1b[")
     # Tab completes the search to the selection.
@@ -269,14 +273,12 @@ def palette_interrupt():
 
 
 def stall(term):
-    """Ask for 600 redraws of about 1 KB, one key at a time, with nothing
-    reading the terminal from here on. Returns the screen offset that
-    `stalled` checks."""
+    """Queue over 100 KB of selection changes without reading the PTY."""
     mark = len(term.screen)
     # Non-blocking: if the console stops reading keys, the setup must not
     # hang on a full input queue; the assertions after it then fail.
     os.set_blocking(term.fd, False)
-    for _ in range(600):
+    for _ in range(1200):
         try:
             term.send(b"\x1b[B" if _ % 2 else b"\x1b[A")
         except BlockingIOError:
@@ -289,15 +291,19 @@ def stall(term):
 
 def stalled(term, mark):
     """After the run, prove the terminal's queue was full: a reader would
-    have received over 200 KB of redraws; a full queue holds a few KB on
+    have received over 100 KB of redraws; a full queue holds a few KB on
     macOS and under 100 KB on Linux."""
     received = len(term.screen) - mark
     assert 0 < received < 100_000, ("terminal output did not stall", received)
+    updates = term.screen[mark:]
+    assert updates.count(BEGIN_FRAME) == updates.count(END_FRAME), updates[-800:]
 
 
 def palette_stalled_output():
     """A terminal that stopped reading cannot hold an interrupt back."""
-    term = Terminal(["explore"], env(NO_COLOR="1"))
+    # Two changed rows and the cursor fit in one write at 32 columns, so
+    # every update that starts can finish even with no further POLLOUT.
+    term = Terminal(["explore"], env(NO_COLOR="1"), cols=32)
     term.expect(b"thresh")
     # Each key redraws the screen; nothing reads it from here on.
     mark = stall(term)
@@ -310,7 +316,7 @@ def palette_stalled_output():
     # A stop while the terminal is not reading cannot leave the alternate
     # screen, so the console does not stop (the shell would get its screen);
     # it still ends on one signal.
-    term = Terminal(["explore"], env(NO_COLOR="1"))
+    term = Terminal(["explore"], env(NO_COLOR="1"), cols=32)
     term.expect(b"thresh")
     mark = stall(term)
     os.kill(term.gran, signal.SIGTSTP)
@@ -320,13 +326,22 @@ def palette_stalled_output():
     term.finish_quietly()
     stalled(term, mark)
     # Ctrl-C is a byte in raw mode: it is read while a frame waits.
-    term = Terminal(["explore"], env(NO_COLOR="1"))
+    term = Terminal(["explore"], env(NO_COLOR="1"), cols=32)
     term.expect(b"thresh")
     mark = stall(term)
     term.send(b"\x03")
     assert term.report_line(drain=False, wait=5) == "exit 130 restored"
     term.finish_quietly()
     stalled(term, mark)
+    # At 80 columns an update can stall partway through. Start reading
+    # again during termination so a pending end can get its POLLOUT.
+    term = Terminal(["explore"], env(NO_COLOR="1"))
+    term.expect(b"thresh")
+    mark = stall(term)
+    os.kill(term.gran, signal.SIGTERM)
+    assert term.finish() == "exit 143 restored"
+    stalled(term, mark)
+    assert term.screen.endswith(LEAVE), term.screen[-200:]
 
 
 def palette_suspend_orphaned():
@@ -356,7 +371,7 @@ def palette_resumed_in_background():
     assert line == "exit 1 restored", line
     after = term.screen[mark:]
     assert b"gran explore: terminal is not in the foreground" in after, after
-    assert ENTER not in after and LEAVE not in after and b"\x1b[2J" not in after, after
+    assert all(code not in after for code in (ENTER, LEAVE, BEGIN_FRAME, END_FRAME, b"\x1b[2J")), after
 
 
 def palette_foreground_taken():
@@ -373,7 +388,7 @@ def palette_foreground_taken():
     assert line == "exit 1 restored", line
     after = term.screen[mark:]
     assert b"gran explore: terminal is not in the foreground" in after, after
-    assert ENTER not in after and LEAVE not in after and b"\x1b[2J" not in after, after
+    assert all(code not in after for code in (ENTER, LEAVE, BEGIN_FRAME, END_FRAME, b"\x1b[2J")), after
 
 
 def palette_suspend():
@@ -386,7 +401,8 @@ def palette_suspend():
     assert term.report_line() == "stopped restored"
     term.drain(0.3)
     assert LEAVE in term.screen[mark:], term.screen[-300:]
-    term.expect(b"> over", b"> overlay ", entered=2)
+    frame = term.expect(b"> over", b"> overlay ", entered=2)
+    assert b"\x1b[2J" in frame, frame
     term.send(b"\x1b[B")
     term.expect(b"> overlay discard")
     # A stop signal from outside suspends the same way.

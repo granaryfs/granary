@@ -13,7 +13,7 @@ use granary_client::{VerifyRoot, VerifyRootKind};
 
 use super::details::{self, Details, Panel};
 use super::picker::{Candidate, Picker};
-use super::{Appearance, Event, Key, PATH_LIMIT, Size, line, tty, wrap_help};
+use super::{Appearance, Event, Frame, Key, PATH_LIMIT, Size, line, tty, wrap_help};
 
 const DIAGNOSTIC_LIMIT: usize = 1024;
 // The finding lines a result keeps to show; the rest are only counted.
@@ -113,7 +113,7 @@ fn run(
                 }
                 None => view.frame(size, appearance),
             };
-            session.draw(&frame)?;
+            session.draw(frame, appearance)?;
         }
         if view.poll_completion() {
             redraw = true;
@@ -410,8 +410,8 @@ impl VerifyView {
         }
     }
 
-    fn frame(&mut self, size: Size, appearance: Appearance) -> String {
-        let mut frame = String::from("\x1b[?25l\x1b[H\x1b[2J");
+    fn frame(&mut self, size: Size, appearance: Appearance) -> Frame {
+        let mut frame = Frame::default();
         let width = size.cols.saturating_sub(1);
         let color = matches!(appearance, Appearance::Color(_));
         let (status, keys) = match &self.state {
@@ -477,11 +477,11 @@ impl VerifyView {
 
     fn finished_frame(
         &self,
-        mut frame: String,
+        mut frame: Frame,
         size: Size,
         color: bool,
         result: &Completion,
-    ) -> String {
+    ) -> Frame {
         let width = size.cols - 1;
         let panel = self.details.panel(size);
         let mut scrollable = false;
@@ -623,7 +623,7 @@ impl PathEditor {
         }
     }
 
-    pub(super) fn draw(&self, frame: &mut String, size: Size, width: usize) {
+    pub(super) fn draw(&self, frame: &mut Frame, size: Size, width: usize) {
         const LABEL: &str = "Path: ";
         // The renderer displays every non-ASCII byte as ASCII escapes.
         // Scroll by whole source characters so an escape is never cut at the left edge.
@@ -658,7 +658,7 @@ impl PathEditor {
             "Enter set  Esc back"
         };
         line(frame, size.rows, width, keys, false);
-        let _ = write!(frame, "\x1b[3;{}H\x1b[?25h", LABEL.len() + cursor + 1);
+        frame.show_cursor(3, LABEL.len() + cursor + 1);
     }
 }
 
