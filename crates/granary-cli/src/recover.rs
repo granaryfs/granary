@@ -20,7 +20,7 @@ use granary_core::{rng::ProcessRng, root::VolumeName};
 use granary_net::{config::ENV_TLS_PINS, pin::SpkiPin, secure_random::OsSecureRandom};
 use std::{ffi::OsString, io::Write, path::PathBuf, process::ExitCode};
 
-pub(crate) const HELP: &str = "       gran recover <store-dir> <volume> --writer <32 lowercase hex> --key-seed <file>\n         --endpoint <url> --pin sha256/... --credential-context <name>\n         [--construction-workspace-mib N] [--overlay-cap-bytes N] [--acknowledge-takeover <writer>] [--acknowledge-resend <publication-id>]\n         [--client-cert FILE --client-key FILE] [--publisher-key ed25519:<64 lowercase hex>]";
+pub(crate) const HELP: &str = "gran recover <store-dir> <volume> --writer <32 lowercase hex> --key-seed <file>\n         --endpoint <url> --pin sha256/... --credential-context <name>\n         [--construction-workspace-mib N] [--overlay-cap-bytes N] [--acknowledge-takeover <writer>] [--acknowledge-resend <publication-id>]\n         [--client-cert FILE --client-key FILE] [--publisher-key ed25519:<64 lowercase hex>]";
 
 pub(crate) struct RecoverArgs {
     construction_workspace_bytes: u64,

@@ -297,7 +297,7 @@ impl Palette {
             commands.push(Choice {
                 name: name.to_owned(),
                 summary: command.summary,
-                usage: command.help.trim_start(),
+                usage: command.help,
             });
         });
         Self {

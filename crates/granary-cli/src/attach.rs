@@ -141,7 +141,7 @@ pub(crate) use tests::MountScratchDir;
 /// (every local user who can reach the mountpoint, reading the
 /// whole snapshot and executing signed-exec entries under their own
 /// credentials); and the exit codes.
-pub(crate) const MOUNT_HELP: &str = "\x20      gran mount <volume> <mountpoint> --endpoint <url> --pin \
+pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint <url> --pin \
      sha256/... \
      (--root-key ed25519:<64 hex> | --manifest-root <algo>:<hex> | --trust-server) \
      --cache-dir <path> --foreground \

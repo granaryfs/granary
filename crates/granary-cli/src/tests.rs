@@ -1632,7 +1632,7 @@ fn the_cat_help_claims_no_more_than_either_mode_delivers() {
     );
     // The const is what an operator actually sees.
     assert!(
-        command::help_for(&[osstr("cat")]).as_deref() == Some(CAT_HELP.trim_start()),
+        command::help_for(&[osstr("cat")]).as_deref() == Some(CAT_HELP),
         "the catalog must serve the tested cat help"
     );
 }
@@ -2386,7 +2386,7 @@ fn catalog_includes_mount_and_umount_help() {
     // own doc comment names, pinned for MOUNT_HELP too.
     assert_eq!(
         command::help_for(&[osstr("mount")]).as_deref(),
-        Some(MOUNT_HELP.trim_start())
+        Some(MOUNT_HELP)
     );
     assert!(
         command::help_for(&[osstr("umount")])

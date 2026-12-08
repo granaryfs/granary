@@ -39,6 +39,22 @@ fn command_completion_and_help_reuse_the_catalog() {
 }
 
 #[test]
+fn explore_help_usage_forms_start_at_column_zero_in_the_palette() {
+    let mut palette = Palette::new();
+    type_text(&mut palette, "explore");
+    assert!(!palette.handle(Key::Enter));
+    let body = &palette.help.as_ref().unwrap().body;
+    assert_eq!(
+        body.lines().take(3).collect::<Vec<_>>(),
+        [
+            "gran explore [--verify <store-or-cache-root>]",
+            "gran explore --status <volume> --endpoint <url> --pin sha256/...",
+            "gran explore --list [<prefix>]",
+        ]
+    );
+}
+
+#[test]
 fn shortcuts_are_scoped_to_the_palette() {
     let mut palette = Palette::new();
     assert!(!palette.handle(Key::Down));

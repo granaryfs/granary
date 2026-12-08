@@ -58,7 +58,7 @@ pub(super) fn brief_usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-const PUBLISH_HELP: &str = "\x20      gran publish <store-dir> <source-dir> <volume> \
+const PUBLISH_HELP: &str = "gran publish <store-dir> <source-dir> <volume> \
          --endpoint <url> [--key-seed <file>] \
          [--pin sha256/... | --direct-s3 --bucket <name>] \
          [--cache-dir <path>] [--publish-mode auto|authority|legacy-server]\n\
@@ -66,14 +66,14 @@ const PUBLISH_HELP: &str = "\x20      gran publish <store-dir> <source-dir> <vol
          \x20        [--publisher-key ed25519:<64 lowercase hex>] [--json]\n\
          \x20        [--new | --recover ID | --abandon ID --acknowledge-may-land]\n\
          \x20        --key-seed is required except for local abandonment.";
-const UMOUNT_HELP: &str = "\x20      gran umount <mountpoint>\n\
+const UMOUNT_HELP: &str = "gran umount <mountpoint>\n\
          \x20        Detach a granary mount from a DIFFERENT process than the one \
          serving\n\
          \x20        it: closes nothing itself, detaches the kernel mount, then \
          verifies\n\
          \x20        it is actually gone. Linux only.";
-const SUPPORT_HELP: &str = "\x20      gran support-bundle <mountpoint> --output <file>\n\
-         \x20      gran support-bundle --output <file> --offline \
+const SUPPORT_HELP: &str = "gran support-bundle <mountpoint> --output <file>\n\
+         gran support-bundle --output <file> --offline \
          --cache-dir <dir|none> --overlay-dir <dir|none> \
          --store-dir <dir|none> --mountpoint <dir|unknown>";
 
@@ -98,14 +98,14 @@ pub(super) fn cat_accepts_attached_value(name: &str) -> bool {
 const COMMANDS: &[Command] = &[
     Command::new(
         "thresh",
-        "       gran thresh [--] <file>",
+        "gran thresh [--] <file>",
         "Print chunk identifiers and sizes for a file",
         &[],
         &[Path],
     ),
     Command::new(
         "harvest",
-        "       gran harvest [--] <source-dir> <store-dir>",
+        "gran harvest [--] <source-dir> <store-dir>",
         "Write a local source tree to an object store",
         &[],
         &[Path, Path],
@@ -266,7 +266,7 @@ const COMMANDS: &[Command] = &[
     ),
     Command::new(
         "completion",
-        "       gran completion bash|zsh|fish",
+        "gran completion bash|zsh|fish",
         "Print a shell completion script",
         &[],
         &[Choices(completion::SHELLS)],
@@ -344,7 +344,7 @@ pub(super) fn request(args: &[OsString]) -> Option<Request<'_>> {
         [alias, path @ ..] if alias == "help" => Request::CommandHelp(help_for(path)?),
         [command, operands @ ..] if command == "completion" => {
             if matches!(operands, [help] if is_help(help)) {
-                Request::CommandHelp(find_command(COMMANDS, command)?.help.trim_start().into())
+                Request::CommandHelp(find_command(COMMANDS, command)?.help.into())
             } else {
                 Request::Completion(operands)
             }
@@ -539,7 +539,7 @@ pub(super) fn help_for(path: &[OsString]) -> Option<String> {
     for (index, name) in path.iter().enumerate() {
         let command = find_command(commands, name)?;
         if index + 1 == path.len() {
-            return Some(command.help.trim_start().into());
+            return Some(command.help.into());
         }
         commands = command.children?;
     }
@@ -581,7 +581,7 @@ fn write_information<T: AsRef<str>>(render: impl FnOnce(bool) -> T) -> ExitCode 
 /// is unreachable from any assertion, which is how a claim gets added
 /// here and stays. So the literal moves out and the same loop runs over
 /// it.
-pub(super) const CAT_HELP: &str = "\x20      gran cat <volume> <path> --endpoint <url> --pin sha256/... \
+pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --pin sha256/... \
      [--root-key ed25519:<64 hex>] [--seq N] [--cache-dir <path>]\n\
      \x20        WITH --root-key: the content, the structure AND the root \
      SIGNATURE are checked.\n\
@@ -618,9 +618,9 @@ pub(super) const CAT_HELP: &str = "\x20      gran cat <volume> <path> --endpoint
      \x20        it reports the transport failure instead.";
 
 /// `gran explore`'s help.
-const EXPLORE_HELP: &str = "\x20      gran explore [--verify <store-or-cache-root>]\n\
-     \x20      gran explore --status <volume> --endpoint <url> --pin sha256/...\n\
-     \x20      gran explore --list [<prefix>]\n\
+const EXPLORE_HELP: &str = "gran explore [--verify <store-or-cache-root>]\n\
+     gran explore --status <volume> --endpoint <url> --pin sha256/...\n\
+     gran explore --list [<prefix>]\n\
      \x20        Opens a read-only palette of gran's commands on an interactive\n\
      \x20        terminal: type to filter, Enter or Shift-H for a command's help,\n\
      \x20        ? for keys. It runs no command and writes no file. It must run in\n\
@@ -649,7 +649,7 @@ const EXPLORE_HELP: &str = "\x20      gran explore [--verify <store-or-cache-roo
 /// means naming it by a path rebuilt after the walk, which is exactly
 /// the operation this crate cannot yet perform safely — so the help
 /// says what verify does, not what a later version will.
-const VERIFY_HELP: &str = "\x20      gran verify [--] <store-or-cache-root>\n\
+const VERIFY_HELP: &str = "gran verify [--] <store-or-cache-root>\n\
      \x20        Root-type detection: a store marker selects STORE mode, a cache \
      marker\n\
      \x20        selects CACHE mode; both present, neither, or either one \
