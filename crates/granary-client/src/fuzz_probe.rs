@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Fuzz/replay instrumentation for cache parsing and authority validation.
+//! Fuzz/replay instrumentation for cache parsing, authority validation and public cards.
 //! Each libFuzzer target and stable corpus replay calls the same probe body.
 //! No stability promise or product policy attaches to these entry points.
 //! Cache round-trip properties live with the parser's private grammar constants.
@@ -111,4 +111,15 @@ pub fn metrics_labels_probe(data: &[u8]) {
     let _ = crate::ByteDirection::parse(text);
     let _ = granary_fuse::Callback::parse(text);
     let _ = crate::observe::Outcome::parse(text);
+}
+
+/// One byte beyond the decoder's raw input cap, to exercise overflow refusal.
+pub const CONNECTION_CARD_DECODE_MAX_BYTES: usize = granary_net::connection_card::CARD_RAW_MAX + 1;
+
+/// Exercise the shared connection card decoder on raw and checksummed input.
+///
+/// # Panics
+/// Panics if the shared probe finds a canonical-form or round-trip violation.
+pub fn connection_card_decode_probe(data: &[u8]) {
+    granary_net::connection_card::connection_card_decode_probe(data);
 }

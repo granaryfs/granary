@@ -45,6 +45,10 @@ const REGISTRY: &[(&str, Probe)] = &[
         "authority_validate",
         granary_client::fuzz_probe::authority_validate_probe,
     ),
+    (
+        "connection_card_decode",
+        granary_client::fuzz_probe::connection_card_decode_probe,
+    ),
 ];
 
 fn corpus_root() -> PathBuf {
@@ -119,7 +123,7 @@ fn the_client_fuzz_workspace_is_wired_into_ci() {
 
 /// The weekly lane's three pieces for this workspace, each read from a
 /// live line of `fuzz.yml`: exactly the registered targets run, bounded at
-/// the anchor reader's cap; rust-cache knows the workspace; and a crash's
+/// each probe's input cap; rust-cache knows the workspace; and a crash's
 /// reproducer, written under THIS workspace, has an upload step of its
 /// own. Each has the granary-core form as its positive control: if that
 /// is missing too, the spelling moved and this gate is blind, not
@@ -173,6 +177,17 @@ fn the_client_fuzz_target_runs_in_the_weekly_lane() {
         .iter()
         .map(|(name, _)| (*name).to_owned())
         .collect();
+    assert!(
+        bins.contains("connection_card_decode") && files.contains("connection_card_decode"),
+        "the card decoder must have a fuzz bin and target source"
+    );
+    assert!(
+        ours.contains(&concat!(
+            "- run: cd crates/granary-client && cargo fuzz run connection_card_decode ",
+            "--target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=1786",
+        )),
+        "the card decoder must run weekly for 120 seconds with a 1,786-byte input bound"
+    );
     let ran_owned: std::collections::BTreeSet<String> =
         ran.iter().map(|t| (*t).to_owned()).collect();
     assert!(
@@ -189,7 +204,7 @@ fn the_client_fuzz_target_runs_in_the_weekly_lane() {
     }
     // The flags every run line needs are checked for all workspaces at once,
     // in granary-store's whole-file lane test. What only this workspace knows
-    // is its input bound: the anchor reader refuses a longer file.
+    // is each probe's input bound.
     for line in &ours {
         let max_len = line
             .split_whitespace()
@@ -199,6 +214,8 @@ fn the_client_fuzz_target_runs_in_the_weekly_lane() {
             max_len,
             if line.contains("cargo fuzz run anchor_decode ") {
                 granary_client::fuzz_probe::ANCHOR_FILE_MAX_BYTES.to_string()
+            } else if line.contains("cargo fuzz run connection_card_decode ") {
+                granary_client::fuzz_probe::CONNECTION_CARD_DECODE_MAX_BYTES.to_string()
             } else {
                 granary_client::fuzz_probe::AUTHORITY_VALIDATE_MAX_BYTES.to_string()
             },
@@ -237,6 +254,11 @@ fn the_committed_corpus_replays_clean() {
     for (name, probe) in REGISTRY {
         let dir = corpus_root().join(name);
         let files = names_in(&dir, Path::is_file);
+        if *name == "connection_card_decode" {
+            for seed in ["demo-v1", "expiry-v1-uppercase"] {
+                assert!(files.contains(seed), "missing connection card seed {seed}");
+            }
+        }
         for file in &files {
             let path = dir.join(file);
             let bytes =

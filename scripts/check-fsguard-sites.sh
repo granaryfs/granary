@@ -3138,7 +3138,7 @@ CLIENT_TARGET_PATHS_AUDITED="src/lib.rs"
 # finding: none is a proc-macro crate.
 CLI_DEPS_AUDITED="fuser granary-client granary-core granary-fuse granary-net granary-store granary-vfs http-body-util hyper hyper-util libc object_store rcgen rustls tokio tokio-rustls tracing tracing-subscriber"
 CLI_TARGET_PATHS_AUDITED="src/main.rs"
-CLIENT_FUZZ_TARGET_PATHS_AUDITED="fuzz_targets/anchor_decode.rs fuzz_targets/authority_validate.rs"
+CLIENT_FUZZ_TARGET_PATHS_AUDITED="fuzz_targets/anchor_decode.rs fuzz_targets/authority_validate.rs fuzz_targets/connection_card_decode.rs"
 
 # THE SOURCE-CLOSURE AUDIT, AS A TABLE — one row per crate, `|`-separated:
 #
