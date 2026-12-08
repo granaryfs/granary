@@ -32,6 +32,9 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
+mod support;
+use support::gran_command;
+
 const STATUS_MEDIA: &str = "application/vnd.granary.volume-status.v1";
 
 #[derive(Clone, Copy)]
@@ -216,22 +219,10 @@ fn drive(fixture: &Fixture, journey: &str) {
 /// stdin closed, TERM a usable terminal type, and the fixture pin exported
 /// as `GRANARY_TLS_PINS`, so the missing-pin refusal names the environment
 /// it proves is not read. The caller's logging and color preferences are
-/// not inherited, as `cli_interface.rs` does it, so the rows always run
-/// with the same environment they assert against.
+/// not inherited (`support::gran_command`), so the rows always run with
+/// the same environment they assert against.
 fn explore_command(pin: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gran"));
-    for name in [
-        "RUST_LOG",
-        "GRANARY_LOG_FORMAT",
-        "GRANARY_LOG_FILE",
-        "GRANARY_LOG_FILTER",
-        "GRANARY_LOG_CONFIG",
-        "GRANARY_LOG_PATHS",
-        "NO_COLOR",
-        "TERM",
-    ] {
-        command.env_remove(name);
-    }
+    let mut command = gran_command();
     command
         .arg("explore")
         .stdin(Stdio::null())

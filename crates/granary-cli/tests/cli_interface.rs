@@ -7,23 +7,13 @@ use std::os::{
 };
 use std::process::{Command, Output, Stdio};
 
-/// Run `gran <args>` without inheriting a logging or color preference, as
-/// `logging_cli.rs` does, so the caller's environment cannot change the result.
+mod support;
+use support::gran_command;
+
+/// Run `gran <args>` without inheriting a logging or color preference, so
+/// the caller's environment cannot change the result.
 fn run(args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gran"));
-    for name in [
-        "RUST_LOG",
-        "GRANARY_LOG_FORMAT",
-        "GRANARY_LOG_FILE",
-        "GRANARY_LOG_FILTER",
-        "GRANARY_LOG_CONFIG",
-        "GRANARY_LOG_PATHS",
-        "NO_COLOR",
-        "TERM",
-    ] {
-        command.env_remove(name);
-    }
-    command
+    gran_command()
         .args(args)
         .output()
         .unwrap_or_else(|error| panic!("run gran {args:?}: {error}"))

@@ -27,6 +27,9 @@ use granary_core::encoding;
 use granary_core::hash::GrainId;
 use granary_core::manifest::{DirEntry, EntryKind, decode_dir_leaf, validate_dir_tree};
 
+mod support;
+use support::gran_command;
+
 // ------------------------------------------------------------- scratch dir
 
 /// Test-only scratch dir: unique per test, removed on drop. 0444 store
@@ -111,28 +114,6 @@ fn write_basic_tree(root: &Path) {
 }
 
 // ------------------------------------------------------------- binary driver
-
-/// Build a `gran` command without inheriting a logging or color preference,
-/// as `cli_interface.rs` does, so the caller's environment cannot change
-/// what these rows read back: logging starts before the operand count is
-/// refused, so an inherited `GRANARY_LOG_FILTER=debug` would put the
-/// startup `log.config` event on stderr ahead of the usage line.
-fn gran_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gran"));
-    for name in [
-        "RUST_LOG",
-        "GRANARY_LOG_FORMAT",
-        "GRANARY_LOG_FILE",
-        "GRANARY_LOG_FILTER",
-        "GRANARY_LOG_CONFIG",
-        "GRANARY_LOG_PATHS",
-        "NO_COLOR",
-        "TERM",
-    ] {
-        command.env_remove(name);
-    }
-    command
-}
 
 struct HarvestOutput {
     success: bool,

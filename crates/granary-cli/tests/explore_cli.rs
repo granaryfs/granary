@@ -263,6 +263,9 @@ fn verify_case(case: &str) {
 #[test]
 fn explore_verify_on_a_terminal_refuses_a_root_it_cannot_anchor_before_drawing() {
     verify_case("missing");
+    // TERM=dumb does not pre-empt the anchoring refusal: the path is
+    // anchored before the terminal type is checked.
+    verify_case("missing-dumb-term");
     verify_case("non-ascii");
     verify_case("not-a-directory");
     verify_case("symlink");
