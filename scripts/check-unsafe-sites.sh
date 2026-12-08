@@ -46,7 +46,9 @@ fi
 # is licensed for. It was two scalars (`EXPECTED=5`, `CRATE=…client/src`) with
 # the crate name also spelled into the exclusivity check below, so a second
 # licensed crate could not be expressed at all — which the `granary-cli`
-# extraction needed. It has TWO rows since that landed; while it had
+# extraction needed. It has THREE rows since the directory reader moved
+# out of granary-client into granary-dir-stream (the cli extraction
+# landed the second, the reader extraction the third); while it had
 # one, the table was the mechanism, landed and self-tested before it was
 # needed, and no control reading the real table could tell a whole-table
 # loop from a first-row loop.
@@ -55,8 +57,9 @@ UNSAFE_LICENSED_CRATES=(
   # binary. The table is why this is one line per crate rather than a rewrite
   # — the set mechanism and its five controls landed on a stable tree, before
   # the tree moved.
-  "granary-client:7"   # cache x3, Apple extended ACL x1, descriptor-relative archive no-replace rename x2 (Linux syscall/macOS renameatx_np), directory reader on every unix target x1 (fsguard/at/stream.rs)
-  "granary-cli:14"     # the process-credential/set-ID-taint snapshot, plus thirteen terminal sites in command/explore/tty.rs
+  "granary-client:14"       # cache x3, Apple extended ACL x1, descriptor-relative archive no-replace rename x2 (Linux syscall/macOS renameatx_np), rewound DirStream adapter x1, listing functions x2, verifier listing calls x3, fixture listing calls x2
+  "granary-dir-stream:7"    # reader x1 (lib.rs); fixture stream opener x1, fd identity probe x1, raw d_type oracle x1, refill/refusal/offset tests x3 (tests.rs)
+  "granary-cli:14"          # the process-credential/set-ID-taint snapshot, plus thirteen terminal sites in command/explore/tty.rs
 )
 
 # An EMPTY table is a refusal, not a run. Under `set -u` on bash 3.2 — the

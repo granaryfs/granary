@@ -2045,6 +2045,34 @@ fn an_anchored_cache_replaced_by_rename_uses_its_own_lock_and_index() {
     drop(held);
 }
 
+/// Replacing `objects/` after its open cannot hide a corrupt object in
+/// the directory the verifier pinned.
+#[test]
+fn verify_lists_the_pinned_objects_directory_after_replacement() {
+    let store = ScratchDir::new();
+    drop(crate::store::Store::open(&store.0).unwrap_or_else(|e| panic!("{e}")));
+    let hex = write_object(&store.0, b"the pinned directory's object").digest_hex();
+    let objects = store.0.join("objects");
+    let object = objects.join(&hex[..2]).join(&hex);
+    fs::write(&object, b"damaged").unwrap_or_else(|e| panic!("{e}"));
+
+    let aside = store.0.join("objects-aside");
+    AFTER_OBJECTS_OPEN.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            fs::rename(&objects, &aside).unwrap_or_else(|e| panic!("{e}"));
+            fs::create_dir(&objects).unwrap_or_else(|e| panic!("{e}"));
+        }));
+    });
+
+    let (code, out, err) = run_capture(&store.0);
+    assert!(store.0.join("objects-aside").is_dir(), "the swap must run");
+    assert_eq!(code, 1, "stdout {out:?}, stderr {err:?}");
+    assert!(
+        out.starts_with(&format!("corrupt\tobjects/{}/{hex}\t", &hex[..2])),
+        "{out:?}"
+    );
+}
+
 /// The disclosure residual this module's header used to record: after
 /// the top-level listing, `objects/<fanout>` is swapped for a symlink to
 /// a directory outside the root. A walk that re-resolves the fanout by
@@ -2146,8 +2174,8 @@ fn traversed_directories_need_no_read_permission() {
     );
 }
 
-/// Directories verify LISTS need read permission only, as `read_dir`
-/// needed: an empty `objects/` with mode 0400 is a clean store.
+/// Directories verify lists need read permission: enumeration through
+/// the pinned descriptor works for an empty `objects/` at mode 0400.
 #[test]
 fn a_read_only_empty_objects_dir_is_clean() {
     let store = ScratchDir::new();
@@ -2219,9 +2247,8 @@ fn an_empty_root_path_is_cannot_open() {
     assert_eq!((code, out.as_str()), (2, ""));
 }
 
-/// A fanout with read but no search permission keeps the path-based
-/// walk's shape: it is listed, and each entry, which cannot be opened, is
-/// one `foreign` finding.
+/// A fanout with read but no search permission is listed, and each
+/// entry, which cannot be opened, is one `foreign` finding.
 #[test]
 fn a_read_only_fanout_reports_each_entry() {
     if bypasses_permissions() {

@@ -93,6 +93,7 @@ getrandom v0.4.3
 granary-client v0.0.1
 granary-client-fuzz v0.0.0
 granary-core v0.0.1
+granary-dir-stream v0.0.1
 granary-fuse v0.0.1
 granary-net v0.0.1
 granary-store v0.0.1

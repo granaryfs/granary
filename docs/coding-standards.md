@@ -10,34 +10,48 @@ and ADR identifiers are append-only.
 ## MUST
 
 1. Workspace-root `[workspace.lints]`; every crate sets
-   `lints.workspace = true`. Lint suppressions use
+   `lints.workspace = true` except the crates whose own full copy of the
+   table must set `unsafe_code = "deny"` (MUST-2). Lint suppressions use
    `#[expect(lint, reason = "…")]`, never bare `#[allow]` — `expect` warns
    when the suppression goes stale. Enforced by the compiler where a crate
-   denies `clippy::allow_attributes` (`granary-client` and `granary-cli` do);
+   denies `clippy::allow_attributes` (`granary-client`, `granary-cli` and
+   `granary-dir-stream` do);
    the other crates rely on review until the workspace table carries it.
 2. `unsafe_code = "forbid"` in every crate except explicitly named
    FFI-bearing crates (`granary-fuse`), which will run at `deny` once FFI
    lands with:
    `unsafe_op_in_unsafe_fn` deny, `clippy::undocumented_unsafe_blocks`
    deny, and a `// SAFETY:` comment on every block naming the invariant
-   it upholds. `granary-client` already carries this shape:
-   its own in-crate copy of the workspace lint table sets
-   `unsafe_code = "deny"`, scoped to exactly seven named
+   it upholds. `granary-client`'s own in-crate copy of the workspace lint
+   table denies `unsafe_op_in_unsafe_fn` and sets
+   `unsafe_code = "deny"`, scoped to exactly fourteen named
    `#[expect(unsafe_code, reason = "…")]` sites (the client cache's
    `statfs`/`statvfs` free-space seam and its macOS plain-`fsync` call,
    the macOS extended-ACL probe, Linux/macOS native no-replace
-   archive renames, and the directory reader, on every unix target, that lists a held
-   descriptor by reading `dirent` fields through raw pointers). `scripts/check-unsafe-sites.sh` pins this inventory.
+   archive renames, the transfer of a rewound directory descriptor to
+   `granary-dir-stream`, the two unsafe listing functions, and their
+   five call sites that uphold the shared-description safety contract).
+   The directory reader moved into
+   `granary-dir-stream`, whose own in-crate copy of the workspace lint
+   table sets `unsafe_code = "deny"` and denies
+   `clippy::allow_attributes` the same way. Its seven sites cover the raw
+   `dirent` reader, five test functions and helpers for descriptor
+   transfer and ownership, and an independent libc listing that supplies
+   raw `d_type` bytes for comparison.
+   `scripts/check-unsafe-sites.sh` pins this inventory.
    A scheduled nightly-toolchain CI lane will run
-   `cargo miri nextest run` scoped to any crate containing `unsafe` —
-   the lane is created with the first unsafe crate. Implementing a filesystem
+   `cargo miri nextest run` scoped to every crate whose own lint table
+   sets `unsafe_code = "deny"` instead of the workspace `forbid` — the
+   `scripts/check-unsafe-sites.sh` table is the lane's crate set, and it
+   holds granary-client, granary-dir-stream and granary-cli today; a
+   crate joins the table the day its first `unsafe` lands. Implementing a filesystem
    does not itself require `unsafe`: a full read-only
    `fuser::Filesystem` implementation was compiled successfully
    under `#![forbid(unsafe_code)]` — `fuser`'s API is safe and a dependency's
    `unsafe` is not governed by our lint — so granary-fuse keeps `forbid`,
-   `scripts/check-unsafe-sites.sh` needs no widening, and this lane has nothing
-   to scope to yet. It is created by whichever crate first writes `unsafe`
-   itself. `gran umount` reaches `umount2(2)` through the safe
+   stays out of the lane, and needs no widening of
+   `scripts/check-unsafe-sites.sh`. `gran umount` reaches `umount2(2)`
+   through the safe
    `nix::mount::umount2` wrapper. Local control peer credentials use tokio's
    safe Unix-stream adapter, with no new unsafe exemption. The miri lane
    remains scheduled and scoped to crates with their own unsafe code; it

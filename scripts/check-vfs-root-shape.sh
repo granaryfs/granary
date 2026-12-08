@@ -2,12 +2,10 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# The root-shape rule: `granary-vfs`'s crate root is NOT permanently frozen at its
-# initially measured twenty items, but its SHAPE is: `crates/granary-vfs/src/
-# lib.rs`'s crate scope may contain only attributes, a non-`pub` `extern
-# crate`/`mod`/`use`, and a `pub use` of named leaves — the INDEX
-# property this gate enforces: every public item of `granary-vfs`
-# is named by exactly one line at the crate root. A SEPARATE, NEW script
+# The gate enforces the shape of each gated crate root while allowing its
+# item count to change. At crate scope, it allows attributes, non-`pub`
+# `extern crate`/`mod`/`use`, `pub use` statements that name leaves, and
+# each crate's explicit allow-list entries. A SEPARATE, NEW script
 # from `scripts/check-vfs-purity.sh` on purpose — that script's own
 # header declares its subject as the `no_std` guarantee ("THREE ITEMS");
 # folding a root-shape rule in there would recreate the banner conflation
@@ -58,8 +56,8 @@
 # cargo, no rustdoc, no `format_version`, no unstable flag: this runs in
 # milliseconds and is silent on nothing it can read.
 #
-# TWO ARMS, run against the GATED CRATE SET — `granary-vfs` and
-# `granary-fuse`. Never a workspace rule.
+# TWO ARMS, run against the GATED CRATE SET of `granary-vfs`,
+# `granary-fuse`, and `granary-dir-stream`.
 # The gated roots are indexes, but the enforced
 # rule is a crate-scope allow-list. Private and
 # crate-visible constructs matter as well as
@@ -94,7 +92,7 @@
 #   module leaves from item leaves.
 #
 #   ARM B — no `#[macro_export]` anywhere under
-#   `crates/granary-vfs/src/`, not just in `lib.rs`. A `#[macro_export]
+#   each gated crate's `src/` directory. A `#[macro_export]
 #   macro_rules!` defined in a CHILD module lands in the crate ROOT
 #   namespace with zero lines changed in `lib.rs` — the one route ARM A
 #   cannot see at all, because ARM A only ever reads `lib.rs`. **This arm
@@ -154,10 +152,11 @@ cd "$(dirname "$0")/.."
 # THE GATED CRATE SET. The gated-set criterion was never "granary-vfs"; it is
 # **a root that is already an index**,
 # so the gate states a property the crate has rather than one imposed on it.
-# Exactly two crates satisfy it. The other eight carry 55 `pub mod` between
-# them, and a rule with 55 named exceptions records what happens to be there
-# instead of constraining anything — that is a DECISION, not a deferral.
-GATED_CRATES=(granary-vfs granary-fuse)
+# Exactly three crates satisfy it. The other ten workspace members include
+# eight libraries with 84 `pub mod` declarations across their roots, plus
+# the CLI and xtask binaries, whose `main.rs` files carry none. The gate
+# would need 84 named exceptions just to allow those existing declarations.
+GATED_CRATES=(granary-vfs granary-fuse granary-dir-stream)
 
 # root_allowlist <crate> — the EXACT crate-scope constructs, beyond the
 # universal allow-list, that this crate's root may carry.
@@ -181,7 +180,7 @@ GATED_CRATES=(granary-vfs granary-fuse)
 # both have a planted red in --self-test.
 root_allowlist() {
   case "$1" in
-    granary-vfs) : ;;  # none — this root is a pure index, which is why it went first
+    granary-vfs|granary-dir-stream) : ;;  # pure index roots need no exceptions
     granary-fuse)
       # the release wall in `crates/granary-fuse/src/lib.rs`
       printf '%s\n' 'compile_error!('
@@ -201,7 +200,7 @@ root_allowlist() {
   esac
 }
 
-# Retained for the self-test controls, which all operate on granary-vfs.
+# Default source paths for the self-test controls that operate on granary-vfs.
 CRATE_DIR=crates/granary-vfs
 CRATE_SRC="$CRATE_DIR/src"
 LIB_RS="$CRATE_SRC/lib.rs"
@@ -2315,8 +2314,8 @@ fi
 
 # ONE PASS PER GATED CRATE. Both arms are already path-parameterised, so the
 # extension is a loop and an allow-list — not a second gate. The literal-source
-# limitations stated in this header apply unchanged to the second crate: this
-# is a text scanner,
+# limitations stated in this header apply to every gated crate. This is a
+# text scanner,
 # it catches the honest mistake and the careless one, and it does not resist a
 # determined bypass.
 #
@@ -2345,4 +2344,4 @@ for gated_crate in "${GATED_CRATES[@]}"; do
   echo "$arm_b_out"
 done
 
-echo "vfs-root-shape: ok — each of ${#GATED_CRATES[@]} gated crate roots (${GATED_CRATES[*]}) is entirely attributes, non-pub extern crate/mod/use, and a pub use of named leaves rooted in one of that crate's own modules (arm A, through the first-segment check and the named-leaf check), plus that crate's own named allow-list entries, and no #[macro_export] exists anywhere under its src/ (arm B). Not frozen at any item count: a new named pub use (plain or aliased) is exactly as green as it was before this gate existed — see the not-a-freeze control in --self-test. The glob route IS closed here, by this gate's own named-leaf check; the workspace clippy config (warn-on-all-wildcard-imports) is defence-in-depth, not the closing mechanism. The per-crate allow-list is granary-vfs: none; granary-fuse: four named constructs (the release wall, the readlink ceiling, its static assert, and FUSE_SERVE_LIMITS) — each REQUIRED to match exactly one construct, so a stale entry is rc=2 rather than a silent widening. The gated set is exactly these two crates, and none of the other eight, whose roots carry 55 pub mod between them."
+echo "vfs-root-shape: ok — each of ${#GATED_CRATES[@]} gated crate roots (${GATED_CRATES[*]}) is entirely attributes, non-pub extern crate/mod/use, and a pub use of named leaves rooted in one of that crate's own modules (arm A, through the first-segment check and the named-leaf check), plus that crate's own named allow-list entries, and no #[macro_export] exists anywhere under its src/ (arm B). Not frozen at any item count: a new named pub use (plain or aliased) is exactly as green as it was before this gate existed — see the not-a-freeze control in --self-test. The glob route IS closed here, by this gate's own named-leaf check; the workspace clippy config (warn-on-all-wildcard-imports) is defence-in-depth, not the closing mechanism. The granary-vfs and granary-dir-stream roots need no exceptions. The granary-fuse allow-list has four named constructs (the release wall, the readlink ceiling, its static assert, and FUSE_SERVE_LIMITS) — each REQUIRED to match exactly one construct, so a stale entry is rc=2 rather than a silent widening. The other ten workspace members include eight libraries with 84 pub mod declarations across their roots and two binaries, the CLI and xtask."

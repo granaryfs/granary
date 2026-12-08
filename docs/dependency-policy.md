@@ -413,8 +413,10 @@ left as adopted.
   on Linux — kernel interfaces, rule 1's canonical never-hand-roll
   category) and the macOS plain-`fsync` call the cache requires (std's
   `File::sync_all`/`sync_data` both issue `fcntl(F_FULLFSYNC)` on
-  Apple targets, which the cache must not use). crates.io owners,
-  verbatim (API, 2026-08-23): a single user, `rust-lang-owner` —
+  Apple targets, which the cache must not use). `granary-dir-stream`
+  uses it for its raw `dirent` reader (`fdopendir`/`readdir`/`closedir`).
+  `granary-cli` and `granary-server` also have direct edges. crates.io
+  owners, verbatim (API, 2026-08-23): a single user, `rust-lang-owner` —
   institutional ownership recorded as one account, the exact shape
   the rule-4b amendment above discusses by name (the removed headcount
   threshold would have scored this WORSE than a personal-namespace
@@ -424,11 +426,10 @@ left as adopted.
   `MIT OR Apache-2.0`, both already on deny.toml's allow list. Rule 2:
   **ZERO new lock packages** — `libc =0.2.189` has been in `Cargo.lock`
   throughout via `cpufeatures → libc` (the approved transitive edge
-  under `blake3`); this is the crate's first DIRECT edge, changing only
-  `granary-client`'s own dependency list, not the package set. Rule 3:
+  under `blake3`). Rule 3:
   libc's `build.rs` (a `rustc`-version cfg probe, no codegen) is already
   on `deny.toml`'s `allow-build-scripts` list and already recorded in
-  `supply-chain/inventory.txt` — the new direct edge adds no build-time
+  `supply-chain/inventory.txt` — these direct edges add no build-time
   execution that was not already in the graph. *If the named owner
   stops:* `libc` is the Rust project's own crate — its continuity is the
   Rust project's, not one maintainer's personal availability — and the
@@ -501,6 +502,10 @@ Checklist run and owners retrieved 2026-08-30.
   `user` in the workspace graph, so this is a direct edge from a crate
   that did not have one, not a new node. The manifest line's comment in
   `crates/granary-server/Cargo.toml` carries the same reasoning.
+  The other direct edges are `granary-client` for descriptor-relative
+  overlay custody, `granary-conformance` for the dump walker's
+  `nix::dir::Dir`, and `granary-dir-stream` (`fs`) for `readdir` errno
+  access and test fixture opens.
 
 **`log` — NOT a direct edge, and no granary-owned `log::Log` bridge.** Neither a
 direct `log 0.4.33` edge nor a `granary-fuse` module installing a
