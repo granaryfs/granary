@@ -21,7 +21,7 @@ pub(super) use status::{
 };
 
 use details::{Details, Panel};
-use tty::{Event, Key, Size};
+use tty::{Event, Frame, Key, Size};
 
 const QUERY_LIMIT: usize = 256;
 // The longest path the verify views accept or display, in bytes.
@@ -40,7 +40,7 @@ const BADGE: [(&str, &str); 5] = [
     ("   ▀███████▀   ", "  ▀██▄███▄▄▄████▀"),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Appearance {
     Plain,
     Color(Option<BadgeColors>),
@@ -63,7 +63,7 @@ impl Appearance {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct BadgeColors {
     roof: &'static str,
     gold: &'static str,
@@ -241,7 +241,7 @@ fn drive(session: &mut tty::Session<'_>, appearance: Appearance) -> io::Result<E
     let mut size = session.size()?;
     loop {
         if !size.is_zero() {
-            session.draw(&palette.frame(size, appearance))?;
+            session.draw(palette.frame(size, appearance), appearance)?;
         }
         match session.event(false)? {
             Event::Resize => size = session.size()?,
@@ -496,9 +496,9 @@ impl Palette {
         false
     }
 
-    fn frame(&mut self, size: Size, appearance: Appearance) -> String {
+    fn frame(&mut self, size: Size, appearance: Appearance) -> Frame {
         let cols = size.cols.saturating_sub(1);
-        let mut frame = String::from("\x1b[?25l\x1b[H\x1b[2J");
+        let mut frame = Frame::default();
         if size.is_small() {
             if cols >= 27 {
                 line(&mut frame, 1, cols, "Resize terminal (Esc quits)", false);
@@ -573,12 +573,12 @@ impl Palette {
         } else {
             self.draw_list(&mut frame, size, search_row, color);
             let cursor = 3 + self.search.cursor - offset;
-            let _ = write!(frame, "\x1b[{search_row};{cursor}H\x1b[?25h");
+            frame.show_cursor(search_row, cursor);
         }
         frame
     }
 
-    fn draw_list(&self, frame: &mut String, size: Size, search_row: usize, color: bool) {
+    fn draw_list(&self, frame: &mut Frame, size: Size, search_row: usize, color: bool) {
         let cols = size.cols - 1;
         let available = size.rows.saturating_sub(search_row + 1);
         let matches = self.matches();
@@ -667,7 +667,7 @@ fn brand_height(size: Size, appearance: Appearance) -> usize {
     }
 }
 
-fn draw_brand(frame: &mut String, size: Size, appearance: Appearance) -> usize {
+fn draw_brand(frame: &mut Frame, size: Size, appearance: Appearance) -> usize {
     let height = brand_height(size, appearance);
     let cols = size.cols.saturating_sub(1);
     if let Appearance::Color(Some(colors)) = appearance
@@ -686,7 +686,7 @@ fn draw_brand(frame: &mut String, size: Size, appearance: Appearance) -> usize {
     height
 }
 
-fn draw_badge(frame: &mut String, width: usize, colors: BadgeColors) {
+fn draw_badge(frame: &mut Frame, width: usize, colors: BadgeColors) {
     const NAME: &str = "granaryfs";
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let bin_colors = [
@@ -698,17 +698,17 @@ fn draw_badge(frame: &mut String, width: usize, colors: BadgeColors) {
     ];
     let gold = colors.gold;
     for (index, ((bin, folder), bin_color)) in BADGE.into_iter().zip(bin_colors).enumerate() {
-        let row = index + 1;
-        let _ = write!(
-            frame,
-            "\x1b[{row};1H{bin_color}{bin}\x1b[0m  {gold}{folder}\x1b[0m"
-        );
+        let mut span = format!("{bin_color}{bin}\x1b[0m  {gold}{folder}\x1b[0m");
+        let mut cells = BADGE_COLUMNS;
         if index == 2 {
-            let _ = write!(frame, "  \x1b[1m{NAME}\x1b[0m");
+            let _ = write!(span, "  \x1b[1m{NAME}\x1b[0m");
+            cells += 2 + NAME.len();
             if width >= BADGE_COLUMNS + 4 + NAME.len() + VERSION.len() {
-                let _ = write!(frame, "  {VERSION}");
+                let _ = write!(span, "  {VERSION}");
+                cells += 2 + VERSION.len();
             }
         }
+        frame.span(index + 1, 1, cells, span);
     }
 }
 
@@ -724,30 +724,31 @@ fn terminal_char(ch: char) -> char {
     }
 }
 
-fn line(frame: &mut String, row: usize, width: usize, text: &str, color: bool) {
+fn line(frame: &mut Frame, row: usize, width: usize, text: &str, color: bool) {
     line_at(frame, row, 1, width, text, color);
 }
 
-fn line_at(frame: &mut String, row: usize, column: usize, width: usize, text: &str, color: bool) {
+fn line_at(frame: &mut Frame, row: usize, column: usize, width: usize, text: &str, color: bool) {
     let style = if color { "\x1b[1;33m" } else { "" };
     styled_line_at(frame, row, column, width, text, style);
 }
 
 /// [`line_at`], drawn in `style` (an SGR sequence, or none).
 fn styled_line_at(
-    frame: &mut String,
+    frame: &mut Frame,
     row: usize,
     column: usize,
     width: usize,
     text: &str,
     style: &str,
 ) {
-    let _ = write!(frame, "\x1b[{row};{column}H");
-    frame.push_str(style);
-    frame.extend(text.chars().map(terminal_char).take(width));
+    let mut span = String::from(style);
+    span.extend(text.chars().map(terminal_char).take(width));
+    let cells = span.len() - style.len();
     if !style.is_empty() {
-        frame.push_str("\x1b[0m");
+        span.push_str("\x1b[0m");
     }
+    frame.span(row, column, cells, span);
 }
 
 // Keep a position in the source text so changing the wrap width does not

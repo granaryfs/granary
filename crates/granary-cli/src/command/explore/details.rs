@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Key, Size, line_at, wrap_help};
+use super::{Frame, Key, Size, line_at, wrap_help};
 
 #[derive(Default)]
 enum Preference {
@@ -128,7 +128,7 @@ impl Details {
     /// Draw the heading and the visible rows of `body`.
     pub(super) fn draw(
         &self,
-        frame: &mut String,
+        frame: &mut Frame,
         viewport: Viewport,
         heading: &str,
         body: &str,

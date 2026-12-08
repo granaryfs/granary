@@ -26,7 +26,10 @@ fn terminal_case(case: &str) {
         .args([
             "-I",
             "-c",
-            include_str!("fixtures/explore_palette_pty.py"),
+            concat!(
+                include_str!("fixtures/explore_screen.py"),
+                include_str!("fixtures/explore_palette_pty.py"),
+            ),
             env!("CARGO_BIN_EXE_gran"),
             case,
         ])
@@ -228,7 +231,10 @@ fn verify_from_the_palette_browses_checks_and_returns_to_the_same_selection() {
         .args([
             "-I",
             "-c",
-            include_str!("fixtures/verify_picker_pty.py"),
+            concat!(
+                include_str!("fixtures/explore_screen.py"),
+                include_str!("fixtures/verify_picker_pty.py"),
+            ),
             env!("CARGO_BIN_EXE_gran"),
         ])
         .output()
@@ -247,7 +253,10 @@ fn verify_case(case: &str) {
         .args([
             "-I",
             "-c",
-            include_str!("fixtures/explore_verify_pty.py"),
+            concat!(
+                include_str!("fixtures/explore_screen.py"),
+                include_str!("fixtures/explore_verify_pty.py"),
+            ),
             env!("CARGO_BIN_EXE_gran"),
             case,
         ])

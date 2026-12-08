@@ -535,7 +535,7 @@ impl Picker {
                 redraw = true;
             }
             if redraw && !size.is_zero() {
-                session.draw(&self.frame(size, appearance))?;
+                session.draw(self.frame(size, appearance), appearance)?;
             }
             let event = session.event(self.pending.is_some())?;
             redraw = match event {

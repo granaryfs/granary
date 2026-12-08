@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::io;
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,8 +10,13 @@ use std::time::Duration;
 
 use granary_client::{InstantClock, MonotonicClock as _, MonotonicToken};
 
+use super::Appearance;
+
 const ENTER_SCREEN: &[u8] = b"\x1b[?1049h\x1b[?2004h";
 const LEAVE_SCREEN: &[u8] = b"\x1b[?2004l\x1b[?25h\x1b[?1049l";
+const BEGIN_FRAME: &str = "\x1b[?2026h\x1b[?25l";
+const END_FRAME: &str = "\x1b[?2026l";
+const END_INTERRUPTED_FRAME: &[u8] = b"\x1b[0m\x1b[?2026l";
 const ESCAPE_WINDOW: Duration = Duration::from_millis(75);
 const PASTE_IDLE_LIMIT: Duration = Duration::from_secs(1);
 const PASTE_END: &[u8] = b"\x1b[201~";
@@ -25,8 +31,8 @@ const POLL_MS: libc::c_int = 25;
 // the queue's capacity, so a piece this size does not block in practice;
 // a signal still interrupts one that does (no SA_RESTART).
 const WRITE_CHUNK: usize = 128;
-// How long entering or leaving the alternate screen waits for a terminal
-// that is not reading.
+// How long terminal cleanup or alternate-screen entry waits if the
+// terminal is not reading.
 const SCREEN_WAIT: Duration = Duration::from_secs(1);
 
 /// What makes a terminal write give up before all its bytes are out.
@@ -36,11 +42,27 @@ enum GiveWay {
     /// and the screen is redrawn whole.
     Frame,
     /// Only `SCREEN_WAIT` without room: entering or leaving the alternate
-    /// screen, which a signal pending meanwhile must not skip.
+    /// screen despite a pending event.
     Screen,
+    /// Like `Screen`, but keep the synchronization end pending if another
+    /// job takes the terminal.
+    EndFrame,
 }
 
-#[derive(Clone, Copy)]
+enum WritePoll {
+    Ready,
+    Wait,
+    Stop,
+}
+
+#[derive(PartialEq, Eq)]
+enum Written {
+    Complete,
+    Unstarted,
+    Partial,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Size {
     pub(super) cols: usize,
     pub(super) rows: usize,
@@ -53,6 +75,206 @@ impl Size {
 
     pub(super) fn is_small(self) -> bool {
         self.cols < 20 || self.rows < 6
+    }
+}
+
+/// The non-overlapping spans on each row, and the editing cursor if visible.
+#[derive(Debug, Default)]
+pub(super) struct Frame {
+    rows: BTreeMap<usize, Vec<Span>>,
+    cursor: Option<(usize, usize)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Span {
+    column: usize,
+    cells: usize,
+    text: String,
+}
+
+impl Frame {
+    pub(super) fn span(&mut self, row: usize, column: usize, cells: usize, text: String) {
+        let spans = self.rows.entry(row).or_default();
+        let index = spans.partition_point(|span| span.column <= column);
+        spans.insert(
+            index,
+            Span {
+                column,
+                cells,
+                text,
+            },
+        );
+    }
+
+    pub(super) fn show_cursor(&mut self, row: usize, column: usize) {
+        self.cursor = Some((row, column));
+    }
+
+    fn paint(&self) -> String {
+        let mut output = String::from(BEGIN_FRAME);
+        output.push_str("\x1b[H\x1b[2J");
+        let mut next_row = 1;
+        for (&row, spans) in &self.rows {
+            for blank in next_row..row {
+                paint_row(&mut output, blank, &[]);
+            }
+            paint_row(&mut output, row, spans);
+            next_row = row.saturating_add(1);
+        }
+        output.push_str("\x1b[J");
+        self.place_cursor(&mut output, false);
+        output.push_str(END_FRAME);
+        output
+    }
+
+    fn update(&self, previous: &Self) -> String {
+        let mut output = String::new();
+        for (&row, spans) in &self.rows {
+            if previous.rows.get(&row) != Some(spans) {
+                paint_row(&mut output, row, spans);
+            }
+        }
+        for &row in previous.rows.keys() {
+            if !self.rows.contains_key(&row) {
+                paint_row(&mut output, row, &[]);
+            }
+        }
+        if output.is_empty() {
+            if self.cursor != previous.cursor {
+                self.place_cursor(&mut output, previous.cursor.is_some());
+                if self.cursor.is_none() {
+                    output.push_str("\x1b[?25l");
+                }
+            }
+        } else {
+            output.insert_str(0, BEGIN_FRAME);
+            self.place_cursor(&mut output, false);
+            output.push_str(END_FRAME);
+        }
+        output
+    }
+
+    fn place_cursor(&self, output: &mut String, visible: bool) {
+        if let Some((row, column)) = self.cursor {
+            let _ = write!(output, "\x1b[{row};{column}H");
+            if !visible {
+                output.push_str("\x1b[?25h");
+            }
+        }
+    }
+
+    fn fits_rows(&self, size: Size) -> bool {
+        self.rows.iter().all(|(&row, spans)| {
+            row <= size.rows
+                && spans.iter().all(|span| {
+                    // The badge's block glyphs can take two cells on terminals
+                    // that render ambiguous-width characters as wide.
+                    let extra = if span.text.is_ascii() {
+                        0
+                    } else {
+                        span.text.chars().filter(|ch| !ch.is_ascii()).count()
+                    };
+                    span.column.saturating_add(span.cells).saturating_add(extra) <= size.cols
+                })
+        })
+    }
+}
+
+fn paint_row(output: &mut String, row: usize, spans: &[Span]) {
+    if spans.is_empty() {
+        let _ = write!(output, "\x1b[{row};1H");
+    }
+    let mut next_column = 1;
+    for Span {
+        column,
+        cells,
+        text,
+    } in spans
+    {
+        // Overwrite gaps before the first span and between panes.
+        if *column > next_column {
+            if next_column == 1 {
+                let _ = write!(output, "\x1b[{row};1H");
+            }
+            let gap = column - next_column;
+            let _ = write!(output, "{:gap$}", "");
+        }
+        let _ = write!(output, "\x1b[{row};{column}H{text}");
+        next_column = column.saturating_add(*cells);
+    }
+    output.push_str("\x1b[K");
+}
+
+struct Painted {
+    size: Size,
+    appearance: Appearance,
+    fits_rows: bool,
+    frame: Frame,
+}
+
+#[derive(Default)]
+struct Redraw {
+    painted: Option<Painted>,
+    // An interrupted write can leave the terminal in a synchronized update.
+    end_pending: bool,
+}
+
+impl Redraw {
+    fn draw(
+        &mut self,
+        frame: Frame,
+        size: Size,
+        appearance: Appearance,
+        mut write: impl FnMut(&[u8], GiveWay) -> io::Result<Written>,
+    ) -> io::Result<()> {
+        if !self.finish(&mut write)? {
+            return Ok(());
+        }
+        let previous = self.painted.take();
+        let fits_rows = frame.fits_rows(size);
+        let output = match &previous {
+            Some(previous)
+                if previous.size == size
+                    && previous.appearance == appearance
+                    && (fits_rows && previous.fits_rows || frame.rows == previous.frame.rows) =>
+            {
+                frame.update(&previous.frame)
+            }
+            _ => frame.paint(),
+        };
+        if output.is_empty() {
+            self.painted = previous;
+            return Ok(());
+        }
+        match write(output.as_bytes(), GiveWay::Frame) {
+            Ok(Written::Complete) => {
+                self.painted = Some(Painted {
+                    size,
+                    appearance,
+                    fits_rows,
+                    frame,
+                });
+            }
+            Ok(Written::Unstarted) => {}
+            incomplete => {
+                self.end_pending = true;
+                let end = self.finish(write);
+                incomplete?;
+                end?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        write: impl FnOnce(&[u8], GiveWay) -> io::Result<Written>,
+    ) -> io::Result<bool> {
+        if self.end_pending {
+            self.end_pending =
+                write(END_INTERRUPTED_FRAME, GiveWay::EndFrame)? != Written::Complete;
+        }
+        Ok(!self.end_pending)
     }
 }
 
@@ -97,6 +319,7 @@ pub(super) struct Session<'a> {
     // An entry was attempted and no leave has gone out whole since: the
     // screen must be left on restore.
     on_screen: bool,
+    redraw: Redraw,
     decoder: Decoder,
     clock: InstantClock,
     origin: MonotonicToken,
@@ -126,6 +349,7 @@ impl<'a> Session<'a> {
             original: None,
             entered: false,
             on_screen: false,
+            redraw: Redraw::default(),
             decoder: Decoder::default(),
             clock,
             origin,
@@ -136,10 +360,19 @@ impl<'a> Session<'a> {
     }
 
     fn activate(&mut self) -> io::Result<()> {
-        let original = terminal_mode(self.input)?;
+        self.check_foreground()?;
+        let finished = self.finish_frame()?;
+        self.check_foreground()?;
+        let original = match self.original {
+            Some(original) => original,
+            None => terminal_mode(self.input)?,
+        };
         set_raw(self.input, original)?;
         self.original = Some(original);
-        self.enter_screen()
+        if finished {
+            self.enter_screen()?;
+        }
+        Ok(())
     }
 
     /// Enter the alternate screen unless already there. A terminal that is
@@ -147,8 +380,12 @@ impl<'a> Session<'a> {
     /// so the shell's own screen is never drawn over.
     fn enter_screen(&mut self) -> io::Result<()> {
         if !self.entered {
+            self.redraw.painted = None;
+            if !self.finish_frame()? {
+                return Ok(());
+            }
             self.on_screen = true;
-            self.entered = self.write(ENTER_SCREEN, GiveWay::Screen)?;
+            self.entered = self.write(ENTER_SCREEN, GiveWay::Screen)? == Written::Complete;
         }
         Ok(())
     }
@@ -157,10 +394,10 @@ impl<'a> Session<'a> {
         window_size(self.output.as_raw_fd())
     }
 
-    /// Write one frame. A frame the terminal does not drain gives way to any
-    /// signal or key, so nothing waits behind a full terminal; the next
-    /// frame redraws the whole screen.
-    pub(super) fn draw(&mut self, frame: &str) -> io::Result<()> {
+    /// Write one frame. Its contents give way to any signal or key while a
+    /// terminal stalls. Ending the synchronized update gets the same bounded
+    /// wait as leaving the screen, even with an event pending.
+    pub(super) fn draw(&mut self, frame: Frame, appearance: Appearance) -> io::Result<()> {
         // A pending exit is handled first: nothing more is drawn.
         if Signals::exit_pending() || self.decoder.quits() {
             return Ok(());
@@ -169,17 +406,33 @@ impl<'a> Session<'a> {
         self.check_foreground()?;
         self.enter_screen()?;
         if self.entered {
-            self.write(frame.as_bytes(), GiveWay::Frame)?;
+            let size = self.size()?;
+            let mut redraw = std::mem::take(&mut self.redraw);
+            let result = redraw.draw(frame, size, appearance, |bytes, give_way| {
+                self.write(bytes, give_way)
+            });
+            self.redraw = redraw;
+            result?;
         }
         Ok(())
     }
 
+    fn finish_frame(&mut self) -> io::Result<bool> {
+        let mut redraw = std::mem::take(&mut self.redraw);
+        let result = redraw.finish(|bytes, give_way| self.write(bytes, give_way));
+        self.redraw = redraw;
+        result
+    }
+
     /// Give the terminal back: the saved modes first, then leave the
-    /// alternate screen, waiting at most `SCREEN_WAIT` for a terminal that
-    /// is not reading. A terminal now in another job's foreground is that
-    /// job's: nothing is changed or written.
+    /// alternate screen after ending any synchronized update. Each write
+    /// has a `SCREEN_WAIT` bound. A terminal in another job's foreground
+    /// is left alone.
     pub(super) fn restore(&mut self) -> io::Result<()> {
+        self.redraw.painted = None;
         if !self.in_foreground() {
+            // If the session exits before regaining the foreground, the
+            // terminal must time out any still-pending synchronized update.
             self.original = None;
             self.entered = false;
             self.on_screen = false;
@@ -192,11 +445,14 @@ impl<'a> Session<'a> {
             restore_mode(self.input, &original)?;
             self.original = None;
         }
-        if self.on_screen {
+        let cleaning_screen = self.on_screen || self.redraw.end_pending;
+        self.entered = false;
+        if self.finish_frame()? && self.on_screen {
             // Still on the alternate screen if the terminal did not take the
             // whole sequence in time: drop tries once more.
-            self.entered = false;
-            self.on_screen = !self.write(LEAVE_SCREEN, GiveWay::Screen)?;
+            self.on_screen = self.write(LEAVE_SCREEN, GiveWay::Screen)? != Written::Complete;
+        }
+        if cleaning_screen {
             // Keys typed during that wait were meant for the console, not
             // for whatever reads the terminal next: discard them too, unless
             // another job took the terminal meanwhile (its modes stay).
@@ -209,36 +465,44 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// Write `bytes`, returning false when `give_way` stopped it first.
+    /// Write `bytes`, reporting how much progress was made if an event or
+    /// timeout cut the write short.
     /// While the terminal is in raw mode, keys are read meanwhile, since
     /// Ctrl-C is then a byte rather than a signal.
-    fn write(&mut self, mut bytes: &[u8], give_way: GiveWay) -> io::Result<bool> {
+    fn write(&mut self, bytes: &[u8], give_way: GiveWay) -> io::Result<Written> {
         let output = self.output.as_raw_fd();
         let started = self.now();
-        while !bytes.is_empty() {
+        write_polled(output, bytes, || {
             self.decoder.expire(self.now());
             let stop = match give_way {
                 GiveWay::Frame => Signals::pending() || !self.decoder.events.is_empty(),
-                GiveWay::Screen => self.now().saturating_sub(started) >= SCREEN_WAIT,
+                GiveWay::Screen | GiveWay::EndFrame => {
+                    self.now().saturating_sub(started) >= SCREEN_WAIT
+                }
             };
             if stop {
-                return Ok(false);
+                return Ok(WritePoll::Stop);
             }
             let keys = self.original.is_some().then_some(self.input);
             let (readable, writable) = poll_terminal(keys, Some(output))?;
+            if give_way == GiveWay::EndFrame && !self.in_foreground() {
+                return Ok(WritePoll::Stop);
+            }
             if readable {
                 self.read_keys()?;
             }
             if writable {
                 // Checked right before each write: the foreground can pass
                 // to another job while the terminal is not reading.
-                self.check_foreground()?;
-                let chunk = bytes.get(..WRITE_CHUNK).unwrap_or(bytes);
-                let written = write_some(output, chunk)?;
-                bytes = bytes.get(written..).unwrap_or_default();
+                match self.check_foreground() {
+                    Ok(()) => Ok(WritePoll::Ready),
+                    Err(_) if give_way == GiveWay::EndFrame => Ok(WritePoll::Stop),
+                    Err(error) => Err(error),
+                }
+            } else {
+                Ok(WritePoll::Wait)
             }
-        }
-        Ok(true)
+        })
     }
 
     fn now(&self) -> Duration {
@@ -300,10 +564,11 @@ impl<'a> Session<'a> {
         self.activate()
     }
 
-    fn check_foreground(&self) -> io::Result<()> {
+    fn check_foreground(&mut self) -> io::Result<()> {
         if self.in_foreground() {
             Ok(())
         } else {
+            self.redraw.painted = None;
             Err(io::Error::other("terminal is not in the foreground"))
         }
     }
@@ -318,20 +583,20 @@ impl<'a> Session<'a> {
                 Some(libc::SIGTERM) => return Ok(Event::Exit(143)),
                 Some(libc::SIGHUP) => return Ok(Event::Exit(1)),
                 Some(libc::SIGQUIT) => return Ok(Event::Exit(131)),
-                Some(libc::SIGWINCH) => return Ok(Event::Resize),
+                Some(libc::SIGWINCH) => {
+                    self.redraw.painted = None;
+                    return Ok(Event::Resize);
+                }
                 Some(libc::SIGTSTP) => return Ok(Event::Suspend),
                 Some(_) => {
                     // SIGCONT after a stop the console did not ask for
                     // (SIGSTOP): it may have been resumed in the background,
                     // and the job's owner may have changed the modes.
-                    self.check_foreground()?;
-                    if let Some(original) = self.original {
-                        set_raw(self.input, original)?;
-                    }
                     // Whoever held the terminal meanwhile may have left the
                     // alternate screen: enter it again before drawing.
                     self.entered = false;
-                    self.enter_screen()?;
+                    self.redraw.painted = None;
+                    self.activate()?;
                     return Ok(Event::Resize);
                 }
                 None => {}
@@ -340,10 +605,10 @@ impl<'a> Session<'a> {
             if let Some(event) = self.decoder.events.pop_front() {
                 return Ok(event);
             }
-            // Not yet on the alternate screen (the terminal was not reading):
-            // a redraw is due as soon as it has room again.
-            let waiting =
-                (!self.entered && self.original.is_some()).then(|| self.output.as_raw_fd());
+            // Retry screen entry or a synchronized update's end once a
+            // stalled terminal has room again, even without a new key.
+            let waiting = ((!self.entered || self.redraw.end_pending) && self.original.is_some())
+                .then(|| self.output.as_raw_fd());
             let (readable, writable) = poll_terminal(Some(self.input), waiting)?;
             if readable {
                 self.read_keys()?;
@@ -353,7 +618,7 @@ impl<'a> Session<'a> {
                 // terminal never draws: no busy loop of redraw requests.
                 self.check_foreground()?;
                 self.enter_screen()?;
-                if self.entered {
+                if self.entered && self.finish_frame()? {
                     return Ok(Event::Resize);
                 }
             }
@@ -886,24 +1151,48 @@ fn stop_job() -> io::Result<()> {
     stopped
 }
 
-/// Write all of `bytes` to the terminal. With `cut_short`, a watched
-/// signal that arrives first (one that interrupts a blocked write included)
-/// stops the write where it is, and the caller handles the signal.
-/// Write some of `bytes` (poll said there is room); the count written,
-/// zero when a signal interrupted the call.
+/// Write each chunk only after its poll reports room. Even the short
+/// synchronization end uses this path so the file status flags stay intact.
+fn write_polled(
+    fd: RawFd,
+    mut bytes: &[u8],
+    mut poll: impl FnMut() -> io::Result<WritePoll>,
+) -> io::Result<Written> {
+    let length = bytes.len();
+    while !bytes.is_empty() {
+        match poll()? {
+            WritePoll::Ready => {
+                let chunk = bytes.get(..WRITE_CHUNK).unwrap_or(bytes);
+                let written = write_some(fd, chunk)?;
+                bytes = bytes.get(written..).unwrap_or_default();
+            }
+            WritePoll::Wait => {}
+            WritePoll::Stop if bytes.len() == length => return Ok(Written::Unstarted),
+            WritePoll::Stop => return Ok(Written::Partial),
+        }
+    }
+    Ok(Written::Complete)
+}
+
+/// Return the number of bytes accepted after poll. A signal or a descriptor
+/// already in nonblocking mode can cause the write to make no progress.
 #[expect(
     unsafe_code,
     reason = "write a bounded slice to the terminal descriptor"
 )]
 fn write_some(fd: RawFd, bytes: &[u8]) -> io::Result<usize> {
-    // SAFETY: write reads at most bytes.len() bytes from the live slice.
+    // SAFETY: write reads at most bytes.len() bytes from the live slice and
+    // uses the descriptor as supplied, without modifying its status flags.
     let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
     match usize::try_from(written) {
         Ok(0) if !bytes.is_empty() => Err(io::ErrorKind::WriteZero.into()),
         Ok(count) => Ok(count),
         Err(_) => {
             let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
                 Ok(0)
             } else {
                 Err(error)

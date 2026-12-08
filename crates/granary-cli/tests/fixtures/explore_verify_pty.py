@@ -92,14 +92,13 @@ def close_terminal(pid, fd):
         os.close(fd)
 
 
-def expect(fd, *needles):
-    data = b""
+def expect(fd, data, *needles):
     deadline = time.monotonic() + 8
     while True:
-        frame = data.rsplit(b"\x1b[2J", 1)[-1]
+        frame, update, _ = snapshot(data)
         # The renderer can split a diagnostic at any column, depending on TMPDIR.
-        text = re.sub(rb"\x1b\[\d+;\d+H", b"", frame)
-        if all(needle in text for needle in needles):
+        text = re.sub(rb"\x1b\[(?:\d+;\d+H|K)", b"", frame)
+        if update and all(needle in text for needle in needles):
             return frame
         if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
             raise AssertionError((needles, data[-1500:]))
@@ -118,9 +117,10 @@ def check_view(binary, root, *needles):
     leave with Esc, and require exit 0 with the terminal restored."""
     pid, fd = spawn([binary, "explore", "--verify", str(root)])
     try:
-        expect(fd, b"Ready")
+        data = bytearray()
+        expect(fd, data, b"Ready")
         os.write(fd, b"\r")
-        expect(fd, *needles)
+        expect(fd, data, *needles)
         os.write(fd, b"\x1b")
         status, _ = read_until_exit(pid, fd)
         assert status == 0, status

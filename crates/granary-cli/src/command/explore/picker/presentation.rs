@@ -9,7 +9,8 @@ use super::{Listing, Picker, Row};
 use crate::command::explore::details::{self, Details, Panel, Viewport};
 use crate::command::explore::verify::{self, CheckAction, CheckPanel, escape_bytes};
 use crate::command::explore::{
-    Appearance, Size, brand_height, draw_brand, line, styled_line_at, visible_first, wrap_help,
+    Appearance, Frame, Size, brand_height, draw_brand, line, styled_line_at, visible_first,
+    wrap_help,
 };
 
 const MAX_COLUMNS: usize = 120;
@@ -70,10 +71,10 @@ impl Picker {
         })
     }
 
-    pub(super) fn frame(&self, size: Size, appearance: Appearance) -> String {
+    pub(super) fn frame(&self, size: Size, appearance: Appearance) -> Frame {
         let size = Layout::canvas(size);
         let cols = size.cols.saturating_sub(1);
-        let mut frame = String::from("\x1b[?25l\x1b[H\x1b[2J");
+        let mut frame = Frame::default();
         if size.is_small() {
             line(&mut frame, 1, cols, "Resize terminal", false);
             if size.rows >= 2 {
@@ -161,10 +162,10 @@ impl Picker {
         size: Size,
         appearance: Appearance,
         check: &CheckPanel<'_>,
-    ) -> String {
+    ) -> Frame {
         let size = Layout::canvas(size);
         let cols = size.cols.saturating_sub(1);
-        let mut frame = String::from("\x1b[?25l\x1b[H\x1b[2J");
+        let mut frame = Frame::default();
         let color = matches!(appearance, Appearance::Color(_));
         if !verify::fits(size) {
             line(&mut frame, 1, cols, "Resize terminal", false);
@@ -217,7 +218,7 @@ impl Picker {
 
     fn draw_listing(
         &self,
-        frame: &mut String,
+        frame: &mut Frame,
         layout: &Layout,
         appearance: Appearance,
         pane: Option<ListPane<'_>>,
@@ -363,7 +364,7 @@ impl Picker {
 
     fn draw_entries(
         &self,
-        frame: &mut String,
+        frame: &mut Frame,
         listing: &Listing,
         layout: &Layout,
         columns: Columns,
@@ -495,7 +496,7 @@ fn check_footer(action: CheckAction, clipped: bool, width: usize, inline: bool) 
     }
 }
 
-fn rule(frame: &mut String, row: usize, cols: usize, secondary: &str) {
+fn rule(frame: &mut Frame, row: usize, cols: usize, secondary: &str) {
     styled_line_at(frame, row, 1, cols, &"-".repeat(cols), secondary);
 }
 

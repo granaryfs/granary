@@ -3,7 +3,7 @@
 
 #![cfg(test)]
 
-use super::{Appearance, BADGE, BADGE_COLUMNS, BadgeColors, Key, Palette, Size, line_at};
+use super::{Appearance, BADGE, BADGE_COLUMNS, BadgeColors, Frame, Key, Palette, Size, line_at};
 
 fn type_text(palette: &mut Palette, text: &str) {
     for ch in text.chars() {
@@ -13,13 +13,18 @@ fn type_text(palette: &mut Palette, text: &str) {
 
 #[test]
 fn line_at_keeps_the_cursor_style_and_sanitized_cells() {
-    let mut frame = String::new();
+    let mut frame = Frame::default();
     line_at(&mut frame, 2, 3, 4, "a—\x1b'b", false);
-    assert_eq!(frame, "\x1b[2;3Ha- '");
+    let prefix = "\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J\x1b[1;1H\x1b[K\x1b[2;1H  ";
+    let suffix = "\x1b[K\x1b[J\x1b[?2026l";
+    assert_eq!(frame.rendered(), format!("{prefix}\x1b[2;3Ha- '{suffix}"));
 
-    frame.clear();
+    let mut frame = Frame::default();
     line_at(&mut frame, 2, 3, 4, "a—\x1b'b", true);
-    assert_eq!(frame, "\x1b[2;3H\x1b[1;33ma- '\x1b[0m");
+    assert_eq!(
+        frame.rendered(),
+        format!("{prefix}\x1b[2;3H\x1b[1;33ma- '\x1b[0m{suffix}")
+    );
 }
 
 #[test]

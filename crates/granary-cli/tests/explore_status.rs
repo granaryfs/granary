@@ -199,7 +199,10 @@ fn drive(fixture: &Fixture, journey: &str) {
         .args([
             "-I",
             "-c",
-            include_str!("fixtures/explore_status_pty.py"),
+            concat!(
+                include_str!("fixtures/explore_screen.py"),
+                include_str!("fixtures/explore_status_pty.py"),
+            ),
             env!("CARGO_BIN_EXE_gran"),
             &fixture.endpoint,
             &fixture.pin,
@@ -292,7 +295,10 @@ fn status_reports_a_server_that_stops_answering_as_a_failed_read() {
         .args([
             "-I",
             "-c",
-            include_str!("fixtures/explore_status_pty.py"),
+            concat!(
+                include_str!("fixtures/explore_screen.py"),
+                include_str!("fixtures/explore_status_pty.py"),
+            ),
             env!("CARGO_BIN_EXE_gran"),
             &endpoint,
             &pin,

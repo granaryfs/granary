@@ -40,13 +40,10 @@ def main(gran, endpoint, pin, journey):
 
     buffer = [b""]
 
-    def frame():
-        return buffer[0].rsplit(b"\x1b[2J", 1)[-1]
-
     def expect(*needles, absent=()):
         deadline = time.monotonic() + 20
         while True:
-            current = frame()
+            current, _, _ = snapshot(buffer[0])
             if all(n in current for n in needles) and not any(a in current for a in absent):
                 return current
             if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
