@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "granary-dir-stream"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "directory records over a held descriptor, read without naming the directory by path"
+
+[dependencies]
+# The raw `dirent` record shape and the `fdopendir`/`readdir`/
+# `closedir` calls: this crate's audited reader, licensed in
+# `scripts/check-unsafe-sites.sh`. `libc` is already `=0.2.189` in the
+# lock via the permitted `cpufeatures` → `libc` edge, so this direct
+# edge adds no package.
+libc = { workspace = true }
+# Errno handling around the `readdir` call and the `open` wrapper used
+# by the test fixtures. The `fs` feature adds no packages or build-time
+# code, and the package is already in the workspace graph.
+nix = { workspace = true, features = ["fs"] }
+
+# This crate cannot inherit `[workspace.lints]` verbatim —
+# `unsafe_code = "forbid"` is inherited and per-site-unoverridable, and
+# the directory reader's `fdopendir`/`readdir`/`closedir` FFI cannot
+# compile under `forbid`. This is therefore this crate's OWN copy of the
+# root Cargo.toml's `[workspace.lints.rust]` + `[workspace.lints.clippy]`
+# tables, every line — the `unexpected_cfgs` denial included, so an
+# unrecognized cfg on one of this crate's platform-specific paths is an
+# error, not a warning — plus the two clippy additions granary-client's
+# copy carries (the `allow_attributes` pair, explained below), with one
+# divergence in the rust lint table: `unsafe_code = "deny"` in place of
+# `"forbid"`. `deny` still refuses unsafe code everywhere in the crate
+# EXCEPT at the named `#[expect(unsafe_code, reason = "...")]` sites:
+# the reader in `lib.rs` and six items in `tests.rs`.
+# `scripts/check-unsafe-sites.sh` pins
+# the crate's site COUNT and its membership of the licensed table; it
+# does not read the expect's reason text, so the reason's accuracy is
+# review-checked prose, not gate-checked. This licenses nothing else:
+# `unsafe_op_in_unsafe_fn` stays `deny` below, so an `unsafe fn` body
+# still needs its own inner `unsafe` block.
+[lints.rust]
+unsafe_code = "deny"            # divergence from the workspace table — see above
+unsafe_op_in_unsafe_fn = "deny" # warn-by-default in edition 2024; load-bearing now that unsafe exists here
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(granary_sim)"] }  # the sim is reserved as a cfg — a sim *feature* would leak via unification
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+elided_lifetimes_in_paths = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+disallowed_types = "allow"
+# docs/coding-standards.md MUST-1, in the compiler. A [lints] table
+# covers every target of the crate at once — the library and its
+# out-of-line tests module — so a bare #[allow] or a reasonless
+# #[expect] is refused wherever it appears.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

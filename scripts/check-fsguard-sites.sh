@@ -3061,7 +3061,14 @@ check_stray_configs() {
 # `proc-macro = true` and it emits no attributes — so, like the two
 # entries above it, it cannot hide a lint path from this scanner.
 # rustix is the safe Linux descriptor mount/ACL seam for offline discard.
-CLIENT_DEPS_AUDITED="granary-core granary-fuse granary-net granary-store granary-vfs h2 http-body-util hyper hyper-rustls hyper-util libc nix object_store rcgen rustix rustls tokio tokio-rustls tracing tracing-subscriber"
+# `granary-dir-stream` joined the set because the verifier lists held
+# descriptors through its `DirStream`: the raw `dirent` reader the
+# client's own `fsguard/at/stream.rs` used to hold, extracted as its own
+# crate (its audited unsafe sites are licensed in
+# check-unsafe-sites.sh's table, not this gate's). Not a proc-macro
+# crate — it has no `[lib] proc-macro = true` and emits no attributes —
+# so it cannot hide a lint path from this scanner.
+CLIENT_DEPS_AUDITED="granary-core granary-dir-stream granary-fuse granary-net granary-store granary-vfs h2 http-body-util hyper hyper-rustls hyper-util libc nix object_store rcgen rustix rustls tokio tokio-rustls tracing tracing-subscriber"
 CLIENT_FUZZ_MANIFEST="crates/granary-client/fuzz/Cargo.toml"
 CLIENT_FUZZ_DEPS_AUDITED="granary-client libfuzzer-sys"
 

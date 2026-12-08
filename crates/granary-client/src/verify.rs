@@ -282,8 +282,15 @@ fn scan_objects(root: &VerifyRoot, err: &mut impl Write) -> Result<Vec<ScanEntry
         // even read.
         Err(e) => return Err(format!("{}: {e}", objects_display.display())),
     };
-    let top =
-        fsguard::at::list(&objects).map_err(|e| format!("{}: {e}", objects_display.display()))?;
+    #[cfg(test)]
+    after_objects_open();
+    #[expect(
+        unsafe_code,
+        reason = "the objects listing uses a handle opened locally and kept unaliased throughout enumeration"
+    )]
+    // SAFETY: objects was opened here and has never been cloned or shared.
+    let top = unsafe { fsguard::at::list(&objects) }
+        .map_err(|e| format!("{}: {e}", objects_display.display()))?;
     #[cfg(test)]
     after_top_level_listing();
     for dir_entry in top {
@@ -318,14 +325,18 @@ fn scan_objects(root: &VerifyRoot, err: &mut impl Write) -> Result<Vec<ScanEntry
             });
             continue;
         };
-        // The fanout is opened relative to the HELD `objects/`
-        // descriptor and without following a symlink, then listed
-        // through that descriptor. A fanout swapped for a symlink after
-        // the listing above fails `ELOOP` here, so the walk never lists
-        // a directory outside the root.
+        // The fanout is opened relative to the held objects/ descriptor.
+        // That open refuses symlinks. The listing and object reads then
+        // use the pinned fanout.
+        #[expect(
+            unsafe_code,
+            reason = "the fanout listing receives its newly opened handle before it can be shared"
+        )]
         let listed = open_and_list_fanout(
             fsguard::at::directory(&objects, &dir_name),
-            fsguard::at::list,
+            // SAFETY: open_and_list_fanout passes the just-opened handle
+            // directly to this closure without cloning or sharing it.
+            |fanout| unsafe { fsguard::at::list(fanout) },
         );
         let (fanout, sub) = match listed {
             FanoutListing::Listed(fanout, sub) => (fanout, sub),
@@ -1123,13 +1134,18 @@ impl VerifyRoot {
     /// List up to `limit` children of this directory using a fresh reader.
     ///
     /// Each child keeps its own stat error. Each listing opens a readable
-    /// descriptor relative to this root and has its own stream offset.
+    /// descriptor of `.` relative to this root for the stream and stats.
     ///
     /// # Errors
     /// Opening or reading the directory stream failed.
     pub fn children(&self, limit: usize) -> io::Result<VerifyChildren> {
         let reader = fsguard::at::directory(&self.dir, OsStr::new("."))?;
-        let (entries, capped) = fsguard::at::list_bounded(&reader, limit)?;
+        #[expect(
+            unsafe_code,
+            reason = "the bounded listing uses a fresh dot handle that stays local to this call"
+        )]
+        // SAFETY: reader has its own open file description and stays local.
+        let (entries, capped) = unsafe { fsguard::at::list_bounded(&reader, limit) }?;
         let entries = entries
             .into_iter()
             .map(|(name, stat)| VerifyChild {
@@ -1318,10 +1334,21 @@ fn run_verify_with(root: &Path, out: &mut impl Write, err: &mut impl Write) -> u
 
 #[cfg(test)]
 thread_local! {
+    /// Runs once, after `objects/` is pinned and before it is listed.
+    pub(super) static AFTER_OBJECTS_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+
     /// Runs once, between `objects/`'s listing and the first fanout
     /// open, so a test can swap a fanout at exactly that moment.
     pub(super) static AFTER_TOP_LEVEL_LISTING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn after_objects_open() {
+    if let Some(hook) = AFTER_OBJECTS_OPEN.with_borrow_mut(Option::take) {
+        hook();
+    }
 }
 
 #[cfg(test)]

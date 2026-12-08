@@ -21,7 +21,7 @@ a script here, so any of them can be run by hand.
 | [`check-unsafe-sites.sh`](check-unsafe-sites.sh) | an `unsafe` site outside the per-crate table the gate carries |
 | [`check-licence-boundary.sh`](check-licence-boundary.sh) | AGPL server logic reaching an Apache crate |
 | [`check-licence-resolved.py`](check-licence-resolved.py) | the same boundary, over what `cargo metadata` resolved and what rustc's own dep-info compiled — the spellings a text scan cannot reach |
-| [`check-vfs-purity.sh`](check-vfs-purity.sh), [`check-vfs-deps.sh`](check-vfs-deps.sh), [`check-vfs-root-shape.sh`](check-vfs-root-shape.sh) | `granary-vfs`'s source and dependency axes; and the root SHAPE of both gated crates, `granary-vfs` and `granary-fuse` |
+| [`check-vfs-purity.sh`](check-vfs-purity.sh), [`check-vfs-deps.sh`](check-vfs-deps.sh), [`check-vfs-root-shape.sh`](check-vfs-root-shape.sh) | `granary-vfs`'s source and dependency axes, and the root shape of `granary-vfs`, `granary-fuse`, and `granary-dir-stream` |
 | [`check-protocol-constants.py`](check-protocol-constants.py) | wire spellings, resource assignments and limits that differ from the reviewed compatibility rows |
 | [`check-server-log-path.sh`](check-server-log-path.sh) | a runtime-worker log bypassing `tracing`, a standard-stream handle outside the allow list, or missing production request-span/`served` instrumentation |
 | [`check-mount-write-path.sh`](check-mount-write-path.sh) | a bare mount standard-stream write (no terminal exceptions); only the bounded direct writer and main's sink construction may obtain stderr; missing sources, anchors, panic-hook installation or scan boundaries also refuse |

@@ -12,7 +12,7 @@ use std::{fs, io};
 
 use nix::errno::Errno;
 
-use super::{EntryKind, directory, list, retrying, through_first_error};
+use super::{EntryKind, Listed, directory, list, retrying, through_first_error};
 
 /// A directory stream whose `readdir` keeps failing (nix retries after
 /// every failure) still ends: the first failure is yielded and nothing
@@ -91,8 +91,8 @@ fn held(root: &ScratchDir) -> fs::File {
 }
 
 /// Every entry's name and kind, sorted, failing the test on any error.
-fn names_and_kinds(held: &fs::File) -> Vec<(Vec<u8>, EntryKind)> {
-    let mut names: Vec<(Vec<u8>, EntryKind)> = list(held)
+fn names_and_kinds(listed: io::Result<Vec<io::Result<Listed>>>) -> Vec<(Vec<u8>, EntryKind)> {
+    let mut names: Vec<(Vec<u8>, EntryKind)> = listed
         .unwrap_or_else(|e| panic!("{e}"))
         .into_iter()
         .map(|entry| {
@@ -110,6 +110,10 @@ fn names_and_kinds(held: &fs::File) -> Vec<(Vec<u8>, EntryKind)> {
 /// A listing names every entry once with its kind, never `.` or `..`, and
 /// a second listing of the same held descriptor starts from the beginning.
 #[test]
+#[expect(
+    unsafe_code,
+    reason = "the repeated listings use the same fixture handle sequentially"
+)]
 fn a_listing_names_each_entry_with_its_kind_and_repeats() {
     let root = ScratchDir::new();
     fs::create_dir(root.0.join("sub")).unwrap_or_else(|e| panic!("{e}"));
@@ -121,9 +125,13 @@ fn a_listing_names_each_entry_with_its_kind_and_repeats() {
         (b"link".to_vec(), EntryKind::Symlink),
         (b"sub".to_vec(), EntryKind::Directory),
     ];
-    assert_eq!(names_and_kinds(&held), expected);
+    let list_names = || {
+        // SAFETY: the fixture handle was just opened and remains unaliased.
+        names_and_kinds(unsafe { list(&held) })
+    };
+    assert_eq!(list_names(), expected);
     assert_eq!(
-        names_and_kinds(&held),
+        list_names(),
         expected,
         "a second listing must start from the beginning"
     );
@@ -133,13 +141,20 @@ fn a_listing_names_each_entry_with_its_kind_and_repeats() {
 /// Linux only: APFS refuses names that are not UTF-8.
 #[cfg(target_os = "linux")]
 #[test]
+#[expect(
+    unsafe_code,
+    reason = "the byte-name listing uses an unaliased fixture handle"
+)]
 fn a_listing_keeps_names_that_are_not_utf8() {
     use std::ffi::OsStr;
 
     let root = ScratchDir::new();
     fs::write(root.0.join(OsStr::from_bytes(b"odd-\xff")), b"x").unwrap_or_else(|e| panic!("{e}"));
+    let held = held(&root);
+    // SAFETY: the fixture handle was just opened and remains unaliased.
+    let listed = unsafe { list(&held) };
     assert_eq!(
-        names_and_kinds(&held(&root)),
+        names_and_kinds(listed),
         vec![(b"odd-\xff".to_vec(), EntryKind::Regular)]
     );
 }

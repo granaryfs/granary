@@ -787,6 +787,7 @@ name = "granary-client"
 version = "0.0.1"
 dependencies = [
  "granary-core",
+ "granary-dir-stream",
  "granary-fuse",
  "granary-net",
  "granary-store",
@@ -823,6 +824,14 @@ version = "0.0.1"
 dependencies = [
  "blake3",
  "fastcdc",
+]
+
+[[package]]
+name = "granary-dir-stream"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "nix",
 ]
 
 [[package]]

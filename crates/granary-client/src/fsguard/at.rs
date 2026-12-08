@@ -220,25 +220,30 @@ pub(crate) fn is_symlink(parent: &File, name: &OsStr) -> io::Result<bool> {
     }
 }
 
-/// Every entry of `directory` except `.` and `..`, with each entry's kind
-/// from the directory stream or, when the stream does not say, from a
-/// non-following [`kind`] relative to the same descriptor. An entry the
-/// stream itself failed to produce is an `Err` in the outer list, so a
-/// caller can report it rather than lose it; the listing ends at that
-/// first failure and reads nothing after it (see [`through_first_error`]).
-///
-/// `directory` must have been opened for reading ([`directory`]). The
-/// listing reads through a close-on-exec duplicate of it (see
-/// [`stream`]): the duplicate shares the held descriptor's position, so
-/// each listing rewinds it to the start first, and two listings of the
-/// same descriptor must not run at once. Verify lists each directory it
-/// opens once, from one thread.
+/// List the pinned directory from the beginning, excluding `.` and `..`.
+/// Each entry's kind is taken from the stream or determined by a
+/// non-following [`kind`] relative to the same pinned directory.
+/// An error from the stream is yielded once and ends the listing.
 ///
 /// # Errors
-/// The duplicate failed, or `fdopendir` refused it.
-pub(crate) fn list(directory: &File) -> io::Result<Vec<io::Result<Listed>>> {
+/// The stream failed to open or rewind. Each entry keeps its own
+/// read or stat error.
+///
+/// # Safety
+/// Until this call returns, no operation outside the stream may change
+/// the directory's open file description's offset or status flags through
+/// any descriptor. Operations such as `fstatat` or `openat` with the
+/// handle as dirfd are permitted.
+#[expect(
+    unsafe_code,
+    reason = "full listings stream a duplicate of the caller's readable directory descriptor"
+)]
+pub(crate) unsafe fn list(directory: &File) -> io::Result<Vec<io::Result<Listed>>> {
     let mut listed = Vec::new();
-    for entry in through_first_error(stream::open(directory)?) {
+    // SAFETY: the caller preserves the shared offset and status flags
+    // while this function holds the stream. The stats use only fstatat.
+    let entries = unsafe { stream::open_rewound(directory) }?;
+    for entry in through_first_error(entries) {
         match entry {
             Err(error) => listed.push(Err(error)),
             Ok(stream::Entry { name, kind: found }) => {
@@ -257,12 +262,25 @@ type Statted = (OsString, io::Result<FileStat>);
 
 /// Stat up to `limit` entries from the readable descriptor, excluding
 /// `.` and `..`. An extra name marks the list as capped without statting it.
-/// As with [`list`], the stream shares this descriptor's offset.
 ///
 /// # Errors
 /// The stream failed to open or read. Each entry keeps its own stat error.
-pub(crate) fn list_bounded(directory: &File, limit: usize) -> io::Result<(Vec<Statted>, bool)> {
-    let names = stream::open(directory)?.map(|entry| entry.map(|entry| entry.name));
+///
+/// # Safety
+/// Until this call returns, the caller must uphold the same offset and
+/// status flag requirements as for [`list`].
+#[expect(
+    unsafe_code,
+    reason = "bounded listings stream a duplicate of the caller's readable directory descriptor"
+)]
+pub(crate) unsafe fn list_bounded(
+    directory: &File,
+    limit: usize,
+) -> io::Result<(Vec<Statted>, bool)> {
+    // SAFETY: the caller preserves the shared offset and status flags.
+    // stat_bounded only uses the handle for fstatat and drops the stream.
+    let entries = unsafe { stream::open_rewound(directory) }?;
+    let names = entries.map(|entry| entry.map(|entry| entry.name));
     stat_bounded(directory, names, limit)
 }
 

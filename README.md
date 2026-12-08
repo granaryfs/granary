@@ -124,6 +124,7 @@ troubleshooting, and recovery guides.
 | `granary-vfs` | the portable manifest-reading engine: snapshot indexing, grain reads, attribute construction (`no_std`) | Apache-2.0 |
 | `granary-cli` | the `gran` command-line binary — a thin shell over `granary-client` | Apache-2.0 |
 | `granary-client` | the client library: publish, harvest, resolve, cache, mount sessions | Apache-2.0 |
+| `granary-dir-stream` | the raw directory reader: directory records over a held descriptor, read without naming the directory by path | Apache-2.0 |
 | `granary-fuse` | the FUSE shim (Linux) | Apache-2.0 |
 | `granary-net` | HTTP transport plumbing and TLS configuration for both sides | Apache-2.0 |
 | `granary-store` | object-store adapters — bins and the root CAS | Apache-2.0 |

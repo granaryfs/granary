@@ -537,8 +537,9 @@ jobs:
       # The ROOT-SHAPE rule: a gated crate's root is NOT frozen at any
       # item count, but its SHAPE is — an allow-list, not
       # check-vfs-purity.sh's subject, which is why this is a separate
-      # script. TWO crates (granary-vfs, granary-fuse); the other eight
-      # carry no index root. Self-test first, same shape as above.
+      # script. The gate covers the three index roots in granary-vfs,
+      # granary-fuse, and granary-dir-stream.
+      # Self-test first, same shape as above.
       - run: ./scripts/check-vfs-root-shape.sh --self-test
       - run: ./scripts/check-vfs-root-shape.sh
       # The file-size trigger: a source file under crates/*/src of more than
