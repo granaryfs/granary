@@ -37,12 +37,11 @@
 //! the two path-resolution residuals this header used to record are
 //! closed for reads. A root renamed away after anchoring is still the
 //! one verified and one renamed INTO its path is never read; and an
-//! `objects/<fanout>` swapped for a symlink after the listing fails
-//! `ELOOP` at its open and is reported as an unreadable fanout, so the
-//! walk can no longer list an operator-readable directory elsewhere and
-//! print its names as `foreign`. What stays path-based is the ROOT's
-//! own anchoring: `gran verify <path>` resolves `<path>` once, a final
-//! symlink included, as it always has.
+//! `objects/<fanout>` swapped for a symlink after the listing fails its
+//! no-follow directory open (`ENOTDIR` on Linux and macOS). Verify reports
+//! an unreadable fanout and never lists the link's target. The root
+//! anchoring is still path-based. `gran verify <path>` resolves `<path>`
+//! once and follows a final symlink to its directory target.
 //!
 //! The HARD-LINK case is tracked separately and is only PARTLY closed.
 //! A leaf with more than one link is refused outright (see
@@ -268,9 +267,9 @@ fn scan_objects(root: &VerifyRoot, err: &mut impl Write) -> Result<Vec<ScanEntry
     refuse_symlinked_objects_dir(root)?;
     let objects_display = root.display.join("objects");
     let mut out = Vec::new();
-    // Opened relative to the anchored root and WITHOUT following a
-    // symlink: one swapped in after the refusal above fails `ELOOP`
-    // here and is the same refusal.
+    // The no-follow directory open also refuses a symlink swapped in
+    // after the check above. On Linux and macOS it reports `ENOTDIR`,
+    // which the caller treats as a cannot-open error.
     let objects = match fsguard::at::directory(&root.dir, OsStr::new("objects")) {
         Ok(objects) => objects,
         // Absent objects/: a legitimately empty store/cache, nothing to
@@ -1107,9 +1106,10 @@ pub struct VerifyRoot {
 
 impl VerifyRoot {
     /// Anchor the directory at `path`, refusing a symlink at its final
-    /// component (`ELOOP`) and anything that is not a directory
-    /// (`ENOTDIR`). For a caller that has already judged that exact
-    /// directory — an interactive picker — and must not be redirected.
+    /// component. The open pairs `O_DIRECTORY` with `O_NOFOLLOW`, so
+    /// on Linux and macOS a final symlink gives `ENOTDIR` just as a
+    /// regular file would. The interactive picker uses this after
+    /// judging the directory it intends to verify.
     ///
     /// # Errors
     /// Whatever the open reports.

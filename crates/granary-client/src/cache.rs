@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2689
+// @file-disposition-lines: 2688
 // @file-disposition: SPLIT — DISCHARGED. All five children landed (paths, write,
 // marker, anchor, index_load); cache.rs is under the 3,000-line trigger and
 // owes no directive. Kept to say the split is finished rather than pending.
@@ -2104,12 +2104,11 @@ impl Cache {
     ) -> Result<VerifyCache, CacheError> {
         check_marker_for_verify(root, display_root)?;
         // A symlinked structural directory is a refusal here, before
-        // `lock` is even opened: `objects/` is walked later by
-        // `verify::scan_objects` and `index/` is read by
-        // `load_index_read_only`. Both would follow a symlinked
-        // INTERMEDIATE directory regardless of the `O_NOFOLLOW` their
-        // own final-component file opens already carry, and reading
-        // through one lets a planted link choose what verify REPORTS.
+        // `lock` is even opened. Later, `verify::scan_objects` and
+        // `load_index_read_only` independently open `objects/` and
+        // `index/` relative to the anchored root with `O_NOFOLLOW`
+        // and `O_DIRECTORY`. Those opens also prevent reading through
+        // a symlink that is swapped in after these checks.
         refuse_symlinked_structural_dir_at(root, "objects", "verify: stat objects/")?;
         refuse_symlinked_structural_dir_at(root, "index", "verify: stat index/")?;
         // `txn/` too, and it is now the clearest case of the rule

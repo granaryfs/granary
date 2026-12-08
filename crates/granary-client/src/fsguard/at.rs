@@ -9,13 +9,15 @@
 //! caller that anchors a root once and descends one component at a time
 //! never resolves a component by name twice: a directory renamed or
 //! replaced after it was opened is not the one read. Every open carries
-//! `O_NOFOLLOW` and `O_CLOEXEC`; a regular-file open also carries
-//! `O_NONBLOCK`, so a FIFO fails promptly instead of blocking.
+//! `O_CLOEXEC`. Opens carry `O_NOFOLLOW` except for `anchor(path, true)`,
+//! which follows a final symlink to its directory target. Regular-file
+//! opens also carry `O_NONBLOCK`, so a FIFO fails promptly.
 //!
-//! Errors keep the parent's shapes and wording: an absent leaf is
-//! `NotFound`, a symlink fails `ELOOP`, and a leaf that opens but is not a
-//! regular file is `InvalidData` naming `display`, the path the caller
-//! shows the operator.
+//! An absent leaf is `NotFound`. When `O_NOFOLLOW` refuses a final
+//! symlink, Linux and macOS report `ENOTDIR` for opens with `O_DIRECTORY`
+//! and `ELOOP` for regular-file opens. A leaf opened for reading that is
+//! not a regular file is `InvalidData` naming `display`, the path the
+//! caller shows the operator.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -82,9 +84,10 @@ pub(crate) enum EntryKind {
 pub(crate) type Listed = (OsString, io::Result<EntryKind>);
 
 /// Open `path` as a directory to anchor descriptor-relative work.
-/// `follow` decides only the FINAL component: `false` refuses a symlink
-/// there (`ELOOP`), `true` resolves it once, as a path-based caller always
-/// has. Either way the result is pinned: later work never resolves `path`
+/// With `follow = false`, strip trailing slashes and refuse a final
+/// symlink with `O_DIRECTORY | O_NOFOLLOW` (`ENOTDIR` on Linux and macOS).
+/// With `follow = true`, `O_DIRECTORY` opens the link's directory target.
+/// Either way the result is pinned: later work never resolves `path`
 /// again.
 ///
 /// # Errors
@@ -126,9 +129,9 @@ pub(crate) fn anchor(path: &Path, follow: bool) -> io::Result<File> {
 /// which is never listed (see [`SEARCH`]).
 ///
 /// # Errors
-/// Whatever `openat` reports: `NotFound`, `ELOOP` (or `ENOTDIR` under
-/// `O_PATH`) for a symlink, `ENOTDIR` for anything that is not a
-/// directory.
+/// Whatever `openat` reports, including `NotFound` and `ENOTDIR` for a
+/// regular file. Every platform branch pairs `O_NOFOLLOW` with
+/// `O_DIRECTORY`. Linux and macOS also report `ENOTDIR` for a symlink.
 pub(crate) fn search_directory(parent: &File, name: &OsStr) -> io::Result<File> {
     Ok(File::from(retrying(|| {
         openat(
@@ -143,8 +146,8 @@ pub(crate) fn search_directory(parent: &File, name: &OsStr) -> io::Result<File> 
 /// Open the directory `name` directly under `parent`, refusing a symlink.
 ///
 /// # Errors
-/// Whatever `openat` reports: `NotFound`, `ELOOP` for a symlink,
-/// `ENOTDIR` for anything that is not a directory.
+/// Whatever `openat` reports, including `NotFound` and `ENOTDIR` for a
+/// regular file or, on Linux and macOS, a symlink.
 pub(crate) fn directory(parent: &File, name: &OsStr) -> io::Result<File> {
     Ok(File::from(retrying(|| {
         openat(

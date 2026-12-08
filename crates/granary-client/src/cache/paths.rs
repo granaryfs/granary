@@ -257,8 +257,8 @@ pub(super) fn unlink_object_leaf(path: &Path, context: &'static str) {
         // which case there is nothing below it to follow and the unlink
         // answers `NotFound` on its own. Anything ELSE that stats (a
         // regular file, a FIFO) falls through deliberately: the unlink
-        // below fails `ENOTDIR` and the caller learns the object is
-        // still on disk.
+        // below fails `ENOTDIR` and emits the residue diagnostic
+        // even though no object can exist below that fanout entry.
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(_) => {

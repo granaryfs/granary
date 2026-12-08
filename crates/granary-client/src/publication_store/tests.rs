@@ -1626,10 +1626,9 @@ fn placing_a_store_for_writing_reports_a_failed_directory_open_or_read_as_io() {
     );
 }
 
-// A regular file in a directory's place reports ENOTDIR. A symlink opened
-// with O_DIRECTORY|O_NOFOLLOW reports ENOTDIR or ELOOP depending on the
-// platform, so a symlink row accepts either operator hint; each still names
-// how to fix the store.
+// A regular file in a directory's place reports ENOTDIR. On Linux and
+// macOS the O_DIRECTORY|O_NOFOLLOW open reports ENOTDIR for a symlink too.
+// The symlink rows accept either the ENOTDIR or the ELOOP operator hint.
 #[test]
 fn a_replaced_store_directory_keeps_its_operator_hint_at_every_open_site() {
     let not_dir = "component is not a directory";
@@ -1779,7 +1778,7 @@ fn trust_symlink_ancestor_refuses_with_fix() {
     let mut store = Store::open(&link.join("root")).unwrap();
     let err = store.publications(scratch.uid()).unwrap_err();
     assert_eq!(err.path, link);
-    // O_DIRECTORY|O_NOFOLLOW may report ENOTDIR for a symlink on Linux.
+    // On Linux and macOS the O_DIRECTORY|O_NOFOLLOW open reports ENOTDIR.
     assert!(
         err.to_string().contains("name the symlink target directly")
             || err.to_string().contains("component is not a directory"),

@@ -2093,8 +2093,8 @@ fn eviction_does_not_unlink_an_object_through_a_symlinked_fanout() {
 /// entry is dropped and refunded exactly as a successful eviction
 /// would, and NOTHING on disk is touched — the planted entry is
 /// left where it is, because this cache reports and does not
-/// repair. The residue is the object still sitting under a prefix
-/// `gran verify` cannot even enumerate.
+/// repair. The failed unlink is reported as residue even though
+/// the regular file at the fanout name has no children.
 #[test]
 fn eviction_drops_an_entry_whose_fanout_it_cannot_classify_without_touching_the_disk() {
     let dir = ScratchDir::new();
