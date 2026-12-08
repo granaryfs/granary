@@ -59,7 +59,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::header::{
     CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, IF_NONE_MATCH, RANGE,
 };
-use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -1225,122 +1225,27 @@ pub(crate) const CT_ROOT: &str = "application/vnd.granary.root.v1";
 /// The hint's body is 20 ASCII digits and nothing else (§5.9).
 const CT_HINT: &str = "text/plain; charset=utf-8";
 
-/// Validate `{base}` once (§4.1) and return it AS GIVEN.
-///
-/// **A parse, then concatenation — not a URL builder.** Prefer the existing
-/// parser and concatenation over adding a convenience dependency.
-/// Every target below is
-/// `{base}` plus segments drawn from grammars that admit no character
-/// needing an escape, so a URL crate would be a dependency bought to avoid
-/// a `+`.
+/// Validate `{base}` (§4.1) and preserve its original spelling.
 pub(crate) fn check_base(base: &str) -> Result<String, HttpStoreError> {
-    let bad = |reason: &str| HttpStoreError::BadBase {
-        reason: reason.to_owned(),
-    };
-    if base.contains('#') {
-        // A fragment truncates the target at the URI parser, so
-        // `{base}#x` + `/bin/…` would address `{base}` (§4.3).
-        return Err(bad("a base URL may not carry a fragment"));
-    }
-    check_endpoint_userinfo(base)?;
-    let uri: Uri = base.parse().map_err(|_| bad("invalid endpoint URL"))?;
-    if uri.scheme_str() != Some("https") {
-        // The pin is only consulted on a TLS connection. An `http://`
-        // base is not "unpinned", it is unauthenticated.
-        return Err(bad("must be an absolute https:// URL"));
-    }
-    let Some(authority) = uri.authority() else {
-        return Err(bad("must name a host"));
-    };
-    // The URI parser keeps an authority whose port is out of range or not
-    // a number and then reports no port at all, so the connector would
-    // dial the default HTTPS port instead of the one written; a zero port
-    // it passes on, and the connector would dial port 0. It also keeps
-    // stray or non-IPv6 brackets and an empty host. An empty port
-    // (`https://h:`) is the default port and stays accepted. Like every
-    // refusal here, the port refusal renders none of the rejected URL's
-    // bytes.
-    let (host, port) = split_authority(authority.as_str()).map_err(|refusal| match refusal {
-        AuthorityRefusal::StrayBracket => {
-            bad("brackets are allowed only around an IPv6 host, before an optional port")
-        }
-        AuthorityRefusal::NotIpv6 => bad("a bracketed host must be an IPv6 address"),
-    })?;
-    if host.is_empty() {
-        return Err(bad("must name a host"));
-    }
-    if let Some(port) = port
-        && !port.is_empty()
-        && !(port.len() <= 5
-            && port.bytes().all(|byte| byte.is_ascii_digit())
-            && port.parse::<u16>().is_ok_and(|port| port != 0))
-    {
-        return Err(bad(
-            "the port must be one to five digits naming a number from 1 to 65535",
-        ));
-    }
-    if uri.query().is_some() {
-        return Err(bad("a base URL may not carry a query"));
-    }
-    if base.ends_with('/') {
-        // `{base}/` + `/bin/…` is `//bin/…`, whose empty segment fails
-        // §4.3's grammar at every server — a 404 on every request.
-        return Err(bad("must not end in '/'"));
-    }
-    Ok(base.to_owned())
-}
-
-/// Split an authority into its host and the text after its port
-/// separator (`None` when it has none). Brackets are allowed only around a
-/// leading IPv6 address followed by nothing or by `:` and a port: the URI
-/// parser accepts stray brackets (`h:8443[::1]`, `[::1]x:1`) and any text
-/// inside them (`[localhost]`), and the connector then dials a host or
-/// port other than the written ones. The port after a bracketed host is
-/// not checked for brackets here: the parser already rejects one there
-/// (`[::1]:8[`), and [`check_base`]'s port check would refuse it.
-fn split_authority(authority: &str) -> Result<(&str, Option<&str>), AuthorityRefusal> {
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let (host, after) = bracketed
-            .split_once(']')
-            .ok_or(AuthorityRefusal::StrayBracket)?;
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(AuthorityRefusal::NotIpv6);
-        }
-        if after.is_empty() {
-            return Ok((host, None));
-        }
-        let port = after
-            .strip_prefix(':')
-            .ok_or(AuthorityRefusal::StrayBracket)?;
-        return Ok((host, Some(port)));
-    }
-    if authority.contains(['[', ']']) {
-        return Err(AuthorityRefusal::StrayBracket);
-    }
-    Ok(match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    })
-}
-
-/// Why an authority's host and port cannot be taken as written.
-enum AuthorityRefusal {
-    /// A bracket outside the one place an authority may carry them.
-    StrayBracket,
-    /// Brackets around something other than an IPv6 address.
-    NotIpv6,
+    granary_net::endpoint::check_base(base)
+        .map(str::to_owned)
+        .map_err(endpoint_error)
 }
 
 /// Reject userinfo without narrowing a route's own endpoint accept set.
 pub(crate) fn check_endpoint_userinfo(endpoint: &str) -> Result<(), HttpStoreError> {
-    if endpoint.split_once("://").is_some_and(|(_, rest)| {
-        rest.split(['/', '?', '#'])
-            .next()
-            .is_some_and(|authority| authority.contains('@'))
-    }) {
-        return Err(HttpStoreError::Userinfo);
+    granary_net::endpoint::check_endpoint_userinfo(endpoint).map_err(endpoint_error)
+}
+
+fn endpoint_error(error: granary_net::endpoint::EndpointError) -> HttpStoreError {
+    use granary_net::endpoint::EndpointError;
+
+    match error {
+        EndpointError::Userinfo => HttpStoreError::Userinfo,
+        EndpointError::BadBase(reason) => HttpStoreError::BadBase {
+            reason: reason.to_owned(),
+        },
     }
-    Ok(())
 }
 
 /// A `PUT`'s answer: the status, and the `Granary-Error` token when the

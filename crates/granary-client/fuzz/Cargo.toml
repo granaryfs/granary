@@ -10,7 +10,7 @@
 # features at all (every dependency — object_store, hyper, tokio,
 # granary-net, granary-store, libc — is unconditional), so this fuzz
 # workspace pulls in the client's full dependency graph (aws-lc-rs,
-# hyper-rustls, etc.) to reach the cache parser and authority validator.
+# hyper-rustls, etc.) to reach the cache parser, authority validator and card decoder.
 #
 # WHAT ACTUALLY RUNS THIS TARGET, and what does not. Per PR, the lint
 # job runs `cargo clippy --manifest-path
@@ -60,6 +60,13 @@ bench = false
 [[bin]]
 name = "authority_validate"
 path = "fuzz_targets/authority_validate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connection_card_decode"
+path = "fuzz_targets/connection_card_decode.rs"
 test = false
 doc = false
 bench = false

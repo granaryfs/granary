@@ -12,10 +12,10 @@ concurrency:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    # 16 targets at 420 seconds, fourteen at 120 and one at 60 require
-    # 8,460 seconds of fuzzing. The store corpus-replay suite checks the
-    # sum plus a 20-minute build reserve: 8,460 + 1,200 = 9,660 < 10,200.
-    timeout-minutes: 170
+    # 16 targets at 420 seconds, 15 at 120 and one at 60 require
+    # 8,580 seconds of fuzzing. The store corpus-replay suite checks the
+    # sum plus a 20-minute build reserve: 8,580 + 1,200 = 9,780 < 10,320.
+    timeout-minutes: 172
     permissions: { contents: read }
     env:
       # env outranks rust-toolchain.toml, as in lint's MSRV check.
@@ -97,6 +97,8 @@ jobs:
       - run: cd crates/granary-client && cargo fuzz run anchor_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=4096
       # Request-relative validation of bounded authority answers and identification.
       - run: cd crates/granary-client && cargo fuzz run authority_validate --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=157
+      # Public connection cards, including one byte beyond the raw input cap.
+      - run: cd crates/granary-client && cargo fuzz run connection_card_decode --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=1786
       # Strict mountinfo bodies and byte-preserving mount-point queries.
       - run: cd crates/granary-fuse && cargo fuzz run mountinfo_body --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=65536
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
