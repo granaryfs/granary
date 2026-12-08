@@ -63,7 +63,7 @@ allow-build-scripts = [
     { name = "rustls" },          # trivial cfg-emitting build script; no codegen, no C
     { name = "serde" },           # rustc version probe + generated OUT_DIR shim (private.rs); no native code
     { name = "serde_core" },      # rustc version probe + generated OUT_DIR shim (private.rs); no native code
-    { name = "serde_json" },      # target-arch probe (fast_arithmetic limb width); cfg emission only
+    { name = "serde_json" },      # target-arch probe (fast_arithmetic limb width) + generated OUT_DIR shims (private.rs, private_test.rs); no native code
     { name = "zmij" },            # serde_json's number-formatting backend; rustc probe only
     # --- criterion/proptest DEV trees (granary-bench only; never shipped,
     # never in core's graph — the purity gate proves it). rule-6 memos in
