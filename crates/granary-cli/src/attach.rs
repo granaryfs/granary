@@ -19,7 +19,7 @@
 //! credential field reads are `euid` and `egid`; the pin parser selects
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! `cmd_mount_gran` stays in the crate root because it calls `usage`.
-// @file-disposition-lines: 4406
+// @file-disposition-lines: 4501
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -30,7 +30,7 @@ use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 use granary_client::WireByteHandle;
-use granary_client::{AmbientNetwork, Cache, HttpStore, MountOptions, MountSession};
+use granary_client::{AmbientNetwork, Cache, HttpStore, MountError, MountOptions, MountSession};
 use granary_core::clock::Clock;
 use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
@@ -43,6 +43,7 @@ use granary_core::support_trigger::SourceLayout;
 use granary_core::support_trigger::{MountState as SupportMountState, RootRole, SourceRoot};
 use granary_net::config::{ENV_TLS_PINS, SIGNING_KEY_LEN, parse_signing_key};
 use granary_net::pin::SpkiPin;
+use granary_vfs::{Snapshot, SnapshotError};
 
 use crate::admission::{ProcessCredentials, process_credentials, set_id_refusal};
 #[cfg(target_os = "linux")]
@@ -316,6 +317,9 @@ pub(crate) struct MountArgs {
     /// reaches the daemon at all.
     wire: Option<WireSnapshotArgs>,
     metrics: metrics_export::Options,
+    // Original read-only mount flags that can be replayed. The endpoint and
+    // positionals are rendered from their effective parsed values.
+    retry_flags: Vec<(String, Option<OsString>)>,
 }
 
 pub(crate) fn writable_flag_given(args: &[OsString]) -> bool {
@@ -463,51 +467,40 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
     let mut wire_run_id: Option<String> = None;
     let mut wire_role: Option<String> = None;
     let mut metrics = metrics_export::Options::default();
+    let mut retry_flags = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let text = arg.to_str().unwrap_or_default();
-        // The eight valueless flags, BEFORE the value-taking branch —
-        // see the function doc for why order here is load-bearing.
-        match text {
-            "--writable" => {
-                writable = true;
-                continue;
+        let keep_retry_flag = !writable
+            && text.starts_with("--")
+            && !matches!(text, "--endpoint" | "--seq" | "--reset-floor" | "--force");
+        // A valueless flag never consumes the next operand.
+        let toggle = match text {
+            "--writable" => Some(&mut writable),
+            "--commit-on-sync" => Some(&mut commit_on_sync),
+            "--trust-server" => Some(&mut trust_server),
+            "--allow-other" => Some(&mut allow_other),
+            "--foreground" => Some(&mut foreground),
+            "--reset-floor" => Some(&mut reset_floor),
+            "--support-bundle" => Some(&mut support_bundle),
+            "--force" => Some(&mut force),
+            _ => None,
+        };
+        if let Some(toggle) = toggle {
+            *toggle = true;
+            if keep_retry_flag {
+                retry_flags.push((text.to_owned(), None));
             }
-            "--commit-on-sync" => {
-                commit_on_sync = true;
-                continue;
-            }
-            "--trust-server" => {
-                trust_server = true;
-                continue;
-            }
-            "--allow-other" => {
-                allow_other = true;
-                continue;
-            }
-            "--foreground" => {
-                foreground = true;
-                continue;
-            }
-            "--reset-floor" => {
-                reset_floor = true;
-                continue;
-            }
-            "--support-bundle" => {
-                support_bundle = true;
-                continue;
-            }
-            "--force" => {
-                force = true;
-                continue;
-            }
-            _ => {}
+            continue;
         }
         if text.starts_with("--") {
             let value = it
                 .next()
                 .ok_or_else(|| format!("{text} needs a value"))?
                 .clone();
+            if keep_retry_flag {
+                retry_flags.push((text.to_owned(), Some(value.clone())));
+            }
             let as_string = || {
                 value
                     .to_str()
@@ -719,6 +712,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         breakage,
         wire,
         metrics,
+        retry_flags,
     })
 }
 
@@ -2872,7 +2866,7 @@ pub(crate) fn mount_attempt_with_credentials(
     let mut session = match session {
         Ok(s) => s,
         Err(e) => {
-            report(format_args!("gran mount: {e}"));
+            report_read_only_mount_open_error(&e, margs, report);
             return Err(MountRefusal::SessionOpen);
         }
     };
@@ -2884,13 +2878,13 @@ pub(crate) fn mount_attempt_with_credentials(
     if session.equivocation().is_some() {
         granary_client::OperatorDiagnostic::gran_mount_a_cached_root_and_the_wire_root().emit();
     }
-    let snapshot = match session.snapshot(policy) {
-        Ok(s) => s,
-        Err(e) => {
-            report(format_args!("gran mount: {e}"));
-            return Err(MountRefusal::Snapshot);
-        }
-    };
+    let snapshot = prepared_read_only_snapshot(
+        session.snapshot(policy),
+        margs,
+        session.startup_sequence(),
+        log,
+        report,
+    )?;
 
     // The inode table's per-mount generation stamp (`GranaryFs::new`'s
     // own doc: distinct across remounts matters for e.g. NFS export).
@@ -2970,6 +2964,107 @@ pub(crate) fn mount_attempt_with_credentials(
             std::env::consts::OS
         ));
         Ok(MountOutcome::RuntimeFailure)
+    }
+}
+
+/// Quote one POSIX shell word on a single terminal-safe line. Return `None`
+/// when the argument cannot be rendered literally on that line.
+fn shell_word(value: &OsStr) -> Option<String> {
+    let value = value.to_str()?;
+    (crate::terminal::one_line(value) == value)
+        .then(|| format!("'{}'", value.replace('\'', "'\\''")))
+}
+
+fn prepared_read_only_snapshot(
+    snapshot: Result<Snapshot, SnapshotError>,
+    args: &MountArgs,
+    seq: u64,
+    log: &mut dyn granary_client::LocalReporter,
+    report: &dyn Fn(std::fmt::Arguments<'_>),
+) -> Result<Snapshot, MountRefusal> {
+    let snapshot = snapshot.map_err(|error| {
+        report(format_args!("gran mount: {error}"));
+        MountRefusal::Snapshot
+    })?;
+    let unmount = shell_word(args.mountpoint.as_os_str()).map_or_else(
+        || "run `gran umount` with your mountpoint".to_owned(),
+        |mountpoint| format!("run `gran umount {mountpoint}`"),
+    );
+    // Use the receipt queue so these three lines reach the sink in order.
+    if args.seq.is_some() {
+        let _delivery = writeln!(
+            log,
+            "gran mount: Publication {seq} was selected for this mount. To stop it, close files, \
+             leave the mount directory and {unmount} from another terminal. \
+             After a clean stop, your original mount command selects {seq} again."
+        );
+    } else if args.manifest_root.is_some() {
+        let _delivery = writeln!(
+            log,
+            "gran mount: The tree with your requested manifest digest was selected for this mount. \
+             To stop it, close files, leave the mount directory and {unmount} \
+             from another terminal. After a clean stop, add `--seq {seq}` to your original command \
+             to select this numbered publication and check the same digest."
+        );
+    } else {
+        let _delivery = writeln!(
+            log,
+            "gran mount: If startup succeeds, this mount will serve publication {seq} until you \
+             unmount it. To see a later publication, close files and leave the mount directory, \
+             then {unmount} from another terminal. After a clean stop, repeat \
+             your original mount command. To select publication {seq} by number, repeat it with \
+             `--seq {seq}`."
+        );
+    }
+    Ok(snapshot)
+}
+
+fn discovery_command(args: &MountArgs) -> Option<String> {
+    let mut command = format!(
+        "gran mount {} {} --endpoint {}",
+        shell_word(OsStr::new(args.volume.as_str()))?,
+        shell_word(args.mountpoint.as_os_str())?,
+        shell_word(OsStr::new(&args.endpoint))?,
+    );
+    for (flag, value) in &args.retry_flags {
+        command.push(' ');
+        command.push_str(flag);
+        if let Some(value) = value {
+            command.push(' ');
+            command.push_str(&shell_word(value)?);
+        }
+    }
+    Some(command)
+}
+
+fn report_read_only_mount_open_error(
+    error: &MountError,
+    args: &MountArgs,
+    report: &dyn Fn(std::fmt::Arguments<'_>),
+) {
+    let MountError::StaleHead { .. } = error else {
+        report(format_args!("gran mount: {error}"));
+        return;
+    };
+    let trust = if args.trust_server {
+        "The pinned server supplies the root at that sequence."
+    } else {
+        "The root must pass publisher signature verification."
+    };
+    if let Some(command) = discovery_command(args) {
+        report(format_args!(
+            "gran mount: {error} To mount the sequence you selected, replace `<selected-seq>` \
+             with that number and run `{command} --seq '<selected-seq>'`. For a confirmed poisoned \
+             floor, have the store operator remove the offending root before clearing any saved \
+             minimum. `--reset-floor` affects only the mount-private minimum. See ‘If a mount \
+             refuses to start with StaleHead’ in Operating a mount. To retry discovery after the \
+             store and any affected floor are repaired, run `{command}`. {trust}"
+        ));
+    } else {
+        report(format_args!(
+            "gran mount: {error} Run `gran help mount`. Repeat your original mount command with \
+             `--seq` and the sequence you selected. Omit `--reset-floor` and `--force`. {trust}"
+        ));
     }
 }
 

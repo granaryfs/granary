@@ -36,6 +36,71 @@ pub(super) fn pin_seq(fixture: &SyncMount) -> u64 {
     fixture.mediator.with(|store| store.mount_base()).unwrap().1
 }
 
+/// Publish through a writable mount and check when a read-only reader sees it.
+#[test]
+fn writable_linux_publish_keeps_read_only_mount_pinned_until_discovery_remount() {
+    let case = "writable_linux_publish_keeps_read_only_mount_pinned_until_discovery_remount";
+    if !venue(case) {
+        return;
+    }
+    let writer =
+        SyncMount::with_profile(sync_deadline(), Hook::Bound, crate::SyncProfile::Published);
+    let tree = &writer.tree;
+    let paths = Paths::new();
+    let input = input(tree, &paths);
+    let file = paths.mountpoint.join("f.txt");
+    let mount_reader = |expected_seq| {
+        let mut session = MountSession::open(
+            remote_handle(&tree.mem),
+            tree.volume.clone(),
+            Some(Box::new(*tree.key.public_key())),
+            None,
+            false,
+            None,
+            &paths.cache,
+            input.cache_quota,
+            &input.cache_origin,
+            MountOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(session.startup_sequence(), expected_seq);
+        let snapshot = session.snapshot(input.policy).unwrap();
+        let session = granary_fuse::spawn_session(
+            snapshot,
+            session,
+            expected_seq,
+            granary_fuse::MountWritability::ReadOnly,
+            &paths.mountpoint,
+            &granary_fuse::session_config(false),
+        )
+        .unwrap();
+        let guard = SessionGuard::new(session, &paths.mountpoint);
+        assert!(abort::require_available(guard.abort_available, case));
+        guard
+    };
+
+    let mut original = mount_reader(tree.seq);
+    assert_eq!(std::fs::read(&file).unwrap(), FILE_CONTENT);
+
+    let replacement = b"the later publication";
+    let mut republished = FILE_CONTENT.to_vec();
+    republished[..replacement.len()].copy_from_slice(replacement);
+    let writer_file = writer.file();
+    writer_file.write_all_at(replacement, 0).unwrap();
+    writer_file.sync_all().unwrap();
+    drop(writer_file);
+    let later = writer.remote_seq();
+    assert_eq!(later, tree.seq + 1);
+    assert_eq!(std::fs::read(&file).unwrap(), FILE_CONTENT);
+    original.finish().unwrap();
+
+    let mut remounted = mount_reader(later);
+    assert_eq!(std::fs::read(&file).unwrap(), republished);
+    remounted.finish().unwrap();
+    writer.finish();
+}
+
 /// A second writable start on the serving mount's cache is refused rather
 /// than serving on a degraded cache. The owner can still land a later fsync,
 /// follow that landing and serve the bytes it wrote.

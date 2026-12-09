@@ -751,6 +751,27 @@ own --cache-dir`. Note also that the systemd unit is one instance per volume per
 host, and `CacheDirectory=granary/%i` gives each instance its own directory
 already.
 
+## Re-mount a read-only publication
+
+A read-only mount serves the publication it selected at startup until you
+unmount it. To see a later publication, close open files and leave the mounted
+directory. From another terminal, run `gran umount <mountpoint>` and wait for a
+clean stop. Repeat the original discovery-mode `gran mount` command with the
+same endpoint, TLS pins, trust mode, cache and other mount settings. Add
+`--seq N` to select a known publication. Confirm readiness with a bounded read
+of a known file, such as `timeout -k 5 30 cat "$mountpoint/$known_file"`.
+
+For a systemd mount, follow the first two steps of the
+[documented stop procedure](#recovering-a-wedged-mount) to stop the unit and
+verify the mount is gone. After starting the unit again, use the
+[bounded readiness procedure](#readiness-the-mount-table-is-not-the-answer).
+
+For builds and rollouts, mount the exact root named by the release channel.
+Run your publisher-verified `gran mount` command with `--seq N`, using the
+channel's sequence for `N`. Compare the receipt's `seq=` and `root=` with the
+channel's sequence and root ID. Hand the mount to the build or rollout only
+when both match and the bounded read succeeds.
+
 ## Readiness: the mount table is not the answer
 
 `systemctl start` returning, or the process being alive, or even a row appearing in
@@ -992,36 +1013,32 @@ automatically, as for `IntentFenced` in the refusal table.
 
 ### If a mount refuses to start with `StaleHead`
 
-The refusal names which floor blocked it — mount-private, shared, or the
-manifest-root one — so read the message before doing anything.
+Discovery in `--root-key` or `--trust-server` mode checks the mount-private
+and shared floors. The refusal names the mount-private floor, the shared
+floor, or both. `--manifest-root` checks the requested tree digest and uses
+neither floor.
 
-**The order matters and it is not symmetric: remove the offending root from the
-STORE first, then clear the floor.** Clearing the floor while a root with an
-inflated sequence number is still in the store lets the mount succeed and then
-re-poison the floor the instant that root is served again.
+To mount a sequence you have selected, repeat the original mount command with
+`--seq N`. This bypasses the discovery floor comparison and keeps the original
+trust mode. With `--root-key`, the publisher signature must verify. With
+`--trust-server`, the pinned server supplies the root at that sequence. With
+`--manifest-root`, the selected root must match the requested tree digest.
+A successful selection can raise the mount-private floor in either floor-backed
+mode.
 
-Removing it is a **store-side, operator action, not a `gran` verb** — the read
-protocol has no delete (the server answers `405` to `DELETE`), so it is done
-wherever the volume's roots actually live: through your object store's own
-console or client. If you cannot do that, you cannot complete this recovery, and
-clearing the floor first will only postpone it.
+If the store is serving an old head, restore an acceptable head and retry
+discovery with the existing floors. For a confirmed poisoned floor, have the
+store operator remove the offending root first. Clearing a saved minimum while
+the offending root is still served can poison the floor again. The read protocol
+has no delete operation, so use the tools for the store where the roots live.
 
-`--reset-floor` then clears **only** the mount-private floor at
-`anchors/<volume>.mount` inside the cache directory, and nothing else. Under the
-systemd unit the only way to pass it is `GRAN_MOUNT_EXTRA=--reset-floor` in the
-env file — **for one start, and then remove it again.** Left in place it disarms
-the rollback defence on every subsequent restart, which is the opposite of what
-you wanted. Clearing the shared floor at `anchors/<volume>` is a separate and
-more dangerous action; `--reset-floor` does not clear it.
-
-**`--seq` is the other route out, and it is a legitimate one** — but know which
-question you are answering. An explicit `--seq` is deliberately exempt from the
-floor, so it mounts a root you have NAMED rather than one the store claimed was
-the head. That is the designed escape hatch from a poisoned floor, and it is why
-the floor was never bound to it. What it does NOT do is remove the poison: the
-floor is still raised, and the next discovery-driven mount will still refuse. Use
-`--seq` to get a working mount NOW; use the store-side removal plus
-`--reset-floor` to actually fix it.
+After the store repair, repair each affected floor. `--reset-floor` clears the
+mount-private floor at `anchors/<volume>.mount` in the cache directory. For a
+systemd mount, set `GRAN_MOUNT_EXTRA=--reset-floor` in the env file for one start,
+then remove it. Leaving it set clears the mount-private floor on every restart.
+The shared floor at `anchors/<volume>` requires a separate operator repair and
+is unaffected by `--reset-floor`. Retry discovery after the store and all
+affected floors are repaired.
 
 ### If a mount refuses to start with `NoHead`
 

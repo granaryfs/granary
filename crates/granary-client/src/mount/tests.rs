@@ -1081,43 +1081,45 @@ fn a_transport_down_start_is_refused_rather_than_served_from_cache() {
 #[test]
 fn manifest_root_mismatch_is_refused_after_exactly_one_store_call() {
     let tree = PublishedTree::publish("manifest-root-mismatch");
-    let cache_dir = scratch_cache_dir();
-    let wrong_pin = GrainId::of(b"not this tree's real manifest root");
-    let (counting, counts) = CountingRemote::new(&tree.remote);
-    let mut sink = Vec::new();
+    for seq in [None, Some(1)] {
+        let cache_dir = scratch_cache_dir();
+        let wrong_pin = GrainId::of(b"not this tree's real manifest root");
+        let (counting, counts) = CountingRemote::new(&tree.remote);
+        let mut sink = Vec::new();
 
-    let err = MountSession::open(
-        counting,
-        tree.volume,
-        None,
-        Some(wrong_pin),
-        false,
-        None,
-        &cache_dir.0,
-        1_000_000,
-        &origin(),
-        MountOptions::default(),
-        &mut sink,
-    )
-    .expect_err("a --manifest-root pin that does not match must be refused");
+        let err = MountSession::open(
+            counting,
+            tree.volume.clone(),
+            None,
+            Some(wrong_pin),
+            false,
+            seq,
+            &cache_dir.0,
+            1_000_000,
+            &origin(),
+            MountOptions::default(),
+            &mut sink,
+        )
+        .expect_err("a --manifest-root pin that does not match must be refused");
 
-    assert!(
-        matches!(
-            err,
-            MountError::PinMismatch {
-                expected,
-                ..
-            } if expected == wrong_pin
-        ),
-        "got {err:?}, wanted MountError::PinMismatch naming {wrong_pin}"
-    );
-    assert_eq!(
-        counts.total(),
-        1,
-        "the pin check must refuse after the root fetch and NOTHING MORE — no binmap, \
-         sheaf or tree fetch may happen on the strength of a manifest_root this mode does \
-         not even trust yet"
-    );
+        assert!(
+            matches!(
+                err,
+                MountError::PinMismatch {
+                    expected,
+                    ..
+                } if expected == wrong_pin
+            ),
+            "got {err:?}, wanted MountError::PinMismatch naming {wrong_pin}"
+        );
+        assert_eq!(
+            counts.total(),
+            1,
+            "the pin check must refuse after the root fetch and NOTHING MORE — no binmap, \
+             sheaf or tree fetch may happen on the strength of a manifest_root this mode does \
+             not even trust yet"
+        );
+    }
 }
 
 // ------------------------------------------------ row 13: a bad signature stops after the root fetch
@@ -1543,9 +1545,8 @@ fn r3_attack_manifest_root_succeeds_and_writes_no_floor_file() {
 /// raised to the planted seq — the accepted, documented cost of
 /// keeping the only rollback defence the unverified default has.
 /// The recovery is what is under test: the SHARED floor stays
-/// untouched, the later `StaleHead` refusal names
-/// `anchors/<volume>.mount` and mentions `--reset-floor`, and
-/// `--reset-floor` clears it and the mount then succeeds.
+/// untouched, the later `StaleHead` refusal names the mount's saved minimum,
+/// and resetting that floor after store repair lets the next mount succeed.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1634,14 +1635,12 @@ fn r3_attack_trust_server_raises_the_private_floor_and_reset_floor_recovers() {
         ),
         "got {err:?}, wanted MountError::StaleHead naming the mount-private floor"
     );
-    let message = err.to_string();
-    assert!(
-        message.contains("anchors/<volume>.mount"),
-        "the refusal must name the file to delete: {message}"
-    );
-    assert!(
-        message.contains("--reset-floor"),
-        "the refusal must mention the recovery flag: {message}"
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "Discovery refused sequence 1 in --trust-server mode. It is below the mount’s \
+             saved minimum of {PLANTED_SEQ}. There is no shared minimum."
+        )
     );
 
     // 3. --reset-floor clears it and the mount then succeeds.
@@ -1654,12 +1653,12 @@ fn r3_attack_trust_server_raises_the_private_floor_and_reset_floor_recovers() {
     }
     let mut sink3 = Vec::new();
     let mut recovered = MountSession::open(
-        remote_handle(&tree.mem),
+        remote_handle(&honest.mem),
         tree.volume,
         None,
         None,
         true,
-        Some(1),
+        None,
         &cache_dir.0,
         1_000_000,
         &origin(),
@@ -1667,6 +1666,7 @@ fn r3_attack_trust_server_raises_the_private_floor_and_reset_floor_recovers() {
         &mut sink3,
     )
     .unwrap_or_else(|e| panic!("--reset-floor must let the honest seq mount again: {e}"));
+    assert_eq!(recovered.startup_sequence(), 1);
     let recovered_bytes = recovered
         .fetch_grain(
             &tree.file_id,
@@ -1730,10 +1730,8 @@ fn the_mount_retains_nodes_and_a_second_access_makes_no_store_call() {
 
 // ------------------------------------------------ mutation-probe coverage
 
-/// Refusal requirement: **when BOTH floors block, say
-/// so and name BOTH, lowest-risk action first.** Naming only the higher
-/// one routes the operator to the more dangerous shared-floor deletion,
-/// and the mount then still fails on the other.
+/// A refusal below both floors must name both. Repairing only one floor
+/// would still leave discovery blocked on the other.
 ///
 /// The TIE counts as both: with `mount_floor == shared_floor`, naming
 /// only the mount-private floor points at `--reset-floor`, which
@@ -1779,25 +1777,12 @@ fn when_both_floors_block_the_refusal_names_both_and_carries_the_basis() {
             "both floors are above seq 1 ({mount_floor}, {shared_floor}), so both must be named"
         );
         assert_eq!(*mode, "--trust-server", "the refusal carries the mode");
-        let message = err.to_string();
-        for needle in [
-            "anchors/<volume>.mount",
-            "anchors/<volume>",
-            "--reset-floor",
-            &mount_floor.to_string(),
-            &shared_floor.to_string(),
-        ] {
-            assert!(
-                message.contains(needle),
-                "the refusal must carry {needle}: {message}"
-            );
-        }
-        // Lowest-risk action FIRST.
-        let reset_at = message.find("--reset-floor").unwrap_or(usize::MAX);
-        let dangerous_at = message.find("more dangerous").unwrap_or(0);
-        assert!(
-            reset_at < dangerous_at,
-            "the lowest-risk action must come first: {message}"
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Discovery refused sequence 1 in --trust-server mode. It is below both saved \
+                 minimums, {mount_floor} for this mount and {shared_floor} for the shared cache."
+            )
         );
     }
 }
@@ -1877,56 +1862,94 @@ fn a_floor_that_cannot_be_persisted_refuses_the_mount() {
 #[test]
 fn an_explicit_seq_is_not_bound_by_a_poisoned_floor() {
     let tree = PublishedTree::publish("explicit-seq-poisoned-floor");
-    let cache_dir = scratch_cache_dir();
-    // Poison the mount-private floor directly, far above the real head.
-    {
-        let mut cache =
-            Cache::open(&cache_dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
-        cache
-            .raise_mount_anchor(&tree.volume, PLANTED_SEQ)
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(cache.read_mount_anchor(&tree.volume), Some(PLANTED_SEQ));
+    for (root_key, trust_server, mode) in [
+        (Some(Box::new(*tree.key.public_key())), false, "--root-key"),
+        (None, true, "--trust-server"),
+    ] {
+        let cache_dir = scratch_cache_dir();
+        // Both floors are above the real head.
+        {
+            let mut cache = Cache::open(&cache_dir.0, 1_000_000, &origin()).unwrap();
+            cache.raise_mount_anchor(&tree.volume, PLANTED_SEQ).unwrap();
+            cache.raise_anchor(
+                &tree.volume,
+                Some(PLANTED_SEQ + 1),
+                crate::cache::HintUpdate::Unchanged,
+            );
+            assert_eq!(cache.read_mount_anchor(&tree.volume), Some(PLANTED_SEQ));
+        }
+        let open = |seq| {
+            MountSession::open(
+                remote_handle(&tree.mem),
+                tree.volume.clone(),
+                root_key.clone(),
+                None,
+                trust_server,
+                seq,
+                &cache_dir.0,
+                1_000_000,
+                &origin(),
+                MountOptions::default(),
+                &mut Vec::new(),
+            )
+        };
+        let refused = open(None).expect_err("discovery below the floors must refuse");
+        assert!(matches!(
+            refused,
+            MountError::StaleHead {
+                candidate: 1,
+                mount_floor: PLANTED_SEQ,
+                shared_floor,
+                kind: FloorKind::Both,
+                mode: actual_mode,
+            } if shared_floor == PLANTED_SEQ + 1 && actual_mode == mode
+        ));
+
+        let session = open(Some(1)).unwrap_or_else(|error| {
+            panic!("an explicit --seq must bypass the discovery floor comparison: {error}")
+        });
+        assert_eq!(session.startup_sequence(), 1);
     }
-    // Discovery is refused — the floor is doing its job.
-    let mut sink = Vec::new();
-    let refused = MountSession::open(
-        remote_handle(&tree.mem),
-        tree.volume.clone(),
-        None,
-        None,
-        true,
-        None,
-        &cache_dir.0,
-        1_000_000,
-        &origin(),
-        MountOptions::default(),
-        &mut sink,
-    );
-    assert!(
-        matches!(refused, Err(MountError::StaleHead { .. })),
-        "discovery below a poisoned floor must refuse"
-    );
-    drop(refused);
-    // The SAME seq, named explicitly, is the operator's command and
-    // mounts. If this goes red, read `MountError`'s seq rules before "fixing" it.
-    let mut sink2 = Vec::new();
-    let session = MountSession::open(
-        remote_handle(&tree.mem),
-        tree.volume.clone(),
-        None,
-        None,
-        true,
-        Some(1),
-        &cache_dir.0,
-        1_000_000,
-        &origin(),
-        MountOptions::default(),
-        &mut sink2,
-    )
-    .unwrap_or_else(|e| {
-        panic!("an explicit --seq is a COMMAND and must not be bound by the floor: {e}")
-    });
-    drop(session);
+}
+
+#[test]
+fn explicit_mount_sequence_preserves_publisher_and_server_trust() {
+    let tree = PublishedTree::publish("explicit-seq-keeps-trust");
+    plant_forged_root_at(&tree, PLANTED_SEQ);
+    for (root_key, trust_server) in [
+        (Some(Box::new(*tree.key.public_key())), false),
+        (None, true),
+    ] {
+        let cache_dir = scratch_cache_dir();
+        let open = |seq, sink: &mut Vec<u8>| {
+            MountSession::open(
+                remote_handle(&tree.mem),
+                tree.volume.clone(),
+                root_key.clone(),
+                None,
+                trust_server,
+                Some(seq),
+                &cache_dir.0,
+                1_000_000,
+                &origin(),
+                MountOptions::default(),
+                sink,
+            )
+        };
+        let signed = open(1, &mut Vec::new()).unwrap();
+        assert_eq!(signed.startup_sequence(), 1);
+        drop(signed);
+
+        let planted = open(PLANTED_SEQ, &mut Vec::new());
+        if trust_server {
+            assert_eq!(planted.unwrap().startup_sequence(), PLANTED_SEQ);
+        } else {
+            assert!(matches!(
+                planted,
+                Err(MountError::Resolve(ResolveError::UnknownSigner { .. }))
+            ));
+        }
+    }
 }
 
 /// A cached root must be compared regardless of its AGE.
@@ -2247,6 +2270,11 @@ fn manifest_root_ignores_a_pre_existing_floor_above_its_own_seq() {
         seeding
             .raise_mount_anchor(&tree.volume, 999)
             .unwrap_or_else(|e| panic!("{e}"));
+        seeding.raise_anchor(
+            &tree.volume,
+            Some(1000),
+            crate::cache::HintUpdate::Unchanged,
+        );
     }
     let mut sink = Vec::new();
 
