@@ -197,9 +197,9 @@ The server logs one `warn` line when the set becomes unavailable (with the
 reason) and one `info` line when it becomes available again, not one per
 request. It keeps a counter per unavailable reason, counts of successful
 reloads and of failed ones, and its current state with the number of
-principals and credentials. The local support export will carry them when it
-exists; it is not in this build. The anonymous volume status carries nothing
-about enrollment.
+principals and credentials. The [local support export](operating-support-export.md)
+carries the enrollment reader state and counters. The anonymous volume status
+carries nothing about enrollment.
 
 ## Backups
 
