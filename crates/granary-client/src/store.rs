@@ -5,14 +5,13 @@
 //! idiom), uncompressed bytes, atomic writes. Presence is not an integrity or
 //! durability claim — reads are hash-verified.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::ffi::OsStr;
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{
-    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt,
-};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
-use crate::fsguard::{self, MarkerProbe};
+use crate::fsguard::{self, MarkerProbe, at};
 use crate::lock::LockedFile;
 
 use granary_core::grainsource::{GrainSource, GrainSourceError};
@@ -258,6 +257,7 @@ fn read_opened_marker(opened: io::Result<File>) -> io::Result<MarkerRead> {
 /// until its exec applies close-on-exec.
 pub struct Store {
     root: PathBuf,
+    directory: File,
     _lock: LockedFile,
     pub(crate) publication_poisoned: bool,
     pub(crate) publication_temporary: u64,
@@ -309,6 +309,10 @@ fn absolute_store_root(root: &Path) -> io::Result<PathBuf> {
     Ok(absolute)
 }
 
+fn open_control_root(root: &Path, create: bool) -> Result<File, StoreError> {
+    crate::publication_store::open_control_root(root, nix::unistd::geteuid().as_raw(), create)
+}
+
 fn lock_exclusive(lock: &File) -> Result<(), StoreError> {
     match lock.try_lock() {
         Ok(()) => Ok(()),
@@ -325,46 +329,14 @@ impl Store {
         &self.root
     }
 
-    /// Create-or-open at `root`, refusing an empty path. Store the root as an
-    /// absolute path, resolving leading relative `..` against the physical
-    /// current directory; interior `..` is preserved for the publication walk
-    /// to refuse. Create missing ancestors and the root with mode 0700,
-    /// leaving existing directory permissions unchanged.
-    /// The flock gates every content mutation: lock
-    /// first, then classify the marker byte-exactly (read-only). An
-    /// ESTABLISHED store (marker verifies) gets its `txn/` swept of
-    /// orphaned staging. The CREATE path (no marker) refuses a
-    /// directory that already holds objects — a foreign dir or a
-    /// marker-lost store — rather than adopting them under this build's
-    /// tuple, and never sweeps: the "orphaned staging" justification
-    /// holds only for a real store, and a mistargeted directory's
-    /// `txn/` may hold the user's own files (F2/F5 below). A loser of
-    /// a concurrent open race gets `Locked`
-    /// before anything is staged or swept.
+    /// Create or open a store under verified path custody. Missing directories
+    /// are created relative to held parent descriptors. Existing directory
+    /// permissions and the on-disk format are preserved.
     ///
     /// # Errors
-    /// [`StoreError::Locked`] when another process holds the writer
-    /// lock; [`StoreError::Incompatible`] when the marker disagrees with
-    /// this build's store version, chunker specification or hash algorithm, is not UTF-8, is over the module's
-    /// 64 KiB marker bound, or is absent from a directory that already
-    /// holds objects; [`StoreError::Io`] for the directory creation
-    /// (including a pre-planted symlink at `txn/`/`objects/`),
-    /// the flock (including a pre-planted symlink at `lock`),
-    /// the marker read and the marker write.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "find the first existing prefix with symlink_metadata, then create missing \
-                  ancestors and the root one component at a time with mode 0700, tolerating \
-                  AlreadyExists and leaving existing permissions alone. Publication access \
-                  separately walks and judges every component. \
-                  read_dir(root.join(\"objects\")) in the no-marker branch is a read-only \
-                  emptiness probe, never a write. It is NOT limited to a \
-                  pristine-fresh store: the in-body comment states its actual job is detecting \
-                  a store whose MARKER was lost or tampered while its objects survived, which \
-                  this open then refuses rather than silently adopting under a possibly \
-                  different chunker/hash tuple — txn/ and objects/ creation already goes \
-                  through the guarded create_structural_dir"
-    )]
+    /// [`StoreError::Locked`] if another writer holds the lock,
+    /// [`StoreError::Incompatible`] for a custody or marker refusal, or
+    /// [`StoreError::Io`] if a filesystem operation fails.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
         #[cfg(test)]
         OPENS.set(OPENS.get() + 1);
@@ -374,62 +346,30 @@ impl Store {
                 "store root must not be empty",
             )));
         }
-        let absolute_root = absolute_store_root(root).map_err(io_err("current directory"))?;
-        let root = absolute_root.as_path();
-        if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let mut missing = Vec::new();
-            let mut prefix = parent;
-            loop {
-                match fs::symlink_metadata(prefix) {
-                    Ok(_) => break,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(prefix),
-                    Err(e) => return Err(io_err(format!("inspect {}", prefix.display()))(e)),
-                }
-                prefix = prefix.parent().ok_or_else(|| {
-                    io_err("store ancestors")(io::Error::other("no existing prefix"))
-                })?;
-            }
-            for path in missing.into_iter().rev() {
-                match fs::DirBuilder::new().mode(0o700).create(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(io_err(format!("create {}", path.display()))(e)),
-                }
-            }
-        }
-        match fs::DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io_err(format!("create {}", root.display()))(e)),
-        }
-        // Symlink-refusing creation: `create_dir_all` FOLLOWS a
-        // symlink whose target already exists as a directory, so a
-        // pre-planted `txn -> <victim>` made the established-open sweep
-        // below delete THAT directory's files, and a pre-planted
-        // `objects -> <victim>` would make every object write land
-        // outside the store root. See `create_structural_dir`'s own doc.
-        create_structural_dir(&root.join("txn"), format!("create {}/txn", root.display()))?;
-        create_structural_dir(
-            &root.join("objects"),
-            format!("create {}/objects", root.display()),
-        )?;
-        // O_NOFOLLOW: the store never creates a symlink at
-        // `lock`, so one there is foreign — following it (the previous
-        // `File::create`, which is `OpenOptions::new.create(true).
-        // truncate(true)`, FOLLOWS AND TRUNCATES) would destroy a file
-        // outside the store root before the flock is ever taken. The
-        // cache's own `lock` open carries this same treatment; this is
-        // the store's copy of it.
-        let lock = fsguard::create_regular_lock(&root.join("lock"), true)
-            .map_err(io_err(format!("create {}/lock", root.display())))?;
+        let root: PathBuf = absolute_store_root(root)
+            .map_err(io_err("current directory"))?
+            .components()
+            .collect();
+        let directory = open_control_root(&root, true)?;
+        let txn_path = root.join("txn");
+        let txn = create_structural_dir(&directory, OsStr::new("txn"))
+            .map_err(io_err(format!("open {}", txn_path.display())))?;
+        let objects = create_structural_dir(&directory, OsStr::new("objects"))
+            .map_err(io_err(format!("open {}/objects", root.display())))?;
+        let lock_path = root.join("lock");
+        let lock = at::regular_write(&directory, OsStr::new("lock"), &lock_path, false)
+            .map_err(io_err(format!("open {}", lock_path.display())))?;
         lock_exclusive(&lock)?;
-        // Wrapped before any fallible work below, so a marker refusal
-        // or an `atomic_write`/sweep failure still releases the lock
-        // explicitly (`LockedFile`'s drop), not by close alone.
         let lock = LockedFile::new(lock);
-        let marker = root.join(MARKER_NAME);
+        // Only the lock holder changes the control file's mode or bytes.
+        lock.file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .and_then(|()| lock.file().set_len(0))
+            .map_err(io_err(format!("normalize {}", lock_path.display())))?;
         let expected = marker_contents();
-        let create = match read_marker_bounded(&marker).map_err(io_err("read marker"))? {
+        let create = match read_marker_bounded_at(&directory, &root)
+            .map_err(io_err("read marker"))?
+        {
             MarkerRead::Present(found) if found == expected => false,
             MarkerRead::Present(found) => {
                 return Err(StoreError::Incompatible {
@@ -444,7 +384,7 @@ impl Store {
                 // possibly-different chunker/hash tuple. Harvest
                 // writes objects only after open() succeeds, so a
                 // legitimately-interrupted create never has any.
-                if fs::read_dir(root.join("objects"))
+                if at::entry_names(&objects)
                     .map_err(io_err("read objects/"))?
                     .next()
                     .is_some()
@@ -481,11 +421,21 @@ impl Store {
             }
         };
         if create {
-            atomic_write(root, &marker, expected.as_bytes())?;
+            atomic_write(
+                &txn,
+                &directory,
+                OsStr::new(MARKER_NAME),
+                expected.as_bytes(),
+            )
+            .map_err(io_err(format!(
+                "atomic write {}/{}",
+                root.display(),
+                MARKER_NAME
+            )))?;
         } else {
-            sweep_established_txn(root)?;
+            sweep_established_txn(&directory, &root)?;
         }
-        Ok(Self::locked(root.to_owned(), lock))
+        Ok(Self::locked(root, directory, lock))
     }
 
     /// Take the existing lock and verify the store without a create, repair or sweep.
@@ -504,9 +454,7 @@ impl Store {
             )));
         }
         let uid = nix::unistd::geteuid().as_raw();
-        let directory = fsguard::open_directory(&root).map_err(io_err("open existing store"))?;
-        crate::publication_store::check_control_root(&root, uid)
-            .map_err(|_| io_err("store custody")(io::Error::other("untrusted store path")))?;
+        let directory = open_control_root(&root, false)?;
         let open = |leaf, mode| {
             let fd = nix::fcntl::openat(
                 &directory,
@@ -555,12 +503,14 @@ impl Store {
                 detail: "invalid existing store marker".to_owned(),
             });
         }
-        Ok((Self::locked(root, lock), directory))
+        let store_directory = directory.try_clone().map_err(io_err("retain store root"))?;
+        Ok((Self::locked(root, store_directory, lock), directory))
     }
 
-    fn locked(root: PathBuf, lock: LockedFile) -> Self {
+    fn locked(root: PathBuf, directory: File, lock: LockedFile) -> Self {
         Self {
             root,
+            directory,
             _lock: lock,
             publication_poisoned: false,
             publication_temporary: 0,
@@ -641,6 +591,20 @@ impl Store {
         self.root.join("objects").join(fanout).join(&hex)
     }
 
+    fn open_fanout(&self, fanout: &Path, create: bool) -> Result<File, StoreError> {
+        let name = fanout.file_name().ok_or_else(|| {
+            io_err("classify object fanout")(io::Error::other("missing fanout name"))
+        })?;
+        let objects = at::search_directory(&self.directory, OsStr::new("objects"))
+            .map_err(io_err("open objects/"))?;
+        let directory = if create {
+            create_structural_dir(&objects, name)
+        } else {
+            at::search_directory(&objects, name)
+        };
+        directory.map_err(io_err("classify object fanout"))
+    }
+
     /// Presence check. Existence only — not an integrity claim. Publish
     /// uses it as a pre-flight over the objects it is about to pack, so
     /// a store missing one of them fails BEFORE any upload.
@@ -654,28 +618,27 @@ impl Store {
     /// very different operator problems.
     pub(crate) fn has(&self, id: &GrainId) -> bool {
         let path = self.object_path(id);
-        // The FANOUT is classified first, non-followingly: without it
-        // the leaf stat below follows a planted `objects/<2hex>` link
-        // into another content-addressed tree and reports ITS file as
-        // this store's object (see `refuse_foreign_object_fanout`).
-        // A foreign fanout is "not present here", which is the same
-        // fail-closed direction every other answer this function gives
-        // takes.
-        let Some(fanout) = path.parent() else {
+        let Some((fanout, leaf)) = path.parent().zip(path.file_name()) else {
             crate::observe::OperatorDiagnostic::store_an_object_path_has_no_fanout_parent_reporting().emit_paths(&[crate::observe::PathSlot::Path("path", crate::LogPath::file(&path))]);
             return false;
         };
-        if let Err(e) = refuse_foreign_object_fanout(fanout, "has: classify object fanout") {
-            crate::observe::OperatorDiagnostic::store_an_object_fanout_is_not_a_real_directory(
-                e.failure_class(),
-            )
-            .emit_paths(&[crate::observe::PathSlot::Path(
-                "fanout",
-                crate::LogPath::directory(fanout),
-            )]);
-            return false;
-        }
-        match classify_object_leaf(&path) {
+        let directory = match self.open_fanout(fanout, false) {
+            Ok(directory) => directory,
+            Err(StoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                return false;
+            }
+            Err(error) => {
+                crate::observe::OperatorDiagnostic::store_an_object_fanout_is_not_a_real_directory(
+                    error.failure_class(),
+                )
+                .emit_paths(&[crate::observe::PathSlot::Path(
+                    "fanout",
+                    crate::LogPath::directory(fanout),
+                )]);
+                return false;
+            }
+        };
+        match classify_object_leaf(&directory, leaf) {
             Ok(ObjectLeaf::Regular) => true,
             Ok(ObjectLeaf::Absent) => false,
             Ok(ObjectLeaf::Foreign) => {
@@ -697,42 +660,25 @@ impl Store {
     /// Atomic: `O_EXCL` staging in `txn/`, fsync, chmod 0444, rename.
     ///
     /// # Errors
-    /// [`StoreError::Io`] for a foreign or unclassifiable leaf (see
-    /// [`ObjectLeaf`]) as well as for any failure of the write itself.
+    /// [`StoreError::Io`] for a foreign or unclassifiable leaf, or an I/O failure.
     pub(crate) fn put(&self, id: &GrainId, bytes: &[u8]) -> Result<bool, StoreError> {
-        // Hot path: no release-mode re-hash — the caller computed `id`
-        // from these same bytes in-process (harvest); debug builds
-        // verify the invariant.
         debug_assert_eq!(GrainId::of(bytes), *id);
         let dest = self.object_path(id);
-        // The FANOUT first, before the leaf is classified at all. A
-        // planted `objects/<2hex>` link into another CAS otherwise makes
-        // the classification below follow it, find the identically-named
-        // object over there and return `Ok(false)` — "already present",
-        // written nothing — for a store that holds nothing (see
-        // `refuse_foreign_object_fanout`). Non-creating: the directory
-        // itself is created further down, once the leaf is known absent.
-        let fanout = dest.parent().ok_or_else(|| {
+        let (fanout, leaf) = dest.parent().zip(dest.file_name()).ok_or_else(|| {
             io_err("classify object fanout")(io::Error::other(
                 "an object path has no fanout parent",
             ))
         })?;
-        if let Err(e) = refuse_foreign_object_fanout(fanout, "classify object fanout") {
+        let directory = self.open_fanout(fanout, true).inspect_err(|error| {
             crate::observe::OperatorDiagnostic::store_put_the_object_fanout_is_not_a_real(
-                e.failure_class(),
+                error.failure_class(),
             )
             .emit_paths(&[crate::observe::PathSlot::Path(
                 "fanout",
                 crate::LogPath::directory(fanout),
             )]);
-            return Err(e);
-        }
-        // Put-if-absent, three-way: nothing past this point re-checks
-        // the leaf, and `atomic_write`'s `rename` replaces whatever
-        // name is there. So "present" and "not classifiable" both have
-        // to return HERE — the first as a no-op, the second as a
-        // refusal — and only a genuine absence may fall through.
-        match classify_object_leaf(&dest).map_err(io_err("classify object leaf"))? {
+        })?;
+        match classify_object_leaf(&directory, leaf).map_err(io_err("classify object leaf"))? {
             ObjectLeaf::Regular => return Ok(false),
             ObjectLeaf::Foreign => {
                 crate::observe::OperatorDiagnostic::store_put_an_object_leaf_is_not_a_regular()
@@ -741,58 +687,44 @@ impl Store {
                         crate::LogPath::file(&dest),
                     )]);
                 return Err(io_err("classify object leaf")(io::Error::other(format!(
-                    "{} is not a regular file; the store never creates anything else at an \
-                     object leaf, so it is foreign",
+                    "{} is not a regular file; the store never creates anything else at an object leaf, so it is foreign",
                     dest.display()
                 ))));
             }
             ObjectLeaf::Absent => {}
         }
-        // The computed fanout is structural just like `objects/` itself.
-        // A static symlink here would otherwise be followed by
-        // `create_dir_all`, then again by the final rename. The check
-        // above already refused one; this is the create, and it carries
-        // its own independent guard rather than relying on that check.
-        create_structural_dir(fanout, "create fanout dir")?;
-        atomic_write(&self.root, &dest, bytes)?;
+        let txn = at::search_directory(&self.directory, OsStr::new("txn"))
+            .map_err(io_err("open txn/"))?;
+        atomic_write(&txn, &directory, leaf, bytes)
+            .map_err(io_err(format!("atomic write {}", dest.display())))?;
         Ok(true)
     }
 
     /// Read an object fully, hash-verified (read path = verified).
     ///
     /// # Errors
-    /// [`StoreError::Io`] for a foreign fanout (see
-    /// [`refuse_foreign_object_fanout`]) as well as for any failure of
-    /// the read itself; [`StoreError::Corrupt`] when the bytes do not
-    /// address `id`.
+    /// [`StoreError::Io`] for an I/O failure, [`StoreError::Corrupt`] when
+    /// the bytes do not address `id`.
     pub(crate) fn get(&self, id: &GrainId) -> Result<Vec<u8>, StoreError> {
         let path = self.object_path(id);
-        // The FANOUT first, exactly as `has` and `put` classify it. The
-        // guarded open below refuses a foreign FINAL component, but
-        // every path operation follows a symlinked INTERMEDIATE one —
-        // so a planted `objects/<2hex>` link into another CAS makes
-        // this open, and its hash verification, describe the far
-        // tree's file: identical content at the identical relative
-        // path is what content addressing guarantees. Refusing is the
-        // same fail-closed direction `has` and `put` take.
-        let fanout = path.parent().ok_or_else(|| {
+        let (fanout, leaf) = path.parent().zip(path.file_name()).ok_or_else(|| {
             io_err("classify object fanout")(io::Error::other(
                 "an object path has no fanout parent",
             ))
         })?;
-        if let Err(e) = refuse_foreign_object_fanout(fanout, "classify object fanout") {
-            crate::observe::OperatorDiagnostic::store_get_the_object_fanout_is_not_a_real(
-                e.failure_class(),
-            )
-            .emit_paths(&[crate::observe::PathSlot::Path(
-                "fanout",
-                crate::LogPath::directory(fanout),
-            )]);
-            return Err(e);
-        }
+        let directory = self.open_fanout(fanout, false).inspect_err(|error| {
+            if !matches!(error, StoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound) {
+                crate::observe::OperatorDiagnostic::store_get_the_object_fanout_is_not_a_real(
+                    error.failure_class(),
+                )
+                .emit_paths(&[crate::observe::PathSlot::Path(
+                    "fanout", crate::LogPath::directory(fanout),
+                )]);
+            }
+        })?;
         let mut buf = Vec::new();
         let context = format!("read {}", path.display());
-        let f = fsguard::open_regular_read(&path).map_err(io_err(&context))?;
+        let f = at::regular_read(&directory, leaf, &path).map_err(io_err(&context))?;
         // Bound the bytes ACTUALLY read, not only metadata observed before
         // the read: the leaf can be changed by an unsupported concurrent
         // root writer, and `take(CAP + 1)` remains safe in that case. The
@@ -813,22 +745,7 @@ impl Store {
     }
 }
 
-/// What the reconstructed object leaf IS. **Three answers, because
-/// there are three states and a `bool` can only carry two.**
-///
-/// `symlink_metadata`, never `exists`/`metadata`: both of those follow
-/// a symlink with a live target, which would let a planted link
-/// suppress `put` by impersonating the object. But not-a-regular-file
-/// is not the same answer as not-there: folding them together makes
-/// `put` treat a planted symlink (or a FIFO, or a directory) as ABSENT,
-/// and `atomic_write` finishes with a `rename` ONTO the leaf name,
-/// which replaces the planted entry — tampered state erased instead of
-/// reported, with nothing downstream re-checking.
-///
-/// An error that is not `NotFound` is a third answer again — `ENOTDIR`
-/// from a file planted at the fanout name, `EACCES`, a transient I/O
-/// failure. It says nothing about whether an object is there, so it
-/// cannot be read as "absent" either.
+/// A non-following lookup distinguishes a foreign leaf from an absent one.
 enum ObjectLeaf {
     /// A regular file: the object is present (existence only — this is
     /// not an integrity claim; `get` hash-verifies).
@@ -839,133 +756,43 @@ enum ObjectLeaf {
     Absent,
 }
 
-fn classify_object_leaf(path: &Path) -> io::Result<ObjectLeaf> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => Ok(ObjectLeaf::Regular),
+fn classify_object_leaf(directory: &File, name: &OsStr) -> io::Result<ObjectLeaf> {
+    match at::kind(directory, name) {
+        Ok(at::EntryKind::Regular) => Ok(ObjectLeaf::Regular),
         Ok(_) => Ok(ObjectLeaf::Foreign),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ObjectLeaf::Absent),
         Err(e) => Err(e),
     }
 }
 
-/// Clear every NON-DIRECTORY name directly under `txn/` on an
-/// ESTABLISHED open — any such entry there is a dead previous writer's
-/// staging, or a plant (we hold the only lock). A stray DIRECTORY is
-/// the one entry skipped: an anomaly, not staging, `remove_file` cannot
-/// remove it anyway, and sweeping directories is how a mistargeted
-/// `txn/` holding a user's own files would get deleted (F6).
-///
-/// **Every other shape has to go, and leaving any is the more dangerous
-/// choice.** `atomic_write` stages under `<pid>-<counter>`; numeric
-/// pids are reused and every fresh process restarts its counter at
-/// zero, so ANY name planted at `txn/<pid>-0` makes `create_new` fail
-/// `EEXIST` for that pid forever — a permanent wedge of every object
-/// write, and this sweep is the only thing that ever clears a staging
-/// name. A symlink, a FIFO, a socket and a device node wedge it
-/// identically and `unlink(2)` removes all of them. Removing them is
-/// safe because `remove_file` never follows its FINAL component: a
-/// link's NAME is unlinked and its target is untouched.
-///
-/// **`txn/` itself must be a real directory, never a symlink** — a
-/// pre-planted `txn -> <victim>` would make the `remove_file` below
-/// delete THAT directory's files, which is an arbitrary-deletion
-/// primitive reachable by anyone who can create a path inside a store
-/// root. `open`'s own `create_structural_dir` call already refuses a
-/// symlinked `txn/` earlier in the SAME call, before this function is
-/// ever reached — but this is this function's OWN independent guard,
-/// not a rely-on-the-earlier-check shortcut: a guard whose failure mode
-/// was never demonstrated does not exist (`cache/marker.rs`'s
-/// `sweep_orphaned_txn_files` is the precedent this mirrors). It fails
-/// CLOSED, like that precedent: a `txn/` that is not a real directory
-/// ends the open with an error rather than returning a clean `Ok` that
-/// blesses a tampered root. `symlink_metadata`, never `metadata`:
-/// reports the link itself rather than following it.
-///
-/// **An entry that cannot be removed is skipped, not propagated** —
-/// the cache's sweep makes the same call. One `EPERM`/`EACCES` would
-/// otherwise fail every established open of this store forever, where
-/// the entry on its own only wedges the single staging name it
-/// occupies.
-///
-/// **STATED LIMIT: a `txn/` where NOTHING can be staged still reports a
-/// usable store.** The skip cannot tell "one stubborn name" from "this
-/// process cannot write this directory at all" — a `0o555` `txn/` is
-/// both at once — and in the second case every `put` fails at
-/// `atomic_write`'s `create_new`, loudly but one write at a time. A
-/// store deletes nothing to make room, so all a refused write costs
-/// here is the write; `cache/marker.rs`'s `sweep_orphaned_txn_files` states
-/// the same limit, and there too a refused write costs only itself,
-/// because the cache stages before it evicts. What neither side
-/// gives is an operator signal at open. The remedy for that is the
-/// same on both sides and is a design change rather than a sweep
-/// change — a writer health flag reported at close — and it is not
-/// implemented.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the check below refuses a symlinked txn/ itself (symlink_metadata, fail closed); \
-              read_dir over a confirmed-real directory is safe by that check, and the walked \
-              entries are classified via DirEntry::file_type(), which never follows — matching \
-              cache/marker.rs's sweep_orphaned_txn_files exactly. remove_file acts on the NAME and \
-              never follows its final component, so sweeping a symlinked entry unlinks the \
-              link, never its target. Every non-directory shape is cleared — unlink removes a \
-              FIFO, socket or device node as readily as a regular file, and each wedges \
-              create_new for its staging name just as permanently; a directory is the one \
-              entry skipped"
-)]
-fn sweep_established_txn(root: &Path) -> Result<(), StoreError> {
+/// Sweep orphaned staging names in an established store under its writer lock.
+/// Directories and entries whose type cannot be determined remain untouched.
+fn sweep_established_txn(directory: &File, root: &Path) -> Result<(), StoreError> {
     let txn_dir = root.join("txn");
-    match fs::symlink_metadata(&txn_dir) {
-        Ok(meta) if meta.is_dir() => {}
-        // Fail CLOSED, exactly as the cache's sweep does through
-        // `refuse_symlinked_structural_dir`. A store root whose `txn/`
-        // is a symlink (or a regular file, or a FIFO) is TAMPERED, and
-        // continuing with a clean `Ok` blesses it. `open`'s earlier
-        // `create_structural_dir` refuses the same shape one step
-        // before this — which is why the two must not differ: the day
-        // that order changes, a divergent arm here silently becomes the
-        // answer.
-        Ok(_) => {
+    let txn = at::directory(directory, OsStr::new("txn")).map_err(|error| {
+        if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) {
             crate::observe::OperatorDiagnostic::store_established_open_txn_is_not_a_real_directory(
             )
             .emit_paths(&[crate::observe::PathSlot::Path(
                 "path",
                 crate::LogPath::directory(&txn_dir),
             )]);
-            return Err(io_err("stat txn/")(io::Error::other(
-                "txn/ is not a real directory; the store creates nothing else at that name, so \
-                 sweeping through it would unlink entries outside the store root",
-            )));
         }
-        Err(e) => return Err(io_err("stat txn/")(e)),
-    }
-    let mut swept: u64 = 0;
-    let mut skipped: u64 = 0;
-    for entry in fs::read_dir(&txn_dir).map_err(io_err("read txn/"))? {
-        let entry = entry.map_err(io_err("read txn/ entry"))?;
-        // `file_type()`, never `path().is_file()`: it reports a
-        // symlinked entry AS a symlink rather than following it, which
-        // is what lets this decide by ENTRY TYPE. Every non-directory
-        // name is swept as a NAME (`remove_file` does not follow its
-        // final component, so a link's target is never touched); a
-        // directory is the one entry left alone.
-        // Matches cache/marker.rs's sweep_orphaned_txn_files exactly.
-        let Ok(file_type) = entry.file_type() else {
+        io_err("open txn/")(error)
+    })?;
+    let mut swept = 0_u64;
+    let mut skipped = 0_u64;
+    for name in at::entry_names(&txn).map_err(io_err("read txn/"))? {
+        let name = name.map_err(io_err("read txn/ entry"))?;
+        if !matches!(at::kind(&txn, &name), Ok(kind) if kind != at::EntryKind::Directory) {
             continue;
-        };
-        if !file_type.is_dir() {
-            let path = entry.path();
-            if fs::remove_file(&path).is_ok() {
-                swept = swept.saturating_add(1);
-            } else {
-                // Skipped, never propagated — the cache's sweep makes
-                // the same call for the same reason: one entry that
-                // cannot be unlinked (EPERM/EACCES, an immutable flag)
-                // would otherwise fail every established open of this
-                // store forever, where the entry on its own only wedges
-                // the one staging name it occupies.
-                skipped = skipped.saturating_add(1);
-                crate::observe::OperatorDiagnostic::store_established_open_an_orphaned_txn_entry_could_not(crate::FailureClass::Io).emit_paths(&[crate::observe::PathSlot::Path("path", crate::LogPath::directory(&path))]);
-            }
+        }
+        if at::unlink_file(&txn, &name).is_ok() {
+            swept = swept.saturating_add(1);
+        } else {
+            skipped = skipped.saturating_add(1);
+            let path = txn_dir.join(name);
+            crate::observe::OperatorDiagnostic::store_established_open_an_orphaned_txn_entry_could_not(crate::FailureClass::Io).emit_paths(&[crate::observe::PathSlot::Path("path", crate::LogPath::directory(&path))]);
         }
     }
     if swept > 0 || skipped > 0 {
@@ -974,42 +801,16 @@ fn sweep_established_txn(root: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Create a structural store subdirectory, refusing one that ALREADY
-/// EXISTS as a symlink. Mirrors `cache/paths.rs`'s identical
-/// `create_structural_dir` guard exactly: `create_dir_all`
-/// FOLLOWS a symlink whose target is a directory, so a pre-planted
-/// `txn -> <victim>` or `objects -> <victim>` would make every
-/// subsequent structural write (or, for `txn/`, the established-open
-/// sweep's `remove_file` above) land THROUGH the link, outside the
-/// store root. Exhaustive on the `lstat` result and FAIL CLOSED on the
-/// unexpected arm: `is_ok_and` here would treat a transient lstat error
-/// (`EIO`, `EACCES`) as "not a symlink" and fall through to a
-/// `create_dir_all` that follows a genuinely-planted link — the guard
-/// silently degrading to no guard. A fresh subdir (no symlink) and a
-/// real re-opened one are both unaffected. Narrows, but does not fully
-/// close, an ACTIVE TOCTOU swapping the path between this check and a
-/// later write — out of scope here: as with the cache, the store
-/// directory is assumed to be in the operator's own trust domain.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the match above just refused a pre-existing symlink at `path` (lstat, fail closed \
-              on the unexpected arm); create_dir_all is safe once that check has passed — \
-              cache/paths.rs's identical create_structural_dir carries the same license"
-)]
-fn create_structural_dir(path: &Path, context: impl Into<String>) -> Result<(), StoreError> {
-    let context = context.into();
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(io_err(context)(io::Error::other(
-                "a structural store directory is a symlink; refusing to create or write \
-                 through it",
-            )));
+/// Open a structural directory, creating a single missing component under the held parent.
+fn create_structural_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+    match at::search_directory(parent, name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mode = nix::sys::stat::Mode::from_bits_truncate(0o755);
+            at::make_directory(parent, name, mode)?;
+            at::search_directory(parent, name)
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_err(context)(e)),
+        result => result,
     }
-    fs::create_dir_all(path).map_err(io_err(context))
 }
 
 /// The verify path's own structural-directory guard: refuses a symlink
@@ -1033,41 +834,6 @@ fn refuse_symlinked_verify_dir(
              through it",
         ))),
         Ok(false) => Ok(()),
-        Err(e) => Err(io_err(context)(e)),
-    }
-}
-
-/// Non-following classification of an object's FANOUT directory
-/// (`objects/<2hex>`), run BEFORE the leaf below it is classified,
-/// created or written.
-///
-/// Every path operation follows a symlinked INTERMEDIATE component even
-/// when it refuses to follow the final one, and content addressing puts
-/// identical bytes at the identical relative path in every CAS. So
-/// `objects/<2hex>` replaced by a link into another store makes a
-/// leaf-first `symlink_metadata` describe THAT store's file: [`Store::has`]
-/// answers `true` for an object this store does not hold (publish's
-/// pre-flight then passes on nothing), and [`Store::put`] answers
-/// "already present" having written nothing, after which every
-/// [`Store::get`] of that id serves the other tree's bytes.
-///
-/// A real directory or a genuinely absent fanout is the only pair that
-/// may continue: `put` creates the directory it needs, and `has` finds
-/// nothing under a name that is not there. ANY other shape — a symlink,
-/// a regular file, a FIFO — is foreign, because the store creates
-/// nothing but a directory at this name. An lstat error that is not
-/// `NotFound` is refused too: it says nothing about what is there, so it
-/// cannot be read as "absent".
-fn refuse_foreign_object_fanout(path: &Path, context: impl Into<String>) -> Result<(), StoreError> {
-    let context = context.into();
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_dir() => Ok(()),
-        Ok(_) => Err(io_err(context)(io::Error::other(format!(
-            "{} is not a real directory; the store creates nothing but a directory at an \
-             object fanout, so it is foreign and everything below it describes another tree",
-            path.display()
-        )))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_err(context)(e)),
     }
 }
@@ -1138,56 +904,14 @@ impl GrainSource for Store {
     }
 }
 
-/// txn-staged atomic write: unique `O_EXCL` tmp in `<root>/txn`, write,
-/// fsync (torn-rename wedge), chmod 0444, THEN rename — the
-/// chmod precedes the rename so no window ever exposes a writable
-/// object at its final path.
-///
-/// The pid in the staging name is LOAD-BEARING FOR CORRECTNESS and not
-/// an ambient input to a hashed or signed value: the counter beside it is
-/// per-process, so without the pid two processes writing the same store
-/// would generate the same staging name and one `create_new` would fail
-/// (or, without `O_EXCL`, they would tear each other's bytes). It never
-/// reaches a hashed or signed value — the file is renamed to its
-/// content address and the staging name is gone.
-///
-/// **The same SHAPE as `cache::atomic_write`, deliberately NOT the same
-/// primitives.** Two differences, both chosen rather than inherited:
-///
-///   - **Durability.** This calls `File::sync_all`, which is
-///     `fcntl(F_FULLFSYNC)` on Apple targets — the store is the CAS OF
-///     RECORD for content nothing else can refill, so it buys the
-///     stronger barrier and pays for it. The cache calls its own
-///     `fsync_file`, which must use plain `fsync(2)` even
-///     on Apple: a cache is refetchable, and the write rate a cache
-///     runs at makes `F_FULLFSYNC` the wrong trade THERE.
-///   - **`O_NOFOLLOW`.** The cache's open carries it; this one does
-///     not. Neither is exposed: `create_new` is `O_CREAT|O_EXCL`, which
-///     refuses ANY pre-existing final component, symlink included,
-///     before a follow could happen. The cache adds the flag for
-///     uniformity with its other structural opens, not for a gap this
-///     one leaves open.
+/// Reserve a staging name exclusively, sync its body, then make it
+/// read-only before moving it into the held destination directory.
+/// A failed write or move leaves no published destination from this attempt.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the pid is load-bearing for correctness here — two processes must not collide \
-              on a staging name; it reaches no hashed or signed value. One audited unit: the \
-              same scope covers this function's O_EXCL+create_new open, the rename into dest, \
-              and the best-effort remove_file(&tmp) on failure. The safety is NOT that the \
-              staging name has never been used (pids are reused across process lifetimes, and \
-              a fresh process's counter restarts at 0) — it is that O_EXCL refuses ANY \
-              pre-existing name, a malicious pre-plant and a stale same-pid collision alike, \
-              and sweep_established_txn clears the name on the next established open for EVERY \
-              non-directory entry (regular file, symlink, FIFO, socket, device node alike), so \
-              neither a stale collision nor a plant is permanent. A DIRECTORY planted at a \
-              staging name is the one shape that sweep leaves (F6) and it does wedge that exact \
-              name. cache/write.rs's atomic_write makes the same argument for the same staging \
-              discipline, but the two are NOT identical primitives: this one syncs with \
-              File::sync_all (F_FULLFSYNC on Apple) because the store is the CAS of record, \
-              where the cache must use plain fsync(2), and this open omits the \
-              cache's O_NOFOLLOW, which O_CREAT|O_EXCL already makes redundant at the final \
-              component. Staging files are created with mode 0600 before any bytes are written"
+    reason = "process id namespaces staging files against other processes, with no effect on object identity or on-disk bytes"
 )]
-fn atomic_write(root: &Path, dest: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+fn atomic_write(staging: &File, destination: &File, leaf: &OsStr, bytes: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let unique = format!(
@@ -1195,45 +919,18 @@ fn atomic_write(root: &Path, dest: &Path, bytes: &[u8]) -> Result<(), StoreError
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let tmp = root.join("txn").join(unique);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true) // O_EXCL — two writers can never share a tmp
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(io_err("create txn file"))?;
+    let name = OsStr::new(&unique);
+    let mut file = at::regular_write(staging, name, Path::new(name), true)?;
     let result = (|| {
-        f.write_all(bytes)?;
-        f.sync_all()?; // fsync BEFORE rename: no torn-but-present objects
-        f.set_permissions(fs::Permissions::from_mode(0o444))?;
-        fs::rename(&tmp, dest)
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        file.set_permissions(fs::Permissions::from_mode(0o444))?;
+        at::rename_file(staging, name, destination, leaf)
     })();
-    if let Err(e) = result {
-        // Best-effort: if THIS remove_file also fails, the tmp name is a
-        // leftover in txn/, not cleaned up here — it is swept on the
-        // NEXT ESTABLISHED writer open (`sweep_established_txn`:
-        // `create_new` makes it a regular file, which that sweep's
-        // entry-type check matches).
-        //
-        // "Established" is the whole qualifier, and it is not true
-        // that the marker is always written before this function is
-        // reachable. It is not: the
-        // MARKER's own write is a call to this function
-        // (`Store::open`'s `create` branch), and at that point the
-        // marker is still Absent. If that write fails after the tmp
-        // exists and the cleanup fails too, the leftover survives —
-        // every later open of the same root reads the marker as Absent
-        // and takes the `create` branch again, which does NOT sweep.
-        // The leftover therefore persists until some `create` succeeds
-        // and the root becomes established; only from that open onward
-        // does the sweep run. Nothing about SAFETY changes: the
-        // leftover is an unreferenced, uniquely-named regular file
-        // under `txn/`, `O_EXCL` refuses to reuse the name, and no
-        // reader ever looks there.
-        let _ = fs::remove_file(&tmp);
-        return Err(io_err(format!("atomic write {}", dest.display()))(e));
+    if result.is_err() {
+        let _ = at::unlink_file(staging, name);
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]

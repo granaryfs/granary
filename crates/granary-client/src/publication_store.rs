@@ -13,7 +13,8 @@ use std::path::{Component, Path, PathBuf};
 use granary_core::retained_submission::{self as codec, Scope, Submission};
 use granary_core::root::VolumeName;
 
-use crate::{custody, fsguard, store::Store};
+use crate::store::{Store, StoreError};
+use crate::{custody, fsguard};
 
 use self::archive::{archive_read_error, require_settled_archives};
 
@@ -874,6 +875,101 @@ struct Disk {
     fail_directory_open_after: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     fail_directory_read: Option<PathBuf>,
+}
+
+/// Walk the store path on held descriptors, optionally creating missing directories.
+pub(crate) fn open_control_root(root: &Path, euid: u32, create: bool) -> Result<File, StoreError> {
+    judge_shape(root).map_err(|broken| control_refusal(root, &broken.reason(root)))?;
+    let mut prefix = PathBuf::from("/");
+    let mut components = root.components().skip(1).peekable();
+    let is_root = components.peek().is_none();
+    let mut directory = if is_root || cfg!(target_vendor = "apple") {
+        fsguard::open_directory(&prefix)
+    } else {
+        fsguard::at::anchor(&prefix, false)
+    }
+    .map_err(|err| control_open_error(&prefix, is_root, err))?;
+    check_control_directory(&directory, &prefix, is_root, euid)?;
+    while let Some(component) = components.next() {
+        prefix.push(component);
+        let is_root = components.peek().is_none();
+        let open_child = || {
+            if is_root || cfg!(target_vendor = "apple") {
+                fsguard::at::directory(&directory, component.as_os_str())
+            } else {
+                fsguard::at::search_directory(&directory, component.as_os_str())
+            }
+        };
+        let child = match open_child() {
+            Err(err) if create && err.kind() == io::ErrorKind::NotFound => {
+                fsguard::at::make_directory(
+                    &directory,
+                    component.as_os_str(),
+                    nix::sys::stat::Mode::S_IRWXU,
+                )
+                .map_err(|source| StoreError::Io {
+                    context: format!("create {}", prefix.display()),
+                    source,
+                })?;
+                open_child()
+            }
+            found => found,
+        }
+        .map_err(|err| control_open_error(&prefix, is_root, err))?;
+        check_control_directory(&child, &prefix, is_root, euid)?;
+        directory = child;
+    }
+    Ok(directory)
+}
+
+fn check_control_directory(
+    directory: &File,
+    path: &Path,
+    is_root: bool,
+    euid: u32,
+) -> Result<(), StoreError> {
+    let metadata = directory.metadata().map_err(|source| StoreError::Io {
+        context: format!("inspect {}", path.display()),
+        source,
+    })?;
+    let (judgment, what) = if is_root {
+        (
+            judge_root(metadata.uid(), metadata.mode(), euid),
+            "the store root",
+        )
+    } else {
+        (
+            judge_ancestor(metadata.uid(), metadata.mode(), euid),
+            "a store ancestor",
+        )
+    };
+    judgment.map_err(|broken| control_refusal(path, &broken.reason(path)))?;
+    custody::refuse_granting_directory_acl_on_fd(directory.as_fd(), path, what)
+        .map_err(|reason| control_refusal(path, &reason))
+}
+
+fn control_refusal(path: &Path, reason: &str) -> StoreError {
+    StoreError::Incompatible {
+        detail: format!("{}: {reason}", path.display()),
+    }
+}
+
+fn control_open_error(path: &Path, is_root: bool, source: io::Error) -> StoreError {
+    if cfg!(target_vendor = "apple") && !is_root && source.raw_os_error() == Some(libc::EACCES) {
+        return control_refusal(
+            path,
+            "an ancestor that cannot be read cannot have its ACL checked",
+        );
+    }
+    if matches!(source.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+        return StoreError::Incompatible {
+            detail: directory_open_error(path, &source).to_string(),
+        };
+    }
+    StoreError::Io {
+        context: format!("open {}", path.display()),
+        source,
+    }
 }
 
 /// Reuse the publication ancestry guarantee without opening or cleaning publications.

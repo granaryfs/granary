@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::fsguard::testutil::{mkfifo, within_deadline};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Test-only scratch dir: unique per test, removed on drop. 0444
@@ -29,6 +30,9 @@ struct ScratchDir(std::path::PathBuf);
 impl ScratchDir {
     fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .expect("physical test scratch");
         #[expect(
             clippy::disallowed_methods,
             reason = "the lint row this licenses bans `std::process::id` as AMBIENT INPUT, because the preimage of a \
@@ -40,12 +44,15 @@ impl ScratchDir {
             nothing under test reads it: this store's hashed values are object digests taken over CONTENT, \
             and the path a digest lands at is derived from the digest rather than the other way round"
         )]
-        let dir = std::env::temp_dir().join(format!(
+        let dir = base.join(format!(
             "granary-store-test-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create test store directory");
         Self(dir)
     }
 }
@@ -396,6 +403,32 @@ fn put_novel_then_duplicate() {
     assert!(store.put(&id, bytes).unwrap_or_else(|e| panic!("{e}")));
     assert!(store.has(&id));
     assert!(!store.put(&id, bytes).unwrap_or_else(|e| panic!("{e}")));
+}
+
+#[test]
+fn open_store_keeps_its_contents_when_directory_is_renamed() {
+    let dir = ScratchDir::new();
+    let initial = dir.0.join("initial");
+    let renamed = dir.0.join("renamed");
+    let store = Store::open(&initial).expect("open store");
+    let first = b"first object";
+    let first_id = GrainId::of(first);
+    assert!(store.put(&first_id, first).expect("store first object"));
+
+    fs::rename(&initial, &renamed).expect("rename live store directory");
+    assert_eq!(store.get(&first_id).expect("read held store"), first);
+    assert!(store.has(&first_id));
+    let second = b"second object";
+    let second_id = GrainId::of(second);
+    assert!(store.put(&second_id, second).expect("write to held store"));
+    assert!(!initial.exists());
+    drop(store);
+
+    let reopened = Store::open(&renamed).expect("reopen renamed store");
+    assert_eq!(
+        reopened.get(&second_id).expect("read stored object"),
+        second
+    );
 }
 
 #[test]
@@ -1057,7 +1090,8 @@ fn established_sweep_fails_closed_on_a_symlinked_txn_dir_directly() {
     std::fs::remove_dir_all(dir.0.join("txn")).unwrap_or_else(|e| panic!("{e}"));
     std::os::unix::fs::symlink(&victim.0, dir.0.join("txn")).unwrap_or_else(|e| panic!("{e}"));
 
-    let err = sweep_established_txn(&dir.0)
+    let root = fsguard::open_directory(&dir.0).expect("open test store directory");
+    let err = sweep_established_txn(&root, &dir.0)
         .err()
         .unwrap_or_else(|| panic!("a symlinked txn/ must fail the sweep, not be tolerated"));
     assert!(matches!(err, StoreError::Io { .. }), "got {err:?}");

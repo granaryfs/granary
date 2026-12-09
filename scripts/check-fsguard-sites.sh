@@ -869,7 +869,8 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # The #90 archived-boundary row licenses planting a second settled archive,
 # written under another publication ID beside the fixture's own archive in its
 # private publication directory, with the archive mode. Thus 234 + 1 = 235.
-EXPECTED_LICENSED_SITES=235
+# Store open, structural creation and transaction sweep use descriptor-relative primitives.
+EXPECTED_LICENSED_SITES=232
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's
 # checked directory creation, lock open and inode-owned cleanup. The recovery

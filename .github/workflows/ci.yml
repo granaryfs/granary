@@ -364,6 +364,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with: { tool: cargo-nextest@0.9.143 }
+      - name: use the physical test scratch path
+        run: |
+          # Store custody rejects symlinked ancestors, including macOS's /var alias.
+          test_tmpdir=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+          printf 'TMPDIR=%s\n' "$test_tmpdir" >> "$GITHUB_ENV"
       - run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/3" --no-tests fail
         env:
           PARTITION: ${{ matrix.partition }}

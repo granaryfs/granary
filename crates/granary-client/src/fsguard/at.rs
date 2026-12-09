@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Descriptor-relative READS under a held directory descriptor.
+//! Descriptor-relative operations under a held directory descriptor.
 //!
 //! The path-based primitives in the parent refuse a symlink at the FINAL
 //! component only; every intermediate component is resolved again by name
@@ -27,8 +27,9 @@ use std::path::Path;
 
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, openat};
-use nix::sys::stat::{FileStat, Mode, fstatat};
+use nix::fcntl::{AtFlags, OFlag, openat, renameat};
+use nix::sys::stat::{FileStat, Mode, fstatat, mkdirat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 
 mod stream;
 
@@ -165,6 +166,47 @@ pub(crate) fn directory(parent: &File, name: &OsStr) -> io::Result<File> {
     })?))
 }
 
+/// Make one directory entry beneath the held parent. The caller opens and
+/// checks that entry before using it, including when another creator won.
+pub(crate) fn make_directory(parent: &File, name: &OsStr, mode: Mode) -> io::Result<()> {
+    match retrying(|| mkdirat(parent, name, mode)) {
+        Ok(()) | Err(Errno::EEXIST) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Open or create a singly linked writable file at a held directory.
+/// Existing files are opened intact; exclusive creation reserves a fresh name.
+pub(crate) fn regular_write(
+    parent: &File,
+    name: &OsStr,
+    display: &Path,
+    exclusive: bool,
+) -> io::Result<File> {
+    let mut flags = NOFOLLOW | OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NONBLOCK;
+    if exclusive {
+        flags |= OFlag::O_EXCL;
+    }
+    let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+    let fd = retrying(|| openat(parent, name, flags, mode))?;
+    super::refuse_non_sole_regular(File::from(fd), display, "a writable store file")
+}
+
+/// Move a name between two held directories.
+pub(crate) fn rename_file(
+    from_directory: &File,
+    from: &OsStr,
+    to_directory: &File,
+    to: &OsStr,
+) -> io::Result<()> {
+    Ok(renameat(from_directory, from, to_directory, to)?)
+}
+
+/// Remove a non-directory name under a held directory.
+pub(crate) fn unlink_file(directory: &File, name: &OsStr) -> io::Result<()> {
+    Ok(unlinkat(directory, name, UnlinkatFlags::NoRemoveDir)?)
+}
+
 /// Open the regular file `name` directly under `parent` for reading,
 /// with the parent's [`super::open_regular_read`] discipline.
 ///
@@ -241,20 +283,24 @@ pub(crate) fn is_symlink(parent: &File, name: &OsStr) -> io::Result<bool> {
     }
 }
 
-/// List just the names through a fresh reader of the pinned directory.
+/// Iterate names through a fresh reader of the pinned directory.
 /// Its independent open file description leaves the held handle's offset alone.
-pub(crate) fn names(parent: &File) -> io::Result<Vec<OsString>> {
+pub(crate) fn entry_names(parent: &File) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
     let entries = Dir::from_fd(directory(parent, OsStr::new("."))?.into())?;
-    entries
-        .into_iter()
-        .filter_map(|entry| match entry {
+    Ok(
+        through_first_error(entries).filter_map(|entry| match entry {
             Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
             Ok(entry) => Some(Ok(
                 OsStr::from_bytes(entry.file_name().to_bytes()).to_owned()
             )),
             Err(error) => Some(Err(error.into())),
-        })
-        .collect()
+        }),
+    )
+}
+
+/// Collect the entries of a pinned directory without their metadata.
+pub(crate) fn names(parent: &File) -> io::Result<Vec<OsString>> {
+    entry_names(parent)?.collect()
 }
 
 /// List the pinned directory from the beginning, excluding `.` and `..`.
