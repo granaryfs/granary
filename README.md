@@ -3,15 +3,95 @@
 
 # Granary
 
-Granary is a distributed filesystem for software distribution. It uses a global
-namespace and content-addressed storage. A publish makes a complete version of
-a tree available atomically. On Linux, clients can mount published trees through
-FUSE and opt into writable mounts backed by the publication authority.
+Granary is a distributed filesystem for software distribution. Its goal is one
+namespace, mounted at the same path on every machine in an organisation, where
+publishing a new version of a large tree is atomic and reuses the chunks the
+volume already has. It takes its inspiration from AFS and shares no code or
+wire protocol with it.
 
-Granary takes inspiration from AFS.
+It is built for teams that ship build outputs, toolchains and other immutable
+software trees to many machines, often with each build output at its own
+read-only path, and that today copy those trees to every machine as archives.
+You publish a tree once as a signed version of a named **volume**. Clients
+mount the volume and fetch file data on read into a local cache. Mounts are
+read-only by default; writable mounts publish changes back through the
+server's publication authority.
 
-**Pre-release.** The CLI and any formats or protocols still in development may
-change.
+**Status: pre-release (0.0.1).** The CLI and any formats or protocols still in
+development may change.
+
+- Clients mount on Linux today, read-only or writable. The `gran` CLI also
+  builds and runs on macOS, without mounting.
+- Each server names its own volumes; the shared namespace below is planned.
+- A read-only mount serves the version it mounted until you remount it.
+- The mount handles one filesystem request at a time.
+- Files keep their type, size, executable bit and symlink target. Mode, owner
+  and timestamps are synthesised by the client.
+- There is no replica or proxy tier yet, and no reclamation of unreferenced
+  stored objects.
+
+## Roadmap
+
+Coming next:
+
+- A pilot of read-only mounts that can follow new versions as they are
+  published ([#132](https://github.com/granaryfs/granary/issues/132)).
+- A one-command local demo that prints a connection card
+  ([#129](https://github.com/granaryfs/granary/issues/129)).
+- A Debian package with `gran` and `granary-server`
+  ([#128](https://github.com/granaryfs/granary/issues/128)).
+
+Planned:
+
+- **A global namespace.** A cell is an organisation's naming domain, named by
+  its DNS domain, with paths such as `/gran/example.com/<volume>/`. Clients
+  find a cell's servers through DNS SVCB records and pin its Ed25519 key.
+- **Replicas and regions.** Read-only replicas near clients, with each
+  volume's writes served from one home region.
+- **Snapshots and reclamation.** Named snapshots under `.gran/snapshots/`,
+  rollback by republishing an earlier root, and garbage collection of data no
+  retained version references.
+- **Enterprise identity.** Kerberos and Active Directory sign-in, directory
+  ACLs and volume quotas.
+- **AFS migration.** `gran harvest` from a mounted AFS tree, a read-only AFS
+  gateway, and an NFS gateway for older Unix systems.
+- **More clients.** macOS (FSKit) and Windows (WinFsp or ProjFS) clients,
+  and FUSE mounts on the BSDs.
+
+[Milestones](https://github.com/granaryfs/granary/milestones) track the work as
+it is scheduled.
+
+## How it works
+
+```text
+source tree --gran publish--> chunks (FastCDC, BLAKE3 ids) packed into bins
+                              + a signed root for the new version
+                                        |
+                            granary-server (in-memory or S3 store,
+                                        |   publication authority)
+                                        v
+             gran mount (local cache) / gran cat --> files on read
+```
+
+`gran` splits each file into content-defined chunks of at most 2 MiB, aiming
+for about 256 KiB on average and at least 128 KiB except for a small file or a
+file's last chunk. Chunks are named by their BLAKE3 hash and stored compressed
+in bins. A publish reuses chunks the volume has already published instead of
+uploading them again. Each publish adds a numbered root for the whole tree,
+signed with the volume's Ed25519 publisher signing key. Publishing is atomic:
+a version becomes visible whole or not at all. A client reads a version's
+manifest, fetches the chunks it needs and checks each against its hash. A
+mount keeps fetched data in its local cache; `gran cat` uses one when given
+`--cache-dir`.
+
+**Trust.** Every mount names how it trusts the data: the publisher's public
+key (`--root-key`), a pinned manifest root, or the server itself. Writable
+mounts and machine-wide mounts (a systemd unit or `--allow-other`) require the
+publisher's public key. Reads need no client certificate; writes through the
+publication authority need an enrolled TLS client certificate and the
+publisher's private signing key. `gran cat` checks the publisher signature
+only when it has the publisher's public key: from `--root-key`, or from a
+saved profile.
 
 ## Try Granary
 
@@ -21,8 +101,8 @@ Run the public demo with Podman. With Docker, use `docker run`.
 podman run --rm --network none ghcr.io/granaryfs/granary:demo-b2b46a78a2d7
 ```
 
-The demo starts a temporary server inside the container, publishes a signed
-sample, and reads it back over TLS.
+The demo starts a temporary in-memory server inside the container, publishes
+a signed sample, and reads it back over TLS. It does not mount a filesystem.
 [GitHub package](https://github.com/granaryfs/granary/pkgs/container/granary)
 
 The [container quickstart](docs/trying-a-container.md) shows how to use your
@@ -44,58 +124,33 @@ and the `granary-server` binary.
 cargo build --locked -p granary-cli -p granary-server
 ```
 
-Use `gran --help` to list commands, `gran help mount` or `gran mount --help`
-for a command's options, and `gran --version` to identify the binary. The
-short form of `--help` is `-h`. To pass a file named `--help` or `-h`
-as an operand, use `./--help` or `./-h`. `gran thresh`, `gran harvest` and
-`gran verify` also accept `--` before their operands (`gran verify -- -dir`).
-`gran` with no command prints a short orientation and exits 2.
+Use `gran --help` to list commands and `gran help <command>` for a command's
+options. Global options go before the command. Shell completion, output and
+option-parsing details are in [Using the gran command line](docs/cli.md).
 
-Pass `--quiet` (or `-q`) before the command to hide routine progress from
-text logs on stderr. Use `--color auto|always|never` to style help output and to style
-text logs sent to stderr. Auto uses color on a terminal unless `NO_COLOR` is
-set to a nonempty value or `TERM` is `dumb`. Use `always` to override those
-preferences for one run. JSON logs and log files are never colored.
-Global options that take values accept both `--name value` and
-`--name=value` before the command, as do `gran cat`'s options. Each global
-option is given at most once, and a value option does not take another
-global option as its value (`--log-file --quiet` is refused; write
-`--log-file=--quiet` or `./--quiet`).
+## Read a published volume
 
-In an interactive terminal, `gran explore` opens a read-only palette of the
-commands: type to filter, use the arrow keys to select and Tab to complete,
-and press Enter or Shift-H for the selected command's help. Shift-I shows or
-hides the command's details beside the list on a roomy terminal, or in full
-on a compact one. Press `?` for shortcuts and Esc to go back or quit. The
-palette runs no command and writes no file. It must run in the foreground,
-with standard input and standard output on the terminal and `TERM` set to
-a type other than `dumb`; otherwise it exits with status 2. Use
-`gran explore --list` to print the command catalog, or
-`gran explore --list overlay` for the overlay commands.
+`gran cat` reads one file of a published version and writes it to stdout. With
+`--root-key`, it also checks the publisher signature:
 
-With `gran` on your `PATH`, load completions for the current shell:
+```sh
+gran cat software bin/tool --endpoint https://granary.example:8443 \
+  --pin "$PIN" --root-key "$PUBLISHER_KEY" > tool
+```
 
-| Shell | Setup |
-| --- | --- |
-| Bash | `eval "$(gran completion bash)"` |
-| Zsh | Initialize completion with `autoload -Uz compinit && compinit`, then run `source <(gran completion zsh)`. |
-| Fish | `gran completion fish \| source` |
+Here `PIN` holds the server's `sha256/...` TLS key pin and `PUBLISHER_KEY` the
+volume's `ed25519:...` publisher public key, never the private signing key.
+Output is written as each chunk is verified, so check the exit status: after a
+failure, `tool` may hold only the start of the file.
 
-In Bash, gran completes commands, options and option values, and leaves
-file names to Bash's own file name completion, so a file name is
-completed and quoted as it is for any other command. Bash 4 and later
-offer no file names where gran expects a value such as `--color`; Bash
-3.2 cannot turn that fallback off, so an unmatched value there may be
-completed to a file name. In every shell, a word that starts with `-` is
-completed as an option, and gran offers no file name for it even as the
-value of an option that takes a file (Bash 3.2's own fallback still may):
-complete a file whose name starts with `-` as `./-name`, or after `--` for
-`gran thresh`, `harvest` and `verify`. Bash completion ignores a
-redirection such as `2>/dev/null` that starts a word.
-
-For automatic loading, save the Zsh script as `_gran` in an `fpath`
-directory before running `compinit`, or save the Fish script as
-`~/.config/fish/completions/gran.fish`.
+`gran profile import --name example card.txt` saves a public connection card,
+which carries the endpoint, TLS pins and publisher public key, as a named
+profile. A card names one volume. If the card names `software`,
+`gran cat software@example bin/tool` then reads with those settings and always
+checks the publisher signature. A card is not signed, and it supplies both the
+TLS pins and the public key that signatures are checked against, so import
+cards only from a trusted source. No command in this release prints a card yet.
+`gran mount` takes its connection and trust options explicitly.
 
 ## Run a server or mount a volume
 
@@ -114,14 +169,14 @@ the pure-Rust FUSE backend and needs no libfuse C library.
 [Client enrollment](docs/operating-enrollment.md)
 
 See the [documentation index](docs/README.md) for development setup,
-troubleshooting, and recovery guides.
+troubleshooting, recovery and command-line guides.
 
 ## Layout
 
 | crate | what it does | licence |
 |---|---|---|
 | `granary-core` | pure logic — formats, chunking, protocol types. No I/O, no tokio, no clocks | Apache-2.0 |
-| `granary-vfs` | the portable manifest-reading engine: snapshot indexing, grain reads, attribute construction (`no_std`) | Apache-2.0 |
+| `granary-vfs` | the portable manifest-reading engine: snapshot indexing, grain reads, attribute construction (`no_std`); the base for clients beyond Linux | Apache-2.0 |
 | `granary-cli` | the `gran` command-line binary — a thin shell over `granary-client` | Apache-2.0 |
 | `granary-client` | the client library: publish, harvest, resolve, cache, mount sessions | Apache-2.0 |
 | `granary-dir-stream` | the raw directory reader: directory records over a held descriptor, read without naming the directory by path | Apache-2.0 |
