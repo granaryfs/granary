@@ -19,6 +19,8 @@
 
 use super::*;
 
+use granary_client::{FloorKind, LocalReport, LocalReporter as _};
+
 use crate::tests::{a_pin, osstr, pause, root_key_str, vol};
 use crate::usage;
 use std::collections::BTreeMap;
@@ -6047,4 +6049,271 @@ fn bundle_configuration_refuses_each_unencodable_count_without_saturation() {
         "oversize publisher key count must refuse before narrowing"
     );
     assert_eq!(refused, 2);
+}
+
+fn read_only_guidance_snapshot(include_root: bool) -> Result<Snapshot, SnapshotError> {
+    let built = granary_core::manifest::build_dir(&[]).unwrap();
+    let nodes = if include_root {
+        built.nodes.into_iter().collect()
+    } else {
+        BTreeMap::new()
+    };
+    Snapshot::new(
+        nodes,
+        built.root,
+        granary_core::sheaf::Timestamp { secs: 1, nanos: 0 },
+        granary_core::manifest::TreeStats::default(),
+        granary_vfs::AttrPolicy { uid: 0, gid: 0 },
+        granary_fuse::FUSE_SERVE_LIMITS,
+    )
+}
+
+#[test]
+fn mount_receipt_emits_exact_read_only_guidance_after_snapshot_preparation() {
+    let manifest = GrainId::of(b"requested manifest");
+    let key = root_key_str();
+    let mountpoint = Path::new("/mnt/release's tree");
+    let discovery = "gran mount: If startup succeeds, this mount will serve publication 37 until you unmount it. To see a later publication, close files and leave the mount directory, then run `gran umount '/mnt/release'\\''s tree'` from another terminal. After a clean stop, repeat your original mount command. To select publication 37 by number, repeat it with `--seq 37`.";
+    for (flags, seq, expected) in [
+        (vec!["--root-key", &key], 37, discovery),
+        (vec!["--trust-server"], 37, discovery),
+        (
+            vec!["--trust-server", "--seq", "43"],
+            43,
+            "gran mount: Publication 43 was selected for this mount. To stop it, close files, leave the mount directory and run `gran umount '/mnt/release'\\''s tree'` from another terminal. After a clean stop, your original mount command selects 43 again.",
+        ),
+        (
+            vec!["--manifest-root", &manifest.to_string()],
+            59,
+            "gran mount: The tree with your requested manifest digest was selected for this mount. To stop it, close files, leave the mount directory and run `gran umount '/mnt/release'\\''s tree'` from another terminal. After a clean stop, add `--seq 59` to your original command to select this numbered publication and check the same digest.",
+        ),
+        (
+            vec!["--manifest-root", &manifest.to_string(), "--seq", "71"],
+            71,
+            "gran mount: Publication 71 was selected for this mount. To stop it, close files, leave the mount directory and run `gran umount '/mnt/release'\\''s tree'` from another terminal. After a clean stop, your original mount command selects 71 again.",
+        ),
+    ] {
+        let args = parse_mount(&mount_argv_at(mountpoint, &flags)).unwrap();
+        let root = GrainId::of(b"publication");
+        let mut output = Vec::new();
+        output.report(&LocalReport::pinned(
+            args.volume.clone(),
+            seq,
+            root,
+            manifest,
+        ));
+        output.report(&LocalReport::history());
+        assert!(
+            prepared_read_only_snapshot(
+                read_only_guidance_snapshot(true),
+                &args,
+                seq,
+                &mut output,
+                &|message| panic!("snapshot unexpectedly refused: {message}"),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "gran mount: pinned volume=vol seq={seq} root={root} manifest-root={manifest}\n\
+                 gran mount: history: not checked\n{expected}\n"
+            ),
+        );
+    }
+}
+
+#[test]
+fn mount_receipt_snapshot_failure_emits_only_the_refusal() {
+    let args = parse_mount(&mount_argv_at(
+        Path::new("/mnt/release's tree"),
+        &["--trust-server"],
+    ))
+    .unwrap();
+    let failure = read_only_guidance_snapshot(false).unwrap_err();
+    let expected = format!("gran mount: {failure}");
+    let messages = std::cell::RefCell::new(Vec::new());
+    let mut output = Vec::new();
+    assert!(matches!(
+        prepared_read_only_snapshot(Err(failure), &args, 37, &mut output, &|message| {
+            messages.borrow_mut().push(message.to_string());
+        }),
+        Err(MountRefusal::Snapshot)
+    ));
+    assert_eq!(messages.into_inner(), [expected]);
+    assert!(output.is_empty(), "snapshot refusal must queue no guidance");
+}
+
+#[test]
+fn mount_receipt_gives_unmount_guidance_when_mountpoint_cannot_be_safely_rendered() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let manifest = GrainId::of(b"requested manifest").to_string();
+    for path in [b"/mnt/control\npath".as_slice(), b"/mnt/nonutf8-\xff0"] {
+        let mountpoint = Path::new(OsStr::from_bytes(path));
+        for (flags, expected) in [
+            (
+                vec!["--trust-server"],
+                "gran mount: If startup succeeds, this mount will serve publication 37 until you unmount it. To see a later publication, close files and leave the mount directory, then run `gran umount` with your mountpoint from another terminal. After a clean stop, repeat your original mount command. To select publication 37 by number, repeat it with `--seq 37`.\n",
+            ),
+            (
+                vec!["--trust-server", "--seq", "37"],
+                "gran mount: Publication 37 was selected for this mount. To stop it, close files, leave the mount directory and run `gran umount` with your mountpoint from another terminal. After a clean stop, your original mount command selects 37 again.\n",
+            ),
+            (
+                vec!["--manifest-root", &manifest],
+                "gran mount: The tree with your requested manifest digest was selected for this mount. To stop it, close files, leave the mount directory and run `gran umount` with your mountpoint from another terminal. After a clean stop, add `--seq 37` to your original command to select this numbered publication and check the same digest.\n",
+            ),
+        ] {
+            let args = parse_mount(&mount_argv_at(mountpoint, &flags)).unwrap();
+            let mut output = Vec::new();
+            assert!(
+                prepared_read_only_snapshot(
+                    read_only_guidance_snapshot(true),
+                    &args,
+                    37,
+                    &mut output,
+                    &|message| panic!("snapshot unexpectedly refused: {message}"),
+                )
+                .is_ok()
+            );
+            assert_eq!(String::from_utf8(output).unwrap(), expected);
+        }
+    }
+}
+
+fn mount_open_diagnostic(error: &MountError, args: &MountArgs) -> String {
+    let messages = std::cell::RefCell::new(Vec::new());
+    report_read_only_mount_open_error(error, args, &|message| {
+        messages.borrow_mut().push(message.to_string());
+    });
+    let [message] = messages.into_inner().try_into().unwrap();
+    message
+}
+
+#[test]
+fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
+    let key = root_key_str();
+    let pin = a_pin();
+    let backup_pin = granary_net::config::render_tls_pin(&[0xCD; 32]);
+    for (mode, trust_flags, trust_command, trust_sentence) in [
+        (
+            "--root-key",
+            vec!["--root-key", &key, "--allow-other"],
+            format!("--root-key '{key}' --allow-other"),
+            "The root must pass publisher signature verification.",
+        ),
+        (
+            "--trust-server",
+            vec!["--trust-server"],
+            "--trust-server".to_owned(),
+            "The pinned server supplies the root at that sequence.",
+        ),
+    ] {
+        let flags = [
+            "--pin",
+            &backup_pin,
+            "--cache-dir",
+            "/tmp/cache; literal $HOME",
+            "--foreground",
+            "--uid",
+            "42",
+            "--gid",
+            "43",
+            "--support-bundle",
+            "--metrics-listen",
+            "[::1]:8443",
+            "--metrics-token-file",
+            "/tmp/metrics token",
+            "--metrics-tls-cert",
+            "/tmp/metrics cert",
+            "--metrics-tls-key",
+            "/tmp/metrics key",
+            "--reset-floor",
+            "--force",
+        ];
+        let flags = [trust_flags.as_slice(), &flags].concat();
+        let args = parse_mount(&mount_argv_at(Path::new("/mnt/release's tree"), &flags)).unwrap();
+        let command = format!(
+            "gran mount 'vol' '/mnt/release'\\''s tree' --endpoint 'https://h' \
+             --pin '{pin}' {trust_command} --pin '{backup_pin}' --cache-dir '/tmp/cache; literal $HOME' \
+             --foreground --uid '42' --gid '43' --support-bundle --metrics-listen '[::1]:8443' \
+             --metrics-token-file '/tmp/metrics token' --metrics-tls-cert '/tmp/metrics cert' \
+             --metrics-tls-key '/tmp/metrics key'"
+        );
+        for (kind, mount_floor, shared_floor, reason) in [
+            (
+                FloorKind::MountPrivate,
+                100,
+                0,
+                "It is below the mount’s saved minimum of 100. There is no shared minimum.",
+            ),
+            (
+                FloorKind::MountPrivate,
+                100,
+                12,
+                "It is below the mount’s saved minimum of 100. The shared minimum is 12.",
+            ),
+            (
+                FloorKind::Shared,
+                0,
+                200,
+                "It is below the shared minimum of 200. There is no mount minimum.",
+            ),
+            (
+                FloorKind::Shared,
+                13,
+                200,
+                "It is below the shared minimum of 200. The mount’s saved minimum is 13.",
+            ),
+            (
+                FloorKind::Both,
+                100,
+                200,
+                "It is below both saved minimums, 100 for this mount and 200 for the shared cache.",
+            ),
+        ] {
+            let error = MountError::StaleHead {
+                candidate: 17,
+                mount_floor,
+                shared_floor,
+                kind,
+                mode,
+            };
+            assert_eq!(
+                mount_open_diagnostic(&error, &args),
+                format!(
+                    "gran mount: Discovery refused sequence 17 in {mode} mode. {reason} \
+                     To mount the sequence you selected, replace `<selected-seq>` with that number and run `{command} --seq '<selected-seq>'`. \
+                     For a confirmed poisoned floor, have the store operator remove the offending root before clearing any saved minimum. \
+                     `--reset-floor` affects only the mount-private minimum. See ‘If a mount refuses to start with StaleHead’ in Operating a mount. \
+                     To retry discovery after the store and any affected floor are repaired, run `{command}`. {trust_sentence}"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn mount_stale_head_falls_back_when_retry_arguments_cannot_be_safely_rendered() {
+    use std::os::unix::ffi::OsStrExt as _;
+    for path in [b"/mnt/control\npath".as_slice(), b"/mnt/nonutf8-\xff"] {
+        let args = parse_mount(&mount_argv_at(
+            Path::new(OsStr::from_bytes(path)),
+            &["--trust-server", "--cache-dir", "/cache", "--foreground"],
+        ))
+        .unwrap();
+        let error = MountError::StaleHead {
+            candidate: 17,
+            mount_floor: 0,
+            shared_floor: 200,
+            kind: FloorKind::Shared,
+            mode: "--trust-server",
+        };
+        assert_eq!(
+            mount_open_diagnostic(&error, &args),
+            "gran mount: Discovery refused sequence 17 in --trust-server mode. It is below the shared minimum of 200. There is no mount minimum. \
+             Run `gran help mount`. Repeat your original mount command with `--seq` and the sequence you selected. Omit `--reset-floor` and `--force`. \
+             The pinned server supplies the root at that sequence."
+        );
+    }
 }

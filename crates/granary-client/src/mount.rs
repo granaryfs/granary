@@ -259,47 +259,37 @@ impl std::fmt::Display for MountError {
                 candidate,
                 mount_floor,
                 shared_floor,
-                kind: FloorKind::MountPrivate,
+                kind,
                 mode,
-            } => write!(
-                f,
-                "discovery landed on seq {candidate} in {mode} mode, below the mount-private \
-                 freshness floor at seq {mount_floor} (shared floor: {shared_floor}) — refused \
-                 as a rollback. Delete anchors/<volume>.mount (gran mount --reset-floor) to \
-                 clear it"
-            ),
-            Self::StaleHead {
-                candidate,
-                mount_floor,
-                shared_floor,
-                kind: FloorKind::Shared,
-                mode,
-            } => write!(
-                f,
-                "discovery landed on seq {candidate} in {mode} mode, below the SHARED freshness \
-                 floor at seq {shared_floor} (mount-private floor: {mount_floor}) — refused as \
-                 a rollback. --reset-floor does not touch this file; deleting anchors/<volume> \
-                 is a separate, more dangerous action the operator performs deliberately"
-            ),
-            // BOTH block. Lowest-risk action FIRST, and both named: telling
-            // the operator only about the higher one sends them to the more
-            // dangerous deletion and the mount still fails on the other.
-            Self::StaleHead {
-                candidate,
-                mount_floor,
-                shared_floor,
-                kind: FloorKind::Both,
-                mode,
-            } => write!(
-                f,
-                "discovery landed on seq {candidate} in {mode} mode, below BOTH freshness \
-                 floors — the mount-private one at seq {mount_floor} and the shared one at seq \
-                 {shared_floor}. Clearing one is not enough. First: gran mount --reset-floor, \
-                 which deletes anchors/<volume>.mount and nothing else. Then, and only if the \
-                 mount still refuses: deleting anchors/<volume> is a separate, more dangerous \
-                 action the operator performs deliberately, because it is gran cat's own \
-                 rollback defence"
-            ),
+            } => {
+                write!(f, "Discovery refused sequence {candidate} in {mode} mode. ")?;
+                match kind {
+                    FloorKind::MountPrivate => {
+                        write!(
+                            f,
+                            "It is below the mount’s saved minimum of {mount_floor}. "
+                        )?;
+                        if *shared_floor == 0 {
+                            f.write_str("There is no shared minimum.")
+                        } else {
+                            write!(f, "The shared minimum is {shared_floor}.")
+                        }
+                    }
+                    FloorKind::Shared => {
+                        write!(f, "It is below the shared minimum of {shared_floor}. ")?;
+                        if *mount_floor == 0 {
+                            f.write_str("There is no mount minimum.")
+                        } else {
+                            write!(f, "The mount’s saved minimum is {mount_floor}.")
+                        }
+                    }
+                    FloorKind::Both => write!(
+                        f,
+                        "It is below both saved minimums, {mount_floor} for this mount and \
+                         {shared_floor} for the shared cache."
+                    ),
+                }
+            }
             Self::FloorNotPersisted { reason } => write!(
                 f,
                 "the mount-private freshness floor could not be persisted ({reason}) — refusing \
@@ -1705,6 +1695,12 @@ impl<R: RootStore + BinStore> MountSession<R> {
     /// `None` on every ordinary mount.
     pub fn equivocation(&self) -> Option<&crate::EquivocationNotice> {
         self.equivocation.as_ref()
+    }
+
+    /// The publication sequence recorded in the startup receipt.
+    #[must_use]
+    pub const fn startup_sequence(&self) -> u64 {
+        self.pre.doc.seq
     }
 
     /// This method is the bridge: `open`'s resolved `Preamble` was
