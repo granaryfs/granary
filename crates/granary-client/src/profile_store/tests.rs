@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fs::{File, symlink_metadata};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use granary_net::connection_card::{CardError, DecodedCard, ProfileName, decode, encode};
@@ -722,6 +722,25 @@ fn profile_store_creates_only_below_admitted_directories() {
 }
 
 #[test]
+fn profile_store_refuses_missing_home_base() {
+    let scratch = ScratchDir::new();
+    let missing = scratch.0.join("missing-home");
+    let store = store(ProfileLocation::Home(missing.clone()));
+    let card = decode(&fixture("demo-v1")).unwrap();
+
+    assert!(matches!(
+        store.load(&alias()),
+        Err(ProfileStoreError::UnsafeLocation { .. })
+    ));
+    assert_absent(&missing);
+    assert!(matches!(
+        store.save(&alias(), &card, None),
+        Err(ProfileStoreError::UnsafeLocation { .. })
+    ));
+    assert_absent(&missing);
+}
+
+#[test]
 fn profile_store_refuses_unsafe_lock() {
     let scratch = ScratchDir::new();
     let root = scratch.0.join("profiles");
@@ -731,19 +750,72 @@ fn profile_store_refuses_unsafe_lock() {
     write(&outside, b"keep");
     let store = store(ProfileLocation::Override(root.clone()));
     let card = decode(&fixture("demo-v1")).unwrap();
+    let assert_refusal = |result, expected: &str| {
+        let Err(ProfileStoreError::UnsafeLocation { path, reason }) = result else {
+            panic!(
+                "expected unsafe lock at {} ({expected}), got {result:?}",
+                lock.display()
+            );
+        };
+        assert_eq!(path, lock);
+        assert_eq!(reason, expected);
+    };
     for hard in [false, true] {
-        if hard {
+        let expected = if hard {
             linkat(AT_FDCWD, &outside, AT_FDCWD, &lock, AtFlags::empty()).unwrap();
+            format!(
+                "{} has 2 links; a profile store file must have exactly one",
+                lock.display()
+            )
         } else {
             symlink(&outside, &lock);
-        }
-        assert!(matches!(
-            store.save(&alias(), &card, None),
-            Err(ProfileStoreError::UnsafeLocation { .. })
-        ));
+            nix::errno::Errno::ELOOP.to_string()
+        };
+        assert_refusal(store.save(&alias(), &card, None), &expected);
         assert_eq!(read(&outside), b"keep");
         unlink(&lock);
     }
+
+    for mode in [0o640, 0o620] {
+        write(&lock, b"keep");
+        set_mode(&lock, mode);
+        assert_refusal(
+            store.save(&alias(), &card, None),
+            &format!("permissions {mode:03o} grant unsafe access to group or other"),
+        );
+        assert_eq!(read(&lock), b"keep");
+        unlink(&lock);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    {
+        write(&lock, b"keep");
+        add_acl(&lock, "everyone allow read");
+        assert_refusal(
+            store.save(&alias(), &card, None),
+            &format!(
+                "{lock}: an ACL entry grants access; a profile store file must not carry any ACL ALLOW entry. Run: chmod -N {lock}",
+                lock = lock.display()
+            ),
+        );
+        assert_eq!(read(&lock), b"keep");
+        unlink(&lock);
+    }
+
+    mkfifo(&lock);
+    fchmod(
+        open_fixture(&lock, OFlag::O_RDONLY | OFlag::O_NONBLOCK, 0),
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .unwrap();
+    assert_eq!(symlink_metadata(&lock).unwrap().mode() & 0o777, 0o600);
+    assert_refusal(
+        within_deadline("save with a FIFO at .import.lock", move || {
+            store.save(&alias(), &card, None)
+        }),
+        &format!("{} is not a regular file", lock.display()),
+    );
+    assert!(symlink_metadata(&lock).unwrap().file_type().is_fifo());
     assert_absent(&root.join("alias.card"));
     assert_absent(&root.join(".import.tmp"));
 }

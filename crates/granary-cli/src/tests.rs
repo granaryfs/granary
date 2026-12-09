@@ -3402,3 +3402,28 @@ fn only_information_requests_are_answered_early() {
         assert!(command::request(&args(ordinary)).is_none(), "{ordinary:?}");
     }
 }
+
+#[test]
+fn profile_import_refuses_logging_options_after_stripping() {
+    for malformed in [
+        &["--log-file=one", "--log-file=two"][..],
+        &["--log-unknown"],
+        &["--log-unknown=value"],
+    ] {
+        let args: Vec<_> = malformed
+            .iter()
+            .copied()
+            .chain(["profile", "import"])
+            .map(OsString::from)
+            .collect();
+        let refusal = logging::Flags::split(args.iter().cloned()).err();
+        assert!(refusal.is_some(), "{malformed:?}");
+        let read_past = logging::Flags::rest_after(&args);
+        let stripped = args.get(malformed.len()..).unwrap();
+        assert_eq!(
+            after_stripped_logging_either(read_past, stripped, refusal.as_deref()),
+            Some(ExitCode::from(2)),
+            "{malformed:?}"
+        );
+    }
+}

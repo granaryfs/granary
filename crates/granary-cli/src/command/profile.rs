@@ -1,0 +1,491 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! Local installation of public connection settings from a trusted card.
+
+use std::ffi::OsString;
+use std::io::{self, BufRead as _, IsTerminal as _, Read, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use granary_client::{
+    ProfileLocation, ProfileMatches, ProfileStore, ProfileStoreError, open_regular_read,
+};
+use granary_core::overlay_discard::hex;
+use granary_net::connection_card::{CARD_RAW_MAX, ConnectionCard, ProfileName, decode};
+use granary_store::crypto::key_id;
+
+use crate::{
+    ProcessCredentials, logging::split_attached_long_option, process_credentials, set_id_refusal,
+    terminal, usage,
+};
+
+#[cfg(test)]
+mod tests;
+
+const IMPORT_HELP_COMMAND: &str = "gran profile import --help";
+const INVALID_OVERRIDE: &str = "GRANARY_PROFILE_DIR must be an absolute path";
+const INVALID_HOME: &str = "the default profile store needs an absolute HOME";
+pub(super) const HELP: &str = "\
+gran profile import [--name <profile>] [--replace] [[--] <source>]\n\
+\n\
+Omit the source to paste a card, give a file path, or use - to read stdin.\n\
+Use one unbroken public card from a trusted source, all lowercase or all uppercase.\n\
+Use a file or redirected stdin if the card exceeds your terminal's line limit.\n\
+Profiles on Linux and macOS are stored in $XDG_CONFIG_HOME/granary/profiles, or $HOME/.config/granary/profiles if XDG_CONFIG_HOME is unset, empty or relative.\n\
+Set GRANARY_PROFILE_DIR to an absolute directory to override the store location.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    Paste,
+    Stdin,
+    File(PathBuf),
+}
+
+#[derive(Debug)]
+struct Args {
+    source: Source,
+    name: Option<ProfileName>,
+    replace: bool,
+}
+
+fn parse(args: &[OsString]) -> Result<Args, &'static str> {
+    let mut source = None;
+    let mut name = None;
+    let mut replace = false;
+    let mut operands_only = false;
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        if !operands_only && arg == "--" {
+            operands_only = true;
+            continue;
+        }
+        if !operands_only && arg.as_encoded_bytes().starts_with(b"-") && arg != "-" {
+            let (option, attached) = split_attached_long_option(arg)
+                .map_or((arg.to_str().unwrap_or_default(), None), |(name, value)| {
+                    (name, Some(value))
+                });
+            match option {
+                "--name" => {
+                    if name.is_some() {
+                        return Err("--name given more than once");
+                    }
+                    let value = attached
+                        .or_else(|| {
+                            args.next_if(|value| !value.as_encoded_bytes().starts_with(b"--"))
+                                .map(OsString::as_os_str)
+                        })
+                        .ok_or("--name needs a value")?;
+                    name = Some(
+                        ProfileName::parse(value.as_encoded_bytes())
+                            .map_err(|_| "invalid value for --name")?,
+                    );
+                }
+                "--replace" => {
+                    if attached.is_some() {
+                        return Err("--replace does not take a value");
+                    }
+                    if replace {
+                        return Err("--replace given more than once");
+                    }
+                    replace = true;
+                }
+                _ => return Err("unknown option"),
+            }
+        } else {
+            if source.is_some() {
+                return Err("expected at most one card source");
+            }
+            source = Some(if arg == "-" {
+                Source::Stdin
+            } else {
+                Source::File(PathBuf::from(arg))
+            });
+        }
+    }
+    Ok(Args {
+        source: source.unwrap_or(Source::Paste),
+        name,
+        replace,
+    })
+}
+
+pub(crate) fn invoke(args: &[OsString]) -> ExitCode {
+    let reason = match args {
+        [command, operands @ ..] if command == "import" => {
+            return match parse(operands) {
+                Ok(args) => import(&args),
+                Err(reason) => usage(
+                    format_args!("gran profile import: {reason}"),
+                    IMPORT_HELP_COMMAND,
+                ),
+            };
+        }
+        [] => "expected a subcommand",
+        _ => "unknown subcommand",
+    };
+    usage(
+        format_args!("gran profile: {reason}"),
+        "gran profile --help",
+    )
+}
+
+/// Resolve the single selected store after the caller has checked set-ID admission.
+pub(crate) fn profile_root() -> Result<ProfileLocation, String> {
+    let env_path = |name| std::env::var_os(name).map(PathBuf::from);
+    if let Some(path) = env_path("GRANARY_PROFILE_DIR") {
+        return if path.is_absolute() {
+            Ok(ProfileLocation::Override(path))
+        } else {
+            Err(INVALID_OVERRIDE.to_owned())
+        };
+    }
+    if let Some(path) = env_path("XDG_CONFIG_HOME").filter(|path| path.is_absolute()) {
+        return Ok(ProfileLocation::XdgConfig(path));
+    }
+    env_path("HOME")
+        .filter(|path| path.is_absolute())
+        .map(ProfileLocation::Home)
+        .ok_or_else(|| INVALID_HOME.to_owned())
+}
+
+fn import(args: &Args) -> ExitCode {
+    let credentials = process_credentials();
+    let stdin = io::stdin();
+    let stdin_terminal = stdin.is_terminal();
+    import_with_credentials(
+        args,
+        &credentials,
+        &mut stdin.lock(),
+        stdin_terminal,
+        &mut report,
+    )
+    .map_or_else(|exit| exit, |()| ExitCode::SUCCESS)
+}
+
+fn import_with_credentials(
+    args: &Args,
+    credentials: &ProcessCredentials,
+    stdin: &mut dyn Read,
+    stdin_terminal: bool,
+    report: &mut dyn FnMut(&str),
+) -> Result<(), ExitCode> {
+    if let Some(reason) = set_id_refusal(credentials) {
+        return Err(runtime_refusal(&reason, report));
+    }
+
+    let decoded = read_source(&args.source, stdin, stdin_terminal, report)
+        .map_err(str::to_owned)
+        .and_then(|raw| decode(&raw).map_err(|error| error.to_string()))
+        .map_err(|reason| {
+            let retry = import_command(false, args.name.as_ref());
+            report(&format!("gran profile import: {reason}; get a valid card through a trusted channel and run '{retry}'."));
+            ExitCode::FAILURE
+        })?;
+    let card = decoded.card();
+    let name = args.name.as_ref().unwrap_or(&card.suggested_profile);
+    let location = profile_root().map_err(|reason| location_refusal(&reason, report))?;
+    let store = ProfileStore::new(location, credentials.euid);
+    let loaded = store.load(name).and_then(|previous| {
+        store
+            .matches(name, &decoded)
+            .map(|matches| (previous, matches))
+    });
+    let (previous, matches) =
+        loaded.map_err(|error| store_refusal(&error, name, args.name.as_ref(), report))?;
+    let changed = previous
+        .as_ref()
+        .filter(|saved| !same_settings(saved.card(), card));
+
+    report(&format!("Profile: {name}"));
+    if let Some(old) = changed {
+        report("Old connection settings:");
+        review_settings(old.card(), report);
+        report("New connection settings:");
+    }
+    review_settings(card, report);
+    if card.pins.len() == 1 {
+        report(
+            "This card supplies one TLS pin. If it changes, obtain a fresh card from a trusted source.",
+        );
+    }
+    review_matches(&matches, card, report);
+
+    if let Some(old) = changed {
+        if old.card().publisher_key != card.publisher_key {
+            report(&format!(
+                "Replacing the publisher key changes which signer this profile trusts for volume {}.",
+                card.volume.as_str()
+            ));
+        }
+        confirm_replacement(args, name, stdin, stdin_terminal, report)?;
+    }
+
+    let status = if previous.is_some() && changed.is_none() {
+        format!("Profile {name} already has these connection settings.")
+    } else {
+        store
+            .save(name, &decoded, previous.as_ref())
+            .map_err(|error| store_refusal(&error, name, args.name.as_ref(), report))?;
+        if previous.is_none() {
+            format!("Imported profile {name}.")
+        } else {
+            format!("Replaced profile {name}.")
+        }
+    };
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{status}")
+        .and_then(|()| stdout.flush())
+        .map_err(|_| runtime_refusal("cannot write import status", report))?;
+    if previous.is_none() {
+        report("Compare these fingerprints with your trusted card source before the first read.");
+    }
+    report(&format!(
+        "To read a file, run 'gran cat {}@{name} PATH' with its path in place of PATH.",
+        card.volume.as_str()
+    ));
+    Ok(())
+}
+
+fn same_settings(old: &ConnectionCard, new: &ConnectionCard) -> bool {
+    old.instance_id == new.instance_id
+        && old.endpoint == new.endpoint
+        && old.pins == new.pins
+        && old.volume == new.volume
+        && old.publisher_key == new.publisher_key
+}
+
+fn review_settings(card: &ConnectionCard, report: &mut dyn FnMut(&str)) {
+    report(&format!("Instance ID: {}", grouped_hex(&card.instance_id)));
+    report(&format!("Endpoint: {}", card.endpoint));
+    report(&format!("Volume: {}", card.volume.as_str()));
+    let pins = card
+        .pins
+        .iter()
+        .map(|pin| grouped_hex(pin))
+        .collect::<Vec<_>>()
+        .join(", ");
+    report(&format!("TLS pin fingerprints: {pins}"));
+    report(&format!(
+        "Publisher key fingerprint: {}",
+        grouped_hex(&key_id(&card.publisher_key))
+    ));
+}
+
+fn grouped_hex(bytes: &[u8]) -> String {
+    bytes.chunks(2).map(hex).collect::<Vec<_>>().join(" ")
+}
+
+fn review_matches(matches: &ProfileMatches, card: &ConnectionCard, report: &mut dyn FnMut(&str)) {
+    let mut warnings: Vec<_> = matches
+        .pin_matches
+        .iter()
+        .map(|(name, pin)| (name, format!("TLS pin fingerprint {}", grouped_hex(pin))))
+        .collect();
+    let publisher = grouped_hex(&key_id(&card.publisher_key));
+    warnings.extend(
+        matches
+            .publisher_matches
+            .iter()
+            .map(|name| (name, format!("Publisher key fingerprint {publisher}"))),
+    );
+    warnings.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, fingerprint) in warnings {
+        report(&format!(
+            "Warning: {fingerprint} is already saved in profile {name}."
+        ));
+    }
+    if !matches.skipped.is_empty() {
+        report(&format!(
+            "Warning: could not compare {} saved profile(s).",
+            matches.skipped.len()
+        ));
+    }
+}
+
+fn confirm_replacement(
+    args: &Args,
+    name: &ProfileName,
+    stdin: &mut dyn Read,
+    stdin_terminal: bool,
+    report: &mut dyn FnMut(&str),
+) -> Result<(), ExitCode> {
+    let retry = import_command(true, args.name.as_ref());
+    if !stdin_terminal && !matches!(args.source, Source::File(_)) {
+        report(&format!(
+            "gran profile import: confirmation needs separate input; save the trusted card to a file and run '{retry} ./card.txt'."
+        ));
+        return Err(ExitCode::FAILURE);
+    }
+    if !args.replace {
+        return Err(replacement_refusal(
+            "saved connection settings differ",
+            &retry,
+            report,
+        ));
+    }
+    report(&format!("Replace profile {name}? Type yes to confirm."));
+    if confirmed(stdin) {
+        Ok(())
+    } else {
+        Err(replacement_refusal(
+            "replacement was not confirmed",
+            &retry,
+            report,
+        ))
+    }
+}
+
+fn confirmed(stdin: &mut dyn Read) -> bool {
+    let mut answer = Vec::new();
+    io::BufReader::new(stdin.take(5))
+        .read_until(b'\n', &mut answer)
+        .is_ok()
+        && matches!(answer.as_slice(), b"yes\n" | b"yes\r\n")
+}
+
+fn read_source(
+    source: &Source,
+    stdin: &mut dyn Read,
+    stdin_terminal: bool,
+    report: &mut dyn FnMut(&str),
+) -> Result<Vec<u8>, &'static str> {
+    if *source == Source::Paste && stdin_terminal {
+        report("Paste one connection card, then press Enter and Ctrl-D.");
+    }
+    let mut file;
+    let reader: &mut dyn Read = match source {
+        Source::File(path) => {
+            file =
+                open_regular_read(path).map_err(|_| "cannot open card source as a regular file")?;
+            &mut file
+        }
+        Source::Paste | Source::Stdin => stdin,
+    };
+    let mut raw = Vec::new();
+    reader
+        .take(CARD_RAW_MAX as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| "cannot read card source")?;
+    Ok(raw)
+}
+
+fn import_command(replace: bool, name: Option<&ProfileName>) -> String {
+    let mut command = String::from("gran profile import");
+    if replace {
+        command.push_str(" --replace");
+    }
+    if let Some(name) = name {
+        command.push_str(" --name ");
+        command.push_str(name.as_str());
+    }
+    command
+}
+
+fn report(line: &str) {
+    if !terminal::stderr_stalled() {
+        terminal::write_line(format_args!("{}", terminal::one_line(line)));
+    }
+}
+
+fn runtime_refusal(reason: &str, report: &mut dyn FnMut(&str)) -> ExitCode {
+    report(&format!(
+        "gran profile import: {reason}; run '{IMPORT_HELP_COMMAND}' for usage."
+    ));
+    ExitCode::FAILURE
+}
+
+fn replacement_refusal(reason: &str, retry: &str, report: &mut dyn FnMut(&str)) -> ExitCode {
+    report(&format!(
+        "gran profile import: {reason}; review the trusted card and run '{retry}' to confirm replacement."
+    ));
+    ExitCode::FAILURE
+}
+
+fn location_refusal(reason: &str, report: &mut dyn FnMut(&str)) -> ExitCode {
+    let remedy = match reason {
+        INVALID_OVERRIDE => {
+            "unset it to use the default store or set it to an absolute private directory, then run"
+        }
+        INVALID_HOME => {
+            "set XDG_CONFIG_HOME or GRANARY_PROFILE_DIR to an absolute private directory and run"
+        }
+        _ => {
+            "check the selected profile directory or set GRANARY_PROFILE_DIR to an absolute private directory, then run"
+        }
+    };
+    report(&format!(
+        "gran profile import: {reason}; {remedy} '{IMPORT_HELP_COMMAND}'."
+    ));
+    ExitCode::FAILURE
+}
+
+fn store_refusal(
+    error: &ProfileStoreError,
+    name: &ProfileName,
+    explicit_name: Option<&ProfileName>,
+    report: &mut dyn FnMut(&str),
+) -> ExitCode {
+    match error {
+        ProfileStoreError::UnsafeLocation { reason, .. } => location_refusal(reason, report),
+        ProfileStoreError::PreRenameIo { source, .. } => {
+            runtime_refusal(&format!("profile store I/O failed ({source})"), report)
+        }
+        ProfileStoreError::UnsafeTarget { path, reason } => {
+            target_refusal(name, path, &format!("is unsafe ({reason})"), report)
+        }
+        ProfileStoreError::InvalidRecord { path, reason } => {
+            target_refusal(name, path, &format!("is invalid ({reason})"), report)
+        }
+        ProfileStoreError::MissingPublisherKey { path } => {
+            target_refusal(name, path, "is missing the publisher key", report)
+        }
+        ProfileStoreError::Conflict { .. } => replacement_refusal(
+            "profile changed before replacement",
+            &import_command(true, explicit_name),
+            report,
+        ),
+        ProfileStoreError::LockBusy => {
+            let retry = import_command(false, explicit_name);
+            report(&format!(
+                "gran profile import: another import of this profile store is in progress; wait for it to finish and run '{retry}'"
+            ));
+            ExitCode::FAILURE
+        }
+        ProfileStoreError::PostRenameSync { .. } => {
+            let retry = import_command(false, explicit_name);
+            report(&format!(
+                "gran profile import: the complete new profile may already be installed; run '{retry}' with the same trusted card to check the saved settings."
+            ));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Target refusals come from a checked store directory. Only offer a shell
+/// command when both operands can be represented verbatim in the line sink.
+fn target_refusal(
+    name: &ProfileName,
+    path: &Path,
+    reason: &str,
+    report: &mut dyn FnMut(&str),
+) -> ExitCode {
+    let message = format!("profile {name} {reason}");
+    let Some(path) = path
+        .to_str()
+        .filter(|text| path.is_absolute() && terminal::one_line(text) == *text)
+    else {
+        return location_refusal(&message, report);
+    };
+    let source = shell_quote(path);
+    let destination = shell_quote(&format!("{path}.unsafe"));
+    let retry = import_command(false, Some(name));
+    report(&format!(
+        "gran profile import: {message}; move it aside with mv -i {source} {destination}, then run '{retry}' with a trusted card."
+    ));
+    ExitCode::FAILURE
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
