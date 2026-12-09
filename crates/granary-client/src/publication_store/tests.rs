@@ -7,6 +7,8 @@
 )]
 
 use super::*;
+#[cfg(target_vendor = "apple")]
+use crate::fsguard::testutil::add_acl;
 use granary_core::{
     authority_answer::{self, Head, PublishAnswer},
     hash::GrainId,
@@ -1783,18 +1785,6 @@ fn trust_symlink_ancestor_refuses_with_fix() {
         err.to_string().contains("name the symlink target directly")
             || err.to_string().contains("component is not a directory"),
         "{err}"
-    );
-}
-
-#[cfg(target_vendor = "apple")]
-fn add_acl(path: &Path, entry: &str) {
-    assert!(
-        std::process::Command::new("chmod")
-            .args(["+a", entry])
-            .arg(path)
-            .status()
-            .unwrap()
-            .success()
     );
 }
 

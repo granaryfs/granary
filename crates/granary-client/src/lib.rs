@@ -130,6 +130,8 @@ pub(crate) mod mount;
 pub(crate) mod netid;
 pub(crate) mod observe;
 pub(crate) mod overlay_discard;
+mod profile_store;
+pub use profile_store::{ProfileLocation, ProfileMatches, ProfileStore, ProfileStoreError};
 pub(crate) mod published;
 pub use overlay_discard::{
     ArchiveReconciliation, DiscardError, OverlayRefusal, ReconcileRow, discard_overlay,

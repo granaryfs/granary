@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The FIFO fixtures, shared. `cache.rs` and `verify.rs` harden their
+//! Shared filesystem fixtures. `cache.rs` and `verify.rs` harden their
 //! own opens and need the SAME bounded-join discipline to test them;
 //! three private copies of a deadline helper is how three copies
 //! drift, and a drifted one here would silently stop catching the
@@ -62,4 +62,26 @@ pub(crate) fn mkfifo(path: &Path) {
         .status()
         .unwrap_or_else(|e| panic!("mkfifo: {e}"));
     assert!(status.success(), "mkfifo {} failed", path.display());
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn add_acl(path: &Path, entry: &str) {
+    change_acl(path, "+a", entry);
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn remove_acl(path: &Path, entry: &str) {
+    change_acl(path, "-a", entry);
+}
+
+#[cfg(target_vendor = "apple")]
+fn change_acl(path: &Path, flag: &str, entry: &str) {
+    assert!(
+        std::process::Command::new("chmod")
+            .args([flag, entry])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
 }
