@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2252
+// @file-disposition-lines: 2401
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink whose writes never block on the destination, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the granary CLI. `gran thresh <file>` prints the grain
@@ -33,7 +33,7 @@
 // passes those lints; `scripts/check-fsguard-sites.sh`
 // refuses it through its source scanner.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -42,8 +42,8 @@ use std::process::ExitCode;
 use granary_client::{
     AmbientNetwork, Cache, CacheOrigin, ClientTotals, HeadContext, HttpStore, PublishSummary,
     ResolveError, ResolveOutcome, ResolveTarget, RootVerifier, Store, WireByteHandle, harvest,
-    open_regular_read, resolve_at_verified, resolve_head_verified, wire_snapshot_trio_is_valid,
-    write_client_snapshot,
+    open_regular_read, resolve_at_verified, resolve_head_verified, resolve_head_verified_live,
+    wire_snapshot_trio_is_valid, write_client_snapshot,
 };
 use granary_core::binstore::BinStore;
 use granary_core::clock::Clock;
@@ -56,6 +56,7 @@ use granary_core::rootstore::RootStore;
 use granary_core::secure_random::{EntropyUnavailable, SecureRandom};
 use granary_core::thresh::{self, OwnedGrain};
 use granary_net::config::{ENV_TLS_PINS, SIGNING_KEY_LEN, parse_pin_set, parse_signing_key};
+use granary_net::connection_card::ProfileName;
 use granary_net::pin::SpkiPin;
 
 // Private-key custody, a separate subject in its own child. The crate root
@@ -362,10 +363,7 @@ fn main() -> ExitCode {
             Ok(args) => recover::invoke(&args, log_settings.paths),
             Err(error) => usage(format_args!("gran recover: {error}"), "gran recover --help"),
         },
-        Some("cat") => match parse_cat(rest) {
-            Ok(args) => cmd_cat(&args),
-            Err(e) => usage(format_args!("gran cat: {e}"), "gran cat --help"),
-        },
+        Some("cat") => cmd_cat(rest),
         Some("verify") => match parse_verify(rest) {
             Ok(root) => cmd_verify(&root),
             Err(e) => usage(format_args!("gran verify: {e}"), "gran verify --help"),
@@ -1410,7 +1408,8 @@ fn split_cat_path(path: &[u8]) -> Result<Vec<Name>, String> {
 
 /// `gran cat <volume> <path> --endpoint <url> --pin sha256/...
 /// [--root-key ed25519:...]`. Positionals lead (the volume, then the
-/// path inside it), then the transport, then the OPTIONAL reader anchor.
+/// path inside it). A saved-profile selector supplies both trust anchors;
+/// a bare volume uses the explicit transport and optional reader anchor.
 ///
 /// Unknown flags are refused rather than ignored, on `parse_publish`'s
 /// reasoning: a mistyped `--root-keys` must not read a volume with no
@@ -1423,13 +1422,7 @@ struct CatArgs {
     /// non-UTF-8 name unreachable. Split by [`split_cat_path`], which
     /// runs before any I/O.
     path: OsString,
-    endpoint: String,
-    /// The TLS pin set. REQUIRED: cat has no second route to fall
-    /// back to, so there is nothing for a missing value to select.
-    tls_pins: Vec<SpkiPin>,
-    /// The root-signing public key trusted by the reader. `None` is the INTEGRITY-ONLY mode —
-    /// see [`reader_verifier`] for what each mode delivers.
-    root_key: Option<[u8; SIGNING_KEY_LEN]>,
+    trust: CatTrust,
     /// `--seq N`: resolve at exactly this seq instead of at the head.
     ///
     /// An explicitly selected seq permits reading below a poisoned head: an
@@ -1460,6 +1453,70 @@ struct CatArgs {
     cache_dir: Option<PathBuf>,
     /// The wire-byte snapshot trio, or `None` in ordinary use.
     wire: Option<WireSnapshotArgs>,
+}
+
+#[derive(Debug)]
+enum CatTrust {
+    Explicit(CatConnection),
+    Profile(ProfileName),
+}
+
+#[derive(Debug)]
+struct CatConnection {
+    endpoint: String,
+    /// The TLS pin set. REQUIRED: cat has no second route to fall
+    /// back to, so there is nothing for a missing value to select.
+    tls_pins: Vec<SpkiPin>,
+    /// The root-signing public key trusted by the reader. `None` is the INTEGRITY-ONLY mode —
+    /// see [`reader_verifier`] for what each mode delivers.
+    root_key: Option<[u8; SIGNING_KEY_LEN]>,
+}
+
+enum CatArgument<'a> {
+    Positional(&'a OsString),
+    Option(&'a str, Option<&'a OsStr>),
+}
+
+/// Walk the existing split/attached flag grammar before interpreting values.
+fn cat_arguments(args: &[OsString]) -> impl Iterator<Item = Result<CatArgument<'_>, String>> {
+    let mut it = args.iter();
+    std::iter::from_fn(move || {
+        let arg = it.next()?;
+        let attached = logging::split_attached_long_option(arg);
+        let text = arg.to_str().unwrap_or_default();
+        let option = match attached {
+            Some((name, value)) if command::cat_accepts_attached_value(name) => {
+                CatArgument::Option(name, Some(value))
+            }
+            Some((name, _)) => return Some(Err(format!("unknown flag {name}"))),
+            // Refuse malformed attached names without echoing their value.
+            None if arg.as_bytes().starts_with(b"--=")
+                || (text.starts_with("--") && text.contains('=')) =>
+            {
+                let name = text.split('=').next().filter(|name| !name.is_empty());
+                return Some(Err(format!("unknown flag {}", name.unwrap_or("--"))));
+            }
+            None if text.starts_with("--") => {
+                CatArgument::Option(text, it.next().map(OsString::as_os_str))
+            }
+            None => CatArgument::Positional(arg),
+        };
+        Some(Ok(option))
+    })
+}
+
+fn cat_profile_selector(arg: &OsStr) -> Result<(VolumeName, ProfileName), String> {
+    let selector = arg
+        .to_str()
+        .ok_or("volume and profile selector is not valid UTF-8")?;
+    let (volume, profile) = selector
+        .split_once('@')
+        .ok_or("expected <volume>@<profile>")?;
+    let volume = VolumeName::from_bytes(volume.as_bytes())
+        .map_err(|error| format!("invalid volume in profile selector: {error}"))?;
+    let profile = ProfileName::parse(profile.as_bytes())
+        .map_err(|_| "expected one @ and a valid profile name in <volume>@<profile>")?;
+    Ok((volume, profile))
 }
 
 /// Parse `gran cat`'s operands.
@@ -1497,6 +1554,16 @@ struct CatArgs {
 /// set: the `keyid:` case is the load-bearing one, since a locator is
 /// not a key and a reader configured with one can check nothing.
 fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
+    // Find the first operand under the same option grammar, even when
+    // a trust flag comes before it. Profile conflicts precede value parsing.
+    let profile = cat_arguments(args)
+        .find_map(|argument| match argument {
+            Ok(CatArgument::Positional(arg)) => Some(arg),
+            _ => None,
+        })
+        .filter(|arg| arg.as_bytes().contains(&b'@'))
+        .map(|arg| cat_profile_selector(arg))
+        .transpose()?;
     let mut positional: Vec<&OsString> = Vec::new();
     let mut endpoint: Option<String> = None;
     let mut pins: Vec<SpkiPin> = Vec::new();
@@ -1506,63 +1573,52 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
     let mut wire_snapshot: Option<PathBuf> = None;
     let mut wire_run_id: Option<String> = None;
     let mut wire_role: Option<String> = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        // `--name=value`, split on bytes, so a native value that is not
-        // UTF-8 is still that option's value; an unknown name is refused
-        // under its name alone, without its value.
-        let attached = logging::split_attached_long_option(arg);
-        let text = arg.to_str().unwrap_or_default();
-        if attached.is_some() || text.starts_with("--") || arg.as_bytes().starts_with(b"--=") {
-            let (text, attached) = match attached {
-                Some((name, value)) if command::cat_accepts_attached_value(name) => {
-                    (name, Some(value))
+    for argument in cat_arguments(args) {
+        match argument? {
+            CatArgument::Positional(arg) => positional.push(arg),
+            CatArgument::Option(text, value) => {
+                if let Some((volume, name)) = &profile
+                    && command::cat_trust_flag(text)
+                {
+                    return Err(format!(
+                        "{}@{name} supplies the endpoint, TLS pins and publisher key and conflicts with {text}; \
+                         remove the trust flags to use the profile, or use {} with --endpoint, --pin and --root-key",
+                        volume.as_str(),
+                        volume.as_str()
+                    ));
                 }
-                Some((name, _)) => return Err(format!("unknown flag {name}")),
-                // `--=value`, in any bytes: no name to split on; refused
-                // without its value.
-                None if arg.as_bytes().starts_with(b"--=") || text.contains('=') => {
-                    let name = text.split('=').next().filter(|name| !name.is_empty());
-                    let name = name.unwrap_or("--");
-                    return Err(format!("unknown flag {name}"));
+                let value = value.ok_or_else(|| format!("{text} needs a value"))?;
+                let as_string = || {
+                    value
+                        .to_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("{text}: value is not valid UTF-8"))
+                };
+                match text {
+                    "--endpoint" => endpoint = Some(as_string()?),
+                    "--pin" => pins.extend(pins_from(
+                        "--pin",
+                        &as_string()?,
+                        NoPinsRemedy::ReadHasNoSecondRoute,
+                    )?),
+                    "--root-key" => {
+                        root_key = Some(
+                            parse_signing_key(&as_string()?)
+                                .map_err(|e| format!("--root-key: {e}"))?,
+                        );
+                    }
+                    "--seq" => seq = Some(parse_cat_seq(&as_string()?)?),
+                    // LAST-WINS, like `--endpoint`/`--root-key`: one cache
+                    // dir, so a repeat is a correction.
+                    "--cache-dir" => cache_dir = Some(PathBuf::from(value)),
+                    // The wire-byte snapshot trio's flags — see
+                    // `wire_snapshot_args` for the all-or-nothing check.
+                    "--wire-snapshot" => wire_snapshot = Some(PathBuf::from(value)),
+                    "--wire-run-id" => wire_run_id = Some(as_string()?),
+                    "--wire-role" => wire_role = Some(as_string()?),
+                    other => return Err(format!("unknown flag {other}")),
                 }
-                None => (text, None),
-            };
-            let value = attached
-                .or_else(|| it.next().map(OsString::as_os_str))
-                .ok_or_else(|| format!("{text} needs a value"))?
-                .to_os_string();
-            let as_string = || {
-                value
-                    .to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("{text}: value is not valid UTF-8"))
-            };
-            match text {
-                "--endpoint" => endpoint = Some(as_string()?),
-                "--pin" => pins.extend(pins_from(
-                    "--pin",
-                    &as_string()?,
-                    NoPinsRemedy::ReadHasNoSecondRoute,
-                )?),
-                "--root-key" => {
-                    root_key = Some(
-                        parse_signing_key(&as_string()?).map_err(|e| format!("--root-key: {e}"))?,
-                    );
-                }
-                "--seq" => seq = Some(parse_cat_seq(&as_string()?)?),
-                // LAST-WINS, like `--endpoint`/`--root-key`: one cache
-                // dir, so a repeat is a correction.
-                "--cache-dir" => cache_dir = Some(PathBuf::from(value)),
-                // The wire-byte snapshot trio's flags — see
-                // `wire_snapshot_args` for the all-or-nothing check.
-                "--wire-snapshot" => wire_snapshot = Some(PathBuf::from(value)),
-                "--wire-run-id" => wire_run_id = Some(as_string()?),
-                "--wire-role" => wire_role = Some(as_string()?),
-                other => return Err(format!("unknown flag {other}")),
             }
-        } else {
-            positional.push(arg);
         }
     }
     let wire = wire_snapshot_args(wire_snapshot, wire_run_id, wire_role)?;
@@ -1572,32 +1628,50 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
             positional.len()
         ));
     };
-    let volume = volume
-        .to_str()
-        .ok_or_else(|| "volume name is not valid UTF-8".to_owned())?;
-    if pins.is_empty() {
-        // `GRANARY_TLS_PINS` is NAMED, and named as ignored: an
-        // operator who has it exported for their publishes has every
-        // reason to read "is required" as "is missing" and go looking
-        // for why their configured value did not take. Saying nothing
-        // about it leaves them debugging the variable instead of typing
-        // the flag.
-        return Err(format!(
-            "--pin sha256/... is required: cat reads through a granary server over pinned \
-             TLS, and there is no unpinned route. {ENV_TLS_PINS} is NOT read on this path \
-             — an exported value does not supply this, deliberately (see `parse_cat`)"
-        ));
-    }
+    let (volume, trust) = if let Some((volume, name)) = profile {
+        (volume, CatTrust::Profile(name))
+    } else {
+        let (volume, connection) = explicit_cat_connection(volume, endpoint, pins, root_key)?;
+        (volume, CatTrust::Explicit(connection))
+    };
     Ok(CatArgs {
-        volume: VolumeName::new(volume.to_owned()).map_err(|e| e.to_string())?,
+        volume,
         path: (*path).clone(),
-        endpoint: endpoint.ok_or_else(|| "--endpoint is required".to_owned())?,
-        tls_pins: pins,
-        root_key,
+        trust,
         seq,
         cache_dir,
         wire,
     })
+}
+
+fn explicit_cat_connection(
+    volume: &OsStr,
+    endpoint: Option<String>,
+    pins: Vec<SpkiPin>,
+    root_key: Option<[u8; SIGNING_KEY_LEN]>,
+) -> Result<(VolumeName, CatConnection), String> {
+    const PROFILE_HINT: &str =
+        "; select a saved profile as <volume>@<profile> or supply --endpoint and --pin";
+    let volume = volume
+        .to_str()
+        .ok_or_else(|| "volume name is not valid UTF-8".to_owned())?;
+    if pins.is_empty() {
+        return Err(format!(
+            "--pin sha256/... is required: cat reads through a granary server over pinned \
+             TLS, and there is no unpinned route. {ENV_TLS_PINS} is NOT read on this path \
+             — an exported value does not supply this, deliberately (see `parse_cat`){PROFILE_HINT}"
+        ));
+    }
+    let volume = VolumeName::new(volume.to_owned()).map_err(|e| e.to_string())?;
+    let endpoint = endpoint.ok_or_else(|| format!("--endpoint is required{PROFILE_HINT}"))?;
+    Ok((
+        volume,
+        CatConnection {
+            endpoint,
+            tls_pins: pins,
+            root_key,
+        },
+    ))
 }
 
 /// Parse `--seq`'s value: a plain decimal seq inside the usable range
@@ -1776,6 +1850,11 @@ fn cmd_mount_gran_with_support(
     }
 }
 
+enum CatRevision {
+    Head { live: bool },
+    Seq(u64),
+}
+
 /// Resolve the tree `gran cat` is about to walk, at the entry point
 /// `--seq` selects — the head when it is absent, exactly that seq when
 /// it is present.
@@ -1795,7 +1874,7 @@ fn cmd_mount_gran_with_support(
 async fn cat_resolve<R: RootStore + BinStore>(
     remote: &R,
     volume: &str,
-    seq: Option<u64>,
+    revision: CatRevision,
     verifier: &RootVerifier,
     cache: Option<&mut Cache>,
     path: &[Name],
@@ -1815,20 +1894,27 @@ async fn cat_resolve<R: RootStore + BinStore>(
         out.write_all(bytes).map_err(|e| e.to_string())
     };
     let target = ResolveTarget::Path(path);
-    match seq {
-        None => {
+    match revision {
+        CatRevision::Head { live } => {
             // Constructed HERE, at the edge — never inside library code:
             // `WallClock` and
             // `ProcessRng` are this binary's own ambient doors for time
             // and jitter; `publish` reads the same `WallClock` for its
             // timestamp (its identity comes from `OsSecureRandom`).
             let head_ctx = HeadContext::new(Box::new(WallClock), Box::new(ProcessRng::new()));
-            resolve_head_verified(
-                remote, volume, verifier, &head_ctx, cache, target, &mut sink,
-            )
-            .await
+            if live {
+                resolve_head_verified_live(
+                    remote, volume, verifier, &head_ctx, cache, target, &mut sink,
+                )
+                .await
+            } else {
+                resolve_head_verified(
+                    remote, volume, verifier, &head_ctx, cache, target, &mut sink,
+                )
+                .await
+            }
         }
-        Some(at) => {
+        CatRevision::Seq(at) => {
             resolve_at_verified(remote, volume, at, verifier, cache, target, &mut sink).await
         }
     }
@@ -1903,9 +1989,13 @@ fn cat_resolve_message(seq: Option<u64>, err: &ResolveError) -> String {
 /// server, so a refused invocation
 /// leaves no footprint, which is the observable its tests assert on rather
 /// than an exit code every other failure also produces.
-fn cmd_cat(args: &CatArgs) -> ExitCode {
+fn cmd_cat(rest: &[OsString]) -> ExitCode {
+    let args = match parse_cat(rest) {
+        Ok(args) => args,
+        Err(error) => return usage(format_args!("gran cat: {error}"), "gran cat --help"),
+    };
     let credentials = process_credentials();
-    cmd_cat_with_credentials(args, &credentials, &mut terminal::write_line)
+    cmd_cat_with_credentials(&args, &credentials, &mut terminal::write_line)
 }
 
 fn cmd_cat_with_credentials(
@@ -1913,25 +2003,41 @@ fn cmd_cat_with_credentials(
     credentials: &ProcessCredentials,
     report: &mut dyn FnMut(std::fmt::Arguments<'_>),
 ) -> ExitCode {
+    let using_profile = matches!(&args.trust, CatTrust::Profile(_));
     if let Some(e) = set_id_refusal(credentials) {
-        report(format_args!("gran cat: {e}"));
-        return ExitCode::FAILURE;
+        return cat_failure(using_profile, &e, report);
     }
     let path = match split_cat_path(args.path.as_bytes()) {
         Ok(p) => p,
-        Err(e) => {
-            report(format_args!("gran cat: {e}"));
-            return ExitCode::FAILURE;
+        Err(e) => return cat_failure(using_profile, &e, report),
+    };
+    let selected;
+    let (connection, profile) = match &args.trust {
+        CatTrust::Explicit(connection) => (connection, None),
+        CatTrust::Profile(name) => {
+            let saved = match command::profile::load_for_cat(
+                args.volume.as_str(),
+                name,
+                credentials.euid,
+            ) {
+                Ok(saved) => saved,
+                Err(message) => return cat_profile_failure(&message, report),
+            };
+            let card = saved.card();
+            let alias = (name != &card.suggested_profile).then_some(name);
+            selected = CatConnection {
+                endpoint: card.endpoint.clone(),
+                tls_pins: card.pins.clone(),
+                root_key: Some(card.publisher_key),
+            };
+            (&selected, Some((name, alias)))
         }
     };
     // Before the store, so a refused `--root-key` costs no connection
     // and the mode warning reaches the operator ahead of the bytes.
-    let verifier = match reader_verifier(args.root_key, report) {
+    let verifier = match reader_verifier(connection.root_key, report) {
         Ok(v) => v,
-        Err(e) => {
-            report(format_args!("gran cat: {e}"));
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return cat_failure(using_profile, &e, report),
     };
     // `Cache::open` runs BEFORE the transport — with
     // existing local refusals (`split_cat_path`, `reader_verifier`) and
@@ -1946,35 +2052,34 @@ fn cmd_cat_with_credentials(
         // `root_key_id` is `None` in integrity-only mode
         // (keyless) and `Some(digest)` when `--root-key` was given — the
         // SAME asymmetry `reader_verifier` just applied to `verifier`.
-        let origin = cache_origin(&args.endpoint, &args.tls_pins, args.root_key.as_ref());
+        let origin = cache_origin(
+            &connection.endpoint,
+            &connection.tls_pins,
+            connection.root_key.as_ref(),
+        );
         match Cache::open(dir, DEFAULT_CACHE_QUOTA_BYTES, &origin) {
             Ok(c) => cache_guard.0 = Some(c),
-            Err(e) => {
-                report(format_args!("gran cat: {e}"));
-                return ExitCode::FAILURE;
-            }
+            Err(e) => return cat_failure(using_profile, &e, report),
         }
     }
     // The HTTP constructor, and the root key does NOT flow through
     // it: the transport's trust (which SERVER) and the volume's trust
     // (which WRITER) require two separately configured trust anchors, and
     // merging them would let one configuration satisfy the other.
-    let store = match HttpStore::new(&args.endpoint, args.tls_pins.clone(), &AmbientNetwork) {
+    let store = match HttpStore::new(
+        &connection.endpoint,
+        connection.tls_pins.clone(),
+        &AmbientNetwork,
+    ) {
         Ok(s) => s,
-        Err(e) => {
-            report(format_args!("gran cat: {e}"));
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return cat_failure(using_profile, &e, report),
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(r) => r,
-        Err(e) => {
-            report(format_args!("gran cat: runtime: {e}"));
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return cat_failure(using_profile, &format_args!("runtime: {e}"), report),
     };
     // THE READ IS BOUNDED PER SEAM CALL, NOT AS A WHOLE FLOW,
     // replacing the original whole-read bound, for `cmd_publish`'s
@@ -2025,30 +2130,74 @@ fn cmd_cat_with_credentials(
     let resolve_result = runtime.block_on(cat_resolve(
         &store,
         args.volume.as_str(),
-        args.seq,
+        args.seq.map_or(
+            CatRevision::Head {
+                live: using_profile,
+            },
+            CatRevision::Seq,
+        ),
         &verifier,
         cache_guard.0.as_mut(),
         &path,
         &mut out,
     ));
     if let Err(e) = resolve_result {
-        let message = cat_resolve_message(args.seq, &e);
-        report(format_args!("gran cat: {message}"));
-        return ExitCode::FAILURE;
+        if let Some((name, alias)) = profile
+            && let Some(message) = cat_profile_trust_refusal(&e, &store, name, alias)
+        {
+            return cat_profile_failure(&message, report);
+        }
+        return cat_failure(using_profile, &cat_resolve_message(args.seq, &e), report);
     }
     if let Err(e) = out.flush() {
-        report(format_args!("gran cat: stdout: {e}"));
-        return ExitCode::FAILURE;
+        return cat_failure(using_profile, &format_args!("stdout: {e}"), report);
     }
     // Written before the verb returns `ExitCode::SUCCESS`, per
     // the wire-byte snapshot rule for `gran cat`/`gran publish`.
     write_wire_snapshot_if_requested(
         args.wire.as_ref(),
         &store.wire_bytes(),
-        Some(&args.endpoint),
+        Some(&connection.endpoint),
         args.seq,
     );
     ExitCode::SUCCESS
+}
+
+fn cat_profile_failure(message: &str, report: &mut dyn FnMut(std::fmt::Arguments<'_>)) -> ExitCode {
+    report(format_args!("{}", terminal::one_line(message)));
+    ExitCode::FAILURE
+}
+
+fn cat_failure(
+    using_profile: bool,
+    reason: &dyn std::fmt::Display,
+    report: &mut dyn FnMut(std::fmt::Arguments<'_>),
+) -> ExitCode {
+    if using_profile {
+        let message = command::profile::runtime_message("cat", &reason.to_string());
+        return cat_profile_failure(&message, report);
+    }
+    report(format_args!("gran cat: {reason}"));
+    ExitCode::FAILURE
+}
+
+fn cat_profile_trust_refusal(
+    error: &ResolveError,
+    store: &HttpStore,
+    name: &ProfileName,
+    alias: Option<&ProfileName>,
+) -> Option<String> {
+    let reason = match error {
+        ResolveError::Remote(_) if store.saw_pin_rejection() => "TLS pin mismatch".to_owned(),
+        ResolveError::UnknownSigner { .. } | ResolveError::BadSignature { .. } => {
+            format!("publisher signature refused ({error})")
+        }
+        _ => return None,
+    };
+    let retry = command::profile::import_command(true, alias);
+    Some(format!(
+        "gran cat: profile {name} {reason}; obtain a fresh card through a trusted channel and run '{retry}'."
+    ))
 }
 
 /// Build the reader's root verifier from the optional `--root-key`, and

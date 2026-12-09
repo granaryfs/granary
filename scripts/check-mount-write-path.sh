@@ -117,6 +117,7 @@ TESTS = {
     "terminal/tests.rs", "publication/tests.rs", "publication_report/tests.rs", "recover/tests.rs",
     "overlay_discard/tests.rs", "overlay_discard/reconcile/tests.rs",
     "logging/tests.rs", "sink/tests/fixtures.rs", "tests/observability_scan.rs",
+    "command/tests.rs",
     "command/explore/tests.rs", "command/explore/details/tests.rs", "command/explore/status/tests.rs",
     "command/explore/tty/tests.rs",
     "command/explore/picker/tests.rs", "command/explore/picker/presentation/tests.rs",
@@ -448,7 +449,7 @@ def scan():
         need(bool(find_all(t, values("#![cfg(test)]"))), f"test boundary changed: {name}")
     for name, source in sources.items():
         t = source.t
-        if name not in {"command.rs", "command/completion.rs"}:
+        if name != "command/completion.rs":
             unique(t, "#[cfg(test)] mod tests;", f"{name} out-of-line tests")
         # This is a closed physical source inventory, not a macro expander.
         need(not find_all(t, values("#[path")), f"remapped source boundary: {name}")
@@ -539,7 +540,7 @@ def scan():
         "harvest": 'Some("harvest") => match rest {',
         "publish": 'Some("publish") => {',
         "recover": 'Some("recover") => match recover::parse(rest, &|name| std::env::var(name).ok()) {',
-        "cat": 'Some("cat") => match parse_cat(rest) {',
+        "cat": 'Some("cat") => cmd_cat(rest)',
         "verify": 'Some("verify") => match parse_verify(rest) {',
         "mount": 'Some("mount") => match parse_mount(rest) {',
         "umount": 'Some("umount") => match parse_umount(rest) {',

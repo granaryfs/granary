@@ -44,6 +44,33 @@ fn command_completion_and_help_reuse_the_catalog() {
 }
 
 #[test]
+fn explore_profile_help_matches_command_help_with_the_store_footer() {
+    let wide = Size {
+        cols: 180,
+        rows: 60,
+    };
+    for name in ["cat", "profile import"] {
+        let path: Vec<_> = name
+            .split_whitespace()
+            .map(std::ffi::OsString::from)
+            .collect();
+        let expected = crate::command::help_for(&path).unwrap();
+        let mut palette = Palette::new();
+        type_text(&mut palette, name);
+        assert!(
+            palette
+                .frame(wide, Appearance::Plain)
+                .contains("Set GRANARY_PROFILE_DIR to an absolute directory"),
+            "missing store footer in details for {name}"
+        );
+        assert!(!palette.handle(Key::Enter));
+        let body = &palette.help.as_ref().unwrap().body;
+        assert_eq!(body.as_ref(), expected);
+        assert!(body.ends_with(crate::command::STORE_HELP));
+    }
+}
+
+#[test]
 fn explore_help_usage_forms_start_at_column_zero_in_the_palette() {
     let mut palette = Palette::new();
     type_text(&mut palette, "explore");

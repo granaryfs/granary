@@ -6,13 +6,17 @@ use std::{
     process::ExitCode,
 };
 
-use super::{COMMANDS, Command, REFUSES_LOGGING, find_command, write_information};
+use super::{
+    COMMANDS, Command, REFUSES_LOGGING, cat_trust_flag, find_command, profile, write_information,
+};
 use crate::{logging::split_attached_long_option, terminal};
 
 #[derive(Clone, Copy)]
 pub(super) enum Value {
     Switch,
     Word,
+    /// A word that supplies explicit trust and conflicts with a saved profile.
+    TrustWord,
     Path,
     Choices(&'static [&'static str]),
 }
@@ -22,7 +26,7 @@ impl Value {
         match self {
             Self::Path => &[":files"],
             Self::Choices(choices) => choices,
-            Self::Switch | Self::Word => &[],
+            Self::Switch | Self::Word | Self::TrustWord => &[],
         }
     }
 }
@@ -72,13 +76,20 @@ fn candidates(prefix: &OsString, previous: &[OsString]) -> Vec<String> {
     let Some(walk) = Walk::over(previous) else {
         return Vec::new();
     };
-    if !walk.operands_only
+    if walk.mode != ArgumentMode::OperandsOnly
         && walk.value.is_none()
         && let Some(candidates) = attached_value_candidates(&walk.scope, prefix)
     {
         return candidates;
     }
     walk.offered(prefix)
+}
+
+#[derive(PartialEq, Eq)]
+enum ArgumentMode {
+    Options,
+    OperandsOnly,
+    ProfileCat,
 }
 
 /// Where the words before the cursor leave the command line.
@@ -92,8 +103,7 @@ struct Walk {
     started: bool,
     /// Offline commands that refuse logging options are hidden after one.
     logging: bool,
-    /// After the operand marker every word is an operand.
-    operands_only: bool,
+    mode: ArgumentMode,
 }
 
 impl Walk {
@@ -106,7 +116,7 @@ impl Walk {
             value: None,
             started: false,
             logging: false,
-            operands_only: false,
+            mode: ArgumentMode::Options,
         };
         for word in previous {
             // A global option is never a separate value: `gran` reads it as
@@ -115,6 +125,11 @@ impl Walk {
             if walk.value.take().is_some()
                 && !(matches!(walk.scope, Scope::Root) && crate::logging::is_global_option(word))
             {
+                if matches!(walk.scope, Scope::Command(command) if command.name == "import")
+                    && !profile::is_name_value(word)
+                {
+                    return None;
+                }
                 continue;
             }
             walk.step(word)?;
@@ -123,7 +138,7 @@ impl Walk {
     }
 
     fn step(&mut self, word: &OsString) -> Option<()> {
-        if self.operands_only {
+        if self.mode == ArgumentMode::OperandsOnly {
             self.positional += 1;
             return Some(());
         }
@@ -134,7 +149,7 @@ impl Walk {
             && OPERAND_MARKER_COMMANDS.contains(&command.name)
             && (self.positional == 0 || matches!(command.name, "verify" | "import"))
         {
-            self.operands_only = true;
+            self.mode = ArgumentMode::OperandsOnly;
             self.started = true;
             return Some(());
         }
@@ -172,6 +187,12 @@ impl Walk {
         } else if word.as_encoded_bytes().starts_with(b"--") {
             return None;
         } else {
+            if self.positional == 0
+                && matches!(self.scope, Scope::Command(command) if command.name == "cat")
+                && crate::cat_profile_selector(word).is_ok()
+            {
+                self.mode = ArgumentMode::ProfileCat;
+            }
             self.positional += 1;
         }
         self.started = true;
@@ -189,7 +210,7 @@ impl Walk {
             if !(matches!(kind, Value::Path) && prefix.starts_with('-')) {
                 results.extend(kind.suggestions());
             }
-        } else if self.operands_only
+        } else if self.mode == ArgumentMode::OperandsOnly
             && matches!(scope, Scope::Command(command) if command.name == "import")
         {
             if self.positional == 0 {
@@ -199,7 +220,13 @@ impl Walk {
             if matches!(scope, Scope::Command(command) if command.name == "import") {
                 results.extend(["--name=", "--"]);
             }
-            results.extend(scope.options().iter().map(|(name, _)| *name));
+            results.extend(
+                scope
+                    .options()
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .filter(|name| self.mode != ArgumentMode::ProfileCat || !cat_trust_flag(name)),
+            );
             if matches!(scope, Scope::Root) || (!self.started && matches!(scope, Scope::Command(_)))
             {
                 results.extend(["--help", "-h"]);
@@ -216,7 +243,7 @@ impl Walk {
                         .filter(|name| !(root && self.logging && REFUSES_LOGGING.contains(name))),
                 );
             } else if let Scope::Command(command) = scope
-                && (self.operands_only || !prefix.starts_with('-'))
+                && (self.mode == ArgumentMode::OperandsOnly || !prefix.starts_with('-'))
                 && let Some(kind) = command.positionals.get(self.positional)
             {
                 results.extend(kind.suggestions());

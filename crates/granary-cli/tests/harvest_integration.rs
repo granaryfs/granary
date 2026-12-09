@@ -27,6 +27,10 @@ use granary_core::encoding;
 use granary_core::hash::GrainId;
 use granary_core::manifest::{DirEntry, EntryKind, decode_dir_leaf, validate_dir_tree};
 
+#[expect(
+    dead_code,
+    reason = "the harvest suite only uses gran_command from shared test support"
+)]
 mod support;
 use support::gran_command;
 

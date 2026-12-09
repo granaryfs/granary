@@ -1630,10 +1630,10 @@ fn the_cat_help_claims_no_more_than_either_mode_delivers() {
         CAT_HELP.contains("newest"),
         "and neither mode may leave freshness unspoken: {CAT_HELP}"
     );
-    // The const is what an operator actually sees.
-    assert!(
-        command::help_for(&[osstr("cat")]).as_deref() == Some(CAT_HELP),
-        "the catalog must serve the tested cat help"
+    assert_eq!(
+        command::help_for(&[osstr("cat")]),
+        Some(format!("{CAT_HELP}\n\n{}", command::STORE_HELP)),
+        "the catalog must serve the tested cat help and the shared store guidance"
     );
 }
 
@@ -1688,6 +1688,105 @@ fn cat_argv(extra: &[&str]) -> Vec<OsString> {
     v.extend([osstr("--endpoint"), osstr("https://example.test")]);
     v.extend(extra.iter().map(|s| osstr(s)));
     v
+}
+
+#[test]
+fn profile_cat_parses_selector_and_refuses_trust_flags() {
+    let mut argv = [
+        "example@demo",
+        "unused",
+        "--seq=7",
+        "--cache-dir",
+        "/tmp/cache",
+        "--wire-snapshot=/tmp/snap.json",
+        "--wire-run-id",
+        "run-1",
+        "--wire-role=client-1",
+    ]
+    .map(osstr);
+    let native_path = OsString::from_vec(b"dir/file@\xff".to_vec());
+    argv[1] = native_path.clone();
+    let parsed = parse_cat(&argv).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(parsed.volume.as_str(), "example");
+    assert_eq!(parsed.path, native_path);
+    assert_eq!(parsed.seq, Some(7));
+    assert_eq!(parsed.cache_dir.as_deref(), Some(Path::new("/tmp/cache")));
+    let wire = parsed.wire.unwrap_or_else(|| panic!("expected wire flags"));
+    assert_eq!(wire.path, Path::new("/tmp/snap.json"));
+    assert_eq!(wire.run_id, "run-1");
+    assert_eq!(wire.role, "client-1");
+
+    for selector in [
+        "@demo",
+        "example@",
+        "example@@demo",
+        "Example@demo",
+        "example@Demo",
+    ] {
+        assert!(
+            parse_cat(&[osstr(selector), osstr("hello")]).is_err(),
+            "{selector}"
+        );
+    }
+    for flag in ["--endpoint", "--pin", "--root-key"] {
+        let reason = format!(
+            "example@demo supplies the endpoint, TLS pins and publisher key and conflicts with {flag}; remove the trust flags to use the profile, or use example with --endpoint, --pin and --root-key"
+        );
+        for args in [
+            vec![
+                osstr("example@demo"),
+                osstr("hello"),
+                osstr(flag),
+                osstr("bad"),
+            ],
+            vec![
+                osstr(&format!("{flag}=bad")),
+                osstr("example@demo"),
+                osstr("hello"),
+            ],
+            vec![osstr("example@demo"), osstr("hello"), osstr(flag)],
+        ] {
+            assert_eq!(
+                parse_cat(&args).expect_err("trust flag must conflict"),
+                reason
+            );
+        }
+    }
+    let hint = "; select a saved profile as <volume>@<profile> or supply --endpoint and --pin";
+    let bare = [osstr("example"), osstr("hello@world")];
+    let no_pin = parse_cat(&bare).expect_err("a bare volume needs --pin");
+    assert!(no_pin.starts_with("--pin sha256/... is required"));
+    assert!(no_pin.ends_with(hint));
+    let bare_with_pin = [
+        bare[0].clone(),
+        bare[1].clone(),
+        osstr("--pin"),
+        osstr(&a_pin()),
+    ];
+    assert_eq!(
+        parse_cat(&bare_with_pin).expect_err("a bare volume needs --endpoint"),
+        format!("--endpoint is required{hint}")
+    );
+    let explicit =
+        parse_cat(&cat_argv(&["--pin", &a_pin()])).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(explicit.volume.as_str(), "vol");
+    assert_eq!(explicit.path, "dir/file.txt");
+
+    let help = command::help_for(&[osstr("cat")]).unwrap_or_else(|| panic!("missing cat help"));
+    let usage: Vec<_> = help
+        .lines()
+        .filter(|line| line.starts_with("gran cat "))
+        .collect();
+    assert!(matches!(usage.as_slice(), [explicit, profile]
+        if explicit.starts_with("gran cat <volume> <path> --endpoint")
+        && profile.starts_with("gran cat <volume>@<profile> <path>")
+        && ["--seq", "--cache-dir", "--wire-snapshot", "--wire-run-id", "--wire-role"]
+            .iter().all(|flag| profile.contains(flag))));
+    assert!(CAT_HELP.contains("mandatory publisher key"));
+    assert!(help.contains("Profiles on Linux and macOS are stored in $XDG_CONFIG_HOME/granary/profiles, or $HOME/.config/granary/profiles if XDG_CONFIG_HOME is unset, empty or relative."));
+    assert!(help.contains(
+        "Set GRANARY_PROFILE_DIR to an absolute directory to override the store location."
+    ));
 }
 
 /// The same trio, again, on `gran cat`.
@@ -1795,18 +1894,21 @@ fn parse_cat_last_wins_for_single_valued_flags_and_accumulates_pins() {
         "https://later.test",
     ]))
     .unwrap_or_else(|e| panic!("{e}"));
+    let CatTrust::Explicit(connection) = parsed.trust else {
+        panic!("a bare volume uses explicit settings");
+    };
     assert_eq!(
-        parsed.tls_pins.as_slice(),
+        connection.tls_pins.as_slice(),
         &[[0xAB_u8; 32], [0xCD_u8; 32]],
         "the backup slot must not evict the primary"
     );
     assert_eq!(
-        parsed.root_key,
+        connection.root_key,
         Some([0xCD_u8; 32]),
         "the LAST --root-key wins — one anchor, and a repeat is a correction"
     );
     assert_eq!(
-        parsed.endpoint, "https://later.test",
+        connection.endpoint, "https://later.test",
         "the LAST --endpoint wins"
     );
 }
@@ -2011,6 +2113,17 @@ fn parse_cat_refuses_a_seq_that_is_not_a_plain_decimal() {
     assert_eq!(padded.seq, Some(1));
 }
 
+#[test]
+fn cat_profile_failure_reports_one_sanitised_line() {
+    let mut messages = Vec::new();
+    let code = cat_profile_failure("gran cat: profile demo\n\u{1b}[31m\u{2028}", &mut |line| {
+        messages.push(line.to_string());
+    });
+
+    assert_eq!(code, ExitCode::FAILURE);
+    assert_eq!(messages, [r"gran cat: profile demo\n\u{1b}[31m\u{2028}"]);
+}
+
 /// **"no root at the seq you named" and "this volume has no head"
 /// are different answers and must not share a message.**
 ///
@@ -2103,7 +2216,7 @@ async fn cat_read_bytes<R: RootStore + BinStore>(
     cat_resolve(
         remote,
         volume,
-        seq,
+        seq.map_or(CatRevision::Head { live: false }, CatRevision::Seq),
         verifier,
         None,
         &cat_path(name),

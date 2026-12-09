@@ -12,7 +12,10 @@ use granary_client::{
     ProfileLocation, ProfileMatches, ProfileStore, ProfileStoreError, open_regular_read,
 };
 use granary_core::overlay_discard::hex;
-use granary_net::connection_card::{CARD_RAW_MAX, ConnectionCard, ProfileName, decode};
+use granary_net::{
+    config::render_tls_pin,
+    connection_card::{CARD_RAW_MAX, ConnectionCard, DecodedCard, ProfileName, decode},
+};
 use granary_store::crypto::key_id;
 
 use crate::{
@@ -31,9 +34,7 @@ gran profile import [--name <profile>] [--replace] [[--] <source>]\n\
 \n\
 Omit the source to paste a card, give a file path, or use - to read stdin.\n\
 Use one unbroken public card from a trusted source, all lowercase or all uppercase.\n\
-Use a file or redirected stdin if the card exceeds your terminal's line limit.\n\
-Profiles on Linux and macOS are stored in $XDG_CONFIG_HOME/granary/profiles, or $HOME/.config/granary/profiles if XDG_CONFIG_HOME is unset, empty or relative.\n\
-Set GRANARY_PROFILE_DIR to an absolute directory to override the store location.";
+Use a file or redirected stdin if the card exceeds your terminal's line limit.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Source {
@@ -47,6 +48,10 @@ struct Args {
     source: Source,
     name: Option<ProfileName>,
     replace: bool,
+}
+
+pub(super) fn is_name_value(word: &OsString) -> bool {
+    !word.as_encoded_bytes().starts_with(b"--")
 }
 
 fn parse(args: &[OsString]) -> Result<Args, &'static str> {
@@ -72,7 +77,7 @@ fn parse(args: &[OsString]) -> Result<Args, &'static str> {
                     }
                     let value = attached
                         .or_else(|| {
-                            args.next_if(|value| !value.as_encoded_bytes().starts_with(b"--"))
+                            args.next_if(|value| is_name_value(value))
                                 .map(OsString::as_os_str)
                         })
                         .ok_or("--name needs a value")?;
@@ -149,6 +154,29 @@ pub(crate) fn profile_root() -> Result<ProfileLocation, String> {
         .ok_or_else(|| INVALID_HOME.to_owned())
 }
 
+pub(crate) fn load_for_cat(
+    volume: &str,
+    name: &ProfileName,
+    euid: u32,
+) -> Result<DecodedCard, String> {
+    let location = profile_root().map_err(|reason| location_message("cat", &reason))?;
+    let saved = ProfileStore::new(location, euid)
+        .load(name)
+        .map_err(|error| store_message("cat", &error, name))?
+        .ok_or_else(|| {
+            let retry = import_command(false, Some(name));
+            format!(
+                "gran cat: unknown profile {name}; check the name in {volume}@{name} or run '{retry}' with a trusted card."
+            )
+        })?;
+    if saved.card().volume.as_str() != volume {
+        return Err(format!(
+            "gran cat: profile {name} has no publisher key for volume {volume}; run 'gran cat --help' for profile selection."
+        ));
+    }
+    Ok(saved)
+}
+
 fn import(args: &Args) -> ExitCode {
     let credentials = process_credentials();
     let stdin = io::stdin();
@@ -184,7 +212,10 @@ fn import_with_credentials(
         })?;
     let card = decoded.card();
     let name = args.name.as_ref().unwrap_or(&card.suggested_profile);
-    let location = profile_root().map_err(|reason| location_refusal(&reason, report))?;
+    let location = profile_root().map_err(|reason| {
+        report(&location_message("profile import", &reason));
+        ExitCode::FAILURE
+    })?;
     let store = ProfileStore::new(location, credentials.euid);
     let loaded = store.load(name).and_then(|previous| {
         store
@@ -235,6 +266,7 @@ fn import_with_credentials(
     };
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{status}")
+        .and_then(|()| write_mount_instructions(&mut stdout, card))
         .and_then(|()| stdout.flush())
         .map_err(|_| runtime_refusal("cannot write import status", report))?;
     if previous.is_none() {
@@ -245,6 +277,26 @@ fn import_with_credentials(
         card.volume.as_str()
     ));
     Ok(())
+}
+
+fn write_mount_instructions(out: &mut impl io::Write, card: &ConnectionCard) -> io::Result<()> {
+    let volume = shell_quote(card.volume.as_str());
+    let mount_dir = shell_quote("./mnt");
+    let endpoint = shell_quote(&card.endpoint);
+    let pins = shell_quote(
+        &card
+            .pins
+            .iter()
+            .map(render_tls_pin)
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    let publisher = shell_quote(&format!("ed25519:{}", hex(&card.publisher_key)));
+    let cache_dir = shell_quote("./granary-mount-cache");
+    writeln!(
+        out,
+        "mkdir -p {mount_dir}\ngran mount {volume} {mount_dir} --endpoint {endpoint} --pin {pins} --root-key {publisher} --cache-dir {cache_dir} --foreground"
+    )
 }
 
 fn same_settings(old: &ConnectionCard, new: &ConnectionCard) -> bool {
@@ -370,7 +422,7 @@ fn read_source(
     Ok(raw)
 }
 
-fn import_command(replace: bool, name: Option<&ProfileName>) -> String {
+pub(crate) fn import_command(replace: bool, name: Option<&ProfileName>) -> String {
     let mut command = String::from("gran profile import");
     if replace {
         command.push_str(" --replace");
@@ -389,10 +441,12 @@ fn report(line: &str) {
 }
 
 fn runtime_refusal(reason: &str, report: &mut dyn FnMut(&str)) -> ExitCode {
-    report(&format!(
-        "gran profile import: {reason}; run '{IMPORT_HELP_COMMAND}' for usage."
-    ));
+    report(&runtime_message("profile import", reason));
     ExitCode::FAILURE
+}
+
+pub(crate) fn runtime_message(verb: &str, reason: &str) -> String {
+    format!("gran {verb}: {reason}; run 'gran {verb} --help' for usage.")
 }
 
 fn replacement_refusal(reason: &str, retry: &str, report: &mut dyn FnMut(&str)) -> ExitCode {
@@ -402,7 +456,7 @@ fn replacement_refusal(reason: &str, retry: &str, report: &mut dyn FnMut(&str)) 
     ExitCode::FAILURE
 }
 
-fn location_refusal(reason: &str, report: &mut dyn FnMut(&str)) -> ExitCode {
+fn location_message(verb: &str, reason: &str) -> String {
     let remedy = match reason {
         INVALID_OVERRIDE => {
             "unset it to use the default store or set it to an absolute private directory, then run"
@@ -414,10 +468,7 @@ fn location_refusal(reason: &str, report: &mut dyn FnMut(&str)) -> ExitCode {
             "check the selected profile directory or set GRANARY_PROFILE_DIR to an absolute private directory, then run"
         }
     };
-    report(&format!(
-        "gran profile import: {reason}; {remedy} '{IMPORT_HELP_COMMAND}'."
-    ));
-    ExitCode::FAILURE
+    format!("gran {verb}: {reason}; {remedy} 'gran {verb} --help'.")
 }
 
 fn store_refusal(
@@ -427,19 +478,6 @@ fn store_refusal(
     report: &mut dyn FnMut(&str),
 ) -> ExitCode {
     match error {
-        ProfileStoreError::UnsafeLocation { reason, .. } => location_refusal(reason, report),
-        ProfileStoreError::PreRenameIo { source, .. } => {
-            runtime_refusal(&format!("profile store I/O failed ({source})"), report)
-        }
-        ProfileStoreError::UnsafeTarget { path, reason } => {
-            target_refusal(name, path, &format!("is unsafe ({reason})"), report)
-        }
-        ProfileStoreError::InvalidRecord { path, reason } => {
-            target_refusal(name, path, &format!("is invalid ({reason})"), report)
-        }
-        ProfileStoreError::MissingPublisherKey { path } => {
-            target_refusal(name, path, "is missing the publisher key", report)
-        }
         ProfileStoreError::Conflict { .. } => replacement_refusal(
             "profile changed before replacement",
             &import_command(true, explicit_name),
@@ -459,31 +497,48 @@ fn store_refusal(
             ));
             ExitCode::FAILURE
         }
+        _ => {
+            report(&store_message("profile import", error, name));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn store_message(verb: &str, error: &ProfileStoreError, name: &ProfileName) -> String {
+    match error {
+        ProfileStoreError::UnsafeLocation { reason, .. } => location_message(verb, reason),
+        ProfileStoreError::PreRenameIo { source, .. } => {
+            runtime_message(verb, &format!("profile store I/O failed ({source})"))
+        }
+        ProfileStoreError::UnsafeTarget { path, reason } => {
+            target_message(verb, name, path, &format!("is unsafe ({reason})"))
+        }
+        ProfileStoreError::InvalidRecord { path, reason } => {
+            target_message(verb, name, path, &format!("is invalid ({reason})"))
+        }
+        ProfileStoreError::MissingPublisherKey { path } => {
+            target_message(verb, name, path, "is missing the publisher key")
+        }
+        _ => runtime_message(verb, &error.to_string()),
     }
 }
 
 /// Target refusals come from a checked store directory. Only offer a shell
 /// command when both operands can be represented verbatim in the line sink.
-fn target_refusal(
-    name: &ProfileName,
-    path: &Path,
-    reason: &str,
-    report: &mut dyn FnMut(&str),
-) -> ExitCode {
+fn target_message(verb: &str, name: &ProfileName, path: &Path, reason: &str) -> String {
     let message = format!("profile {name} {reason}");
     let Some(path) = path
         .to_str()
         .filter(|text| path.is_absolute() && terminal::one_line(text) == *text)
     else {
-        return location_refusal(&message, report);
+        return location_message(verb, &message);
     };
     let source = shell_quote(path);
     let destination = shell_quote(&format!("{path}.unsafe"));
     let retry = import_command(false, Some(name));
-    report(&format!(
-        "gran profile import: {message}; move it aside with mv -i {source} {destination}, then run '{retry}' with a trusted card."
-    ));
-    ExitCode::FAILURE
+    format!(
+        "gran {verb}: {message}; move it aside with mv -i {source} {destination}, then run '{retry}' with a trusted card."
+    )
 }
 
 fn shell_quote(text: &str) -> String {
