@@ -43,11 +43,7 @@ impl LockedFile {
         Self(file)
     }
 
-    /// The held descriptor, for the cache and store test rows that
-    /// duplicate it to hold the open file description open past the
-    /// release point. Test-only: production code never reads the file
-    /// back out.
-    #[cfg(test)]
+    /// The descriptor whose flock this guard owns.
     pub(crate) fn file(&self) -> &File {
         &self.0
     }

@@ -195,7 +195,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn before_directory_open(path: &Path) {
+pub(crate) fn before_directory_open(path: &Path) {
     let hook = DIRECTORY_OPEN_HOOK.with_borrow_mut(|hook| {
         hook.as_ref()
             .is_some_and(|(target, _)| target == path)

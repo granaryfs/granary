@@ -63,6 +63,10 @@ impl From<Error> for Refusal {
 
 pub(super) fn at(parent: &File, leaf: &OsStr, flags: OFlag) -> io::Result<File> {
     #[cfg(test)]
+    if flags.contains(OFlag::O_DIRECTORY) && std::path::Path::new(leaf).is_absolute() {
+        crate::fsguard::before_directory_open(std::path::Path::new(leaf));
+    }
+    #[cfg(test)]
     if OPEN_ERROR
         .with_borrow_mut(|failed| failed.take_if(|name| name.as_os_str() == leaf).is_some())
     {

@@ -207,24 +207,25 @@ fn discard_refuses_root_rebind_before_creating_intent() {
 }
 
 #[test]
+fn discard_plan_reports_a_missing_store_as_missing() {
+    let (_scratch, root, _, volume, _) = fixture();
+    assert_eq!(
+        discard_overlay(&root.join("absent"), [1; 32], &volume, None),
+        Err(DiscardError(MISSING))
+    );
+}
+
+#[test]
 fn discard_plan_refuses_root_rebind_after_open() {
     let (_scratch, root, _, volume, _) = fixture();
     let (_replacement, replacement, _, _, _) = fixture();
     let target = root.clone();
+    // The visible-path recheck runs after the store has pinned its root.
     fsguard::DIRECTORY_OPEN_HOOK.with_borrow_mut(|hook| {
         *hook = Some((
             root.clone(),
             Box::new(move || {
-                // The first open pins the root. The store's ancestry check
-                // next opens the path and will accept the substitute.
-                fsguard::DIRECTORY_OPEN_HOOK.with_borrow_mut(|hook| {
-                    *hook = Some((
-                        target.clone(),
-                        Box::new(move || {
-                            replace_root(&target, &replacement);
-                        }),
-                    ));
-                });
+                replace_root(&target, &replacement);
             }),
         ));
     });

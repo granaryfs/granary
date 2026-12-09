@@ -1018,10 +1018,8 @@ fn writable_nonsticky_store_root_refuses_with_fix() {
             );
         }
         drop(store);
-        store = Store::open(&scratch.0).unwrap();
+        let err = Store::open(&scratch.0).unwrap_err();
         assert_eq!(fs::metadata(&scratch.0).unwrap().mode() & 0o7777, mode);
-        let err = store.publications(scratch.uid()).unwrap_err();
-        assert_eq!(err.path, scratch.0);
         assert!(
             err.to_string()
                 .contains(&format!("chmod go-w {}", scratch.0.display()))
@@ -1031,6 +1029,7 @@ fn writable_nonsticky_store_root_refuses_with_fix() {
             b"keep until the root is protected"
         );
         fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
+        store = Store::open(&scratch.0).unwrap();
     }
 }
 
@@ -1038,9 +1037,7 @@ fn writable_nonsticky_store_root_refuses_with_fix() {
 fn trust_sticky_writable_root_refuses_with_fix() {
     let scratch = Scratch::new();
     fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o1777)).unwrap();
-    let mut store = Store::open(&scratch.0).unwrap();
-    let err = store.publications(scratch.uid()).unwrap_err();
-    assert_eq!(err.path, scratch.0);
+    let err = Store::open(&scratch.0).unwrap_err();
     assert!(err.to_string().contains("chmod go-w"));
     assert_eq!(fs::metadata(&scratch.0).unwrap().mode() & 0o7777, 0o1777);
 }
@@ -1762,8 +1759,7 @@ fn trust_parent_component_refuses_with_fix() {
     let scratch = Scratch::new();
     fs::create_dir(scratch.0.join("child")).unwrap();
     let given = relative_root(&scratch).join("child/../root");
-    let mut store = Store::open(&given).unwrap();
-    let err = store.publications(scratch.uid()).unwrap_err();
+    let err = Store::open(&given).unwrap_err();
     assert!(
         err.to_string().contains("spell the path without .."),
         "{err}"
@@ -1777,9 +1773,11 @@ fn trust_symlink_ancestor_refuses_with_fix() {
     let link = scratch.0.join("link");
     fs::create_dir(&real).unwrap();
     symlink(&real, &link).unwrap();
-    let mut store = Store::open(&link.join("root")).unwrap();
-    let err = store.publications(scratch.uid()).unwrap_err();
-    assert_eq!(err.path, link);
+    let err = Store::open(&link.join("root")).unwrap_err();
+    assert!(
+        err.to_string().contains(&link.display().to_string()),
+        "{err}"
+    );
     // On Linux and macOS the O_DIRECTORY|O_NOFOLLOW open reports ENOTDIR.
     assert!(
         err.to_string().contains("name the symlink target directly")
