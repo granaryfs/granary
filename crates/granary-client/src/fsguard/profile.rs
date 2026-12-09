@@ -108,7 +108,7 @@ impl ProfileDirectory {
             let file = match at::regular_read(&self.directory, leaf, &path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(unsafe_target(&path, &error)),
+                Err(error) => return Err(read_open_error(&path, error)),
             };
             #[cfg(test)]
             after_open();
@@ -445,6 +445,14 @@ fn unsafe_location(path: &Path, reason: &(impl ToString + ?Sized)) -> ProfileSto
     }
 }
 
+fn read_open_error(path: &Path, error: io::Error) -> ProfileStoreError {
+    // Operational failures do not show that the profile needs quarantine.
+    match error.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE | libc::EIO | libc::ESTALE) => pre_rename_io(path, error),
+        _ => unsafe_target(path, &error),
+    }
+}
+
 fn unsafe_target(path: &Path, reason: &(impl ToString + ?Sized)) -> ProfileStoreError {
     ProfileStoreError::UnsafeTarget {
         path: path.to_owned(),
@@ -456,5 +464,41 @@ fn pre_rename_io(path: &Path, source: impl Into<io::Error>) -> ProfileStoreError
     ProfileStoreError::PreRenameIo {
         path: path.to_owned(),
         source: source.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_open_reports_operational_errors_as_io() {
+        let path = Path::new("/profiles/example.card");
+        for errno in [libc::EMFILE, libc::ENFILE, libc::EIO, libc::ESTALE] {
+            let error = read_open_error(path, io::Error::from_raw_os_error(errno));
+            match error {
+                ProfileStoreError::PreRenameIo {
+                    path: reported,
+                    source,
+                } => {
+                    assert_eq!(reported, path);
+                    assert_eq!(source.raw_os_error(), Some(errno));
+                }
+                other => panic!("expected I/O failure for errno {errno}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn profile_open_preserves_unsafe_target_errors() {
+        let path = Path::new("/profiles/example.card");
+        let error = read_open_error(
+            path,
+            io::Error::new(io::ErrorKind::InvalidData, "not a regular file"),
+        );
+        assert!(matches!(
+            error,
+            ProfileStoreError::UnsafeTarget { path: reported, .. } if reported == path
+        ));
     }
 }
