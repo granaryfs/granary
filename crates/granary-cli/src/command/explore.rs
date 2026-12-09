@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 
 use super::{COMMANDS, visit_catalog};
 use crate::admission::{process_credentials, set_id_refusal};
@@ -101,7 +102,7 @@ impl BadgeColors {
 struct Choice {
     name: String,
     summary: &'static str,
-    usage: &'static str,
+    usage: Rc<str>,
 }
 
 #[derive(Default)]
@@ -115,7 +116,7 @@ struct Search {
 
 struct Help {
     heading: String,
-    body: String,
+    body: Rc<str>,
     first: usize,
 }
 
@@ -297,7 +298,7 @@ impl Palette {
             commands.push(Choice {
                 name: name.to_owned(),
                 summary: command.summary,
-                usage: command.help,
+                usage: command.render_help().into(),
             });
         });
         Self {
@@ -306,12 +307,12 @@ impl Palette {
                 Choice {
                     name: "/help".into(),
                     summary: "Show keyboard shortcuts",
-                    usage: "",
+                    usage: Rc::default(),
                 },
                 Choice {
                     name: "/quit".into(),
                     summary: "Exit the console",
-                    usage: "",
+                    usage: Rc::default(),
                 },
             ],
             search: Search::default(),
@@ -345,10 +346,10 @@ impl Palette {
                 .is_some_and(|choice| choice.name == "verify")
     }
 
-    fn selected_usage(&self) -> Option<&'static str> {
+    fn selected_usage(&self) -> Option<Rc<str>> {
         self.matches()
             .get(self.search.selected)
-            .map(|choice| choice.usage)
+            .map(|choice| Rc::clone(&choice.usage))
     }
 
     fn shortcuts(&mut self) {
@@ -387,7 +388,7 @@ impl Palette {
             }
             return false;
         }
-        if let Some(usage) = choice
+        if let Some(usage) = &choice
             && panel == Panel::Full
         {
             match key {
@@ -461,7 +462,7 @@ impl Palette {
                 let Some((name, usage)) = self
                     .matches()
                     .get(self.search.selected)
-                    .map(|choice| (choice.name.clone(), choice.usage))
+                    .map(|choice| (choice.name.clone(), Rc::clone(&choice.usage)))
                 else {
                     return false;
                 };
@@ -477,7 +478,7 @@ impl Palette {
                 } else {
                     self.help = Some(Help {
                         heading: format!("gran help {name}"),
-                        body: usage.into(),
+                        body: usage,
                         first: 0,
                     });
                 }
@@ -530,7 +531,7 @@ impl Palette {
                     &mut frame,
                     self.details.viewport(size, 1),
                     &format!("Details  {}", choice.name),
-                    choice.usage,
+                    &choice.usage,
                     color,
                 )
                 .scrollable;
@@ -603,7 +604,7 @@ impl Palette {
                     frame,
                     self.details.viewport(size, search_row + 1),
                     &format!("Details  {}", choice.name),
-                    choice.usage,
+                    &choice.usage,
                     color,
                 )
                 .scrollable;

@@ -249,7 +249,7 @@ pub use published::{
 pub use resolve::{
     AnchorError, EmitSink, ResolveError, ResolveOutcome, ResolveTarget, RootVerifier, resolve_at,
     resolve_at_collecting, resolve_at_verified, resolve_head, resolve_head_collecting,
-    resolve_head_verified,
+    resolve_head_verified, resolve_head_verified_live,
 };
 // Re-exported beside `route`'s items: it is the payload of the public
 // `PublishRoute::DirectS3` variant, and a `pub(crate)` payload of a

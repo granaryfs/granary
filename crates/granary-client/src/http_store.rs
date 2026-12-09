@@ -618,6 +618,7 @@ pub struct HttpStore {
     /// handshake and the pin is configuration" — which is the same
     /// reason its membership test is allowed to be variable-time.
     pins: Vec<SpkiPin>,
+    pin_rejected: AtomicBool,
     /// The TLS key identity, retained after the credential enters the connector.
     key_identity: Option<crate::FileIdentity>,
     /// The client's process-wide response-byte counter — `Arc`, because
@@ -775,6 +776,7 @@ impl HttpStore {
             connector,
             client,
             pins: kept,
+            pin_rejected: AtomicBool::new(false),
             key_identity,
             wire: Arc::new(ResponseByteCounter::new()),
             metrics: None,
@@ -852,6 +854,7 @@ impl HttpStore {
             connector,
             client,
             pins: self.pins.clone(),
+            pin_rejected: AtomicBool::new(false),
             key_identity: self.key_identity,
             wire: Arc::clone(&self.wire),
             metrics,
@@ -1003,6 +1006,13 @@ impl HttpStore {
         }
     }
 
+    /// Whether this store has surfaced a TLS pin refusal from its verifier.
+    /// This observation stays set for the lifetime of the store.
+    #[must_use]
+    pub fn saw_pin_rejection(&self) -> bool {
+        self.pin_rejected.load(Ordering::Relaxed)
+    }
+
     /// One hyper connect/send failure, rendered for a person.
     ///
     /// **The bug this replaces was `format!("transport: {e}")`.** `{e}`
@@ -1054,6 +1064,7 @@ impl HttpStore {
         let mut text = String::from("transport: ");
         render_chain_into(&mut text, error);
         if granary_net::pin::is_pin_rejection(error) {
+            self.pin_rejected.store(true, Ordering::Relaxed);
             let _ = write!(text, " — pin mismatch: {}", self.rendered_pins());
         }
         RootStoreError::Backend(text)

@@ -12,7 +12,6 @@
 #![cfg(unix)]
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,20 +19,16 @@ use std::sync::{Arc, Mutex};
 use granary_core::authlog::{EPOCH_LEN, Epoch};
 use granary_core::authority_answer::{self, Head, LAST_CANDIDATE_SEQ, OpenPosition, VolumeStatus};
 use granary_core::hash::GrainId;
-use granary_net::pin::spki_digest;
-use granary_net::tls::{ClientAuth, server_tls_config};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
-use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 
+#[expect(
+    dead_code,
+    reason = "explore status uses the command and loopback helpers in shared test support"
+)]
 mod support;
-use support::gran_command;
+use support::{LoopbackTls, gran_command, loopback_runtime};
 
 const STATUS_MEDIA: &str = "application/vnd.granary.volume-status.v1";
 
@@ -51,7 +46,7 @@ enum Answer {
 }
 
 struct Fixture {
-    endpoint: String,
+    server: LoopbackTls,
     pin: String,
     reads: Arc<AtomicUsize>,
     paths: Arc<Mutex<Vec<String>>>,
@@ -105,89 +100,47 @@ fn respond(answer: Answer) -> Result<Response<Full<Bytes>>, std::io::Error> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "the fixture server's accept loop is test harness concurrency the sim never drives, as in granary-client's HTTP harness"
+    reason = "delays are part of the scripted loopback peer and exercise the terminal's pending-read behavior"
 )]
 fn serve(script: Vec<Answer>) -> Fixture {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap_or_else(|error| panic!("runtime: {error}"));
-    let key = rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("keypair: {error}"));
-    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
-        .unwrap_or_else(|error| panic!("certificate: {error}"));
-    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-    let cert = params
-        .self_signed(&key)
-        .unwrap_or_else(|error| panic!("self-sign: {error}"))
-        .der()
-        .clone();
-    let pin = spki_digest(&cert).unwrap_or_else(|error| panic!("pin: {error}"));
-    let tls = server_tls_config(
-        vec![cert],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-        ClientAuth::None,
-    )
-    .unwrap_or_else(|error| panic!("server tls: {error}"));
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
-    let listener = runtime
-        .block_on(TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))))
-        .unwrap_or_else(|error| panic!("bind: {error}"));
-    let addr = listener
-        .local_addr()
-        .unwrap_or_else(|error| panic!("address: {error}"));
+    let runtime = loopback_runtime();
     let script = Arc::new(Mutex::new(VecDeque::from(script)));
     let reads = Arc::new(AtomicUsize::new(0));
     let paths = Arc::new(Mutex::new(Vec::new()));
-    let (served, logged) = (Arc::clone(&reads), Arc::clone(&paths));
-    runtime.spawn(async move {
-        loop {
-            let Ok((tcp, _)) = listener.accept().await else {
-                return;
-            };
-            let acceptor = acceptor.clone();
-            let (script, served, logged) = (
-                Arc::clone(&script),
-                Arc::clone(&served),
-                Arc::clone(&logged),
-            );
-            tokio::spawn(async move {
-                let Ok(tls) = acceptor.accept(tcp).await else {
-                    return;
-                };
-                let service = service_fn(move |request: Request<Incoming>| {
-                    served.fetch_add(1, Ordering::SeqCst);
-                    if let Ok(mut paths) = logged.lock() {
-                        paths.push(format!("{} {}", request.method(), request.uri().path()));
+    let (request_count, request_paths) = (Arc::clone(&reads), Arc::clone(&paths));
+    let server = LoopbackTls::start(&runtime, move || {
+        let (script, request_count, request_paths) = (
+            Arc::clone(&script),
+            Arc::clone(&request_count),
+            Arc::clone(&request_paths),
+        );
+        move |request: Request<Incoming>| {
+            request_count.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut paths) = request_paths.lock() {
+                paths.push(format!("{} {}", request.method(), request.uri().path()));
+            }
+            let answer = script
+                .lock()
+                .ok()
+                .and_then(|mut script| script.pop_front())
+                .unwrap_or(Answer::Identified(500, "internal"));
+            async move {
+                match answer {
+                    Answer::Slow(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                     }
-                    let answer = script
-                        .lock()
-                        .ok()
-                        .and_then(|mut script| script.pop_front())
-                        .unwrap_or(Answer::Identified(500, "internal"));
-                    async move {
-                        match answer {
-                            Answer::Slow(_) => {
-                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                            }
-                            Answer::Stall(_) => {
-                                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                            }
-                            _ => {}
-                        }
-                        respond(answer)
+                    Answer::Stall(_) => {
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                     }
-                });
-                let _ = auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(tls), service)
-                    .await;
-            });
+                    _ => {}
+                }
+                respond(answer)
+            }
         }
     });
     Fixture {
-        endpoint: format!("https://{addr}"),
-        pin: format!("sha256/{}", granary_net::b64::encode_pin(&pin)),
+        pin: format!("sha256/{}", granary_net::b64::encode_pin(&server.pin)),
+        server,
         reads,
         paths,
         _runtime: runtime,
@@ -204,7 +157,7 @@ fn drive(fixture: &Fixture, journey: &str) {
                 include_str!("fixtures/explore_status_pty.py"),
             ),
             env!("CARGO_BIN_EXE_gran"),
-            &fixture.endpoint,
+            &fixture.server.endpoint,
             &fixture.pin,
             journey,
         ])
@@ -286,7 +239,7 @@ fn status_trusts_only_the_named_pin_never_granary_tls_pins() {
 #[test]
 fn status_reports_a_server_that_stops_answering_as_a_failed_read() {
     let fixture = serve(vec![Answer::Observed(status(2, false))]);
-    let endpoint = fixture.endpoint.clone();
+    let endpoint = fixture.server.endpoint.clone();
     let pin = fixture.pin.clone();
     let reads = Arc::clone(&fixture.reads);
     // Stop the server after the first read by dropping its runtime when the

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2430
+// @file-disposition-lines: 2432
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -1431,7 +1431,7 @@ pub async fn resolve_head_verified<R: RootStore + BinStore>(
             emitted = true;
             sink(id, bytes)
         };
-        resolve_head_verified_normal(
+        resolve_head_verified_live(
             remote,
             volume,
             verifier,
@@ -1446,7 +1446,7 @@ pub async fn resolve_head_verified<R: RootStore + BinStore>(
     match normal {
         // The trigger is the WHOLE normal attempt — discovery
         // through `resolve_at_verified_impl`'s tail — not discovery
-        // alone. Whichever step inside `resolve_head_verified_normal`
+        // alone. Whichever step inside `resolve_head_verified_live`
         // actually touched the wire and got refused, its error surfaces
         // here as this SAME `ResolveError::Remote` shape (every
         // wire-facing step in that function propagates through `?`), so
@@ -1461,13 +1461,15 @@ pub async fn resolve_head_verified<R: RootStore + BinStore>(
     }
 }
 
-/// [`resolve_head_verified`]'s normal, wire-first attempt: hint-first
-/// discovery, the HINT-DERIVED `NoHead` retry, and the ONE combined
-/// anchor+hint commit on success. A function of its own so
-/// [`resolve_head_verified`] can wrap
-/// exactly this (and only this) in the transport-down catch that
-/// decides whether [`resolve_head_degraded`] runs.
-async fn resolve_head_verified_normal<R: RootStore + BinStore>(
+/// Resolve the head through the wire-first verified path, with no degraded retry.
+///
+/// Discovery can reuse a cached hint, but the root is fetched and checked
+/// against the verifier before any content can reach the sink.
+///
+/// # Errors
+/// As [`resolve_head_verified`]. A transport failure is returned to the caller
+/// even when the cache has a complete copy of the head.
+pub async fn resolve_head_verified_live<R: RootStore + BinStore>(
     remote: &R,
     volume: &str,
     verifier: &RootVerifier,
@@ -1577,7 +1579,7 @@ async fn resolve_head_verified_normal<R: RootStore + BinStore>(
 /// write.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one more than resolve_head_verified_normal's own 7 — source (the transport error \
+    reason = "one more than resolve_head_verified_live's own 7 — source (the transport error \
               that triggered this fallback) is this function's only addition, and every other \
               parameter is already load-bearing"
 )]

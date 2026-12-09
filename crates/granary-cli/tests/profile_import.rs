@@ -8,19 +8,21 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::process::{Command, Output, Stdio};
 
-use granary_core::{overlay_discard::hex, root::VolumeName, secure_random::SecureRandom as _};
+use granary_core::{overlay_discard::hex, root::VolumeName};
 use granary_net::{
     config::parse_signing_key,
     connection_card::{ProfileName, decode, encode},
-    secure_random::OsSecureRandom,
 };
 
+#[expect(
+    dead_code,
+    reason = "profile import uses the profile helpers in shared test support"
+)]
 mod support;
-use support::gran_command;
+use support::{Home, assert_refusal, card_fixture, gran_command};
 
 const IMPORT: &[&str] = &["profile", "import"];
 
@@ -41,12 +43,6 @@ fn complete(prefix: &str, previous: &[&str]) -> String {
     let mut args = vec!["completion", "--candidates", prefix];
     args.extend(previous);
     stdout(run(&args))
-}
-
-fn assert_refusal(output: &Output, code: i32, line: &str) {
-    assert_eq!(output.status.code(), Some(code), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    assert_eq!(String::from_utf8_lossy(&output.stderr), format!("{line}\n"));
 }
 
 #[test]
@@ -82,6 +78,10 @@ fn profile_import_help_and_completion() {
     assert_eq!(complete("--", after_marker), ":files\n");
     assert_eq!(complete("", &["profile", "import", "--", "-card"]), "");
     assert_eq!(complete("", &["profile", "import", "card", "--"]), "");
+    assert_eq!(
+        complete("", &["profile", "import", "--name", "--replace"]),
+        ""
+    );
     for logging in [&["--log-format", "json"][..], &["--log-format=json"]] {
         assert_eq!(complete("profi", logging), "");
         let mut previous = logging.to_vec();
@@ -98,7 +98,7 @@ fn profile_import_refuses_logging_options() {
         &["--log-file=unused", "profile", "import", "--help"],
     ] {
         let mut command = gran_command();
-        home.with_environment(&mut command);
+        home.environment(&mut command);
         assert_refusal(
             &command.args(args).output().unwrap(),
             2,
@@ -178,8 +178,6 @@ fn profile_refuses_unknown_subcommand() {
     );
 }
 
-const CARD_FIXTURES: &str =
-    include_str!("../../granary-net/tests/fixtures/connection_card_cases.txt");
 const ONE_PIN: &str =
     "This card supplies one TLS pin. If it changes, obtain a fresh card from a trusted source.";
 const FIRST_SAVE: &str =
@@ -189,89 +187,10 @@ const OLD_KEY_FINGERPRINT: &str =
 const NEW_KEY_FINGERPRINT: &str =
     "39f7 13d0 a644 253f 0452 9421 b9f5 1b9b 0897 9d08 2959 59c4 f399 0ee6 17f5 139f";
 
-struct Home(PathBuf);
-
-impl Home {
-    fn new() -> Self {
-        let mut suffix = [0; 16];
-        OsSecureRandom::new()
-            .fill(&mut suffix)
-            .unwrap_or_else(|error| panic!("choose a scratch directory: {error}"));
-        let path = std::env::temp_dir().join(format!("gran-profile-test-{}", hex(&suffix)));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .unwrap_or_else(|error| panic!("create {}: {error}", path.display()));
-        Self(path)
-    }
-
-    fn with_environment(&self, command: &mut Command) {
-        command
-            .current_dir(&self.0)
-            .env("HOME", &self.0)
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("GRANARY_PROFILE_DIR");
-    }
-
-    fn import(&self) -> Command {
-        let mut command = gran_command();
-        self.with_environment(&mut command);
-        command.args(IMPORT);
-        command
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0
-            .join(".config/granary/profiles")
-            .join(format!("{name}.card"))
-    }
-
-    fn file(&self, leaf: &str, bytes: &[u8]) {
-        fs::write(self.0.join(leaf), bytes)
-            .unwrap_or_else(|error| panic!("write card fixture {leaf}: {error}"));
-    }
-
-    fn pty(&self, raw: &[u8], options: &[&str]) -> Output {
-        let mut python = Command::new("python3");
-        self.with_environment(&mut python);
-        python
-            .args([
-                "-I",
-                "-c",
-                include_str!("fixtures/profile_import_pty.py"),
-                env!("CARGO_BIN_EXE_gran"),
-                std::str::from_utf8(raw).unwrap_or_else(|error| panic!("card fixture: {error}")),
-            ])
-            .args(options)
-            .output()
-            .unwrap_or_else(|error| panic!("run profile PTY fixture: {error}"))
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn fixture(name: &str) -> Vec<u8> {
-    let text = CARD_FIXTURES
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find(|(case, _)| *case == name)
-        .and_then(|(_, rest)| rest.split_once('\t').map(|(_, raw)| raw))
-        .unwrap_or_else(|| panic!("missing card fixture {name}"));
-    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
-    assert!(remainder.is_empty());
-    pairs
-        .iter()
-        .map(|pair| {
-            let pair = std::str::from_utf8(pair)
-                .unwrap_or_else(|error| panic!("card fixture {name} is not ASCII hex: {error}"));
-            u8::from_str_radix(pair, 16)
-                .unwrap_or_else(|error| panic!("card fixture {name} has invalid hex: {error}"))
-        })
-        .collect()
+fn import(home: &Home) -> Command {
+    let mut command = home.command();
+    command.args(IMPORT);
+    command
 }
 
 fn record(card: &[u8]) -> Vec<u8> {
@@ -301,10 +220,19 @@ fn pipe(command: &mut Command, input: &[u8]) -> Output {
 
 fn success(output: &Output, status: &str, name: &str, volume: &str) -> String {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        format!("{status}\n")
+    let stdout = std::str::from_utf8(&output.stdout)
+        .unwrap_or_else(|error| panic!("decode import stdout: {error}"));
+    let mut lines = stdout.lines();
+    assert_eq!(lines.next(), Some(status), "{stdout}");
+    assert_eq!(lines.next(), Some("mkdir -p './mnt'"), "{stdout}");
+    let mount = lines
+        .next()
+        .unwrap_or_else(|| panic!("missing mount command: {stdout}"));
+    assert!(
+        mount.starts_with(&format!("gran mount '{volume}' './mnt' ")),
+        "{mount}"
     );
+    assert_eq!(lines.next(), None, "{stdout}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         stderr.lines().last(),
@@ -326,24 +254,24 @@ fn assert_lines(stderr: &str, lines: &[&str]) {
 
 #[test]
 fn profile_import_sources_are_equivalent() {
-    let canonical = fixture("expiry-v1");
-    let uppercase = fixture("expiry-v1-uppercase");
+    let canonical = card_fixture("expiry-v1");
+    let uppercase = card_fixture("expiry-v1-uppercase");
     for (source, output, home) in [
         {
             let home = Home::new();
-            let output = home.pty(&uppercase, &[]);
+            let output = home.paste(&uppercase, &[]);
             ("paste", output, home)
         },
         {
             let home = Home::new();
             home.file("grancard-file", &canonical);
-            let output = home.import().arg("grancard-file").output().unwrap();
+            let output = import(&home).arg("grancard-file").output().unwrap();
             ("file", output, home)
         },
         {
             let home = Home::new();
             let raw = [b" \t\r\n\x0b\x0c", uppercase.as_slice(), b" \r\n"].concat();
-            let output = pipe(home.import().arg("-"), &raw);
+            let output = pipe(import(&home).arg("-"), &raw);
             ("stdin", output, home)
         },
     ] {
@@ -364,12 +292,12 @@ fn profile_import_sources_are_equivalent() {
                 FIRST_SAVE,
             ],
         );
-        let target = home.path("demo");
+        let target = home.profile("demo");
         assert_eq!(fs::read(&target).unwrap(), record(&canonical), "{source}");
         let before = fs::metadata(&target).unwrap();
 
         // Different framing and advisory bytes give the same connection settings.
-        let no_op = pipe(&mut home.import(), &fixture("demo-v1"));
+        let no_op = pipe(&mut import(&home), &card_fixture("demo-v1"));
         let stderr = success(
             &no_op,
             "Profile demo already has these connection settings.",
@@ -387,13 +315,12 @@ fn profile_import_sources_are_equivalent() {
 
     let home = Home::new();
     home.file("--name=grancard-file", &canonical);
-    let output = home
-        .import()
+    let output = import(&home)
         .args(["--", "--name=grancard-file"])
         .output()
         .unwrap();
     success(&output, "Imported profile demo.", "demo", "example");
-    assert_eq!(fs::read(home.path("demo")).unwrap(), record(&canonical));
+    assert_eq!(fs::read(home.profile("demo")).unwrap(), record(&canonical));
 }
 
 fn card_refusal(output: &Output, reason: &str, command: &str) {
@@ -408,16 +335,16 @@ fn card_refusal(output: &Output, reason: &str, command: &str) {
 
 #[test]
 fn profile_import_refuses_trailing_input() {
-    let first = fixture("demo-v1");
+    let first = card_fixture("demo-v1");
     let home = Home::new();
     success(
-        &pipe(&mut home.import(), &first),
+        &pipe(&mut import(&home), &first),
         "Imported profile demo.",
         "demo",
         "example",
     );
-    let doubled = [first.as_slice(), b"\n", &fixture("expiry-v1"), b"\n"].concat();
-    let pasted = home.pty(&doubled, &[]);
+    let doubled = [first.as_slice(), b"\n", &card_fixture("expiry-v1"), b"\n"].concat();
+    let pasted = home.paste(&doubled, &[]);
     assert_refusal(
         &pasted,
         1,
@@ -427,21 +354,24 @@ fn profile_import_refuses_trailing_input() {
             "get a valid card through a trusted channel and run 'gran profile import'.",
         ),
     );
-    assert_eq!(fs::read(home.path("demo")).unwrap(), record(&first));
+    assert_eq!(fs::read(home.profile("demo")).unwrap(), record(&first));
     for (raw, reason) in [
         (doubled, "card must be one unbroken ASCII line"),
-        (fixture("appended-text"), "card bech32m checksum mismatch"),
         (
-            fixture("unconsumed-body"),
+            card_fixture("appended-text"),
+            "card bech32m checksum mismatch",
+        ),
+        (
+            card_fixture("unconsumed-body"),
             "card contains unconsumed body bytes",
         ),
     ] {
         card_refusal(
-            &pipe(home.import().arg("-"), &raw),
+            &pipe(import(&home).arg("-"), &raw),
             reason,
             "gran profile import",
         );
-        assert_eq!(fs::read(home.path("demo")).unwrap(), record(&first));
+        assert_eq!(fs::read(home.profile("demo")).unwrap(), record(&first));
     }
 }
 
@@ -516,7 +446,7 @@ fn invalid_cards() -> impl Iterator<Item = (Vec<u8>, &'static str)> {
     ];
     matrix
         .into_iter()
-        .map(|(name, reason)| (fixture(name), reason))
+        .map(|(name, reason)| (card_fixture(name), reason))
         .chain(tags.map(|(card, reason)| (card.as_bytes().to_vec(), reason)))
         .chain([
             (b"invalid".to_vec(), "card is missing the bech32m separator"),
@@ -527,10 +457,10 @@ fn invalid_cards() -> impl Iterator<Item = (Vec<u8>, &'static str)> {
 
 #[test]
 fn profile_import_refusals_preserve_existing_profile() {
-    let first = fixture("demo-v1");
+    let first = card_fixture("demo-v1");
     let existing = Home::new();
     success(
-        &pipe(&mut existing.import(), &first),
+        &pipe(&mut import(&existing), &first),
         "Imported profile demo.",
         "demo",
         "example",
@@ -540,12 +470,12 @@ fn profile_import_refusals_preserve_existing_profile() {
     for (invalid, reason) in invalid_cards() {
         for home in [&existing, &fresh] {
             card_refusal(
-                &pipe(home.import().args(["--replace", "-"]), &invalid),
+                &pipe(import(home).args(["--replace", "-"]), &invalid),
                 reason,
                 "gran profile import",
             );
         }
-        assert_eq!(fs::read(existing.path("demo")).unwrap(), record(&first));
+        assert_eq!(fs::read(existing.profile("demo")).unwrap(), record(&first));
         assert!(!fresh.0.join(".config").exists());
     }
 
@@ -554,13 +484,12 @@ fn profile_import_refusals_preserve_existing_profile() {
         (&["--name", "local"], "gran profile import --name local"),
     ] {
         card_refusal(
-            &pipe(fresh.import().args(options), b"invalid"),
+            &pipe(import(&fresh).args(options), b"invalid"),
             "card is missing the bech32m separator",
             retry,
         );
         card_refusal(
-            &fresh
-                .import()
+            &import(&fresh)
                 .args(options)
                 .arg("missing\n\x1b")
                 .output()
@@ -571,12 +500,12 @@ fn profile_import_refusals_preserve_existing_profile() {
     }
     assert!(!fresh.0.join(".config").exists());
 
-    let target = existing.path("demo");
+    let target = existing.profile("demo");
     let quoted = target.to_str().unwrap();
     for mode in [0o640, 0o620, 0o602] {
         fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
         assert_refusal(
-            &pipe(existing.import().arg("--replace"), &first),
+            &pipe(import(&existing).arg("--replace"), &first),
             1,
             &format!(
                 "gran profile import: profile demo is unsafe (permissions {mode:03o} grant unsafe access to group or other); move it aside with mv -i '{quoted}' '{quoted}.unsafe', then run 'gran profile import --name demo' with a trusted card."
@@ -585,10 +514,10 @@ fn profile_import_refusals_preserve_existing_profile() {
         assert_eq!(fs::read(&target).unwrap(), record(&first));
     }
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-    let keyless = record(&fixture("missing-publisher-key"));
+    let keyless = record(&card_fixture("missing-publisher-key"));
     fs::write(&target, &keyless).unwrap();
     assert_refusal(
-        &pipe(existing.import().arg("--replace"), &first),
+        &pipe(import(&existing).arg("--replace"), &first),
         1,
         &format!(
             "gran profile import: profile demo is missing the publisher key; move it aside with mv -i '{quoted}' '{quoted}.unsafe', then run 'gran profile import --name demo' with a trusted card."
@@ -603,14 +532,14 @@ fn profile_import_refusals_preserve_existing_profile() {
     ] {
         let home = Home::new();
         success(
-            &pipe(&mut home.import(), &fixture(input)),
+            &pipe(&mut import(&home), &card_fixture(input)),
             "Imported profile demo.",
             "demo",
             "example",
         );
         assert_eq!(
-            fs::read(home.path("demo")).unwrap(),
-            record(&fixture(canonical))
+            fs::read(home.profile("demo")).unwrap(),
+            record(&card_fixture(canonical))
         );
     }
 }
@@ -641,7 +570,7 @@ fn assert_replacement_review(stderr: &str) {
 fn assert_consumed_stdin_refused(home: &Home, first: &[u8], updated: &[u8]) {
     for options in [&["--replace"][..], &["--replace", "-"], &[], &["-"]] {
         let output = pipe(
-            home.import().args(["--name", "local"]).args(options),
+            import(home).args(["--name", "local"]).args(options),
             updated,
         );
         assert_eq!(output.status.code(), Some(1), "{options:?}: {output:?}");
@@ -655,7 +584,7 @@ fn assert_consumed_stdin_refused(home: &Home, first: &[u8], updated: &[u8]) {
             "{options:?}",
         );
         assert!(!stderr.contains("Type yes"));
-        let saved = fs::read(home.path("local"))
+        let saved = fs::read(home.profile("local"))
             .unwrap_or_else(|error| panic!("read saved profile after refusal: {error}"));
         assert_eq!(saved, record(first));
     }
@@ -664,8 +593,8 @@ fn assert_consumed_stdin_refused(home: &Home, first: &[u8], updated: &[u8]) {
 #[test]
 fn profile_import_requires_confirmation() {
     let home = Home::new();
-    let first = fixture("demo-v1");
-    let initial = pipe(home.import().args(["--name", "local"]), &first);
+    let first = card_fixture("demo-v1");
+    let initial = pipe(import(&home).args(["--name", "local"]), &first);
     assert_lines(
         &success(&initial, "Imported profile local.", "local", "example"),
         &[ONE_PIN, FIRST_SAVE],
@@ -716,7 +645,7 @@ fn profile_import_requires_confirmation() {
         ),
     ] {
         let output = pipe(
-            home.import()
+            import(&home)
                 .args(["card.txt", "--name=local"])
                 .args(options),
             answer,
@@ -733,26 +662,25 @@ fn profile_import_requires_confirmation() {
             prompt
         );
         assert_replacement_review(&stderr);
-        assert_eq!(fs::read(home.path("local")).unwrap(), record(&first));
+        assert_eq!(fs::read(home.profile("local")).unwrap(), record(&first));
     }
 
     assert_consumed_stdin_refused(&home, &first, updated.as_bytes());
 
     let output = pipe(
-        home.import()
-            .args(["--name=local", "--replace", "card.txt"]),
+        import(&home).args(["--name=local", "--replace", "card.txt"]),
         b"yes\n",
     );
     let stderr = success(&output, "Replaced profile local.", "local", "pictures");
     assert_lines(&stderr, &["Replace profile local? Type yes to confirm."]);
     assert!(!stderr.contains(FIRST_SAVE));
     assert_eq!(
-        fs::read(home.path("local")).unwrap(),
+        fs::read(home.profile("local")).unwrap(),
         record(updated.as_bytes())
     );
-    assert!(!home.path("new-suggestion").exists());
+    assert!(!home.profile("new-suggestion").exists());
 
-    let output = home.pty(&first, &["--name=local", "--replace"]);
+    let output = home.paste(&first, &["--name=local", "--replace"]);
     assert_lines(
         &success(&output, "Replaced profile local.", "local", "example"),
         &[
@@ -760,13 +688,13 @@ fn profile_import_requires_confirmation() {
             "Replace profile local? Type yes to confirm.",
         ],
     );
-    assert_eq!(fs::read(home.path("local")).unwrap(), record(&first));
+    assert_eq!(fs::read(home.profile("local")).unwrap(), record(&first));
 }
 
 #[test]
 fn profile_import_reports_independent_overlaps() {
     let home = Home::new();
-    let first = fixture("demo-v1");
+    let first = card_fixture("demo-v1");
     let mut pin_only = decode(&first).unwrap().card().clone();
     pin_only.publisher_key = parse_signing_key(
         "ed25519:3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
@@ -779,15 +707,15 @@ fn profile_import_reports_independent_overlaps() {
         ("key-only", encode(&publisher_only).unwrap()),
     ] {
         success(
-            &pipe(home.import().args(["--name", name]), bytes.as_bytes()),
+            &pipe(import(&home).args(["--name", name]), bytes.as_bytes()),
             &format!("Imported profile {name}."),
             name,
             "example",
         );
     }
-    fs::write(home.path("unavailable"), b"corrupt").unwrap();
+    fs::write(home.profile("unavailable"), b"corrupt").unwrap();
     let stderr = success(
-        &pipe(&mut home.import(), &first),
+        &pipe(&mut import(&home), &first),
         "Imported profile demo.",
         "demo",
         "example",
@@ -811,17 +739,17 @@ fn profile_import_reports_independent_overlaps() {
 
 #[test]
 fn profile_import_store_paths() {
-    let card = fixture("demo-v1");
+    let card = card_fixture("demo-v1");
     let expected = record(&card);
     for xdg in [None, Some(""), Some("relative-config")] {
         let home = Home::new();
-        let mut cmd = home.import();
+        let mut cmd = import(&home);
         if let Some(xdg) = xdg {
             cmd.env("XDG_CONFIG_HOME", xdg);
         }
         let output = pipe(&mut cmd, &card);
         success(&output, "Imported profile demo.", "demo", "example");
-        assert_eq!(fs::read(home.path("demo")).unwrap(), expected);
+        assert_eq!(fs::read(home.profile("demo")).unwrap(), expected);
         assert!(!home.0.join("relative-config").exists());
     }
 
@@ -829,7 +757,7 @@ fn profile_import_store_paths() {
     let xdg = home.0.join("config");
     let xdg_store = xdg.join("granary/profiles");
     let output = pipe(
-        home.import()
+        import(&home)
             .env_remove("HOME")
             .env("XDG_CONFIG_HOME", &xdg)
             .args(["--name", "lower-xdg"]),
@@ -847,7 +775,7 @@ fn profile_import_store_paths() {
     );
     assert!(!home.0.join(".config").exists());
 
-    let output = pipe(home.import().args(["--name=lower-home"]), &card);
+    let output = pipe(import(&home).args(["--name=lower-home"]), &card);
     success(
         &output,
         "Imported profile lower-home.",
@@ -856,7 +784,7 @@ fn profile_import_store_paths() {
     );
     let override_dir = home.0.join("override");
     let output = pipe(
-        home.import()
+        import(&home)
             .env("XDG_CONFIG_HOME", &xdg)
             .env("GRANARY_PROFILE_DIR", &override_dir),
         &card,
@@ -868,7 +796,7 @@ fn profile_import_store_paths() {
     for value in ["", "relative-override"] {
         assert_refusal(
             &pipe(
-                home.import()
+                import(&home)
                     .env("XDG_CONFIG_HOME", &xdg)
                     .env("GRANARY_PROFILE_DIR", value),
                 &card,
@@ -878,7 +806,7 @@ fn profile_import_store_paths() {
         );
     }
     for value in [None, Some(""), Some("relative-home")] {
-        let mut cmd = home.import();
+        let mut cmd = import(&home);
         match value {
             None => cmd.env_remove("HOME"),
             Some(value) => cmd.env("HOME", value),
@@ -892,11 +820,11 @@ fn profile_import_store_paths() {
 
     fs::set_permissions(&xdg, fs::Permissions::from_mode(0o770)).unwrap();
     assert_refusal(
-        &pipe(home.import().env("XDG_CONFIG_HOME", &xdg), &card),
+        &pipe(import(&home).env("XDG_CONFIG_HOME", &xdg), &card),
         1,
         "gran profile import: permissions 770 grant unsafe access to group or other; check the selected profile directory or set GRANARY_PROFILE_DIR to an absolute private directory, then run 'gran profile import --help'.",
     );
-    assert!(!home.path("demo").exists());
+    assert!(!home.profile("demo").exists());
     assert!(!xdg_store.join("demo.card").exists());
     assert!(!home.0.join("relative-override").exists());
     assert!(!home.0.join("relative-home").exists());
@@ -904,16 +832,16 @@ fn profile_import_store_paths() {
         fs::read(xdg_store.join("lower-xdg.card")).unwrap(),
         expected
     );
-    assert_eq!(fs::read(home.path("lower-home")).unwrap(), expected);
+    assert_eq!(fs::read(home.profile("lower-home")).unwrap(), expected);
 }
 
 #[test]
 fn profile_import_refuses_busy_lock() {
     let home = Home::new();
-    let card = fixture("demo-v1");
-    let output = pipe(home.import().arg("--name=existing"), &card);
+    let card = card_fixture("demo-v1");
+    let output = pipe(import(&home).arg("--name=existing"), &card);
     success(&output, "Imported profile existing.", "existing", "example");
-    let lock_path = home.path("existing").with_file_name(".import.lock");
+    let lock_path = home.profile("existing").with_file_name(".import.lock");
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -924,7 +852,7 @@ fn profile_import_refuses_busy_lock() {
         (&[][..], "gran profile import"),
         (&["--name", "local"][..], "gran profile import --name local"),
     ] {
-        let output = pipe(home.import().args(name), &card);
+        let output = pipe(import(&home).args(name), &card);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -941,23 +869,94 @@ fn profile_import_refuses_busy_lock() {
             "{stderr}"
         );
     }
-    assert!(!home.path("demo").exists());
-    assert!(!home.path("local").exists());
-    assert_eq!(fs::read(home.path("existing")).unwrap(), record(&card));
+    assert!(!home.profile("demo").exists());
+    assert!(!home.profile("local").exists());
+    assert_eq!(fs::read(home.profile("existing")).unwrap(), record(&card));
 }
 
 #[test]
 fn profile_import_accepts_maximum_card_from_file_and_stdin() {
-    let card = fixture("max-size-extension");
+    let card = card_fixture("max-size-extension");
     assert_eq!(card.len(), 1657);
     let file = Home::new();
     file.file("card.txt", &card);
     let stdin = Home::new();
     for (home, output) in [
-        (&file, file.import().arg("card.txt").output().unwrap()),
-        (&stdin, pipe(stdin.import().arg("-"), &card)),
+        (&file, import(&file).arg("card.txt").output().unwrap()),
+        (&stdin, pipe(import(&stdin).arg("-"), &card)),
     ] {
         success(&output, "Imported profile demo.", "demo", "example");
-        assert_eq!(fs::read(home.path("demo")).unwrap(), record(&card));
+        assert_eq!(fs::read(home.profile("demo")).unwrap(), record(&card));
+    }
+}
+
+#[test]
+fn profile_import_prints_shell_safe_explicit_mount() {
+    use granary_net::b64::encode_pin;
+
+    let home = Home::new();
+    let raw = card_fixture("expiry-v1");
+    let mut card = decode(&raw).unwrap().card().clone();
+    let endpoint = "https://example.test/a'b;$HOME&(demo)";
+    card.endpoint = endpoint.to_owned();
+    card.pins = vec![[0x11; 32], [0x22; 32]];
+    let encoded = encode(&card).unwrap();
+    let pins = format!(
+        "sha256/{},sha256/{}",
+        encode_pin(&[0x11; 32]),
+        encode_pin(&[0x22; 32])
+    );
+    let publisher = format!("ed25519:{}", hex(&card.publisher_key));
+
+    for status in [
+        "Imported profile demo.",
+        "Profile demo already has these connection settings.",
+    ] {
+        let output = pipe(import(&home).arg("-"), encoded.as_bytes());
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<_> = stdout.lines().collect();
+        let [actual_status, prepare, mount] = lines.as_slice() else {
+            panic!("expected a status and two mount instruction lines: {stdout:?}");
+        };
+        assert_eq!(*actual_status, status);
+        assert_eq!(*prepare, "mkdir -p './mnt'");
+        assert_eq!(
+            *mount,
+            format!(
+                "gran mount 'example' './mnt' --endpoint 'https://example.test/a'\\''b;$HOME&(demo)' --pin '{pins}' --root-key '{publisher}' --cache-dir './granary-mount-cache' --foreground"
+            ),
+        );
+        let output = Command::new("/bin/sh")
+            .current_dir(&home.0)
+            .arg("-c")
+            .arg(format!(
+                "gran() {{ printf '%s\\000' \"$@\"; }}\n{prepare}\n{mount}"
+            ))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert!(home.0.join("mnt").is_dir());
+        let argv = output.stdout.strip_suffix(b"\0").unwrap();
+        let argv: Vec<_> = argv.split(|byte| *byte == 0).collect();
+        assert_eq!(
+            argv,
+            [
+                "mount",
+                "example",
+                "./mnt",
+                "--endpoint",
+                endpoint,
+                "--pin",
+                pins.as_str(),
+                "--root-key",
+                publisher.as_str(),
+                "--cache-dir",
+                "./granary-mount-cache",
+                "--foreground",
+            ]
+            .map(str::as_bytes),
+        );
     }
 }

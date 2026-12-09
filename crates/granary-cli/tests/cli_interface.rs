@@ -7,6 +7,10 @@ use std::os::{
 };
 use std::process::{Command, Output, Stdio};
 
+#[expect(
+    dead_code,
+    reason = "the interface suite only uses gran_command from shared test support"
+)]
 mod support;
 use support::gran_command;
 
@@ -541,7 +545,8 @@ fn cat_takes_attached_option_values() {
                 "gran cat: --pin sha256/... is required: cat reads through a granary server ",
                 "over pinned TLS, and there is no unpinned route. GRANARY_TLS_PINS is NOT ",
                 "read on this path — an exported value does not supply this, deliberately ",
-                "(see `parse_cat`); run 'gran cat --help' for usage.\n",
+                "(see `parse_cat`); select a saved profile as <volume>@<profile> or supply ",
+                "--endpoint and --pin; run 'gran cat --help' for usage.\n",
             ),
         ),
         (
@@ -638,6 +643,12 @@ fn completion_scripts_and_queries_use_the_command_tree() {
         ("", &["harvest", "src", "--"][..], ""),
         ("--cache-dir=x", &["cat"][..], ":files:--cache-dir=\n"),
         ("--pi", &["cat", "--seq=3"][..], "--pin\n"),
+        ("--pi", &["cat", "volume@local"][..], ""),
+        (
+            "--cache",
+            &["cat", "volume@local", "file"][..],
+            "--cache-dir\n",
+        ),
         // A separate file value spelled like an option is not completed as
         // a file name (`./-x` is the spelling every parser accepts).
         ("-", &["--log-file"][..], ""),

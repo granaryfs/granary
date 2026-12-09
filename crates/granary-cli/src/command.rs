@@ -16,11 +16,12 @@ mod completion;
 mod explore;
 pub(crate) mod profile;
 
-use completion::Value::{self, Choices, Path, Switch, Word};
+use completion::Value::{self, Choices, Path, Switch, TrustWord, Word};
 
 struct Command {
     name: &'static str,
     help: &'static str,
+    help_footer: Option<&'static str>,
     summary: &'static str,
     options: &'static [(&'static str, Value)],
     positionals: &'static [Value],
@@ -38,10 +39,18 @@ impl Command {
         Self {
             name,
             help,
+            help_footer: None,
             summary,
             options,
             positionals,
             children: None,
+        }
+    }
+
+    fn render_help(&self) -> String {
+        match self.help_footer {
+            Some(footer) => format!("{}\n\n{footer}", self.help),
+            None => self.help.to_owned(),
         }
     }
 }
@@ -79,9 +88,9 @@ const SUPPORT_HELP: &str = "gran support-bundle <mountpoint> --output <file>\n\
          --store-dir <dir|none> --mountpoint <dir|unknown>";
 
 const CAT_OPTIONS: &[(&str, Value)] = &[
-    ("--endpoint", Word),
-    ("--pin", Word),
-    ("--root-key", Word),
+    ("--endpoint", TrustWord),
+    ("--pin", TrustWord),
+    ("--root-key", TrustWord),
     ("--seq", Word),
     ("--cache-dir", Path),
     ("--wire-snapshot", Path),
@@ -94,6 +103,12 @@ pub(super) fn cat_accepts_attached_value(name: &str) -> bool {
     CAT_OPTIONS
         .iter()
         .any(|(option, kind)| *option == name && !matches!(kind, Switch))
+}
+
+pub(super) fn cat_trust_flag(name: &str) -> bool {
+    CAT_OPTIONS
+        .iter()
+        .any(|(option, kind)| *option == name && matches!(kind, TrustWord))
 }
 
 pub(super) const REFUSES_LOGGING: &[&str] = &["overlay", "profile"];
@@ -143,13 +158,16 @@ const COMMANDS: &[Command] = &[
         ],
         &[Path, Path, Word],
     ),
-    Command::new(
-        "cat",
-        CAT_HELP,
-        "Read a file from a published version",
-        CAT_OPTIONS,
-        &[Word, Word],
-    ),
+    Command {
+        help_footer: Some(STORE_HELP),
+        ..Command::new(
+            "cat",
+            CAT_HELP,
+            "Read a file from a published version",
+            CAT_OPTIONS,
+            &[Word, Word],
+        )
+    },
     Command::new(
         "recover",
         recover::HELP,
@@ -290,13 +308,20 @@ const COMMANDS: &[Command] = &[
     ),
 ];
 
-const PROFILE_COMMANDS: &[Command] = &[Command::new(
-    "import",
-    profile::HELP,
-    "Import a public connection card",
-    &[("--name", Word), ("--replace", Switch)],
-    &[Path],
-)];
+pub(super) const STORE_HELP: &str = "\
+Profiles on Linux and macOS are stored in $XDG_CONFIG_HOME/granary/profiles, or $HOME/.config/granary/profiles if XDG_CONFIG_HOME is unset, empty or relative.\n\
+Set GRANARY_PROFILE_DIR to an absolute directory to override the store location.";
+
+const PROFILE_COMMANDS: &[Command] = &[Command {
+    help_footer: Some(STORE_HELP),
+    ..Command::new(
+        "import",
+        profile::HELP,
+        "Import a public connection card",
+        &[("--name", Word), ("--replace", Switch)],
+        &[Path],
+    )
+}];
 
 const OVERLAY_COMMANDS: &[Command] = &[
     Command::new(
@@ -369,7 +394,7 @@ pub(super) fn request(args: &[OsString]) -> Option<Request<'_>> {
         [alias, path @ ..] if alias == "help" => Request::CommandHelp(help_for(path)?),
         [command, operands @ ..] if command == "completion" => {
             if matches!(operands, [help] if is_help(help)) {
-                Request::CommandHelp(find_command(COMMANDS, command)?.help.into())
+                Request::CommandHelp(find_command(COMMANDS, command)?.render_help())
             } else {
                 Request::Completion(operands)
             }
@@ -564,7 +589,7 @@ pub(super) fn help_for(path: &[OsString]) -> Option<String> {
     for (index, name) in path.iter().enumerate() {
         let command = find_command(commands, name)?;
         if index + 1 == path.len() {
-            return Some(command.help.into());
+            return Some(command.render_help());
         }
         commands = command.children?;
     }
@@ -608,6 +633,11 @@ fn write_information<T: AsRef<str>>(render: impl FnOnce(bool) -> T) -> ExitCode 
 /// it.
 pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --pin sha256/... \
      [--root-key ed25519:<64 hex>] [--seq N] [--cache-dir <path>]\n\
+     gran cat <volume>@<profile> <path> [--seq N] [--cache-dir <path>] \
+     [--wire-snapshot <path> --wire-run-id <id> --wire-role <role>]\n\
+     \x20        A saved profile supplies the endpoint, TLS pins and mandatory publisher key.\n\
+     \x20        Profile reads require a live pinned connection and a valid publisher signature;\n\
+     \x20        they are never served from the cache when the transport is unreachable.\n\
      \x20        WITH --root-key: the content, the structure AND the root \
      SIGNATURE are checked.\n\
      \x20        WITHOUT it: content and structure only — the bytes are what \
@@ -708,3 +738,6 @@ const VERIFY_HELP: &str = "gran verify [--] <store-or-cache-root>\n\
      \x20        Diagnostics on stderr. Exit 0 clean / 1 findings / 2 \
      cannot-open,\n\
      \x20        or the findings could not be written to stdout.";
+
+#[cfg(test)]
+mod tests;
