@@ -1787,6 +1787,54 @@ fn when_both_floors_block_the_refusal_names_both_and_carries_the_basis() {
     }
 }
 
+#[test]
+fn when_only_the_shared_floor_blocks_discovery() {
+    let tree = PublishedTree::publish("shared-floor-only");
+    for (root_key, trust_server, expected_mode) in [
+        (Some(Box::new(*tree.key.public_key())), false, "--root-key"),
+        (None, true, "--trust-server"),
+    ] {
+        let cache_dir = scratch_cache_dir();
+        {
+            let mut cache = Cache::open(&cache_dir.0, 1_000_000, &origin()).unwrap();
+            cache.raise_anchor(&tree.volume, Some(2), crate::cache::HintUpdate::Unchanged);
+            assert_eq!(
+                cache.read_anchor(&tree.volume).map(|anchor| anchor.seq),
+                Some(2)
+            );
+            assert_eq!(cache.read_mount_anchor(&tree.volume), None);
+        }
+
+        let error = MountSession::open(
+            remote_handle(&tree.mem),
+            tree.volume.clone(),
+            root_key,
+            None,
+            trust_server,
+            None,
+            &cache_dir.0,
+            1_000_000,
+            &origin(),
+            MountOptions::default(),
+            &mut Vec::new(),
+        )
+        .expect_err("the shared floor must refuse discovery of sequence 1");
+        assert!(
+            matches!(
+                error,
+                MountError::StaleHead {
+                    candidate: 1,
+                    mount_floor: 0,
+                    shared_floor: 2,
+                    kind: FloorKind::Shared,
+                    mode,
+                } if mode == expected_mode
+            ),
+            "wanted a shared-only refusal in {expected_mode}, got {error:?}"
+        );
+    }
+}
+
 /// A floor that cannot be PERSISTED refuses the mount, in the two modes
 /// that keep one. Otherwise the mount accepts seq N, stores nothing, and
 /// the next discovery is free to accept an authentic older seq with the
