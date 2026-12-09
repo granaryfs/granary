@@ -98,17 +98,19 @@ const CAT_OPTIONS: &[(&str, Value)] = &[
     ("--wire-role", Word),
 ];
 
-/// Whether `gran cat` takes `name` with an attached value (`--seq=7`).
-pub(super) fn cat_accepts_attached_value(name: &str) -> bool {
+fn cat_option_kind(name: &str) -> Option<Value> {
     CAT_OPTIONS
         .iter()
-        .any(|(option, kind)| *option == name && !matches!(kind, Switch))
+        .find_map(|&(option, kind)| (option == name).then_some(kind))
+}
+
+/// Whether `gran cat` takes `name` with an attached value (`--seq=7`).
+pub(super) fn cat_accepts_attached_value(name: &str) -> bool {
+    cat_option_kind(name).is_some_and(|kind| !matches!(kind, Switch))
 }
 
 pub(super) fn cat_trust_flag(name: &str) -> bool {
-    CAT_OPTIONS
-        .iter()
-        .any(|(option, kind)| *option == name && matches!(kind, TrustWord))
+    matches!(cat_option_kind(name), Some(TrustWord))
 }
 
 pub(super) const REFUSES_LOGGING: &[&str] = &["overlay", "profile"];
