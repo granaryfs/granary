@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2247
+// @file-disposition-lines: 2252
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink whose writes never block on the destination, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the granary CLI. `gran thresh <file>` prints the grain
@@ -109,6 +109,7 @@ mod terminal;
 mod logging;
 
 mod command;
+use command::profile;
 
 /// Build the CLI's log filter from a raw `RUST_LOG` value, WITHOUT writing
 /// anything, and hand any complaint back to the caller instead of printing it.
@@ -194,8 +195,7 @@ fn main() -> ExitCode {
     }
     // Kept for the cases early dispatch cannot answer: a set-ID run, whose
     // logging options are stripped unread below, with a malformed one before
-    // an information request (help, version, completion), `overlay` or
-    // `support-bundle`.
+    // an information request or an early verb.
     let logging_refusal = logging::Flags::split(process_args.iter().cloned()).err();
     // What the refused options stood before, read past each malformed one
     // alone, so a request after them is still seen as that request.
@@ -220,7 +220,7 @@ fn main() -> ExitCode {
     // refused with the logging problem, as an ordinary run's is, never read
     // as the verb's own operands (`mount --help` is not a value).
     // `mount.gran` has no verb: its first operand is a device, which may be
-    // named `overlay` or `support-bundle`.
+    // named after an early verb.
     if !mount_gran
         && let Some(exit) = after_stripped_logging_either(
             after_refused.as_deref().unwrap_or(&args),
@@ -393,16 +393,16 @@ fn main() -> ExitCode {
 /// The answer for arguments early dispatch could not take because their
 /// logging options did not split, after a set-ID run stripped those options
 /// unread: an information request is refused with the logging problem, and
-/// so are `overlay`, `support-bundle` and `explore`, which are answered before
+/// so are `overlay`, `profile`, `support-bundle` and `explore`, which are answered before
 /// logging starts and otherwise would be routed as unknown commands. Anything
 /// else runs on. Without a refusal there is nothing to answer here: options
-/// that split leave every such request, `overlay`, `support-bundle` and
-/// `explore` to [`early_command`].
+/// that split leave every such request, `overlay`, `profile`, `support-bundle`
+/// and `explore` to [`early_command`].
 fn after_stripped_logging(args: &[OsString], logging_refusal: Option<&str>) -> Option<ExitCode> {
     let refusal = logging_refusal?;
     let early_verb = matches!(
         args.first().and_then(|first| first.to_str()),
-        Some("overlay" | "support-bundle" | "explore")
+        Some("overlay" | "profile" | "support-bundle" | "explore")
     );
     (early_verb || command::request(args).is_some()).then(|| logging::refuse_value(&refusal))
 }
@@ -430,13 +430,15 @@ fn early_command(args: &[OsString]) -> Option<ExitCode> {
     if args.is_empty() && !flags.has_log_options() {
         return Some(command::brief_usage());
     }
-    // Offline overlay refusals use fixed redacted JSON on stderr, so the
-    // logging options that would reroute stderr are refused by name, before
-    // any help request is answered.
-    if args.first().is_some_and(|command| command == "overlay") && flags.has_log_options() {
+    // These offline commands report directly to the terminal before logging
+    // setup. Refuse explicit logging options before answering their help.
+    if flags.has_log_options()
+        && let Some(verb) = args.first().and_then(|word| word.to_str())
+        && command::REFUSES_LOGGING.contains(&verb)
+    {
         return Some(usage(
-            format_args!("gran overlay: logging options are not accepted"),
-            "gran overlay --help",
+            format_args!("gran {verb}: logging options are not accepted"),
+            &format!("gran {verb} --help"),
         ));
     }
     // An information request (help, version, completion) is answered here,
@@ -473,6 +475,9 @@ fn early_command(args: &[OsString]) -> Option<ExitCode> {
     }
     if command == "overlay" {
         return Some(overlay_discard::invoke(operands));
+    }
+    if command == "profile" {
+        return Some(profile::invoke(operands));
     }
     None
 }

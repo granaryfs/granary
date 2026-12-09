@@ -6,7 +6,7 @@ use std::{
     process::ExitCode,
 };
 
-use super::{COMMANDS, Command, find_command, write_information};
+use super::{COMMANDS, Command, REFUSES_LOGGING, find_command, write_information};
 use crate::{logging::split_attached_long_option, terminal};
 
 #[derive(Clone, Copy)]
@@ -29,9 +29,8 @@ impl Value {
 
 pub(super) const SHELLS: &[&str] = &["bash", "zsh", "fish"];
 
-/// The commands whose parsers take `--` before their operands
-/// (`main.rs`: thresh and harvest arms, `parse_verify`).
-const OPERAND_MARKER_COMMANDS: &[&str] = &["thresh", "harvest", "verify"];
+/// Commands whose parsers use `--` to end options.
+const OPERAND_MARKER_COMMANDS: &[&str] = &["thresh", "harvest", "verify", "import"];
 pub(super) const GLOBAL_OPTIONS: &[(&str, Value)] = &[
     ("-q", Value::Switch),
     ("--quiet", Value::Switch),
@@ -73,7 +72,8 @@ fn candidates(prefix: &OsString, previous: &[OsString]) -> Vec<String> {
     let Some(walk) = Walk::over(previous) else {
         return Vec::new();
     };
-    if walk.value.is_none()
+    if !walk.operands_only
+        && walk.value.is_none()
         && let Some(candidates) = attached_value_candidates(&walk.scope, prefix)
     {
         return candidates;
@@ -90,9 +90,9 @@ struct Walk {
     value: Option<Value>,
     /// Whether the current command has had any word after its name.
     started: bool,
-    /// `overlay` refuses logging options, so it is not offered after one.
+    /// Offline commands that refuse logging options are hidden after one.
     logging: bool,
-    /// After `--` (thresh, harvest, verify) every word is an operand.
+    /// After the operand marker every word is an operand.
     operands_only: bool,
 }
 
@@ -128,11 +128,11 @@ impl Walk {
             return Some(());
         }
         // thresh and harvest read `--` only before their first operand;
-        // verify reads it anywhere.
+        // verify and profile import read it anywhere.
         if word == "--"
             && let Scope::Command(command) = self.scope
             && OPERAND_MARKER_COMMANDS.contains(&command.name)
-            && (self.positional == 0 || command.name == "verify")
+            && (self.positional == 0 || matches!(command.name, "verify" | "import"))
         {
             self.operands_only = true;
             self.started = true;
@@ -156,7 +156,10 @@ impl Walk {
             return Some(());
         } else if let Some(commands) = self.scope.children() {
             let command = find_command(commands, word)?;
-            if self.logging && matches!(self.scope, Scope::Root) && command.name == "overlay" {
+            if self.logging
+                && matches!(self.scope, Scope::Root)
+                && REFUSES_LOGGING.contains(&command.name)
+            {
                 return None;
             }
             self.scope = if matches!(self.scope, Scope::Help(_)) {
@@ -186,7 +189,16 @@ impl Walk {
             if !(matches!(kind, Value::Path) && prefix.starts_with('-')) {
                 results.extend(kind.suggestions());
             }
+        } else if self.operands_only
+            && matches!(scope, Scope::Command(command) if command.name == "import")
+        {
+            if self.positional == 0 {
+                results.push(":files");
+            }
         } else {
+            if matches!(scope, Scope::Command(command) if command.name == "import") {
+                results.extend(["--name=", "--"]);
+            }
             results.extend(scope.options().iter().map(|(name, _)| *name));
             if matches!(scope, Scope::Root) || (!self.started && matches!(scope, Scope::Command(_)))
             {
@@ -201,7 +213,7 @@ impl Walk {
                     commands
                         .iter()
                         .map(|command| command.name)
-                        .filter(|name| !(root && self.logging && *name == "overlay")),
+                        .filter(|name| !(root && self.logging && REFUSES_LOGGING.contains(name))),
                 );
             } else if let Scope::Command(command) = scope
                 && (self.operands_only || !prefix.starts_with('-'))
@@ -250,12 +262,14 @@ impl Scope {
     }
 
     /// The option name and value of `word` in `--name=value` form, where
-    /// this scope accepts that form: the global options, `gran cat`'s, and
-    /// `gran explore`'s Status options.
+    /// this scope accepts that form.
     fn attached_option<'a>(&self, word: &'a OsStr) -> Option<(&'a str, &'a OsStr)> {
         match self {
             Self::Root => split_attached_long_option(word),
             Self::Command(command) if command.name == "cat" => split_attached_long_option(word),
+            Self::Command(command) if command.name == "import" => {
+                split_attached_long_option(word).filter(|(name, _)| *name == "--name")
+            }
             Self::Command(command) if command.name == "explore" => split_attached_long_option(word)
                 .filter(|(name, _)| super::explore::STATUS_OPTIONS.contains(name)),
             Self::Command(_) | Self::Help(_) => None,

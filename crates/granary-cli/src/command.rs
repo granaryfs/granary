@@ -14,6 +14,7 @@ use crate::{
 
 mod completion;
 mod explore;
+pub(crate) mod profile;
 
 use completion::Value::{self, Choices, Path, Switch, Word};
 
@@ -94,6 +95,8 @@ pub(super) fn cat_accepts_attached_value(name: &str) -> bool {
         .iter()
         .any(|(option, kind)| *option == name && !matches!(kind, Switch))
 }
+
+pub(super) const REFUSES_LOGGING: &[&str] = &["overlay", "profile"];
 
 const COMMANDS: &[Command] = &[
     Command::new(
@@ -178,6 +181,20 @@ const COMMANDS: &[Command] = &[
              \n\
              Run 'gran overlay discard --help' or 'gran overlay reconcile --help'.",
             "Inspect, discard, or reconcile local overlays",
+            &[],
+            &[],
+        )
+    },
+    Command {
+        children: Some(PROFILE_COMMANDS),
+        ..Command::new(
+            "profile",
+            "gran profile <command>\n\
+             \n\
+             \x20  import    Import a public connection card\n\
+             \n\
+             Run 'gran profile import --help'.",
+            "Manage saved connection profiles",
             &[],
             &[],
         )
@@ -272,6 +289,14 @@ const COMMANDS: &[Command] = &[
         &[Choices(completion::SHELLS)],
     ),
 ];
+
+const PROFILE_COMMANDS: &[Command] = &[Command::new(
+    "import",
+    profile::HELP,
+    "Import a public connection card",
+    &[("--name", Word), ("--replace", Switch)],
+    &[Path],
+)];
 
 const OVERLAY_COMMANDS: &[Command] = &[
     Command::new(
