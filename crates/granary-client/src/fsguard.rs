@@ -49,13 +49,14 @@
 //! machine, which is outside the trust domain these guards defend:
 //! that attacker can write INTO the root, not load kernel drivers.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 pub(crate) mod at;
 mod private_archive;
+pub(crate) mod profile;
 pub use private_archive::{
     ArchiveSources, MountedNamespace, PrivateArchiveError, PrivateArchiveErrorClass,
     PrivateArchiveParent, PrivateArchiveRefusal, prepare_private_archive_parent, prove_mountpoint,
@@ -99,8 +100,12 @@ pub(crate) enum MarkerProbe {
 /// a name nothing can reach — not an attack, but not a lock or a
 /// journal either, and refusing costs the caller one retry.
 fn refuse_non_sole_regular(f: File, path: &Path, what: &str) -> io::Result<File> {
+    check_sole_regular(&f.metadata()?, path, what)?;
+    Ok(f)
+}
+
+fn check_sole_regular(meta: &Metadata, path: &Path, what: &str) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
-    let meta = f.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -117,7 +122,7 @@ fn refuse_non_sole_regular(f: File, path: &Path, what: &str) -> io::Result<File>
             ),
         ));
     }
-    Ok(f)
+    Ok(())
 }
 
 fn refuse_non_regular(f: File, path: &Path) -> io::Result<File> {

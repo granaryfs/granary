@@ -5,7 +5,6 @@
 
 use super::{DURABILITY, FOREIGN, Refusal};
 use nix::{
-    dir::Dir,
     fcntl::{OFlag, openat},
     sys::stat::Mode,
 };
@@ -13,7 +12,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io,
-    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+    os::unix::fs::MetadataExt as _,
 };
 
 const OPEN: OFlag = OFlag::O_NOFOLLOW
@@ -85,20 +84,7 @@ thread_local! {
 }
 
 pub(super) fn names(directory: &File) -> Result<Vec<OsString>, Error> {
-    // A fresh open description keeps enumeration offsets out of the held fd.
-    let fd =
-        openat(directory, ".", OPEN | OFlag::O_DIRECTORY, Mode::empty()).map_err(|_| Error::Io)?;
-    let entries = Dir::from_fd(fd).map_err(|_| Error::Io)?;
-    entries
-        .into_iter()
-        .filter_map(|entry| match entry {
-            Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
-            Ok(entry) => Some(Ok(
-                OsStr::from_bytes(entry.file_name().to_bytes()).to_owned()
-            )),
-            Err(_) => Some(Err(Error::Io)),
-        })
-        .collect()
+    crate::fsguard::at::names(directory).map_err(|_| Error::Io)
 }
 
 pub(super) fn identity(file: &File) -> io::Result<(u64, u64)> {

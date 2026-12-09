@@ -25,6 +25,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{FileStat, Mode, fstatat};
@@ -100,6 +101,14 @@ pub(crate) fn anchor(path: &Path, follow: bool) -> io::Result<File> {
             nix::fcntl::open(path, flags, Mode::empty())
         })?));
     }
+    let trimmed = nofollow_path(path)?;
+    Ok(File::from(retrying(|| {
+        nix::fcntl::open(trimmed, flags | OFlag::O_NOFOLLOW, Mode::empty())
+    })?))
+}
+
+/// Preserve native ancestor spelling while making a no-follow leaf open bind.
+pub(crate) fn nofollow_path(path: &Path) -> io::Result<&Path> {
     // A trailing slash makes the kernel resolve a final symlink even under
     // `O_NOFOLLOW` (`link/` names the link's target), so it is removed
     // first; `/` itself stays `/`.
@@ -118,10 +127,7 @@ pub(crate) fn anchor(path: &Path, follow: bool) -> io::Result<File> {
             "a path ending in `/.` or `/..` cannot be anchored without following",
         ));
     }
-    let trimmed = Path::new(OsStr::from_bytes(trimmed));
-    Ok(File::from(retrying(|| {
-        nix::fcntl::open(trimmed, flags | OFlag::O_NOFOLLOW, Mode::empty())
-    })?))
+    Ok(Path::new(OsStr::from_bytes(trimmed)))
 }
 
 /// Open the directory `name` directly under `parent` for search only,
@@ -192,10 +198,22 @@ pub(crate) fn kind(parent: &File, name: &OsStr) -> io::Result<EntryKind> {
     Ok(stat_kind(&stat(parent, name)?))
 }
 
-fn stat(parent: &File, name: &OsStr) -> io::Result<FileStat> {
+/// Stat `name` under the held directory without following a symlink.
+pub(super) fn stat(parent: &File, name: &OsStr) -> io::Result<FileStat> {
     Ok(retrying(|| {
         fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
     })?)
+}
+
+/// Wait for a Linux rename holding this directory's inode lock to finish.
+#[cfg(target_os = "linux")]
+pub(super) fn wait_for_rename(parent: &File) -> io::Result<()> {
+    // The first readdir on a fresh stream calls getdents, whose directory
+    // iteration takes the inode lock shared. Rename holds it exclusively
+    // through the dcache update. Only one batch of directory entries is read.
+    let mut entries = Dir::from_fd(directory(parent, OsStr::new("."))?.into())?.into_iter();
+    retrying(|| entries.next().transpose())?;
+    Ok(())
 }
 
 pub(crate) fn stat_kind(stat: &FileStat) -> EntryKind {
@@ -221,6 +239,22 @@ pub(crate) fn is_symlink(parent: &File, name: &OsStr) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// List just the names through a fresh reader of the pinned directory.
+/// Its independent open file description leaves the held handle's offset alone.
+pub(crate) fn names(parent: &File) -> io::Result<Vec<OsString>> {
+    let entries = Dir::from_fd(directory(parent, OsStr::new("."))?.into())?;
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
+            Ok(entry) => Some(Ok(
+                OsStr::from_bytes(entry.file_name().to_bytes()).to_owned()
+            )),
+            Err(error) => Some(Err(error.into())),
+        })
+        .collect()
 }
 
 /// List the pinned directory from the beginning, excluding `.` and `..`.
@@ -340,9 +374,8 @@ impl<T, E, I: Iterator<Item = Result<T, E>>> Iterator for ThroughFirstError<I> {
     }
 }
 
-/// Make `call` again while it fails with `EINTR`, as std's own opens do
-/// (`cvt_r`): an interrupted open or stat is not a refusal.
-fn retrying<T>(mut call: impl FnMut() -> nix::Result<T>) -> nix::Result<T> {
+/// Retry `call` on `EINTR`, as std's `cvt_r` does for interrupted syscalls.
+pub(super) fn retrying<T>(mut call: impl FnMut() -> nix::Result<T>) -> nix::Result<T> {
     loop {
         match call() {
             Err(Errno::EINTR) => {}
