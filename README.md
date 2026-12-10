@@ -32,30 +32,65 @@ development may change.
 
 ## Roadmap
 
-Coming next:
+### Available
 
-- A pilot of read-only mounts that can follow new versions as they are
-  published ([#132](https://github.com/granaryfs/granary/issues/132)).
+- **Run a native Linux trial.** The trial is available on Ubuntu 24.04 amd64.
+  Install the package, start the loopback demo, import its connection card,
+  and read a signed sample on the same host.
+  [v0.0.1-trial.1 prerelease](https://github.com/granaryfs/granary/releases/tag/v0.0.1-trial.1)
+  · [Walkthrough](#native-linux-trial)
+  · [Milestone #7](https://github.com/granaryfs/granary/milestone/7)
 
-Planned:
+  Trial acceptance passed on the released package.
+  [#129](https://github.com/granaryfs/granary/issues/129)
 
-- **A global namespace.** A cell is an organisation's naming domain, named by
-  its DNS domain, with paths such as `/gran/example.com/<volume>/`. Clients
-  find a cell's servers through DNS SVCB records and pin its Ed25519 key.
-- **Replicas and regions.** Read-only replicas near clients, with each
-  volume's writes served from one home region.
-- **Snapshots and reclamation.** Named snapshots under `.gran/snapshots/`,
-  rollback by republishing an earlier root, and garbage collection of data no
-  retained version references.
-- **Enterprise identity.** Kerberos and Active Directory sign-in, directory
-  ACLs and volume quotas.
-- **AFS migration.** `gran harvest` from a mounted AFS tree, a read-only AFS
-  gateway, and an NFS gateway for older Unix systems.
-- **More clients.** macOS (FSKit) and Windows (WinFsp or ProjFS) clients,
-  and FUSE mounts on the BSDs.
+### Active
 
-[Milestones](https://github.com/granaryfs/granary/milestones) track the work as
-it is scheduled.
+- **Correct `gran recover` outcomes.** Preserve recovery's pending refusal
+  reports across interruptions and document when a report counts as delivered.
+  [Milestone #6](https://github.com/granaryfs/granary/milestone/6)
+  · [#108](https://github.com/granaryfs/granary/issues/108)
+
+### Next
+
+1. **Pilot versioned read-only mounts.** Opt in to newer signed publications
+   through `latest` and read a retained sequence through `@seq`.
+   Ordinary read-only mounts stay pinned.
+   [Milestone #8](https://github.com/granaryfs/granary/milestone/8)
+   · [#132](https://github.com/granaryfs/granary/issues/132)
+2. **Browse published revisions in `gran explore`.** Choose a revision and
+   browse its folders and preview files in a terminal without mounting it.
+   [Milestone #9](https://github.com/granaryfs/granary/milestone/9)
+   · [#93](https://github.com/granaryfs/granary/issues/93)
+
+The mount pilot's baseline measurement can run alongside the native trial.
+Revision browsing can proceed independently of the pilot.
+
+### Planned
+
+- **Operate a durable publishing service.** Set up a Linux authority, enroll a
+  publisher, publish a signed tree, and rehearse revocation and recovery.
+- **Mount volumes at the same path across machines.** A cell is an
+  organisation's naming domain. Clients find its servers through DNS SVCB
+  records and pin its Ed25519 key. A named volume can appear at a path such as
+  `/gran/example.com/<volume>/`.
+- **Retain and restore published versions.** Give retained roots names under
+  `.gran/snapshots/` and roll back by republishing an earlier root.
+- **Reclaim unused storage.** Collect unreferenced data while preserving
+  retained publications and data still in use.
+- **Enforce shared-volume permissions.** Use directory ACLs to control what
+  independently enrolled writers can change on a shared volume.
+- **Support enterprise sign-in.** Integrate Kerberos and Active Directory.
+- **Set volume quotas.** Give operators per-volume storage limits.
+- **Serve reads in more regions.** Put read-only replicas near clients and
+  serve each volume's writes from one home region.
+- **Support AFS migration.** Validate `gran harvest` on a mounted AFS tree.
+  Provide a read-only AFS gateway and an NFS gateway for older Unix systems.
+- **Mount on more operating systems.** Add macOS (FSKit) and Windows
+  (WinFsp or ProjFS) clients, and FUSE mounts on the BSDs.
+
+[Milestones](https://github.com/granaryfs/granary/milestones) track issues and
+acceptance checks for each scheduled outcome.
 
 ## How it works
 
