@@ -48,6 +48,8 @@
 // one sanctioned construction.
 #![deny(clippy::disallowed_types)]
 
+mod demo;
+
 use std::ffi::OsStr;
 use std::future::Future as _;
 use std::io::Write as _;
@@ -665,6 +667,22 @@ async fn intent_maintenance<R>(
 /// Run the command line and exit with its code. Local support diagnostics
 /// use the bounded final reporter; the other verbs own their standard streams.
 fn command_line(args: &[std::ffi::OsString]) -> ! {
+    if args.first().is_some_and(|arg| arg == "demo") {
+        if args.len() != 1 {
+            if matches!(args, [_, option] if option == "--help") {
+                if let Err(error) = write_demo_output(demo::USAGE) {
+                    startup_failure(&format!("demo help: {error}"));
+                }
+                std::process::exit(0);
+            }
+            report_bounded(demo::USAGE.to_owned());
+            std::process::exit(granary_server::EXIT_USAGE);
+        }
+        match demo::run() {
+            Ok(never) => match never {},
+            Err(error) => startup_failure(&format!("demo: {error}")),
+        }
+    }
     let (code, diagnostic) = command_line_code(
         args,
         &mut std::io::stdout().lock(),
@@ -676,7 +694,14 @@ fn command_line(args: &[std::ffi::OsString]) -> ! {
     std::process::exit(code)
 }
 
-/// Dispatch local commands before serving configuration or runtime setup.
+/// Write the demo's CLI output before serving starts.
+fn write_demo_output(text: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// Dispatch commands before default serving configuration or runtime setup.
 /// Support diagnostics are returned for bounded final reporting; other verbs
 /// write directly to the supplied streams.
 fn command_line_code(

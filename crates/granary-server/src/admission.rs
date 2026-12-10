@@ -1021,7 +1021,7 @@ fn is_conditional_field(name: &str) -> bool {
 // then has nothing to pick. Naming `'a` on the borrowed DATA (not on the
 // borrow of the head) is also what lets the result outlive the `&head`.
 pub fn admit<'a>(head: &RequestHead<'a>) -> Result<Admitted<'a>, Refusal> {
-    admit_declaring_inner(head, Some(DECLARED_MAX_EXTENT), false)
+    admit_service(head, Some(DECLARED_MAX_EXTENT), AdmissionMode::ReadWrite)
 }
 
 /// The seam gate with a test-selected extent declaration.
@@ -1031,24 +1031,21 @@ pub(crate) fn admit_declaring<'a>(
     head: &RequestHead<'a>,
     max_extent: Option<u32>,
 ) -> Result<Admitted<'a>, Refusal> {
-    admit_declaring_inner(head, max_extent, false)
+    admit_service(head, max_extent, AdmissionMode::ReadWrite)
 }
 
-/// Apply the configured extent and authority endpoint admission.
-pub(crate) fn admit_authority<'a>(
-    head: &RequestHead<'a>,
-    max_extent: Option<u32>,
-    authority: bool,
-) -> Result<Admitted<'a>, Refusal> {
-    admit_declaring_inner(head, max_extent, authority)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionMode {
+    ReadWrite,
+    Authority,
+    ReadOnly,
 }
 
-/// The one body all admission doors run, so the profiles cannot diverge in
-/// any step but the ones they declare.
-fn admit_declaring_inner<'a>(
+/// Apply the configured extent and method set through the common gate.
+pub(crate) fn admit_service<'a>(
     head: &RequestHead<'a>,
     max_extent: Option<u32>,
-    authority: bool,
+    mode: AdmissionMode,
 ) -> Result<Admitted<'a>, Refusal> {
     // Step 1 — the target's total grammar. Runs first, so a malformed
     // target is `404` whatever the method and whatever else was sent.
@@ -1056,7 +1053,7 @@ fn admit_declaring_inner<'a>(
     if matches!(
         target,
         Target::Intent { .. } | Target::Publish { .. } | Target::VolumeStatus { .. }
-    ) && !authority
+    ) && mode != AdmissionMode::Authority
     {
         return Err(Refusal::unknown_target());
     }
@@ -1065,14 +1062,28 @@ fn admit_declaring_inner<'a>(
     // Step 2 — the method, against this resource's own set. `HEAD` and
     // every other token reach the same arm: `405` with an `Allow` that
     // names neither (§4.2).
+    let allowed = if mode == AdmissionMode::ReadOnly {
+        Allow::Get
+    } else {
+        resource.allow()
+    };
+    let method_refused = || {
+        if mode == AdmissionMode::ReadOnly {
+            Refusal {
+                outcome: Outcome::read_only_method_not_allowed(resource),
+            }
+        } else {
+            Refusal::method_not_allowed(resource)
+        }
+    };
     let verb = match head.method {
         "GET" => Verb::Get,
         "PUT" => Verb::Put,
         "POST" => Verb::Post,
-        _ => return Err(Refusal::method_not_allowed(resource)),
+        _ => return Err(method_refused()),
     };
-    if !permits(resource.allow(), verb) {
-        return Err(Refusal::method_not_allowed(resource));
+    if !permits(allowed, verb) {
+        return Err(method_refused());
     }
 
     // Step 3 — the conditional refusal. The exemption is ONE (field,

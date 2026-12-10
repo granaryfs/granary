@@ -45,6 +45,7 @@ const _: () = {
 const USAGE: &str = "\
 usage: granary-server
            serve, configured by the environment
+       granary-server demo
        granary-server enrollment mint --tenant T --credential C --dir D
        granary-server enrollment attach --principal P --credential C --dir D
        granary-server enrollment revoke --credential C --dir D
@@ -55,8 +56,8 @@ usage: granary-server
        granary-server unfence --state-dir D
        granary-server support-export --support-dir S --state-dir D --out A [support flags]
   C is a credential's written digest (clientspki-v1:…) or a PEM certificate
-  file; P is a principal (principal:…); D is the enrollment or authority
-  state directory as the command names, an absolute path. Every verb also takes --accept-unsupported-filesystem.
+  file; P is a principal (principal:…). Each directory path must be absolute.
+  The directory commands also take --accept-unsupported-filesystem.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +195,7 @@ fn parse(args: &[OsString]) -> Result<Args, String> {
         Some(first) if first == "enrollment" => {}
         Some(first) => {
             return Err(format!(
-                "unknown command `{}`; the commands are `enrollment`, `debug-grant`, `support-export`, `initialise` and `unfence`",
+                "unknown command `{}`; the commands are `demo`, `enrollment`, `debug-grant`, `support-export`, `initialise` and `unfence`",
                 first.display()
             ));
         }

@@ -87,6 +87,46 @@ fn token(response: &Response<Full<Bytes>>) -> Option<String> {
     field(response, &GRANARY_ERROR)
 }
 
+#[tokio::test]
+async fn read_only_service_refuses_writes_through_normal_admission() {
+    let store = Arc::new(FakeSeam::default());
+    let service = GrainService::new(Arc::clone(&store), "", TEST_WORKER_THREADS).with_read_only();
+    for (method, target, status, error, allow) in [
+        (
+            Method::PUT,
+            "/",
+            StatusCode::NOT_FOUND,
+            "unknown-target",
+            None,
+        ),
+        (
+            Method::PUT,
+            "/volume/example/hint",
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method-not-allowed",
+            Some("GET"),
+        ),
+        (
+            Method::HEAD,
+            "/volume/example/hint",
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method-not-allowed",
+            Some("GET"),
+        ),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(target)
+            .body(Full::new(Bytes::from_static(b"00000000000000000001")))
+            .unwrap();
+        let response = service.request_for_test(request).await;
+        assert_eq!(response.status(), status);
+        assert_eq!(token(&response).as_deref(), Some(error));
+        assert_eq!(field(&response, &ALLOW).as_deref(), allow);
+    }
+    assert_eq!(store.objects(), 0);
+}
+
 // -- §8.2, §6, §11: the transcription --------------------------------
 
 /// Seam and selected authority [`Outcome`] rows with the expected §5.x
@@ -1243,6 +1283,7 @@ async fn the_public_wire_bytes_handle_reads_what_the_service_actually_served() {
         capture: None,
         debug_grants: None,
         authority: None,
+        read_only: false,
         budget: &service.write_budget,
         read_budget: &service.read_budget,
         permits: &service.verify_permits,
@@ -1321,6 +1362,7 @@ async fn an_admission_refused_body_is_still_counted() {
         capture: None,
         debug_grants: None,
         authority: None,
+        read_only: false,
         budget: &service.write_budget,
         read_budget: &service.read_budget,
         permits: &service.verify_permits,
@@ -1727,6 +1769,7 @@ async fn against_stalled(
         capture: None,
         debug_grants: None,
         authority: None,
+        read_only: false,
         budget: &budget,
         read_budget: &read_budget,
         permits: &permits,
@@ -2056,6 +2099,7 @@ async fn through(
         capture: None,
         debug_grants: None,
         authority: None,
+        read_only: false,
         budget: &service.write_budget,
         read_budget: &service.read_budget,
         permits: &service.verify_permits,
@@ -2183,6 +2227,7 @@ async fn read_under<R: RootStore + BinStore>(
         capture: None,
         debug_grants: None,
         authority: None,
+        read_only: false,
         budget: &budget,
         read_budget,
         permits: &permits,
@@ -2601,6 +2646,7 @@ async fn answered_under(
         capture: None,
         debug_grants: None,
         authority: None,
+        read_only: false,
         budget: &budget,
         read_budget: &read_budget,
         permits: &permits,
@@ -3381,6 +3427,7 @@ fn driven(
             capture: None,
             debug_grants: None,
             authority: None,
+            read_only: false,
             budget: &write_budget,
             read_budget: &read_budget,
             permits: &verify_pool,
@@ -4433,6 +4480,7 @@ async fn instrumented<R: RootStore + BinStore>(
         capture: None,
         debug_grants: None,
         authority: None,
+        read_only: false,
         budget: &budget,
         read_budget: &read_budget,
         permits: &permits,

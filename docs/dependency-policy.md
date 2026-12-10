@@ -436,6 +436,12 @@ left as adopted.
   mitigations are the exact pin and the rule-5 annual re-justification,
   same as every other entry here.
 
+### TLS certificate generation for the native loopback demo
+
+The demo promotes the existing `rcgen =0.14.10` pin to a server runtime dependency. It uses AWS-LC and takes DER directly into rustls. The PEM feature remains on the dev edges used by the TLS harnesses. The production graph gains seven packages already present in the workspace lock, including rcgen, yasna and time. The demo needs an in-memory X.509 certificate at each startup, which keeps the install passive and avoids a hand-written certificate encoder or an external process.
+
+The [crates.io owner records](https://crates.io/api/v1/crates/rcgen/owners) name `est31` (user 3941) and `github:rustls:rcgen-publish` (team 8292). The [Rustls repository](https://github.com/rustls/rcgen) is the upstream and publishes the maintenance and contribution policy. If the individual publisher stops, the Rustls publishing team can continue releases. The pinned release is MIT or Apache-2.0. [Release documentation](https://docs.rs/rcgen/0.14.10/rcgen/)
+
 ### The FUSE mount dependency event (fuser, nix)
 
 Landed in one commit: `cargo-shear` fails a `[workspace.dependencies]`

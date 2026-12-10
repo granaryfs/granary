@@ -108,6 +108,7 @@ where
         capture: service.capture.as_ref(),
         debug_grants: service.debug_grants.as_ref(),
         authority: service.authority.as_deref(),
+        read_only: false,
         budget: &service.write_budget,
         read_budget: &service.read_budget,
         permits: &service.verify_permits,
