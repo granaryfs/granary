@@ -1,0 +1,13 @@
+SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+SPDX-License-Identifier: Apache-2.0
+
+Granary
+Source: https://github.com/granaryfs/granary
+
+The gran client is licensed under the Apache License, Version 2.0.
+The granary-server executable is licensed under the GNU Affero General
+Public License, Version 3 or any later version.
+
+The licence texts are installed in LICENSE-APACHE and LICENSE-AGPL
+alongside this file. LICENSING.md describes the split licence and the
+upstream source files carry their own SPDX notices.
