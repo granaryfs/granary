@@ -36,10 +36,6 @@ Coming next:
 
 - A pilot of read-only mounts that can follow new versions as they are
   published ([#132](https://github.com/granaryfs/granary/issues/132)).
-- A one-command local demo that prints a connection card
-  ([#129](https://github.com/granaryfs/granary/issues/129)).
-- A Debian package with `gran` and `granary-server`
-  ([#128](https://github.com/granaryfs/granary/issues/128)).
 
 Planned:
 
@@ -108,6 +104,53 @@ a signed sample, and reads it back over TLS. It does not mount a filesystem.
 The [container quickstart](docs/trying-a-container.md) shows how to use your
 own files and [demo a Granary filesystem mount](docs/trying-a-container.md#demo-a-granary-filesystem-mount).
 
+### Native Linux trial
+
+On Ubuntu 24.04 amd64, download `granary.deb` and `SHA256SUMS` from the
+[v0.0.1-trial.1 prerelease](https://github.com/granaryfs/granary/releases/tag/v0.0.1-trial.1).
+To verify the download, run `sha256sum -c --ignore-missing SHA256SUMS` in the
+download directory.
+
+In one terminal, install both binaries and start the demo.
+
+```sh
+sudo apt install ./granary.deb
+granary-server demo
+```
+
+Leave the demo running and copy its complete connection card. Use the card
+printed by your demo or obtain it in person or over an existing trusted
+channel. The demo binds to loopback, so run the client on the same machine.
+
+In a second terminal, start the import.
+
+```sh
+gran profile import
+```
+
+Paste the card, then press Enter and Ctrl-D. Check the displayed fingerprints
+against the trusted source. Then read the sample.
+
+```sh
+gran cat example@demo hello
+```
+
+The client verifies the TLS pin and publisher signature and prints
+`Hello from Granary`. Press Ctrl-C in the demo terminal to stop it.
+
+Each restart prints a fresh card. Run `gran profile import --replace`, paste
+the fresh trusted card, and press Enter and Ctrl-D. Review the new trust
+settings, then type `yes` when prompted to replace the old profile.
+If you control an earlier demo that occupies port 8443, stop it and rerun
+`granary-server demo`.
+
+To try the read-only mount on a host with FUSE available, keep the demo running.
+Create `./mnt` in a directory you can write to and paste the mount command
+printed during import. From another terminal in that directory, read
+`./mnt/hello`, then run `gran umount ./mnt` before stopping the demo.
+
+### Build from source
+
 For a native build, install Rust with rustup and run this from the repository
 root. The checkout selects the pinned toolchain. See
 [development setup](docs/dev-environment.md) for native build tools.
@@ -149,7 +192,8 @@ profile. A card names one volume. If the card names `software`,
 `gran cat software@example bin/tool` then reads with those settings and always
 checks the publisher signature. A card is not signed, and it supplies both the
 TLS pins and the public key that signatures are checked against, so import
-cards only from a trusted source. No command in this release prints a card yet.
+cards only from a trusted source. The [native Linux trial](#native-linux-trial)
+shows how to get a card from the loopback demo.
 `gran mount` takes its connection and trust options explicitly.
 
 ## Run a server or mount a volume
