@@ -54,7 +54,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-
 # The explore Status terminal test serves the authority status wire over
 # pinned TLS from an in-test certificate, as granary-client's HTTP harness
 # does. Every crate is already in Cargo.lock: zero new packages.
-rcgen = { workspace = true }
+rcgen = { workspace = true, features = ["pem"] }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 hyper = { workspace = true, features = ["server"] }

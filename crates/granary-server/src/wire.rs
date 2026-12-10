@@ -1320,6 +1320,13 @@ impl Outcome {
         refusal
     }
 
+    /// A read-only service permits only `GET` on its admitted resources.
+    pub(crate) const fn read_only_method_not_allowed(resource: Resource) -> Self {
+        let mut refusal = Self::method_not_allowed(resource);
+        refusal.allow = Some(Allow::Get);
+        refusal
+    }
+
     /// `413` + `too-large` — the body exceeds the cap for its object kind
     /// (§5a.1).
     #[must_use]

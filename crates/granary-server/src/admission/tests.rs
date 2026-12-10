@@ -1556,7 +1556,7 @@ fn without_an_authority_both_authority_targets_are_unknown() {
 
 #[test]
 fn intent_resources_method_grammar_and_conditional_order() {
-    use super::admit_authority;
+    use super::{AdmissionMode, admit_service};
     let mut cases = 0;
     for (suffix, allowed) in [
         ("intent", &["GET", "POST"][..]),
@@ -1568,14 +1568,14 @@ fn intent_resources_method_grammar_and_conditional_order() {
             "GET", "POST", "PUT", "HEAD", "DELETE", "OPTIONS", "TRACE", "other",
         ] {
             let head = req(method, &path);
-            let no_authority = admit_authority(&head, ENFORCING, false)
+            let no_authority = admit_service(&head, ENFORCING, AdmissionMode::ReadWrite)
                 .unwrap_err()
                 .into_outcome();
             assert_eq!(
                 (no_authority.status().as_u16(), no_authority.error()),
                 (404, Some(ErrorToken::UnknownTarget))
             );
-            let result = admit_authority(&head, ENFORCING, true);
+            let result = admit_service(&head, ENFORCING, AdmissionMode::Authority);
             if allowed.contains(&method) {
                 assert!(
                     matches!(
@@ -1606,7 +1606,7 @@ fn intent_resources_method_grammar_and_conditional_order() {
     let mut head = req("HEAD", "/volume/v/intent");
     head.conditionals.fields = &["If-Match"];
     assert_eq!(
-        super::admit_authority(&head, ENFORCING, true)
+        admit_service(&head, ENFORCING, AdmissionMode::Authority)
             .unwrap_err()
             .outcome()
             .status()
@@ -1615,7 +1615,7 @@ fn intent_resources_method_grammar_and_conditional_order() {
     );
     head.method = "GET";
     assert_eq!(
-        super::admit_authority(&head, ENFORCING, true)
+        admit_service(&head, ENFORCING, AdmissionMode::Authority)
             .unwrap_err()
             .outcome()
             .status()
@@ -1624,7 +1624,7 @@ fn intent_resources_method_grammar_and_conditional_order() {
     );
     head.path = "/volume/v/intent?alias";
     assert_eq!(
-        super::admit_authority(&head, ENFORCING, true)
+        admit_service(&head, ENFORCING, AdmissionMode::Authority)
             .unwrap_err()
             .outcome()
             .status()

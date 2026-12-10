@@ -250,8 +250,8 @@ use tokio::time::timeout;
 use tracing::Instrument as _;
 
 use crate::admission::{
-    Admitted, Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead, admit_authority,
-    is_intent_target, is_publish_target, is_status_target,
+    AdmissionMode, Admitted, Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead,
+    admit_service, is_intent_target, is_publish_target, is_status_target,
 };
 use crate::handlers::dispatch;
 use crate::policy::VerifyPolicy;
@@ -1823,6 +1823,7 @@ struct Bounds<'a> {
     capture: Option<&'a crate::diagnostics::CaptureHandle>,
     debug_grants: Option<&'a crate::debug_grant::reader::DebugGrantReader>,
     authority: Option<&'a AuthorityWrites>,
+    read_only: bool,
     /// The process's in-flight write-body budget.
     budget: &'a Arc<WriteBudget>,
     /// The process's in-flight READ-response byte budget. A
@@ -1900,6 +1901,7 @@ pub struct GrainService<R> {
     /// SHARED: the process's in-flight write-body budget.
     write_budget: Arc<WriteBudget>,
     authority: Option<Arc<AuthorityWrites>>,
+    read_only: bool,
     /// SHARED: the process's in-flight read-response byte budget.
     read_budget: Arc<ReadBudget>,
     /// SHARED: how many bins this process verifies at once.
@@ -2112,6 +2114,7 @@ impl<R> GrainService<R> {
                 capture: self.capture.as_ref(),
                 debug_grants: self.debug_grants.as_ref(),
                 authority: self.authority.as_deref(),
+                read_only: self.read_only,
                 budget: &self.write_budget,
                 read_budget: &self.read_budget,
                 permits: &self.verify_permits,
@@ -2211,6 +2214,7 @@ impl<R> GrainService<R> {
             policy: VerifyPolicy::verifying(),
             max_extent: Some(DECLARED_MAX_EXTENT),
             authority: None,
+            read_only: false,
             write_budget: Arc::new(WriteBudget::new(WRITE_BODY_BUDGET_BYTES)),
             read_budget: Arc::new(ReadBudget::new(READ_BODY_BUDGET_BYTES)),
             verify_permits: Arc::new(Semaphore::new(verify_permits(worker_threads))),
@@ -2221,6 +2225,13 @@ impl<R> GrainService<R> {
             test_reply_deadline: None,
             draining: Arc::new(watch::channel(false).0),
         }
+    }
+
+    /// Serve published content without admitting any storage mutation or authority endpoints.
+    #[must_use]
+    pub fn with_read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Bound authority replies separately from store dispatch in crash-point tests.
@@ -2290,6 +2301,7 @@ impl<R> GrainService<R> {
             policy,
             max_extent,
             authority: None,
+            read_only: false,
             write_budget: Arc::new(WriteBudget::new(budget)),
             read_budget: Arc::new(ReadBudget::new(read_budget)),
             verify_permits: Arc::new(Semaphore::new(verify_permits(TEST_WORKER_THREADS))),
@@ -2374,6 +2386,7 @@ impl<R> Clone for GrainService<R> {
             // connection its own allowance — restoring exactly the
             // unbounded concurrency both fields exist to remove.
             authority: self.authority.clone(),
+            read_only: self.read_only,
             write_budget: Arc::clone(&self.write_budget),
             read_budget: Arc::clone(&self.read_budget),
             verify_permits: Arc::clone(&self.verify_permits),
@@ -2418,6 +2431,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
         let max_extent = self.max_extent;
         let budget = Arc::clone(&self.write_budget);
         let authority = self.authority.clone();
+        let read_only = self.read_only;
         let capture = self.capture.clone();
         let debug_grants = self.debug_grants.clone();
         let read_budget = Arc::clone(&self.read_budget);
@@ -2437,6 +2451,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
                 capture: capture.as_ref(),
                 debug_grants: debug_grants.as_ref(),
                 authority: authority.as_deref(),
+                read_only,
                 budget: &budget,
                 read_budget: &read_budget,
                 permits: &permits,
@@ -2854,7 +2869,14 @@ where
     let authority_enabled = bounds.authority.is_some()
         && (!is_status_target(head.path, base)
             || bounds.authority.and_then(|a| a.handle.as_ref()).is_some());
-    let admitted = match admit_authority(&head, max_extent, authority_enabled) {
+    let mode = if bounds.read_only {
+        AdmissionMode::ReadOnly
+    } else if authority_enabled {
+        AdmissionMode::Authority
+    } else {
+        AdmissionMode::ReadWrite
+    };
+    let admitted = match admit_service(&head, max_extent, mode) {
         Ok(admitted) => admitted,
         Err(refusal) => {
             let outcome = refusal.into_outcome();

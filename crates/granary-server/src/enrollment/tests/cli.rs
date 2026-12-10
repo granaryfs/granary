@@ -236,7 +236,7 @@ fn unknown_command_and_usage_name_all_local_commands() {
     let ran = run(&["unknown"], &mut Door::of(&[]));
     assert_eq!(ran.code, EXIT_USAGE);
     assert!(ran.err.contains(
-        "the commands are `enrollment`, `debug-grant`, `support-export`, `initialise` and `unfence`"
+        "the commands are `demo`, `enrollment`, `debug-grant`, `support-export`, `initialise` and `unfence`"
     ));
     assert!(ran.err.contains("granary-server enrollment"));
     assert!(ran.err.contains("granary-server debug-grant"));

@@ -126,7 +126,7 @@ fn an_unknown_first_argument_is_a_usage_exit() {
         assert!(err.contains("granary-server debug-grant"), "{args:?}");
         if args.first().is_some_and(|command| *command != "enrollment") {
             assert!(
-                err.contains("the commands are `enrollment`, `debug-grant`, `support-export`, `initialise` and `unfence`"),
+                err.contains("the commands are `demo`, `enrollment`, `debug-grant`, `support-export`, `initialise` and `unfence`"),
                 "{args:?}"
             );
         }

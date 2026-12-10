@@ -23,7 +23,7 @@ hyper-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-rcgen = { workspace = true }      # certificates for the in-memory handshake harness
+rcgen = { workspace = true, features = ["pem"] }      # certificates for the in-memory handshake harness
 proptest = { workspace = true }   # the pin-set membership property over 0..=PIN_SET_MAX
 hyper = { workspace = true, features = ["client"] }  # the accept-loop suite's clients drive hyper's own h1/h2 handshakes
 http-body-util = { workspace = true }

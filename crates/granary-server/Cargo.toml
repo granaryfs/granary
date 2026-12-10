@@ -89,6 +89,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net", "tim
 # boundary permits.
 granary-net = { path = "../granary-net" }
 rustls = { workspace = true }
+# The native loopback demo mints its TLS certificate in memory. Already pinned
+# and used by the server's test harness.
+rcgen = { workspace = true }
 # The certificate chain and the key arrive as PEM PATHS, and this is the
 # crate that reads them (`std` is the file-reading half of its surface).
 # The chain MUST go through `pem_file_iter`: `from_pem_file` on a
@@ -122,6 +125,7 @@ libc = { workspace = true }
 nix = { workspace = true, features = ["dir", "fs", "user", "time"] }
 
 [dev-dependencies]
+rcgen = { workspace = true, features = ["pem"] }
 # The loopback object-store test wrapper implements the backend's Stream methods.
 futures-core = { workspace = true }
 # Declared HERE rather than inherited through granary-net's feature
@@ -134,7 +138,6 @@ futures-core = { workspace = true }
 # with paused time; the traffic buckets use their injected Clock instead.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "test-util"] }
 tokio-rustls = { workspace = true }
-rcgen = { workspace = true }      # in-test CA and leaf; no private key on disk
 h2 = { workspace = true }         # the h2-leg client: arbitrary `:path`, duplicate field lines
 # `signal`: the mounted re-exec timeout asks its child to clean up before
 # escalating. DEV, so a test-only signal cannot grow the production feature
