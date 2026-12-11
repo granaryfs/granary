@@ -841,6 +841,45 @@ fn unmerged_regular_file_custody_leaves_file_untouched() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn unmerged_disk_refuses_non_utf8_name() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (_scratch, mut disk, area, _) = disk_custody_fixture();
+    let foreign = area
+        .join("unmerged")
+        .join(std::ffi::OsStr::from_bytes(b"foreign-\xff"));
+    drop(crate::fsguard::create_regular_exclusive(&foreign).unwrap());
+
+    let error = super::super::unmerged::inventory(&mut disk, &area, 1_048_576).unwrap_err();
+    let OverlayError::Io(error) = error else {
+        panic!("expected an I/O refusal for the non-UTF-8 name");
+    };
+    assert_eq!(error.to_string(), "unmerged foreign name refused");
+}
+
+#[test]
+fn unmerged_listing_deadline_precedes_read_error() {
+    for expired in [false, true] {
+        let mut reads = 0;
+        let entries = std::iter::from_fn(|| {
+            reads += 1;
+            assert_eq!(reads, 1, "listing read again after a stream error");
+            Some(Err(io::Error::from_raw_os_error(libc::EIO)))
+        });
+
+        let error = super::super::unmerged::list_names(entries, || expired).unwrap_err();
+        assert_eq!(reads, 1);
+        if expired {
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(error.to_string(), "unmerged custody deadline");
+        } else {
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        }
+    }
+}
+
 #[test]
 fn unmerged_disk_deadline_and_header_skip_rows() {
     let (_scratch, mut disk, area, journal) = disk_export_fixture();
