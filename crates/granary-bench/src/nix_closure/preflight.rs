@@ -1,0 +1,627 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Nix command boundary and the order of a preflight.
+//!
+//! Every interaction with Nix goes through [`NixHost`]: running a pinned
+//! command, re-dumping one object into the staging root, and removing a GC
+//! root link. [`ProcessHost`] is the native implementation; tests drive the
+//! same sequence with a scripted host.
+//!
+//! The order is the lifecycle contract:
+//!
+//! 1. `nix --version` must print exactly [`QUALIFIED_NIX_VERSION`].
+//! 2. For each root, `nix-store --add-root <link> --realise <path>` with
+//!    substitution and local builds disabled, so an object that is not
+//!    already valid fails instead of being fetched or built. The root is
+//!    then confirmed with `nix-store --query --roots`. The indirect root
+//!    keeps the whole closure alive: Nix's collector keeps the closure of
+//!    every root.
+//! 3. `nix path-info --json --json-format 2 --recursive <roots>`, parsed and
+//!    planned. Enumeration happens only after every root is held.
+//! 4. For a staged run only: each object is re-dumped as a canonical NAR and
+//!    restored under the staging root (symlinks and exec bits as the NAR
+//!    records them), its NAR length compared with `narSize`, and
+//!    `nix hash path` of the restored copy compared with `narHash`. Then the
+//!    staged tree is checked with [`super::staging::check`].
+//! 5. Only then is the [`ClosurePublisher`] called, at most once. Its
+//!    receipt must name the plan's descriptor.
+//! 6. Every root acquired is removed, on success and on every failure,
+//!    after the publisher returned. A root that cannot be removed is
+//!    reported in [`Report::leaked_roots`], never dropped silently.
+
+use core::fmt;
+use std::ffi::OsString;
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use granary_core::hash::GrainId;
+
+use super::QUALIFIED_NIX_VERSION;
+use super::path_info::{self, PathInfoError};
+use super::plan::{self, ClosurePlan, PlanError};
+use super::staging::{self, StagedObject, StagingError};
+use super::store_path::StoreBasename;
+
+/// How much of a command's stderr a diagnostic keeps.
+pub const STDERR_KEEP: usize = 512;
+
+/// Which Nix executable a command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    /// `nix`.
+    Nix,
+    /// `nix-store`.
+    NixStore,
+}
+
+/// What a finished command produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// Exit code; `None` when a signal ended it.
+    pub status: Option<i32>,
+    /// Standard output.
+    pub stdout: Vec<u8>,
+    /// Standard error.
+    pub stderr: Vec<u8>,
+}
+
+/// The boundary between the planner and Nix.
+pub trait NixHost {
+    /// Run `program` with `args` to completion.
+    ///
+    /// # Errors
+    /// The command could not be started or waited for.
+    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput>;
+
+    /// Write `object`'s canonical NAR into a new entry at `dest` and return
+    /// the NAR's length in bytes.
+    ///
+    /// # Errors
+    /// The dump or restore failed.
+    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<u64>;
+
+    /// Remove one GC root link made by step 2. A link that does not exist
+    /// counts as removed.
+    ///
+    /// # Errors
+    /// The link could not be removed.
+    fn remove_root(&mut self, link: &Path) -> io::Result<()>;
+}
+
+/// What a landed publication returns: the descriptor it published, bound to
+/// the signed volume, sequence and root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationReceipt {
+    /// [`ClosurePlan::descriptor_id`] of the published plan.
+    pub descriptor: GrainId,
+    /// The Granary volume.
+    pub volume: String,
+    /// The signed root's sequence number.
+    pub seq: u64,
+    /// The signed root's identity.
+    pub root: GrainId,
+}
+
+/// Publishes a checked staging root. The preflight calls it at most once,
+/// and only after every check passed.
+pub trait ClosurePublisher {
+    /// Publish `stage_root`, the staged copy of `plan`.
+    ///
+    /// # Errors
+    /// A description of why the publication did not land.
+    fn publish(
+        &mut self,
+        stage_root: &Path,
+        plan: &ClosurePlan,
+    ) -> Result<PublicationReceipt, String>;
+}
+
+/// Why a preflight stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreflightError {
+    /// A command could not run or exited non-zero.
+    Command {
+        /// Which step.
+        step: &'static str,
+        /// Exit status or start error, then the start of stderr.
+        detail: String,
+    },
+    /// The client is not the qualified one.
+    UnsupportedClient {
+        /// The version line it printed, cut to [`STDERR_KEEP`] bytes.
+        found: String,
+    },
+    /// A command succeeded but printed something else than the contract.
+    UnexpectedOutput {
+        /// Which step.
+        step: &'static str,
+        /// What was expected.
+        expected: String,
+    },
+    /// The path-info answer was not a format-2 document.
+    PathInfo(PathInfoError),
+    /// The closure was refused.
+    Plan(PlanError),
+    /// A restaged NAR has another length than `narSize`.
+    NarSize {
+        /// The object.
+        object: StoreBasename,
+        /// `narSize`.
+        expected: u64,
+        /// Bytes restaged.
+        got: u64,
+    },
+    /// A restaged copy hashes to another value than `narHash`.
+    NarHash {
+        /// The object.
+        object: StoreBasename,
+        /// `narHash`.
+        expected: String,
+        /// `nix hash path` of the copy, cut to [`STDERR_KEEP`] bytes.
+        got: String,
+    },
+    /// The staged tree is not representable.
+    Staging(StagingError),
+    /// The publisher reported failure.
+    Publish(String),
+    /// The publisher's receipt names another descriptor.
+    ReceiptMismatch {
+        /// The plan's descriptor.
+        expected: GrainId,
+        /// The receipt's.
+        got: GrainId,
+    },
+}
+
+impl fmt::Display for PreflightError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command { step, detail } => write!(f, "{step}: {detail}"),
+            Self::UnsupportedClient { found } => {
+                write!(
+                    f,
+                    "nix client {found:?} is not the qualified {QUALIFIED_NIX_VERSION:?}"
+                )
+            }
+            Self::UnexpectedOutput { step, expected } => {
+                write!(f, "{step}: output is not {expected}")
+            }
+            Self::PathInfo(e) => write!(f, "path-info: {e}"),
+            Self::Plan(e) => write!(f, "{e}"),
+            Self::NarSize {
+                object,
+                expected,
+                got,
+            } => write!(
+                f,
+                "{object}: restaged nar is {got} bytes, narSize is {expected}"
+            ),
+            Self::NarHash {
+                object,
+                expected,
+                got,
+            } => write!(
+                f,
+                "{object}: restaged copy hashes to {got:?}, narHash is {expected}"
+            ),
+            Self::Staging(e) => write!(f, "{e}"),
+            Self::Publish(e) => write!(f, "publish: {e}"),
+            Self::ReceiptMismatch { expected, got } => {
+                write!(f, "receipt names descriptor {got}, plan's is {expected}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for PreflightError {}
+
+/// A GC root that could not be removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeakedRoot {
+    /// The link.
+    pub link: PathBuf,
+    /// Why removal failed.
+    pub why: String,
+}
+
+/// The result of a preflight and the state of its GC roots. Both halves
+/// matter: a landed publication can still leave a root behind.
+#[derive(Debug)]
+pub struct Report<T> {
+    /// What the preflight produced, or why it stopped.
+    pub outcome: Result<T, PreflightError>,
+    /// Roots acquired but not removed.
+    pub leaked_roots: Vec<LeakedRoot>,
+}
+
+/// A staged and published closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    /// The plan.
+    pub plan: ClosurePlan,
+    /// What was staged.
+    pub staged: Vec<StagedObject>,
+    /// The publisher's receipt.
+    pub receipt: PublicationReceipt,
+}
+
+/// Steps 1–3 and 6: hold the roots, enumerate and plan, release.
+#[must_use]
+pub fn dry_run(
+    host: &mut impl NixHost,
+    roots_dir: &Path,
+    roots: &[StoreBasename],
+) -> Report<ClosurePlan> {
+    with_roots(host, roots_dir, roots, |host| enumerate(host, roots))
+}
+
+/// Steps 1–6: hold the roots, plan, restage under `stage_root`, check,
+/// publish once, release.
+#[must_use]
+pub fn stage_and_publish(
+    host: &mut impl NixHost,
+    roots_dir: &Path,
+    stage_root: &Path,
+    roots: &[StoreBasename],
+    publisher: &mut impl ClosurePublisher,
+) -> Report<Published> {
+    with_roots(host, roots_dir, roots, |host| {
+        let plan = enumerate(host, roots)?;
+        for object in plan.objects() {
+            restage_one(host, stage_root, object)?;
+        }
+        let staged = staging::check(stage_root, &plan).map_err(PreflightError::Staging)?;
+        let receipt = publisher
+            .publish(stage_root, &plan)
+            .map_err(PreflightError::Publish)?;
+        let expected = plan.descriptor_id();
+        if receipt.descriptor != expected {
+            return Err(PreflightError::ReceiptMismatch {
+                expected,
+                got: receipt.descriptor,
+            });
+        }
+        Ok(Published {
+            plan,
+            staged,
+            receipt,
+        })
+    })
+}
+
+/// The pinned argv of each step, for the handoff and for scripted hosts.
+pub mod argv {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use super::super::store_path::StoreBasename;
+
+    /// `nix --version`.
+    #[must_use]
+    pub fn version() -> Vec<OsString> {
+        vec!["--version".into()]
+    }
+
+    /// `nix-store --add-root <link> --realise <path> --option substitute
+    /// false --max-jobs 0`.
+    #[must_use]
+    pub fn add_root(link: &Path, object: &StoreBasename) -> Vec<OsString> {
+        vec![
+            "--add-root".into(),
+            link.into(),
+            "--realise".into(),
+            object.store_path().into(),
+            "--option".into(),
+            "substitute".into(),
+            "false".into(),
+            "--max-jobs".into(),
+            "0".into(),
+        ]
+    }
+
+    /// `nix-store --query --roots <path>`.
+    #[must_use]
+    pub fn query_roots(object: &StoreBasename) -> Vec<OsString> {
+        vec![
+            "--query".into(),
+            "--roots".into(),
+            object.store_path().into(),
+        ]
+    }
+
+    /// `nix path-info --json --json-format 2 --recursive <paths>`.
+    #[must_use]
+    pub fn path_info(roots: &[StoreBasename]) -> Vec<OsString> {
+        let mut v: Vec<OsString> = ["path-info", "--json", "--json-format", "2", "--recursive"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        v.extend(roots.iter().map(|r| OsString::from(r.store_path())));
+        v
+    }
+
+    /// `nix hash path --type sha256 --sri <path>`.
+    #[must_use]
+    pub fn hash_path(path: &Path) -> Vec<OsString> {
+        vec![
+            "hash".into(),
+            "path".into(),
+            "--type".into(),
+            "sha256".into(),
+            "--sri".into(),
+            path.into(),
+        ]
+    }
+}
+
+fn with_roots<H: NixHost, T>(
+    host: &mut H,
+    roots_dir: &Path,
+    roots: &[StoreBasename],
+    body: impl FnOnce(&mut H) -> Result<T, PreflightError>,
+) -> Report<T> {
+    let mut held: Vec<PathBuf> = Vec::new();
+    let outcome = check_client(host)
+        .and_then(|()| {
+            for root in roots {
+                let link = roots_dir.join(root.as_str());
+                if !held.contains(&link) {
+                    acquire(host, &link, root, &mut held)?;
+                }
+            }
+            Ok(())
+        })
+        .and_then(|()| body(host));
+    let mut leaked_roots = Vec::new();
+    for link in held {
+        if let Err(e) = host.remove_root(&link) {
+            leaked_roots.push(LeakedRoot {
+                link,
+                why: e.to_string(),
+            });
+        }
+    }
+    Report {
+        outcome,
+        leaked_roots,
+    }
+}
+
+fn check_client(host: &mut impl NixHost) -> Result<(), PreflightError> {
+    let out = succeed(host, "nix --version", Program::Nix, &argv::version())?;
+    let line = String::from_utf8_lossy(&out.stdout);
+    if line.trim_end_matches('\n') == QUALIFIED_NIX_VERSION {
+        Ok(())
+    } else {
+        Err(PreflightError::UnsupportedClient {
+            found: cut(line.as_bytes()),
+        })
+    }
+}
+
+/// Add one root and confirm Nix lists it. The link is recorded as held as
+/// soon as the add command was attempted, so a partial failure still
+/// removes whatever it may have created.
+fn acquire(
+    host: &mut impl NixHost,
+    link: &Path,
+    root: &StoreBasename,
+    held: &mut Vec<PathBuf>,
+) -> Result<(), PreflightError> {
+    held.push(link.to_path_buf());
+    let out = succeed(
+        host,
+        "add gc root",
+        Program::NixStore,
+        &argv::add_root(link, root),
+    )?;
+    let link_text = link.to_string_lossy();
+    if String::from_utf8_lossy(&out.stdout) != format!("{link_text}\n") {
+        return Err(PreflightError::UnexpectedOutput {
+            step: "add gc root",
+            expected: format!("the link path {link_text:?}"),
+        });
+    }
+    let out = succeed(
+        host,
+        "query gc roots",
+        Program::NixStore,
+        &argv::query_roots(root),
+    )?;
+    let want = format!("{link_text} -> {}", root.store_path());
+    if !String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l == want)
+    {
+        return Err(PreflightError::UnexpectedOutput {
+            step: "query gc roots",
+            expected: format!("a line {want:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn enumerate(
+    host: &mut impl NixHost,
+    roots: &[StoreBasename],
+) -> Result<ClosurePlan, PreflightError> {
+    let out = succeed(host, "path-info", Program::Nix, &argv::path_info(roots))?;
+    let entries = path_info::parse(&out.stdout).map_err(PreflightError::PathInfo)?;
+    plan::plan(roots, entries).map_err(PreflightError::Plan)
+}
+
+fn restage_one(
+    host: &mut impl NixHost,
+    stage_root: &Path,
+    object: &path_info::ObjectInfo,
+) -> Result<(), PreflightError> {
+    let dest = stage_root.join(object.name.as_str());
+    let got = host
+        .restage(&object.name, &dest)
+        .map_err(|e| PreflightError::Command {
+            step: "restage",
+            detail: format!("{}: {e}", object.name),
+        })?;
+    if got != object.nar_size {
+        return Err(PreflightError::NarSize {
+            object: object.name.clone(),
+            expected: object.nar_size,
+            got,
+        });
+    }
+    let out = succeed(
+        host,
+        "hash restaged copy",
+        Program::Nix,
+        &argv::hash_path(&dest),
+    )?;
+    let hash = String::from_utf8_lossy(&out.stdout);
+    if hash.trim_end_matches('\n') != object.nar_hash.as_str() {
+        return Err(PreflightError::NarHash {
+            object: object.name.clone(),
+            expected: object.nar_hash.as_str().to_owned(),
+            got: cut(hash.as_bytes()),
+        });
+    }
+    Ok(())
+}
+
+fn succeed(
+    host: &mut impl NixHost,
+    step: &'static str,
+    program: Program,
+    args: &[OsString],
+) -> Result<CommandOutput, PreflightError> {
+    let out = host
+        .run(program, args)
+        .map_err(|e| PreflightError::Command {
+            step,
+            detail: format!("could not run: {e}"),
+        })?;
+    if out.status == Some(0) {
+        Ok(out)
+    } else {
+        let status = out
+            .status
+            .map_or_else(|| "ended by a signal".to_owned(), |c| format!("exit {c}"));
+        Err(PreflightError::Command {
+            step,
+            detail: format!("{status}: {}", cut(&out.stderr)),
+        })
+    }
+}
+
+/// The first [`STDERR_KEEP`] bytes, lossily decoded.
+fn cut(bytes: &[u8]) -> String {
+    let keep = bytes.get(..STDERR_KEEP).unwrap_or(bytes);
+    String::from_utf8_lossy(keep).into_owned()
+}
+
+/// Runs the real `nix` and `nix-store` executables named at construction.
+#[derive(Debug, Clone)]
+pub struct ProcessHost {
+    nix: PathBuf,
+    nix_store: PathBuf,
+}
+
+impl ProcessHost {
+    /// A host that runs exactly these two executables.
+    #[must_use]
+    pub fn new(nix: PathBuf, nix_store: PathBuf) -> Self {
+        Self { nix, nix_store }
+    }
+
+    fn exe(&self, program: Program) -> &Path {
+        match program {
+            Program::Nix => &self.nix,
+            Program::NixStore => &self.nix_store,
+        }
+    }
+}
+
+impl NixHost for ProcessHost {
+    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
+        let out = Command::new(self.exe(program))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        Ok(CommandOutput {
+            status: out.status.code(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+
+    /// `nix-store --dump <path> | nix-store --restore <dest>`, counting the
+    /// NAR bytes as they pass.
+    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<u64> {
+        let mut dump = Command::new(&self.nix_store)
+            .args(["--dump".into(), OsString::from(object.store_path())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut restore = match Command::new(&self.nix_store)
+            .arg("--restore")
+            .arg(dest)
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = dump.kill();
+                let _ = dump.wait();
+                return Err(e);
+            }
+        };
+        let copied = match (dump.stdout.take(), restore.stdin.take()) {
+            (Some(mut from), Some(mut to)) => {
+                let mut total = 0u64;
+                let mut buf = vec![0u8; 1 << 16];
+                loop {
+                    let n = from.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    to.write_all(buf.get(..n).unwrap_or_default())?;
+                    total = total.saturating_add(n as u64);
+                }
+                Ok(total)
+            }
+            _ => Err(io::Error::other("pipe not available")),
+        };
+        let dumped = dump.wait()?;
+        let restored = restore.wait()?;
+        let total = copied?;
+        if !dumped.success() {
+            return Err(io::Error::other(format!("nix-store --dump: {dumped}")));
+        }
+        if !restored.success() {
+            return Err(io::Error::other(format!("nix-store --restore: {restored}")));
+        }
+        Ok(total)
+    }
+
+    /// A link that does not exist is already released: acquisition records
+    /// a link before `nix-store --add-root` ran, so a failed add leaves
+    /// nothing to remove.
+    fn remove_root(&mut self, link: &Path) -> io::Result<()> {
+        let meta = match std::fs::symlink_metadata(link) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !meta.is_symlink() {
+            return Err(io::Error::other("gc root link is not a symlink"));
+        }
+        std::fs::remove_file(link)
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test scratch-dir naming; disallowed_methods has no allow-in-tests knob"
+)]
+#[cfg(test)]
+mod tests;
