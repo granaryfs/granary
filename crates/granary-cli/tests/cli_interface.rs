@@ -229,7 +229,7 @@ fn multi_form_usage_lines_start_at_column_zero() {
             "explore",
             concat!(
                 "gran explore [--verify <store-or-cache-root>]\n",
-                "gran explore --status <volume> --endpoint <url> --pin sha256/...\n",
+                "gran explore --status <volume> --endpoint <url> --pin sha256/... [--root-key <key>]\n",
                 "gran explore --list [<prefix>]\n",
             ),
         ),

@@ -16,7 +16,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use granary_client::{
-    AmbientNetwork, AuthorityError, HttpStore, StatusRefusal, StatusResponse, StatusServiceReason,
+    AmbientNetwork, AuthorityError, HttpStore, RootVerifier, StatusRefusal, StatusResponse,
+    StatusServiceReason,
 };
 use granary_core::authority_answer::VolumeStatus;
 use granary_core::clock::Clock;
@@ -26,16 +27,17 @@ use granary_net::pin::SpkiPin;
 
 use crate::{logging::split_attached_long_option, publication_report::hex};
 
-use super::{Appearance, Event, Frame, Key, Size, line, terminal_char, tty};
+use super::{Appearance, Event, Frame, Key, Size, line, revision, terminal_char, tty};
 
 const VALUE_COLUMN: usize = 12;
-pub(in crate::command) const OPTIONS: [&str; 3] = ["--status", "--endpoint", "--pin"];
+pub(in crate::command) const OPTIONS: [&str; 4] = ["--status", "--endpoint", "--pin", "--root-key"];
 
 /// The explicitly selected server and volume.
 pub(in crate::command) struct Target {
     pub(super) volume: VolumeName,
     pub(super) endpoint: String,
     pub(super) pins: Vec<SpkiPin>,
+    pub(super) verifier: RootVerifier,
 }
 
 impl std::fmt::Debug for Target {
@@ -44,6 +46,7 @@ impl std::fmt::Debug for Target {
             .field("volume", &self.volume.as_str())
             .field("endpoint", &self.endpoint)
             .field("pins", &self.pins.len())
+            .field("verifier", &self.verifier.is_verifying())
             .finish()
     }
 }
@@ -58,7 +61,7 @@ pub(in crate::command) fn requested(operands: &[OsString]) -> bool {
     })
 }
 
-/// Parse `--status <volume> --endpoint <url> --pin sha256/...`.
+/// Parse the Status endpoint, TLS pins and optional revision signing key.
 ///
 /// Like `gran cat`, `--pin` is required and `GRANARY_TLS_PINS` is not read:
 /// the endpoint and its trust are both named on this command line. Also like
@@ -68,6 +71,7 @@ pub(in crate::command) fn parse(operands: &[OsString]) -> Result<Target, String>
     let mut volume = None;
     let mut endpoint = None;
     let mut pins = Vec::new();
+    let mut root_key = None;
     let mut it = operands.iter();
     while let Some(operand) = it.next() {
         let (name, attached) = if let Some((name, value)) = split_attached_long_option(operand) {
@@ -112,6 +116,12 @@ pub(in crate::command) fn parse(operands: &[OsString]) -> Result<Target, String>
             // As in `gran cat`, the last value counts, so only it must be
             // non-empty.
             "--endpoint" => endpoint = Some(value.to_owned()),
+            "--root-key" => {
+                root_key = Some(
+                    granary_net::config::parse_signing_key(value)
+                        .map_err(|error| format!("--root-key: {error}"))?,
+                );
+            }
             _ => pins.extend(crate::pins_from(
                 "--pin",
                 value,
@@ -135,6 +145,10 @@ pub(in crate::command) fn parse(operands: &[OsString]) -> Result<Target, String>
         volume,
         endpoint,
         pins,
+        verifier: root_key.map_or_else(
+            || Ok(RootVerifier::unverified()),
+            |key| RootVerifier::trusting(key).map_err(|error| format!("--root-key: {error}")),
+        )?,
     })
 }
 
@@ -164,6 +178,7 @@ pub(super) fn drive(
         ),
     };
     let mut view = StatusView::new(target);
+    let mut opener = revision::Opener::default();
     view.refresh(|| reader.start());
     let mut size = session.size()?;
     let mut redraw = true;
@@ -195,6 +210,18 @@ pub(super) fn drive(
                 view.handle(&key, size, || reader.start());
             }
             Event::Key(_) if size.is_small() => {}
+            Event::Key(Key::Character('o' | 'O')) => {
+                if let Some(code) = revision::drive(
+                    session,
+                    appearance,
+                    target,
+                    &mut opener,
+                    view.suggested_sequence(),
+                )? {
+                    return Ok(code);
+                }
+                size = session.size()?;
+            }
             Event::Key(key) => view.handle(&key, size, || reader.start()),
             Event::Idle => redraw = false,
         }
@@ -380,6 +407,13 @@ impl StatusView {
         }
     }
 
+    fn suggested_sequence(&self) -> Option<u64> {
+        let Outcome::Observed(status) = &self.current.as_ref()?.outcome else {
+            return None;
+        };
+        status.head.as_ref()?.root.map(|(seq, _)| seq)
+    }
+
     fn refresh(&mut self, start: impl FnOnce() -> io::Result<Receiver<Reading>>) {
         if self.pending.is_some() {
             self.queued = true;
@@ -558,6 +592,8 @@ impl StatusView {
         }
         let scroll = rows.len() > height;
         let footer = match (scroll, width) {
+            (true, 52..) => "R Refresh  Up/Down Scroll  Esc Exit  O Open revision",
+            (false, 36..) => "R Refresh  Esc Exit  O Open revision",
             (true, 35..) => "R Refresh  Up/Down Scroll  Esc Exit",
             (false, 24..) => "R Refresh  Esc Exit",
             (true, _) => "R  Up/Down  Esc",

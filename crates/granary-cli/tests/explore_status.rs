@@ -12,6 +12,8 @@
 #![cfg(unix)]
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,16 +21,21 @@ use std::sync::{Arc, Mutex};
 use granary_core::authlog::{EPOCH_LEN, Epoch};
 use granary_core::authority_answer::{self, Head, LAST_CANDIDATE_SEQ, OpenPosition, VolumeStatus};
 use granary_core::hash::GrainId;
+use granary_core::identity::WriterIdentity;
+use granary_core::root::{Timestamp, VolumeName};
+use granary_core::rootstore::RootStore;
+use granary_store::{backend::GranaryStore, crypto::SigningKey};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response, StatusCode};
+use object_store::memory::InMemory;
 
 #[expect(
     dead_code,
     reason = "explore status uses the command and loopback helpers in shared test support"
 )]
 mod support;
-use support::{LoopbackTls, gran_command, loopback_runtime};
+use support::{Home, LoopbackTls, gran_command, loopback_runtime};
 
 const STATUS_MEDIA: &str = "application/vnd.granary.volume-status.v1";
 
@@ -98,11 +105,18 @@ fn respond(answer: Answer) -> Result<Response<Full<Bytes>>, std::io::Error> {
     }
 }
 
+fn serve(script: Vec<Answer>) -> Fixture {
+    serve_with_revision(script, None)
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "delays are part of the scripted loopback peer and exercise the terminal's pending-read behavior"
 )]
-fn serve(script: Vec<Answer>) -> Fixture {
+fn serve_with_revision(
+    script: Vec<Answer>,
+    revision: Option<Arc<GranaryStore<InMemory>>>,
+) -> Fixture {
     let runtime = loopback_runtime();
     let script = Arc::new(Mutex::new(VecDeque::from(script)));
     let reads = Arc::new(AtomicUsize::new(0));
@@ -114,17 +128,31 @@ fn serve(script: Vec<Answer>) -> Fixture {
             Arc::clone(&request_count),
             Arc::clone(&request_paths),
         );
+        let revision = revision.clone();
         move |request: Request<Incoming>| {
+            let path = request.uri().path().to_owned();
             request_count.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut paths) = request_paths.lock() {
                 paths.push(format!("{} {}", request.method(), request.uri().path()));
             }
-            let answer = script
-                .lock()
-                .ok()
-                .and_then(|mut script| script.pop_front())
-                .unwrap_or(Answer::Identified(500, "internal"));
+            let range = request
+                .headers()
+                .get(hyper::header::RANGE)
+                .and_then(|header| header.to_str().ok())
+                .map(str::to_owned);
+            let revision = revision.clone();
+            let script = Arc::clone(&script);
             async move {
+                if let Some(revision) = revision
+                    && path != "/volume/photos/status"
+                {
+                    return revision_reply(&revision, &path, range.as_deref()).await;
+                }
+                let answer = script
+                    .lock()
+                    .ok()
+                    .and_then(|mut script| script.pop_front())
+                    .unwrap_or(Answer::Identified(500, "internal"));
                 match answer {
                     Answer::Slow(_) => {
                         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -147,7 +175,58 @@ fn serve(script: Vec<Answer>) -> Fixture {
     }
 }
 
+async fn revision_reply(
+    remote: &GranaryStore<InMemory>,
+    path: &str,
+    range: Option<&str>,
+) -> Result<Response<Full<Bytes>>, std::io::Error> {
+    let invalid = || std::io::Error::other(format!("unexpected fixture request {path} {range:?}"));
+    let mut response = Response::builder();
+    let bytes = if let Some(seq) = path.strip_prefix("/volume/photos/root/") {
+        remote
+            .get_root("photos", seq.parse().map_err(|_| invalid())?)
+            .await
+            .map_err(std::io::Error::other)?
+            .ok_or_else(invalid)?
+    } else if let Some(id) = path.strip_prefix("/volume/photos/meta/") {
+        remote
+            .get_meta("photos", &id.parse().map_err(|_| invalid())?)
+            .await
+            .map_err(std::io::Error::other)?
+    } else if let Some(digest) = path.strip_prefix("/bin/") {
+        let id: GrainId = format!("blake3:{digest}").parse().map_err(|_| invalid())?;
+        let (start, end) = range
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|extent| extent.split_once('-'))
+            .ok_or_else(invalid)?;
+        let start: u64 = start.parse().map_err(|_| invalid())?;
+        let end: u64 = end.parse().map_err(|_| invalid())?;
+        let len = end
+            .checked_sub(start)
+            .and_then(|width| width.checked_add(1))
+            .and_then(|width| u32::try_from(width).ok())
+            .ok_or_else(invalid)?;
+        response = response.status(StatusCode::PARTIAL_CONTENT).header(
+            hyper::header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/*"),
+        );
+        remote
+            .get_bin_range(id.digest(), start, len)
+            .await
+            .map_err(std::io::Error::other)?
+    } else {
+        return Err(invalid());
+    };
+    response
+        .body(Full::new(Bytes::from(bytes)))
+        .map_err(std::io::Error::other)
+}
+
 fn drive(fixture: &Fixture, journey: &str) {
+    drive_with_key(fixture, journey, "");
+}
+
+fn drive_with_key(fixture: &Fixture, journey: &str, root_key: &str) {
     let output = Command::new("python3")
         .args([
             "-I",
@@ -160,6 +239,7 @@ fn drive(fixture: &Fixture, journey: &str) {
             &fixture.server.endpoint,
             &fixture.pin,
             journey,
+            root_key,
         ])
         .output()
         .unwrap_or_else(|error| panic!("launch Status terminal test: {error}"));
@@ -224,6 +304,95 @@ fn status_reads_on_open_and_on_r_only_and_keeps_each_state_visible() {
     assert!(
         paths.iter().all(|path| path == "GET /volume/photos/status"),
         "{paths:?}"
+    );
+}
+
+#[test]
+fn a_revision_requires_confirmation_and_missing_never_opens_another_sequence() {
+    let fixture = serve(vec![
+        Answer::Observed(status(7, false)),
+        Answer::Identified(404, "not-found"),
+    ]);
+    drive(&fixture, "revision-missing");
+    assert_eq!(fixture.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *fixture.paths.lock().unwrap(),
+        [
+            "GET /volume/photos/status".to_owned(),
+            format!(
+                "GET /volume/photos/root/{}",
+                granary_core::rootstore::format_hint_body(12)
+            ),
+        ]
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "constructs a source tree inside the test-owned scratch directory"
+)]
+fn revision_lists_the_selected_root_and_discloses_signature_mode() {
+    let home = Home::new();
+    let source = home.0.join("source");
+    let store_path = home.0.join("store");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(source.join("folder")).unwrap();
+    std::fs::create_dir(&store_path).unwrap();
+    std::fs::write(source.join("empty.txt"), []).unwrap();
+    std::fs::write(source.join("escape\x1bname"), []).unwrap();
+    std::fs::set_permissions(
+        source.join("empty.txt"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("bad\x1b[31m", source.join("jump")).unwrap();
+    for index in 0..18 {
+        std::fs::write(source.join(format!("z{index:02}")), []).unwrap();
+    }
+    let runtime = loopback_runtime();
+    let remote = Arc::new(GranaryStore::new(InMemory::new()));
+    let store = granary_client::Store::open(&store_path).unwrap();
+    let (key, _) = SigningKey::generate().unwrap();
+    let volume = VolumeName::new("photos".to_owned()).unwrap();
+    let summary = runtime
+        .block_on(granary_client::publish(
+            remote.as_ref(),
+            &store,
+            &source,
+            &volume,
+            &key,
+            &WriterIdentity::from_bytes(*b"explore-fixture!"),
+            Timestamp { secs: 1, nanos: 0 },
+            granary_client::Policy::default(),
+        ))
+        .unwrap();
+    assert_eq!(summary.seq, 1);
+    let mut public = "ed25519:".to_owned();
+    for byte in key.public_key() {
+        write!(public, "{byte:02x}").unwrap();
+    }
+    let fixture = serve_with_revision(vec![Answer::Observed(status(7, false)); 3], Some(remote));
+    drive_with_key(&fixture, "revision-signed", &public);
+    drive(&fixture, "revision-integrity");
+    drive_with_key(
+        &fixture,
+        "revision-wrong-key",
+        &format!("ed25519:{}", "12".repeat(32)),
+    );
+    let paths = fixture.paths.lock().unwrap();
+    let root = format!(
+        "GET /volume/photos/root/{}",
+        granary_core::rootstore::format_hint_body(1)
+    );
+    assert_eq!(
+        paths.iter().filter(|path| path.contains("/root/")).count(),
+        3
+    );
+    assert_eq!(paths.iter().filter(|path| **path == root).count(), 3);
+    assert_eq!(
+        paths.iter().rev().take(2).collect::<Vec<_>>(),
+        [&root, &"GET /volume/photos/status".to_owned()]
     );
 }
 
@@ -386,7 +555,7 @@ fn status_parser_refusals_are_one_exact_line_with_the_usage_pointer() {
                 "--root-key",
                 "ed25519:00",
             ],
-            "gran explore: unknown option --root-key with --status; run 'gran explore --help' for usage.\n",
+            "gran explore: --root-key: a root signing key body is 64 hex digits, got 2; run 'gran explore --help' for usage.\n",
         ),
     ] {
         let output = explore_command(&pin)

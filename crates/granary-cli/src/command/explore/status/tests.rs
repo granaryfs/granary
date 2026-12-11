@@ -102,6 +102,23 @@ fn utc_formats_known_instants() {
 }
 
 #[test]
+fn parse_accepts_the_public_root_signing_key_for_a_revision() {
+    let pin = a_pin();
+    let key = format!("ed25519:{}", "12".repeat(32));
+    let parsed = parse(&args(&[
+        "--status",
+        "photos",
+        "--endpoint",
+        "https://127.0.0.1:7469",
+        "--pin",
+        &pin,
+        "--root-key",
+        &key,
+    ]));
+    assert!(parsed.unwrap().verifier.is_verifying());
+}
+
+#[test]
 fn parse_requires_an_explicit_volume_endpoint_and_pin() {
     let target = target();
     assert_eq!(target.volume.as_str(), "photos");
@@ -166,7 +183,7 @@ fn parse_requires_an_explicit_volume_endpoint_and_pin() {
         (vec!["--status", "v", "--endpoint", ""], "non-empty"),
         (
             vec!["--status", "v", "--root-key", "ed25519:zz"],
-            "unknown option --root-key",
+            "--root-key: a root signing key body is 64 hex digits",
         ),
     ] {
         let error = parse(&args(&list)).map_or_else(|error| error, |_| panic!("{list:?}"));
@@ -174,7 +191,7 @@ fn parse_requires_an_explicit_volume_endpoint_and_pin() {
     }
     assert!(requested(&args(&["--status", "v"])));
     assert!(requested(&args(&["--endpoint", "https://h:1"])));
-    assert!(!requested(&args(&["--root-key=x"])));
+    assert!(requested(&args(&["--root-key=x"])));
     assert!(!requested(&args(&["--statusx", "v"])));
     assert!(requested(&args(&["--pin", "x", "--status=v"])));
     assert!(requested(&args(&["--endpoint="])));

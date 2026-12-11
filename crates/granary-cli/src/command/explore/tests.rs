@@ -80,7 +80,7 @@ fn explore_help_usage_forms_start_at_column_zero_in_the_palette() {
         body.lines().take(3).collect::<Vec<_>>(),
         [
             "gran explore [--verify <store-or-cache-root>]",
-            "gran explore --status <volume> --endpoint <url> --pin sha256/...",
+            "gran explore --status <volume> --endpoint <url> --pin sha256/... [--root-key <key>]",
             "gran explore --list [<prefix>]",
         ]
     );

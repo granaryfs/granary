@@ -23,11 +23,13 @@ def resize(fd, cols, rows):
 WRONG_PIN = "sha256/BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
 
 
-def main(gran, endpoint, pin, journey):
+def main(gran, endpoint, pin, journey, root_key=""):
     # The "environment" journey names a wrong --pin and puts the server's
     # real pin in GRANARY_TLS_PINS, which this path must not read.
     named = WRONG_PIN if journey == "environment" else pin
     args = [gran, "explore", "--status", "photos", "--endpoint", endpoint, "--pin", named]
+    if root_key:
+        args.extend(["--root-key", root_key])
     pid, fd = pty.fork()
     if pid == 0:
         resize(0, 100, 24)
@@ -72,7 +74,55 @@ def main(gran, endpoint, pin, journey):
     reaped = False
     exit_within = 8
     try:
-        if journey == "environment":
+        if journey == "revision-missing":
+            expect(b"Status  photos", b"Sequence 7", b"O Open revision")
+            send(b"o")
+            expect(b"Open a published revision", b"Sequence  7")
+            send(b"\x7f0\r")
+            expect(b"Sequence 0 is reserved.")
+            send(b"\x7f12\r")
+            expect(b"Open revision 12?")
+            send(b"\x1b")
+            expect(b"Status  photos", b"Sequence 7")
+            send(b"o")
+            expect(b"Open a published revision", b"Sequence  7")
+            send(b"\x7f12\r")
+            expect(b"Open revision 12?")
+            send(b"\r")
+            expect(b"Could not open revision 12", b"Esc Back",
+                   absent=(b"Revision 7, opened",))
+            send(b"\x1b")
+            expect(b"Status  photos", b"Sequence 7")
+        elif journey.startswith("revision-"):
+            expect(b"Status  photos", b"Sequence 7", b"O Open revision")
+            send(b"o")
+            expect(b"Open a published revision", b"Sequence  7")
+            send(b"\x7f1\r")
+            expect(b"Open revision 1?")
+            send(b"\r")
+            if journey == "revision-wrong-key":
+                expect(b"Could not open revision 1", b"Esc Back", absent=(b"Root folder",))
+            else:
+                mode = (b"Root signature checked" if journey == "revision-signed"
+                        else b"Integrity only. Signature not checked.")
+                expect(b"Revision 1, opened", mode, b"Structure checked. File contents unread.",
+                       b"History: not checked", b"Latest revision: not checked",
+                       b"Earlier root agreement: not checked", b"Root folder", b"folder/",
+                       b"empty.txt  0 B  executable", b"escape\\x1Bname", b"jump -> bad\\x1B[31m",
+                       b"Down Next page", absent=(b"z17",))
+                assert b"escape\x1bname" not in buffer[0]
+                assert b"jump -> bad\x1b[31m" not in buffer[0]
+                resize(fd, 34, 7)
+                expect(b"Resize terminal", b"Esc Back", absent=(b"Root folder",))
+                resize(fd, 100, 24)
+                expect(b"Revision 1, opened", mode, b"Root folder")
+                send(b"\x1b[B")
+                expect(b"z17", b"Up Previous page", absent=(b"empty.txt",))
+                send(b"\x1b[A")
+                expect(b"empty.txt  0 B", absent=(b"z17",))
+            send(b"\x1b")
+            expect(b"Status  photos", b"Sequence 7")
+        elif journey == "environment":
             expect(b"Status  photos", b"Read failed", b"R Refresh  Esc Exit",
                    absent=(b"Observed", b"Head "))
             quiet(1.0)
@@ -159,4 +209,4 @@ def main(gran, endpoint, pin, journey):
         os.close(fd)
 
 
-main(*sys.argv[1:5])
+main(*sys.argv[1:])
