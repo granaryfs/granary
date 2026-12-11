@@ -13,6 +13,7 @@ use crate::terminal::{self, Color};
 
 mod details;
 mod picker;
+mod revision;
 mod status;
 mod tty;
 mod verify;

@@ -291,12 +291,13 @@ const COMMANDS: &[Command] = &[
     Command::new(
         "explore",
         EXPLORE_HELP,
-        "Browse commands, read volume status, or verify a local root",
+        "Browse commands or revisions, check status, or verify a root",
         &[
             ("--list", Switch),
             ("--status", Word),
             ("--endpoint", Word),
             ("--pin", Word),
+            ("--root-key", Word),
             ("--verify", Path),
         ],
         &[Word],
@@ -676,7 +677,7 @@ pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --p
 
 /// `gran explore`'s help.
 const EXPLORE_HELP: &str = "gran explore [--verify <store-or-cache-root>]\n\
-     gran explore --status <volume> --endpoint <url> --pin sha256/...\n\
+     gran explore --status <volume> --endpoint <url> --pin sha256/... [--root-key <key>]\n\
      gran explore --list [<prefix>]\n\
      \x20        Opens a read-only palette of gran's commands on an interactive\n\
      \x20        terminal: type to filter, Enter or Shift-H for a command's help,\n\
@@ -696,7 +697,10 @@ const EXPLORE_HELP: &str = "gran explore [--verify <store-or-cache-root>]\n\
      \x20        only when R is pressed. The head it shows is the authority's\n\
      \x20        observation, not a revision this client verified. --pin is\n\
      \x20        required and GRANARY_TLS_PINS is not read; no client credential\n\
-     \x20        or cache is used.";
+     \x20        or cache is used. Press O to select and confirm a published\n\
+     \x20        sequence and browse its root folder. Add --root-key\n\
+     \x20        ed25519:<64 lowercase hex digits> to check its root signature.\n\
+     \x20        Without the key the revision opens in integrity-only mode.";
 
 /// `gran verify`'s help, HOISTED OUT the same way [`CAT_HELP`] is.
 /// States the two root-type/mode splits and, in the operator's own
