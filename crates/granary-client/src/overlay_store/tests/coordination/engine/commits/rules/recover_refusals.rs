@@ -571,6 +571,102 @@ fn an_archived_refusal_is_reported_after_an_interrupted_rerun() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A replacement boundary or landing must carry the earlier refusal through
+/// a restart until delivery is durably acknowledged.
+#[test]
+fn refusal_reports_survive_replacement_boundary_and_landing_cuts() {
+    let runtime = runtime();
+    for (refusal, token) in [
+        (PublishPlan::InvalidReference, "invalid-reference"),
+        (PublishPlan::WorkLimit, "publish-work-limit"),
+    ] {
+        for (plan, reveal) in [
+            (&[PublishPlan::Timeout, refusal][..], Reveal::Foreign),
+            (&[refusal][..], Reveal::Nothing),
+        ] {
+            for (phase, rule) in [
+                ("boundary_recorded", RecoveryRule::BoundaryUnrecorded),
+                ("before_submit", RecoveryRule::BoundaryRecorded),
+                ("landed_readback", RecoveryRule::LandedUnrefreshed),
+                ("before_replace", RecoveryRule::LandedRefreshed),
+            ] {
+                let case = case(&runtime, plan, reveal);
+                assert_eq!(
+                    durable_reports(&case).unwrap_or_default().len(),
+                    usize::from(reveal == Reveal::Nothing),
+                    "{token} {reveal:?}/{phase}: reports before recovery"
+                );
+                let faults = FaultControl::default();
+                faults.arm("sync.commit", phase, 1, crate::FaultAction::Fail);
+                let first = recovery_outcome(
+                    &case.scratch,
+                    &case.io,
+                    &case.remote,
+                    &runtime,
+                    case.writer,
+                    None,
+                    None,
+                    faults.clone(),
+                );
+                assert!(first.is_err(), "{token} {reveal:?}/{phase}: {first:?}");
+                assert_eq!(faults.sync_fired().len(), 1, "{token} {reveal:?}/{phase}");
+
+                case.io.crash();
+                assert_eq!(
+                    archived_refusal_premise(&case).0,
+                    rule,
+                    "{token} {reveal:?}/{phase}"
+                );
+                let reports = durable_reports(&case).unwrap();
+                assert_eq!(reports.len(), 1, "{token} {reveal:?}/{phase}");
+                assert_eq!(reports[0].publication_id, case.record.publication_id);
+                assert_eq!(reports[0].refusal.token(), token);
+                let mut delivered = false;
+                let (result, pending) =
+                    deliver(&case, &runtime, FaultControl::default(), |entries, _| {
+                        assert_eq!(entries, reports.as_slice(), "{token} {reveal:?}/{phase}");
+                        delivered = true;
+                        (entries.len(), None)
+                    });
+                assert!(
+                    pending.is_none() && delivered,
+                    "{token} {reveal:?}/{phase}: result={result:?} pending={pending:?}"
+                );
+                assert_eq!(durable_reports(&case), Some(Vec::new()));
+                case.io.crash();
+                let (retry, pending) = deliver(&case, &runtime, FaultControl::default(), |_, _| {
+                    panic!("{token} {reveal:?}/{phase}: acknowledged refusal delivered again")
+                });
+                assert_eq!(pending, None, "{token} {reveal:?}/{phase}");
+
+                // Recording a foreign replacement's landing can leave its
+                // journal blocked even after the older report is delivered.
+                let blocked = reveal == Reveal::Foreign && rule == RecoveryRule::LandedUnrefreshed;
+                let expected_seq = if reveal == Reveal::Foreign { 3 } else { 2 };
+                let expected = match (&result, &retry) {
+                    (
+                        Ok(crate::RecoveryOutcome::JournalFinished { base_seq }),
+                        Ok(crate::RecoveryOutcome::NothingOwed),
+                    ) => !blocked && *base_seq == expected_seq,
+                    (
+                        Err(crate::RecoveryCommandError::Coordination(CoordinationError::Refused(
+                            "RecoveryJournalBlocked",
+                        ))),
+                        Err(crate::RecoveryCommandError::Coordination(CoordinationError::Refused(
+                            "RecoveryJournalBlocked",
+                        ))),
+                    ) => blocked,
+                    _ => false,
+                };
+                assert!(
+                    expected,
+                    "{token} {reveal:?}/{phase}: unexpected recovery outcomes {result:?}, {retry:?}"
+                );
+            }
+        }
+    }
+}
+
 /// #90 (Sol, round 1): once a run has reported a settled refusal and
 /// finished, a later journal on the refused commit's own base (Sol reached
 /// it by a remount after a recovery that finished on the original base; here
