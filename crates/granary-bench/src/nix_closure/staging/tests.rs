@@ -114,7 +114,15 @@ fn reserved_gran_prefix_names_the_object_and_relative_path_and_keeps_bytes() {
 
 #[test]
 fn special_files_inside_and_at_the_top_are_refused() {
-    let root = scratch("special");
+    use std::os::unix::fs::DirBuilderExt;
+
+    // The nested socket also needs room for a full Nix store basename.
+    // The default macOS temporary path can exceed sockaddr_un's limit.
+    let root = Path::new("/tmp").join(format!("granary-nix-sock-{}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .expect("short socket scratch directory");
     let pkg = obj(1, "pkg");
     let top = obj(2, "sock");
     fs::create_dir_all(root.join(pkg.as_str()).join("run")).expect("mkdir");
