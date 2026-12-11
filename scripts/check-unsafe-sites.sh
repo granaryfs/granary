@@ -57,7 +57,7 @@ UNSAFE_LICENSED_CRATES=(
   # binary. The table is why this is one line per crate rather than a rewrite
   # — the set mechanism and its five controls landed on a stable tree, before
   # the tree moved.
-  "granary-client:16"       # cache x3, Apple extended ACL x1, descriptor-relative archive no-replace rename x2 (Linux syscall/macOS renameatx_np), rewound DirStream adapter x1, listing functions x2, verifier listing calls x3, fixture listing calls x2, unmerged DirStream adapter x1, Linux rename barrier x1
+  "granary-client:16"       # cache x3, Apple extended ACL x1, descriptor-relative archive no-replace rename x2 (Linux syscall/macOS renameatx_np), rewound DirStream adapter x1, listing functions x2, verifier listing calls x3, fixture listing calls x2, unmerged DirStream adapter x1, fresh reader for names and Linux rename barrier x1
   "granary-dir-stream:7"    # reader x1 (lib.rs); fixture stream opener x1, fd identity probe x1, raw d_type oracle x1, refill/refusal/offset tests x3 (tests.rs)
   "granary-cli:14"          # the process-credential/set-ID-taint snapshot, plus thirteen terminal sites in command/explore/tty.rs
 )
