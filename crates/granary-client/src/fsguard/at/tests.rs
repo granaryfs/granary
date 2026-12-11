@@ -7,12 +7,16 @@
     reason = "test module: fixtures use bare fs calls on their own scratch directories; disallowed_methods has no allow-in-tests knob"
 )]
 
+use std::ffi::OsStr;
+use std::io::Seek as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::{fs, io};
 
 use nix::errno::Errno;
 
-use super::{EntryKind, Listed, directory, list, retrying, through_first_error};
+use super::{
+    EntryKind, Listed, directory, entry_names, list, names, retrying, through_first_error,
+};
 
 /// A directory stream whose `readdir` keeps failing (nix retries after
 /// every failure) still ends: the first failure is yielded and nothing
@@ -90,6 +94,47 @@ fn held(root: &ScratchDir) -> fs::File {
     directory(&parent, name).unwrap_or_else(|e| panic!("{e}"))
 }
 
+#[test]
+fn name_listings_use_independent_readers_of_the_pinned_directory() -> io::Result<()> {
+    let root = ScratchDir::new();
+    let original = root.0.join("original");
+    fs::create_dir(&original)?;
+    fs::write(original.join("first"), b"")?;
+    fs::create_dir(original.join("second"))?;
+    let pinned = directory(&held(&root), OsStr::new("original"))?;
+    fs::rename(&original, root.0.join("moved"))?;
+    fs::create_dir(&original)?;
+    fs::write(original.join("replacement"), b"")?;
+
+    let initial_offset = (&pinned).stream_position()?;
+    let mut reader = entry_names(&pinned)?;
+    let first = reader
+        .next()
+        .unwrap_or_else(|| panic!("the listing has no entries"))?;
+    assert_eq!((&pinned).stream_position()?, initial_offset);
+    let mut second_listing = names(&pinned)?;
+    second_listing.sort_unstable();
+    assert_eq!(second_listing, ["first", "second"]);
+
+    let mut first_listing = std::iter::once(Ok(first))
+        .chain(reader)
+        .collect::<io::Result<Vec<_>>>()?;
+    first_listing.sort_unstable();
+    assert_eq!(first_listing, second_listing);
+    assert_eq!((&pinned).stream_position()?, initial_offset);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn name_listing_preserves_non_utf8_bytes() -> io::Result<()> {
+    let root = ScratchDir::new();
+    let name = OsStr::from_bytes(b"odd-\xff");
+    fs::write(root.0.join(name), b"")?;
+    assert_eq!(names(&held(&root))?, [name]);
+    Ok(())
+}
+
 /// Every entry's name and kind, sorted, failing the test on any error.
 fn names_and_kinds(listed: io::Result<Vec<io::Result<Listed>>>) -> Vec<(Vec<u8>, EntryKind)> {
     let mut names: Vec<(Vec<u8>, EntryKind)> = listed
@@ -146,8 +191,6 @@ fn a_listing_names_each_entry_with_its_kind_and_repeats() {
     reason = "the byte-name listing uses an unaliased fixture handle"
 )]
 fn a_listing_keeps_names_that_are_not_utf8() {
-    use std::ffi::OsStr;
-
     let root = ScratchDir::new();
     fs::write(root.0.join(OsStr::from_bytes(b"odd-\xff")), b"x").unwrap_or_else(|e| panic!("{e}"));
     let held = held(&root);

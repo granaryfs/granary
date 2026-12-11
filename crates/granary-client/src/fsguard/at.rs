@@ -22,12 +22,10 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
 use granary_dir_stream::DirStream;
-use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat, renameat};
 use nix::sys::stat::{FileStat, Mode, fstatat, mkdirat};
@@ -249,6 +247,18 @@ pub(super) fn stat(parent: &File, name: &OsStr) -> io::Result<FileStat> {
     })?)
 }
 
+/// Open a fresh stream of the pinned directory without sharing its offset.
+#[expect(
+    unsafe_code,
+    reason = "the stream owns a freshly opened, unaliased directory descriptor"
+)]
+fn fresh_directory_stream(parent: &File) -> io::Result<DirStream> {
+    let reader = directory(parent, OsStr::new("."))?;
+    // SAFETY: opening "." created an independent open file description.
+    // Its only descriptor is transferred to the stream.
+    unsafe { DirStream::from_owned(reader.into()) }
+}
+
 /// Wait for a Linux rename holding this directory's inode lock to finish.
 #[cfg(target_os = "linux")]
 pub(super) fn wait_for_rename(parent: &File) -> io::Result<()> {
@@ -256,14 +266,7 @@ pub(super) fn wait_for_rename(parent: &File) -> io::Result<()> {
     // iteration takes the inode lock shared. Rename holds it exclusively
     // through the dcache update. One raw read suffices, even at end of stream.
     loop {
-        let reader = directory(parent, OsStr::new("."))?;
-        // SAFETY: opening "." created an independent open file description.
-        // Its only descriptor is transferred to the stream.
-        #[expect(
-            unsafe_code,
-            reason = "the rename barrier transfers a freshly opened, unaliased directory descriptor"
-        )]
-        let mut entries = unsafe { DirStream::from_owned(reader.into()) }?;
+        let mut entries = fresh_directory_stream(parent)?;
         match entries.next().transpose() {
             // DirStream ends after an error, so retry with a fresh stream.
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -300,16 +303,18 @@ pub(crate) fn is_symlink(parent: &File, name: &OsStr) -> io::Result<bool> {
 /// Iterate names through a fresh reader of the pinned directory.
 /// Its independent open file description leaves the held handle's offset alone.
 pub(crate) fn entry_names(parent: &File) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
-    let entries = Dir::from_fd(directory(parent, OsStr::new("."))?.into())?;
-    Ok(
-        through_first_error(entries).filter_map(|entry| match entry {
-            Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
-            Ok(entry) => Some(Ok(
-                OsStr::from_bytes(entry.file_name().to_bytes()).to_owned()
-            )),
-            Err(error) => Some(Err(error.into())),
-        }),
-    )
+    let stream = fresh_directory_stream(parent)?;
+    Ok(stream.filter_map(|record| match record {
+        Err(error) => Some(Err(error)),
+        Ok(record) => {
+            let bytes = record.name.into_bytes();
+            if matches!(bytes.as_slice(), b"." | b"..") {
+                None
+            } else {
+                Some(Ok(OsString::from_vec(bytes)))
+            }
+        }
+    }))
 }
 
 /// Collect the entries of a pinned directory without their metadata.

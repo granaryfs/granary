@@ -138,8 +138,7 @@ libc = { workspace = true }
 # Descriptor-relative overlay custody uses these safe kernel-interface
 # wrappers. The package and all named features are already in the workspace
 # graph, so this direct edge adds no package or build-time execution.
-# `dir` supplies the name iterator in `fsguard::at::entry_names`.
-nix = { workspace = true, features = ["dir", "fs", "user"] }
+nix = { workspace = true, features = ["fs", "user"] }
 # `fuser` is NOT a direct dependency. This crate does not construct a
 # `fuser::Session`; `granary-cli` does, and declares `fuser` itself.
 # The package closure still includes `fuser`: `granary-fuse` depends on
@@ -182,8 +181,9 @@ hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 # in `publication_store/archive.rs` (Linux/macOS no-replace rename),
 # one in `fsguard/at/stream.rs` (transfer of a rewound duplicate to
 # `granary-dir-stream`), three in `fsguard/at.rs` (the unsafe listing
-# functions and the Linux rename barrier's fresh directory reader), and
-# five listing call sites (three in `verify.rs`, two in `fsguard/at/tests.rs`)
+# functions and the fresh stream shared by name listings and the Linux
+# rename barrier), and five listing call sites (three in `verify.rs`,
+# two in `fsguard/at/tests.rs`)
 # that uphold the shared offset and status flag contract, and one in
 # `overlay_store/unmerged.rs` (the scan's stream shares the freshly opened
 # custody descriptor's offset). The process-credential and set-ID-taint
