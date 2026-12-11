@@ -7,21 +7,25 @@ use super::{
     OverlayDisk, OverlayError, OverlayIo, Record, codec,
     io::{UnmergedEntry, UnmergedInventory},
 };
-use nix::dir::Dir;
-use nix::fcntl::{AtFlags, OFlag, openat};
+use granary_dir_stream::{DirRecord, DirStream};
+use nix::fcntl::{AtFlags, OFlag, open, openat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 use nix::unistd::geteuid;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _};
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::time::Duration;
 
 const CUSTODY_DEADLINE: Duration = Duration::from_secs(30);
 pub(super) const UNMERGED_ENTRY_MAX: usize = 4_096;
+const DIRECTORY_FLAGS: OFlag = OFlag::O_RDONLY
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC);
 
 #[cfg(test)]
 std::thread_local! {
@@ -124,7 +128,7 @@ fn identity(
     )
 }
 
-fn check_directory(dir: &Dir, path: &Path, euid: u32) -> io::Result<FileStat> {
+fn check_directory(dir: &OwnedFd, path: &Path, euid: u32) -> io::Result<FileStat> {
     let stat = fstat(dir).map_err(io_error)?;
     if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFDIR
         || stat.st_uid != euid
@@ -141,17 +145,29 @@ fn check_directory(dir: &Dir, path: &Path, euid: u32) -> io::Result<FileStat> {
     Ok(stat)
 }
 
-fn open_directory(parent: &Dir, name: &CStr, path: &Path, euid: u32) -> io::Result<Dir> {
-    let fd = openat(
-        parent,
-        name,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io_error)?;
-    let dir = Dir::from_fd(fd).map_err(io_error)?;
+fn open_directory(parent: &OwnedFd, name: &CStr, path: &Path, euid: u32) -> io::Result<OwnedFd> {
+    let dir = openat(parent, name, DIRECTORY_FLAGS, Mode::empty()).map_err(io_error)?;
     check_directory(&dir, path, euid)?;
     Ok(dir)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "the unmerged stream shares the offset of its pinned custody descriptor"
+)]
+fn open_unmerged_directory(
+    parent: &OwnedFd,
+    path: &Path,
+    euid: u32,
+) -> io::Result<(OwnedFd, DirStream)> {
+    let dir = openat(parent, c"unmerged", DIRECTORY_FLAGS, Mode::empty()).map_err(io_error)?;
+    let stream_fd = dir.try_clone()?;
+    // SAFETY: the open is fresh and the only alias is dir. The custody
+    // checks use fstat and ACL inspection, which preserve the offset and
+    // status flags. The scan drops the stream before opening any leaves.
+    let stream = unsafe { DirStream::from_owned(stream_fd) }?;
+    check_directory(&dir, path, euid)?;
+    Ok((dir, stream))
 }
 
 fn component(name: &OsString) -> io::Result<CString> {
@@ -159,7 +175,7 @@ fn component(name: &OsString) -> io::Result<CString> {
         .map_err(|_| io::Error::other("unmerged path component refused"))
 }
 
-fn open_leaf(dir: &Dir, name: &CStr, shown: &Path, euid: u32) -> io::Result<(File, FileStat)> {
+fn open_leaf(dir: &OwnedFd, name: &CStr, shown: &Path, euid: u32) -> io::Result<(File, FileStat)> {
     let named = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(io_error)?;
     let fd = openat(
         dir,
@@ -182,7 +198,7 @@ fn open_leaf(dir: &Dir, name: &CStr, shown: &Path, euid: u32) -> io::Result<(Fil
     Ok((File::from(fd), before))
 }
 
-fn recheck_leaf(dir: &Dir, name: &CStr, file: &File, before: &FileStat) -> io::Result<()> {
+fn recheck_leaf(dir: &OwnedFd, name: &CStr, file: &File, before: &FileStat) -> io::Result<()> {
     let after = fstat(file).map_err(io_error)?;
     let rebound = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(io_error)?;
     if identity(before) != identity(&after)
@@ -247,6 +263,33 @@ pub(super) fn deadline_expired_for_test(elapsed: Option<Duration>) -> bool {
     deadline_expired(elapsed)
 }
 
+pub(super) fn list_names(
+    entries: impl Iterator<Item = io::Result<DirRecord>>,
+    mut expired: impl FnMut() -> bool,
+) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in entries {
+        if expired() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "unmerged custody deadline",
+            ));
+        }
+        let name = entry?.name;
+        if matches!(name.as_bytes(), b"." | b"..") {
+            continue;
+        }
+        if names.len() == UNMERGED_ENTRY_MAX {
+            return Err(io::Error::other("unmerged capacity refused"));
+        }
+        names.push(
+            String::from_utf8(name.into_bytes())
+                .map_err(|_| io::Error::other("unmerged foreign name refused"))?,
+        );
+    }
+    Ok(names)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "descriptor custody keeps the held directory and leaf sequence visible in one function"
@@ -276,12 +319,7 @@ pub(super) fn disk_inventory(
     let [overlay_name, scope_name, volume_name] = components.as_slice() else {
         return Err(io::Error::other("unmerged area shape refused"));
     };
-    let root_dir = Dir::open(
-        root,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io_error)?;
+    let root_dir = open(root, DIRECTORY_FLAGS, Mode::empty()).map_err(io_error)?;
     check_directory(&root_dir, root, euid)?;
     let overlay_name = component(overlay_name)?;
     let scope_name = component(scope_name)?;
@@ -294,8 +332,8 @@ pub(super) fn disk_inventory(
     let staging_path = area.join("staging");
     let staging = open_directory(&area_dir, c"staging", &staging_path, euid)?;
     let unmerged_path = area.join("unmerged");
-    let mut unmerged = match open_directory(&area_dir, c"unmerged", &unmerged_path, euid) {
-        Ok(dir) => dir,
+    let (unmerged, entries) = match open_unmerged_directory(&area_dir, &unmerged_path, euid) {
+        Ok(opened) => opened,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(UnmergedInventory {
                 present: false,
@@ -314,28 +352,7 @@ pub(super) fn disk_inventory(
         deadline_expired(started.as_ref().and_then(|start| clock.elapsed(start)))
             || forced_deadline_expired()
     };
-    let mut names = Vec::new();
-    for entry in unmerged.iter() {
-        if expired() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "unmerged custody deadline",
-            ));
-        }
-        let entry = entry.map_err(io_error)?;
-        let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..") {
-            continue;
-        }
-        if names.len() == UNMERGED_ENTRY_MAX {
-            return Err(io::Error::other("unmerged capacity refused"));
-        }
-        names.push(
-            name.to_str()
-                .map_err(|_| io::Error::other("unmerged foreign name refused"))?
-                .to_owned(),
-        );
-    }
+    let mut names = list_names(entries, expired)?;
     if identity(&listed) != identity(&fstat(&unmerged).map_err(io_error)?) {
         return Err(io::Error::other(
             "unmerged directory changed during listing",

@@ -173,7 +173,7 @@ hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 # tables, every line, with two divergences in the rust lint table:
 # `unsafe_code = "deny"` in place of `"forbid"`, and `linker_messages`
 # (its reason is beside it). `deny` still refuses unsafe code
-# everywhere in the crate EXCEPT the fourteen named `#[expect(unsafe_code,
+# everywhere in the crate EXCEPT the fifteen named `#[expect(unsafe_code,
 # reason = "...")]` sites: one in `cache/write.rs` (the macOS
 # plain-`fsync` call), two in `cache/space.rs` (the two `FreeSpace`
 # platform calls), and one in `custody.rs` (the Apple-only extended-ACL
@@ -183,7 +183,8 @@ hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 # `granary-dir-stream`), two in `fsguard/at.rs` (the unsafe listing
 # functions), and five listing call sites (three in `verify.rs`, two in
 # `fsguard/at/tests.rs`) that uphold the shared offset and status flag
-# contract. The process-credential and
+# contract, and one in `overlay_store/unmerged.rs` (the scan's stream
+# shares the freshly opened custody descriptor's offset). The process-credential and
 # set-ID-taint snapshot is `granary-cli`'s. No gate reads this prose, so
 # its count and ownership need manual checking when these sites move.
 # This licenses nothing
