@@ -54,30 +54,53 @@ commands.
 | `NothingOwed` | 0 | The store owes no recovery action. For an `Unowned` carrier, readback also found no Live row for this writer. A Released row can still exist. No completion line is printed. |
 | `Released` | 0 | This run released the writer row without finishing a journal, or completed a Release a previous run left pending. When a publication landed in this run, one it sent or a retained publication it confirmed, stderr reads `Released: A recovery publication landed at seq <n> and recovery released the writer row. ...`, with the last such seq. Otherwise it reads `Released: Recovery released the writer row; no publication landed in this run. ...`. Start the writable mount with this store. |
 | `JournalFinished` | 0 | All admitted journal work is durable, the journal is clean, retained obligations are absent, and release is durably confirmed. Start the writable mount with this store. |
+| Refusal reports pending after local recovery | 1 | A report still needs delivery or acknowledgement. Preserve the store and retry recovery. Any completion line describes durable recovery work and omits the instruction to start the writable mount. |
 | Any recovery refusal or runtime error | 1 | Recovery did not complete. Preserve the store and use the refusal table below. A settlement action may already be durable. |
 | Invalid syntax, missing required flags, or invalid flag values | 2 | Correct the invocation; stderr names the problem and points to `gran recover --help`. No recovery run starts. |
 
-`recover.fence_settled` reports a durable settlement or landing-install action;
-it is not overall success. An invocation may emit it and still exit 1. Only exit
-0 with `JournalFinished` and `recover.journal_finished` proves journal completion
-and writer release. `recover.journal_blocked` gives one of `replay`,
-`publication`, `obligations`, `namespace`, `limit`, `release`, or
+`recover.fence_settled` identifies a durable settlement or landing-install
+action. `JournalFinished:` describes durable journal completion and writer
+release. An exit of 1 with that line can indicate pending local refusal
+reports. `recover.journal_blocked` gives one of `replay`, `publication`,
+`obligations`, `namespace`, `limit`, `release`, or
 `selected-root-not-proved-published`.
 
-A successful `JournalFinished` reports the saved `invalid-reference` or
-`publish-work-limit` token when recovery settles that refusal, including when
-an interrupted recovery or writable mount had already archived the refusal and
-its boundary is still open: recovery then reports the token saved in that
-boundary's own archive. That archive must be readable before the journal can
-finish; if it is not, recovery exits 1 without `JournalFinished`. Recovery also
-reports settled refusal tokens from archived mount publications for the journal
-base that recovery started with. That report is read after completion is
-durable. If those archived publications cannot be listed or one for that base
-cannot be read, recovery still exits 0. It prints
-`gran recover: archived publication refusal report unavailable: <reason>` after
-any refusal-token lines and before the `JournalFinished:` line. An empty report
-proves there were no archived refusals only when the unavailable line is not
-printed.
+Before stripping a journal boundary after a proved non-landing, writable
+mount and recovery save a report for the archived `invalid-reference` or
+`publish-work-limit` refusal. `gran recover` can deliver the report once
+the boundary is gone. Delivery is also attempted when recovery has nothing
+else to do or when a different recovery action is blocked and the local
+evidence can be checked. The line on stderr contains the saved refusal token
+and the publication ID.
+
+```text
+gran recover: archived publication refusal <token> (publication <hex-id>)
+```
+
+The report remains pending until the OS accepts a complete line and recovery
+durably acknowledges it in the store. A short write, timeout, or crash before
+acknowledgement can leave partial output or cause a line to repeat. OS
+acceptance alone cannot guarantee redirected bytes survive a host failure or
+are retained by a pipe consumer. Terminals, pipes and regular files are
+supported. If stderr is unavailable or redirected to `/dev/null`, retry
+`gran recover` with writable stderr.
+
+The pending diagnostic is
+`gran recover: archived publication refusal reports pending: <reason>`.
+A busy store or delivery lock can clear on retry. If evidence is unavailable,
+preserve the journal and ownership files for inspection. A refused boundary
+that is still open must finish settlement before its report can be delivered.
+Writable start and new discard selections refuse pending reports until
+recovery clears them. If a reportable archive exists and journal damage
+could hide its boundary, discard keeps the store available for recovery.
+
+Archives whose boundaries were stripped before upgrade remain available in
+the store. They have no durable report history. An old archive with an open
+boundary enters the new path when recovery can safely strip it. A matching
+discard intent already established by an older version can still finish for
+its acknowledged selection. After this version durably records reports, keep
+using it or a newer compatible version on the store. Older versions refuse
+the newer ownership format even after all reports are acknowledged.
 
 ## What each store shape does
 
@@ -170,6 +193,7 @@ rows above take precedence; the following groups complete that catalogue:
 | `IntentAcquire`, `IntentAttemptNotStarted`, `IntentAttemptsExhausted`, `IntentBackendDisagreement`, `IntentBound`, `IntentCapExhausted`, `IntentCapOverflow`, `IntentCaptureCompletionStale`, `IntentCaptureProvenanceUnavailable`, `IntentCaptureRecoveryBinding`, `IntentCaptureRecoveryFailed`, `IntentCaptureRegistrationRefused`, `IntentCarrierBinding`, `IntentCarrierCap`, `IntentCarrierChanged`, `IntentClockInvalid`, `IntentCompletionBinding`, `IntentCompletionOwner`, `IntentControlChanged`, `IntentCoveringRootUnknown`, `IntentCursorChanged`, `IntentDrainPending`, `IntentExpiredRegisterUnresolved`, `IntentFenceReceipt`, `IntentForeignControl`, `IntentGrant`, `IntentLandedReplayInvalid`, `IntentNotImplemented`, `IntentOverQuota`, `IntentOwnershipRequest`, `IntentPendingReconciliation`, `IntentPendingSignature`, `IntentPersistencePoisoned`, `IntentPipelineFull`, `IntentPreparedSignature`, `IntentPreparedWriter`, `IntentReceipt`, `IntentRegister`, `IntentRelease`, `IntentReleaseGenerationZero`, `IntentReplacementReserve`, `IntentReplayPending`, `IntentRequestNotRetained`, `IntentRequestRetired`, `IntentRetryDeadline`, `IntentRetryNotEligible`, `IntentRevisionExhausted`, `IntentSnapshotMissing`, `IntentStagingChanged`, `IntentStartupAttemptsExhausted`, `IntentSyncPayloadBinding`, `IntentTerminalRefusal`, `IntentTokenDisplaced`, `IntentUnknownVolume`, `IntentUnmergedChanged`, `IntentUnmergedUnclassified`, `IntentVerdictMismatch`, `OverlayCapacityExhausted` | The authority carrier, a retained request, capture, receipt, grant or its capacity/retry bound prevented safe startup. Preserve the store. Restore service for retry/deadline failures, correct quota/capacity for quota or cap failures, and otherwise inspect or restore the exact retained authority evidence before retrying. A cursor/token displacement requires a fresh readback, not an automatic takeover. |
 | `SyncBaseBinding`, `SyncBaseOverflow`, `SyncBasePoisoned`, `SyncCallerBinding`, `SyncCallerNotRetained`, `SyncCancelled`, `SyncCommitAlreadyRetained`, `SyncCommitBinmap`, `SyncCommitBootstrap`, `SyncCommitCandidateBinding`, `SyncCommitCapture`, `SyncCommitCheckpoint`, `SyncCommitConstructionPending`, `SyncCommitContainment`, `SyncCommitContext`, `SyncCommitDrainPending`, `SyncCommitInFlight`, `SyncCommitInitialRecord`, `SyncCommitLandingIdentity`, `SyncCommitLaneRequired`, `SyncCommitNamespace`, `SyncCommitNotRetained`, `SyncCommitReadback`, `SyncCommitRebaseManifest`, `SyncCommitRebaseUnavailable`, `SyncCommitRecord`, `SyncCommitRefresh`, `SyncCommitScope`, `SyncCommitSignature`, `SyncCompletionBinding`, `SyncContentDeadlineRequired`, `SyncDeadlineOverflow`, `SyncDirectoryTarget`, `SyncEngineAlreadyAttached`, `SyncFaultSupervisorLost`, `SyncFileIndex`, `SyncGraphOverflow`, `SyncInjectedFault`, `SyncLeaseExhausted`, `SyncLeaseMissing`, `SyncLocalTransactionLost`, `SyncMaterializationLost`, `SyncMediatorPoisoned`, `SyncOwnerBinding`, `SyncPreparedBase`, `SyncPreparedRoot`, `SyncProjectedBinding`, `SyncRange`, `SyncRechunkContent`, `SyncRecoveryRequired`, `SyncSelectionUnrepresentable`, `SyncStatePoisoned`, `SyncSupervisorLost`, `SyncWaiterConsumed` | The retained sync lane, authenticated graph, base, candidate, local transaction or supervisor could not be resumed safely. Preserve journal, staging and retained submission. Restore authenticated reads for unavailable/readback failures; otherwise inspect the named evidence or report an injected/internal/supervisor defect. Do not delete the lane or fabricate a completion. |
 | `ViewAdapterLost`, `ViewHeadRefused`, `ViewHookBound`, `ViewHookUnbound`, `ViewPending`, `ViewRootEquivocation`, `ViewRootMismatch`, `ViewRootNotAccepted`, `ViewRootUnavailable`, `ViewRootUnpublished`, `ViewTimeUnrepresentable`, `ViewUnattendedUnsupported`, `ViewUnservable` | The temporary authenticated view required to finish the store was unavailable, inconsistent or could not be installed unattended. Restore service for `Unavailable`/`Pending`; investigate publisher trust, root history and local evidence for mismatch, equivocation or refusal; report adapter/hook defects. Keep the store. |
+| `WritableRefusalReportsPending`, `RefusalReportBoundaryBinding`, `RefusalReportsFull` | Preserve the journal, ownership and archive files. Run `gran recover` with writable stderr. If recovery still reports a binding or framing problem, preserve the exact evidence for inspection. |
 | `Store binding` | The opened store does not match the store bound to the finishing engine. Preserve both paths and retry only with the exact original store. |
 
 The catalogue also contains the following exact local-evidence refusal strings.

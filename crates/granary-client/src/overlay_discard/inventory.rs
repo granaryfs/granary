@@ -5,7 +5,7 @@
 
 use super::{DURABILITY, FOREIGN, MISSING, Refusal, disk};
 use granary_core::{
-    hash::{GrainIdHasher, HashAlgorithm},
+    hash::{GrainId, GrainIdHasher, HashAlgorithm},
     overlay_discard::{InventoryEntry, parse_hex},
     overlay_journal::{self as j, JournalHeader, StagingHeader, UnmergedPath, WriterRecord},
     overlay_ownership as o,
@@ -15,6 +15,7 @@ use granary_core::{
 };
 use nix::fcntl::OFlag;
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs::File,
     io::Read as _,
@@ -27,6 +28,28 @@ pub(super) struct Inventory {
     pub bytes: u64,
     pub files: u64,
     identities: Vec<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReportState {
+    Legacy,
+    Clear,
+    Pending,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct OverlayInventory {
+    pub tree: Inventory,
+    pub writer: [u8; 16],
+    pub retained: bool,
+    pub reports: ReportState,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct PublicationInventory {
+    pub tree: Inventory,
+    pub retained: bool,
+    pub refusal_archives: BTreeSet<([u8; 16], GrainId)>,
 }
 
 pub(crate) fn temporary(name: &str) -> Option<VolumeName> {
@@ -199,7 +222,7 @@ impl Walk<'_, '_> {
         selected: &File,
         scope: &str,
         volume: &VolumeName,
-    ) -> Result<(Inventory, [u8; 16], bool), disk::Error> {
+    ) -> Result<OverlayInventory, disk::Error> {
         let mut inventory = Inventory::default();
         let mut leaves = disk::names(selected)?;
         leaves.sort_unstable();
@@ -290,7 +313,16 @@ impl Walk<'_, '_> {
         let dirty =
             crate::overlay_store::scan_clean(&journal, &writer).is_none_or(|(_, clean)| !clean);
         inventory.entries.sort_unstable();
-        Ok((inventory, writer.writer, retained || dirty))
+        Ok(OverlayInventory {
+            tree: inventory,
+            writer: writer.writer,
+            retained: retained || dirty,
+            reports: match carrier.and_then(|carrier| carrier.refusal_reports) {
+                Some(reports) if reports.is_empty() => ReportState::Clear,
+                Some(_) => ReportState::Pending,
+                None => ReportState::Legacy,
+            },
+        })
     }
 
     fn stages(
@@ -358,11 +390,10 @@ impl Walk<'_, '_> {
         directory: Option<&File>,
         scope: &str,
         volume: &VolumeName,
-    ) -> Result<(Inventory, bool), disk::Error> {
-        let mut inventory = Inventory::default();
-        let mut retained = false;
+    ) -> Result<PublicationInventory, disk::Error> {
+        let mut inventory = PublicationInventory::default();
         let Some(directory) = directory else {
-            return Ok((inventory, false));
+            return Ok(inventory);
         };
         let mut leaves = disk::names(directory)?;
         leaves.sort_unstable();
@@ -379,7 +410,7 @@ impl Walk<'_, '_> {
                 leaf,
                 leaf.into(),
                 if canonical { p::MAX_BYTES + 1 } else { 0 },
-                &mut inventory,
+                &mut inventory.tree,
                 None,
             )?;
             if canonical {
@@ -392,9 +423,53 @@ impl Walk<'_, '_> {
                 {
                     return Err(FOREIGN.into());
                 }
-                retained |= archive.map_or(!record.is_complete(), |a| !a.settled);
+                if archive.is_some() && crate::recovery::reportable_refusal(&record).is_some() {
+                    inventory.refusal_archives.insert((
+                        record.publication_id,
+                        GrainId::of(&record.frozen.initial_root),
+                    ));
+                }
+                inventory.retained |= archive.map_or(!record.is_complete(), |a| !a.settled);
             }
         }
-        Ok((inventory, retained))
+        Ok(inventory)
     }
+}
+
+pub(super) fn refusal_requires_recovery(
+    mount: u64,
+    area: &File,
+    overlay: &Inventory,
+    published: &PublicationInventory,
+) -> Result<bool, disk::Error> {
+    if published.refusal_archives.is_empty() {
+        return Ok(false);
+    }
+    let bytes =
+        Walk::bound_file(mount, area, "journal", j::JOURNAL_MAX, overlay)?.ok_or(MISSING)?;
+    let mut open = BTreeSet::new();
+    // A complete scan is needed to rule out a boundary for a reportable
+    // archive. Damage before the boundary can hide it from the callback.
+    let scan = j::scan_journal_with(&bytes, |index, record| match record {
+        j::Record::CommitBoundary {
+            publication_id,
+            candidate,
+            ..
+        }
+        | j::Record::ProjectedBoundary {
+            publication_id,
+            candidate,
+            ..
+        } if published
+            .refusal_archives
+            .contains(&(*publication_id, *candidate)) =>
+        {
+            open.insert(index);
+        }
+        j::Record::LandedCommit { boundary_seq, .. } => {
+            open.remove(boundary_seq);
+        }
+        _ => {}
+    });
+    Ok(!open.is_empty() || !scan.is_ok_and(|scan| scan.end == j::JournalEnd::Clean))
 }

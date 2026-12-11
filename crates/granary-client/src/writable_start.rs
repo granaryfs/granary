@@ -216,6 +216,9 @@ impl std::fmt::Display for WritableStartError {
             Self::ReadView(MountError::DegradedCacheRefused) => f.write_str(
                 "DegradedCacheRefused: another writer holds the cache lock. Give this mount its own --cache-dir.",
             ),
+            Self::Coordination(CoordinationError::Refused("WritableRefusalReportsPending")) => {
+                f.write_str("WritableRefusalReportsPending: run gran recover with this store.")
+            }
             Self::Coordination(error @ CoordinationError::CommitFenced { .. }) => error.fmt(f),
             _ => f.write_str(self.name()),
         }
@@ -1723,6 +1726,7 @@ where
         start_faults(),
         |doc, prefix| verifies(&public, doc, prefix),
     )?;
+    mediator.check_refusal_report_custody()?;
     let keys = crypto::TrustedKeys::new([public]).map_err(|_| invalid("SyncBase"))?;
     crate::recovery::preflight_residual(&mut mediator, &remote, &keys, runtime, || {
         crate::TokioSyncRuntime
@@ -1917,6 +1921,8 @@ where
             rng,
             sink,
         )?;
+        // Interrupted finishing can record a refusal before the new handoff.
+        mediator.check_refusal_report_custody()?;
         session = head_session(&remote, input, public, cache_path, sink)?;
     }
     mediator.clear_selected_ordinary_recovery_evidence()?;

@@ -2415,6 +2415,7 @@ pub fn ownership_fixture() -> crate::overlay_ownership::Carrier {
         fence: 0,
         fence_evidence: vec![],
         pending: vec![],
+        refusal_reports: None,
     }
 }
 

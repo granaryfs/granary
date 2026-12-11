@@ -35,7 +35,12 @@ fn overlay_ownership_goldens_and_rejects() {
         "# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>\n# SPDX-License-Identifier: Apache-2.0\n",
     );
     let mut cases = 0;
-    for (offset, value, reason) in [(0, b'X', "magic"), (9, 2, "version"), (11, 1, "flags")] {
+    for (offset, value, label, reason) in [
+        (0, b'X', "magic", "magic"),
+        // Older code refused version 2 here. The unchanged vector has no report count.
+        (9, 2, "version", "truncated"),
+        (11, 1, "flags", "flags"),
+    ] {
         let mut bytes = canonical.clone();
         bytes[offset] = value;
         check(&mut bytes);
@@ -43,7 +48,7 @@ fn overlay_ownership_goldens_and_rejects() {
             codec::decode(&bytes).unwrap_err().to_string(),
             format!("ownership refused: {reason}")
         );
-        writeln!(rejects, "{reason}\t{}", hex(&bytes)).unwrap();
+        writeln!(rejects, "{label}\t{}", hex(&bytes)).unwrap();
         cases += 1;
     }
     assert_eq!(cases, 3);

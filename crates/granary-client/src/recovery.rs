@@ -49,6 +49,8 @@ mod probe;
 pub(crate) use probe::probe_archive;
 pub use probe::{NeverLandedProof, ProbeOutcome, probe_submission};
 pub(crate) use probe::{refetch_landing, same_landing};
+mod refusal_reports;
+pub use refusal_reports::RefusalReportDeliveryLock;
 mod residual;
 #[cfg(test)]
 pub(crate) use residual::CapturedContent;
@@ -59,6 +61,7 @@ mod settlement;
 pub(crate) use preparation::read_closure;
 #[cfg(test)]
 pub(crate) use settlement::finish_landed_boundary_for_test;
+pub(crate) use settlement::reportable_refusal;
 pub use settlement::settle_recovery_boundary;
 mod types;
 pub use coordinator::{

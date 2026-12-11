@@ -143,54 +143,45 @@ pub(crate) fn parse(
 }
 
 pub(crate) fn invoke(args: &RecoverArgs, paths: LogPaths) -> ExitCode {
-    let result = run(args, &process_credentials());
+    let mut pending = None;
+    let result = run(args, &process_credentials(), &mut pending);
     let stdout = std::io::stdout();
-    invoke_result(result, paths, &mut stdout.lock())
+    invoke_result(result, pending, paths, &mut stdout.lock())
 }
 
+#[expect(
+    deprecated,
+    reason = "accept the retained legacy recovery enum variants"
+)]
 fn invoke_result(
     result: Result<RecoveryOutcome, RecoverRunError>,
+    pending: Option<&'static str>,
     paths: LogPaths,
     stdout: &mut impl Write,
 ) -> ExitCode {
+    let failed = result.is_err() || pending.is_some();
+    let completion = if pending.is_some() {
+        ""
+    } else {
+        " Start the writable mount with this store."
+    };
     match result {
-        Ok(outcome) => {
-            let (refusals, archive_report_error) = match outcome {
-                RecoveryOutcome::NothingOwed => return ExitCode::SUCCESS,
-                RecoveryOutcome::Released { landed_seq } => {
-                    match landed_seq {
-                        Some(seq) => terminal::write_line(format_args!(
-                            "Released: A recovery publication landed at seq {seq} and recovery released the writer row. Start the writable mount with this store."
-                        )),
-                        None => terminal::write_line(format_args!(
-                            "Released: Recovery released the writer row; no publication landed in this run. Start the writable mount with this store."
-                        )),
-                    }
-                    return ExitCode::SUCCESS;
-                }
-                RecoveryOutcome::JournalFinished { .. } => (Vec::new(), None),
-                RecoveryOutcome::JournalFinishedAfterRefusal { refusals, .. } => (refusals, None),
-                RecoveryOutcome::JournalFinishedWithUnavailableRefusalReport {
-                    refusals,
-                    reason,
-                    ..
-                } => (refusals, Some(reason)),
-            };
-            for refusal in refusals {
-                terminal::write_line(format_args!(
-                    "gran recover: archived publication refusal {refusal}"
-                ));
-            }
-            if let Some(reason) = archive_report_error {
-                terminal::write_line(format_args!(
-                    "gran recover: archived publication refusal report unavailable: {reason}"
-                ));
-            }
-            terminal::write_line(format_args!(
-                "JournalFinished: Journal recovery completed and the writer row was released. Start the writable mount with this store."
-            ));
-            ExitCode::SUCCESS
-        }
+        Ok(RecoveryOutcome::NothingOwed) => {}
+        Ok(RecoveryOutcome::Released { landed_seq }) => match landed_seq {
+            Some(seq) => terminal::write_line(format_args!(
+                "Released: A recovery publication landed at seq {seq} and recovery released the writer row.{completion}"
+            )),
+            None => terminal::write_line(format_args!(
+                "Released: Recovery released the writer row; no publication landed in this run.{completion}"
+            )),
+        },
+        Ok(
+            RecoveryOutcome::JournalFinished { .. }
+            | RecoveryOutcome::JournalFinishedAfterRefusal { .. }
+            | RecoveryOutcome::JournalFinishedWithUnavailableRefusalReport { .. },
+        ) => terminal::write_line(format_args!(
+            "JournalFinished: Journal recovery completed and the writer row was released.{completion}"
+        )),
         Err(error) => {
             if matches!(error, RecoverRunError::SigningKeyRefused(_)) {
                 ClientEvent::recovery_signing_key_refused().emit();
@@ -207,8 +198,20 @@ fn invoke_result(
             if let Some(remedy) = remedy(&error.to_string()) {
                 terminal::write_line(format_args!("{remedy}"));
             }
-            ExitCode::FAILURE
         }
+    }
+    if let Some(reason) = pending {
+        terminal::write_line(format_args!(
+            "gran recover: archived publication refusal reports pending: {reason}"
+        ));
+        if reason.starts_with("stderr ") {
+            terminal::write_line(format_args!("Retry gran recover with writable stderr."));
+        }
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -300,6 +303,7 @@ fn remedy(error: &str) -> Option<&'static str> {
 fn run(
     args: &RecoverArgs,
     credentials: &ProcessCredentials,
+    pending: &mut Option<&'static str>,
 ) -> Result<RecoveryOutcome, RecoverRunError> {
     if let Some(error) = set_id_refusal(credentials) {
         return Err(error.into());
@@ -348,7 +352,7 @@ fn run(
         .enable_all()
         .build()
         .map_err(|_| "runtime could not be created")?;
-    RecoveryCommand {
+    let (outcome, reports) = RecoveryCommand {
         construction_workspace_bytes: args.construction_workspace_bytes,
         local: local(args, credentials.euid)?,
         config: overlay_config(args, scope, credentials.euid),
@@ -361,13 +365,25 @@ fn run(
         acknowledge_resend: args.acknowledge_resend,
         faults: granary_client::FaultControl::default(),
     }
-    .run(
+    .run_with_refusal_reports(
         &std::sync::Arc::new(WallClock),
         spare,
         &mut OsSecureRandom::new(),
         ProcessRng::new(),
-    )
-    .map_err(RecoverRunError::Command)
+        |reports, delivery_lock| {
+            let lines = reports.iter().map(|report| {
+                let token = report.refusal.token();
+                let publication = crate::publication_report::hex(&report.publication_id);
+                format!("gran recover: archived publication refusal {token} (publication {publication})\n")
+            }).collect();
+            terminal::write_recovery_reports(lines, delivery_lock)
+        },
+    );
+    // A timed-out blocking task can retain the store. Let the command
+    // return its result while the task still holds its original lock.
+    runtime.shutdown_background();
+    *pending = reports;
+    outcome.map_err(RecoverRunError::Command)
 }
 
 fn overlay_config(

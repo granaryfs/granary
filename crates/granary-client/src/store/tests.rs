@@ -19,8 +19,84 @@
 
 use super::*;
 use crate::fsguard::testutil::{mkfifo, within_deadline};
+use nix::sys::stat::{Mode, umask};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[test]
+fn refusal_reporting_reopens_only_after_the_original_store_releases_its_lock() {
+    let scratch = ScratchDir::new();
+    let running = Store::open(&scratch.0).unwrap();
+    let report = running.refusal_report_binding().unwrap();
+    assert!(matches!(report.reopen(), Err(StoreError::Locked)));
+    drop(running);
+    let reopened = report.reopen().unwrap();
+    assert!(matches!(
+        Store::open_existing(&scratch.0),
+        Err(StoreError::Locked)
+    ));
+    drop(reopened);
+    fs::rename(scratch.0.join("lock"), scratch.0.join("old-lock")).unwrap();
+    File::create(scratch.0.join("lock"))
+        .unwrap()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    assert!(report.reopen().is_err());
+}
+
+#[test]
+fn refusal_delivery_lock_is_independent_of_writer_lock() {
+    let scratch = ScratchDir::new();
+    let store = Store::open(&scratch.0).unwrap();
+    let delivery = store.lock_refusal_delivery().unwrap();
+    drop(store);
+    let (later, _) = Store::open_existing(&scratch.0).unwrap();
+    assert!(matches!(
+        later.lock_refusal_delivery(),
+        Err(StoreError::Locked)
+    ));
+    drop(delivery);
+    assert!(later.lock_refusal_delivery().is_ok());
+}
+
+#[test]
+fn refusal_delivery_lock_refuses_an_untrusted_inode() {
+    let scratch = ScratchDir::new();
+    let store = Store::open(&scratch.0).unwrap();
+    let lock = scratch.0.join("refusal-report.lock");
+    mkfifo(&lock);
+    assert!(store.lock_refusal_delivery().is_err());
+    fs::remove_file(&lock).unwrap();
+    let target = scratch.0.join("refusal-lock-target");
+    fs::write(&target, b"untouched").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&target, &lock).unwrap();
+    assert!(store.lock_refusal_delivery().is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"untouched");
+}
+
+#[test]
+fn refusal_delivery_lock_creates_owner_mode_under_restrictive_umask() {
+    const CHILD: &str = "GRANARY_REFUSAL_LOCK_UMASK_CHILD";
+    const NAME: &str =
+        "store::tests::refusal_delivery_lock_creates_owner_mode_under_restrictive_umask";
+    if std::env::var_os(CHILD).is_some() {
+        let scratch = ScratchDir::new();
+        let store = Store::open(&scratch.0).unwrap();
+        let previous = umask(Mode::from_bits_truncate(0o277));
+        let delivery = store.lock_refusal_delivery();
+        umask(previous);
+        let delivery = delivery.unwrap();
+        assert_eq!(delivery.file().metadata().unwrap().mode() & 0o7777, 0o600);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
 
 /// Test-only scratch dir: unique per test, removed on drop. 0444
 /// files resist removal of their PARENT on some systems — chmod
@@ -130,15 +206,11 @@ fn reopen_verifies() {
 /// the likely way such a duplicate existed in the reported failures —
 /// likely, not established by this row.
 #[test]
-#[expect(
-    clippy::used_underscore_binding,
-    reason = "the `_lock` name is the field's own; the test reads it to duplicate the descriptor"
-)]
 fn an_open_copy_of_the_lock_descriptor_does_not_keep_the_store_lock_after_drop() {
     let dir = ScratchDir::new();
     let store = Store::open(&dir.0).unwrap_or_else(|e| panic!("{e}"));
     let inherited = store
-        ._lock
+        .lock
         .file()
         .try_clone()
         .unwrap_or_else(|e| panic!("try_clone lock: {e}"));
@@ -371,7 +443,7 @@ fn grain_source_get_on_tampered_bytes_is_corrupt() {
 }
 
 /// A derived `Debug` prints
-/// `_lock: LockedFile(File { fd: 3, path: … })` — an fd number that
+/// `lock: LockedFile(File { fd: 3, path: … })` — an fd number that
 /// depends on how many files the process had open, and a second copy
 /// of the resolved path. Only the root is printed. The root is
 /// stripped before the fd check so a temp directory that happens to

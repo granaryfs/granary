@@ -8,6 +8,212 @@ use super::*;
 
 const WATCHDOG: Duration = WRITE_BOUND.saturating_mul(4);
 
+#[derive(Clone, Copy)]
+enum ReportWriteFailure {
+    Short,
+    Error,
+}
+
+struct ReportWrites {
+    observed: mpsc::Sender<Vec<u8>>,
+    first_interrupted: bool,
+    failure: ReportWriteFailure,
+}
+
+impl Write for ReportWrites {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.observed.send(bytes.to_vec()).unwrap();
+        if std::mem::take(&mut self.first_interrupted) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        if bytes == b"first\n" {
+            return Ok(bytes.len());
+        }
+        match self.failure {
+            ReportWriteFailure::Short => Ok(bytes.len() - 1),
+            ReportWriteFailure::Error => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        panic!("report delivery needs only one complete write");
+    }
+}
+
+fn report_lines() -> Vec<String> {
+    ["first\n", "second\n", "third\n"].map(String::from).into()
+}
+
+#[test]
+fn recovery_reports_retry_interruption_and_stop_after_short_write_or_error() {
+    for failure in [ReportWriteFailure::Short, ReportWriteFailure::Error] {
+        let (observed, attempts) = mpsc::channel();
+        let destination = ReportWrites {
+            observed,
+            first_interrupted: true,
+            failure,
+        };
+        let result = write_recovery_reports_to(|| Ok(destination), report_lines(), (), WRITE_BOUND);
+        assert_eq!(result, (1, Some("stderr write failed")));
+        assert_eq!(
+            attempts.iter().collect::<Vec<_>>(),
+            [
+                b"first\n".to_vec(),
+                b"first\n".to_vec(),
+                b"second\n".to_vec()
+            ]
+        );
+    }
+}
+
+struct LateReport {
+    observed: mpsc::Sender<Vec<u8>>,
+    release: mpsc::Receiver<()>,
+}
+
+impl Write for LateReport {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.observed.send(bytes.to_vec()).unwrap();
+        if bytes == b"second\n" {
+            self.release.recv_timeout(WATCHDOG).unwrap();
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        panic!("report delivery needs only one complete write");
+    }
+}
+
+struct DeliveryLease(mpsc::Sender<()>);
+
+impl Drop for DeliveryLease {
+    fn drop(&mut self) {
+        self.0.send(()).unwrap();
+    }
+}
+
+#[test]
+fn recovery_reports_freeze_confirmed_prefix_and_hold_lease_during_late_write() {
+    let (observed, attempts) = mpsc::channel();
+    let (unblock, release) = mpsc::channel();
+    let (dropped, lease_drops) = mpsc::channel();
+    let destination = LateReport { observed, release };
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        done.send(write_recovery_reports_to(
+            || Ok(destination),
+            report_lines(),
+            DeliveryLease(dropped),
+            WRITE_BOUND,
+        ))
+        .unwrap();
+    });
+    assert_eq!(attempts.recv_timeout(WATCHDOG).unwrap(), b"first\n");
+    assert_eq!(attempts.recv_timeout(WATCHDOG).unwrap(), b"second\n");
+    assert_eq!(
+        result.recv_timeout(WATCHDOG).unwrap(),
+        (1, Some("stderr deadline expired"))
+    );
+    assert_eq!(lease_drops.try_recv(), Err(mpsc::TryRecvError::Empty));
+    unblock.send(()).unwrap();
+    assert_eq!(lease_drops.recv_timeout(WATCHDOG), Ok(()));
+    assert_eq!(
+        attempts.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn recovery_report_child() {
+    let Some(destination) = std::env::var_os("GRANARY_TEST_RECOVERY_REPORT_CHILD") else {
+        return;
+    };
+    let expected = match destination.to_str() {
+        Some("accepted") => (3, None),
+        Some("unsupported") => (0, Some("stderr destination unsupported")),
+        Some("failed") => (0, Some("stderr write failed")),
+        other => panic!("unknown report test case: {other:?}"),
+    };
+    // The worker must bypass the std stderr adapter and its process-local lock.
+    let _locked = std::io::stderr().lock();
+    assert_eq!(write_recovery_reports(report_lines(), ()), expected);
+}
+
+#[test]
+fn recovery_reports_check_the_actual_stderr_descriptor() {
+    let scratch = crate::tests::ScratchDir::new();
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import os
+import pathlib
+import pty
+import socket
+import subprocess
+import sys
+import tty
+
+scratch = pathlib.Path(sys.argv[1])
+child = [sys.argv[2], '--exact', 'terminal::tests::recovery_report_child']
+reports = b'first\nsecond\nthird\n'
+
+def run(stderr, expected, command=child):
+    env = dict(os.environ, GRANARY_TEST_RECOVERY_REPORT_CHILD=expected)
+    result = subprocess.run(command, env=env, stderr=stderr, stdout=subprocess.PIPE, timeout=4)
+    assert result.returncode == 0, (expected, stderr, result)
+    return result.stderr
+
+def read_reports(fd):
+    os.set_blocking(fd, False)
+    captured = b''
+    while len(captured) < len(reports):
+        data = os.read(fd, len(reports) - len(captured))
+        assert data
+        captured += data
+    assert captured == reports
+
+assert run(subprocess.PIPE, 'accepted') == reports
+with (scratch / 'reports').open('wb') as file:
+    run(file, 'accepted')
+with (scratch / 'reports').open('rb') as file:
+    run(file, 'failed')
+    assert file.read() == reports
+
+master, slave = pty.openpty()
+tty.setraw(slave)
+run(slave, 'accepted')
+read_reports(master)
+os.close(master)
+os.close(slave)
+
+fifo = scratch / 'fifo'
+os.mkfifo(fifo)
+fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+run(fd, 'accepted')
+read_reports(fd)
+os.close(fd)
+
+left, right = socket.socketpair()
+run(left, 'unsupported')
+left.close()
+right.close()
+fd = os.open(scratch, os.O_RDONLY)
+run(fd, 'unsupported')
+os.close(fd)
+run(subprocess.DEVNULL, 'unsupported')
+assert run(subprocess.PIPE, 'unsupported',
+           ['sh', '-c', 'exec 2>&-; exec "$@"', 'sh', *child]) == b''
+"#,
+        )
+        .arg(scratch.0.as_path())
+        .arg(std::env::current_exe().unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 struct BlockForever(mpsc::Sender<Vec<u8>>);
 
 impl Write for BlockForever {

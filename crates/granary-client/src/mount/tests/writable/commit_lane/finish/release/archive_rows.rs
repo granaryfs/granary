@@ -6,11 +6,12 @@
 use super::*;
 use crate::{
     ArchiveReconciliation, DiscardError, OverlayRefusal, discard_overlay,
-    overlay_discard::tests::{Entry, claim_healthy_store, put, snapshot},
+    overlay_discard::tests::{Entry, claim_healthy_store, put, selected_name, snapshot},
 };
 use granary_core::{
     overlay_discard::{Outcome as DiscardOutcome, parse_hex},
-    overlay_ownership::Operation,
+    overlay_ownership::{Operation, RefusalReport, ReportRefusal},
+    retained_submission,
 };
 use std::path::{Path, PathBuf};
 
@@ -412,6 +413,234 @@ fn changed(before: &BTreeMap<PathBuf, Entry>, after: &BTreeMap<PathBuf, Entry>) 
 fn counted(stopped: &Stopped) -> (usize, usize) {
     let state = stopped.state.lock().unwrap();
     (state.sends.len(), state.publications.len())
+}
+
+/// Keep the archived bytes and the still-open journal from the archival cut.
+fn open_refusal_archive(stopped: &Stopped, status: u16, token: &[u8]) -> PathBuf {
+    let faults = crate::FaultControl::default();
+    faults.arm("recover.archive", "renamed", 1, crate::FaultAction::Fail);
+    assert!(recover_stopped(stopped, faults.clone()).is_err());
+    assert_eq!(faults.fired().len(), 1);
+    let input = input(&stopped.tree, &stopped.paths);
+    let mut archive = Store::open(&stopped.paths.store)
+        .unwrap()
+        .publications(input.euid)
+        .unwrap()
+        .list_archives(&input.volume)
+        .unwrap()
+        .remove(0);
+    let answer = archive.submission.last_response.as_mut().unwrap();
+    answer.status = status;
+    answer.token = token.to_vec();
+    std::fs::write(
+        &archive.path,
+        retained_submission::encode(&archive.submission).unwrap(),
+    )
+    .unwrap();
+    crate::fsguard::open_regular_read(&archive.path)
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    archive.path
+}
+
+#[test]
+fn writable_start_refuses_own_open_refusal_archive_before_sending() {
+    for (status, token) in [
+        (400, b"invalid-reference".as_slice()),
+        (413, b"publish-work-limit".as_slice()),
+    ] {
+        let stopped = exhausted_recovery_fixture(false);
+        open_refusal_archive(&stopped, status, token);
+        let sent = counted(&stopped);
+        let before = snapshot(&store_root(&stopped));
+        let started = restart(&stopped, &Events::default());
+        assert_eq!(outcome(&started), "WritableRefusalReportsPending");
+        assert!(started.err().unwrap().to_string().contains("gran recover"));
+        assert_eq!(counted(&stopped), sent);
+        assert!(changed(&before, &snapshot(&store_root(&stopped))).is_empty());
+    }
+}
+
+#[test]
+fn unreadable_open_refusal_archive_keeps_start_and_discard_from_proceeding() {
+    let stopped = exhausted_recovery_fixture(false);
+    let archive = open_refusal_archive(&stopped, 400, b"invalid-reference");
+    std::fs::write(archive, b"damaged archive").unwrap();
+    let root = store_root(&stopped);
+    let (scope, volume, _) = selection(&stopped);
+    let before = snapshot(&root);
+    assert_eq!(
+        discard_overlay(&root, scope, &volume, None).map_err(DiscardError::reason),
+        Err(OverlayRefusal::ForeignCustody)
+    );
+    let sent = counted(&stopped);
+    let started = restart(&stopped, &Events::default());
+    assert_eq!(outcome(&started), "WritableRefusalReportsPending");
+    assert_eq!(counted(&stopped), sent);
+    assert!(changed(&before, &snapshot(&root)).is_empty());
+}
+
+#[test]
+fn damaged_journal_cannot_clear_a_reportable_archive_for_discard() {
+    for damaged_header in [true, false] {
+        let stopped = exhausted_recovery_fixture(false);
+        open_refusal_archive(&stopped, 400, b"invalid-reference");
+        let root = store_root(&stopped);
+        let (scope, volume, _) = selection(&stopped);
+        let area = overlay_area(&stopped.paths, &input(&stopped.tree, &stopped.paths));
+        let journal = area.join("journal");
+        let bytes = std::fs::read(&journal).unwrap();
+        let header_len = granary_core::overlay_journal::JOURNAL_HEADER_LEN;
+        let mut damaged = bytes.get(..header_len).unwrap().to_vec();
+        if damaged_header {
+            damaged[0] ^= 1;
+        } else {
+            // Keep a valid header and one byte of an incomplete frame.
+            damaged.push(0);
+        }
+        std::fs::write(&journal, damaged).unwrap();
+        let name = selected_name(&root, &area, scope, &volume);
+        let before = snapshot(&root);
+        for selection in [None, Some((name.writer, name.incarnation))] {
+            assert_eq!(
+                discard_overlay(&root, scope, &volume, selection).map_err(DiscardError::reason),
+                Err(OverlayRefusal::RefusalReportsPending),
+                "damaged_header={damaged_header}"
+            );
+            assert_eq!(snapshot(&root), before);
+        }
+    }
+}
+
+#[test]
+fn discard_refuses_new_legacy_plan_and_resumes_persisted_exact_intent() {
+    let stopped = exhausted_recovery_fixture(false);
+    let archive = open_refusal_archive(&stopped, 400, b"invalid-reference");
+    let root = store_root(&stopped);
+    let (scope, volume, _) = selection(&stopped);
+    let area = overlay_area(&stopped.paths, &input(&stopped.tree, &stopped.paths));
+    assert!(carrier(&stopped).refusal_reports.is_none());
+    let name = selected_name(&root, &area, scope, &volume);
+    let tuple = Some((name.writer, name.incarnation));
+    let before = snapshot(&root);
+    for selection in [None, tuple] {
+        let refused = discard_overlay(&root, scope, &volume, selection);
+        assert_eq!(
+            refused.map_err(|error| error.reason().as_str()),
+            Err("OverlayDiscardRefusalReportsPending")
+        );
+        assert_eq!(snapshot(&root), before);
+    }
+
+    let scope_dir = area.parent().unwrap();
+    let intent = scope_dir.join(name.leaf(true));
+    put(&intent, b"");
+    crate::fsguard::open_regular_read(&intent)
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    crate::fsguard::open_directory(scope_dir)
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    let read_back = discard_overlay(&root, scope, &volume, None).unwrap();
+    assert_eq!(read_back.name, name);
+    assert!(matches!(read_back.outcome, DiscardOutcome::Pending(_)));
+    assert_eq!(
+        discard_overlay(&root, scope, &volume, Some((name.writer, [0; 32])))
+            .map_err(DiscardError::reason),
+        Err(OverlayRefusal::SelectionChanged)
+    );
+    let archived_bytes = std::fs::read(&archive).unwrap();
+    for expected in [DiscardOutcome::Moved, DiscardOutcome::AlreadyArchived] {
+        assert_eq!(
+            discard_overlay(&root, scope, &volume, tuple)
+                .unwrap()
+                .outcome,
+            expected
+        );
+        assert_eq!(std::fs::read(&archive).unwrap(), archived_bytes);
+    }
+    let read_back = discard_overlay(&root, scope, &volume, None).unwrap();
+    assert_eq!(read_back.name, name);
+    assert!(matches!(read_back.outcome, DiscardOutcome::Archived(_)));
+}
+
+#[test]
+fn empty_version_two_field_does_not_grandfather_an_open_refusal() {
+    let stopped = exhausted_recovery_fixture(false);
+    open_refusal_archive(&stopped, 413, b"publish-work-limit");
+    let input = input(&stopped.tree, &stopped.paths);
+    let area = overlay_area(&stopped.paths, &input);
+    let mut carrier = carrier(&stopped);
+    carrier.refusal_reports = Some(Vec::new());
+    std::fs::write(area.join("ownership"), ownership::encode(&carrier).unwrap()).unwrap();
+    let root = store_root(&stopped);
+    let (scope, volume, _) = selection(&stopped);
+    let name = selected_name(&root, &area, scope, &volume);
+    let tuple = Some((name.writer, name.incarnation));
+    put(&area.parent().unwrap().join(name.leaf(true)), b"");
+    let before = snapshot(&root);
+    for selection in [None, tuple] {
+        assert_eq!(
+            discard_overlay(&root, scope, &volume, selection)
+                .map_err(|error| error.reason().as_str()),
+            Err("OverlayDiscardRefusalReportsPending")
+        );
+        assert_eq!(snapshot(&root), before);
+    }
+}
+
+#[test]
+fn pending_carrier_reports_gate_start_and_discard_even_with_an_exact_intent() {
+    let stopped = exhausted_recovery_fixture(false);
+    let input = input(&stopped.tree, &stopped.paths);
+    let (_, records) = captured_records(&stopped.paths, &input);
+    let (publication_id, initial) = records
+        .iter()
+        .find_map(|record| match record {
+            Record::CommitBoundary {
+                publication_id,
+                candidate,
+                ..
+            }
+            | Record::ProjectedBoundary {
+                publication_id,
+                candidate,
+                ..
+            } => Some((*publication_id, *candidate.digest())),
+            _ => None,
+        })
+        .unwrap();
+    let mut carrier = carrier(&stopped);
+    carrier.refusal_reports = Some(vec![RefusalReport {
+        publication_id,
+        initial_root: initial,
+        refusal: ReportRefusal::PublishWorkLimit,
+    }]);
+    let area = overlay_area(&stopped.paths, &input);
+    std::fs::write(area.join("ownership"), ownership::encode(&carrier).unwrap()).unwrap();
+    let root = store_root(&stopped);
+    let (scope, volume, _) = selection(&stopped);
+    let sent = counted(&stopped);
+    let started = restart(&stopped, &Events::default());
+    assert_eq!(outcome(&started), "WritableRefusalReportsPending");
+    assert_eq!(counted(&stopped), sent);
+
+    let name = selected_name(&root, &area, scope, &volume);
+    let tuple = Some((name.writer, name.incarnation));
+    assert_eq!(
+        discard_overlay(&root, scope, &volume, None).map_err(|error| error.reason().as_str()),
+        Err("OverlayDiscardRefusalReportsPending")
+    );
+    put(&area.parent().unwrap().join(name.leaf(true)), b"");
+    let before = snapshot(&root);
+    assert_eq!(
+        discard_overlay(&root, scope, &volume, tuple).map_err(|error| error.reason().as_str()),
+        Err("OverlayDiscardRefusalReportsPending")
+    );
+    assert_eq!(snapshot(&root), before);
 }
 
 /// A crash right after the discard's intent barriers leaves the intent

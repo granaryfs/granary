@@ -20,6 +20,7 @@ fn invoke_capturing_stdout(result: Result<RecoveryOutcome, String>) -> (ExitCode
     let mut stdout = Vec::new();
     let code = invoke_result(
         result.map_err(RecoverRunError::Message),
+        None,
         LogPaths::Redacted,
         &mut stdout,
     );
@@ -281,7 +282,7 @@ fn b5_conflict_error_writes_the_exact_inventory_with_the_selected_path_policy() 
             inventory: Some(conflict_inventory()),
         });
         assert_eq!(
-            invoke_result(Err(error), paths, &mut stdout),
+            invoke_result(Err(error), None, paths, &mut stdout),
             ExitCode::FAILURE
         );
         assert_eq!(stdout, expected.as_bytes(), "paths={paths:?}");
@@ -293,7 +294,7 @@ fn b5_conflict_error_writes_the_exact_inventory_with_the_selected_path_policy() 
     ] {
         let mut stdout = Vec::new();
         assert_eq!(
-            invoke_result(Err(error), LogPaths::Full, &mut stdout),
+            invoke_result(Err(error), None, LogPaths::Full, &mut stdout),
             ExitCode::FAILURE
         );
         assert!(stdout.is_empty());
@@ -330,7 +331,7 @@ fn b5_inventory_output_probe() {
         inventory: Some(conflict_inventory()),
     });
     assert_eq!(
-        invoke_result(Err(error), LogPaths::Redacted, &mut stdout),
+        invoke_result(Err(error), None, LogPaths::Redacted, &mut stdout),
         ExitCode::FAILURE
     );
     assert_eq!(stdout.bytes, prefix);
@@ -655,17 +656,16 @@ fn recovery_nothing_owed_probe() {
 }
 
 #[test]
-fn recovery_archived_refusal_report_unavailable() {
-    let (success, stderr) =
-        recovery_probe_stderr("recover::tests::recovery_archived_refusal_report_unavailable_probe");
+fn recovery_pending_reports_preserve_completion_and_retry() {
+    let (success, stderr) = recovery_probe_stderr("recover::tests::recovery_pending_reports_probe");
     assert_eq!(
         (success, stderr.lines().collect::<Vec<_>>()),
         (
             true,
             vec![
-                "gran recover: archived publication refusal invalid-reference",
-                "gran recover: archived publication refusal report unavailable: archive read failed",
-                "JournalFinished: Journal recovery completed and the writer row was released. Start the writable mount with this store.",
+                "JournalFinished: Journal recovery completed and the writer row was released.",
+                "gran recover: archived publication refusal reports pending: stderr write failed",
+                "Retry gran recover with writable stderr.",
             ],
         ),
         "{stderr}"
@@ -673,17 +673,18 @@ fn recovery_archived_refusal_report_unavailable() {
 }
 
 #[test]
-fn recovery_archived_refusal_report_unavailable_probe() {
+fn recovery_pending_reports_probe() {
+    let mut stdout = Vec::new();
     assert_eq!(
-        invoke_for_test(Ok(
-            RecoveryOutcome::JournalFinishedWithUnavailableRefusalReport {
-                base_seq: 7,
-                refusals: vec!["invalid-reference".to_owned()],
-                reason: "archive read failed".to_owned(),
-            }
-        )),
-        ExitCode::SUCCESS
+        invoke_result(
+            Ok(RecoveryOutcome::JournalFinished { base_seq: 7 }),
+            Some("stderr write failed"),
+            LogPaths::Redacted,
+            &mut stdout,
+        ),
+        ExitCode::FAILURE
     );
+    assert!(stdout.is_empty());
 }
 
 #[test]

@@ -258,7 +258,7 @@ fn read_opened_marker(opened: io::Result<File>) -> io::Result<MarkerRead> {
 pub struct Store {
     root: PathBuf,
     directory: File,
-    _lock: LockedFile,
+    lock: LockedFile,
     pub(crate) publication_poisoned: bool,
     pub(crate) publication_temporary: u64,
     /// Every publication facade opened on this store fails its file syncs.
@@ -267,6 +267,49 @@ pub struct Store {
     /// Every publication facade opened on this store fails these directories.
     #[cfg(test)]
     pub(crate) publication_fail_directory: DirectoryFaults,
+}
+
+pub(crate) struct RefusalReportBinding {
+    root: PathBuf,
+    directory: File,
+    lock_identity: (u64, u64),
+}
+
+impl RefusalReportBinding {
+    pub(crate) fn reopen(&self) -> Result<Store, StoreError> {
+        let (store, _) = Store::open_existing(&self.root)?;
+        let same_root = file_identity(&self.directory)
+            .map_err(io_err("report directory binding"))?
+            == file_identity(&store.directory).map_err(io_err("report directory binding"))?;
+        let same_lock = self.lock_identity
+            == file_identity(store.lock.file()).map_err(io_err("report lock binding"))?;
+        if !same_root || !same_lock {
+            return Err(StoreError::Incompatible {
+                detail: "refusal report store binding changed".into(),
+            });
+        }
+        Ok(store)
+    }
+}
+
+fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn check_control_file(file: &File, path: &Path, uid: u32, mode: u32) -> Result<(), StoreError> {
+    use std::os::fd::AsFd as _;
+    let meta = file
+        .metadata()
+        .map_err(io_err("inspect existing control file"))?;
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o7777 != mode {
+        return Err(io_err("store custody")(io::Error::other(
+            "untrusted control file",
+        )));
+    }
+    crate::custody::refuse_granting_acl_on_fd(file.as_fd(), path, "store control file")
+        .map_err(|_| io_err("store custody")(io::Error::other("control file ACL")))?;
+    Ok(())
 }
 
 /// The directories whose open or enumeration a publication facade fails.
@@ -278,7 +321,7 @@ pub(crate) struct DirectoryFaults {
 }
 
 /// Hand-written: the derive would print
-/// `_lock: LockedFile(File { fd: 3, path: … })`, and the fd number
+/// `lock: LockedFile(File { fd: 3, path: … })`, and the fd number
 /// depends on how many files the process had open, which is not a
 /// property of the store.
 impl std::fmt::Debug for Store {
@@ -440,7 +483,6 @@ impl Store {
 
     /// Take the existing lock and verify the store without a create, repair or sweep.
     pub(crate) fn open_existing(root: &Path) -> Result<(Self, File), StoreError> {
-        use std::os::fd::AsFd as _;
         if root.as_os_str().is_empty() {
             return Err(io_err("store path")(io::Error::other("empty store path")));
         }
@@ -467,24 +509,7 @@ impl Store {
             )
             .map_err(|e| io_err("open existing control file")(e.into()))?;
             let file = File::from(fd);
-            let meta = file
-                .metadata()
-                .map_err(io_err("inspect existing control file"))?;
-            if !meta.is_file()
-                || meta.uid() != uid
-                || meta.nlink() != 1
-                || meta.mode() & 0o7777 != mode
-            {
-                return Err(io_err("store custody")(io::Error::other(
-                    "untrusted control file",
-                )));
-            }
-            crate::custody::refuse_granting_acl_on_fd(
-                file.as_fd(),
-                &root.join(leaf),
-                "store control file",
-            )
-            .map_err(|_| io_err("store custody")(io::Error::other("control file ACL")))?;
+            check_control_file(&file, &root.join(leaf), uid, mode)?;
             Ok(file)
         };
         let lock = open("lock", 0o600)?;
@@ -507,11 +532,67 @@ impl Store {
         Ok((Self::locked(root, store_directory, lock), directory))
     }
 
+    /// Retain the directory binding without retaining an open copy of the flock.
+    pub(crate) fn refusal_report_binding(&self) -> Result<RefusalReportBinding, StoreError> {
+        Ok(RefusalReportBinding {
+            root: self.root.clone(),
+            directory: self
+                .directory
+                .try_clone()
+                .map_err(io_err("retain report directory"))?,
+            lock_identity: file_identity(self.lock.file())
+                .map_err(io_err("identify report lock"))?,
+        })
+    }
+
+    pub(crate) fn lock_refusal_delivery(&self) -> Result<LockedFile, StoreError> {
+        use nix::fcntl::{OFlag, openat};
+        use nix::sys::stat::Mode;
+        let name = "refusal-report.lock";
+        let flags = OFlag::O_RDWR | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        let open_error =
+            |error: nix::errno::Errno| io_err("open refusal report delivery lock")(error.into());
+        let file = match openat(
+            &self.directory,
+            name,
+            flags | OFlag::O_CREAT | OFlag::O_EXCL,
+            mode,
+        ) {
+            Ok(fd) => {
+                let file = File::from(fd);
+                // Normalize only the inode this call created, which may
+                // have inherited a more restrictive process umask.
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(io_err("set refusal report delivery lock mode"))?;
+                file
+            }
+            Err(nix::errno::Errno::EEXIST) => {
+                File::from(openat(&self.directory, name, flags, Mode::empty()).map_err(open_error)?)
+            }
+            Err(error) => return Err(open_error(error)),
+        };
+        let path = self.root.join(name);
+        check_control_file(&file, &path, nix::unistd::geteuid().as_raw(), 0o600)?;
+        lock_exclusive(&file)?;
+        let locked = LockedFile::new(file);
+        let named = at::regular_read(&self.directory, OsStr::new(name), &path)
+            .map_err(io_err("reopen refusal report delivery lock"))?;
+        if file_identity(locked.file()).map_err(io_err("identify held delivery lock"))?
+            != file_identity(&named).map_err(io_err("identify named delivery lock"))?
+        {
+            return Err(StoreError::Incompatible {
+                detail: "refusal report delivery lock changed".into(),
+            });
+        }
+        Ok(locked)
+    }
+
     fn locked(root: PathBuf, directory: File, lock: LockedFile) -> Self {
         Self {
             root,
             directory,
-            _lock: lock,
+            lock,
             publication_poisoned: false,
             publication_temporary: 0,
             #[cfg(test)]

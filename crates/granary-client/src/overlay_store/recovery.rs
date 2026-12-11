@@ -1359,7 +1359,7 @@ fn establish_directories<P: OverlayIo>(
     Ok(())
 }
 
-pub(super) fn read_writer(
+pub(crate) fn read_writer(
     io: &mut impl OverlayIo,
     path: &Path,
 ) -> Result<WriterRecord, OverlayError> {
@@ -1437,6 +1437,7 @@ pub(crate) struct LandedJournal {
     /// Each boundary no landed commit answered: its publication and whether
     /// a fence record was admitted for it.
     pub(crate) open: Vec<([u8; 16], bool)>,
+    pub(crate) complete_framing: bool,
 }
 
 impl LandedJournal {
@@ -1465,10 +1466,36 @@ pub(crate) fn landed_commits(
             highest_generation: 0,
             latest_boundary: None,
             open: Vec::new(),
+            complete_framing: false,
         });
     }
     let writer = read_writer(io, &area.join("writer"))?;
     let bytes = read_journal(io, &path)?;
+    scan_landed_commits(bytes, &writer)
+}
+
+pub(crate) fn refusal_report_journal(
+    io: &mut impl OverlayIo,
+    area: &Path,
+    writer: &WriterRecord,
+    cap: u64,
+) -> Result<(LandedJournal, std::collections::BTreeMap<String, u64>), OverlayError> {
+    let bytes = read_journal(io, &area.join("journal"))?;
+    let raw = super::unmerged::inventory(io, area, cap)?;
+    let lengths = super::unmerged::classify(raw, Some(&bytes))?
+        .into_iter()
+        .collect();
+    let journal = scan_landed_commits(bytes, writer)?;
+    if !journal.complete_framing {
+        return Err(OverlayError::PendingReconciliation);
+    }
+    Ok((journal, lengths))
+}
+
+fn scan_landed_commits(
+    bytes: Vec<u8>,
+    writer: &WriterRecord,
+) -> Result<LandedJournal, OverlayError> {
     let mut commits = Vec::new();
     let mut refreshes = Vec::new();
     let mut registrations = Vec::new();
@@ -1506,7 +1533,7 @@ pub(crate) fn landed_commits(
         _ => {}
     })
     .map_err(|_| OverlayError::refused("journal fenced"))?;
-    scan.check_writer(&writer)
+    scan.check_writer(writer)
         .map_err(|_| OverlayError::refused("writer ceiling or identity"))?;
     let mut open = Vec::new();
     for boundary in scan.state.open_boundaries() {
@@ -1519,6 +1546,7 @@ pub(crate) fn landed_commits(
             .is_some_and(|progress| progress.fenced);
         open.push((publication, fenced));
     }
+    let complete_framing = scan.end == codec::JournalEnd::Clean;
     let sealed = scan
         .state
         .residual_disposition()
@@ -1534,6 +1562,7 @@ pub(crate) fn landed_commits(
         latest_boundary: boundaries.last_key_value().map(|(seq, _)| *seq),
         boundaries,
         open,
+        complete_framing,
     })
 }
 
