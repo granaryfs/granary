@@ -18,7 +18,7 @@
 
 use super::*;
 use granary_core::cacheindex;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
 // ------------------------------------------------------- output format
 
@@ -95,7 +95,10 @@ impl ScratchDir {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .unwrap_or_else(|e| panic!("{e}"));
         Self(dir)
     }
 }

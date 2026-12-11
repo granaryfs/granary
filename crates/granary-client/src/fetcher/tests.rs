@@ -33,6 +33,8 @@ struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt as _;
+
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         #[expect(
             clippy::disallowed_methods,
@@ -50,7 +52,10 @@ impl ScratchDir {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .unwrap_or_else(|e| panic!("{e}"));
         Self(dir)
     }
 }

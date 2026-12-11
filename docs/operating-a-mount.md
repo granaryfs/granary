@@ -109,6 +109,31 @@ and what it costs.
 
 `--cache-dir` is required — the whole read path serves through it for the life of
 the session, and there is no default-directory convention.
+Use a cache path whose ancestors and cache contents can be modified only by
+trusted users. For a cache path that is a symlink, protect both the path to the
+link and the path to the target. Check filesystem ACLs as well as Unix mode bits,
+including extended ACLs on macOS.
+
+Granary checks the resolved root's Unix owner and mode bits. The owner must be
+the running user or root, and the group and other write bits must be clear. The
+running user also needs access to create and update the cache files. Granary
+requests `0700` when creating a cache root and sets `lock` and `guard` to `0600`
+when opened for writing. An existing root keeps its mode. A `0755` cache can
+still expose its contents to other local users. For a private cache, restrict
+the directory's mode and check ACLs that could grant additional access.
+
+On upgrade, an existing `0775` cache now refuses to open. For a cache you own
+under a trusted path, `chmod go-w` clears the write bits and preserves its saved
+freshness floors. Use a cache owned by the service user when switching accounts.
+For example, running as root against an ordinary user's cache fails the owner
+check. Preserve the [shared and mount-private freshness floors](#if-a-mount-refuses-to-start-with-stalehead)
+when migrating a cache. A fresh cache starts without either saved floor.
+
+The same rules apply to the optional cache in `gran cat` and `gran publish`.
+`gran verify` also needs permission to read the cache's lock file, so run it as
+the cache owner if another account previously relied on group or other read
+permissions.
+
 `--foreground` is required too: backgrounding is **not implemented**. There is no
 pidfile and no log-redirection contract yet, so whatever supervises the mount is
 what holds it open. The systemd unit below and the CI lane both pass it.

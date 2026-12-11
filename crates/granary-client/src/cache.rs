@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2688
+// @file-disposition-lines: 2705
 // @file-disposition: SPLIT — DISCHARGED. All five children landed (paths, write,
 // marker, anchor, index_load); cache.rs is under the 3,000-line trigger and
 // owes no directive. Kept to say the split is finished rather than pending.
@@ -44,15 +44,19 @@
 //! `Cache::close` also attempts compaction when the invocation ends.
 //! The automatic path throttles retries after a failed attempt.
 //!
-//! **This cache assumes the cache directory lives in the
-//! operator's own trust domain.** Two residuals follow from that
-//! and are DEFERRED rather than closed: a structural-path TOCTOU,
-//! and the flock-vs-unlink race. Neither is defended against here,
-//! and a directory outside that trust domain is out of contract.
+//! **Use this cache in the operator's own trust domain.** Opening checks
+//! the resolved root's owner and Unix write mode bits. A root this call
+//! creates requests mode `0700`, and opened `lock` and `guard` files use
+//! mode `0600`. The operator must also protect the ancestors and the cache
+//! subtree, including access granted by filesystem ACLs. A symlinked root
+//! requires trusted paths to both the link and its target.
+//! The structural-path TOCTOU and flock-vs-unlink race remain deferred.
+//! The root mode check reinforces the trust requirement for these paths.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -323,9 +327,9 @@ impl CacheError {
 
 mod paths;
 use paths::{
-    anchor_path, create_structural_dir, io_err, mount_anchor_path, refuse_foreign_object_fanout,
-    refuse_symlinked_structural_dir, refuse_symlinked_structural_dir_at, root_bytes_path,
-    unlink_object_leaf,
+    anchor_path, check_cache_root, create_structural_dir, io_err, mount_anchor_path,
+    refuse_foreign_object_fanout, refuse_symlinked_structural_dir,
+    refuse_symlinked_structural_dir_at, root_bytes_path, unlink_object_leaf,
 };
 pub(crate) use paths::{decode_hex_digest, is_lower_hex, object_path};
 
@@ -1770,7 +1774,7 @@ fn build_writer_state(
     // foreign; following one would truncate a file outside the root,
     // and an `O_WRONLY` open of a FIFO would BLOCK until a reader
     // appeared, wedging `Cache::open` with the flock already held.
-    fsguard::create_regular_lock(&guard_path, false).map_err(io_err("create guard"))?;
+    fsguard::create_regular_lock(&guard_path, true).map_err(io_err("create guard"))?;
 
     sweep_orphaned_txn_files(root)?;
 
@@ -2000,9 +2004,10 @@ impl Cache {
     /// Same as [`Self::open`].
     #[expect(
         clippy::disallowed_methods,
-        reason = "root itself is deliberately unguarded (see the in-body comment just below): \
-                  a symlinked --cache-dir is the caller's own explicit choice, and the publish \
-                  path separately refuses one nested with the source via \
+        reason = "root itself may be a symlink (see the in-body comment just below): a \
+                  symlinked --cache-dir is the caller's own explicit choice, so its metadata is \
+                  read through the link by check_cache_root rather than by an O_NOFOLLOW open, \
+                  and the publish path separately refuses one nested with the source via \
                   refuse_cache_dir_nesting; every structural SUBDIR created after this line \
                   goes through the guarded create_structural_dir"
     )]
@@ -2014,7 +2019,15 @@ impl Cache {
     ) -> Result<Self, CacheError> {
         validate_origin_grammar(origin)?;
 
-        fs::create_dir_all(root).map_err(io_err(format!("create {}", root.display())))?;
+        // Request owner-only mode bits when creating the cache directory.
+        // Existing directories keep their modes. The operator controls
+        // filesystem ACLs and the trust of the full path.
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)
+            .map_err(io_err(format!("create {}", root.display())))?;
+        check_cache_root(&fs::metadata(root).map_err(io_err(format!("stat {}", root.display())))?)?;
         // Structural SUBDIRS refuse a pre-planted symlink (create_dir_all
         // would follow one into a dir outside the cache root) — see
         // `create_structural_dir`. `root` itself is not guarded here: a
@@ -2040,7 +2053,11 @@ impl Cache {
         // This narrows, but does not fully close, an ACTIVE TOCTOU where
         // the path is swapped between the check and the open; these
         // opens do not resolve every intermediate component by descriptor.
-        let lock_file = fsguard::create_regular_lock(&root.join("lock"), false)
+        // PRIVATE (0600): `flock` ignores the open mode, so any user who
+        // could open `lock` for reading could hold it forever and force
+        // every later open into `ReadOnlyDegraded`, which root-key and
+        // trust-server mounts refuse.
+        let lock_file = fsguard::create_regular_lock(&root.join("lock"), true)
             .map_err(io_err("create lock"))?;
 
         match lock_file.try_lock() {

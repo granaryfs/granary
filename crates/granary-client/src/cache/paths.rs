@@ -36,6 +36,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use granary_core::hash::{DIGEST_LEN, GrainId, HashAlgorithm};
@@ -50,6 +51,29 @@ pub(super) const ROOT_SEQ_WIDTH: usize = 20;
 pub(super) fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> CacheError {
     let context = context.into();
     move |source| CacheError::Io { context, source }
+}
+
+/// Check the resolved cache root's owner and Unix write mode bits.
+///
+/// The owner must be the effective user or root, and the group and other
+/// write bits must be clear. `meta` follows a symlinked root. The caller is
+/// responsible for protecting the ancestors and subtree, including ACLs.
+pub(super) fn check_cache_root(meta: &fs::Metadata) -> Result<(), CacheError> {
+    let euid = nix::unistd::geteuid().as_raw();
+    if meta.uid() != euid && meta.uid() != 0 {
+        return Err(io_err("check cache root")(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the cache directory is owned by another user; use a directory you own",
+        )));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(io_err("check cache root")(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the cache directory is writable by group or others; remove those permissions \
+             (chmod go-w) or use a private directory",
+        )));
+    }
+    Ok(())
 }
 
 /// Create a structural cache subdirectory, refusing one that ALREADY
