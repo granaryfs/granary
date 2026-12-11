@@ -79,10 +79,10 @@ results=$out_dir/runs.jsonl
 rps=/sys/class/net/lo/queues/rx-0/rps_cpus
 saved_mtu=$(cat /sys/class/net/lo/mtu)
 saved_rps=$(cat "$rps")
-saved_offloads=$(ethtool -k lo | awk -F': ' '
+read -r -a saved_offloads <<<"$(ethtool -k lo | awk -F': ' '
     /^tcp-segmentation-offload:/ {print "tso", $2}
     /^generic-segmentation-offload:/ {print "gso", $2}
-    /^generic-receive-offload:/ {print "gro", $2}' | awk '{print $1, $2}' | tr '\n' ' ')
+    /^generic-receive-offload:/ {print "gro", $2}' | awk '{print $1, $2}' | tr '\n' ' ')"
 
 drop_rules() {
     local p=$1 verb=$2
@@ -99,8 +99,7 @@ restore() {
     fi
     ip link set lo mtu "$saved_mtu" || true
     echo "$saved_rps" >"$rps" || true
-    # shellcheck disable=SC2086 # word splitting is the point: "tso on gso on ..."
-    ethtool -K lo $saved_offloads 2>/dev/null || true
+    ethtool -K lo "${saved_offloads[@]}" 2>/dev/null || true
 }
 trap restore EXIT
 
