@@ -139,6 +139,16 @@ futures-core = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "test-util"] }
 tokio-rustls = { workspace = true }
 h2 = { workspace = true }         # the h2-leg client: arbitrary `:path`, duplicate field lines
+# The `range_transport` example (#157): the SHIPPED client builder (hyper-util's
+# pooled legacy client over hyper-rustls's ALPN-binding connector), with only
+# its ALPN offer and idle-pool size moved, against the shipped server. DEV,
+# and ZERO new packages: all three are already in the lock at these exact
+# versions through granary-client, which declares the same features on its
+# own regular lines, so `cargo tree -p granary-server -e dev` gains only
+# direct edges.
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-rustls = { workspace = true, features = ["http1", "http2"] }
 # `signal`: the mounted re-exec timeout asks its child to clean up before
 # escalating. DEV, so a test-only signal cannot grow the production feature
 # list; nix's safe wrapper adds no package or build-time edge.

@@ -877,6 +877,8 @@ dependencies = [
  "h2",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "libc",
  "nix",
  "object_store",
