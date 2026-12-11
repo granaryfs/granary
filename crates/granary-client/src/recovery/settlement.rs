@@ -12,8 +12,7 @@ use crate::{
     CoordinationError, OverlayIo, RecoveryCommit, RecoveryJournal, RecoveryRule, WritableStore,
 };
 use granary_core::{
-    hash::GrainId, overlay_journal::JournalHeader, retained_submission::Submission,
-    root::decode_root,
+    hash::GrainId, overlay_ownership::ReportRefusal, retained_submission::Submission,
 };
 use granary_store::crypto::TrustedKeys;
 
@@ -30,16 +29,14 @@ pub async fn settle_recovery_boundary<P: OverlayIo + Send + Sync, T: AuthorityTr
     keys: &TrustedKeys,
     acknowledge_resend: Option<[u8; 16]>,
 ) -> Result<bool, RecoveryCommandError> {
-    settle_recovery_boundary_reporting(store, remote, keys, acknowledge_resend, None)
-        .await
-        .map(|(conflict, _)| conflict)
+    settle_recovery_boundary_with_conflicts(store, remote, keys, acknowledge_resend, None).await
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "one settlement keeps proof, completion, journal evidence and rejection ordering visible"
 )]
-pub(crate) async fn settle_recovery_boundary_reporting<
+pub(crate) async fn settle_recovery_boundary_with_conflicts<
     P: OverlayIo + Send + Sync,
     T: AuthorityTransport + Sync,
 >(
@@ -48,11 +45,11 @@ pub(crate) async fn settle_recovery_boundary_reporting<
     keys: &TrustedKeys,
     acknowledge_resend: Option<[u8; 16]>,
     mut conflict_secure: Option<&mut (dyn granary_core::secure_random::SecureRandom + Send)>,
-) -> Result<(bool, Option<String>), RecoveryCommandError> {
+) -> Result<bool, RecoveryCommandError> {
     store.check_recovery_owner()?;
     if store.recovery_rule()? == RecoveryRule::BoundaryUnrecorded {
         store.reconcile_unsubmitted_commit()?;
-        return Ok((false, None));
+        return Ok(false);
     }
     let commits = store.recovery_commits()?;
     let [
@@ -131,7 +128,7 @@ pub(crate) async fn settle_recovery_boundary_reporting<
         }
         return resend(store, remote, keys, record, *index, progress.attempts, seq)
             .await
-            .map(|()| (false, None));
+            .map(|()| false);
     }
     let deferred = deferred_probe(&record);
     if archived
@@ -162,7 +159,7 @@ pub(crate) async fn settle_recovery_boundary_reporting<
                         }
                         return resend(store, remote, keys, record, *index, progress.attempts, seq)
                             .await
-                            .map(|()| (false, None));
+                            .map(|()| false);
                     }
                     never_landed = true;
                     Some(RejectionProof::NeverLanded(proof))
@@ -184,7 +181,7 @@ pub(crate) async fn settle_recovery_boundary_reporting<
                                 missing.map_or(seq, |(_, active_seq)| active_seq),
                             )
                             .await
-                            .map(|()| (false, None));
+                            .map(|()| false);
                         }
                         let uncertain = super::probe::possibly_written_candidates(&record)
                             .next()
@@ -221,7 +218,7 @@ pub(crate) async fn settle_recovery_boundary_reporting<
                         stored_id,
                         archive,
                     )
-                    .map(|()| (false, None));
+                    .map(|()| false);
                 }
             }
         };
@@ -241,7 +238,7 @@ pub(crate) async fn settle_recovery_boundary_reporting<
                     landing: Some((seq, stored_id)),
                 } => {
                     return finish_landed_boundary(store, *index, seq, stored_id, archive)
-                        .map(|()| (false, None));
+                        .map(|()| false);
                 }
                 super::coordinator::DeferredReplay::Applied { landing: None } => continue,
                 super::coordinator::DeferredReplay::Unresolved => {
@@ -276,10 +273,11 @@ pub(crate) async fn settle_recovery_boundary_reporting<
             Err(error) => return Err(super::RecoveryError::Journal(error).into()),
         };
         if !archived && !conflict && !never_landed && admission.is_none() {
-            return Ok((false, None));
+            return Ok(false);
         }
     }
-    store.archive_rejection(&record, &proof)?;
+    let archive = store.archive_rejection(&record, &proof)?;
+    store.record_refusal_before_strip(&archive, *index, *publication_id)?;
     if progress.fenced {
         store.overlay_transaction(|t| t.replace_rejected_fenced(*index, *publication_id, proof))?;
     } else {
@@ -294,74 +292,17 @@ pub(crate) async fn settle_recovery_boundary_reporting<
             "stripped"
         },
     ));
-    let uncertain = !never_landed
-        && super::probe::possibly_written_candidates(&record)
-            .next()
-            .is_some();
-    // A rerun that resumes an archived boundary (an earlier run archived its
-    // refusal and was cut before the journal finished) reports the refusal
-    // saved in that boundary's own archive, read above by its publication
-    // ID and checked against its initial root. Only the two refusals the
-    // archive settles are reported; any other saved answer reports nothing.
-    let own_archive_refusal = || {
-        let refusal = archived_refusal(&record).filter(|_| archived)?;
-        CoordinationError::admission_refusal(
-            crate::PublishResponse::Refused(refusal),
-            *publication_id,
-            uncertain,
-        )
-    };
-    Ok((
-        conflict,
-        admission_error(uncertain)
-            .or_else(own_archive_refusal)
-            .map(|error| error.to_string()),
-    ))
+    Ok(conflict)
 }
 
-/// Report settled refusals on the starting journal base after its boundary
-/// was stripped. The journal no longer carries the publication identity.
-/// # Errors
-/// Failure to list the archives after durable completion.
-pub(super) fn archived_admission_refusals<P: OverlayIo>(
-    store: &mut WritableStore<P>,
-    scope: &granary_core::retained_submission::Scope,
-    header: &JournalHeader,
-) -> Result<impl Iterator<Item = String>, CoordinationError> {
-    let volume = store.snapshot().volume.clone();
-    let archives = store.publication_transaction(|journal| journal.list_archives(&volume))?;
-    let refusals = archives.into_iter().filter_map(move |archive| {
-        let record = archive.submission;
-        if !archive.settled || record.scope != *scope {
-            return None;
-        }
-        let initial = decode_root(&record.frozen.initial_root).ok()?;
-        if initial.writer_uuid != header.writer
-            || initial.parent != Some(header.base_root)
-            || initial.seq != header.base_seq + 1
-        {
-            return None;
-        }
-        let refusal = archived_refusal(&record)?;
-        CoordinationError::admission_refusal(
-            crate::PublishResponse::Refused(refusal),
-            record.publication_id,
-            false,
-        )
-        .map(|error| error.to_string())
-    });
-    Ok(refusals)
-}
-
-/// The refusal an archived submission reports: its saved answer, when that
-/// answer is one of the two refusals an archive settles.
-fn archived_refusal(record: &Submission) -> Option<crate::PublishRefusal> {
+/// The two saved admission answers which owe a report after boundary removal.
+pub(crate) fn reportable_refusal(record: &Submission) -> Option<ReportRefusal> {
     let (refusal, _) = super::coordinator::saved_admission_refusal(record)?;
-    matches!(
-        refusal,
-        crate::PublishRefusal::InvalidReference | crate::PublishRefusal::PublishWorkLimit
-    )
-    .then_some(refusal)
+    match refusal {
+        crate::PublishRefusal::InvalidReference => Some(ReportRefusal::InvalidReference),
+        crate::PublishRefusal::PublishWorkLimit => Some(ReportRefusal::PublishWorkLimit),
+        _ => None,
+    }
 }
 
 fn finish_landed_boundary<P: OverlayIo>(

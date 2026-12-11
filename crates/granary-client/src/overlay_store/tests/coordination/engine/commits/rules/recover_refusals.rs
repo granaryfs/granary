@@ -3,6 +3,7 @@
 //! `gran recover` rows for saved admission refusals.
 
 use super::*;
+use granary_core::overlay_ownership::{RefusalReport, decode as decode_carrier};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reveal {
@@ -18,6 +19,7 @@ struct Seen {
     sends: usize,
     archived: bool,
     retained: Option<RetainedAnswer>,
+    reports: Vec<RefusalReport>,
 }
 
 struct Case {
@@ -129,7 +131,53 @@ fn recover(case: &Case, runtime: &tokio::runtime::Runtime, ack: Option<[u8; 16]>
         sends: case.remote.publication_sends.lock().unwrap().len(),
         archived,
         retained,
+        reports: durable_reports(case).unwrap_or_default(),
     }
+}
+
+fn durable_reports(case: &Case) -> Option<Vec<RefusalReport>> {
+    decode_carrier(&case.io.recovered_bytes("ownership").unwrap())
+        .unwrap()
+        .refusal_reports
+}
+
+fn deliver(
+    case: &Case,
+    runtime: &tokio::runtime::Runtime,
+    faults: FaultControl,
+    sink: impl FnOnce(
+        &[RefusalReport],
+        crate::RefusalReportDeliveryLock,
+    ) -> (usize, Option<&'static str>),
+) -> (
+    Result<crate::RecoveryOutcome, crate::RecoveryCommandError>,
+    Option<&'static str>,
+) {
+    let key = SigningKey::from_seed(&[39; 32]).unwrap();
+    let keys = TrustedKeys::new([*key.public_key()]).unwrap();
+    let mut settings = config(&case.scratch.0);
+    settings.cap = 134_217_728;
+    settings.ownership_completion_reserve = granary_core::overlay_ownership::REPLACEMENT_RESERVE;
+    crate::RecoveryCommand {
+        construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
+        local: Some((Store::open(&case.scratch.0).unwrap(), case.io.clone())),
+        config: settings,
+        transport: case.remote.as_ref(),
+        runtime,
+        signer: &key,
+        publisher_keys: &keys,
+        writer: case.writer,
+        acknowledge_takeover: None,
+        acknowledge_resend: None,
+        faults,
+    }
+    .run_with_refusal_reports(
+        &case.remote.time,
+        SigningKey::from_seed(&[39; 32]).unwrap(),
+        &mut Entropy(133),
+        SeededRng::new(2),
+        sink,
+    )
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -282,7 +330,9 @@ fn recover_refusal_settles_without_an_error_after_archiving() {
             (
                 seen.archived,
                 seen.result.starts_with("Ok("),
-                seen.result.contains(token)
+                seen.reports
+                    .iter()
+                    .any(|entry| entry.refusal.token() == token)
             ),
             (true, true, true),
             "plain recovery must finish with the saved refusal: {seen:?}"
@@ -322,7 +372,9 @@ fn recover_refusal_after_mount_terminal_refusal_names_the_token() {
         let seen = recover(&case, &runtime, None);
         println!("OBS mount-terminal then recover: {seen:?}");
         assert!(
-            seen.result.contains(token),
+            seen.reports
+                .iter()
+                .any(|entry| entry.refusal.token() == token),
             "recover after a mount-terminal {token}: result names no token and sends went 1 -> {}: {seen:?}",
             seen.sends
         );
@@ -339,7 +391,7 @@ fn recover_refusal_after_mount_terminal_refusal_names_the_token() {
     clippy::disallowed_methods,
     reason = "damage and restore only the fixture's private archive"
 )]
-fn recover_refusal_report_unavailable_after_mount_terminal_refusal() {
+fn deliver_does_not_rescan_archives_after_completion() {
     use tracing_subscriber::layer::SubscriberExt as _;
 
     struct UnprotectArchive(PathBuf);
@@ -378,16 +430,12 @@ fn recover_refusal_report_unavailable_after_mount_terminal_refusal() {
 
     let subscriber = tracing_subscriber::registry().with(UnprotectArchive(archive.path.clone()));
     let result = tracing::subscriber::with_default(subscriber, || {
-        recovery_outcome(
-            &case.scratch,
-            &case.io,
-            &case.remote,
-            &runtime,
-            case.writer,
-            None,
-            None,
-            FaultControl::default(),
-        )
+        deliver(&case, &runtime, FaultControl::default(), |reports, _| {
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].refusal.token(), "invalid-reference");
+            assert_eq!(reports[0].publication_id, case.record.publication_id);
+            (1, None)
+        })
     });
     assert_eq!(
         std::fs::metadata(&archive.path)
@@ -404,22 +452,23 @@ fn recover_refusal_report_unavailable_after_mount_terminal_refusal() {
         .publication_transaction(|journal| journal.list_archives(&case.record.volume))
         .unwrap();
     let sends = case.remote.publication_sends.lock().unwrap().len();
-    let expected_reason = format!("{}: unprotected mode", archive.path.display());
     assert_eq!(
         (
-            matches!(&result,
-                Ok(crate::RecoveryOutcome::JournalFinishedWithUnavailableRefusalReport {
-                    base_seq: 2,
-                    refusals,
-                    reason,
-                }) if refusals.is_empty() && *reason == expected_reason),
+            matches!(
+                &result,
+                (
+                    Ok(crate::RecoveryOutcome::JournalFinished { base_seq: 2 }),
+                    None
+                )
+            ),
+            durable_reports(&case) == Some(Vec::new()),
             reopened.recovery_released(),
             sends,
             after.len(),
             std::fs::read(&archive.path).unwrap() == bytes,
         ),
-        (true, true, 2, 1, true),
-        "expected finished recovery with unavailable refusal report ({expected_reason}), unchanged sends and archive: {result:?}"
+        (true, true, true, 2, 1, true),
+        "expected finished recovery and delivery with unchanged sends and archive: {result:?}"
     );
 }
 
@@ -457,30 +506,19 @@ fn archived_refusal_premise(case: &Case) -> (RecoveryRule, Vec<(bool, bool)>) {
     (rule, matches)
 }
 
-/// #90: a run cut after its refusal archive is renamed or synced, and before
-/// the journal finishes, is resumed by a rerun that enters `BoundaryArchived`
-/// and must report the token saved in that boundary's own archive. Control:
-/// a run cut before its release enters `Release` with the archive on another
-/// base, and the rerun reports nothing.
+/// Both reportable refusals survive archive, report-recording and release cuts.
 #[test]
 fn an_archived_refusal_is_reported_after_an_interrupted_rerun() {
     let runtime = runtime();
     let mut wrong = Vec::new();
-    for (refusal, token, report) in [
-        (
-            PublishPlan::InvalidReference,
-            "invalid-reference",
-            "invalid-reference",
-        ),
-        (
-            PublishPlan::WorkLimit,
-            "publish-work-limit",
-            "publish-work-limit against this head",
-        ),
+    for (refusal, token) in [
+        (PublishPlan::InvalidReference, "invalid-reference"),
+        (PublishPlan::WorkLimit, "publish-work-limit"),
     ] {
         for (name, phase) in [
             ("recover.archive", "renamed"),
             ("recover.archive", "synced"),
+            ("refusal.report", "recorded"),
             ("recover.release", "before"),
         ] {
             let case = case(&runtime, &[PublishPlan::Timeout, refusal], Reveal::Foreign);
@@ -504,38 +542,28 @@ fn an_archived_refusal_is_reported_after_an_interrupted_rerun() {
                 "#90 {token} cut={name}/{phase}: fired={}, first={first:?}, entry rule={rule:?}, archives (settled, on starting base)={archives:?}, sends before rerun={sends}, rerun={seen:?}",
                 faults.fired().len()
             );
-            // Each cut must fire and fail the first run. An archive cut must
-            // enter BoundaryArchived beside its settled archive on the
-            // starting base and finish reporting exactly its token; the
-            // release cut is the control: it enters Release with the archive
-            // on another base and finishes reporting nothing.
-            let archive_cut = name == "recover.archive";
-            let (premise, expected) = if archive_cut {
-                (
-                    rule == RecoveryRule::BoundaryArchived && archives == [(true, true)],
-                    format!(
-                        "Ok(JournalFinishedAfterRefusal {{ base_seq: 3, refusals: [{report:?}] }})"
-                    ),
-                )
+            let before_strip = name != "recover.release";
+            let premise = if before_strip {
+                rule == RecoveryRule::BoundaryArchived && archives == [(true, true)]
             } else {
-                (
-                    rule == RecoveryRule::Release && archives == [(true, false)],
-                    "Ok(JournalFinished { base_seq: 3 })".to_owned(),
-                )
+                rule == RecoveryRule::Release && archives == [(true, false)]
             };
+            let expected = "Ok(JournalFinished { base_seq: 3 })";
             if faults.fired().len() != 1 || first.is_ok() {
                 wrong.push(format!(
-                    "{token} {name}/{phase}: premise not met, the cut did not fail the first run: fired={}, first={first:?}",
+                    "{token} {name}/{phase}: the cut must fail the first run: fired={}, first={first:?}",
                     faults.fired().len()
                 ));
             } else if !premise {
                 wrong.push(format!(
-                    "{token} {name}/{phase}: premise not met, entry {rule:?}, archives {archives:?}"
+                    "{token} {name}/{phase}: unexpected entry {rule:?}, archives {archives:?}"
                 ));
-            } else if seen.result != expected {
+            } else if seen.result != expected
+                || !matches!(&seen.reports[..], [entry]
+                    if entry.refusal.token() == token && entry.publication_id == case.record.publication_id)
+            {
                 wrong.push(format!(
-                    "{token} {name}/{phase}: expected {expected}, got {}",
-                    seen.result
+                    "{token} {name}/{phase}: expected {expected} and its saved report, got {seen:?}"
                 ));
             }
         }
@@ -554,11 +582,16 @@ fn an_archived_refusal_is_reported_after_an_interrupted_rerun() {
 fn an_archived_refusal_is_not_reported_again_on_a_later_journal_on_its_base() {
     let runtime = runtime();
     let case = case(&runtime, &[PublishPlan::InvalidReference], Reveal::Nothing);
-    let first = recover(&case, &runtime, None);
-    assert!(
-        first.result.starts_with("Ok(") && first.result.contains("invalid-reference"),
-        "premise: the first run reports the refusal: {first:?}"
-    );
+    let first = deliver(&case, &runtime, FaultControl::default(), |reports, _| {
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].refusal.token(), "invalid-reference");
+        (1, None)
+    });
+    assert!(matches!(
+        first,
+        (Ok(crate::RecoveryOutcome::JournalFinished { .. }), None)
+    ));
+    assert_eq!(durable_reports(&case), Some(Vec::new()));
     let mut local = start(&case.scratch, &case.io, 137);
     let archives = local
         .publication_transaction(|journal| journal.list_archives(&case.record.volume))
@@ -614,11 +647,16 @@ fn an_archived_refusal_is_not_reported_again_on_a_later_journal_on_its_base() {
         (RecoveryRule::Classify, &[(true, true)][..]),
         "premise: a Classify entry beside the settled archive on its base"
     );
-    let rerun = recover(&case, &runtime, None);
-    assert_eq!(
-        rerun.result, "Ok(JournalFinished { base_seq: 1 })",
-        "a later run must finish its own journal without the already reported refusal: {rerun:?}"
-    );
+    let rerun = deliver(&case, &runtime, FaultControl::default(), |_, _| {
+        panic!("acknowledged reports must not reappear on the same journal base")
+    });
+    assert!(matches!(
+        rerun,
+        (
+            Ok(crate::RecoveryOutcome::JournalFinished { base_seq: 1 }),
+            None
+        )
+    ));
 }
 
 /// #90 (Sol, round 2, case (a)): a rerun that resumes an archived boundary
@@ -702,7 +740,396 @@ fn an_archived_boundary_reports_only_its_own_refusal() {
     case.remote.publication_plan.lock().unwrap().clear();
     let rerun = recover(&case, &runtime, None);
     assert!(
-        rerun.result.starts_with("Ok(JournalFinished { "),
+        rerun.result.starts_with("Ok(JournalFinished { ") && rerun.reports.is_empty(),
         "the rerun reported a refusal that is not its boundary's own: {rerun:?}"
     );
+}
+
+#[test]
+fn refusal_reports_release_retry_and_acknowledge_only_the_confirmed_prefix() {
+    let runtime = runtime();
+    let case = case(&runtime, &[PublishPlan::WorkLimit], Reveal::Nothing);
+    let mut lease = None;
+    let result = deliver(
+        &case,
+        &runtime,
+        FaultControl::default(),
+        |reports, guard| {
+            assert_eq!(reports.len(), 1);
+            lease = Some(guard);
+            (0, Some("stderr deadline expired"))
+        },
+    );
+    assert!(
+        matches!(
+            result,
+            (
+                Ok(crate::RecoveryOutcome::JournalFinished { .. }),
+                Some("stderr deadline expired"),
+            )
+        ),
+        "{result:?}"
+    );
+
+    // Model two stripped reports with identical refusal tokens while the
+    // first worker still holds the delivery lock.
+    let mut owed = durable_reports(&case).unwrap();
+    let mut second = owed[0];
+    second.publication_id[0] ^= 0x80;
+    owed.push(second);
+    owed.sort_by_key(|report| report.publication_id);
+    case.io.mutate_recovered("ownership", |bytes| {
+        let mut carrier = decode_carrier(bytes).unwrap();
+        carrier.refusal_reports = Some(owed.clone());
+        *bytes = granary_core::overlay_ownership::encode(&carrier).unwrap();
+    });
+    case.io.crash();
+    let blocked = deliver(&case, &runtime, FaultControl::default(), |_, _| {
+        panic!("second sink must wait for the earlier worker")
+    });
+    assert!(
+        matches!(
+            blocked,
+            (
+                Ok(crate::RecoveryOutcome::NothingOwed),
+                Some("report delivery busy"),
+            )
+        ),
+        "{blocked:?}"
+    );
+    assert_eq!(durable_reports(&case).as_deref(), Some(owed.as_slice()));
+    drop(lease.take());
+
+    let partial = deliver(&case, &runtime, FaultControl::default(), |reports, _| {
+        assert_eq!(reports, owed.as_slice());
+        (1, Some("stderr write failed"))
+    });
+    assert!(matches!(
+        partial,
+        (
+            Ok(crate::RecoveryOutcome::NothingOwed),
+            Some("stderr write failed")
+        )
+    ));
+    assert_eq!(durable_reports(&case).as_deref(), Some(&owed[1..]));
+
+    let last = deliver(&case, &runtime, FaultControl::default(), |reports, _| {
+        assert_eq!(reports, &owed[1..]);
+        (1, None)
+    });
+    assert!(matches!(
+        last,
+        (Ok(crate::RecoveryOutcome::NothingOwed), None)
+    ));
+    assert_eq!(durable_reports(&case), Some(Vec::new()));
+    let quiet = deliver(&case, &runtime, FaultControl::default(), |_, _| {
+        panic!("acknowledged entries must never be delivered again")
+    });
+    assert!(matches!(
+        quiet,
+        (Ok(crate::RecoveryOutcome::NothingOwed), None)
+    ));
+}
+
+#[test]
+fn refusal_report_acknowledgement_tracks_the_durable_replacement() {
+    let runtime = runtime();
+    for (phase, owed_after_crash) in [("after_sync", true), ("after_dir_sync", false)] {
+        let case = case(&runtime, &[PublishPlan::InvalidReference], Reveal::Nothing);
+        let faults = FaultControl::default();
+        let result = deliver(&case, &runtime, faults.clone(), |reports, _| {
+            assert_eq!(reports.len(), 1);
+            faults.arm("intent.pending", phase, 1, crate::FaultAction::Fail);
+            (1, None)
+        });
+        assert!(
+            matches!(
+                result,
+                (
+                    Ok(crate::RecoveryOutcome::JournalFinished { .. }),
+                    Some("report acknowledgement failed"),
+                )
+            ),
+            "{phase}: {result:?}"
+        );
+        assert_eq!(faults.fired().len(), 1);
+        case.io.crash();
+        assert_eq!(
+            durable_reports(&case).unwrap().len(),
+            usize::from(owed_after_crash)
+        );
+        let mut reported = false;
+        let retry = deliver(&case, &runtime, FaultControl::default(), |reports, _| {
+            reported = true;
+            assert_eq!(reports.len(), 1);
+            (1, None)
+        });
+        assert!(
+            matches!(retry, (Ok(crate::RecoveryOutcome::NothingOwed), None)),
+            "{phase}: {retry:?}"
+        );
+        assert_eq!(reported, owed_after_crash);
+        assert_eq!(durable_reports(&case), Some(Vec::new()));
+    }
+}
+
+#[test]
+fn an_open_refusal_is_held_until_its_boundary_is_removed() {
+    let runtime = runtime();
+    for (fault, point, has_open_boundary) in [
+        ("refusal.report", "recorded", true),
+        ("overlay.replace.rename", "before", true),
+        ("overlay.replace.dir_sync", "after", false),
+        ("recover.release", "confirmed", false),
+    ] {
+        let case = case(
+            &runtime,
+            &[PublishPlan::Timeout, PublishPlan::WorkLimit],
+            Reveal::Foreign,
+        );
+        let faults = FaultControl::default();
+        faults.arm(fault, point, 1, crate::FaultAction::Fail);
+        let mut reported = false;
+        let (primary, pending) = deliver(&case, &runtime, faults.clone(), |reports, _| {
+            assert!(
+                !has_open_boundary,
+                "{fault}/{point}: emitted an open refusal"
+            );
+            assert_eq!(reports.len(), 1);
+            reported = true;
+            (1, None)
+        });
+        assert!(primary.is_err(), "{fault}/{point}: {primary:?}");
+        assert_eq!(faults.fired().len(), 1);
+        assert_eq!(
+            pending,
+            has_open_boundary.then_some("refused boundary still open"),
+            "{fault}/{point}"
+        );
+        assert_eq!(reported, !has_open_boundary);
+        case.io.crash();
+        let mut retried = false;
+        let (result, pending) = deliver(&case, &runtime, FaultControl::default(), |reports, _| {
+            retried = true;
+            assert_eq!(reports[0].publication_id, case.record.publication_id);
+            (1, None)
+        });
+        assert!(result.is_ok(), "{fault}/{point}: {result:?}");
+        assert_eq!(pending, None);
+        assert_eq!(retried, has_open_boundary);
+        assert_eq!(durable_reports(&case), Some(Vec::new()));
+    }
+}
+
+#[test]
+fn report_only_retry_requires_a_present_framed_canonical_journal() {
+    let runtime = runtime();
+    for (missing, repair) in [(true, false), (false, false), (false, true)] {
+        let case = case(&runtime, &[PublishPlan::InvalidReference], Reveal::Nothing);
+        assert!(
+            recover(&case, &runtime, None)
+                .result
+                .starts_with("Ok(JournalFinished")
+        );
+        let saved = durable_reports(&case);
+        let mut io = case.io.clone();
+        if missing {
+            let settings = config(&case.scratch.0);
+            let area =
+                crate::overlay_store::area_path(&case.scratch.0, &settings.scope, &settings.volume)
+                    .unwrap();
+            io.remove(&area.join("journal")).unwrap();
+            io.sync_directory(&area).unwrap();
+        } else {
+            io.mutate_recovered("journal", |bytes| bytes.push(0));
+        }
+        io.crash();
+        let faults = FaultControl::default();
+        if !missing && !repair {
+            // Stop primary recovery before replay can repair this torn tail.
+            faults.arm("overlay.open.barrier", "area", 1, crate::FaultAction::Fail);
+        }
+        let mut delivered = false;
+        let (_, pending) = deliver(&case, &runtime, faults, |reports, _| {
+            assert!(repair, "missing or torn evidence cannot establish absence");
+            delivered = true;
+            (reports.len(), None)
+        });
+        assert_eq!(delivered, repair);
+        assert_eq!(pending, (!repair).then_some("report evidence unavailable"));
+        assert_eq!(
+            durable_reports(&case),
+            if repair { Some(Vec::new()) } else { saved }
+        );
+    }
+}
+
+#[test]
+fn queued_recovery_work_keeps_the_report_pass_out_of_the_store() {
+    use crate::SyncRuntime as _;
+    use std::time::Duration;
+
+    let retry_runtime = runtime();
+    let case = case(
+        &retry_runtime,
+        &[PublishPlan::InvalidReference],
+        Reveal::Nothing,
+    );
+    let pending = durable_reports(&case).unwrap();
+    assert_eq!(pending.len(), 1);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let (started, ready) = std::sync::mpsc::channel::<()>();
+    runtime.block_on(async {
+        drop(crate::TokioSyncRuntime.blocking(move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv();
+        }));
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let faults = FaultControl::default();
+    faults.trace_sync();
+    let observed = faults.clone();
+    runtime.block_on(async {
+        drop(crate::TokioSyncRuntime.spawn(async move {
+            for _ in 0..1_000 {
+                if observed
+                    .sync_fired()
+                    .iter()
+                    .any(|event| event.name == "sync.capture" && event.phase == "after")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(crate::sync::DEFAULT_SHUTDOWN_BOUND + Duration::from_secs(1))
+                .await;
+        }));
+    });
+
+    let (outcome, reporting) = deliver(&case, &runtime, faults, |_, _| {
+        panic!("queued recovery work still owns the original store lock")
+    });
+    assert_eq!(reporting, Some("report store busy"), "{outcome:?}");
+    assert!(outcome.unwrap_err().to_string().contains("SyncDeadline"));
+    assert_eq!(durable_reports(&case), Some(pending.clone()));
+
+    drop(release);
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    let (outcome, reporting) = deliver(
+        &case,
+        &retry_runtime,
+        FaultControl::default(),
+        |reports, _| {
+            assert_eq!(reports, pending.as_slice());
+            (1, None)
+        },
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(reporting, None);
+    assert_eq!(durable_reports(&case), Some(Vec::new()));
+}
+
+#[test]
+fn an_exact_refusal_at_capacity_can_finish_its_strip() {
+    use granary_core::overlay_ownership::MAX_REFUSAL_REPORTS;
+
+    let runtime = runtime();
+    for duplicate in [false, true] {
+        let case = case(
+            &runtime,
+            &[PublishPlan::Timeout, PublishPlan::InvalidReference],
+            Reveal::Foreign,
+        );
+        let faults = FaultControl::default();
+        faults.arm("refusal.report", "recorded", 1, crate::FaultAction::Fail);
+        let (outcome, pending) = deliver(&case, &runtime, faults, |_, _| {
+            panic!("the matching boundary is still open")
+        });
+        assert!(outcome.is_err());
+        assert_eq!(pending, Some("refused boundary still open"));
+        let existing = durable_reports(&case).unwrap()[0];
+        let mut reports = vec![existing; MAX_REFUSAL_REPORTS];
+        for (n, report) in reports.iter_mut().enumerate() {
+            if !duplicate || n != 0 {
+                report.publication_id[0] ^= 1 << 7;
+                report.publication_id[1] ^= u8::try_from(n).unwrap();
+            }
+        }
+        reports.sort_by_key(|report| report.publication_id);
+        case.io.mutate_recovered("ownership", |bytes| {
+            let mut carrier = decode_carrier(bytes).unwrap();
+            carrier.refusal_reports = Some(reports.clone());
+            *bytes = granary_core::overlay_ownership::encode(&carrier).unwrap();
+        });
+        case.io.crash();
+
+        let result = recover(&case, &runtime, None);
+        assert_eq!(result.reports, reports);
+        if duplicate {
+            assert!(
+                result.result.starts_with("Ok(JournalFinished"),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.result, "Err(intent refused: RefusalReportsFull)");
+            assert_eq!(
+                archived_refusal_premise(&case).0,
+                RecoveryRule::BoundaryArchived
+            );
+        }
+    }
+}
+
+#[test]
+fn released_report_retry_preserves_a_classified_unmerged_export() {
+    let runtime = runtime();
+    let case = case(&runtime, &[PublishPlan::InvalidReference], Reveal::Nothing);
+    assert!(
+        recover(&case, &runtime, None)
+            .result
+            .starts_with("Ok(JournalFinished")
+    );
+    let expected = durable_reports(&case).unwrap();
+    let mut header = None;
+    case.io.mutate_recovered("journal", |bytes| {
+        let mut clean = codec::scan_journal(bytes).unwrap().header;
+        clean.next_stage_id = 100;
+        *bytes = codec::encode_journal(&clean, &[]).unwrap();
+        header = Some(clean);
+    });
+    case.io.crash();
+
+    let config = config(&case.scratch.0);
+    let area =
+        crate::overlay_store::area_path(&case.scratch.0, &config.scope, &config.volume).unwrap();
+    let unmerged = area.join("unmerged");
+    let mut io = case.io.clone();
+    install_old_unmerged_export(&mut io, &unmerged, &header.unwrap());
+    let exports = || {
+        case.io
+            .tree()
+            .into_iter()
+            .filter(|(path, _)| path.starts_with(&unmerged))
+            .collect::<Vec<_>>()
+    };
+    let before = exports();
+    assert_eq!(before.len(), 3);
+    let outcome = deliver(&case, &runtime, FaultControl::default(), |reports, _| {
+        assert_eq!(reports, expected.as_slice());
+        (1, None)
+    });
+    assert!(
+        matches!(outcome, (Ok(crate::RecoveryOutcome::NothingOwed), None)),
+        "{outcome:?}"
+    );
+    assert_eq!(durable_reports(&case), Some(Vec::new()));
+    assert_eq!(exports(), before);
 }

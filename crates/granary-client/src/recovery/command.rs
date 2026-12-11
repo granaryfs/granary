@@ -66,11 +66,13 @@ pub enum RecoveryOutcome {
         landed_seq: Option<u64>,
     },
     /// Journal completion with the authority's saved admission refusal.
+    #[deprecated(note = "use RecoveryCommand::run_with_refusal_reports for pending reports")]
     JournalFinishedAfterRefusal {
         base_seq: u64,
         refusals: Vec<String>,
     },
     /// Journal completion when the archived refusal report is unavailable.
+    #[deprecated(note = "use RecoveryCommand::run_with_refusal_reports for pending reports")]
     JournalFinishedWithUnavailableRefusalReport {
         base_seq: u64,
         /// Refusals settled by this recovery.
@@ -297,6 +299,43 @@ impl<
     P: OverlayIo + Clone + Send + Sync + 'static,
 > RecoveryCommand<'_, T, P>
 {
+    /// Run recovery, then deliver outstanding local refusal reports under a
+    /// new store lock. The sink returns the fully accepted prefix and an
+    /// optional delivery failure. The two results describe independent parts
+    /// of the invocation.
+    pub fn run_with_refusal_reports<C>(
+        self,
+        clock: &std::sync::Arc<C>,
+        landing_key: SigningKey,
+        secure: &mut (impl SecureRandom + Send),
+        rng: impl Rng + Send,
+        sink: impl FnOnce(
+            &[granary_core::overlay_ownership::RefusalReport],
+            super::RefusalReportDeliveryLock,
+        ) -> (usize, Option<&'static str>),
+    ) -> (
+        Result<RecoveryOutcome, RecoveryCommandError>,
+        Option<&'static str>,
+    )
+    where
+        C: Clock + Send + Sync + 'static,
+    {
+        let reports = self
+            .local
+            .as_ref()
+            .map(|(store, io)| super::refusal_reports::ReportPass {
+                binding: store.refusal_report_binding(),
+                io: io.clone(),
+                config: self.config.clone(),
+                writer: self.writer,
+                faults: self.faults.clone(),
+                keys: self.publisher_keys,
+            });
+        let outcome = self.run(clock, landing_key, secure, rng);
+        let pending = reports.and_then(|reports| reports.run(sink));
+        (outcome, pending)
+    }
+
     /// Scan the journal and settle retained requests before classification.
     /// An unowned, unfenced carrier with no pending request or local work owed
     /// checks the authenticated cursor and uses any Live row as the selection.
@@ -821,13 +860,12 @@ impl<
                 reason.set("publication");
                 action(&mut store, secure, &mut delay)?;
                 crate::writable_start::check_deadline(Some(deadline))?;
-                let mut refusals = Vec::new();
                 if boundary || retained {
                     reason.set("publication");
-                    let (reported, refusal) = self.runtime.block_on(async {
+                    let reported = self.runtime.block_on(async {
                         tokio::time::timeout_at(
                             deadline,
-                            super::settlement::settle_recovery_boundary_reporting(
+                            super::settlement::settle_recovery_boundary_with_conflicts(
                                 &mut store,
                                 self.transport,
                                 self.publisher_keys,
@@ -839,7 +877,6 @@ impl<
                         .map_err(|_| CoordinationError::Refused("SyncDeadline"))?
                     })?;
                     conflict_reported.set(reported);
-                    refusals.extend(refusal);
                     crate::writable_start::check_deadline(Some(deadline))?;
                 }
                 let landing_rule = store.recovery_rule()?;
@@ -1002,30 +1039,7 @@ impl<
                             error
                         })?;
                 recover(RecoverEvent::JournalFinished(base_seq));
-                let mut archive_report_error = None;
-                if rule == RecoveryRule::DirtyJournal {
-                    match super::settlement::archived_admission_refusals(
-                        &mut store, &scope, &header,
-                    ) {
-                        Ok(archived) => refusals.extend(archived),
-                        Err(error) => archive_report_error = Some(error.to_string()),
-                    }
-                    refusals.sort_unstable();
-                    refusals.dedup();
-                }
-                if let Some(reason) = archive_report_error {
-                    Ok(
-                        RecoveryOutcome::JournalFinishedWithUnavailableRefusalReport {
-                            base_seq,
-                            refusals,
-                            reason,
-                        },
-                    )
-                } else if refusals.is_empty() {
-                    Ok(RecoveryOutcome::JournalFinished { base_seq })
-                } else {
-                    Ok(RecoveryOutcome::JournalFinishedAfterRefusal { base_seq, refusals })
-                }
+                Ok(RecoveryOutcome::JournalFinished { base_seq })
             })();
             return finished.map_err(|error: RecoveryCommandError| {
                 let at_limit = recovery_at_limit(&error);

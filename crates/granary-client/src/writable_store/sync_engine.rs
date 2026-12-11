@@ -82,10 +82,12 @@ impl<P: OverlayIo> WritableStore<P> {
         {
             return Err(self.fence_commit_boundary(*publication_id));
         }
-        if record.as_ref().is_some_and(|record| {
-            record.publication_id == *publication_id
-                || (!record.is_complete() && !crate::sync::terminal_non_landing(record))
-        }) {
+        if self.boundary_archived(*publication_id)?
+            || record.as_ref().is_some_and(|record| {
+                record.publication_id == *publication_id
+                    || (!record.is_complete() && !crate::sync::terminal_non_landing(record))
+            })
+        {
             return Err(refused("SyncCommitUnresolved"));
         }
         if let Some(record) = record.filter(crate::sync::terminal_non_landing) {
@@ -641,7 +643,8 @@ impl<P: OverlayIo> WritableStore<P> {
             return Err(self.fence_commit_boundary(publication));
         }
         let attempts = progress.attempts;
-        let proof = self.archive_proven_non_landing(&record, attempts)?;
+        let (proof, archive) = self.archive_proven_non_landing(&record, attempts)?;
+        self.record_refusal_before_strip(&archive, boundary, publication)?;
         self.overlay_transaction(|t| t.replace_rejected_with_proof(boundary, publication, proof))?;
         if !self.engine_attached {
             self.report_commit_outcome(
@@ -658,21 +661,21 @@ impl<P: OverlayIo> WritableStore<P> {
         &mut self,
         record: &granary_core::retained_submission::Submission,
         attempts: u64,
-    ) -> Result<RejectionProof, CoordinationError> {
+    ) -> Result<(RejectionProof, crate::ArchiveEvidence), CoordinationError> {
         let proof = crate::NoWriteProof::from_submission(record, attempts)
             .ok_or_else(|| refused("SyncCommitUnresolved"))?;
         let proof = RejectionProof::NoWrite(proof);
-        self.archive_rejection(record, &proof)?;
-        Ok(proof)
+        let archive = self.archive_rejection(record, &proof)?;
+        Ok((proof, archive))
     }
 
     pub(crate) fn archive_rejection(
         &mut self,
         record: &granary_core::retained_submission::Submission,
         proof: &RejectionProof,
-    ) -> Result<(), CoordinationError> {
+    ) -> Result<crate::ArchiveEvidence, CoordinationError> {
         let faults = self.faults.clone();
-        self.publication_transaction(|journal| {
+        let saved = self.publication_transaction(|journal| {
             journal.abandon(
                 &record.scope,
                 &record.volume,
@@ -680,6 +683,48 @@ impl<P: OverlayIo> WritableStore<P> {
                 crate::AbandonAcknowledgement::Proven(proof, &faults),
             )
         })?;
+        Ok(saved.archive)
+    }
+
+    pub(crate) fn record_refusal_before_strip(
+        &mut self,
+        archive: &crate::ArchiveEvidence,
+        boundary: u64,
+        publication: [u8; 16],
+    ) -> Result<(), CoordinationError> {
+        use granary_core::overlay_ownership::{MAX_REFUSAL_REPORTS, RefusalReport};
+        let submission = &archive.submission;
+        let Some(refusal) = crate::recovery::reportable_refusal(submission) else {
+            return Ok(());
+        };
+        let initial = granary_core::hash::GrainId::of(&submission.frozen.initial_root);
+        let journal = crate::overlay_store::landed_commits(&mut self.io, &self.area)?;
+        if !archive.settled
+            || submission.scope != self.carrier.scope
+            || submission.volume != self.carrier.volume
+            || submission.publication_id != publication
+            || journal.boundaries.get(&boundary) != Some(&(publication, initial))
+            || !journal.open.iter().any(|(id, _)| *id == publication)
+        {
+            return Err(refused("RefusalReportBoundaryBinding"));
+        }
+        let report = RefusalReport {
+            publication_id: publication,
+            initial_root: *initial.digest(),
+            refusal,
+        };
+        let mut next = self.carrier.clone();
+        let reports = next.refusal_reports.get_or_insert_with(Vec::new);
+        match reports.binary_search_by_key(&publication, |report| report.publication_id) {
+            Ok(index) if reports.get(index) == Some(&report) => return Ok(()),
+            Ok(_) => return Err(refused("RefusalReportBoundaryBinding")),
+            Err(_) if reports.len() == MAX_REFUSAL_REPORTS => {
+                return Err(refused("RefusalReportsFull"));
+            }
+            Err(index) => reports.insert(index, report),
+        }
+        self.persist(next)?;
+        crate::overlay_store::point(&self.faults, "refusal.report", "recorded", 0)?;
         Ok(())
     }
 

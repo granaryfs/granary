@@ -4,10 +4,16 @@
 //! Direct terminal diagnostics, independent of the telemetry and protected queues.
 
 use std::fmt;
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, IsTerminal as _, Write};
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::FileTypeExt as _;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
+
+use granary_client::{InstantClock, MonotonicClock as _};
 
 /// Match the sink's shutdown allowance: enough for an ordinary stderr drain,
 /// without letting a stalled destination hold process termination indefinitely.
@@ -89,6 +95,95 @@ pub(crate) fn write_line(message: fmt::Arguments<'_>) {
 /// Whether a [`write_line`] in this process has missed its bound.
 pub(crate) fn stderr_stalled() -> bool {
     STDERR_STALLED.load(Ordering::Relaxed)
+}
+
+/// Write complete, pre-rendered recovery report lines directly to the OS.
+/// Return the confirmed prefix and the reason delivery stopped, if any. The
+/// output worker keeps its share of the delivery lease even after a timeout.
+pub(crate) fn write_recovery_reports(
+    lines: Vec<String>,
+    lease: impl Send + 'static,
+) -> (usize, Option<&'static str>) {
+    write_recovery_reports_to(checked_recovery_stderr, lines, lease, WRITE_BOUND)
+}
+
+fn checked_recovery_stderr() -> io::Result<File> {
+    let fd = std::io::stderr().as_fd().try_clone_to_owned()?;
+    let file = File::from(fd);
+    let kind = file.metadata()?.file_type();
+    if kind.is_file() || kind.is_fifo() || (kind.is_char_device() && file.is_terminal()) {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn write_recovery_reports_to<W: Write>(
+    destination: impl FnOnce() -> io::Result<W> + Send + 'static,
+    lines: Vec<String>,
+    lease: impl Send + 'static,
+    bound: Duration,
+) -> (usize, Option<&'static str>) {
+    const UNSUPPORTED: &str = "stderr destination unsupported";
+    const FAILED: &str = "stderr write failed";
+    const EXPIRED: &str = "stderr deadline expired";
+
+    let total = lines.len();
+    if total == 0 {
+        return (0, None);
+    }
+    let clock = InstantClock::default();
+    let Some(started) = clock.start() else {
+        return (0, Some(EXPIRED));
+    };
+    let remaining = Arc::new(move || {
+        clock
+            .elapsed(&started)
+            .map_or(Duration::ZERO, |elapsed| bound.saturating_sub(elapsed))
+    });
+    let worker_remaining = Arc::clone(&remaining);
+    let (confirmed, confirmations) = mpsc::channel();
+    let worker = std::thread::Builder::new().spawn(move || {
+        let _lease = lease;
+        let Ok(mut destination) = destination() else {
+            let _ = confirmed.send(Err(UNSUPPORTED));
+            return;
+        };
+        for line in lines {
+            let result = loop {
+                if worker_remaining().is_zero() {
+                    break Err(EXPIRED);
+                }
+                match destination.write(line.as_bytes()) {
+                    Ok(count) if count == line.len() => break Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    _ => break Err(FAILED),
+                }
+            };
+            if confirmed.send(result).is_err() || result.is_err() {
+                return;
+            }
+        }
+    });
+    if worker.is_err() {
+        return (0, Some(FAILED));
+    }
+
+    for prefix in 0..total {
+        let confirmation = confirmations.recv_timeout(remaining());
+        // A queued confirmation can be received after the deadline. Freeze
+        // the prefix before counting any such confirmation.
+        if remaining().is_zero() {
+            return (prefix, Some(EXPIRED));
+        }
+        match confirmation {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => return (prefix, Some(reason)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return (prefix, Some(FAILED)),
+            Err(mpsc::RecvTimeoutError::Timeout) => return (prefix, Some(EXPIRED)),
+        }
+    }
+    (total, None)
 }
 
 /// Attempt a complete diagnostic directly, waiting at most `bound` for its I/O.

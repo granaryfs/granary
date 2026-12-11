@@ -16,7 +16,7 @@
 #   sink.rs: the protected writer and its destination worker;
 #   logging.rs: output selection, the rotated file and the destination the
 #     sink's worker writes;
-#   terminal.rs: bounded direct diagnostics and the panic hook.
+#   terminal.rs: bounded direct diagnostics, checked recovery output and the panic hook.
 #   keys.rs: existing-seed loading, descriptor custody and sidecar validation;
 #   path_separation.rs: managed-path and protected-file separation;
 #   publish_config.rs: authenticated authority credential configuration.
@@ -159,7 +159,8 @@ REQUIRED = {
     "attach/mount_table.rs": {"read_bounded", "still_mounted_via_findmnt"},
     "admission.rs": {"process_credentials", "set_id_refusal"},
     "sink.rs": {"sink_to", "worker"},
-    "terminal.rs": {"write_line", "write_line_to", "install_panic_hook", "report_panic"},
+    "terminal.rs": {"write_line", "write_line_to", "checked_recovery_stderr",
+                    "install_panic_hook", "report_panic"},
     "logging.rs": {"prepare", "install", "resolve", "read_config_file", "open_log"},
     "keys.rs": {"load_signing_key_only", "canonical_seed_paths"},
     "path_separation.rs": {"refuse_managed_paths", "refuse_tls_key_directory"},
@@ -579,6 +580,12 @@ def scan():
     need(start < direct_start < end, "moved bounded direct destination boundary")
     direct_handle = unique(direct.t[direct_start:direct_start+len(values(direct_statement))],
                            "stderr()", "bounded direct destination handle") + direct_start
+    start, end = direct.item("checked_recovery_stderr")
+    report_statement = "let fd = std::io::stderr().as_fd().try_clone_to_owned()?;"
+    report_start = unique(direct.t, report_statement, "owned recovery report destination")
+    need(start < report_start < end, "moved recovery report destination boundary")
+    report_handle = unique(direct.t[report_start:report_start+len(values(report_statement))],
+                           "stderr()", "recovery report destination handle") + report_start
     information = sources["command.rs"]
     start, end = information.item("write_information")
     info_handle = unique(information.t, "stdout()", "information stdout destination")
@@ -591,6 +598,7 @@ def scan():
     console_handle = unique(console.t[console_start:console_start+len(values(console_statement))],
                             "stdout()", "console stdout handle") + console_start
     owned_handles = {("main.rs", sink_handle), ("terminal.rs", direct_handle),
+                     ("terminal.rs", report_handle),
                      ("command.rs", info_handle), ("command/explore.rs", console_handle)}
     violations = []
     for name in sorted(PRODUCTION):
@@ -1018,6 +1026,14 @@ def self_test(shard=0, shards=1):
         direct_site = "write_line_to(std::io::stderr(), message, WRITE_BOUND);"
         replace("terminal.rs", direct_site, direct_site + "\n    std::io::stderr();")
         expect("extra handle in bounded direct item", 1, refusal)
+        restore("terminal.rs")
+        report_site = "let fd = std::io::stderr().as_fd().try_clone_to_owned()?;"
+        replace("terminal.rs", report_site, report_site + "\n    std::io::stderr();")
+        expect("extra handle in checked recovery destination", 1, refusal)
+        restore("terminal.rs")
+        replace("terminal.rs", report_site, report_site.replace(".try_clone_to_owned()?", ""))
+        expect("missing ownership of recovery destination", 2,
+               blind + ": missing or ambiguous anchor: owned recovery report destination")
         restore("terminal.rs")
         logging_site = 'crate::terminal::write_line(format_args!("gran: {message}"));'
         replace("logging.rs", logging_site, 'eprintln!("PLANTED");')

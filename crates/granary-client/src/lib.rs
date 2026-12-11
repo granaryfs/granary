@@ -274,9 +274,9 @@ pub use recovery::{
     PublicationJournal, PublicationOutcome, PublicationResult, RecoveredObjects, RecoveryBackoff,
     RecoveryCommand, RecoveryCommandError, RecoveryConflictInventory, RecoveryConflictStage,
     RecoveryDelay, RecoveryError, RecoveryIntent, RecoveryJournal, RecoveryOutcome, RecoveryParts,
-    RejectionProof, SelectedPublication, begin_exact_publication, begin_publication,
-    begin_selected_publication, bootstrap_publication, probe_submission, resume_exact_publication,
-    resume_publication, settle_recovery_boundary,
+    RefusalReportDeliveryLock, RejectionProof, SelectedPublication, begin_exact_publication,
+    begin_publication, begin_selected_publication, bootstrap_publication, probe_submission,
+    resume_exact_publication, resume_publication, settle_recovery_boundary,
 };
 
 mod local_report;

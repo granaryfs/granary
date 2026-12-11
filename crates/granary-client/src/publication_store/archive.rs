@@ -155,9 +155,18 @@ impl PublicationStore<'_> {
         path: &Path,
         name: &ArchiveName,
     ) -> Result<ArchiveRecord, PublicationStoreError> {
-        let (submission, bytes) = self
-            .read_exact(path)?
-            .ok_or_else(|| error(path, "archive disappeared"))?;
+        self.optional_archive(path, name)?
+            .ok_or_else(|| error(path, "archive disappeared"))
+    }
+
+    fn optional_archive(
+        &self,
+        path: &Path,
+        name: &ArchiveName,
+    ) -> Result<Option<ArchiveRecord>, PublicationStoreError> {
+        let Some((submission, bytes)) = self.read_exact(path)? else {
+            return Ok(None);
+        };
         let digest = submission.scope.digest().map_err(|e| error(path, e))?;
         if self.archive_path(
             &digest,
@@ -176,12 +185,12 @@ impl PublicationStore<'_> {
         if submission.is_complete() {
             return Err(error(path, "complete publication cannot be archived"));
         }
-        Ok(ArchiveRecord {
+        Ok(Some(ArchiveRecord {
             path: path.to_owned(),
             submission,
             bytes,
             settled: name.settled,
-        })
+        }))
     }
     pub(super) fn read_archive_duplicate(
         &self,
@@ -408,6 +417,48 @@ impl PublicationStore<'_> {
             .iter()
             .any(|a| a.path == path || a.path == settled))
     }
+
+    /// Read only the archives that could govern a particular journal boundary.
+    pub(crate) fn observe_exact_archive(
+        &self,
+        scope: &Scope,
+        volume: &VolumeName,
+        id: [u8; 16],
+    ) -> Result<Option<Submission>, PublicationStoreError> {
+        self.ready()?;
+        let root = self.root();
+        self.disk.walk_root(root)?;
+        let digest = scope.digest().map_err(|cause| error(root, cause))?;
+        let publications = root.join("publications");
+        for directory in [&publications, &publications.join(&digest)] {
+            match self.disk.directory(directory, true) {
+                Ok(_) => {}
+                Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(cause) => return Err(directory_open_error(directory, &cause)),
+            }
+        }
+        let mut found: Option<ArchiveRecord> = None;
+        for settled in [false, true] {
+            let name = ArchiveName {
+                volume: volume.clone(),
+                publication_id: id,
+                settled,
+            };
+            let path = self.archive_path(&digest, volume, id, settled)?;
+            if let Some(archive) = self.optional_archive(&path, &name)? {
+                matches_request(&archive.submission, scope, volume, id, &path)?;
+                if found
+                    .as_ref()
+                    .is_some_and(|prior| prior.bytes != archive.bytes)
+                {
+                    return Err(error(&path, "conflicting archive acknowledgement bytes"));
+                }
+                found = Some(archive);
+            }
+        }
+        Ok(found.map(|archive| archive.submission))
+    }
+
     /// List durable archive evidence for a volume, sorted by complete path.
     /// # Errors
     /// Any malformed claimant, relevant corrupt archive, custody or sync failure.

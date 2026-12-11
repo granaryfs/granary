@@ -40,6 +40,7 @@ mod overlay;
 pub use overlay::WritableOverlay;
 mod recovery;
 pub use recovery::{AcknowledgedRecovery, RecoveryRule, SelectedRecovery};
+mod report_custody;
 mod shared;
 pub(crate) use shared::AdmittedSync;
 pub use shared::SharedWritableStore;
@@ -434,10 +435,6 @@ impl<P: OverlayIo> WritableStore<P> {
     /// `clock` inputs to later calls must share a monotonic domain across reopen.
     /// # Errors
     /// Custody, entropy, bounds, invalid canonical evidence or persistence uncertainty.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "canonical carrier validation and writer establishment finish before exposing the owned components"
-    )]
     pub fn new(
         mut store: Store,
         mut config: OverlayConfig,
@@ -462,38 +459,7 @@ impl<P: OverlayIo> WritableStore<P> {
         let existing = io.length(&canonical)?;
         io.length(&area.join("ownership.tmp"))?;
         let carrier = if let Some(length) = existing {
-            if length > codec::MAX_BYTES as u64 {
-                return Err(refused("IntentCarrierCap"));
-            }
-            let bytes = io.read_at(&canonical, 0, codec::MAX_BYTES + 1)?;
-            if bytes.len() as u64 != length || io.length(&canonical)? != Some(length) {
-                return Err(refused("IntentCarrierChanged"));
-            }
-            let c = codec::decode(&bytes)?;
-            if c.scope != config.scope || c.volume != config.volume || c.writer != writer.writer {
-                return Err(refused("IntentCarrierBinding"));
-            }
-            if writer.ceiling < c.allocated || writer.ceiling < c.sent {
-                return Err(refused("IntentCeilingBelowEvidence"));
-            }
-            for bytes in [&c.root, &c.selected_root] {
-                if !bytes.is_empty() {
-                    let doc = granary_core::root::decode_root(bytes)
-                        .map_err(|_| refused("IntentPreparedRoot"))?;
-                    let prefix = granary_core::root::signed_prefix(bytes)
-                        .map_err(|_| refused("IntentPreparedRoot"))?;
-                    if !verify(&doc, prefix) {
-                        return Err(refused("IntentPreparedSignature"));
-                    }
-                }
-            }
-            for p in &c.pending {
-                if p.operation == Operation::Register {
-                    intent::decode_register(&p.body, &config.volume, &mut verify)
-                        .map_err(|_| refused("IntentPendingSignature"))?;
-                }
-            }
-            c
+            read_carrier(&mut io, &canonical, length, &config, &writer, &mut verify)?
         } else {
             if writer.ceiling != 0
                 || io
@@ -525,6 +491,7 @@ impl<P: OverlayIo> WritableStore<P> {
                 fence: 0,
                 fence_evidence: vec![],
                 pending: vec![],
+                refusal_reports: None,
             }
         };
         let mut result = Self {
@@ -1024,92 +991,19 @@ impl<P: OverlayIo> WritableStore<P> {
             .checked_add(1)
             .ok_or_else(|| refused("IntentRevisionExhausted"))?;
         let bytes = codec::encode(&next)?;
-        self.io
-            .check_root(self.store.publication_root(), self.config.euid)?;
-        self.io.directory(&self.area)?;
-        let mut charged = 0u64;
-        for name in self.io.entries(&self.area)? {
-            if name == "staging" {
-                let dir = self.area.join(&name);
-                self.io.directory(&dir)?;
-                for file in self.io.entries(&dir)? {
-                    charged = charged
-                        .checked_add(
-                            self.io
-                                .length(&dir.join(file))?
-                                .ok_or_else(|| refused("IntentStagingChanged"))?,
-                        )
-                        .ok_or_else(|| refused("IntentCapOverflow"))?;
-                }
-            } else if name == "unmerged" {
-                let expected = self
-                    .overlay
-                    .as_ref()
-                    .ok_or_else(|| refused("IntentUnmergedUnclassified"))?
-                    .unmerged_lengths();
-                let directory = self.area.join("unmerged");
-                self.io.directory(&directory)?;
-                let mut observed = std::collections::BTreeMap::new();
-                for entry in self.io.entries(&directory)? {
-                    let length = self
-                        .io
-                        .length(&directory.join(&entry))?
-                        .ok_or_else(|| refused("IntentUnmergedChanged"))?;
-                    charged = charged
-                        .checked_add(length)
-                        .ok_or_else(|| refused("IntentCapOverflow"))?;
-                    if observed.insert(entry, length).is_some() {
-                        return Err(refused("IntentUnmergedChanged"));
-                    }
-                }
-                if &observed != expected {
-                    return Err(refused("IntentUnmergedChanged"));
-                }
-            } else {
-                if !matches!(
-                    name.as_str(),
-                    "writer"
-                        | "writer.tmp"
-                        | "journal"
-                        | "journal.next"
-                        | "ownership"
-                        | "ownership.tmp"
-                ) {
-                    return Err(refused("IntentForeignControl"));
-                }
-                let length = self
-                    .io
-                    .length(&self.area.join(&name))?
-                    .ok_or_else(|| refused("IntentControlChanged"))?;
-                if !matches!(name.as_str(), "ownership" | "ownership.tmp") {
-                    charged = charged
-                        .checked_add(length)
-                        .ok_or_else(|| refused("IntentCapOverflow"))?;
-                }
-            }
-        }
-        // The combined reserve covers both complete carrier names and completion
-        // growth. Ordinary overlay admission retains this same credit.
-        if charged
-            .checked_add(codec::REPLACEMENT_RESERVE)
-            .is_none_or(|n| n > self.config.cap)
-        {
-            return Err(refused("IntentCapExhausted"));
-        }
-        self.poisoned = true;
-        let temporary = self.area.join("ownership.tmp");
-        if self.io.length(&temporary)?.is_some() {
-            self.io.remove(&temporary)?;
-            self.io.sync_directory(&self.area)?;
-        }
-        overlay_store::durable_file(
+        check_carrier_capacity(
             &mut self.io,
-            &self.faults,
+            self.store.publication_root(),
             &self.area,
-            "ownership.tmp",
-            "ownership",
+            &self.config,
+            self.overlay.as_ref().map(OverlayStore::unmerged_lengths),
+        )?;
+        self.poisoned = true;
+        replace_carrier(
+            &mut self.io,
+            &self.area,
+            &self.faults,
             &bytes,
-            "intent.pending",
             next.revision,
         )?;
         self.carrier = next;
@@ -2725,6 +2619,151 @@ fn retain_measurements(
         .map(|pending| digest(&pending.body))
         .collect();
     measured.retain(|id, _| pending_ids.contains(id));
+}
+
+pub(crate) fn read_carrier(
+    io: &mut impl OverlayIo,
+    canonical: &std::path::Path,
+    length: u64,
+    config: &OverlayConfig,
+    writer: &granary_core::overlay_journal::WriterRecord,
+    mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+) -> Result<Carrier, CoordinationError> {
+    if length > codec::MAX_BYTES as u64 {
+        return Err(refused("IntentCarrierCap"));
+    }
+    let bytes = io.read_at(canonical, 0, codec::MAX_BYTES + 1)?;
+    if bytes.len() as u64 != length || io.length(canonical)? != Some(length) {
+        return Err(refused("IntentCarrierChanged"));
+    }
+    let c = codec::decode(&bytes)?;
+    if c.scope != config.scope
+        || c.volume != config.volume
+        || c.writer != writer.writer
+        || writer.volume != config.volume
+    {
+        return Err(refused("IntentCarrierBinding"));
+    }
+    if writer.ceiling < c.allocated || writer.ceiling < c.sent {
+        return Err(refused("IntentCeilingBelowEvidence"));
+    }
+    for bytes in [&c.root, &c.selected_root] {
+        if !bytes.is_empty() {
+            let doc = granary_core::root::decode_root(bytes)
+                .map_err(|_| refused("IntentPreparedRoot"))?;
+            let prefix = granary_core::root::signed_prefix(bytes)
+                .map_err(|_| refused("IntentPreparedRoot"))?;
+            if !verify(&doc, prefix) {
+                return Err(refused("IntentPreparedSignature"));
+            }
+        }
+    }
+    for p in &c.pending {
+        if p.operation == Operation::Register {
+            intent::decode_register(&p.body, &config.volume, &mut verify)
+                .map_err(|_| refused("IntentPendingSignature"))?;
+        }
+    }
+    Ok(c)
+}
+
+pub(crate) fn check_carrier_capacity(
+    io: &mut impl OverlayIo,
+    root: &std::path::Path,
+    area: &std::path::Path,
+    config: &OverlayConfig,
+    unmerged: Option<&std::collections::BTreeMap<String, u64>>,
+) -> Result<(), CoordinationError> {
+    io.check_root(root, config.euid)?;
+    io.directory(area)?;
+    let mut charged = 0u64;
+    for name in io.entries(area)? {
+        if name == "staging" {
+            let dir = area.join(&name);
+            io.directory(&dir)?;
+            for file in io.entries(&dir)? {
+                charged = charged
+                    .checked_add(
+                        io.length(&dir.join(file))?
+                            .ok_or_else(|| refused("IntentStagingChanged"))?,
+                    )
+                    .ok_or_else(|| refused("IntentCapOverflow"))?;
+            }
+        } else if name == "unmerged" {
+            let expected = unmerged.ok_or_else(|| refused("IntentUnmergedUnclassified"))?;
+            let directory = area.join("unmerged");
+            io.directory(&directory)?;
+            let mut observed = std::collections::BTreeMap::new();
+            for entry in io.entries(&directory)? {
+                let length = io
+                    .length(&directory.join(&entry))?
+                    .ok_or_else(|| refused("IntentUnmergedChanged"))?;
+                charged = charged
+                    .checked_add(length)
+                    .ok_or_else(|| refused("IntentCapOverflow"))?;
+                if observed.insert(entry, length).is_some() {
+                    return Err(refused("IntentUnmergedChanged"));
+                }
+            }
+            if &observed != expected {
+                return Err(refused("IntentUnmergedChanged"));
+            }
+        } else {
+            if !matches!(
+                name.as_str(),
+                "writer"
+                    | "writer.tmp"
+                    | "journal"
+                    | "journal.next"
+                    | "ownership"
+                    | "ownership.tmp"
+            ) {
+                return Err(refused("IntentForeignControl"));
+            }
+            let length = io
+                .length(&area.join(&name))?
+                .ok_or_else(|| refused("IntentControlChanged"))?;
+            if !matches!(name.as_str(), "ownership" | "ownership.tmp") {
+                charged = charged
+                    .checked_add(length)
+                    .ok_or_else(|| refused("IntentCapOverflow"))?;
+            }
+        }
+    }
+    // The combined reserve covers both complete carrier names and completion
+    // growth. Ordinary overlay admission retains this same credit.
+    if charged
+        .checked_add(codec::REPLACEMENT_RESERVE)
+        .is_none_or(|n| n > config.cap)
+    {
+        return Err(refused("IntentCapExhausted"));
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_carrier(
+    io: &mut impl OverlayIo,
+    area: &std::path::Path,
+    faults: &FaultControl,
+    bytes: &[u8],
+    revision: u64,
+) -> Result<(), CoordinationError> {
+    let temporary = area.join("ownership.tmp");
+    if io.length(&temporary)?.is_some() {
+        io.remove(&temporary)?;
+        io.sync_directory(area)?;
+    }
+    overlay_store::durable_file(
+        io,
+        faults,
+        area,
+        "ownership.tmp",
+        "ownership",
+        bytes,
+        "intent.pending",
+        revision,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

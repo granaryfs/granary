@@ -296,6 +296,7 @@ impl<P: OverlayIo> WritableStore<P> {
             fence: 0,
             fence_evidence: vec![],
             pending: vec![],
+            refusal_reports: None,
         };
         carrier.consent = codec::recovery_consent(&carrier, &body)?;
         // No dispatch is possible until the caller assigns the original retry
@@ -625,7 +626,10 @@ impl<P: OverlayIo> WritableStore<P> {
             (through, roots)
         }))
     }
-    fn boundary_archived(&mut self, publication: [u8; 16]) -> Result<bool, CoordinationError> {
+    pub(super) fn boundary_archived(
+        &mut self,
+        publication: [u8; 16],
+    ) -> Result<bool, CoordinationError> {
         let digest = self
             .config
             .scope

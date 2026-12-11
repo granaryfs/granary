@@ -70,13 +70,13 @@ pub(crate) fn put(path: &Path, bytes: &[u8]) {
         .unwrap();
 }
 
-/// Install the exact intent for a healthy overlay, then let discard finish it.
-pub(crate) fn claim_healthy_store(
+/// Compute the selection before applying any discard eligibility gates.
+pub(crate) fn selected_name(
     root: &Path,
     area: &Path,
     scope: [u8; 32],
     volume: &VolumeName,
-) -> ([u8; 16], [u8; 32]) {
+) -> DiscardName {
     let digest = hex(&scope);
     let selected = fsguard::open_directory(area).unwrap();
     let mount = disk::mount(&selected).unwrap();
@@ -89,25 +89,35 @@ pub(crate) fn claim_healthy_store(
         mount,
         barriers: None,
     };
-    let (tree, writer, _) = walk.overlay(&selected, &digest, volume).unwrap();
-    let (published, _) = walk
+    let overlay = walk.overlay(&selected, &digest, volume).unwrap();
+    let published = walk
         .publications(publication_scope.as_ref(), &digest, volume)
         .unwrap();
     let incarnation = incarnation(
         root.as_os_str().as_bytes(),
         &scope,
         volume,
-        &writer,
-        &tree.entries,
-        &published.entries,
+        &overlay.writer,
+        &overlay.tree.entries,
+        &published.tree.entries,
     )
     .unwrap();
-    let tuple = (writer, incarnation);
-    let name = DiscardName {
+    DiscardName {
         volume: volume.clone(),
-        writer,
+        writer: overlay.writer,
         incarnation,
-    };
+    }
+}
+
+/// Install the exact intent for a healthy overlay, then let discard finish it.
+pub(crate) fn claim_healthy_store(
+    root: &Path,
+    area: &Path,
+    scope: [u8; 32],
+    volume: &VolumeName,
+) -> ([u8; 16], [u8; 32]) {
+    let name = selected_name(root, area, scope, volume);
+    let tuple = (name.writer, name.incarnation);
     assert_eq!(
         discard_overlay(root, scope, volume, Some(tuple)).map_err(DiscardError::reason),
         Err(NOT_ELIGIBLE),

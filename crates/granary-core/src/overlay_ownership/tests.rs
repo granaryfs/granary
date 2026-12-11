@@ -144,8 +144,64 @@ fn fenced_unconsented_takeover_requires_dispatched_unanswered_terminal_evidence(
 
 #[test]
 fn bounded_layout_arithmetic_is_exact() {
-    assert_eq!(MAX_LAYOUT_BYTES, 9_107_256);
+    assert_eq!(MAX_LAYOUT_BYTES, 9_110_394);
     assert_eq!(REPLACEMENT_RESERVE, 33_554_432);
+}
+
+fn carrier_v2_wire(count: u16, entries: &[(u8, u8)]) -> Vec<u8> {
+    let mut bytes = encode(&fixture()).unwrap();
+    bytes.truncate(bytes.len() - 32);
+    bytes[9] = 2;
+    bytes.extend_from_slice(&count.to_be_bytes());
+    for &(id, tag) in entries {
+        bytes.extend_from_slice(&[id; 16]);
+        bytes.extend_from_slice(&[99; 32]);
+        bytes.push(tag);
+    }
+    let check = blake3::derive_key(CHECK_CONTEXT, &bytes);
+    bytes.extend_from_slice(&check);
+    bytes
+}
+
+#[test]
+fn version_two_roundtrips_at_capacity_and_when_empty() {
+    let entries: Vec<_> = (1..=64).map(|id| (id, 1 + id % 2)).collect();
+    let wire = carrier_v2_wire(64, &entries);
+    let legacy = fixture();
+    let mut carrier = decode(&wire).unwrap();
+    assert_eq!(encode(&carrier).unwrap(), wire);
+    assert_eq!(carrier.writer, legacy.writer);
+    assert_eq!(carrier.scope, legacy.scope);
+    assert_eq!(carrier.volume, legacy.volume);
+    let reports = carrier.refusal_reports.as_mut().unwrap();
+    assert_eq!(reports.len(), 64);
+    assert_eq!(reports[0].publication_id, [1; 16]);
+    assert_eq!(reports[0].initial_root, [99; 32]);
+    assert_eq!(reports[0].refusal.token(), "publish-work-limit");
+    assert_eq!(reports[1].refusal.token(), "invalid-reference");
+
+    reports.clear();
+    let wire = carrier_v2_wire(0, &[]);
+    assert_eq!(encode(&carrier).unwrap(), wire);
+    assert_eq!(decode(&wire).unwrap().refusal_reports, Some(vec![]));
+    assert_eq!(
+        decode(&encode(&legacy).unwrap()).unwrap().refusal_reports,
+        None
+    );
+}
+
+#[test]
+fn version_two_rejects_malformed_report_sections() {
+    for (count, entries, reason) in [
+        (65, &[][..], "refusal report count"),
+        (1, &[][..], "truncated"),
+        (1, &[(1, 1), (2, 2)][..], "trailing"),
+        (1, &[(1, 3)][..], "refusal report tag"),
+        (2, &[(1, 1), (1, 2)][..], "refusal report order"),
+        (2, &[(2, 1), (1, 2)][..], "refusal report order"),
+    ] {
+        assert_eq!(decode(&carrier_v2_wire(count, entries)), Err(Error(reason)));
+    }
 }
 
 #[test]

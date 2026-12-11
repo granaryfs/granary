@@ -12,8 +12,11 @@ use crate::root::VolumeName;
 pub const MAX_BYTES: usize = 16_777_216;
 pub const REPLACEMENT_RESERVE: u64 = 33_554_432;
 pub const MAX_PENDING: usize = 128;
+pub const MAX_REFUSAL_REPORTS: usize = 64;
 pub const CONTEXT_MAX: usize = 4096;
+// Both carrier versions use the same derivation context. The payload includes the version.
 pub const CHECK_CONTEXT: &str = "granary overlay ownership v1";
+const REFUSAL_REPORT_BYTES: usize = 16 + 32 + 1;
 /// Upper bound on the layout, including maximum fields of all reserved slots.
 pub const MAX_LAYOUT_BYTES: usize = 12
     + 4
@@ -43,8 +46,11 @@ pub const MAX_LAYOUT_BYTES: usize = 12
     + 128 * (42 + 65594 + 4096 + 125)
     + (42 + 94 + 4096 + 125)
     + (42 + 58 + 4096 + 125)
+    + 2
+    + MAX_REFUSAL_REPORTS * REFUSAL_REPORT_BYTES
     + 32;
 const _: () = assert!(MAX_LAYOUT_BYTES < MAX_BYTES);
+const _: () = assert!(2 * MAX_BYTES as u64 <= REPLACEMENT_RESERVE);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -135,6 +141,30 @@ impl Pending {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ReportRefusal {
+    InvalidReference = 1,
+    PublishWorkLimit = 2,
+}
+
+impl ReportRefusal {
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::InvalidReference => "invalid-reference",
+            Self::PublishWorkLimit => "publish-work-limit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusalReport {
+    pub publication_id: [u8; 16],
+    pub initial_root: [u8; 32],
+    pub refusal: ReportRefusal,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Carrier {
     pub scope: Scope,
@@ -157,6 +187,9 @@ pub struct Carrier {
     pub fence: u8,
     pub fence_evidence: Vec<u8>,
     pub pending: Vec<Pending>,
+    /// Version 2 stores reports in strictly increasing publication ID order,
+    /// bound to this carrier's scope, volume and writer. `None` is version 1.
+    pub refusal_reports: Option<Vec<RefusalReport>>,
 }
 
 fn register(bytes: &[u8]) -> Result<intent::Registration<'_>, Error> {
@@ -263,7 +296,18 @@ impl Carrier {
         } else {
             require(self.fence_evidence.is_empty(), "fence evidence")?;
         }
-        self.validate_pending()
+        self.validate_pending()?;
+        if let Some(reports) = &self.refusal_reports {
+            require(reports.len() <= MAX_REFUSAL_REPORTS, "refusal report count")?;
+            require(
+                reports
+                    .iter()
+                    .zip(reports.iter().skip(1))
+                    .all(|(a, b)| a.publication_id < b.publication_id),
+                "refusal report order",
+            )?;
+        }
+        Ok(())
     }
 
     fn validate_pending(&self) -> Result<(), Error> {
@@ -412,7 +456,10 @@ fn byte(c: &mut Cursor<'_>) -> Result<u8, Error> {
 /// Invalid value relations or a file exceeding its whole-file budget.
 pub fn encode(c: &Carrier) -> Result<Vec<u8>, Error> {
     c.validate()?;
-    let mut out = b"GRNOVOWN\0\x01\0\0".to_vec();
+    let mut out = b"GRNOVOWN".to_vec();
+    let version = if c.refusal_reports.is_some() { 2u16 } else { 1 };
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
     put(&mut out, &c.scope.authority_base)?;
     put(&mut out, &c.scope.credential_context)?;
     out.push(u8::try_from(c.scope.pins.len()).map_err(|_| Error("pins"))?);
@@ -457,6 +504,18 @@ pub fn encode(c: &Carrier) -> Result<Vec<u8>, Error> {
         out.push(u8::from(p.terminal) | (u8::from(p.answered) << 1) | (u8::from(p.landing) << 2));
         put(&mut out, &p.answer)?;
     }
+    if let Some(reports) = &c.refusal_reports {
+        out.extend_from_slice(
+            &u16::try_from(reports.len())
+                .map_err(|_| Error("refusal report count"))?
+                .to_be_bytes(),
+        );
+        for report in reports {
+            out.extend_from_slice(&report.publication_id);
+            out.extend_from_slice(&report.initial_root);
+            out.push(report.refusal as u8);
+        }
+    }
     require(out.len() <= MAX_BYTES - 32, "file cap")?;
     let check = blake3::derive_key(CHECK_CONTEXT, &out);
     out.extend_from_slice(&check);
@@ -475,7 +534,8 @@ pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
     )?;
     let mut c = Cursor::new(payload);
     require(array::<8>(&mut c)? == *b"GRNOVOWN", "magic")?;
-    require(c.u16().map_err(|_| Error("truncated"))? == 1, "version")?;
+    let version = c.u16().map_err(|_| Error("truncated"))?;
+    require(matches!(version, 1 | 2), "version")?;
     require(c.u16().map_err(|_| Error("truncated"))? == 0, "flags")?;
     let authority_base = blob(&mut c, 8192)?.to_vec();
     let credential_context = blob(&mut c, 255)?.to_vec();
@@ -513,6 +573,11 @@ pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
     let fence = byte(&mut c)?;
     let fence_evidence = blob(&mut c, 92)?.to_vec();
     let pending = decode_pending(&mut c)?;
+    let refusal_reports = if version == 2 {
+        Some(decode_refusal_reports(&mut c)?)
+    } else {
+        None
+    };
     c.finish().map_err(|_| Error("trailing"))?;
     let value = Carrier {
         scope: Scope {
@@ -539,6 +604,7 @@ pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
         fence,
         fence_evidence,
         pending,
+        refusal_reports,
     };
     value.validate()?;
     Ok(value)
@@ -590,4 +656,25 @@ fn decode_pending(c: &mut Cursor<'_>) -> Result<Vec<Pending>, Error> {
         });
     }
     Ok(pending)
+}
+
+fn decode_refusal_reports(c: &mut Cursor<'_>) -> Result<Vec<RefusalReport>, Error> {
+    let count = usize::from(c.u16().map_err(|_| Error("truncated"))?);
+    require(count <= MAX_REFUSAL_REPORTS, "refusal report count")?;
+    let mut reports = Vec::with_capacity(count);
+    for _ in 0..count {
+        let publication_id = array(c)?;
+        let initial_root = array(c)?;
+        let refusal = match byte(c)? {
+            1 => ReportRefusal::InvalidReference,
+            2 => ReportRefusal::PublishWorkLimit,
+            _ => return Err(Error("refusal report tag")),
+        };
+        reports.push(RefusalReport {
+            publication_id,
+            initial_root,
+            refusal,
+        });
+    }
+    Ok(reports)
 }

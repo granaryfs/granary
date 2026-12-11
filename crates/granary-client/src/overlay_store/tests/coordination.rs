@@ -304,28 +304,7 @@ fn serving() -> (Scratch, SimIo, WritableStore<SimIo>, Authority) {
     (scratch, io, client, authority)
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one row keeps open hashing, cached-layout persistence and cap charging together"
-)]
-fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
-    let scratch = Scratch::new();
-    let mut io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
-    let mut authority = Authority::default();
-    acquire(&mut client, &mut authority);
-    let area = scratch
-        .0
-        .join("overlay")
-        .join(config(&scratch.0).scope.digest().unwrap())
-        .join("v");
-    let mut h = header();
-    h.writer = client.writer_uuid();
-    h.next_stage_id = 100;
-    let journal = codec::encode_journal(&h, &[]).unwrap();
-    io.create(&area.join("journal")).unwrap();
-    io.write_at(&area.join("journal"), 0, &journal).unwrap();
+fn install_old_unmerged_export(io: &mut SimIo, unmerged: &Path, h: &JournalHeader) -> u64 {
     let payload = b"installed export";
     let mut hasher = codec::ResidualPayloadHasher::new(99, payload.len() as u64);
     hasher.update(payload);
@@ -360,8 +339,7 @@ fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
     .encode()
     .unwrap();
     staged.extend_from_slice(payload);
-    let unmerged = area.join("unmerged");
-    io.create_directory(&unmerged).unwrap();
+    io.create_directory(unmerged).unwrap();
     for (name, bytes) in [
         ("0000000000000063.path", listing.as_slice()),
         ("0000000000000063", staged.as_slice()),
@@ -370,6 +348,29 @@ fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
         io.create(&path).unwrap();
         io.write_at(&path, 0, bytes).unwrap();
     }
+    listing.len() as u64 + staged.len() as u64
+}
+
+#[test]
+fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
+    let scratch = Scratch::new();
+    let mut io = SimIo::default();
+    let mut client = start(&scratch, &io, 10);
+    let mut authority = Authority::default();
+    acquire(&mut client, &mut authority);
+    let area = scratch
+        .0
+        .join("overlay")
+        .join(config(&scratch.0).scope.digest().unwrap())
+        .join("v");
+    let mut h = header();
+    h.writer = client.writer_uuid();
+    h.next_stage_id = 100;
+    let journal = codec::encode_journal(&h, &[]).unwrap();
+    io.create(&area.join("journal")).unwrap();
+    io.write_at(&area.join("journal"), 0, &journal).unwrap();
+    let unmerged = area.join("unmerged");
+    let export_bytes = install_old_unmerged_export(&mut io, &unmerged, &h);
     let trace = io.0.lock().unwrap().trace.len();
     client
         .open_overlay(h, vec![], &mut Source::default(), io.clone())
@@ -391,9 +392,7 @@ fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
             total.checked_add(io.length(&area.join(name)).unwrap().unwrap())
         })
         .unwrap();
-    client.cap_for_test(
-        control + REPLACEMENT_RESERVE + listing.len() as u64 + staged.len() as u64 - 1,
-    );
+    client.cap_for_test(control + REPLACEMENT_RESERVE + export_bytes - 1);
     let over_cap = client
         .set_carrier_root_for_test(Vec::new())
         .unwrap_err()

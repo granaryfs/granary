@@ -17,7 +17,9 @@ use granary_core::{
     overlay_discard::{DiscardName, Outcome, Row, hex, incarnation},
     root::VolumeName,
 };
-use inventory::{Inventory, Step, Walk, durable, sync};
+use inventory::{
+    Inventory, OverlayInventory, PublicationInventory, ReportState, Step, Walk, durable, sync,
+};
 use nix::fcntl::OFlag;
 use std::{
     ffi::{CString, OsStr},
@@ -59,6 +61,8 @@ pub enum OverlayRefusal {
     Unsupported,
     /// The discard is pending and reconciliation needs the archive.
     Pending,
+    /// The live evidence belongs to refusal reporting in `gran recover`.
+    RefusalReportsPending,
     /// Reconciliation could not establish an outcome.
     Unresolved,
     /// Reconciliation found invalid or contradictory authority evidence.
@@ -81,6 +85,7 @@ impl OverlayRefusal {
             Self::Durability => "OverlayDiscardDurability",
             Self::Unsupported => "OverlayDiscardUnsupported",
             Self::Pending => "OverlayDiscardPending",
+            Self::RefusalReportsPending => "OverlayDiscardRefusalReportsPending",
             Self::Unresolved => "OverlayArchiveUnresolved",
             Self::RemoteIntegrity => "OverlayArchiveRemoteIntegrity",
         }
@@ -99,6 +104,7 @@ impl OverlayRefusal {
             Self::Durability,
             Self::Unsupported,
             Self::Pending,
+            Self::RefusalReportsPending,
             Self::Unresolved,
             Self::RemoteIntegrity,
         ]
@@ -126,6 +132,8 @@ impl std::fmt::Display for DiscardError {
         f.write_str(self.0.as_str())?;
         if self.0 == DURABILITY {
             f.write_str(": retry the same tuple; the move may already be visible")?;
+        } else if self.0 == Refusal::RefusalReportsPending {
+            f.write_str(": run gran recover with this store")?;
         }
         Ok(())
     }
@@ -165,15 +173,18 @@ impl Selection {
         &self,
         scope: &str,
         volume: &VolumeName,
+        discard: bool,
         step: Option<&mut Step<'_>>,
-    ) -> Result<(Inventory, Inventory, [u8; 16], bool), disk::Error> {
+    ) -> Result<(OverlayInventory, PublicationInventory), disk::Error> {
         let mut walk = Walk {
             mount: self.mount,
             barriers: step,
         };
-        let (tree, writer, retained) = walk.overlay(&self.area, scope, volume)?;
-        let (published, publication_debt) =
-            walk.publications(self.publication_scope.as_ref(), scope, volume)?;
+        let overlay = walk.overlay(&self.area, scope, volume)?;
+        if discard && overlay.reports == ReportState::Pending {
+            return Err(Refusal::RefusalReportsPending.into());
+        }
+        let publications = walk.publications(self.publication_scope.as_ref(), scope, volume)?;
         if let Some(step) = walk.barriers {
             sync(step, "selected", &self.area)?;
             sync(step, "scope", &self.scope)?;
@@ -185,7 +196,7 @@ impl Selection {
                 sync(step, "publications", dir)?;
             }
         }
-        Ok((tree, published, writer, retained || publication_debt))
+        Ok((overlay, publications))
     }
 
     fn rebound(&self, root: &File, scope: &OsStr, leaf: &OsStr) -> Result<(), disk::Error> {
@@ -375,29 +386,36 @@ fn run_selected(
             Ok(file)
         })
         .transpose()?;
-    let initial = selection.read(&scope_text, volume, None)?;
-    let (tree, published, writer, eligible) = &initial;
-    if claim.is_none() && !eligible {
+    let initial = selection.read(
+        &scope_text,
+        volume,
+        matches!(&action, Action::Discard(_)),
+        None,
+    )?;
+    let (overlay, published) = &initial;
+    let tree = &overlay.tree;
+    let writer = overlay.writer;
+    if claim.is_none() && !overlay.retained && !published.retained {
         return Err(NOT_ELIGIBLE);
     }
     let incarnation = incarnation(
         path.as_os_str().as_bytes(),
         &scope,
         volume,
-        writer,
+        &writer,
         &tree.entries,
-        &published.entries,
+        &published.tree.entries,
     )
     .map_err(|_| FOREIGN)?;
     let name = DiscardName {
         volume: volume.clone(),
-        writer: *writer,
+        writer,
         incarnation,
     };
     if claim
         .and_then(|c| c.intent.as_ref())
         .is_some_and(|intent| intent != &name)
-        || acknowledged.is_some_and(|tuple| tuple != (*writer, incarnation))
+        || acknowledged.is_some_and(|tuple| tuple != (writer, incarnation))
     {
         return Err(CHANGED);
     }
@@ -414,23 +432,45 @@ fn run_selected(
     verify_root(false)?;
     selection.rebound(&root, scope_leaf, source)?;
     if let Action::Reconcile(_, read) = action {
-        read(&selection, tree, published)?;
+        read(&selection, tree, &published.tree)?;
         return Ok(row);
+    }
+    let intent_name = row.name.leaf(true);
+    let intent_leaf = OsStr::new(&intent_name);
+    let verify_intent = |intent: &File, after_move| -> Result<(), disk::Error> {
+        let named = disk::at(&selection.scope, intent_leaf, OFlag::empty()).map_err(|error| {
+            match disk::Error::open(&error, CHANGED) {
+                disk::Error::Io => binding_io(after_move)(error),
+                refused @ disk::Error::Refused(_) => refused,
+            }
+        })?;
+        if disk::identity(&named).map_err(binding_io(after_move))?
+            != disk::identity(intent).map_err(binding_io(after_move))?
+        {
+            return Err(CHANGED.into());
+        }
+        disk::check_intent(&named, mount)
+    };
+    if let Some(intent) = existing_intent
+        .as_ref()
+        .filter(|_| overlay.reports == ReportState::Legacy)
+    {
+        verify_intent(intent, false)?;
+    } else if inventory::refusal_requires_recovery(mount, &selection.area, tree, published)? {
+        return Err(Refusal::RefusalReportsPending);
     }
     if acknowledged.is_none() {
         return Ok(row);
     }
 
-    if selection.read(&scope_text, volume, Some(step))? != initial {
+    if selection.read(&scope_text, volume, true, Some(step))? != initial {
         return Err(CHANGED);
     }
     sync(step, "store root", &root)?;
-    if selection.read(&scope_text, volume, None)? != initial {
+    if selection.read(&scope_text, volume, true, None)? != initial {
         return Err(CHANGED);
     }
     selection.rebound(&root, scope_leaf, source)?;
-    let intent_name = row.name.leaf(true);
-    let intent_leaf = OsStr::new(&intent_name);
     let intent = if let Some(existing) = existing_intent {
         verify_root(false)?;
         existing
@@ -451,27 +491,13 @@ fn run_selected(
 
     let archive_name = row.name.leaf(false);
     let target = OsStr::new(&archive_name);
-    let verify_intent = |after_move| -> Result<(), disk::Error> {
-        let named = disk::at(&selection.scope, intent_leaf, OFlag::empty()).map_err(|error| {
-            match disk::Error::open(&error, CHANGED) {
-                disk::Error::Io => binding_io(after_move)(error),
-                refused @ disk::Error::Refused(_) => refused,
-            }
-        })?;
-        if disk::identity(&named).map_err(binding_io(after_move))?
-            != disk::identity(&intent).map_err(binding_io(after_move))?
-        {
-            return Err(CHANGED.into());
-        }
-        disk::check_intent(&named, mount)
-    };
     if archived.is_none() {
         let from = CString::new(live.as_bytes()).map_err(|_| FOREIGN)?;
         let to = CString::new(target.as_bytes()).map_err(|_| FOREIGN)?;
         durable(step, "rename", || {
             verify_root(false)?;
             selection.rebound(&root, scope_leaf, source)?;
-            verify_intent(false)?;
+            verify_intent(&intent, false)?;
             rename(&selection.scope, &from, &to).map_err(|error| match error.raw_os_error() {
                 Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => UNSUPPORTED,
                 _ => move_error(&error),
@@ -501,9 +527,9 @@ fn run_selected(
     selection
         .rebound(&root, scope_leaf, target)
         .map_err(disk::Error::after_move)?;
-    verify_intent(true).map_err(disk::Error::after_move)?;
+    verify_intent(&intent, true).map_err(disk::Error::after_move)?;
     if selection
-        .read(&scope_text, volume, None)
+        .read(&scope_text, volume, true, None)
         .map_err(disk::Error::after_move)?
         != initial
     {
