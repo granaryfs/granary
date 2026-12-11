@@ -16,7 +16,7 @@ Server limits it carries, from the pinned source:
   (crates/granary-server/src/adapter.rs `READ_PERMITS`); a read that
   waits past 5 s for a permit is shed with 503 (`VERIFY_PERMIT_MAX_WAIT`,
   the shared `permit_wait`). GET root, max-seq and hint take no permit.
-- 8,192 connections and 100 HTTP/2 streams per connection per process
+- 8,192 connections per process and 100 HTTP/2 streams per connection
   (crates/granary-net/src/accept.rs).
 - Client fetch window 32, multiplicative decrease to a floor of 4 on a
   shed, +1 per completion, one re-poll 500 ms after a shed
@@ -24,6 +24,28 @@ Server limits it carries, from the pinned source:
 
 No wall clock and no ambient entropy: the seed and every parameter are
 inputs, and the same inputs give byte-identical JSON.
+
+Use `successful`, `terminal_failed` and `pending_at_horizon` for client
+outcomes (their sum is `active`). These replace `completed`, which counted
+failed terminal clients, `with_failed_reads`, and `incomplete_at_horizon`.
+Both client latency distributions sample successful clients only. First
+data means a successful workload range, including a local hit.
+
+`permit_reads_offered` replaces `permitted_reads_total` and counts attempts
+arriving for a permit, including retries. Offered attempts are admitted,
+still queued or shed at the horizon. Admitted attempts are completed or
+still in service at the horizon. The nominal capacity and offered fluid
+drain estimate use the configured range size and backend service time.
+`peak_completed_permit_reads_per_s` counts service completions in the
+busiest one-second bucket, before delivery to the client. The backend's
+`peak_started_requests_per_s` counts requests as they start. The nominal
+installed head-poll rate is a configured estimate.
+
+Transport results are conditional if connection or stream demand exceeds
+the documented limits. The model assumes an open connection per active
+client and per site cache, spread evenly across processes, and counts
+streams from arrival at Granary through response delivery. It applies
+the read-permit policy independently of those transport limits.
 """
 
 import argparse
@@ -49,14 +71,9 @@ READ_TRANSIENT_PEAK_BYTES = 3 * DECLARED_MAX_EXTENT
 # One cold zlib build from #157: 197 file GETs plus 6 mount GETs and
 # about 24.05 MB of response bodies (#153). The mount mix below is an
 # assumption that keeps the published count of six.
-MOUNT_OPS = (
-    ("hint", False, "GET"),
-    ("max_seq", False, "LIST"),
-    ("root", False, "GET"),
-    ("meta", True, "GET"),
-    ("meta", True, "GET"),
-    ("meta", True, "GET"),
-)
+MOUNT_OPS = ("hint", "max_seq", "root", "meta", "meta", "meta")
+TRACE_KINDS = {"max_seq": "max_seq", "get_root": "root",
+               "get_meta": "meta", "get_bin_range": "data"}
 
 DEFAULTS = {
     "seed": 1,
@@ -95,7 +112,7 @@ DEFAULTS = {
     "head_poll_s": 60.0,
     "overfetch": 1.0,
     "horizon_s": 3600.0,
-    # False skips the six mount reads, to replay a data-phase-only lab run.
+    # False skips the synthetic or recorded mount preamble.
     "mount": True,
     # Path of a per-client request trace to replay instead of the
     # synthetic 6 + 197 mix (schema granary.nix-closure-trace/0 from
@@ -174,25 +191,29 @@ class Op:
         self.waiters = None
         self.enqueued = 0.0
 
+    @property
+    def granary_connection(self):
+        if self.site_fill:
+            return ("site", self.client.site)
+        return ("client", self.client.cid)
+
 
 class Client:
-    __slots__ = ("cid", "site", "start", "mount_left", "wants", "inflight",
-                 "window", "done_at", "first_data_at", "errors", "mounted",
-                 "outstanding")
+    __slots__ = ("cid", "site", "start", "wants", "pending_workload", "inflight",
+                 "window", "done_at", "first_data_at", "errors", "outstanding")
 
-    def __init__(self, cid, site, start, wants):
+    def __init__(self, cid, site, start, preamble, workload):
         self.cid = cid
         self.site = site
         self.start = start
-        self.mount_left = []
-        self.wants = wants
+        self.wants = preamble
+        self.pending_workload = workload  # Becomes None when the preamble finishes.
         self.inflight = 0
         self.window = FETCH_WINDOW
         self.done_at = None
         self.first_data_at = None
         self.errors = 0
-        self.mounted = False
-        self.outstanding = len(wants)
+        self.outstanding = len(preamble)
 
 
 class SiteCache:
@@ -233,6 +254,7 @@ class Fleet:
         self.queue = []
         self.queue_head = 0
         self.deadline_armed = None
+        self.permit_admissions = 0
         self.permit_waits = []
         self.peak_queue = 0
         self.peak_permits_busy = 0
@@ -240,10 +262,12 @@ class Fleet:
         self.peak_resp_bytes = 0
         self.streams_at_granary = 0
         self.peak_streams_at_granary = 0
+        self.streams_by_connection = {}
+        self.peak_streams_per_connection = 0
         self.granary_conns = set()
         self.peak_granary_conns = 0
-        self.per_second = {}
-        self.backend_per_second = {}
+        self.permit_completions_per_second = {}
+        self.backend_starts_per_second = {}
         self.shield = {} if self.p["shield"] else None
         mode = self.p["site_cache"]
         if mode not in ("none", "retain", "degraded"):
@@ -291,30 +315,29 @@ class Fleet:
         raise ValueError(f"release must be sync, uniform or poisson: {p['release']}")
 
     def load_trace(self):
-        """Mount ops and wants from a recorded single-client trace."""
+        """Keep recorded operations, sizes and order within each phase."""
         with open(self.p["trace"], encoding="utf-8") as handle:
-            trace = json.load(handle)
-        mount, wants = [], []
-        index = 0
+            requests = json.load(handle)["origin_requests"]
+        phases = []
         for phase in ("mount_preamble", "first_run"):
-            for record in trace["origin_requests"][phase]:
+            wants = []
+            for index, record in enumerate(requests[phase]):
                 op = record["op"]
-                if op == "max_seq":
-                    mount.append(("max_seq", False, "LIST", int(record["bytes"])))
-                elif op == "get_root":
-                    mount.append(("root", False, "GET", int(record["bytes"])))
-                elif op in ("get_meta", "get_bin_range"):
-                    kind = "meta" if op == "get_meta" else "data"
-                    wants.append((("trace", index), False, int(record["bytes"]), kind))
-                    index += 1
-                else:
+                if op not in TRACE_KINDS:
                     raise ValueError(f"trace op not modelled: {op}")
-        return tuple(mount), wants
+                wants.append(((phase, index), False, int(record["bytes"]), TRACE_KINDS[op]))
+            phases.append(wants)
+        return phases
 
     def build_clients(self):
         p = self.p
         if p["trace"]:
-            mount_ops, trace_wants = self.load_trace()
+            preamble, trace_wants = self.load_trace()
+        else:
+            preamble = [((kind, index), False, p["meta_bytes"] if kind == "meta" else 64, kind)
+                        for index, kind in enumerate(MOUNT_OPS)]
+        if not p["mount"]:
+            preamble = []
         installed = p["installed_clients"]
         sites = max(1, p["sites"])
         active = int(round(installed * p["arrival_fraction"]))
@@ -335,18 +358,14 @@ class Fleet:
                 wants.append((key, local, p["range_bytes"], "data"))
             if p["trace"]:
                 wants = list(trace_wants)
-            client = Client(cid, site, self.start_time(cohort), wants)
-            if p["trace"]:
-                client.mount_left = list(mount_ops) if p["mount"] else []
-            elif p["mount"]:
-                client.mount_left = list(MOUNT_OPS)
+            client = Client(cid, site, self.start_time(cohort), list(preamble), wants)
             self.clients.append(client)
             self.at(client.start, self.client_start, client)
 
     # -- client ---------------------------------------------------------
     def client_start(self, client):
         self.granary_conn_open(client)
-        self.next_mount(client)
+        self.pump(client)
 
     def granary_conn_open(self, client):
         # Head, discovery and root reads stay authoritative and go to
@@ -359,33 +378,38 @@ class Fleet:
             self.granary_conns.add(key)
         self.peak_granary_conns = max(self.peak_granary_conns, len(self.granary_conns))
 
-    def next_mount(self, client):
-        if not client.mount_left:
-            client.mounted = True
-            self.pump(client)
-            return
-        kind, permit, backend, *recorded = client.mount_left.pop(0)
-        key = ("meta", len(client.mount_left)) if kind == "meta" else (kind,)
-        size = self.p["meta_bytes"] if kind == "meta" else 64
-        if recorded:
-            size = recorded[0]
-        self.client_send(Op(client, kind, permit, backend, key, size, size))
-
     def pump(self, client):
-        while client.wants and client.inflight < client.window:
-            key, local, useful, kind = client.wants.pop(0)
-            size = int(useful * self.p["overfetch"])
-            op = Op(client, kind, True, "GET", key, size, useful)
+        if client.outstanding == 0 and client.pending_workload is not None:
+            client.wants = client.pending_workload
+            client.pending_workload = None
+            client.outstanding = len(client.wants)
+        # Synthetic mount is sequential. In a trace, window metadata and
+        # ranges within each phase and run discovery and root in order.
+        synthetic_mount = client.pending_workload is not None and not self.p["trace"]
+        window = 1 if synthetic_mount else client.window
+        while client.wants and client.inflight < window:
+            key, local, useful, kind = client.wants[0]
+            permit = kind in ("meta", "data")
+            if not permit and client.inflight:
+                break
+            client.wants.pop(0)
             if local:
                 self.counters["client"]["hits"] += 1
-                self.data_done(client, op)
+                self.want_done(client, kind)
                 continue
+            size = int(useful * self.p["overfetch"]) if permit and not synthetic_mount else useful
+            backend = "LIST" if kind == "max_seq" else "GET"
+            op = Op(client, kind, permit, backend, key, size, useful)
             client.inflight += 1
             self.client_send(op)
-        if client.outstanding == 0 and client.done_at is None:
+            if not permit:
+                break
+        if client.outstanding == 0:
             client.done_at = self.now
 
     def client_send(self, op):
+        if op.client.done_at is not None:
+            return
         c = self.counters["client"]
         self.count_kind(c, op)
         if op.attempt:
@@ -413,41 +437,36 @@ class Fleet:
         if ok:
             c["response_body_bytes"] += op.size
             c["useful_bytes"] += op.useful
-            client.window = min(FETCH_WINDOW, client.window + 1)
-            # A meta read replayed from a trace is a want like any range;
-            # only the mount chain advances by the next mount op.
-            if client.mounted:
-                client.inflight -= 1
-                self.data_done(client, op)
-                self.pump(client)
-            else:
-                self.next_mount(client)
+        else:
+            c["shed_503"] += 1
+            if op.attempt:
+                c["failed"] += 1
+        if client.done_at is not None:
+            # A terminal mount failure can leave other preamble reads in flight.
             return
-        c["shed_503"] += 1
-        if op.attempt == 0:
+        if not ok and op.attempt == 0:
             # A want's FIRST shed halves the window; its second surfaces
             # with neither a halving nor growth (fetcher.rs module doc).
             client.window = max(WINDOW_FLOOR, client.window // 2)
             op.attempt = 1
             self.at(self.now + UNAVAILABLE_RETRY_DELAY_S, self.client_send, op)
             return
-        c["failed"] += 1
-        client.errors += 1
-        if client.mounted:
-            client.inflight -= 1
-            client.outstanding -= 1
-            self.pump(client)
+        client.inflight -= 1
+        if ok:
+            client.window = min(FETCH_WINDOW, client.window + 1)
+            self.want_done(client, op.kind)
         else:
-            client.done_at = self.now
-            client.outstanding = 0
-            client.wants = []
+            client.errors += 1
+            client.outstanding -= 1
+            if client.pending_workload is not None:
+                client.done_at = self.now
+                return
+        self.pump(client)
 
-    def data_done(self, client, op):
+    def want_done(self, client, kind):
         client.outstanding -= 1
-        if client.first_data_at is None:
+        if kind == "data" and client.pending_workload is None and client.first_data_at is None:
             client.first_data_at = self.now
-        if client.outstanding == 0 and client.done_at is None:
-            client.done_at = self.now
 
     # -- site cache -----------------------------------------------------
     def site_arrive(self, op):
@@ -501,14 +520,15 @@ class Fleet:
         self.streams_at_granary += 1
         self.peak_streams_at_granary = max(self.peak_streams_at_granary,
                                            self.streams_at_granary)
+        connection = op.granary_connection
+        streams = self.streams_by_connection.get(connection, 0) + 1
+        self.streams_by_connection[connection] = streams
+        self.peak_streams_per_connection = max(self.peak_streams_per_connection, streams)
         if not op.permit:
             self.at(self.now + self.backend_time(op), self.granary_served, op, False)
             return
         if self.permits_free > 0:
-            self.permits_free -= 1
-            self.note_permits()
-            self.permit_waits.append(0.0)
-            self.at(self.now + self.backend_time(op), self.granary_served, op, True)
+            self.admit_permit_read(op, 0.0)
             return
         op.enqueued = self.now
         self.queue.append(op)
@@ -516,9 +536,13 @@ class Fleet:
         self.peak_queue = max(self.peak_queue, depth)
         self.arm_deadline()
 
-    def note_permits(self):
+    def admit_permit_read(self, op, wait):
+        self.permits_free -= 1
+        self.permit_admissions += 1
         busy = READ_PERMITS * self.p["granary_processes"] - self.permits_free
         self.peak_permits_busy = max(self.peak_permits_busy, busy)
+        self.permit_waits.append(wait)
+        self.at(self.now + self.backend_time(op), self.granary_served, op, True)
 
     def arm_deadline(self):
         if self.queue_head >= len(self.queue):
@@ -540,7 +564,6 @@ class Fleet:
             self.queue_head += 1
             self.counters["granary"]["shed_503"] += 1
             self.permit_waits.append(PERMIT_WAIT_S)
-            self.streams_at_granary -= 1
             self.reply(op, False)
         self.compact_queue()
         self.arm_deadline()
@@ -558,11 +581,11 @@ class Fleet:
             return p["granary_overhead_s"] + op.size / p["site_bytes_per_s"]
         if op.backend == "LIST":
             b["discovery_lists"] += 1
-            self.bump(self.backend_per_second)
+            self.bump(self.backend_starts_per_second)
             return p["granary_overhead_s"] + p["backend_list_latency_s"]
         self.count_kind(b, op)
         b["response_body_bytes"] += op.size
-        self.bump(self.backend_per_second)
+        self.bump(self.backend_starts_per_second)
         if self.shield is not None and op.kind == "data":
             self.shield[op.key] = True
         return (p["granary_overhead_s"] + p["backend_latency_s"]
@@ -571,9 +594,8 @@ class Fleet:
     def granary_served(self, op, permitted):
         if permitted:
             self.permits_free += 1
-            self.bump(self.per_second)
+            self.bump(self.permit_completions_per_second)
             self.release_permit()
-        self.streams_at_granary -= 1
         g = self.counters["granary"]
         g["response_body_bytes"] += op.size
         g["useful_bytes"] += op.useful
@@ -586,10 +608,7 @@ class Fleet:
         while self.permits_free > 0 and self.queue_head < len(self.queue):
             op = self.queue[self.queue_head]
             self.queue_head += 1
-            self.permits_free -= 1
-            self.note_permits()
-            self.permit_waits.append(self.now - op.enqueued)
-            self.at(self.now + self.backend_time(op), self.granary_served, op, True)
+            self.admit_permit_read(op, self.now - op.enqueued)
         self.compact_queue()
         self.arm_deadline()
 
@@ -601,6 +620,11 @@ class Fleet:
         self.at(self.now + self.p["wan_rtt_s"] / 2, self.deliver, op, ok)
 
     def deliver(self, op, ok):
+        self.streams_at_granary -= 1
+        connection = op.granary_connection
+        self.streams_by_connection[connection] -= 1
+        if self.streams_by_connection[connection] == 0:
+            del self.streams_by_connection[connection]
         if op.site_fill:
             self.site_fill_done(op, ok)
         else:
@@ -622,56 +646,72 @@ class Fleet:
 
     def result(self, events):
         p = self.p
-        done = [c.done_at - c.start for c in self.clients if c.done_at is not None]
-        first = [c.first_data_at - c.start for c in self.clients
-                 if c.first_data_at is not None]
-        incomplete = sum(1 for c in self.clients if c.done_at is None)
-        with_errors = sum(1 for c in self.clients if c.errors)
+        successful = [c for c in self.clients if c.done_at is not None and not c.errors]
+        done = [c.done_at - c.start for c in successful]
+        first = [c.first_data_at - c.start for c in successful if c.first_data_at is not None]
+        pending = sum(c.done_at is None for c in self.clients)
+        failed = len(self.clients) - len(successful) - pending
         capacity = READ_PERMITS * p["granary_processes"]
         service = (p["granary_overhead_s"] + p["backend_latency_s"]
                    + p["range_bytes"] * p["overfetch"] / p["backend_bytes_per_s"])
-        permitted = self.counters["granary"]["meta_gets"] + self.counters["granary"]["data_gets"]
+        granary = self.counters["granary"]
+        offered = granary["meta_gets"] + granary["data_gets"]
         installed = p["installed_clients"]
         conns_per_process = math.ceil(self.peak_granary_conns / max(1, p["granary_processes"]))
+        connections_over_limit = conns_per_process > MAX_CONNECTIONS
+        streams_over_limit = self.peak_streams_per_connection > H2_MAX_CONCURRENT_STREAMS
         return {
             "label": "modeled",
             "model": "fleet-model.py",
+            "transport_status": ("conditional" if connections_over_limit or streams_over_limit
+                                 else "within_modeled_limits"),
             "params": p,
             "events": events,
             "clients": {
                 "active": len(self.clients),
-                "completed": len(done),
-                "incomplete_at_horizon": incomplete,
-                "with_failed_reads": with_errors,
+                "successful": len(successful),
+                "terminal_failed": failed,
+                "pending_at_horizon": pending,
                 "completion_s": {f"p{q}": percentile(done, q) for q in (50, 95, 99)},
                 "first_data_s": {f"p{q}": percentile(first, q) for q in (50, 95, 99)},
             },
             "layers": self.counters,
             "granary": {
                 "read_permits": capacity,
-                "permit_ceiling_reads_per_s": capacity / service,
-                "peak_permitted_reads_per_s": max(self.per_second.values(), default=0),
+                "nominal_permit_capacity_reads_per_s": capacity / service,
+                "peak_completed_permit_reads_per_s": max(
+                    self.permit_completions_per_second.values(), default=0),
                 "peak_permit_queue": self.peak_queue,
                 "peak_permits_busy": self.peak_permits_busy,
                 "permit_wait_s": {f"p{q}": percentile(self.permit_waits, q)
                                   for q in (50, 95, 99)},
-                "permitted_reads_total": permitted,
-                "fluid_drain_s": permitted * service / capacity,
+                "permit_reads_offered": offered,
+                "permit_reads_admitted": self.permit_admissions,
+                "permit_reads_completed": sum(self.permit_completions_per_second.values()),
+                "permit_reads_queued_at_horizon": len(self.queue) - self.queue_head,
+                "permit_reads_in_service_at_horizon": capacity - self.permits_free,
+                "permit_reads_shed": granary["shed_503"],
+                "nominal_offered_permit_drain_s": offered * service / capacity,
                 "peak_concurrent_streams": self.peak_streams_at_granary,
+                "peak_streams_per_connection": self.peak_streams_per_connection,
+                "h2_stream_limit_per_connection": H2_MAX_CONCURRENT_STREAMS,
+                "streams_over_limit": streams_over_limit,
                 "peak_connections_per_process": conns_per_process,
                 "connection_limit_per_process": MAX_CONNECTIONS,
-                "connections_over_limit": conns_per_process > MAX_CONNECTIONS,
+                "connections_over_limit": connections_over_limit,
                 "peak_response_bytes_in_flight": self.peak_resp_bytes,
                 "permitted_transient_ceiling_bytes": capacity * READ_TRANSIENT_PEAK_BYTES,
-                "head_poll_per_s_installed": installed / p["head_poll_s"],
+                "nominal_head_polls_per_s_installed": installed / p["head_poll_s"],
             },
             "backend": {
-                "peak_requests_per_s": max(self.backend_per_second.values(), default=0),
+                "peak_started_requests_per_s": max(
+                    self.backend_starts_per_second.values(), default=0),
             },
         }
 
 
 def summary_row(name, result):
+    """Flatten the client outcome, permit and transport fields for CSV."""
     layers = result["layers"]
     g = result["granary"]
     c = result["clients"]
@@ -679,14 +719,15 @@ def summary_row(name, result):
     return {
         "label": result["label"],
         "scenario": name,
+        "transport_status": result["transport_status"],
         "arrival_fraction": p["arrival_fraction"],
         "site_cache": p["site_cache"],
         "granary_processes": p["granary_processes"],
         "backend_latency_s": p["backend_latency_s"],
         "active_clients": c["active"],
-        "completed": c["completed"],
-        "incomplete": c["incomplete_at_horizon"],
-        "clients_with_failed_reads": c["with_failed_reads"],
+        "successful_clients": c["successful"],
+        "terminal_failed_clients": c["terminal_failed"],
+        "pending_clients_at_horizon": c["pending_at_horizon"],
         "completion_p50_s": c["completion_s"]["p50"],
         "completion_p95_s": c["completion_s"]["p95"],
         "completion_p99_s": c["completion_s"]["p99"],
@@ -695,18 +736,25 @@ def summary_row(name, result):
         "site_hits": layers["site"]["hits"],
         "site_coalesced": layers["site"]["coalesced"],
         "policy_calls": layers["site"]["policy_calls"],
-        "granary_permitted_reads": g["permitted_reads_total"],
-        "granary_shed_503": layers["granary"]["shed_503"],
-        "granary_peak_reads_per_s": g["peak_permitted_reads_per_s"],
-        "permit_ceiling_reads_per_s": round(g["permit_ceiling_reads_per_s"], 1),
+        "granary_permit_reads_offered": g["permit_reads_offered"],
+        "granary_permit_reads_admitted": g["permit_reads_admitted"],
+        "granary_permit_reads_completed": g["permit_reads_completed"],
+        "granary_permit_reads_queued_at_horizon": g["permit_reads_queued_at_horizon"],
+        "granary_permit_reads_in_service_at_horizon": g["permit_reads_in_service_at_horizon"],
+        "granary_permit_reads_shed": g["permit_reads_shed"],
+        "granary_peak_completed_permit_reads_per_s": g["peak_completed_permit_reads_per_s"],
+        "nominal_permit_capacity_reads_per_s": round(g["nominal_permit_capacity_reads_per_s"], 1),
         "permit_wait_p99_s": g["permit_wait_s"]["p99"],
         "peak_permit_queue": g["peak_permit_queue"],
         "peak_conns_per_process": g["peak_connections_per_process"],
+        "connections_over_limit": g["connections_over_limit"],
+        "peak_streams_per_connection": g["peak_streams_per_connection"],
+        "streams_over_limit": g["streams_over_limit"],
         "peak_resp_bytes_in_flight": g["peak_response_bytes_in_flight"],
         "backend_gets": layers["backend"]["meta_gets"] + layers["backend"]["data_gets"],
         "backend_lists": layers["backend"]["discovery_lists"],
         "backend_bytes": layers["backend"]["response_body_bytes"],
-        "backend_peak_per_s": result["backend"]["peak_requests_per_s"],
+        "backend_peak_started_requests_per_s": result["backend"]["peak_started_requests_per_s"],
     }
 
 

@@ -13,9 +13,9 @@ Three subcommands, standard library only:
   every upstream-to-client chunk for a fixed delay, which adds that
   one-way latency to each backend response when `tc netem` is absent.
 - `sweep` offers an open-loop Poisson load of `GET /bin/<digest>` with
-  one `Range` each, in staged steps, and records every request. A step
-  stops at its duration; the sweep stops early once a step's p99
-  exceeds `--stop-p99-s` or its error share exceeds `--stop-error-share`.
+  one `Range` each, in staged steps, and records every scheduled request.
+  The sweep stops at a step's drain deadline if work is unfinished, or
+  once p99 or the error share exceeds its configured threshold.
 - `fetchers` starts N emulated clients at once, each with the fetcher's
   window of 32, halving to 4 on a 503, one re-poll after 500 ms and a
   second 503 surfacing as a failed read (granary-client/src/fetcher.rs).
@@ -23,6 +23,7 @@ Three subcommands, standard library only:
   real client multiplexes HTTP/2 streams; the server's read permits see
   the same concurrency either way.
 
+Timed-out runs retain their records and report a null achieved rate.
 Only loopback endpoints are accepted, and nothing is written outside the
 paths the caller names.
 """
@@ -42,8 +43,10 @@ from urllib.parse import urlsplit
 FETCH_WINDOW = 32
 WINDOW_FLOOR = 4
 UNAVAILABLE_RETRY_DELAY_S = 0.5
+READINESS_TIMEOUT_S = 5.0
+PROXY_BUFFER_CHUNKS = 16
 RECORD_FIELDS = ("step", "client", "want", "attempt", "scheduled_s", "start_s",
-                 "end_s", "status", "body_bytes")
+                 "end_s", "status", "body_bytes", "outcome")
 
 
 def percentile(values, q):
@@ -104,9 +107,59 @@ class Conn:
 async def one_request(conn, path, first, length):
     try:
         return await conn.get_range(path, first, length)
+    except asyncio.CancelledError:
+        conn.close()
+        raise
     except (OSError, asyncio.IncompleteReadError, ssl.SSLError, ValueError, IndexError):
         conn.close()
         return 0, 0
+
+
+async def check_readiness(conn, path, length):
+    try:
+        status, _ = await asyncio.wait_for(
+            one_request(conn, path, 0, length), READINESS_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        raise SystemExit(f"fleet-loadgen: readiness probe timed out after {READINESS_TIMEOUT_S:g}s")
+    if status != 206:
+        raise SystemExit(f"fleet-loadgen: readiness probe answered {status}, not 206")
+
+
+async def cancel_tasks(tasks):
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def wait_for_tasks(tasks, timeout=None):
+    if not tasks:
+        return False
+    # Keep cancellation with the owner so a nested task can finish its cleanup.
+    try:
+        done, pending = await asyncio.wait(
+            tasks, timeout=timeout, return_when=asyncio.FIRST_EXCEPTION)
+    finally:
+        await cancel_tasks(tasks)
+    for task in done:
+        task.result()
+    return bool(pending)
+
+
+def request_record(step, client, want, attempt, scheduled):
+    return {"step": step, "client": client, "want": want, "attempt": attempt,
+            "scheduled_s": scheduled, "start_s": None, "end_s": None,
+            "status": None, "body_bytes": 0, "outcome": "not_started"}
+
+
+async def record_request(conn, path, first, length, origin, record):
+    record["start_s"] = time.monotonic() - origin
+    try:
+        record["status"], record["body_bytes"] = await one_request(conn, path, first, length)
+    except asyncio.CancelledError:
+        record["outcome"] = "timed_out"
+        raise
+    record["end_s"] = time.monotonic() - origin
+    record["outcome"] = "completed"
 
 
 def tls_context(cafile):
@@ -119,14 +172,15 @@ def offsets(rng, bin_bytes, range_bytes):
     return rng.randrange(0, max(1, bin_bytes - range_bytes))
 
 
-def summarize(step, records, offered, duration, lag_budget):
-    done = [r for r in records if r["end_s"] is not None]
+def summarize(step, records, offered, duration, lag_budget, drain_timed_out):
+    started = [r for r in records if r["start_s"] is not None]
+    done = [r for r in started if r["end_s"] is not None]
     ok = [r for r in done if r["status"] == 206]
     shed = sum(1 for r in done if r["status"] == 503)
     other = sum(1 for r in done if r["status"] not in (206, 503))
     latency = [r["end_s"] - r["scheduled_s"] for r in ok]
     service = [r["end_s"] - r["start_s"] for r in ok]
-    lag = [r["start_s"] - r["scheduled_s"] for r in done]
+    lag = [r["start_s"] - r["scheduled_s"] for r in started]
     span = max((r["end_s"] for r in done), default=0.0) - min(
         (r["scheduled_s"] for r in done), default=0.0)
     return {
@@ -134,12 +188,17 @@ def summarize(step, records, offered, duration, lag_budget):
         "step": step,
         "offered_per_s": offered,
         "duration_s": duration,
-        "sent": len(records),
+        "sent": len(started),
+        "scheduled": len(records),
+        "started": len(started),
         "completed": len(done),
+        "timed_out": len(started) - len(done),
+        "not_started": len(records) - len(started),
+        "drain_timed_out": drain_timed_out,
         "ok_206": len(ok),
         "shed_503": shed,
         "other_errors": other,
-        "achieved_ok_per_s": len(ok) / span if span > 0 else 0.0,
+        "achieved_ok_per_s": None if drain_timed_out else (len(ok) / span if span > 0 else 0.0),
         "ok_bytes": sum(r["body_bytes"] for r in ok),
         "latency_s": {f"p{q}": percentile(latency, q) for q in (50, 95, 99)},
         "service_s": {f"p{q}": percentile(service, q) for q in (50, 95, 99)},
@@ -157,64 +216,46 @@ async def sweep(args):
     conns = [Conn(host, port, context) for _ in range(args.connections)]
     for conn in conns:
         pool.put_nowait(conn)
-    status, _ = await one_request(conns[0], path, 0, args.range_bytes)
-    if status != 206:
-        raise SystemExit(f"fleet-loadgen: readiness probe answered {status}, not 206")
     steps, records_all = [], []
-    clock = time.monotonic
-    for index, rate in enumerate(args.rate):
-        records = []
-        origin = clock()
-        schedule, t = [], 0.0
-        while True:
-            t += rng.expovariate(rate)
-            if t >= args.duration_s:
-                break
-            schedule.append(t)
 
-        async def fire(at, rec):
-            delay = origin + at - clock()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            conn = await pool.get()
-            rec["start_s"] = clock() - origin
-            rec["status"], rec["body_bytes"] = await one_request(
-                conn, path, offsets(rng, args.bin_bytes, args.range_bytes), args.range_bytes)
-            rec["end_s"] = clock() - origin
+    async def fire(origin, rec):
+        delay = origin + rec["scheduled_s"] - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        conn = await pool.get()
+        try:
+            await record_request(conn, path, offsets(rng, args.bin_bytes, args.range_bytes),
+                                 args.range_bytes, origin, rec)
+        finally:
             pool.put_nowait(conn)
 
-        tasks = []
-        for n, at in enumerate(schedule):
-            rec = {"step": index, "client": -1, "want": n, "attempt": 0,
-                   "scheduled_s": at, "start_s": None, "end_s": None,
-                   "status": None, "body_bytes": 0}
-            records.append(rec)
-            tasks.append(asyncio.create_task(fire(at, rec)))
-        try:
-            await asyncio.wait_for(asyncio.gather(*tasks), args.duration_s + args.drain_s)
-        except asyncio.TimeoutError:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            for conn in conns:
-                conn.close()
-            while not pool.empty():
-                pool.get_nowait()
-            for conn in conns:
-                pool.put_nowait(conn)
-        row = summarize(index, records, rate, args.duration_s, args.lag_budget_s)
-        row.update({"venue": args.venue, "backend_delay_s": args.backend_delay_s,
-                    "connections": args.connections})
-        steps.append(row)
-        records_all.extend(records)
-        print(json.dumps(row, sort_keys=True), flush=True)
-        p99 = row["latency_s"]["p99"]
-        share = (row["shed_503"] + row["other_errors"]) / max(1, row["completed"])
-        if (p99 is not None and p99 > args.stop_p99_s) or share > args.stop_error_share:
-            break
-        await asyncio.sleep(args.rest_s)
-    for conn in conns:
-        conn.close()
+    try:
+        await check_readiness(conns[0], path, args.range_bytes)
+        for index, rate in enumerate(args.rate):
+            origin = time.monotonic()
+            records = []
+            at = rng.expovariate(rate)
+            while at < args.duration_s:
+                records.append(request_record(index, -1, len(records), 0, at))
+                at += rng.expovariate(rate)
+
+            tasks = [asyncio.create_task(fire(origin, rec)) for rec in records]
+            timed_out = await wait_for_tasks(tasks, args.duration_s + args.drain_s)
+            row = summarize(index, records, rate, args.duration_s, args.lag_budget_s, timed_out)
+            row.update({"venue": args.venue, "backend_delay_s": args.backend_delay_s,
+                        "connections": args.connections})
+            steps.append(row)
+            records_all.extend(records)
+            print(json.dumps(row, sort_keys=True), flush=True)
+            p99 = row["latency_s"]["p99"]
+            share = (row["shed_503"] + row["other_errors"]) / max(1, row["completed"])
+            if (timed_out or (p99 is not None and p99 > args.stop_p99_s)
+                    or share > args.stop_error_share):
+                break
+            await asyncio.sleep(args.rest_s)
+    finally:
+        for conn in conns:
+            conn.close()
     return steps, records_all
 
 
@@ -224,85 +265,90 @@ async def fetchers(args):
     path = f"/bin/{args.digest}"
     rng = random.Random(args.seed)
     probe = Conn(host, port, context)
-    status, _ = await one_request(probe, path, 0, args.range_bytes)
-    probe.close()
-    if status != 206:
-        raise SystemExit(f"fleet-loadgen: readiness probe answered {status}, not 206")
+    try:
+        await check_readiness(probe, path, args.range_bytes)
+    finally:
+        probe.close()
     clock = time.monotonic
     records = []
     plan = [offsets(rng, args.bin_bytes, args.range_bytes) for _ in range(args.wants)]
     origin = clock() + 0.2
+    states = [{"completed_wants": 0, "failed_reads": 0, "completion_s": None}
+              for _ in range(args.clients)]
 
-    async def client(cid):
-        state = {"window": FETCH_WINDOW, "inflight": 0, "failed": 0}
-        wake = asyncio.Event()
+    async def client(cid, state):
+        window = FETCH_WINDOW
         conns = [Conn(host, port, context) for _ in range(FETCH_WINDOW)]
         free = list(conns)
-        pending = list(range(args.wants))
-        first_done = [None]
-        await asyncio.sleep(max(0.0, origin - clock()))
 
         async def want(index):
+            nonlocal window
             conn = free.pop()
-            attempt = 0
-            while True:
-                rec = {"step": 0, "client": cid, "want": index, "attempt": attempt,
-                       "scheduled_s": clock() - origin, "start_s": None,
-                       "end_s": None, "status": None, "body_bytes": 0}
-                rec["start_s"] = rec["scheduled_s"]
-                records.append(rec)
-                rec["status"], rec["body_bytes"] = await one_request(
-                    conn, path, plan[index], args.range_bytes)
-                rec["end_s"] = clock() - origin
-                if rec["status"] == 503 and attempt == 0:
-                    state["window"] = max(WINDOW_FLOOR, state["window"] // 2)
-                    attempt = 1
+            try:
+                for attempt in range(2):
+                    rec = request_record(0, cid, index, attempt, clock() - origin)
+                    records.append(rec)
+                    await record_request(conn, path, plan[index], args.range_bytes, origin, rec)
+                    if rec["status"] != 503 or attempt == 1:
+                        break
+                    window = max(WINDOW_FLOOR, window // 2)
                     await asyncio.sleep(UNAVAILABLE_RETRY_DELAY_S)
-                    continue
-                break
-            if rec["status"] == 206:
-                state["window"] = min(FETCH_WINDOW, state["window"] + 1)
-                if first_done[0] is None:
-                    first_done[0] = rec["end_s"]
-            else:
-                state["failed"] += 1
-            free.append(conn)
-            state["inflight"] -= 1
-            wake.set()
+                if rec["status"] == 206:
+                    window = min(FETCH_WINDOW, window + 1)
+                else:
+                    state["failed_reads"] += 1
+                state["completed_wants"] += 1
+            finally:
+                free.append(conn)
 
-        tasks = []
-        while pending or state["inflight"]:
-            while pending and state["inflight"] < state["window"]:
-                state["inflight"] += 1
-                tasks.append(asyncio.create_task(want(pending.pop(0))))
-            wake.clear()
-            if pending or state["inflight"]:
-                await wake.wait()
-        await asyncio.gather(*tasks)
-        for conn in conns:
-            conn.close()
-        return {"client": cid, "failed_reads": state["failed"],
-                "completion_s": clock() - origin, "first_data_s": first_done[0]}
+        tasks = set()
+        next_want = 0
+        try:
+            await asyncio.sleep(max(0.0, origin - clock()))
+            while next_want < args.wants or tasks:
+                while next_want < args.wants and len(tasks) < window:
+                    tasks.add(asyncio.create_task(want(next_want)))
+                    next_want += 1
+                done, tasks = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.gather(*done)
+            state["completion_s"] = clock() - origin
+        finally:
+            await cancel_tasks(tasks)
+            for conn in conns:
+                conn.close()
 
-    results = await asyncio.wait_for(
-        asyncio.gather(*(client(c) for c in range(args.clients))), args.max_run_s)
-    ok = [r for r in records if r["status"] == 206]
-    completion = [r["completion_s"] for r in results]
+    clients = [asyncio.create_task(client(cid, state)) for cid, state in enumerate(states)]
+    timed_out = await wait_for_tasks(clients, args.max_run_s)
+    done = [r for r in records if r["outcome"] == "completed"]
+    ok = [r for r in done if r["status"] == 206]
+    finished = [s for s in states if s["completion_s"] is not None]
+    completion = [s["completion_s"] for s in finished if not s["failed_reads"]]
+    span = max((s["completion_s"] for s in finished), default=0.0)
+    total_wants = args.clients * args.wants
+    completed_wants = sum(s["completed_wants"] for s in states)
     summary = {
         "label": "observed",
         "venue": args.venue,
         "backend_delay_s": args.backend_delay_s,
         "clients": args.clients,
+        "completed_clients": len(finished),
+        "successful_clients": len(completion),
+        "failed_clients": len(finished) - len(completion),
         "wants_per_client": args.wants,
+        "total_wants": total_wants,
+        "completed_wants": completed_wants,
+        "pending_wants": total_wants - completed_wants,
+        "timed_out": timed_out,
         "range_bytes": args.range_bytes,
         "attempts": len(records),
+        "timed_out_attempts": len(records) - len(done),
         "ok_206": len(ok),
-        "shed_503": sum(1 for r in records if r["status"] == 503),
-        "other_errors": sum(1 for r in records if r["status"] not in (206, 503)),
-        "failed_reads": sum(r["failed_reads"] for r in results),
-        "clients_with_failed_reads": sum(1 for r in results if r["failed_reads"]),
+        "shed_503": sum(1 for r in done if r["status"] == 503),
+        "other_errors": sum(1 for r in done if r["status"] not in (206, 503)),
+        "failed_reads": sum(s["failed_reads"] for s in states),
+        "clients_with_failed_reads": sum(1 for s in states if s["failed_reads"]),
         "completion_s": {f"p{q}": percentile(completion, q) for q in (50, 95, 99)},
-        "achieved_ok_per_s": len(ok) / max(completion) if completion else 0.0,
+        "achieved_ok_per_s": None if timed_out else (len(ok) / span if span > 0 else 0.0),
         "service_s": {f"p{q}": percentile([r["end_s"] - r["start_s"] for r in ok], q)
                       for q in (50, 95, 99)},
     }
@@ -317,12 +363,19 @@ async def delay_proxy(args):
     delay = args.delay_s
 
     async def pump(reader, writer, hold):
-        queue = asyncio.Queue()
+        queue = asyncio.Queue(maxsize=PROXY_BUFFER_CHUNKS)
+
+        async def fill():
+            while True:
+                data = await reader.read(65536)
+                await queue.put((time.monotonic() + hold, data))
+                if not data:
+                    return
 
         async def drain():
             while True:
                 due, data = await queue.get()
-                if data is None:
+                if not data:
                     break
                 wait = due - time.monotonic()
                 if wait > 0:
@@ -331,26 +384,20 @@ async def delay_proxy(args):
                 await writer.drain()
             writer.close()
 
-        task = asyncio.create_task(drain())
-        try:
-            while True:
-                data = await reader.read(65536)
-                if not data:
-                    break
-                queue.put_nowait((time.monotonic() + hold, data))
-        except OSError:
-            pass
-        queue.put_nowait((0.0, None))
-        await asyncio.gather(task, return_exceptions=True)
+        await wait_for_tasks([asyncio.create_task(fill()), asyncio.create_task(drain())])
 
     async def handle(c_reader, c_writer):
+        u_writer = None
         try:
             u_reader, u_writer = await asyncio.open_connection(up_host, int(up_port))
+            await wait_for_tasks([asyncio.create_task(pump(c_reader, u_writer, 0.0)),
+                                  asyncio.create_task(pump(u_reader, c_writer, delay))])
         except OSError:
+            pass
+        finally:
             c_writer.close()
-            return
-        await asyncio.gather(pump(c_reader, u_writer, 0.0),
-                             pump(u_reader, c_writer, delay), return_exceptions=True)
+            if u_writer is not None:
+                u_writer.close()
 
     server = await asyncio.start_server(handle, "127.0.0.1", args.listen_port)
     print(json.dumps({"delay_proxy": server.sockets[0].getsockname()[1],
@@ -373,6 +420,20 @@ def write_outputs(args, steps, records):
                                  for k, v in rec.items()})
 
 
+def positive_rate(value):
+    rate = float(value)
+    if not math.isfinite(rate) or rate <= 0:
+        raise argparse.ArgumentTypeError("expected a finite positive rate")
+    return rate
+
+
+def nonnegative_seconds(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("expected finite nonnegative seconds")
+    return seconds
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -391,10 +452,10 @@ def main(argv=None):
 
     s = sub.add_parser("sweep")
     common(s)
-    s.add_argument("--rate", type=float, action="append", required=True)
-    s.add_argument("--duration-s", type=float, default=10.0)
-    s.add_argument("--drain-s", type=float, default=15.0)
-    s.add_argument("--rest-s", type=float, default=2.0)
+    s.add_argument("--rate", type=positive_rate, action="append", required=True)
+    s.add_argument("--duration-s", type=nonnegative_seconds, default=10.0)
+    s.add_argument("--drain-s", type=nonnegative_seconds, default=15.0)
+    s.add_argument("--rest-s", type=nonnegative_seconds, default=2.0)
     s.add_argument("--connections", type=int, default=256)
     s.add_argument("--lag-budget-s", type=float, default=0.050)
     s.add_argument("--stop-p99-s", type=float, default=8.0)
@@ -404,12 +465,12 @@ def main(argv=None):
     common(f)
     f.add_argument("--clients", type=int, required=True)
     f.add_argument("--wants", type=int, default=197)
-    f.add_argument("--max-run-s", type=float, default=300.0)
+    f.add_argument("--max-run-s", type=nonnegative_seconds, default=300.0)
 
     d = sub.add_parser("delay-proxy")
     d.add_argument("--upstream", required=True)
     d.add_argument("--listen-port", type=int, default=0)
-    d.add_argument("--delay-s", type=float, required=True)
+    d.add_argument("--delay-s", type=nonnegative_seconds, required=True)
 
     args = parser.parse_args(argv)
     if args.command == "delay-proxy":

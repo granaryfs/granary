@@ -64,7 +64,7 @@ class OneClient(unittest.TestCase):
 
     def test_an_idle_server_sheds_nothing(self):
         self.assertEqual(self.result["layers"]["granary"]["shed_503"], 0)
-        self.assertEqual(self.result["clients"]["with_failed_reads"], 0)
+        self.assertEqual(self.result["clients"]["terminal_failed"], 0)
         # One client's window of 32 already exceeds the 8 permits, so it
         # queues behind itself, but never for as long as the shed bound.
         self.assertLess(self.result["granary"]["permit_wait_s"]["p99"],
@@ -86,9 +86,21 @@ class PermitPool(unittest.TestCase):
         g = result["granary"]
         # One-second buckets may hold a few extra completions from the
         # bucket boundary; anything above that is a modelling bug.
-        self.assertLessEqual(g["peak_permitted_reads_per_s"],
-                             g["permit_ceiling_reads_per_s"] + g["read_permits"])
+        self.assertLessEqual(g["peak_completed_permit_reads_per_s"],
+                             g["nominal_permit_capacity_reads_per_s"] + g["read_permits"])
         self.assertLessEqual(g["peak_permits_busy"], g["read_permits"])
+
+    def test_horizon_separates_offered_admitted_and_completed_reads(self):
+        result = run(installed_clients=1, mount=False, data_reads_per_client=9,
+                     release_window_s=0.0, horizon_s=0.011)
+        g = result["granary"]
+        self.assertEqual(g["permit_reads_offered"], 9)
+        self.assertEqual(g["permit_reads_admitted"], 8)
+        self.assertEqual(g["permit_reads_completed"], 0)
+        self.assertEqual(g["permit_reads_queued_at_horizon"], 1)
+        self.assertEqual(g["permit_reads_in_service_at_horizon"], 8)
+        self.assertEqual(g["permit_reads_shed"], 0)
+        self.assertEqual(g["peak_completed_permit_reads_per_s"], 0)
 
     def test_overload_sheds_and_each_want_is_polled_at_most_twice(self):
         result = run(installed_clients=200, release="sync")
@@ -153,9 +165,49 @@ class Fleet(unittest.TestCase):
     def test_connection_limit_is_reported(self):
         small = run(installed_clients=100, release="uniform", release_window_s=60.0)
         self.assertFalse(small["granary"]["connections_over_limit"])
+        self.assertEqual(small["transport_status"], "within_modeled_limits")
         big = model.Fleet({"installed_clients": 9000, "data_reads_per_client": 1,
                            "release": "uniform", "release_window_s": 60.0}).run()
         self.assertTrue(big["granary"]["connections_over_limit"])
+        self.assertEqual(big["transport_status"], "conditional")
+
+    def test_shared_site_connection_can_exceed_the_stream_limit(self):
+        result = run(installed_clients=4, sites=1, mount=False, site_cache="degraded",
+                     content="sparse", range_pool=1_000_000, data_reads_per_client=32,
+                     release_window_s=0.0, horizon_s=0.011)
+        g = result["granary"]
+        self.assertEqual(g["peak_streams_per_connection"], 128)
+        self.assertTrue(g["streams_over_limit"])
+        self.assertFalse(g["connections_over_limit"])
+        self.assertEqual(result["transport_status"], "conditional")
+
+    def test_client_outcomes_and_latency_samples_are_disjoint(self):
+        result = run(installed_clients=24, mount=False, data_reads_per_client=4,
+                     release_window_s=0.0, horizon_s=11.0, backend_latency_s=2.0)
+        c = result["clients"]
+        self.assertEqual(c["successful"], 10)
+        self.assertEqual(c["terminal_failed"], 12)
+        self.assertEqual(c["pending_at_horizon"], 2)
+        self.assertEqual(c["active"], c["successful"] + c["terminal_failed"]
+                         + c["pending_at_horizon"])
+        self.assertEqual(c["completion_s"]["p99"], 10.02631)
+        self.assertEqual(c["first_data_s"]["p99"], 10.02631)
+        g = result["granary"]
+        self.assertGreater(g["permit_reads_shed"], 0)
+        self.assertEqual(g["permit_reads_offered"], g["permit_reads_admitted"]
+                         + g["permit_reads_queued_at_horizon"] + g["permit_reads_shed"])
+        self.assertEqual(g["permit_reads_admitted"], g["permit_reads_completed"]
+                         + g["permit_reads_in_service_at_horizon"])
+
+    def test_first_data_percentiles_exclude_unfinished_and_failed_clients(self):
+        # Each horizon has a client with a range response later than every
+        # successful client's first response. It is pending at 11 s and a
+        # different client is terminally failed at 15 s.
+        for horizon, expected in ((11.0, 8.02552), (15.0, 10.02631)):
+            with self.subTest(horizon=horizon):
+                result = run(installed_clients=24, mount=False, data_reads_per_client=7,
+                             release_window_s=0.0, horizon_s=horizon, backend_latency_s=2.0)
+                self.assertEqual(result["clients"]["first_data_s"]["p99"], expected)
 
     def test_warm_clients_with_no_change_fetch_no_data(self):
         result = run(client_warm_fraction=1.0, change_fraction=0.0)
@@ -175,6 +227,8 @@ class Fleet(unittest.TestCase):
         self.assertEqual(len(lines), 3)
         self.assertTrue(lines[0].startswith("label,scenario,"))
         self.assertTrue(lines[1].startswith("modeled,a,"))
+        self.assertIn("transport_status", lines[0].split(","))
+        self.assertIn("granary_permit_reads_completed", lines[0].split(","))
 
 
 class TraceReplay(unittest.TestCase):
@@ -208,8 +262,61 @@ class TraceReplay(unittest.TestCase):
         self.assertEqual(client["meta_gets"], 3)
         self.assertEqual(client["data_gets"], 9)
         self.assertEqual(client["useful_bytes"], 3 * (20 + 320 + 3000 + 150 + 150 + 7000))
-        self.assertEqual(result["clients"]["completed"], 3)
-        self.assertEqual(result["clients"]["incomplete_at_horizon"], 0)
+        self.assertEqual(result["clients"]["successful"], 3)
+        self.assertEqual(result["clients"]["pending_at_horizon"], 0)
+
+    def test_permitted_preamble_uses_the_window_before_workload_begins(self):
+        result = self.run_trace(installed_clients=1, release_window_s=0.0, horizon_s=0.141)
+        client = result["layers"]["client"]
+        self.assertEqual(client["data_gets"], 2)
+        self.assertEqual(client["meta_gets"], 1)
+        self.assertEqual(result["granary"]["permit_reads_admitted"], 3)
+        self.assertIsNone(result["clients"]["first_data_s"]["p50"])
+
+    def test_workload_waits_for_all_preamble_responses(self):
+        # All three preamble reads are admitted together. The larger metadata
+        # body is delivered after the two ranges, and gates the first run.
+        result = self.run_trace(installed_clients=1, release_window_s=0.0,
+                                backend_bytes_per_s=200_000, horizon_s=0.161)
+        self.assertEqual(result["layers"]["client"]["data_gets"], 2)
+        self.assertEqual(result["layers"]["client"]["meta_gets"], 1)
+
+    def test_mount_false_skips_only_the_recorded_preamble(self):
+        self.TRACE = {
+            "origin_requests": {
+                "mount_preamble": self.TRACE["origin_requests"]["mount_preamble"],
+                "first_run": [{"op": "get_root", "bytes": 320},
+                              {"op": "get_meta", "bytes": 3000},
+                              {"op": "get_bin_range", "bytes": 7000}],
+            },
+        }
+        result = self.run_trace(installed_clients=1, mount=False)
+        client = result["layers"]["client"]
+        self.assertEqual(client["discovery_lists"], 0)
+        self.assertEqual(client["root_reads"], 1)
+        self.assertEqual(client["meta_gets"], 1)
+        self.assertEqual(client["data_gets"], 1)
+        self.assertEqual(client["useful_bytes"], 10_320)
+
+    def test_first_data_waits_for_a_workload_range(self):
+        self.TRACE = json.loads(json.dumps(self.TRACE))
+        self.TRACE["origin_requests"]["first_run"] = [{"op": "get_meta", "bytes": 3000}]
+        result = self.run_trace(installed_clients=1)
+        self.assertIsNone(result["clients"]["first_data_s"]["p50"])
+        self.assertEqual(result["clients"]["successful"], 1)
+
+    def test_terminal_preamble_failure_never_offers_workload(self):
+        self.TRACE = {
+            "origin_requests": {
+                "mount_preamble": [{"op": "get_meta", "bytes": 100}],
+                "first_run": self.TRACE["origin_requests"]["first_run"],
+            },
+        }
+        result = self.run_trace(installed_clients=17, release_window_s=0.0,
+                                backend_latency_s=20.0, horizon_s=11.0)
+        self.assertEqual(result["layers"]["client"]["data_gets"], 0)
+        self.assertEqual(result["clients"]["terminal_failed"], 9)
+        self.assertEqual(result["clients"]["pending_at_horizon"], 8)
 
     def test_an_unknown_trace_operation_is_refused(self):
         self.TRACE = json.loads(json.dumps(self.TRACE))
