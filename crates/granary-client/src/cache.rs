@@ -44,14 +44,14 @@
 //! `Cache::close` also attempts compaction when the invocation ends.
 //! The automatic path throttles retries after a failed attempt.
 //!
-//! **This cache assumes the cache directory lives in the
-//! operator's own trust domain.** Opening refuses a root that is owned
-//! by another user (root excepted) or writable by group or others, so
-//! no other unprivileged user can stage the races below; a root this
-//! call creates is `0700`, and the `lock` and `guard` files are `0600`.
-//! Two residuals remain DEFERRED rather than closed: a structural-path
-//! TOCTOU, and the flock-vs-unlink race. Both need write access to the
-//! root, which the check above confines to the trust domain.
+//! **Use this cache in the operator's own trust domain.** Opening checks
+//! the resolved root's owner and Unix write mode bits. A root this call
+//! creates requests mode `0700`, and opened `lock` and `guard` files use
+//! mode `0600`. The operator must also protect the ancestors and the cache
+//! subtree, including access granted by filesystem ACLs. A symlinked root
+//! requires trusted paths to both the link and its target.
+//! The structural-path TOCTOU and flock-vs-unlink race remain deferred.
+//! The root mode check reinforces the trust requirement for these paths.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
@@ -2019,9 +2019,9 @@ impl Cache {
     ) -> Result<Self, CacheError> {
         validate_origin_grammar(origin)?;
 
-        // Owner-only when this call creates it: cached volume content is
-        // as private as the mount it backs, which other users cannot read
-        // without `allow_other`. An EXISTING directory keeps its mode.
+        // Request owner-only mode bits when creating the cache directory.
+        // Existing directories keep their modes. The operator controls
+        // filesystem ACLs and the trust of the full path.
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)

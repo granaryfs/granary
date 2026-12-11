@@ -53,16 +53,11 @@ pub(super) fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> Ca
     move |source| CacheError::Io { context, source }
 }
 
-/// Refuse a cache root that another user could write through.
+/// Check the resolved cache root's owner and Unix write mode bits.
 ///
-/// The sweep, object unlinks and index opens below the root go by PATH, so
-/// a user who can write the root could swap a structural directory for a
-/// symlink between a check and its use, and this process (often root, for a
-/// mount) would then unlink or write files elsewhere. The module docs state
-/// the cache root lives in the operator's own trust domain; this turns that
-/// assumption into a refusal. The root must be owned by this process's
-/// effective user or by root, and grant no group or other write. `meta` is
-/// read THROUGH a symlinked root, which stays the caller's explicit choice.
+/// The owner must be the effective user or root, and the group and other
+/// write bits must be clear. `meta` follows a symlinked root. The caller is
+/// responsible for protecting the ancestors and subtree, including ACLs.
 pub(super) fn check_cache_root(meta: &fs::Metadata) -> Result<(), CacheError> {
     let euid = nix::unistd::geteuid().as_raw();
     if meta.uid() != euid && meta.uid() != 0 {
