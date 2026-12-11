@@ -10,11 +10,13 @@
 //!
 //! The order is the lifecycle contract:
 //!
-//! 1. `nix --version` must print exactly [`QUALIFIED_NIX_VERSION`].
-//! 2. For each root, `nix-store --add-root <link> --realise <path>` with
-//!    substitution and local builds disabled, so an object that is not
-//!    already valid fails instead of being fetched or built. The root is
-//!    then confirmed with `nix-store --query --roots`. The indirect root
+//! 1. Require at least one realized root and check that `nix --version`
+//!    prints exactly [`QUALIFIED_NIX_VERSION`].
+//! 2. Use an exclusive root directory for each invocation. For each
+//!    requested store object, run `nix-store --add-root <link> --realise
+//!    <path>` with substitution disabled. An object that is absent from
+//!    the store fails. Confirm the root with `nix-store --query --roots`.
+//!    The indirect root
 //!    keeps the whole closure alive: Nix's collector keeps the closure of
 //!    every root.
 //! 3. `nix path-info --json --json-format 2 --recursive <roots>`, parsed and
@@ -31,10 +33,12 @@
 //!    reported in [`Report::leaked_roots`], never dropped silently.
 
 use core::fmt;
-use std::ffi::OsString;
-use std::io::{self, Read as _, Write as _};
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use granary_core::hash::GrainId;
 
@@ -90,8 +94,9 @@ pub trait NixHost {
     fn remove_root(&mut self, link: &Path) -> io::Result<()>;
 }
 
-/// What a landed publication returns: the descriptor it published, bound to
-/// the signed volume, sequence and root.
+/// The publisher's report of the descriptor, volume, sequence and root.
+/// Preflight checks the descriptor ID. The publishing integration supplies
+/// and verifies the binding to the signed root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicationReceipt {
     /// [`ClosurePlan::descriptor_id`] of the published plan.
@@ -128,6 +133,8 @@ pub enum PreflightError {
         /// Exit status or start error, then the start of stderr.
         detail: String,
     },
+    /// Derivations cannot be passed as roots to the pinning command.
+    DerivationRoot(StoreBasename),
     /// The client is not the qualified one.
     UnsupportedClient {
         /// The version line it printed, cut to [`STDERR_KEEP`] bytes.
@@ -179,6 +186,7 @@ impl fmt::Display for PreflightError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Command { step, detail } => write!(f, "{step}: {detail}"),
+            Self::DerivationRoot(root) => write!(f, "{root}: expected a realized store object"),
             Self::UnsupportedClient { found } => {
                 write!(
                     f,
@@ -217,10 +225,10 @@ impl fmt::Display for PreflightError {
 
 impl core::error::Error for PreflightError {}
 
-/// A GC root that could not be removed.
+/// A GC root link or invocation directory that could not be removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeakedRoot {
-    /// The link.
+    /// Path to the root link or invocation directory.
     pub link: PathBuf,
     /// Why removal failed.
     pub why: String,
@@ -232,7 +240,7 @@ pub struct LeakedRoot {
 pub struct Report<T> {
     /// What the preflight produced, or why it stopped.
     pub outcome: Result<T, PreflightError>,
-    /// Roots acquired but not removed.
+    /// Root links or their invocation directory that cleanup could not remove.
     pub leaked_roots: Vec<LeakedRoot>,
 }
 
@@ -248,6 +256,9 @@ pub struct Published {
 }
 
 /// Steps 1–3 and 6: hold the roots, enumerate and plan, release.
+///
+/// `roots_dir` is an existing, caller-controlled parent directory. Each run
+/// creates and cleans up its own child.
 #[must_use]
 pub fn dry_run(
     host: &mut impl NixHost,
@@ -258,7 +269,7 @@ pub fn dry_run(
 }
 
 /// Steps 1–6: hold the roots, plan, restage under `stage_root`, check,
-/// publish once, release.
+/// publish once, release. The root directory follows the [`dry_run`] contract.
 #[must_use]
 pub fn stage_and_publish(
     host: &mut impl NixHost,
@@ -362,18 +373,45 @@ fn with_roots<H: NixHost, T>(
     roots: &[StoreBasename],
     body: impl FnOnce(&mut H) -> Result<T, PreflightError>,
 ) -> Report<T> {
-    let mut held: Vec<PathBuf> = Vec::new();
-    let outcome = check_client(host)
-        .and_then(|()| {
-            for root in roots {
-                let link = roots_dir.join(root.as_str());
-                if !held.contains(&link) {
-                    acquire(host, &link, root, &mut held)?;
-                }
-            }
-            Ok(())
+    let prepared = (|| {
+        if roots.is_empty() {
+            return Err(PreflightError::Plan(PlanError {
+                problems: vec![plan::Problem::NoRoots],
+                total: 1,
+            }));
+        }
+        if let Some(root) = roots
+            .iter()
+            .find(|root| Path::new(root.as_str()).extension() == Some(OsStr::new("drv")))
+        {
+            return Err(PreflightError::DerivationRoot(root.clone()));
+        }
+        check_client(host)?;
+        root_scope(roots_dir).map_err(|error| PreflightError::Command {
+            step: "create GC root directory",
+            detail: error.to_string(),
         })
-        .and_then(|()| body(host));
+    })();
+    let scope = match prepared {
+        Ok(scope) => scope,
+        Err(error) => {
+            return Report {
+                outcome: Err(error),
+                leaked_roots: Vec::new(),
+            };
+        }
+    };
+
+    let mut held: Vec<PathBuf> = Vec::new();
+    let outcome = (|| {
+        for root in roots {
+            let link = scope.join(root.as_str());
+            if !held.contains(&link) {
+                acquire(host, &link, root, &mut held)?;
+            }
+        }
+        body(host)
+    })();
     let mut leaked_roots = Vec::new();
     for link in held {
         if let Err(e) = host.remove_root(&link) {
@@ -383,9 +421,35 @@ fn with_roots<H: NixHost, T>(
             });
         }
     }
+    if leaked_roots.is_empty()
+        && let Err(error) = std::fs::remove_dir(&scope)
+    {
+        leaked_roots.push(LeakedRoot {
+            link: scope,
+            why: error.to_string(),
+        });
+    }
     Report {
         outcome,
         leaked_roots,
+    }
+}
+
+fn root_scope(parent: &Path) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Nix stores the absolute GC root path. Keep the same spelling for its
+    // query output and our cleanup.
+    let parent = parent.canonicalize()?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    loop {
+        let ordinal = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scope = parent.join(format!("preflight-{ordinal}"));
+        match builder.create(&scope) {
+            Ok(()) => return Ok(scope),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -576,24 +640,18 @@ impl NixHost for ProcessHost {
             }
         };
         let copied = match (dump.stdout.take(), restore.stdin.take()) {
-            (Some(mut from), Some(mut to)) => {
-                let mut total = 0u64;
-                let mut buf = vec![0u8; 1 << 16];
-                loop {
-                    let n = from.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    to.write_all(buf.get(..n).unwrap_or_default())?;
-                    total = total.saturating_add(n as u64);
-                }
-                Ok(total)
-            }
+            (Some(mut from), Some(mut to)) => io::copy(&mut from, &mut to),
             _ => Err(io::Error::other("pipe not available")),
         };
-        let dumped = dump.wait()?;
-        let restored = restore.wait()?;
+        if copied.is_err() {
+            let _ = dump.kill();
+            let _ = restore.kill();
+        }
+        let dumped = dump.wait();
+        let restored = restore.wait();
         let total = copied?;
+        let dumped = dumped?;
+        let restored = restored?;
         if !dumped.success() {
             return Err(io::Error::other(format!("nix-store --dump: {dumped}")));
         }

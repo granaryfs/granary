@@ -60,11 +60,12 @@ impl NarHash {
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let b64 = text.strip_prefix("sha256-")?;
-        let (body, pad) = b64.split_at_checked(43)?;
+        let (body, tail) = b64.as_bytes().split_at_checked(42)?;
+        // A 32-byte input leaves two unused low bits in its last sextet.
         let ok = body
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
-            && pad == "=";
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/'))
+            && matches!(tail, [last, b'='] if b"AEIMQUYcgkosw048".contains(last));
         ok.then(|| Self(text.to_owned()))
     }
 

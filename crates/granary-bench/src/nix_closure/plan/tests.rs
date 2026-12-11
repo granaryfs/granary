@@ -22,7 +22,7 @@ fn info(name: &StoreBasename, hash_byte: char, size: u64, refs: &[&StoreBasename
     references.sort();
     Entry::Valid(ObjectInfo {
         name: name.clone(),
-        nar_hash: NarHash::parse(&format!("sha256-{}=", hash_byte.to_string().repeat(43)))
+        nar_hash: NarHash::parse(&format!("sha256-{}A=", hash_byte.to_string().repeat(42)))
             .expect("hash"),
         nar_size: size,
         references,
@@ -99,11 +99,14 @@ fn conflicting_duplicates_are_refused() {
         [Problem::Conflict(a.clone())]
     );
 
-    let valid_and_null = vec![info(&a, 'A', 1, &[]), Entry::Invalid(a.clone())];
+    let mut valid_and_null = vec![info(&a, 'A', 1, &[]), Entry::Invalid(a.clone())];
+    let expected = [Problem::Conflict(a.clone())];
     assert_eq!(
-        problems(std::slice::from_ref(&a), valid_and_null),
-        [Problem::Conflict(a)]
+        problems(std::slice::from_ref(&a), valid_and_null.clone()),
+        expected
     );
+    valid_and_null.reverse();
+    assert_eq!(problems(&[a], valid_and_null), expected);
 }
 
 #[test]

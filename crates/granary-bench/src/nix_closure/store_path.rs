@@ -73,6 +73,11 @@ impl StoreBasename {
         if name.is_empty() {
             return Err(StorePathError::Shape("empty name part"));
         }
+        if matches!(name.split(|b| *b == b'-').next(), Some(b"." | b"..")) {
+            return Err(StorePathError::Shape(
+                "name starts with a dot path component",
+            ));
+        }
         if name.len() > NAME_PART_MAX {
             return Err(StorePathError::Shape("name part longer than 211 bytes"));
         }

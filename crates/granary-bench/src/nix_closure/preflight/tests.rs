@@ -262,6 +262,63 @@ fn dry_run_holds_roots_before_enumerating_and_releases_them() {
 }
 
 #[test]
+fn separate_preflights_use_separate_root_links_under_the_same_parent() {
+    let dir = scratch("distinct-roots");
+    let roots = dir.join("roots");
+    let mut first = Scripted::new();
+    let mut second = Scripted::new();
+    for host in [&mut first, &mut second] {
+        let report = dry_run(host, &roots, &[n(HELLO)]);
+        assert!(report.outcome.is_ok());
+        assert!(report.leaked_roots.is_empty());
+    }
+    let added = |host: &Scripted| {
+        host.log
+            .iter()
+            .find_map(|line| line.strip_prefix("add-root "))
+            .map(PathBuf::from)
+            .expect("an added root")
+    };
+    assert_ne!(added(&first), added(&second));
+    let parent = roots.canonicalize().expect("canonical parent");
+    for host in [&first, &second] {
+        let link = added(host);
+        assert_eq!(link.parent().and_then(Path::parent), Some(parent.as_path()));
+    }
+    assert_eq!(fs::read_dir(&roots).expect("read parent").count(), 0);
+    fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
+fn an_empty_root_request_is_refused_before_running_nix() {
+    let dir = scratch("empty-roots");
+    let mut host = Scripted::new();
+    let report = dry_run(&mut host, &dir.join("roots"), &[]);
+    assert_eq!(
+        report.outcome.expect_err("refused"),
+        PreflightError::Plan(PlanError {
+            problems: vec![plan::Problem::NoRoots],
+            total: 1,
+        })
+    );
+    assert!(host.steps().is_empty());
+    assert!(report.leaked_roots.is_empty());
+    fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
+fn a_derivation_root_is_refused_before_running_nix() {
+    let dir = scratch("derivation");
+    let mut host = Scripted::new();
+    let derivation = n("cndmmlpr0267zpnciq9m084bw62ynpsx-hello-2.12.3.drv");
+    let report = dry_run(&mut host, &dir.join("roots"), &[n(HELLO), derivation]);
+    assert!(report.outcome.is_err());
+    assert!(host.steps().is_empty());
+    assert!(report.leaked_roots.is_empty());
+    fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
 fn every_root_is_held_before_path_info_runs() {
     let dir = scratch("multi");
     let mut host = Scripted::new();
@@ -538,13 +595,19 @@ fn a_root_that_cannot_be_removed_is_reported_not_dropped() {
     host.fail_remove = true;
     let report = dry_run(&mut host, &dir.join("roots"), &[n(HELLO)]);
     assert!(report.outcome.is_ok());
+    let [root] = report.leaked_roots.as_slice() else {
+        panic!("expected one leaked root");
+    };
     assert_eq!(
-        report.leaked_roots,
-        [LeakedRoot {
-            link: dir.join("roots").join(HELLO),
-            why: "read-only roots directory".to_owned(),
-        }]
+        root.link.file_name().and_then(|name| name.to_str()),
+        Some(HELLO)
     );
+    let parent = dir.join("roots").canonicalize().expect("canonical parent");
+    assert_eq!(
+        root.link.parent().and_then(Path::parent),
+        Some(parent.as_path())
+    );
+    assert_eq!(root.why, "read-only roots directory");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -577,6 +640,45 @@ fn process_host_treats_an_absent_root_link_as_released() {
     );
     assert!(dir.join("roots/plain").exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn process_host_reaps_both_children_on_a_broken_restore_pipe() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = scratch("restore-pipe");
+    let fake = dir.join("nix-store");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+dir=${0%/*}
+case "$1" in
+  --dump)
+    printf '%s\n' "$$" > "$dir/dump.pid"
+    exec head -c 4194304 /dev/zero
+    ;;
+  --restore)
+    printf '%s\n' "$$" > "$dir/restore.pid"
+    exit 1
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .expect("write");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    let mut host = ProcessHost::new(PathBuf::from("/nonexistent/nix"), fake);
+    assert!(host.restage(&n(HELLO), &dir.join("stage/object")).is_err());
+    for child in ["dump", "restore"] {
+        let pid = fs::read_to_string(dir.join(format!("{child}.pid"))).expect("child started");
+        let found = Command::new("ps")
+            .args(["-o", "pid=", "-p", pid.trim()])
+            .output()
+            .expect("inspect child");
+        assert!(found.stdout.is_empty(), "{child} still has a process entry");
+    }
+    fs::remove_dir_all(&dir).expect("cleanup");
 }
 
 #[test]

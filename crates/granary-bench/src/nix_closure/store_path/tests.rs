@@ -73,6 +73,15 @@ fn shape_rules_refuse_without_rewriting() {
 }
 
 #[test]
+fn dot_components_follow_nix_name_rules() {
+    for name in [".", "..", ".-pkg", "..-pkg"] {
+        let basename = format!("dcg4mi1h810kl0q5skk995b8nb2idg1g-{name}");
+        assert!(StoreBasename::parse(&basename).is_err(), "{basename}");
+    }
+    assert!(StoreBasename::parse("dcg4mi1h810kl0q5skk995b8nb2idg1g-.hidden").is_ok());
+}
+
+#[test]
 fn name_part_limit_is_inclusive() {
     let ok = format!(
         "dcg4mi1h810kl0q5skk995b8nb2idg1g-{}",

@@ -53,6 +53,13 @@ fn observed_hello_closure_parses() {
 }
 
 #[test]
+fn sha256_sri_requires_canonical_base64_tail_bits() {
+    let body = "A".repeat(42);
+    assert!(NarHash::parse(&format!("sha256-{body}A=")).is_some());
+    assert!(NarHash::parse(&format!("sha256-{body}B=")).is_none());
+}
+
+#[test]
 fn format_1_output_is_refused() {
     let err = parse(HELLO_V1.as_bytes()).expect_err("format 1 is not the pinned schema");
     assert!(

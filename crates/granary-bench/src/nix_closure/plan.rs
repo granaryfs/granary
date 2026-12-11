@@ -101,6 +101,13 @@ impl fmt::Display for PlanError {
 
 impl core::error::Error for PlanError {}
 
+fn record_order(entry: &Entry) -> Option<(&str, u64, &[StoreBasename])> {
+    match entry {
+        Entry::Invalid(_) => None,
+        Entry::Valid(info) => Some((info.nar_hash.as_str(), info.nar_size, &info.references)),
+    }
+}
+
 /// Build a plan for `roots` from the entries of one or more answers.
 ///
 /// Roots keep their requested order; a root requested twice is recorded
@@ -123,13 +130,18 @@ pub fn plan(roots: &[StoreBasename], entries: Vec<Entry>) -> Result<ClosurePlan,
 
     let mut records: BTreeMap<StoreBasename, Entry> = BTreeMap::new();
     for entry in entries {
-        match records.get(entry.name()) {
+        match records.get_mut(entry.name()) {
             None => {
                 records.insert(entry.name().clone(), entry);
             }
             Some(seen) if *seen == entry => {}
-            Some(_) => {
+            Some(seen) => {
                 problems.insert(Problem::Conflict(entry.name().clone()));
+                // The conflict already refuses the plan. Pick a stable record
+                // for the remaining diagnostics, preferring available metadata.
+                if record_order(&entry) > record_order(seen) {
+                    *seen = entry;
+                }
             }
         }
     }

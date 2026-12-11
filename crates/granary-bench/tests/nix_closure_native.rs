@@ -88,13 +88,23 @@ fn native_preflight_restages_and_checks_a_real_closure() {
         .args(["--query", "--roots", &root.store_path()])
         .output()
         .expect("query roots");
+    assert!(
+        roots.status.success(),
+        "query roots failed: {}",
+        String::from_utf8_lossy(&roots.stderr)
+    );
     let listed = String::from_utf8_lossy(&roots.stdout);
-    let link = roots_dir.join(root.as_str());
+    let parent = roots_dir.canonicalize().expect("canonical roots parent");
     assert!(
         !listed
             .lines()
-            .any(|l| l.starts_with(&*link.to_string_lossy())),
-        "the preflight's root must be gone: {listed}"
+            .filter_map(|line| line.split_once(" -> "))
+            .any(|(link, _)| Path::new(link).starts_with(&parent)),
+        "the preflight's roots must be gone: {listed}"
+    );
+    assert_eq!(
+        fs::read_dir(&roots_dir).expect("roots directory").count(),
+        0
     );
 
     let staged = staging::check(&stage, &plan).expect("staged tree");
