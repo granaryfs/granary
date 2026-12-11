@@ -102,6 +102,38 @@ def main(gran, endpoint, pin, journey, root_key=""):
             send(b"\r")
             if journey == "revision-wrong-key":
                 expect(b"Could not open revision 1", b"Esc Back", absent=(b"Root folder",))
+            elif journey in ("revision-root-only", "revision-folders"):
+                trust = (b"Revision 1, opened", b"Root signature checked",
+                         b"History: not checked", b"Structure checked. File contents unread.")
+                expect(*trust, b"Root folder", b"folder/", absent=(b"payload.txt",))
+                if journey == "revision-folders":
+                    send(b"\x1b[B" * 24)
+                    expect(*trust, b"Root folder", b"> zz\\x1Bfolder/", absent=(b"empty.txt",))
+                    resize(fd, 100, 12)
+                    expect(b"Root folder", b"> zz\\x1Bfolder/", absent=(b"z15",))
+                    send(b"\r")
+                    expect(*trust, b"Folder  zz\\x1Bfolder/", b"> alias -> inner", b"inner/",
+                           absent=(b"Root folder", b"payload.txt", b"Enter Open"))
+                    send(b"\r\x1b[B")
+                    expect(b"Folder  zz\\x1Bfolder/", b"> inner/", b"Enter Open",
+                           absent=(b"payload.txt",))
+                    send(b"\r")
+                    expect(*trust, b"Folder  inner/", b"> empty/", b"payload.txt  5 B")
+                    send(b"\x1b[B\r")
+                    expect(b"Folder  inner/", b"> payload.txt  5 B", absent=(b"hello", b"Enter Open"))
+                    send(b"\x1b[A\r")
+                    expect(*trust, b"Folder  empty/", b"Empty folder", absent=(b"payload.txt",))
+                    send(b"\x1b")
+                    expect(*trust, b"Folder  inner/", b"> empty/", b"payload.txt  5 B")
+                    send(b"\x1b")
+                    expect(*trust, b"Folder  zz\\x1Bfolder/", b"> inner/", absent=(b"payload.txt",))
+                    resize(fd, 34, 7)
+                    expect(b"Resize terminal", b"Esc Parent")
+                    send(b"\x1b")
+                    expect(b"Resize terminal", b"Esc Back", absent=(b"Esc Parent",))
+                    resize(fd, 100, 24)
+                    expect(*trust, b"Root folder", b"> zz\\x1Bfolder/", absent=(b"inner/",))
+                    assert b"zz\x1bfolder" not in buffer[0]
             else:
                 mode = (b"Root signature checked" if journey == "revision-signed"
                         else b"Integrity only. Signature not checked.")
@@ -109,17 +141,21 @@ def main(gran, endpoint, pin, journey, root_key=""):
                        b"History: not checked", b"Latest revision: not checked",
                        b"Earlier root agreement: not checked", b"Root folder", b"folder/",
                        b"empty.txt  0 B  executable", b"escape\\x1Bname", b"jump -> bad\\x1B[31m",
-                       b"Down Next page", absent=(b"z17",))
+                       b"Arrows Move/Page", absent=(b"z17",))
                 assert b"escape\x1bname" not in buffer[0]
                 assert b"jump -> bad\x1b[31m" not in buffer[0]
                 resize(fd, 34, 7)
                 expect(b"Resize terminal", b"Esc Back", absent=(b"Root folder",))
                 resize(fd, 100, 24)
                 expect(b"Revision 1, opened", mode, b"Root folder")
-                send(b"\x1b[B")
-                expect(b"z17", b"Up Previous page", absent=(b"empty.txt",))
+                send(b"\x1b[C")
+                expect(b"> z12", b"z17", absent=(b"empty.txt",))
+                send(b"\x1b[D")
+                expect(b"> empty.txt", absent=(b"z17",))
+                send(b"\x1b[B" * 16)
+                expect(b"> z12", b"z17", absent=(b"empty.txt",))
                 send(b"\x1b[A")
-                expect(b"empty.txt  0 B", absent=(b"z17",))
+                expect(b"> z11", b"empty.txt  0 B", absent=(b"z17",))
             send(b"\x1b")
             expect(b"Status  photos", b"Sequence 7")
         elif journey == "environment":

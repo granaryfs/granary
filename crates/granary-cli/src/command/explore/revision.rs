@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Open and list the root of one explicitly selected published revision.
+//! Browse the folders of one explicitly selected published revision.
 
 use std::io;
 use std::process::ExitCode;
@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use granary_client::{AmbientNetwork, BrowseError, HttpStore, Listing, ListingKind, ListingPage};
+use granary_core::manifest::Name;
 use granary_core::rootstore::is_reserved_seq;
 
 use super::{Appearance, Event, Frame, Key, Size, line, status::Target, tty, verify::escape_bytes};
@@ -155,53 +156,88 @@ impl Sequence {
     }
 }
 
-struct RootFolder {
+struct Folder {
     opened: Opened,
-    cursor: u64,
-    previous: Vec<u64>,
+    path: Vec<Name>,
+    selected: usize,
+    parent_selections: Vec<usize>,
 }
 
-impl RootFolder {
+impl Folder {
     fn new(opened: Opened) -> Self {
         Self {
             opened,
-            cursor: 0,
-            previous: Vec::new(),
+            path: Vec::new(),
+            selected: 0,
+            parent_selections: Vec::new(),
         }
     }
 
-    fn page(&self, size: Size) -> Result<ListingPage, BrowseError> {
-        let count = size
-            .rows
-            .saturating_sub(FIRST_ENTRY_ROW)
-            .clamp(1, PAGE_MAX_ROWS);
-        self.opened.revision.list(&[], self.cursor, count)
+    fn page(&self, size: Size) -> Result<(usize, ListingPage), BrowseError> {
+        let count = page_rows(size);
+        let row = self.selected % count;
+        let from = (self.selected - row) as u64 + 2;
+        let page = self.opened.revision.list(&self.path, from, count)?;
+        Ok((row, page))
     }
 
-    fn move_page(&mut self, key: &Key, size: Size) {
+    fn key(&mut self, key: &Key, size: Size) {
         match key {
-            Key::Up | Key::Left => {
-                if let Some(cursor) = self.previous.pop() {
-                    self.cursor = cursor;
+            Key::Up => self.selected = self.selected.saturating_sub(1),
+            Key::Down => {
+                if let Ok((row, page)) = self.page(size)
+                    && (row + 1 < page.entries.len() || page.next.is_some())
+                {
+                    self.selected += 1;
                 }
             }
-            Key::Down | Key::Right => {
-                if let Ok(page) = self.page(size)
-                    && let Some(next) = page.next
+            Key::Left => {
+                let count = page_rows(size);
+                let start = self.selected - self.selected % count;
+                self.selected = start.saturating_sub(count);
+            }
+            Key::Right => {
+                if let Ok((row, page)) = self.page(size)
+                    && page.next.is_some()
                 {
-                    self.previous.push(self.cursor);
-                    self.cursor = next;
+                    self.selected += page.entries.len() - row;
+                }
+            }
+            Key::Enter => {
+                if let Ok((row, page)) = self.page(size)
+                    && let Some(entry) = page.entries.into_iter().nth(row)
+                    && matches!(entry.kind, ListingKind::Dir)
+                    && let Ok(name) = Name::new(entry.name)
+                {
+                    self.path.push(name);
+                    self.parent_selections.push(self.selected);
+                    self.selected = 0;
                 }
             }
             _ => {}
         }
     }
+
+    fn parent(&mut self) -> bool {
+        let Some(selected) = self.parent_selections.pop() else {
+            return false;
+        };
+        self.path.pop();
+        self.selected = selected;
+        true
+    }
+}
+
+fn page_rows(size: Size) -> usize {
+    size.rows
+        .saturating_sub(FIRST_ENTRY_ROW)
+        .clamp(1, PAGE_MAX_ROWS)
 }
 
 enum View {
     Choose(Sequence),
     Opening(u64),
-    Root(RootFolder),
+    Folder(Folder),
     Failed { seq: u64, error: String },
 }
 
@@ -225,9 +261,16 @@ impl View {
                     }
                 }
             }
-            Self::Root(folder) => folder.move_page(&key, size),
+            Self::Folder(folder) => folder.key(&key, size),
             Self::Opening(_) | Self::Failed { .. } => {}
         }
+    }
+
+    fn parent(&mut self) -> bool {
+        if let Self::Folder(folder) = self {
+            return folder.parent();
+        }
+        false
     }
 
     fn poll(&mut self, opener: &mut Opener) -> bool {
@@ -238,7 +281,7 @@ impl View {
             return false;
         };
         *self = match result {
-            Ok(revision) => Self::Root(RootFolder::new(revision)),
+            Ok(revision) => Self::Folder(Folder::new(revision)),
             Err(error) => Self::Failed { seq: *seq, error },
         };
         true
@@ -247,10 +290,16 @@ impl View {
     fn frame(&self, size: Size, target: &Target) -> Frame {
         let mut frame = Frame::default();
         let width = size.cols.saturating_sub(1);
+        let in_subfolder = matches!(self, Self::Folder(folder) if !folder.path.is_empty());
+        let back = if in_subfolder {
+            "Esc Parent"
+        } else {
+            "Esc Back"
+        };
         if !fits(size) {
             line(&mut frame, 1, width, "Resize terminal", false);
             if size.rows >= 2 {
-                line(&mut frame, 2, width, "Esc Back", false);
+                line(&mut frame, 2, width, back, false);
             }
             return frame;
         }
@@ -305,7 +354,10 @@ impl View {
                 );
                 "Esc Back"
             }
-            Self::Root(folder) => render_root(folder, &mut frame, size, width),
+            Self::Folder(folder) => {
+                render_folder(folder, &mut frame, size, width, back);
+                return frame;
+            }
             Self::Failed { seq, error } => {
                 line(
                     &mut frame,
@@ -323,7 +375,7 @@ impl View {
     }
 }
 
-fn render_root(folder: &RootFolder, frame: &mut Frame, size: Size, width: usize) -> &'static str {
+fn render_folder(folder: &Folder, frame: &mut Frame, size: Size, width: usize, back: &str) {
     let info = folder.opened.revision.info();
     let title = format!("Revision {}, opened", info.seq);
     let mode = if info.signature_checked {
@@ -331,6 +383,10 @@ fn render_root(folder: &RootFolder, frame: &mut Frame, size: Size, width: usize)
     } else {
         "Integrity only. Signature not checked."
     };
+    let location = folder.path.last().map_or_else(
+        || "Root folder".to_owned(),
+        |name| format!("Folder  {}/", escape_bytes(name.as_bytes().iter().copied())),
+    );
     for (index, text) in [
         &title,
         mode,
@@ -338,39 +394,46 @@ fn render_root(folder: &RootFolder, frame: &mut Frame, size: Size, width: usize)
         "History: not checked",
         "Latest revision: not checked",
         "Earlier root agreement: not checked",
-        "Root folder",
+        &location,
     ]
     .into_iter()
     .enumerate()
     {
         line(frame, index + 1, width, text, false);
     }
+    let mut footer = String::new();
     match folder.page(size) {
-        Ok(page) => {
+        Ok((selected_row, page)) => {
             if page.entries.is_empty() {
                 line(frame, FIRST_ENTRY_ROW, width, "Empty folder", false);
             }
             for (index, entry) in page.entries.iter().enumerate() {
+                let marker = if index == selected_row { "> " } else { "  " };
                 line(
                     frame,
                     FIRST_ENTRY_ROW + index,
                     width,
-                    &entry_text(entry),
+                    &format!("{marker}{}", entry_text(entry)),
                     false,
                 );
             }
-            match (folder.previous.is_empty(), page.next.is_some()) {
-                (true, false) => "Esc Back",
-                (true, true) => "Down Next page  Esc Back",
-                (false, false) => "Up Previous page  Esc Back",
-                (false, true) => "Up Previous  Down Next  Esc Back",
+            if page.entries.len() > 1 || folder.selected > 0 || page.next.is_some() {
+                footer.push_str("Arrows Move/Page  ");
+            }
+            if page
+                .entries
+                .get(selected_row)
+                .is_some_and(|entry| matches!(entry.kind, ListingKind::Dir))
+            {
+                footer.push_str("Enter Open  ");
             }
         }
         Err(error) => {
             render_error(frame, size, width, FIRST_ENTRY_ROW, &error.to_string());
-            "Esc Back"
         }
     }
+    footer.push_str(back);
+    line(frame, size.rows, width, &footer, false);
 }
 
 fn render_error(frame: &mut Frame, size: Size, width: usize, first: usize, error: &str) {
@@ -425,8 +488,10 @@ pub(super) fn drive(
                 size = session.size()?;
             }
             Event::Key(Key::Escape) => {
-                opener.result = None;
-                return Ok(None);
+                if !view.parent() {
+                    opener.result = None;
+                    return Ok(None);
+                }
             }
             Event::Eof => return Ok(Some(ExitCode::SUCCESS)),
             Event::Exit(code) => return Ok(Some(ExitCode::from(code))),
