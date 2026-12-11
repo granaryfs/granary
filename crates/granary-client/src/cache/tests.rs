@@ -51,7 +51,10 @@ impl ScratchDir {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .unwrap_or_else(|e| panic!("{e}"));
         Self(dir)
     }
 }
@@ -481,7 +484,10 @@ fn open_refuses_a_symlinked_structural_dir() {
     let scratch = ScratchDir::new();
     let cache_root = scratch.0.join("cache");
     let elsewhere = scratch.0.join("elsewhere");
-    fs::create_dir_all(&cache_root).unwrap_or_else(|e| panic!("{e}"));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&cache_root)
+        .unwrap_or_else(|e| panic!("{e}"));
     fs::create_dir_all(&elsewhere).unwrap_or_else(|e| panic!("{e}"));
     // `cache/index -> ../elsewhere` — a symlink to a real dir, exactly
     // what `create_dir_all` would follow and return `Ok` for.

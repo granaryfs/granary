@@ -795,7 +795,6 @@ fn seed_minimal_tree_at_seq1(seam: &FakeSeam) {
 fn scratch_cache(name: &str) -> Cache {
     let cache_dir = std::env::temp_dir().join(format!("granary-resolve-test-{name}"));
     let _ = std::fs::remove_dir_all(&cache_dir);
-    std::fs::create_dir_all(&cache_dir).unwrap_or_else(|e| panic!("{e}"));
     let origin = CacheOrigin {
         endpoint_url: "https://example.invalid/".to_owned(),
         pin_set_digest: [0x33_u8; 32],
@@ -1889,7 +1888,6 @@ async fn a_cached_structure_node_wider_than_the_ceiling_is_refused() {
     let cache_dir = std::env::temp_dir()
         .join("granary-resolve-test-a-cached-structure-node-wider-than-the-ceiling");
     let _ = std::fs::remove_dir_all(&cache_dir);
-    std::fs::create_dir_all(&cache_dir).unwrap_or_else(|e| panic!("{e}"));
     let origin = CacheOrigin {
         endpoint_url: "https://example.invalid/".to_owned(),
         pin_set_digest: [0x22_u8; 32],
@@ -2702,7 +2700,6 @@ async fn a_cached_duplicate_within_its_max_still_fails_its_smaller_position() {
 
     let cache_dir = std::env::temp_dir().join("granary-resolve-test-cached-dup-smaller-position");
     let _ = std::fs::remove_dir_all(&cache_dir);
-    std::fs::create_dir_all(&cache_dir).unwrap_or_else(|e| panic!("{e}"));
     let origin = CacheOrigin {
         endpoint_url: "https://example.invalid/".to_owned(),
         pin_set_digest: [0x22_u8; 32],
@@ -3071,7 +3068,6 @@ fn a_cache_hit_never_erodes_the_budget() {
     let cache_dir =
         std::env::temp_dir().join("granary-resolve-test-a-cache-hit-never-erodes-the-budget");
     let _ = std::fs::remove_dir_all(&cache_dir);
-    std::fs::create_dir_all(&cache_dir).unwrap_or_else(|e| panic!("{e}"));
     let origin = CacheOrigin {
         endpoint_url: "https://example.invalid/".to_owned(),
         pin_set_digest: [0x22_u8; 32],
@@ -3377,7 +3373,6 @@ async fn duplicates_spanning_a_cold_gap_never_wedge_the_gate() {
     let cache_dir = std::env::temp_dir()
         .join("granary-resolve-test-duplicates-spanning-a-cold-gap-never-wedge-the-gate");
     let _ = std::fs::remove_dir_all(&cache_dir);
-    std::fs::create_dir_all(&cache_dir).unwrap_or_else(|e| panic!("{e}"));
     let origin = CacheOrigin {
         endpoint_url: "https://example.invalid/".to_owned(),
         pin_set_digest: [0x23_u8; 32],
@@ -3728,7 +3723,6 @@ async fn a_duplicate_span_past_the_budget_is_refused_upfront() {
     let cache_dir = std::env::temp_dir()
         .join("granary-resolve-test-a-duplicate-span-past-the-budget-is-refused-upfront");
     let _ = std::fs::remove_dir_all(&cache_dir);
-    std::fs::create_dir_all(&cache_dir).unwrap_or_else(|e| panic!("{e}"));
     let origin = CacheOrigin {
         endpoint_url: "https://example.invalid/".to_owned(),
         pin_set_digest: [0x24_u8; 32],
