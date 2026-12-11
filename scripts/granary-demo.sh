@@ -58,6 +58,7 @@ endpoint=https://127.0.0.1:8443
 
 : > "$work/server.log"
 GRANARY_STORE=memory: GRANARY_LISTEN=127.0.0.1:8443 RUST_LOG=info \
+    GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true \
     GRANARY_TLS_CERT="$work/cert.pem" GRANARY_TLS_KEY="$work/key.pem" \
     granary-server > "$work/server.log" 2>&1 &
 server_pid=$!

@@ -143,6 +143,9 @@ fn the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store() {
             .env(ENV_STORE_REGION, "us-east-1")
             .env(ENV_AWS_ACCESS_KEY_ID, "an-id")
             .env(ENV_AWS_SECRET_ACCESS_KEY, "a-secret")
+            // The `PUT meta` arm must reach the stalled store: without an
+            // authority the binary refuses every write unless opted in.
+            .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "true")
             // An ambient proxy the store must ignore, carrying a credential
             // the log must never show. The endpoint is plain HTTP, so this is
             // the variable reqwest would read; the exclusions and the CGI
@@ -409,6 +412,62 @@ fn a_role_outside_the_closed_vocabulary_refuses_to_start_before_serving() {
         "a startup refusal must create no snapshot file — the request \
          never reached write_server_snapshot, and nothing should have \
          written to this path at all"
+    );
+}
+
+/// **`GRANARY_ALLOW_UNAUTHENTICATED_WRITES` takes `true` or `false` and
+/// nothing else.** A misspelled value must not fall back to either
+/// meaning: silently read-only would break a trusted loopback publisher,
+/// and silently writable would open the store to every TLS peer.
+#[test]
+fn a_malformed_unauthenticated_writes_value_refuses_to_start_before_serving() {
+    let dir = scratch("shipped-unauthenticated-writes-bad-value");
+    let (chain, key) = mint_into(&dir);
+
+    let mut child = Reaped(Some(
+        Command::new(env!("CARGO_BIN_EXE_granary-server"))
+            .env(ENV_STORE, STORE_MEMORY)
+            .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "yes")
+            .env("GRANARY_LISTEN", "127.0.0.1:0")
+            .env("GRANARY_TLS_CERT", &chain)
+            .env("GRANARY_TLS_KEY", &key)
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
+    ));
+    let Some(stderr) = child.get().stderr.take() else {
+        panic!("the binary was spawned without a stderr pipe")
+    };
+
+    let log = Arc::new(Mutex::new(String::new()));
+    let drained = Arc::clone(&log);
+    let (at_eof, drained_fully) = mpsc::channel();
+    let _reader = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            let mut held = match drained.lock() {
+                Ok(held) => held,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            held.push_str(&line);
+            held.push('\n');
+        }
+        let _delivered = at_eof.send(());
+    });
+
+    let status = wait_within(child.take(), READY_BOUND, &log);
+    let _drained = drained_fully.recv_timeout(READY_BOUND);
+    assert_eq!(
+        status.code(),
+        Some(EXIT_STARTUP_FAILED),
+        "a malformed GRANARY_ALLOW_UNAUTHENTICATED_WRITES is a startup refusal, not {status:?}"
+    );
+    let stderr = captured(&log);
+    assert!(
+        stderr.contains("GRANARY_ALLOW_UNAUTHENTICATED_WRITES"),
+        "the refusal must name the variable: {stderr}"
     );
 }
 

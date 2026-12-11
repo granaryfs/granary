@@ -32,7 +32,16 @@ authority fenced. An observed fence takes precedence over deadline expiry and cl
 | `GRANARY_STORE_ENDPOINT` | with `s3:` | the endpoint URL; its scheme (`http://` or `https://`, any case) decides plaintext |
 | `GRANARY_STORE_REGION` | with `s3:` | the region |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | no | store credentials; absent, the store's own provider chain is used. No other `AWS_*` variable is read |
+| `GRANARY_ALLOW_UNAUTHENTICATED_WRITES` | no | without an authority, `true` admits storage writes (`PUT` of bins, meta, roots and hints) from every TLS peer, with no authentication; `false` or absent serves read-only and refuses every write. Any other value refuses startup, and so does setting it at all in authority mode |
 | `RUST_LOG` | no | log filter, defaulting to `info` when unset or empty. Malformed values refuse startup. Runtime logs are JSON lines on stderr |
+
+**Without an authority, nothing authenticates a writer.** The server asks for no
+client certificate, so with `GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true` anyone
+who can reach the listener can write any volume. The store is create-only, so a
+junk root written at a high sequence number stays the volume's head and can
+block publishing to it for good. Set the variable only on a loopback or
+otherwise trusted network, for `--publish-mode legacy-server` publishing; use
+the publication authority anywhere else.
 
 `GRANARY_WIRE_SNAPSHOT`, `GRANARY_WIRE_RUN_ID` and `GRANARY_WIRE_ROLE` are test
 harness instrumentation, all three or none outside authority mode; setting any

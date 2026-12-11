@@ -189,7 +189,8 @@ for name in \
   AWS_SECRET_ACCESS_KEY \
   GRANARY_LISTEN \
   GRANARY_TLS_CERT \
-  GRANARY_TLS_KEY
+  GRANARY_TLS_KEY \
+  GRANARY_ALLOW_UNAUTHENTICATED_WRITES
 do
   if [ -z "${!name-}" ]; then
     echo "fake granary-server missing required environment variable: $name" >&2
@@ -440,7 +441,8 @@ for server_env in \
   AWS_SECRET_ACCESS_KEY \
   GRANARY_LISTEN \
   GRANARY_TLS_CERT \
-  GRANARY_TLS_KEY
+  GRANARY_TLS_KEY \
+  GRANARY_ALLOW_UNAUTHENTICATED_WRITES
 do
   expect_dropped_server_env_refused "$server_env"
 done

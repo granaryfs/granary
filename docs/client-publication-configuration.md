@@ -6,7 +6,9 @@
 `gran publish` uses authority publication for served volumes on pinned server
 routes. The default `--publish-mode auto` runs the recovery coordinator. A
 server without authority endpoints requires explicit
-`--publish-mode legacy-server`. An unserved fallback identifies its route and
+`--publish-mode legacy-server`, and that server must set
+`GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true`, or it refuses every write.
+An unserved fallback identifies its route and
 exact checked status evidence on stderr and its success record.
 In `auto`, fallback requires both preflight and coordinator bootstrap to answer
 `404 unknown-volume` on a fresh publication before any POST. An observed
