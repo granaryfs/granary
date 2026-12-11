@@ -87,33 +87,65 @@ fn origin() -> CacheOrigin {
 }
 
 #[test]
-fn lock_and_guard_keep_default_creation_and_reopen_modes() {
+fn a_new_cache_root_is_owner_only_and_lock_and_guard_stay_private() {
     let scratch = ScratchDir::new();
-    let reference = scratch.0.join("default-mode");
-    fs::write(&reference, b"").unwrap();
-    let default_mode = fs::metadata(&reference).unwrap().permissions().mode() & 0o777;
     let root = scratch.0.join("cache");
     let cache = open(&root, 1_000_000);
+    assert_eq!(
+        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "a root this open creates"
+    );
     for name in ["lock", "guard"] {
         assert_eq!(
             fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777,
-            default_mode,
+            0o600,
             "{name} create"
         );
     }
     drop(cache);
     fs::write(root.join("guard"), b"").unwrap();
     for name in ["lock", "guard"] {
-        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o644)).unwrap();
     }
     let _cache = open(&root, 1_000_000);
     for name in ["lock", "guard"] {
         assert_eq!(
             fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777,
-            0o640,
+            0o600,
             "{name} reopen"
         );
     }
+}
+
+/// A root that group or others can write lets another user swap a
+/// structural directory for a symlink under the path-based sweep, so it
+/// refuses. An existing owner-only or read-only-shared root keeps its mode.
+#[test]
+fn a_cache_root_writable_by_group_or_others_refuses_to_open() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("cache");
+    fs::create_dir(&root).unwrap();
+    for mode in [0o770, 0o707, 0o777, 0o1777] {
+        fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+        let refusal = open_with(&root, 1_000_000, &origin());
+        assert!(
+            matches!(&refusal, Err(CacheError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied),
+            "mode {mode:o} must refuse, got {:?}",
+            refusal.map(|_| ())
+        );
+        assert!(
+            !root.join("lock").exists(),
+            "mode {mode:o} must refuse before creating anything"
+        );
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let _cache = open(&root, 1_000_000);
+    assert_eq!(
+        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "an existing root keeps its mode"
+    );
 }
 
 /// A duplicate descriptor of the cache's writer lock: a second

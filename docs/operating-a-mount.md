@@ -109,6 +109,12 @@ and what it costs.
 
 `--cache-dir` is required — the whole read path serves through it for the life of
 the session, and there is no default-directory convention.
+The cache directory must be owned by the user running the command (or by root)
+and must not be writable by group or others; any other directory refuses to open.
+A directory the command creates is `0700`, and its `lock` and `guard` files are
+`0600`. An existing directory keeps its mode, so a `0755` cache stays readable by
+other local users, which the mount's own owner-only default does not allow:
+`chmod 700` it to keep cached volume content private.
 `--foreground` is required too: backgrounding is **not implemented**. There is no
 pidfile and no log-redirection contract yet, so whatever supervises the mount is
 what holds it open. The systemd unit below and the CI lane both pass it.

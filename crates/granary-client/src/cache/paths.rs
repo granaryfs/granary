@@ -36,6 +36,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use granary_core::hash::{DIGEST_LEN, GrainId, HashAlgorithm};
@@ -50,6 +51,34 @@ pub(super) const ROOT_SEQ_WIDTH: usize = 20;
 pub(super) fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> CacheError {
     let context = context.into();
     move |source| CacheError::Io { context, source }
+}
+
+/// Refuse a cache root that another user could write through.
+///
+/// The sweep, object unlinks and index opens below the root go by PATH, so
+/// a user who can write the root could swap a structural directory for a
+/// symlink between a check and its use, and this process (often root, for a
+/// mount) would then unlink or write files elsewhere. The module docs state
+/// the cache root lives in the operator's own trust domain; this turns that
+/// assumption into a refusal. The root must be owned by this process's
+/// effective user or by root, and grant no group or other write. `meta` is
+/// read THROUGH a symlinked root, which stays the caller's explicit choice.
+pub(super) fn check_cache_root(meta: &fs::Metadata) -> Result<(), CacheError> {
+    let euid = nix::unistd::geteuid().as_raw();
+    if meta.uid() != euid && meta.uid() != 0 {
+        return Err(io_err("check cache root")(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the cache directory is owned by another user; use a directory you own",
+        )));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(io_err("check cache root")(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the cache directory is writable by group or others; remove those permissions \
+             (chmod go-w) or use a private directory",
+        )));
+    }
+    Ok(())
 }
 
 /// Create a structural cache subdirectory, refusing one that ALREADY
