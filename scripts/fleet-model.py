@@ -414,7 +414,9 @@ class Fleet:
             c["response_body_bytes"] += op.size
             c["useful_bytes"] += op.useful
             client.window = min(FETCH_WINDOW, client.window + 1)
-            if op.kind == "data":
+            # A meta read replayed from a trace is a want like any range;
+            # only the mount chain advances by the next mount op.
+            if client.mounted:
                 client.inflight -= 1
                 self.data_done(client, op)
                 self.pump(client)
@@ -431,7 +433,7 @@ class Fleet:
             return
         c["failed"] += 1
         client.errors += 1
-        if op.kind == "data":
+        if client.mounted:
             client.inflight -= 1
             client.outstanding -= 1
             self.pump(client)

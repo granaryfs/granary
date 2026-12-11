@@ -208,6 +208,8 @@ class TraceReplay(unittest.TestCase):
         self.assertEqual(client["meta_gets"], 3)
         self.assertEqual(client["data_gets"], 9)
         self.assertEqual(client["useful_bytes"], 3 * (20 + 320 + 3000 + 150 + 150 + 7000))
+        self.assertEqual(result["clients"]["completed"], 3)
+        self.assertEqual(result["clients"]["incomplete_at_horizon"], 0)
 
     def test_an_unknown_trace_operation_is_refused(self):
         self.TRACE = json.loads(json.dumps(self.TRACE))
