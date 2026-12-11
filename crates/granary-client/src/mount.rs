@@ -1010,6 +1010,169 @@ struct OpenResult {
     equivocation: Option<crate::EquivocationNotice>,
 }
 
+/// Store calls the mount preamble makes outside the fetcher, counted for the
+/// startup instrument. Head discovery (`max_seq`, `max_seq_above`,
+/// `read_hint`) and root reads (`get_root`) go straight to the store, so the
+/// fetcher's own counters never see them; counting them here keeps them apart
+/// from `origin_requests_total` rather than folded into it.
+#[derive(Debug, Default)]
+struct PreambleStoreCalls {
+    head: std::sync::atomic::AtomicU64,
+    root: std::sync::atomic::AtomicU64,
+}
+
+impl PreambleStoreCalls {
+    fn head(&self) -> u64 {
+        self.head.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn root(&self) -> u64 {
+        self.root.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The remote as the preamble sees it: every call is delegated unchanged, and
+/// head and root reads are counted on the way through. Content and metadata
+/// reads are left to the fetcher's own counters.
+struct PreambleStore<'a, R> {
+    inner: &'a R,
+    calls: &'a PreambleStoreCalls,
+}
+
+impl<R: RootStore> RootStore for PreambleStore<'_, R> {
+    fn put_root(
+        &self,
+        volume: &str,
+        seq: u64,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<(), granary_core::rootstore::RootStoreError>> + Send {
+        self.inner.put_root(volume, seq, bytes)
+    }
+
+    fn get_root(
+        &self,
+        volume: &str,
+        seq: u64,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, granary_core::rootstore::RootStoreError>> + Send
+    {
+        self.calls
+            .root
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.get_root(volume, seq)
+    }
+
+    fn read_hint(
+        &self,
+        volume: &str,
+        cached: Option<&granary_core::rootstore::HintToken>,
+    ) -> impl Future<
+        Output = Result<granary_core::rootstore::HintRead, granary_core::rootstore::RootStoreError>,
+    > + Send {
+        self.calls
+            .head
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.read_hint(volume, cached)
+    }
+
+    fn write_hint(
+        &self,
+        volume: &str,
+        seq: u64,
+    ) -> impl Future<Output = Result<(), granary_core::rootstore::RootStoreError>> + Send {
+        self.inner.write_hint(volume, seq)
+    }
+
+    fn max_seq(
+        &self,
+        volume: &str,
+    ) -> impl Future<Output = Result<Option<u64>, granary_core::rootstore::RootStoreError>> + Send
+    {
+        self.calls
+            .head
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.max_seq(volume)
+    }
+
+    fn max_seq_above(
+        &self,
+        volume: &str,
+        floor: u64,
+    ) -> impl Future<Output = Result<Option<u64>, granary_core::rootstore::RootStoreError>> + Send
+    {
+        self.calls
+            .head
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.max_seq_above(volume, floor)
+    }
+}
+
+impl<R: BinStore> BinStore for PreambleStore<'_, R> {
+    fn put_bin(
+        &self,
+        digest: &[u8; granary_core::hash::DIGEST_LEN],
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, granary_core::rootstore::RootStoreError>> + Send {
+        self.inner.put_bin(digest, bytes)
+    }
+
+    fn put_meta(
+        &self,
+        volume: &str,
+        id: &GrainId,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, granary_core::rootstore::RootStoreError>> + Send {
+        self.inner.put_meta(volume, id, bytes)
+    }
+
+    fn get_meta(
+        &self,
+        volume: &str,
+        id: &GrainId,
+    ) -> impl Future<Output = Result<Vec<u8>, granary_core::rootstore::RootStoreError>> + Send {
+        self.inner.get_meta(volume, id)
+    }
+
+    fn get_bin_range(
+        &self,
+        digest: &[u8; granary_core::hash::DIGEST_LEN],
+        offset: u64,
+        len: u32,
+    ) -> impl Future<Output = Result<Vec<u8>, granary_core::rootstore::RootStoreError>> + Send {
+        self.inner.get_bin_range(digest, offset, len)
+    }
+}
+
+/// Report what the mount preamble fetched, once, before
+/// [`FetchState::arm_read_phase`] zeroes the counters that hold it.
+///
+/// The teardown event covers only the read phase, so without this the
+/// preamble's request counts are counted and then discarded. `preamble_us`
+/// measures [`MountSession::open`] up to this boundary in whole microseconds.
+/// A missing clock reading or a submicrosecond interval appears as `0`.
+fn report_startup_instrument(
+    fetch_state: &FetchState,
+    calls: &PreambleStoreCalls,
+    preamble: Option<std::time::Duration>,
+) {
+    let c = fetch_state.counters();
+    crate::observe::OperatorDiagnostic::mount_startup_preamble_counters_before_the_read_phase(
+        preamble.map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
+        calls.head(),
+        calls.root(),
+        (fetch_state.inflight_high_water()) as u64,
+        (fetch_state.window()) as u64,
+        c.origin_requests,
+        c.origin_sheds,
+        c.origin_requests + c.origin_sheds,
+        c.wants_bin,
+        c.wants_meta,
+        c.wants_bin + c.wants_meta,
+        c.cache_hits,
+        c.cache_misses,
+    )
+    .emit();
+}
+
 /// The degraded-cache check through the floor raise —
 /// every fallible step that runs with the cache already open,
 /// pulled out of `open` for exactly one reason: it lets `open` close
@@ -1361,6 +1524,11 @@ impl<R: RootStore + BinStore> MountSession<R> {
     where
         R: MountMetrics,
     {
+        // The startup instrument's clock: the preamble runs from here to the
+        // read-phase boundary below.
+        let clock = crate::InstantClock::default();
+        let started = crate::MonotonicClock::start(&clock);
+
         // The trust gate. Exactly one of the three; zero
         // is an error naming all three.
         let given_count = [root_key.is_some(), manifest_root.is_some(), trust_server]
@@ -1422,8 +1590,12 @@ impl<R: RootStore + BinStore> MountSession<R> {
         // below, rather than each dropping it in place. `cache` is only
         // ever BORROWED by this call; ownership stays here so this
         // match — and only this match — decides its fate.
+        let preamble_calls = PreambleStoreCalls::default();
         let opened = open_with_cache(
-            &remote,
+            &PreambleStore {
+                inner: &remote,
+                calls: &preamble_calls,
+            },
             &volume,
             &trust,
             &verifier,
@@ -1497,6 +1669,11 @@ impl<R: RootStore + BinStore> MountSession<R> {
         // reported at teardown a statement about the CONTENT read path
         // rather than about the preamble's width.
         let mut fetch_state = fetch_state;
+        report_startup_instrument(
+            &fetch_state,
+            &preamble_calls,
+            started.and_then(|start| crate::MonotonicClock::elapsed(&clock, &start)),
+        );
         fetch_state.arm_read_phase();
 
         Ok(Self {

@@ -982,6 +982,38 @@ pub(super) static MOUNT_SESSION_SHUTDOWN_CLOSING_THE_CACHE_FAILED_THE_CRASH_META
     ),
     tracing::metadata::Kind::EVENT,
 );
+static MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_SITE: DefaultCallsite =
+    DefaultCallsite::new(&MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META);
+pub(super) static MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META: Metadata<'static> =
+    Metadata::new(
+        "client.mount.startup.preamble.counters.before.the.read.phase",
+        "granary_client::event",
+        Level::INFO,
+        Some(file!()),
+        Some(line!()),
+        Some(module_path!()),
+        FieldSet::new(
+            &[
+                "event",
+                "message",
+                "preamble_us",
+                "head_requests",
+                "root_requests",
+                "inflight_high_water",
+                "window",
+                "origin_requests",
+                "origin_sheds",
+                "origin_requests_total",
+                "wants_bin",
+                "wants_meta",
+                "wants_total",
+                "cache_hits",
+                "cache_misses",
+            ],
+            Identifier(&MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_SITE),
+        ),
+        tracing::metadata::Kind::EVENT,
+    );
 static MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_SITE: DefaultCallsite =
     DefaultCallsite::new(&MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META);
 pub(super) static MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META: Metadata<'static> =
@@ -1774,6 +1806,7 @@ pub(in crate::observe::boundary) static SITES: &[&Metadata<'static>] = &[
     &SEAM_ATTEMPT_FAILED_RETRYING_ONCE_META,
     &WRITABLE_SHUTDOWN_COORDINATION_FAILED_META,
     &MOUNT_SESSION_SHUTDOWN_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,
+    &MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META,
     &MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META,
     &MOUNT_SESSION_DROP_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,
     &CACHE_ANCHOR_FILE_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_META,
@@ -1830,6 +1863,7 @@ pub(in crate::observe::boundary) fn numeric(name: &str) -> bool {
             | "dropped"
             | "dropped_bytes"
             | "dropped_records"
+            | "head_requests"
             | "hints"
             | "inflight_high_water"
             | "len"
@@ -1839,7 +1873,9 @@ pub(in crate::observe::boundary) fn numeric(name: &str) -> bool {
             | "origin_sheds"
             | "pool_len"
             | "pool_used"
+            | "preamble_us"
             | "quota"
+            | "root_requests"
             | "round"
             | "seq"
             | "skipped"
@@ -2346,6 +2382,11 @@ pub(in crate::observe::boundary) fn domain(
             }
             "root" => text == "<cache-root>",
             "error" => FailureClass::parse(text).is_some(),
+            _ => false,
+        },
+        "client.mount.startup.preamble.counters.before.the.read.phase" => match name {
+            "event" => text == meta.name(),
+            "message" => text == "mount startup: preamble counters before the read phase",
             _ => false,
         },
         "client.mount.teardown.read.path.counters.for.the.read.phase" => match name {

@@ -547,6 +547,15 @@ its
 manifest declaration is still counted as a hit, even though delivery is refused.
 Deferred wants and single-flight duplicates do not count again. Changing from
 startup to reads resets the separate read-path instrument, never these counters.
+Just before that reset, each successful mount session open emits
+`client.mount.startup.preamble.counters.before.the.read.phase` at INFO level.
+This includes the base session opened for a writable mount.
+`preamble_us` measures the session open to that boundary, before snapshot
+construction and the kernel FUSE mount. The event includes the fetcher's
+request, shed, want and cache counts. Head discovery and root reads bypass the
+fetcher, so `head_requests` and `root_requests` record those logical store calls
+outside `origin_requests_total`. Compare these counts with transport attempts
+when measuring retries.
 
 Transport counts are **offered/observed, not wire-exact**: a failed connection
 still contributes its offered request body, and a retry contributes it again.

@@ -364,6 +364,25 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
         &["message", "root", "error"],
     ),
     (
+        "client.mount.startup.preamble.counters.before.the.read.phase",
+        &[
+            "message",
+            "preamble_us",
+            "head_requests",
+            "root_requests",
+            "inflight_high_water",
+            "window",
+            "origin_requests",
+            "origin_sheds",
+            "origin_requests_total",
+            "wants_bin",
+            "wants_meta",
+            "wants_total",
+            "cache_hits",
+            "cache_misses",
+        ],
+    ),
+    (
         "client.mount.teardown.read.path.counters.for.the.read.phase",
         &[
             "message",
