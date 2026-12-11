@@ -37,7 +37,7 @@ authority fenced. An observed fence takes precedence over deadline expiry and cl
 
 **Without an authority, nothing authenticates a writer.** The server asks for no
 client certificate, so with `GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true` anyone
-who can reach the listener can write any volume. The store is create-only, so a
+who can reach the listener can write any volume. Root writes are create-only, so a
 junk root written at a high sequence number stays the volume's head and can
 block publishing to it for good. Set the variable only on a loopback or
 otherwise trusted network, for `--publish-mode legacy-server` publishing; use
@@ -179,9 +179,12 @@ required, the absence refuses.
 
 The default pinned `gran publish` route uses the publication recovery coordinator
 for served volumes. Supply the enrolled certificate/key pair, exact credential
-context, TLS pins and signing seed. A server without authority endpoints needs
-explicit `--publish-mode legacy-server`; unserved fallback prints its exact 404
-evidence and `route=server-seam`. Served root PUTs remain refused, even if status
+context, TLS pins and signing seed. A server without an authority now defaults to
+read-only. When upgrading a trusted legacy deployment that publishes, set
+`GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true` on the server and continue to use
+`--publish-mode legacy-server` on the client. Leave the variable unset on an
+authority server. Unserved fallback prints its exact 404 evidence and
+`route=server-seam`. Served root PUTs remain refused, even if status
 or inventory changes between preflight and publication. Publication's retained
 state, recovery, local abandonment, JSON and verb-specific exit codes are defined
 in [client publication configuration](client-publication-configuration.md).

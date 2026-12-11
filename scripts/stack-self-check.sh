@@ -197,6 +197,10 @@ do
     exit 2
   fi
 done
+if [ "$GRANARY_ALLOW_UNAUTHENTICATED_WRITES" != true ]; then
+  echo 'fake granary-server requires GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true' >&2
+  exit 2
+fi
 trap 'exit 0' TERM INT
 printf '%s\n' "$$" >> "$GRANARY_SELFTEST_TRACE_DIR/server-pids"
 : > "$GRANARY_SELFTEST_TRACE_DIR/alive-$$"
@@ -327,6 +331,7 @@ fixture_stack() {
     GRANARY_LISTEN= \
     GRANARY_TLS_CERT= \
     GRANARY_TLS_KEY= \
+    GRANARY_ALLOW_UNAUTHENTICATED_WRITES= \
     "$@"
 }
 
@@ -374,6 +379,7 @@ fixture_stack_extra_path() {
     GRANARY_LISTEN= \
     GRANARY_TLS_CERT= \
     GRANARY_TLS_KEY= \
+    GRANARY_ALLOW_UNAUTHENTICATED_WRITES= \
     "$@"
 }
 

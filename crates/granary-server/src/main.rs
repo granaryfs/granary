@@ -112,7 +112,7 @@ const WIRE_ROLE: &str = "GRANARY_WIRE_ROLE";
 ///
 /// Outside authority mode nothing authenticates a writer: TLS asks for no
 /// client certificate, so every peer that completes a handshake could `PUT`
-/// bins, meta, roots and hints for any volume. The store is create-only, so
+/// bins, meta, roots and hints for any volume. Root writes are create-only, so
 /// one junk root at a high seq becomes a volume's head for good. Writes are
 /// therefore OFF unless the operator opts in: `true` admits them, `false`
 /// or absent serves read-only, any other value refuses startup. In
@@ -1046,7 +1046,7 @@ mod unauthenticated_writes_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn absent_serves_read_only_with_or_without_an_authority() {
+    fn absent_does_not_opt_into_unauthenticated_writes() {
         assert_eq!(unauthenticated_writes(None, false), Ok(false));
         assert_eq!(unauthenticated_writes(None, true), Ok(false));
     }
