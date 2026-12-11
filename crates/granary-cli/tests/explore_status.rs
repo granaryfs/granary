@@ -6,8 +6,8 @@
 //! The fixture answers `GET /volume/<name>/status` from a script, encoding
 //! observations with `granary_core`'s own status codec. The compiled binary
 //! runs in a real pseudo-terminal driven by `fixtures/explore_status_pty.py`.
-//! The fixture counts reads, so the test also proves that nothing polls:
-//! every read after the first is an explicit R.
+//! The fixture records requests so the tests can distinguish explicit
+//! refreshes and revision opens from navigation within an opened revision.
 
 #![cfg(unix)]
 
@@ -38,6 +38,8 @@ mod support;
 use support::{Home, LoopbackTls, gran_command, loopback_runtime};
 
 const STATUS_MEDIA: &str = "application/vnd.granary.volume-status.v1";
+
+type PublishedStore = Arc<GranaryStore<InMemory>>;
 
 #[derive(Clone, Copy)]
 enum Answer {
@@ -113,10 +115,7 @@ fn serve(script: Vec<Answer>) -> Fixture {
     clippy::disallowed_methods,
     reason = "delays are part of the scripted loopback peer and exercise the terminal's pending-read behavior"
 )]
-fn serve_with_revision(
-    script: Vec<Answer>,
-    revision: Option<Arc<GranaryStore<InMemory>>>,
-) -> Fixture {
+fn serve_with_revision(script: Vec<Answer>, revision: Option<PublishedStore>) -> Fixture {
     let runtime = loopback_runtime();
     let script = Arc::new(Mutex::new(VecDeque::from(script)));
     let reads = Arc::new(AtomicUsize::new(0));
@@ -132,14 +131,19 @@ fn serve_with_revision(
         move |request: Request<Incoming>| {
             let path = request.uri().path().to_owned();
             request_count.fetch_add(1, Ordering::SeqCst);
-            if let Ok(mut paths) = request_paths.lock() {
-                paths.push(format!("{} {}", request.method(), request.uri().path()));
-            }
             let range = request
                 .headers()
                 .get(hyper::header::RANGE)
                 .and_then(|header| header.to_str().ok())
                 .map(str::to_owned);
+            if let Ok(mut paths) = request_paths.lock() {
+                let mut request_line = format!("{} {path}", request.method());
+                if let Some(range) = &range {
+                    request_line.push(' ');
+                    request_line.push_str(range);
+                }
+                paths.push(request_line);
+            }
             let revision = revision.clone();
             let script = Arc::clone(&script);
             async move {
@@ -328,50 +332,8 @@ fn a_revision_requires_confirmation_and_missing_never_opens_another_sequence() {
 }
 
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "constructs a source tree inside the test-owned scratch directory"
-)]
 fn revision_lists_the_selected_root_and_discloses_signature_mode() {
-    let home = Home::new();
-    let source = home.0.join("source");
-    let store_path = home.0.join("store");
-    std::fs::create_dir(&source).unwrap();
-    std::fs::create_dir(source.join("folder")).unwrap();
-    std::fs::create_dir(&store_path).unwrap();
-    std::fs::write(source.join("empty.txt"), []).unwrap();
-    std::fs::write(source.join("escape\x1bname"), []).unwrap();
-    std::fs::set_permissions(
-        source.join("empty.txt"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink("bad\x1b[31m", source.join("jump")).unwrap();
-    for index in 0..18 {
-        std::fs::write(source.join(format!("z{index:02}")), []).unwrap();
-    }
-    let runtime = loopback_runtime();
-    let remote = Arc::new(GranaryStore::new(InMemory::new()));
-    let store = granary_client::Store::open(&store_path).unwrap();
-    let (key, _) = SigningKey::generate().unwrap();
-    let volume = VolumeName::new("photos".to_owned()).unwrap();
-    let summary = runtime
-        .block_on(granary_client::publish(
-            remote.as_ref(),
-            &store,
-            &source,
-            &volume,
-            &key,
-            &WriterIdentity::from_bytes(*b"explore-fixture!"),
-            Timestamp { secs: 1, nanos: 0 },
-            granary_client::Policy::default(),
-        ))
-        .unwrap();
-    assert_eq!(summary.seq, 1);
-    let mut public = "ed25519:".to_owned();
-    for byte in key.public_key() {
-        write!(public, "{byte:02x}").unwrap();
-    }
+    let (remote, public) = published_revision_fixture().expect("published revision fixture");
     let fixture = serve_with_revision(vec![Answer::Observed(status(7, false)); 3], Some(remote));
     drive_with_key(&fixture, "revision-signed", &public);
     drive(&fixture, "revision-integrity");
@@ -394,6 +356,76 @@ fn revision_lists_the_selected_root_and_discloses_signature_mode() {
         paths.iter().rev().take(2).collect::<Vec<_>>(),
         [&root, &"GET /volume/photos/status".to_owned()]
     );
+}
+
+#[test]
+fn revision_walks_nested_folders_without_additional_requests() {
+    let (remote, public) = published_revision_fixture().expect("published revision fixture");
+    let control = serve_with_revision(
+        vec![Answer::Observed(status(7, false))],
+        Some(Arc::clone(&remote)),
+    );
+    drive_with_key(&control, "revision-root-only", &public);
+
+    let fixture = serve_with_revision(vec![Answer::Observed(status(7, false))], Some(remote));
+    drive_with_key(&fixture, "revision-folders", &public);
+    // Manifest metadata also uses bin ranges and may arrive concurrently.
+    // Compare every request and range with an open that only displays the root.
+    let mut root_requests = control.paths.lock().unwrap().clone();
+    let mut navigation_requests = fixture.paths.lock().unwrap().clone();
+    root_requests.sort_unstable();
+    navigation_requests.sort_unstable();
+    assert_eq!(navigation_requests, root_requests);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "constructs a source tree inside the test-owned scratch directory"
+)]
+fn published_revision_fixture() -> Result<(PublishedStore, String), Box<dyn std::error::Error>> {
+    let home = Home::new();
+    // The store requires a physical path and creates its own private root.
+    let fixture_root = home.0.canonicalize()?;
+    let source = fixture_root.join("source");
+    let store_path = fixture_root.join("store");
+    std::fs::create_dir(&source)?;
+    std::fs::create_dir(source.join("folder"))?;
+    std::fs::write(source.join("empty.txt"), [])?;
+    std::fs::write(source.join("escape\x1bname"), [])?;
+    std::fs::set_permissions(
+        source.join("empty.txt"),
+        std::fs::Permissions::from_mode(0o700),
+    )?;
+    std::os::unix::fs::symlink("bad\x1b[31m", source.join("jump"))?;
+    for index in 0..18 {
+        std::fs::write(source.join(format!("z{index:02}")), [])?;
+    }
+    let outer = source.join("zz\x1bfolder");
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(inner.join("empty"))?;
+    std::fs::write(inner.join("payload.txt"), b"hello")?;
+    std::os::unix::fs::symlink("inner", outer.join("alias"))?;
+    let runtime = loopback_runtime();
+    let remote = Arc::new(GranaryStore::new(InMemory::new()));
+    let store = granary_client::Store::open(&store_path)?;
+    let (key, _) = SigningKey::generate()?;
+    let volume = VolumeName::new("photos".to_owned())?;
+    let summary = runtime.block_on(granary_client::publish(
+        remote.as_ref(),
+        &store,
+        &source,
+        &volume,
+        &key,
+        &WriterIdentity::from_bytes(*b"explore-fixture!"),
+        Timestamp { secs: 1, nanos: 0 },
+        granary_client::Policy::default(),
+    ))?;
+    assert_eq!(summary.seq, 1);
+    let mut public = "ed25519:".to_owned();
+    for byte in key.public_key() {
+        write!(public, "{byte:02x}")?;
+    }
+    Ok((remote, public))
 }
 
 #[test]

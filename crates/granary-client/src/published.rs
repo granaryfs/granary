@@ -321,8 +321,10 @@ impl<R: RootStore + BinStore + Sync> PublishedRevision<R> {
     }
 
     /// List up to `max` entries of the folder at `path` (empty for the
-    /// revision's top folder), starting at cursor `from` (0 for the
-    /// first page). Makes no request. A `max` of 0 is taken as 1, so a
+    /// revision's top folder), starting at cursor `from`. A cursor is a
+    /// zero-based entry index plus 2. Cursors 0 and 1 represent `.` and
+    /// `..` in the snapshot and both start this listing at the first
+    /// ordinary entry. Makes no request. A `max` of 0 is taken as 1, so a
     /// page that is not the last always holds an entry and its `next`
     /// cursor always moves forward.
     ///
