@@ -1147,8 +1147,8 @@ impl<R: BinStore> BinStore for PreambleStore<'_, R> {
 ///
 /// The teardown event covers only the read phase, so without this the
 /// preamble's request counts are counted and then discarded. `preamble_us`
-/// runs from the start of [`MountSession::open`] to this boundary; it is `0`
-/// only when the monotonic seam gives no reading.
+/// measures [`MountSession::open`] up to this boundary in whole microseconds.
+/// A missing clock reading or a submicrosecond interval appears as `0`.
 fn report_startup_instrument(
     fetch_state: &FetchState,
     calls: &PreambleStoreCalls,

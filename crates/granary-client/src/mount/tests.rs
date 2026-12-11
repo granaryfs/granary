@@ -623,6 +623,40 @@ fn open_and_observe(
     })
 }
 
+/// Seed the warm fixture through the verified preamble. The observed opens
+/// still use the production free-space check, including on low-space hosts.
+fn prime_preamble_cache(tree: &PublishedTree, cache_dir: &ScratchDir) {
+    struct FixtureSpace;
+    impl crate::cache::FreeSpace for FixtureSpace {
+        fn free_space(&self) -> std::io::Result<crate::cache::FreeSpaceInfo> {
+            Ok(crate::cache::FreeSpaceInfo {
+                free_bytes: 1 << 30,
+                capacity_bytes: 1 << 30,
+            })
+        }
+    }
+
+    let mut cache =
+        Cache::open_with_free_space(&cache_dir.0, 1_000_000, &origin(), Box::new(FixtureSpace))
+            .unwrap_or_else(|e| panic!("open the fixture cache: {e}"));
+    let public = *tree.key.public_key();
+    let verifier = RootVerifier::trusting(public).unwrap_or_else(|e| panic!("fixture key: {e}"));
+    open_with_cache(
+        &tree.remote,
+        &tree.volume,
+        &TrustMode::RootKey(Box::new(public)),
+        &verifier,
+        Some(tree.seq),
+        &mut cache,
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap_or_else(|e| panic!("prime the fixture cache: {e}"));
+    cache
+        .close()
+        .unwrap_or_else(|e| panic!("close the fixture cache: {e}"));
+}
+
 /// #153: the mount reports its preamble before the read phase resets the
 /// fetcher's counters. Cold, the event's request total is exactly what the
 /// counting store saw for metadata and content, and head discovery and root
@@ -635,6 +669,7 @@ fn the_startup_event_reports_the_preamble_before_the_read_phase_reset() {
     let cache_dir = scratch_cache_dir();
 
     let cold = open_and_observe(&tree, &cache_dir, None);
+    prime_preamble_cache(&tree, &cache_dir);
     let warm = open_and_observe(&tree, &cache_dir, None);
     let named = open_and_observe(&tree, &cache_dir, Some(tree.seq));
 
