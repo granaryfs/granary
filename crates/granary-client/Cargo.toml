@@ -138,6 +138,7 @@ libc = { workspace = true }
 # Descriptor-relative overlay custody uses these safe kernel-interface
 # wrappers. The package and all named features are already in the workspace
 # graph, so this direct edge adds no package or build-time execution.
+# `dir` supplies the name iterator in `fsguard::at::entry_names`.
 nix = { workspace = true, features = ["dir", "fs", "user"] }
 # `fuser` is NOT a direct dependency. This crate does not construct a
 # `fuser::Session`; `granary-cli` does, and declares `fuser` itself.
@@ -173,19 +174,20 @@ hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 # tables, every line, with two divergences in the rust lint table:
 # `unsafe_code = "deny"` in place of `"forbid"`, and `linker_messages`
 # (its reason is beside it). `deny` still refuses unsafe code
-# everywhere in the crate EXCEPT the fifteen named `#[expect(unsafe_code,
+# everywhere in the crate EXCEPT the sixteen named `#[expect(unsafe_code,
 # reason = "...")]` sites: one in `cache/write.rs` (the macOS
 # plain-`fsync` call), two in `cache/space.rs` (the two `FreeSpace`
 # platform calls), and one in `custody.rs` (the Apple-only extended-ACL
 # probe, shared by the CLI's seed and the TLS client's key), and two
 # in `publication_store/archive.rs` (Linux/macOS no-replace rename),
 # one in `fsguard/at/stream.rs` (transfer of a rewound duplicate to
-# `granary-dir-stream`), two in `fsguard/at.rs` (the unsafe listing
-# functions), and five listing call sites (three in `verify.rs`, two in
-# `fsguard/at/tests.rs`) that uphold the shared offset and status flag
-# contract, and one in `overlay_store/unmerged.rs` (the scan's stream
-# shares the freshly opened custody descriptor's offset). The process-credential and
-# set-ID-taint snapshot is `granary-cli`'s. No gate reads this prose, so
+# `granary-dir-stream`), three in `fsguard/at.rs` (the unsafe listing
+# functions and the Linux rename barrier's fresh directory reader), and
+# five listing call sites (three in `verify.rs`, two in `fsguard/at/tests.rs`)
+# that uphold the shared offset and status flag contract, and one in
+# `overlay_store/unmerged.rs` (the scan's stream shares the freshly opened
+# custody descriptor's offset). The process-credential and set-ID-taint
+# snapshot is `granary-cli`'s. No gate reads this prose, so
 # its count and ownership need manual checking when these sites move.
 # This licenses nothing
 # else: `unsafe_op_in_unsafe_fn` stays `deny` below, so an `unsafe fn`
