@@ -511,6 +511,200 @@ fn root_key_mode_mounts_and_reads_a_file() {
     );
 }
 
+// ------------------------------------------------ startup instrument (#153)
+
+/// A JSON capture of the records a mount emits, for reading one event's
+/// counters back.
+#[derive(Clone, Default)]
+struct StartupCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl crate::RecordWriter for StartupCapture {
+    fn write_record(&self, record: &crate::LogRecord) {
+        self.0.lock().unwrap().extend_from_slice(record.as_bytes());
+    }
+}
+
+impl StartupCapture {
+    fn lines_of(&self, event: &str) -> Vec<String> {
+        let needle = format!("\"event\":\"{event}\"");
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(&needle))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+const STARTUP_EVENT: &str = "client.mount.startup.preamble.counters.before.the.read.phase";
+const TEARDOWN_EVENT: &str = "client.mount.teardown.read.path.counters.for.the.read.phase";
+
+/// One numeric field of a captured JSON record.
+fn counter(line: &str, name: &str) -> u64 {
+    let key = format!("\"{name}\":");
+    let at = line
+        .find(&key)
+        .unwrap_or_else(|| panic!("{name} missing from {line}"));
+    line[at + key.len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap_or_else(|e| panic!("{name} is not a number in {line}: {e}"))
+}
+
+/// What one open reported, beside what the counting store saw by the time
+/// `open` returned (before any read).
+#[derive(Debug)]
+struct StartupObservation {
+    event: String,
+    teardown: String,
+    seam_discovery: u64,
+    seam_root: u64,
+    seam_meta: u64,
+    seam_bin: u64,
+}
+
+/// Open `tree` on `cache_dir` through a counting store, capture the startup
+/// event, then drop the session and capture the teardown event.
+fn open_and_observe(
+    tree: &PublishedTree,
+    cache_dir: &ScratchDir,
+    seq: Option<u64>,
+) -> StartupObservation {
+    let capture = StartupCapture::default();
+    let (remote, counts) = CountingRemote::new(&tree.remote);
+    let mut sink = Vec::new();
+    let subscriber = crate::subscriber(
+        crate::LogFormat::Json,
+        tracing_subscriber::EnvFilter::new("info"),
+        capture.clone(),
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        let session = MountSession::open(
+            remote,
+            tree.volume.clone(),
+            Some(Box::new(*tree.key.public_key())),
+            None,
+            false,
+            seq,
+            &cache_dir.0,
+            1_000_000,
+            &origin(),
+            MountOptions::default(),
+            &mut sink,
+        )
+        .unwrap_or_else(|e| panic!("a healthy tree must mount: {e}"));
+        let observation = StartupObservation {
+            event: String::new(),
+            teardown: String::new(),
+            seam_discovery: counts.discovery.load(Ordering::SeqCst),
+            seam_root: counts.root.load(Ordering::SeqCst),
+            seam_meta: counts.meta.load(Ordering::SeqCst),
+            seam_bin: counts.bin.load(Ordering::SeqCst),
+        };
+        // `MountBackend::shutdown` needs a `'static` remote and this one
+        // borrows `tree`; the session's `Drop` closes the cache and reports
+        // the teardown counters the same way.
+        drop(session);
+        let mut startup = capture.lines_of(STARTUP_EVENT);
+        assert_eq!(startup.len(), 1, "one startup event per open: {startup:?}");
+        let mut teardown = capture.lines_of(TEARDOWN_EVENT);
+        assert_eq!(
+            teardown.len(),
+            1,
+            "one teardown event per session: {teardown:?}"
+        );
+        StartupObservation {
+            event: startup.remove(0),
+            teardown: teardown.remove(0),
+            ..observation
+        }
+    })
+}
+
+/// #153: the mount reports its preamble before the read phase resets the
+/// fetcher's counters. Cold, the event's request total is exactly what the
+/// counting store saw for metadata and content, and head discovery and root
+/// reads are reported beside it rather than inside it. Warm, on the same cache,
+/// the preamble is served from cache and reaches the origin for no metadata
+/// or content at all.
+#[test]
+fn the_startup_event_reports_the_preamble_before_the_read_phase_reset() {
+    let tree = PublishedTree::publish("startup-instrument");
+    let cache_dir = scratch_cache_dir();
+
+    let cold = open_and_observe(&tree, &cache_dir, None);
+    let warm = open_and_observe(&tree, &cache_dir, None);
+    let named = open_and_observe(&tree, &cache_dir, Some(tree.seq));
+
+    for (label, run) in [("cold", &cold), ("warm", &warm), ("named", &named)] {
+        eprintln!(
+            "{label}: event {} | seam discovery={} root={} meta={} bin={}",
+            run.event, run.seam_discovery, run.seam_root, run.seam_meta, run.seam_bin
+        );
+        // The preamble count is the fetcher's: metadata and content only.
+        assert_eq!(
+            counter(&run.event, "origin_requests_total"),
+            run.seam_meta + run.seam_bin,
+            "{label}: the preamble's request total must equal the seam's meta and bin calls"
+        );
+        assert_eq!(
+            counter(&run.event, "origin_requests_total"),
+            counter(&run.event, "origin_requests") + counter(&run.event, "origin_sheds"),
+            "{label}"
+        );
+        assert_eq!(
+            counter(&run.event, "wants_total"),
+            counter(&run.event, "cache_hits") + counter(&run.event, "cache_misses"),
+            "{label}: every preamble want is a hit or a miss"
+        );
+        // Head and root reads are reported apart, never folded in.
+        assert_eq!(
+            counter(&run.event, "head_requests"),
+            run.seam_discovery,
+            "{label}"
+        );
+        assert_eq!(
+            counter(&run.event, "root_requests"),
+            run.seam_root,
+            "{label}"
+        );
+        // The reset still happens: the teardown reports an empty read phase.
+        assert_eq!(
+            counter(&run.teardown, "origin_requests_total"),
+            0,
+            "{label}: no read was served, so the read phase must start from zero"
+        );
+        assert_eq!(counter(&run.teardown, "wants_total"), 0, "{label}");
+    }
+
+    // Cold: every preamble want missed and went to the origin.
+    assert!(counter(&cold.event, "cache_misses") > 0, "{cold:?}");
+    assert_eq!(counter(&cold.event, "cache_hits"), 0, "{cold:?}");
+    assert_eq!(
+        counter(&cold.event, "origin_requests"),
+        counter(&cold.event, "cache_misses"),
+        "{cold:?}"
+    );
+    assert!(counter(&cold.event, "root_requests") >= 1, "{cold:?}");
+    assert!(counter(&cold.event, "head_requests") >= 1, "{cold:?}");
+
+    // Warm: the same wants, all served from cache.
+    for (label, run) in [("warm", &warm), ("named", &named)] {
+        assert_eq!(
+            counter(&run.event, "wants_total"),
+            counter(&cold.event, "wants_total"),
+            "{label}"
+        );
+        assert_eq!(counter(&run.event, "cache_misses"), 0, "{label}: {run:?}");
+        assert_eq!(counter(&run.event, "origin_requests_total"), 0, "{label}");
+        assert_eq!(run.seam_meta + run.seam_bin, 0, "{label}");
+    }
+    // A named seq skips head discovery, and the event says so.
+    assert_eq!(counter(&named.event, "head_requests"), 0, "{named:?}");
+}
+
 /// Opening a mount must maintain an already oversized cache journal.
 /// The long-lived mount writer must call `Cache::maintain()`.
 /// The cache directory here is seeded, BEFORE `MountSession::open` ever touches it, with a journal

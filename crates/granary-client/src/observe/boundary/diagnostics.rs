@@ -89,6 +89,7 @@ use schemas::{
     MOUNT_ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_META,
     MOUNT_SESSION_DROP_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,
     MOUNT_SESSION_SHUTDOWN_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,
+    MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META,
     MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META,
     REFUSING_TO_UNLINK_AN_OBJECT_PATH_THAT_HAS_NO_META,
     REFUSING_TO_UNLINK_AN_OBJECT_THROUGH_A_FOREIGN_FANOUT_META,
@@ -570,6 +571,21 @@ pub(super) enum Diagnostic {
     },
     MountSessionShutdownClosingTheCacheFailedTheCrash {
         error: FailureClass,
+    },
+    MountStartupPreambleCountersBeforeTheReadPhase {
+        preamble_us: u64,
+        head_requests: u64,
+        root_requests: u64,
+        inflight_high_water: u64,
+        window: u64,
+        origin_requests: u64,
+        origin_sheds: u64,
+        origin_requests_total: u64,
+        wants_bin: u64,
+        wants_meta: u64,
+        wants_total: u64,
+        cache_hits: u64,
+        cache_misses: u64,
     },
     MountTeardownReadPathCountersForTheReadPhase {
         via: TeardownCause,
@@ -1165,6 +1181,50 @@ impl OperatorDiagnostic {
             inner: Diagnostic::MountSessionShutdownClosingTheCacheFailedTheCrash { error },
         }
     }
+    /// mount startup: preamble counters before the read phase.
+    ///
+    /// The preamble's twin of the teardown counters, emitted once just before
+    /// the mount arms its read phase and zeroes the fetcher's counters.
+    /// `head_requests` and `root_requests` are store calls the fetcher never
+    /// sees, so they stay out of `origin_requests_total`.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the startup instrument reports its complete named counter tuple"
+    )]
+    pub fn mount_startup_preamble_counters_before_the_read_phase(
+        preamble_us: u64,
+        head_requests: u64,
+        root_requests: u64,
+        inflight_high_water: u64,
+        window: u64,
+        origin_requests: u64,
+        origin_sheds: u64,
+        origin_requests_total: u64,
+        wants_bin: u64,
+        wants_meta: u64,
+        wants_total: u64,
+        cache_hits: u64,
+        cache_misses: u64,
+    ) -> Self {
+        Self {
+            inner: Diagnostic::MountStartupPreambleCountersBeforeTheReadPhase {
+                preamble_us,
+                head_requests,
+                root_requests,
+                inflight_high_water,
+                window,
+                origin_requests,
+                origin_sheds,
+                origin_requests_total,
+                wants_bin,
+                wants_meta,
+                wants_total,
+                cache_hits,
+                cache_misses,
+            },
+        }
+    }
     /// mount teardown: read-path counters for the read phase.
     #[must_use]
     #[expect(
@@ -1732,6 +1792,9 @@ impl Diagnostic {
             }
             Self::MountSessionShutdownClosingTheCacheFailedTheCrash { .. } => {
                 &MOUNT_SESSION_SHUTDOWN_CLOSING_THE_CACHE_FAILED_THE_CRASH_META
+            }
+            Self::MountStartupPreambleCountersBeforeTheReadPhase { .. } => {
+                &MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META
             }
             Self::MountTeardownReadPathCountersForTheReadPhase { .. } => {
                 &MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META
@@ -2521,6 +2584,40 @@ impl Diagnostic {
                     ),
                     Scalar::text("<cache-root>"),
                     Scalar::text(error.as_str()),
+                ],
+            ),
+            Self::MountStartupPreambleCountersBeforeTheReadPhase {
+                preamble_us,
+                head_requests,
+                root_requests,
+                inflight_high_water,
+                window,
+                origin_requests,
+                origin_sheds,
+                origin_requests_total,
+                wants_bin,
+                wants_meta,
+                wants_total,
+                cache_hits,
+                cache_misses,
+            } => (
+                &MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META,
+                vec![
+                    Scalar::text(MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META.name()),
+                    Scalar::text("mount startup: preamble counters before the read phase"),
+                    Scalar::Number(*preamble_us),
+                    Scalar::Number(*head_requests),
+                    Scalar::Number(*root_requests),
+                    Scalar::Number(*inflight_high_water),
+                    Scalar::Number(*window),
+                    Scalar::Number(*origin_requests),
+                    Scalar::Number(*origin_sheds),
+                    Scalar::Number(*origin_requests_total),
+                    Scalar::Number(*wants_bin),
+                    Scalar::Number(*wants_meta),
+                    Scalar::Number(*wants_total),
+                    Scalar::Number(*cache_hits),
+                    Scalar::Number(*cache_misses),
                 ],
             ),
             Self::MountTeardownReadPathCountersForTheReadPhase {

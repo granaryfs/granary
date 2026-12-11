@@ -97,6 +97,9 @@ pub(super) fn diagnostics() -> Vec<OperatorDiagnostic> {
         OperatorDiagnostic::mount_session_shutdown_closing_the_cache_failed_the_crash(
             FailureClass::Io,
         ),
+        OperatorDiagnostic::mount_startup_preamble_counters_before_the_read_phase(
+            7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        ),
         OperatorDiagnostic::mount_teardown_read_path_counters_for_the_read_phase(
             TeardownCause::Shutdown,
             7,
@@ -423,6 +426,26 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
     (
         "client.mount.session.shutdown.closing.the.cache.failed.the.crash",
         &["event", "message", "root", "error"],
+    ),
+    (
+        "client.mount.startup.preamble.counters.before.the.read.phase",
+        &[
+            "event",
+            "message",
+            "preamble_us",
+            "head_requests",
+            "root_requests",
+            "inflight_high_water",
+            "window",
+            "origin_requests",
+            "origin_sheds",
+            "origin_requests_total",
+            "wants_bin",
+            "wants_meta",
+            "wants_total",
+            "cache_hits",
+            "cache_misses",
+        ],
     ),
     (
         "client.mount.teardown.read.path.counters.for.the.read.phase",

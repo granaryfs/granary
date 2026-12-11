@@ -116,7 +116,7 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
             });
             assert_eq!(
                 (registered == expected, registered.len()),
-                (true, 150),
+                (true, 151),
                 "registered identity/field inventory must be exactly and completely exercised: registered={registered:?}, expected={expected:?}"
             );
             // The bundle's log member names exactly these events, and the
