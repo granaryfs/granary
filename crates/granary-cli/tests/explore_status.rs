@@ -384,11 +384,12 @@ fn revision_walks_nested_folders_without_additional_requests() {
 )]
 fn published_revision_fixture() -> Result<(PublishedStore, String), Box<dyn std::error::Error>> {
     let home = Home::new();
-    let source = home.0.join("source");
-    let store_path = home.0.join("store");
+    // The store requires a physical path and creates its own private root.
+    let fixture_root = home.0.canonicalize()?;
+    let source = fixture_root.join("source");
+    let store_path = fixture_root.join("store");
     std::fs::create_dir(&source)?;
     std::fs::create_dir(source.join("folder"))?;
-    std::fs::create_dir(&store_path)?;
     std::fs::write(source.join("empty.txt"), [])?;
     std::fs::write(source.join("escape\x1bname"), [])?;
     std::fs::set_permissions(
