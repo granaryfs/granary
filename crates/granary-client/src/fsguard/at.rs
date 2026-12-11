@@ -25,6 +25,8 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+use granary_dir_stream::DirStream;
 use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat, renameat};
@@ -252,10 +254,22 @@ pub(super) fn stat(parent: &File, name: &OsStr) -> io::Result<FileStat> {
 pub(super) fn wait_for_rename(parent: &File) -> io::Result<()> {
     // The first readdir on a fresh stream calls getdents, whose directory
     // iteration takes the inode lock shared. Rename holds it exclusively
-    // through the dcache update. Only one batch of directory entries is read.
-    let mut entries = Dir::from_fd(directory(parent, OsStr::new("."))?.into())?.into_iter();
-    retrying(|| entries.next().transpose())?;
-    Ok(())
+    // through the dcache update. One raw read suffices, even at end of stream.
+    loop {
+        let reader = directory(parent, OsStr::new("."))?;
+        // SAFETY: opening "." created an independent open file description.
+        // Its only descriptor is transferred to the stream.
+        #[expect(
+            unsafe_code,
+            reason = "the rename barrier transfers a freshly opened, unaliased directory descriptor"
+        )]
+        let mut entries = unsafe { DirStream::from_owned(reader.into()) }?;
+        match entries.next().transpose() {
+            // DirStream ends after an error, so retry with a fresh stream.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result.map(|_| ()),
+        }
+    }
 }
 
 pub(crate) fn stat_kind(stat: &FileStat) -> EntryKind {
