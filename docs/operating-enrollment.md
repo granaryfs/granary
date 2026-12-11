@@ -153,8 +153,10 @@ and on a set the server would not use, one line, `unavailable <reason>:
 | 65 | refused, **nothing written**: the set refused the change, the directory or a file failed its check, an I/O failure stopped the verb before the rename that publishes a change (locking the directory, removing a leftover `ENROLLMENT.tmp`, reading the set, or creating, writing or syncing the temporary; the message says nothing was changed); for `list`, the set is unavailable |
 | 74 | I/O failure from the rename on: the change **may or may not** be visible. Run `list` before retrying |
 
-The bare `granary-server` with no arguments serves exactly as it always has;
-any first argument other than `enrollment` is exit 64.
+Run `granary-server` with no arguments to serve. A server without an authority
+defaults to read-only. An authority server admits writes according to its
+enrollment set. See [publishing through the client](operating-the-server.md#publishing-through-the-client)
+for the legacy publishing upgrade.
 
 ## Rotation
 

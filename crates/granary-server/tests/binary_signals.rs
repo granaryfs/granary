@@ -429,6 +429,9 @@ fn sigterm_drains_during_an_in_flight_upload() {
     let mut child = Reaped(Some(
         Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env("GRANARY_STORE", "memory:")
+            // The upload must reach the store: without an authority the
+            // binary refuses every write unless the operator opts in.
+            .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "true")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)

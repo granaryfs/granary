@@ -606,6 +606,7 @@ start_measured_server() {
   AWS_ACCESS_KEY_ID="granary-test" \
   AWS_SECRET_ACCESS_KEY="granary-test-secret" \
   GRANARY_LISTEN="127.0.0.1:0" \
+  GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true \
   GRANARY_TLS_CERT="$cert" \
   GRANARY_TLS_KEY="$key" \
   GRANARY_WIRE_SNAPSHOT="$snapshot" \

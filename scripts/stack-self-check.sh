@@ -189,13 +189,18 @@ for name in \
   AWS_SECRET_ACCESS_KEY \
   GRANARY_LISTEN \
   GRANARY_TLS_CERT \
-  GRANARY_TLS_KEY
+  GRANARY_TLS_KEY \
+  GRANARY_ALLOW_UNAUTHENTICATED_WRITES
 do
   if [ -z "${!name-}" ]; then
     echo "fake granary-server missing required environment variable: $name" >&2
     exit 2
   fi
 done
+if [ "$GRANARY_ALLOW_UNAUTHENTICATED_WRITES" != true ]; then
+  echo 'fake granary-server requires GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true' >&2
+  exit 2
+fi
 trap 'exit 0' TERM INT
 printf '%s\n' "$$" >> "$GRANARY_SELFTEST_TRACE_DIR/server-pids"
 : > "$GRANARY_SELFTEST_TRACE_DIR/alive-$$"
@@ -326,6 +331,7 @@ fixture_stack() {
     GRANARY_LISTEN= \
     GRANARY_TLS_CERT= \
     GRANARY_TLS_KEY= \
+    GRANARY_ALLOW_UNAUTHENTICATED_WRITES= \
     "$@"
 }
 
@@ -373,6 +379,7 @@ fixture_stack_extra_path() {
     GRANARY_LISTEN= \
     GRANARY_TLS_CERT= \
     GRANARY_TLS_KEY= \
+    GRANARY_ALLOW_UNAUTHENTICATED_WRITES= \
     "$@"
 }
 
@@ -440,7 +447,8 @@ for server_env in \
   AWS_SECRET_ACCESS_KEY \
   GRANARY_LISTEN \
   GRANARY_TLS_CERT \
-  GRANARY_TLS_KEY
+  GRANARY_TLS_KEY \
+  GRANARY_ALLOW_UNAUTHENTICATED_WRITES
 do
   expect_dropped_server_env_refused "$server_env"
 done
