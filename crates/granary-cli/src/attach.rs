@@ -2870,6 +2870,11 @@ pub(crate) fn mount_attempt_with_credentials(
             return Err(MountRefusal::SessionOpen);
         }
     };
+    if std::env::var_os("GRANARY_BENCH_MERGE_EXACT_READS").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        session.enable_benchmark_touching_pairs();
+    }
     // MountSession's retained record means a cached root and the
     // wire root disagreed at open, and the mount proceeded on the WIRE
     // bytes. `open`'s own one-shot sink write already told an operator
@@ -3859,6 +3864,14 @@ impl<B: granary_fuse::MountBackend> granary_vfs::GrainFetch for DaemonBackend<B>
         unpacked_len: u32,
     ) -> Result<Vec<u8>, granary_vfs::GrainUnavailable> {
         granary_vfs::GrainFetch::grain(&mut self.session, id, unpacked_len)
+    }
+
+    fn grain_pair(
+        &mut self,
+        first: granary_vfs::GrainSlice,
+        second: granary_vfs::GrainSlice,
+    ) -> Option<Result<[Vec<u8>; 2], granary_vfs::GrainUnavailable>> {
+        granary_vfs::GrainFetch::grain_pair(&mut self.session, first, second)
     }
 }
 

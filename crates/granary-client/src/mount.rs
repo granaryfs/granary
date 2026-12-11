@@ -20,16 +20,17 @@ use granary_core::binmap::ShardEntry;
 use granary_core::binstore::BinStore;
 use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
-use granary_core::rootstore::{RootStore, is_reserved_seq};
+use granary_core::rootstore::{RootStore, RootStoreError, is_reserved_seq};
 use granary_fuse::FUSE_SERVE_LIMITS;
 use granary_net::config::SIGNING_KEY_LEN;
-use granary_vfs::{AttrPolicy, GrainUnavailable, Snapshot, SnapshotError};
+use granary_vfs::{AttrPolicy, GrainSlice, GrainUnavailable, Snapshot, SnapshotError};
 
 use crate::cache::{Cache, CacheError, CacheOrigin};
-use crate::fetcher::{FetchState, Fetcher, Want};
+use crate::fetcher::{FetchError, FetchState, Fetcher, TouchingPair, Want};
 use crate::resolve::{
     AnchorError, MetadataBudget, Preamble, ResolveError, RootVerifier, preamble, resolve_root,
 };
+use crate::sync::TokioSyncRuntime;
 
 /// How a mount decides what content to trust. Three modes, no
 /// silent default — omitting all three is an error, not a fallback.
@@ -420,8 +421,25 @@ pub(crate) fn fetch_checked_grain<R: BinStore>(
     id: &GrainId,
     unpacked_len: u32,
 ) -> Result<Vec<u8>, GrainUnavailable> {
-    let mut results = runtime
-        .block_on(fetcher.fetch(cache, [want]))
+    runtime.block_on(fetch_checked_grain_async(
+        &mut fetcher,
+        cache,
+        want,
+        id,
+        unpacked_len,
+    ))
+}
+
+async fn fetch_checked_grain_async<R: BinStore>(
+    fetcher: &mut Fetcher<'_, R>,
+    cache: Option<&mut Cache>,
+    want: Want,
+    id: &GrainId,
+    unpacked_len: u32,
+) -> Result<Vec<u8>, GrainUnavailable> {
+    let mut results = fetcher
+        .fetch(cache, [want])
+        .await
         .map_err(|e| GrainUnavailable::new(e.to_string()))?;
     let outcome = results
         .remove(id)
@@ -487,6 +505,7 @@ pub struct MountSession<R> {
     trust: TrustMode,
     verifier: RootVerifier,
     fetch_state: FetchState,
+    merge_exact_reads: bool,
     runtime: tokio::runtime::Runtime,
     pub(crate) pre: Preamble,
     /// The retained equivocation record. The `writeln!`
@@ -507,6 +526,12 @@ pub struct MountSession<R> {
 /// manifest until a consumer existed. Three different homes
 /// were proposed; this is the one that convention requires.
 impl MountSession<crate::HttpStore> {
+    /// Enable the opt-in touching-range experiment for this HTTP read-only mount.
+    #[doc(hidden)]
+    pub fn enable_benchmark_touching_pairs(&mut self) {
+        self.merge_exact_reads = true;
+    }
+
     pub(crate) fn remote_wire_bytes(&self) -> crate::WireByteHandle {
         self.remote.wire_bytes()
     }
@@ -514,6 +539,83 @@ impl MountSession<crate::HttpStore> {
 impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R> {
     fn grain(&mut self, id: &GrainId, unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
         self.fetch_grain(id, unpacked_len)
+    }
+
+    fn grain_pair(
+        &mut self,
+        first: GrainSlice,
+        second: GrainSlice,
+    ) -> Option<Result<[Vec<u8>; 2], GrainUnavailable>> {
+        use crate::sync::SyncRuntime as _;
+
+        if !self.merge_exact_reads {
+            return None;
+        }
+        let cache = self.cache.as_mut()?;
+        let mapping = (&self.pre.entries, self.pre.bins.as_slice());
+        let first_want = binmap_want(mapping, &first.id, first.unpacked_len).ok()?;
+        let second_want = binmap_want(mapping, &second.id, second.unpacked_len).ok()?;
+        let pair = TouchingPair::new(&first_want, &second_want)?;
+        if !cache.definitely_missing(&first.id) || !cache.definitely_missing(&second.id) {
+            return None;
+        }
+        let mut fetcher = Fetcher::new(self.remote.as_ref(), &mut self.fetch_state);
+        Some(self.runtime.block_on(async {
+            let budget = pair.deadline_budget();
+            let started = TokioSyncRuntime.now();
+            let deadline = started + budget;
+            // Reserve most of the original deadline for exact recovery if
+            // a peer stalls only on the larger range.
+            let merged_deadline = started + budget / 3;
+            let elapsed = || {
+                GrainUnavailable::new(
+                    FetchError::Remote(RootStoreError::Elapsed {
+                        operation: "GET bin",
+                        after: budget,
+                    })
+                    .to_string(),
+                )
+            };
+            TokioSyncRuntime
+                .timeout_at(deadline, async {
+                    if let Ok(Some([left, right])) = TokioSyncRuntime
+                        .timeout_at(merged_deadline, fetcher.fetch_touching(cache, pair))
+                        .await
+                    {
+                        return Ok([
+                            check_fetched_grain(&first.id, first.unpacked_len, left)?,
+                            check_fetched_grain(&second.id, second.unpacked_len, right)?,
+                        ]);
+                    }
+                    // Exact recovery keeps the normal cache checks, retries,
+                    // verification and caller order under the original bound.
+                    if TokioSyncRuntime.now() >= deadline {
+                        return Err(elapsed());
+                    }
+                    let left = fetch_checked_grain_async(
+                        &mut fetcher,
+                        Some(cache),
+                        first_want,
+                        &first.id,
+                        first.unpacked_len,
+                    )
+                    .await?;
+                    if TokioSyncRuntime.now() >= deadline {
+                        return Err(elapsed());
+                    }
+                    let right = fetch_checked_grain_async(
+                        &mut fetcher,
+                        Some(cache),
+                        second_want,
+                        &second.id,
+                        second.unpacked_len,
+                    )
+                    .await?;
+                    Ok([left, right])
+                })
+                .await
+                .map_err(|_| elapsed())?
+        }))
     }
 }
 
@@ -1507,6 +1609,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
             verifier,
             fetch_state,
             runtime,
+            merge_exact_reads: false,
             pre,
             equivocation: equivocation_finding,
         })

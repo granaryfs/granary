@@ -2670,6 +2670,16 @@ impl Cache {
         matches!(self.mode, Mode::ReadOnlyDegraded)
     }
 
+    /// Only skip the guarded cache read when the object name is absent.
+    pub(crate) fn definitely_missing(&self, id: &GrainId) -> bool {
+        let path = object_path(&self.root, id);
+        matches!(self.mode, Mode::Writer(_))
+            && path.parent().is_some_and(|fanout| {
+                refuse_foreign_object_fanout(fanout, "cache pairing: stat object fanout").is_ok()
+            })
+            && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    }
+
     /// The cache's root directory — DIAGNOSTIC-only. [`Self::close`]
     /// consumes `self`, so a caller that must name which cache root a
     /// close failure belongs to (`granary-client`'s `MountSession`

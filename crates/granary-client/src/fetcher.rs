@@ -122,6 +122,9 @@ use granary_store::codec::{CodecError, GrainCodec};
 
 use crate::cache::Cache;
 
+mod touching;
+pub(crate) use touching::TouchingPair;
+
 /// The most seam calls that may be in flight at once (measured on one
 /// connection: 253 requests at 100 ms RTT took 0.84 s at this value and
 /// 26.4 s serial — near-ideal `N·RTT/W`, zero shed). Behavioural — the
@@ -752,8 +755,8 @@ where
 /// compared against.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReadPathCounters {
-    /// Wants ADMITTED to the wire — one per want that reached the origin
-    /// at least once.
+    /// Calls admitted to the wire, including speculative touching pairs.
+    /// Each admitted pair is one call, even when it serves two wants.
     ///
     /// **This is not the request total on its own.** A shed want is
     /// retried exactly once (the shed arm is guarded by

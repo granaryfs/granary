@@ -64,6 +64,8 @@ pub(crate) struct Counts {
     pub(crate) raised_by_bin: AtomicBool,
     fail_root: AtomicBool,
     shed_root: AtomicBool,
+    corrupt_range_len: AtomicU64,
+    stall_range_len: AtomicU64,
 }
 
 impl Counts {
@@ -208,7 +210,16 @@ impl<R: BinStore> BinStore for CountingRemote<'_, R> {
         if let Some(metrics) = &self.metrics {
             metrics.record_transport(crate::ByteDirection::Up, 7);
         }
-        self.inner.get_bin_range(digest, offset, len).await
+        if self.counts.stall_range_len.load(Ordering::SeqCst) == u64::from(len) {
+            return std::future::pending().await;
+        }
+        let mut body = self.inner.get_bin_range(digest, offset, len).await?;
+        if self.counts.corrupt_range_len.load(Ordering::SeqCst) == u64::from(len)
+            && let Some(byte) = body.last_mut()
+        {
+            *byte ^= 1;
+        }
+        Ok(body)
     }
 }
 
@@ -3900,3 +3911,130 @@ impl MountMetrics for ChmodBeforeReservedSeq {
 }
 
 mod writable;
+
+fn install_pair_bin<R: RootStore + BinStore>(
+    session: &mut MountSession<R>,
+    store: &impl BinStore,
+    packed: &[u8],
+    index: &[granary_core::binfmt::BinIndexEntry],
+) {
+    let digest = *GrainId::of(packed).digest();
+    session
+        .runtime
+        .block_on(store.put_bin(&digest, packed.to_vec()))
+        .unwrap();
+    let bin_ordinal = u32::try_from(session.pre.bins.len()).unwrap();
+    session.pre.bins.push(digest);
+    for entry in index {
+        session.pre.entries.insert(
+            entry.id,
+            ShardEntry {
+                id: entry.id,
+                bin_ordinal,
+                offset: entry.offset,
+                comp_len: entry.comp_len,
+            },
+        );
+    }
+}
+
+#[test]
+fn exact_merge_preserves_verified_cache_checks_and_bounded_scalar_recovery() {
+    use granary_core::binfmt::{PackedFrame, decode_bin, encode_bin};
+    use granary_store::codec::GrainCodec;
+    use granary_vfs::{GrainFetch as _, GrainSlice};
+
+    let tree = PublishedTree::publish("merge-cold-frames");
+    let mut codec = GrainCodec::new().unwrap();
+    let pair: [&[u8]; 2] = [b"merge left frame", b"merge right one"];
+    let frames = pair.map(|bytes| PackedFrame {
+        id: GrainId::of(bytes),
+        frame: codec.compress_grain(bytes).unwrap(),
+    });
+    let packed = encode_bin(&frames).unwrap();
+    let index = decode_bin(&packed).unwrap();
+    let [left, right] = pair.map(|bytes| GrainSlice {
+        id: GrainId::of(bytes),
+        unpacked_len: u32::try_from(bytes.len()).unwrap(),
+        skip: 0,
+        take: u32::try_from(bytes.len()).unwrap(),
+    });
+
+    for (cached, corrupt_merge, stall_merge, stalled_exact, expected_calls) in [
+        (None, false, false, None, 1),
+        (Some(left), false, false, None, 1),
+        (Some(right), false, false, None, 1),
+        (None, true, false, None, 3),
+        (None, false, true, None, 3),
+        (None, true, false, Some(right.id), 2),
+        (None, true, false, Some(left.id), 3),
+    ] {
+        let scratch = scratch_cache_dir();
+        let (remote, counts) = CountingRemote::new(&tree.remote);
+        let mut session = MountSession::open(
+            remote,
+            tree.volume.clone(),
+            None,
+            None,
+            true,
+            Some(1),
+            &scratch.0,
+            1_000_000,
+            &origin(),
+            MountOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        install_pair_bin(&mut session, &tree.remote, &packed, &index);
+        session.merge_exact_reads = true;
+        let merged_length: u64 = index.iter().map(|entry| u64::from(entry.comp_len)).sum();
+        let first_length = u64::from(session.pre.entries.get(&right.id).unwrap().comp_len);
+        if corrupt_merge {
+            counts
+                .corrupt_range_len
+                .store(merged_length, Ordering::SeqCst);
+        }
+        let stall_length =
+            stalled_exact.map(|id| u64::from(session.pre.entries.get(&id).unwrap().comp_len));
+        if let Some(length) = stall_length.or(stall_merge.then_some(merged_length)) {
+            counts.stall_range_len.store(length, Ordering::SeqCst);
+            session.runtime.block_on(async { tokio::time::pause() });
+        }
+        if let Some(cached) = cached {
+            session.grain(&cached.id, cached.unpacked_len).unwrap();
+        }
+        let before = counts.bin.load(Ordering::SeqCst);
+        // Ask for the pair in reverse physical order.
+        let result = session.grain_pair(right, left);
+        if let Some(stalled) = stalled_exact {
+            let expected_error = FetchError::Remote(RootStoreError::Elapsed {
+                operation: "GET bin",
+                after: crate::http_store::seam_deadline(first_length),
+            });
+            assert_eq!(
+                result.unwrap().unwrap_err().to_string(),
+                expected_error.to_string()
+            );
+            assert_eq!(counts.bin.load(Ordering::SeqCst) - before, expected_calls);
+            assert!(session.cache.as_mut().unwrap().get(&left.id).is_none());
+            assert_eq!(
+                session.cache.as_mut().unwrap().get(&right.id).is_some(),
+                stalled == left.id
+            );
+            continue;
+        }
+        let [actual_right, actual_left] = if cached.is_some() {
+            assert!(result.is_none());
+            [
+                session.grain(&right.id, right.unpacked_len).unwrap(),
+                session.grain(&left.id, left.unpacked_len).unwrap(),
+            ]
+        } else {
+            result.unwrap().unwrap()
+        };
+        let [left_bytes, right_bytes] = pair;
+        assert_eq!(actual_right, right_bytes);
+        assert_eq!(actual_left, left_bytes);
+        assert_eq!(counts.bin.load(Ordering::SeqCst) - before, expected_calls);
+    }
+}
