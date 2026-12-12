@@ -13,8 +13,12 @@
 
 use super::{
     Allow, CacheControl, ContentType, ETag, ErrorToken, NonZeroU64, Outcome, PublishConflict,
-    PublishRefusal, Resource, Status, StatusRefusal, SuccessStatus,
+    PublishRefusal, Resource, ResponseBody, Status, StatusRefusal, SuccessStatus,
 };
+use crate::fake::FakeSeam;
+use granary_core::binstore::BinStore;
+use granary_core::hash::GrainId;
+use granary_store::shield::{ShieldConfig, ShieldMode, ShieldedStore};
 
 /// A nonzero seq for a test body.
 fn seq(value: u64) -> NonZeroU64 {
@@ -580,6 +584,62 @@ fn a_bin_206_declares_the_extent_it_delivers() {
         None,
         "§6: no ETag on ANY bin response, the 206 included"
     );
+}
+
+#[test]
+fn body_capacity_charges_owned_spare_capacity() {
+    let mut bytes = Vec::with_capacity(64);
+    bytes.push(7);
+    let capacity = bytes.capacity();
+    let Some(owned) = Outcome::bin_range(0, bytes) else {
+        panic!("one byte is a valid extent");
+    };
+    assert_eq!(owned.body_capacity(), capacity);
+}
+
+#[tokio::test]
+async fn body_capacity_excludes_pinned_bytes_until_vector_extraction() {
+    let config = ShieldConfig {
+        mode: ShieldMode::Collapse,
+        max_extent: 2,
+        max_fills: 1,
+        max_waiters_per_fill: 1,
+        retain_max_bytes: 0,
+        retain_max_entries: 0,
+    };
+    let store = ShieldedStore::builder(FakeSeam::default(), config)
+        .memory_ceiling(2)
+        .delivery_pin_cap(2)
+        .build();
+    let bin = vec![6, 7, 8];
+    let digest = *GrainId::of(&bin).digest();
+    assert!(store.put_bin(&digest, bin).await.is_ok());
+    let delivery = store
+        .get_bin_range_body(&digest, 1, 2)
+        .await
+        .unwrap_or_else(|e| panic!("reading range: {e:?}"));
+    let Ok(pin) = delivery.try_into_pin() else {
+        panic!("exact fill within both limits must pin");
+    };
+    let Some(pinned) = Outcome::bin_range_body(1, ResponseBody::Pinned(pin)) else {
+        panic!("two bytes are a valid extent");
+    };
+    assert_eq!(pinned.body(), &[7, 8]);
+    assert_eq!(pinned.extent().map(|e| (e.first(), e.last())), Some((1, 2)));
+    assert_eq!(pinned.body_capacity(), 0);
+    assert_eq!(Some(&pinned), Outcome::bin_range(1, vec![7, 8]).as_ref());
+    assert_eq!(store.stats().delivery_pinned_bytes(), 2);
+    assert_eq!(pinned.into_body(), vec![7, 8]);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+    assert_eq!(store.stats().charged_bytes(), 0);
+
+    // One byte would fit at MAX, but this pin carries two. Refusing the
+    // overflowing extent must release the pin as well.
+    let delivery = store.get_bin_range_body(&digest, 1, 2).await.unwrap();
+    let pin = delivery.try_into_pin().expect("the pin cap is free again");
+    assert!(Outcome::bin_range_body(u64::MAX, ResponseBody::Pinned(pin)).is_none());
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+    assert_eq!(store.stats().charged_bytes(), 0);
 }
 
 #[test]

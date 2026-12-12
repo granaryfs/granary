@@ -234,9 +234,11 @@ use std::time::Duration;
 
 use granary_core::binfmt::BIN_MAX_BYTES;
 use granary_core::binstore::BinStore;
+use granary_core::hash::DIGEST_LEN;
 use granary_core::rootstore::{RootStore, SEQ_KEY_DIGITS};
 use granary_net::accept::SHUTDOWN_DEADLINE;
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
+use granary_store::shield::ShieldedStore;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{
@@ -253,9 +255,9 @@ use crate::admission::{
     AdmissionMode, Admitted, Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead,
     admit_service, is_intent_target, is_publish_target, is_status_target,
 };
-use crate::handlers::dispatch;
+use crate::handlers::{RangeFuture, RangeReader, dispatch_with_reader};
 use crate::policy::VerifyPolicy;
-use crate::wire::{Outcome, Status};
+use crate::wire::{Outcome, ResponseBody, Status};
 
 // ------------------------------------------------------------- the drain
 
@@ -516,12 +518,16 @@ const _: () = {
     );
 };
 
-/// The aggregate bytes this process may hold in RENDERED READ RESPONSES
-/// at once.
+/// The aggregate capacity of owned read responses in flight.
+///
+/// A delivery-pinned range costs zero here. Its allocation stays under
+/// the shield's memory ceiling and counts once against its delivery pin
+/// cap until the last pin drops. Provision that ceiling separately.
+/// Native reads and copies made when the cap is full pay full capacity.
 ///
 /// **The read-side twin of [`WRITE_BODY_BUDGET_BYTES`], and it bounds a
 /// resource nothing else in this process bounds.** A `GET
-/// {base}/bin/{digest}` with a `Range` collects its extent into an owned
+/// {base}/bin/{digest}` with a `Range` normally collects its extent into an owned
 /// buffer, and the buffer stays resident while HTTP/2 flow control drains
 /// it at the CLIENT's pace. Every control in the transport envelope is a
 /// COUNT — 8192 connections, 100 streams each — and their product with
@@ -615,8 +621,10 @@ pub(crate) const READ_BODY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// process figure would need and why no process-wide bound is stated.
 pub(crate) const READ_PERMITS: usize = 8;
 
-/// The allocator PEAK one ranged read reaches inside the store,
-/// uncharged — an upper bound over the model, not the measurement.
+/// The modelled allocator peak for one ranged origin read before
+/// response admission. A shield hit can skip this allocation. A pinned
+/// response stays under the shield ceiling after the read permit returns
+/// and adds no owned capacity to [`READ_BODY_BUDGET_BYTES`].
 ///
 /// **THREE TIMES [`DECLARED_MAX_EXTENT`], and the factor is the model
 /// rather than a margin.** `granary_store::backend::collect_bounded`
@@ -662,8 +670,8 @@ const fn modelled_transient_peak(cap: u64) -> u64 {
 /// permitted member's per-read peak, the ranged read's.
 ///
 /// **1 883 505 192 bytes — 1.75 GiB — and it is memory no budget in this
-/// process accounts for.** The read budget bounds rendered response
-/// bodies and the write budget bounds accepted request content; this is
+/// process accounts for.** The read budget bounds owned response
+/// bodies and the write budget bounds accepted request content. This is
 /// neither. It is what the allocator is holding while up to eight
 /// PERMITTED reads — ranged or meta — are inside the store at once, and
 /// the figure exists as a constant so that a deployment sizing a host
@@ -1280,26 +1288,19 @@ impl Drop for ReadCharge {
     }
 }
 
-/// A response body and the charge it is holding, as ONE owner.
-///
-/// This is what makes the charge's lifetime the BODY's lifetime.
-/// `Bytes::from_owner` keeps the owner alive for as long as any clone of
-/// the resulting `Bytes` exists — including the chunks hyper's HTTP/2
-/// writer holds across flow-control waits — and drops it when the last
-/// one goes. So the budget is credited when the bytes are actually gone
-/// from the process, not when this layer stopped looking at them.
+/// `Bytes::from_owner` keeps the vector charge or store pin alive through
+/// the last transport clone or slice, including HTTP/2 flow-control waits.
 #[derive(Debug)]
 struct ChargedBody {
-    body: Vec<u8>,
-    /// Read by nothing and load-bearing entirely: its `Drop` is the
-    /// release. Named with a leading underscore so a future reader does
-    /// not "clean up" an unused field.
-    _charge: ReadCharge,
+    body: ResponseBody,
+    // Fields drop in declaration order, so the body (vector or store pin)
+    // drops before its charge.
+    _charge: Option<ReadCharge>,
 }
 
 impl AsRef<[u8]> for ChargedBody {
     fn as_ref(&self) -> &[u8] {
-        &self.body
+        self.body.as_ref()
     }
 }
 
@@ -1625,19 +1626,8 @@ fn render(outcome: Outcome, drain: Drain) -> Response<Full<Bytes>> {
     render_charged(outcome, drain, None)
 }
 
-/// [`render`], with the read-budget charge the response body is HOLDING.
-///
-/// **`render`'s signature is deliberately untouched** and this is the
-/// only caller that has a charge to hand over: every refusal, every
-/// write answer and every empty-bodied read still goes through the
-/// two-argument form, so nothing in this module had to learn about a
-/// budget in order to keep compiling.
-///
-/// `Some` and `None` differ in one thing only — who owns the
-/// allocation. `Bytes::from(Vec)` takes the buffer and forgets where it
-/// came from; `Bytes::from_owner` takes a [`ChargedBody`] and keeps the
-/// charge alongside the bytes, so the release happens on the transport's
-/// schedule rather than on this function's.
+/// Move the body into the transport with its optional read charge.
+/// A store pin must follow the bytes even without a server charge.
 fn render_charged(
     outcome: Outcome,
     drain: Drain,
@@ -1686,13 +1676,12 @@ fn render_charged(
     }
 
     let refusal = outcome.error();
-    let body = outcome.into_body();
-    let bytes = match charge {
-        Some(charge) => Bytes::from_owner(ChargedBody {
+    let bytes = match (outcome.into_response_body(), charge) {
+        (ResponseBody::Owned(body), None) => Bytes::from(body),
+        (body, charge) => Bytes::from_owner(ChargedBody {
             body,
             _charge: charge,
         }),
-        None => Bytes::from(body),
     };
     let mut response = Response::new(Full::new(bytes));
     if let Some(reason) = refusal {
@@ -1888,6 +1877,8 @@ pub struct GrainService<R> {
     capture: Option<crate::diagnostics::CaptureHandle>,
     debug_grants: Option<crate::debug_grant::reader::DebugGrantReader>,
     store: Arc<R>,
+    /// `with_shielded_delivery` sets this reader. `None` uses `BinStore::get_bin_range`.
+    range_reader: Option<RangeReader<R>>,
     /// The path component of the configured `{base}` (§4.1). Part I
     /// passes `""`; the plumbing exists so the configuration surface has
     /// somewhere to land.
@@ -1936,6 +1927,38 @@ struct AuthorityWrites {
     uninitialised: std::sync::Mutex<BTreeSet<VolumeName>>,
     handle: Option<AuthorityHandle>,
     counters: Arc<RefusalCounters>,
+}
+
+impl<B: RootStore + BinStore> GrainService<ShieldedStore<B>> {
+    /// Serve bin ranges via [`ShieldedStore::get_bin_range_body`] without
+    /// changing admission or deadlines.
+    ///
+    /// The shield needs both a memory ceiling and a nonzero delivery
+    /// pin cap to lend bytes. Otherwise responses use owned vectors.
+    /// By default, [`Self::new`] and [`Self::with_deadline`] request vectors.
+    #[must_use]
+    pub fn with_shielded_delivery(mut self) -> Self {
+        self.range_reader = Some(read_shielded::<B>);
+        self
+    }
+}
+
+/// # Cancellation safety
+/// Dropping the future cancels the shield read and releases its waiter
+/// or fill reservation. A completed read moves its pin into the response.
+fn read_shielded<'a, B: BinStore>(
+    store: &'a ShieldedStore<B>,
+    digest: &'a [u8; DIGEST_LEN],
+    offset: u64,
+    len: u32,
+) -> RangeFuture<'a> {
+    Box::pin(async move {
+        let delivery = store.get_bin_range_body(digest, offset, len).await?;
+        Ok(match delivery.try_into_pin() {
+            Ok(pin) => ResponseBody::Pinned(pin),
+            Err(bytes) => ResponseBody::Owned(bytes),
+        })
+    })
 }
 
 impl<R> GrainService<R> {
@@ -2107,6 +2130,7 @@ impl<R> GrainService<R> {
     {
         respond(
             &*self.store,
+            self.range_reader,
             &self.base,
             self.policy,
             self.max_extent,
@@ -2169,12 +2193,9 @@ impl<R> GrainService<R> {
     /// runtime was built with. [`worker_threads`] is what a composition
     /// root passes to both.
     ///
-    /// **This is the only public constructor, and it is where §13.5's
-    /// reachability argument and §7.1's accept-set argument are both
-    /// paid.** It NAMES the verifying policy and the declared extent
-    /// rather than taking them, so no composition root can widen either
-    /// — the same shape `admit` uses one layer down, and the reason
-    /// `GrainService::for_test` is `#[cfg(test)]`.
+    /// All public constructors use [`Self::with_deadline`] to fix the
+    /// verifying policy (§13.5) and declared extent (§7.1). Only
+    /// `GrainService::for_test` lets tests supply those values.
     #[must_use]
     pub fn new(store: Arc<R>, base: &str, worker_threads: usize) -> Self {
         Self::with_deadline(store, base, worker_threads, None)
@@ -2210,6 +2231,7 @@ impl<R> GrainService<R> {
             capture: None,
             debug_grants: None,
             store,
+            range_reader: None,
             base: Arc::from(base),
             policy: VerifyPolicy::verifying(),
             max_extent: Some(DECLARED_MAX_EXTENT),
@@ -2297,6 +2319,7 @@ impl<R> GrainService<R> {
             capture: None,
             debug_grants: None,
             store,
+            range_reader: None,
             base: Arc::from(base),
             policy,
             max_extent,
@@ -2377,6 +2400,7 @@ impl<R> Clone for GrainService<R> {
             capture: self.capture.clone(),
             debug_grants: self.debug_grants.clone(),
             store: Arc::clone(&self.store),
+            range_reader: self.range_reader,
             base: Arc::clone(&self.base),
             policy: self.policy,
             max_extent: self.max_extent,
@@ -2426,6 +2450,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
 
     fn call(&self, request: Request<Incoming>) -> Self::Future {
         let store = Arc::clone(&self.store);
+        let range_reader = self.range_reader;
         let base = Arc::clone(&self.base);
         let policy = self.policy;
         let max_extent = self.max_extent;
@@ -2462,7 +2487,16 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
                 test_reply_deadline,
                 draining,
             };
-            Ok(respond(&*store, &base, policy, max_extent, bounds, request).await)
+            Ok(respond(
+                &*store,
+                range_reader,
+                &base,
+                policy,
+                max_extent,
+                bounds,
+                request,
+            )
+            .await)
         })
     }
 }
@@ -2503,6 +2537,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
 /// would be asserted rather than measured.
 async fn respond<R, B>(
     store: &R,
+    range_reader: Option<RangeReader<R>>,
     base: &str,
     policy: VerifyPolicy,
     max_extent: Option<u32>,
@@ -2583,6 +2618,7 @@ where
         let mut principal = None;
         let mut response = answer(
             store,
+            range_reader,
             base,
             policy,
             max_extent,
@@ -2810,6 +2846,7 @@ fn served(
 )]
 async fn answer<R, B>(
     store: &R,
+    range_reader: Option<RangeReader<R>>,
     base: &str,
     policy: VerifyPolicy,
     max_extent: Option<u32>,
@@ -2899,6 +2936,7 @@ where
 
     answer_intent_or_other(
         store,
+        range_reader,
         policy,
         bounds,
         extensions,
@@ -2922,6 +2960,7 @@ where
 )]
 async fn answer_intent_or_other<R, B>(
     store: &R,
+    range_reader: Option<RangeReader<R>>,
     policy: VerifyPolicy,
     mut bounds: Bounds<'_>,
     extensions: &Extensions,
@@ -3054,6 +3093,7 @@ where
             // unauthenticated peer reaches most cheaply.
             let outcome = dispatch_within(
                 store,
+                range_reader,
                 admitted,
                 Vec::new(),
                 policy,
@@ -3064,10 +3104,8 @@ where
 
             // 2 — the byte charge, on the buffer that came BACK.
             //
-            // **CAPACITY, not length**: the allocation is what stays
-            // resident, `Bytes::from` shrinks nothing, and an accounting
-            // that under-counts is not an accounting. A `404` charges 0
-            // and a short read charges the short read.
+            // Owned bodies pay for spare capacity too. A pinned range
+            // already holds its shield charge and takes zero bytes here.
             //
             // **Taken while the permit is still held.** That ordering is
             // the whole reason the permit is a bound on the uncharged
@@ -3431,6 +3469,7 @@ where
 
     let outcome = dispatch_within(
         store,
+        None,
         write.admitted,
         content,
         policy,
@@ -3523,6 +3562,7 @@ pub(crate) async fn publication_reply(
 /// `Drain::Drained` and the connection stays usable.
 async fn dispatch_within<R: RootStore + BinStore>(
     store: &R,
+    range_reader: Option<RangeReader<R>>,
     admitted: Admitted<'_>,
     content: Vec<u8>,
     policy: VerifyPolicy,
@@ -3532,7 +3572,10 @@ async fn dispatch_within<R: RootStore + BinStore>(
     // The race is INSIDE the clock, the same nesting the accept uses: a
     // `None` deadline is a store that cannot stop answering, and it is
     // not a licence to outlive the drain.
-    let raced = until_draining(draining, dispatch(store, admitted, content, policy));
+    let raced = until_draining(
+        draining,
+        dispatch_with_reader(store, admitted, content, policy, range_reader),
+    );
     let Some(deadline) = deadline else {
         return raced.await.unwrap_or_else(Outcome::unavailable);
     };

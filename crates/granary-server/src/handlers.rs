@@ -19,10 +19,11 @@
 //! not an accept set (§7.1).
 //!
 //! **No hyper type and no tokio primitive.** Every parameter is a `&str`,
-//! a plain value, or an owned `Vec<u8>`, and the only awaits are on the
-//! seam's own futures — so the same functions serve the HTTP adapter, an
-//! in-process embedding and the simulator without any of them inheriting
-//! a runtime choice. Both seam traits are RPITIT and therefore
+//! a plain value, an owned `Vec<u8>`, or an optional range reader (a
+//! plain function pointer), and the only awaits are on the seam's own
+//! futures or the boxed store future that reader returns — so the same
+//! functions serve the HTTP adapter, an in-process embedding and the
+//! simulator without any of them inheriting a runtime choice. Both seam traits are RPITIT and therefore
 //! dyn-incompatible, so the store arrives as a generic bound and never as
 //! `&dyn`.
 //!
@@ -40,7 +41,7 @@
 
 use crate::admission::{Admitted, INGEST_UNPACKED_SUM_MAX, Operation};
 use crate::policy::VerifyPolicy;
-use crate::wire::{ETag, Outcome};
+use crate::wire::{ETag, Outcome, ResponseBody};
 use granary_core::binfmt::BIN_MAX_BYTES;
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
@@ -49,7 +50,16 @@ use granary_core::rootstore::{
 };
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use granary_store::verify::{BinVerifyError, verify_bin};
+use std::future::Future;
 use std::num::NonZeroU64;
+use std::pin::Pin;
+
+/// Only the opt-in reader needs a boxed future. Its borrows end with
+/// the dispatch, including when the deadline or drain wins the race.
+pub(crate) type RangeFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ResponseBody, RootStoreError>> + Send + 'a>>;
+pub(crate) type RangeReader<R> =
+    for<'a> fn(&'a R, &'a [u8; DIGEST_LEN], u64, u32) -> RangeFuture<'a>;
 
 // --------------------------------------------------------- shared decisions
 
@@ -594,12 +604,8 @@ pub(crate) async fn put_bin<R: RootStore + BinStore>(
 ///
 /// **The extent is declared from the offset this function ASKED FOR,
 /// because it is the only offset that exists here.**
-/// `BinStore::get_bin_range` answers a bare `Vec<u8>` and carries no
-/// extent of its own, so `Outcome::bin_range` derives the width from the
-/// body — a short read narrows the extent honestly — and the `first-pos`
-/// can only be the one that was requested. Anything else would be
-/// invented, and would emit a `Content-Range` over a slice the request
-/// never named, self-consistently.
+/// Neither reader supplies its own extent. The delivered width and
+/// the requested offset determine the inclusive range, even on a short read.
 ///
 /// **That is not the server-side twin of §7.2's check 1, and calling it
 /// one would be backwards.** Check 1 is the CLIENT comparing the
@@ -656,21 +662,33 @@ pub(crate) async fn put_bin<R: RootStore + BinStore>(
 /// and for a transport failure, and it carries no discriminator, so `416`
 /// here would report a store outage to the client as a bad range. `416`
 /// is reachable on exactly one route, and that route is in the gate.
+///
+/// # Cancellation safety
+/// Dropping the read cancels the store future and releases any pin.
+/// Retry the entire range.
 pub(crate) async fn get_bin_range<R: RootStore + BinStore>(
     store: &R,
     digest: &[u8; DIGEST_LEN],
     offset: u64,
     len: u32,
+    range_reader: Option<RangeReader<R>>,
 ) -> Outcome {
-    match store.get_bin_range(digest, offset, len).await {
+    let result = match range_reader {
+        Some(read) => read(store, digest, offset, len).await,
+        None => store
+            .get_bin_range(digest, offset, len)
+            .await
+            .map(ResponseBody::Owned),
+    };
+    match result {
         // An OVER-read, refused. A short read is a success (§7.2) and
         // falls through to the arm below, where the extent narrows to
         // match it.
-        Ok(bytes) if !within_cap(&bytes, seam_read_bound(offset, len)) => {
+        Ok(bytes) if !within_cap(bytes.as_ref(), seam_read_bound(offset, len)) => {
             contract_violation(SeamContract::OverRead)
         }
         // The SAME offset that was given to the seam.
-        Ok(bytes) => Outcome::bin_range(offset, bytes)
+        Ok(bytes) => Outcome::bin_range_body(offset, bytes)
             .unwrap_or_else(|| contract_violation(SeamContract::Extent)),
         Err(RootStoreError::NotFound) => Outcome::not_found(),
         Err(error) => seam_failure(&error),
@@ -990,12 +1008,33 @@ pub(crate) async fn write_hint<R: RootStore + BinStore>(
 /// binary is the ingest task's decision, not a property this crate can
 /// enforce from here.
 ///
+/// Bin ranges use [`BinStore::get_bin_range`] and return owned bytes.
+///
+/// # Cancellation safety
+/// Dropping the dispatch cancels the active store future. A write may
+/// already have reached the store.
+///
 /// [`GrainService`]: crate::GrainService
 pub async fn dispatch<R: RootStore + BinStore>(
     store: &R,
     admitted: Admitted<'_>,
     body: Vec<u8>,
     policy: VerifyPolicy,
+) -> Outcome {
+    dispatch_with_reader(store, admitted, body, policy, None).await
+}
+
+/// The service selects a reader only for admitted bin ranges.
+///
+/// # Cancellation safety
+/// Dropping the dispatch drops the active store future and any pin
+/// it holds. A write may already have reached the store.
+pub(crate) async fn dispatch_with_reader<R: RootStore + BinStore>(
+    store: &R,
+    admitted: Admitted<'_>,
+    body: Vec<u8>,
+    policy: VerifyPolicy,
+    range_reader: Option<RangeReader<R>>,
 ) -> Outcome {
     // No wildcard arm: a new operation is routed here or does not
     // compile.
@@ -1009,7 +1048,7 @@ pub async fn dispatch<R: RootStore + BinStore>(
             digest,
             offset,
             len,
-        } => get_bin_range(store, digest, *offset, *len).await,
+        } => get_bin_range(store, digest, *offset, *len, range_reader).await,
         Operation::PutMeta { volume, id } => put_meta(store, volume, id, body).await,
         Operation::GetMeta { volume, id } => get_meta(store, volume, id).await,
         Operation::PutRoot { volume, seq } => put_root(store, volume.as_str(), *seq, body).await,

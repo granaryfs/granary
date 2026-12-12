@@ -38,6 +38,7 @@ use granary_core::rootstore::SEQ_KEY_DIGITS;
 use granary_core::rootstore::{HintRead, HintToken, RootStore, RootStoreError, filter_above};
 use granary_net::accept::{H2_MAX_CONCURRENT_STREAMS, MAX_CONNECTIONS};
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
+use granary_store::shield::{ShieldConfig, ShieldMode, ShieldedStore};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Frame};
 use hyper::header::HeaderName;
@@ -1297,6 +1298,7 @@ async fn the_public_wire_bytes_handle_reads_what_the_service_actually_served() {
     let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target:?}: {e}"));
     let response = answer(
         &*service.store,
+        service.range_reader,
         &service.base,
         service.policy,
         service.max_extent,
@@ -1376,6 +1378,7 @@ async fn an_admission_refused_body_is_still_counted() {
     let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target:?}: {e}"));
     let response = answer(
         &*service.store,
+        service.range_reader,
         &service.base,
         service.policy,
         service.max_extent,
@@ -1789,6 +1792,7 @@ async fn against_stalled(
     let declared = u64::try_from(body.len()).unwrap_or(u64::MAX);
     answer(
         &store,
+        None,
         "",
         // SEAM-ONLY, so the row is about the DEADLINE and not about
         // whether a body verifies: a verifying policy would refuse
@@ -2118,6 +2122,7 @@ async fn through(
     let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target:?}: {e}"));
     answer(
         &*service.store,
+        service.range_reader,
         &service.base,
         service.policy,
         service.max_extent,
@@ -2218,6 +2223,31 @@ async fn read_under<R: RootStore + BinStore>(
     target: &str,
     range: Option<&str>,
 ) -> Response<Full<Bytes>> {
+    read_under_with_body(
+        store,
+        read_budget,
+        read_permits,
+        permit_wait,
+        target,
+        range,
+        Full::new(Bytes::new()),
+    )
+    .await
+}
+
+async fn read_under_with_body<R, B>(
+    store: &R,
+    read_budget: &Arc<ReadBudget>,
+    read_permits: &Semaphore,
+    permit_wait: Duration,
+    target: &str,
+    range: Option<&str>,
+    body: B,
+) -> Response<Full<Bytes>>
+where
+    R: RootStore + BinStore,
+    B: Body<Data = Bytes, Error = Infallible> + Unpin,
+{
     let budget = Arc::new(WriteBudget::new(WRITE_BODY_BUDGET_BYTES));
     let permits = Semaphore::new(verify_permits(TEST_WORKER_THREADS));
     // Held for the whole await: dropping the sender closes the
@@ -2246,6 +2276,7 @@ async fn read_under<R: RootStore + BinStore>(
     let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target:?}: {e}"));
     answer(
         store,
+        None,
         "",
         VerifyPolicy::seam_only(),
         Some(DECLARED_MAX_EXTENT),
@@ -2254,8 +2285,8 @@ async fn read_under<R: RootStore + BinStore>(
         &uri,
         &headers,
         &hyper::http::Extensions::new(),
-        Some(0),
-        Full::new(Bytes::new()),
+        body.size_hint().exact(),
+        body,
         &mut None,
         &mut None,
         &mut None,
@@ -2273,8 +2304,11 @@ const WIDE: &str = "bytes=0-65535";
 
 /// A store holding one bin of `len` bytes, and its target.
 async fn planted(len: usize) -> (FakeSeam, String) {
+    planted_body(vec![0x5a_u8; len]).await
+}
+
+async fn planted_body(body: Vec<u8>) -> (FakeSeam, String) {
     let store = FakeSeam::default();
-    let body = vec![0x5a_u8; len];
     let digest = *GrainId::of(&body).digest();
     let planted = store.put_bin(&digest, body).await;
     assert!(planted.is_ok(), "planting the bin");
@@ -2670,6 +2704,7 @@ async fn answered_under(
     let _drained = store.taken();
     let response = answer(
         store,
+        None,
         "",
         VerifyPolicy::seam_only(),
         Some(DECLARED_MAX_EXTENT),
@@ -3449,6 +3484,7 @@ fn driven(
         let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target:?}: {e}"));
         answer(
             &*store,
+            None,
             "",
             VerifyPolicy::seam_only(),
             Some(DECLARED_MAX_EXTENT),
@@ -3827,8 +3863,6 @@ impl BinStore for RoomySeam {
 /// allocation and shrinks it only on an exact fit — so a budget
 /// charging `len()` under-counts by whatever the producer overshot,
 /// and a budget that under-counts admits more than it says it does.
-/// Every other row in this file uses a seam whose buffers are exactly
-/// sized, which is precisely why `len()` would pass all of them.
 #[tokio::test]
 async fn the_charge_is_the_capacity_and_not_the_length() {
     let (read_budget, read_permits) = ample_read();
@@ -3853,6 +3887,123 @@ async fn the_charge_is_the_capacity_and_not_the_length() {
     );
     drop(response);
     assert_eq!(read_budget.in_flight(), 0);
+}
+
+/// The default owned range body has spare capacity. The read budget
+/// charges that capacity, the short response declares the delivered
+/// extent, and an over-read holds no response bytes.
+#[tokio::test]
+async fn default_owned_range_bodies_preserve_the_http_range_and_read_budget_contract() {
+    let digest = [0xCC_u8; DIGEST_LEN];
+    let target = format!("/bin/{}", hex64(&digest));
+    let service = GrainService::new(Arc::new(RoomySeam), "", TEST_WORKER_THREADS);
+    let short = service
+        .request_for_test(range_request(&target, "bytes=10-2009"))
+        .await;
+    assert_eq!(short.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        short
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 10-1009/*")
+    );
+    assert_eq!(service.read_budget().in_flight(), ROOMY_CAPACITY as u64);
+    assert_eq!(service.read_permits_available(), READ_PERMITS);
+    let bytes = body_of(short);
+    assert_eq!(bytes, vec![0x5a; ROOMY_LEN]);
+    assert_eq!(service.read_budget().in_flight(), ROOMY_CAPACITY as u64);
+    drop(bytes);
+    assert_eq!(service.read_budget().in_flight(), 0);
+
+    let over = service
+        .request_for_test(range_request(&target, "bytes=10-17"))
+        .await;
+    assert_eq!(over.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!over.headers().contains_key(CONTENT_RANGE));
+    assert!(body_of(over).is_empty());
+    assert_eq!(service.read_budget().in_flight(), 0);
+    assert_eq!(service.read_permits_available(), READ_PERMITS);
+}
+
+fn range_request(target: &str, range: &str) -> Request<Full<Bytes>> {
+    Request::get(target)
+        .header(RANGE, range)
+        .body(Full::new(Bytes::new()))
+        .unwrap_or_else(|e| panic!("range request: {e}"))
+}
+
+/// A configured cap alone leaves ordinary delivery on the vector path.
+/// The opt-in clone pins the retained frame, then charges a distinct
+/// frame to the original service's budget while that pin is live.
+#[tokio::test]
+async fn only_the_opt_in_service_and_its_clones_use_delivery_pins() {
+    let (inner, target) = planted_body(b"01234567".to_vec()).await;
+    let config = ShieldConfig {
+        mode: ShieldMode::Retain,
+        max_extent: 4,
+        max_fills: 1,
+        max_waiters_per_fill: 1,
+        retain_max_bytes: 8,
+        retain_max_entries: 2,
+    };
+    let store = Arc::new(
+        ShieldedStore::builder(inner, config)
+            .memory_ceiling(8)
+            .delivery_pin_cap(4)
+            .build(),
+    );
+    let ordinary = GrainService::new(Arc::clone(&store), "", TEST_WORKER_THREADS);
+    let first = || range_request(&target, "bytes=4-7");
+    let owned = body_of(ordinary.request_for_test(first()).await);
+    assert_eq!(owned, b"4567".as_slice());
+    assert_eq!(ordinary.read_budget().in_flight(), 4);
+    assert_eq!(store.stats().peak_delivery_pinned_bytes(), 0);
+    drop(owned);
+    assert_eq!(ordinary.read_budget().in_flight(), 0);
+
+    let service = ordinary.with_shielded_delivery();
+    let connection = service.clone();
+    let response = connection.request_for_test(first()).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        field(&response, &CONTENT_RANGE).as_deref(),
+        Some("bytes 4-7/*")
+    );
+    let pinned = body_of(response);
+    assert_eq!(pinned, b"4567".as_slice());
+    assert_eq!(store.stats().delivery_pinned_bytes(), 4);
+    assert_eq!(store.stats().hits(), 1);
+    assert_eq!(connection.read_budget().in_flight(), 0);
+    assert_eq!(connection.read_permits_available(), READ_PERMITS);
+
+    let tail = pinned.slice(1..);
+    drop(pinned);
+    let second = || range_request(&target, "bytes=0-3");
+    let copy = body_of(connection.request_for_test(second()).await);
+    assert_eq!(copy, b"0123".as_slice());
+    assert_eq!(store.stats().delivery_cap_fallback_copies(), 1);
+    assert_eq!(service.read_budget().in_flight(), 4);
+    assert_eq!(service.read_permits_available(), READ_PERMITS);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 4);
+    let hit = body_of(service.request_for_test(second()).await);
+    assert_eq!(hit, copy);
+    assert_eq!(store.stats().delivery_cap_fallback_copies(), 2);
+    assert_eq!(store.stats().origin_reads(), 2);
+    assert_eq!(connection.read_budget().in_flight(), 8);
+    drop(hit);
+
+    let shared = body_of(service.request_for_test(first()).await);
+    assert_eq!(shared, b"4567".as_slice());
+    assert_eq!(tail.as_ptr(), shared.slice(1..).as_ptr());
+    assert_eq!(store.stats().delivery_pinned_bytes(), 4);
+    drop(tail);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 4);
+    drop(shared);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+    assert_eq!(service.read_budget().in_flight(), 4);
+    drop(copy);
+    assert_eq!(service.read_budget().in_flight(), 0);
 }
 
 /// **The read permit is held ACROSS the store call**, which is
@@ -4066,6 +4217,67 @@ async fn a_shed_gives_up_its_bytes_before_the_drain() {
          bytes are gone by then, and holding a slot for a peer-paced \
          await would shed reads this process could serve"
     );
+}
+
+/// Records the drain's first poll and stays pending until the gate opens.
+struct BlockedDrain<'a> {
+    open: &'a AtomicBool,
+    polled: &'a AtomicBool,
+}
+
+impl Body for BlockedDrain<'_> {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.polled.store(true, Ordering::SeqCst);
+        if self.open.load(Ordering::SeqCst) {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// The read budget has room for the owned body's length but refuses its
+/// capacity. The shed releases the body and permit before the drain can
+/// complete, with zero bytes charged.
+#[tokio::test]
+async fn shedding_a_roomy_owned_range_releases_the_permit_before_a_blocked_drain() {
+    let read_budget = Arc::new(ReadBudget::new(ROOMY_LEN as u64));
+    let read_permits = Arc::new(Semaphore::new(READ_PERMITS));
+    let target = format!("/bin/{}", hex64(&[0xCC_u8; DIGEST_LEN]));
+    let open = AtomicBool::new(false);
+    let polled = AtomicBool::new(false);
+    let mut response = pin!(read_under_with_body(
+        &RoomySeam,
+        &read_budget,
+        &read_permits,
+        VERIFY_PERMIT_MAX_WAIT,
+        &target,
+        Some("bytes=10-2009"),
+        BlockedDrain {
+            open: &open,
+            polled: &polled
+        },
+    ));
+    let cx = &mut Context::from_waker(Waker::noop());
+    assert!(response.as_mut().poll(cx).is_pending());
+    assert!(
+        polled.load(Ordering::SeqCst),
+        "the request parked inside the drain"
+    );
+    assert_eq!(read_budget.in_flight(), 0);
+    assert_eq!(read_permits.available_permits(), READ_PERMITS);
+    open.store(true, Ordering::SeqCst);
+    let Poll::Ready(response) = response.poll(cx) else {
+        panic!("opening the drain gate releases the response");
+    };
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body_of(response).is_empty());
 }
 
 // ----------------------------------------- the instrumentation floor
@@ -4501,6 +4713,7 @@ async fn instrumented<R: RootStore + BinStore>(
     }
     respond(
         store,
+        None,
         "",
         VerifyPolicy::seam_only(),
         Some(DECLARED_MAX_EXTENT),

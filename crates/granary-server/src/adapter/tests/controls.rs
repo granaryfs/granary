@@ -121,6 +121,7 @@ where
     };
     respond(
         &*service.store,
+        service.range_reader,
         "",
         service.policy,
         service.max_extent,

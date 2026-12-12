@@ -639,7 +639,7 @@ fn the_declared_extent_names_the_offset_the_handler_asked_for() {
         ..Fake::default()
     };
     let digest = digest_of(b"whatever");
-    let outcome = block_on(get_bin_range(&store, &digest, 100, 100));
+    let outcome = block_on(get_bin_range(&store, &digest, 100, 100, None));
 
     assert_eq!(outcome.status(), Status::PartialContent);
     let extent = outcome.extent().expect("a 206 always carries its extent");
@@ -687,7 +687,7 @@ fn a_backend_error_from_a_ranged_read_is_500_and_never_416() {
             bin_range: Err(error.clone()),
             ..Fake::default()
         };
-        let outcome = block_on(get_bin_range(&store, &digest, 0, 10));
+        let outcome = block_on(get_bin_range(&store, &digest, 0, 10, None));
         assert_eq!(
             (outcome.status(), outcome.error()),
             (Status::InternalServerError, Some(ErrorToken::Internal)),
@@ -705,7 +705,7 @@ fn a_backend_error_from_a_ranged_read_is_500_and_never_416() {
         bin_range: Err(RootStoreError::NotFound),
         ..Fake::default()
     };
-    let outcome = block_on(get_bin_range(&store, &digest, 0, 10));
+    let outcome = block_on(get_bin_range(&store, &digest, 0, 10, None));
     assert_eq!(
         (outcome.status(), outcome.error()),
         (Status::NotFound, Some(ErrorToken::NotFound))
@@ -725,7 +725,7 @@ fn a_seam_answer_longer_than_the_range_requested_is_refused() {
             bin_range: Ok(vec![1u8; served]),
             ..Fake::default()
         };
-        let outcome = block_on(get_bin_range(&store, &digest, 0, len));
+        let outcome = block_on(get_bin_range(&store, &digest, 0, len, None));
         assert_eq!(
             (outcome.status(), outcome.error()),
             (Status::InternalServerError, Some(ErrorToken::Internal)),
@@ -742,7 +742,7 @@ fn a_seam_answer_longer_than_the_range_requested_is_refused() {
             bin_range: Ok(vec![1u8; served]),
             ..Fake::default()
         };
-        let outcome = block_on(get_bin_range(&store, &digest, 100, 10));
+        let outcome = block_on(get_bin_range(&store, &digest, 100, 10, None));
         assert_eq!(outcome.status(), Status::PartialContent, "{served} bytes");
         let width = u64::try_from(served).expect("a test fixture fits a u64");
         let extent = outcome.extent().expect("a 206 always carries its extent");
@@ -818,7 +818,7 @@ fn an_empty_ranged_read_is_500_rather_than_a_zero_width_206() {
         bin_range: Ok(Vec::new()),
         ..Fake::default()
     };
-    let outcome = block_on(get_bin_range(&store, &digest_of(b"x"), 0, 10));
+    let outcome = block_on(get_bin_range(&store, &digest_of(b"x"), 0, 10, None));
     assert_eq!(outcome.status(), Status::InternalServerError);
     assert_eq!(outcome.extent(), None);
 }
@@ -845,7 +845,7 @@ fn the_seam_bound_is_what_is_left_below_the_ceiling() {
         bin_range: Ok(vec![1u8]),
         ..Fake::default()
     };
-    let outcome = block_on(get_bin_range(&store, &digest, last, u32::MAX));
+    let outcome = block_on(get_bin_range(&store, &digest, last, u32::MAX, None));
     assert_eq!(outcome.status(), Status::PartialContent);
     assert_eq!(
         outcome
@@ -863,8 +863,8 @@ fn the_seam_bound_is_what_is_left_below_the_ceiling() {
     };
     assert_eq!(
         (
-            block_on(get_bin_range(&store, &digest, last, u32::MAX)).status(),
-            block_on(get_bin_range(&store, &digest, last, u32::MAX)).error()
+            block_on(get_bin_range(&store, &digest, last, u32::MAX, None)).status(),
+            block_on(get_bin_range(&store, &digest, last, u32::MAX, None)).error()
         ),
         (Status::InternalServerError, Some(ErrorToken::Internal)),
         "§7.1: no legal bin has a byte at BIN_MAX_BYTES"
@@ -877,7 +877,7 @@ fn the_seam_bound_is_what_is_left_below_the_ceiling() {
         ..Fake::default()
     };
     assert_eq!(
-        block_on(get_bin_range(&store, &digest, 100, 100)).status(),
+        block_on(get_bin_range(&store, &digest, 100, 100, None)).status(),
         Status::PartialContent,
         "§7.1: a fully specified int-range is served as asked"
     );
@@ -1457,7 +1457,7 @@ fn a_refused_stored_hint_is_404_and_the_other_reads_stay_500() {
         block_on(get_meta(&store, "v1", &id)).status(),
         block_on(get_root(&store, "v1", 1)).status(),
         block_on(max_seq(&store, "v1")).status(),
-        block_on(get_bin_range(&store, &digest_of(b"x"), 0, 10)).status(),
+        block_on(get_bin_range(&store, &digest_of(b"x"), 0, 10, None)).status(),
     ] {
         assert_eq!(
             status,
@@ -1882,7 +1882,10 @@ fn no_response_ever_relays_a_store_key() {
                 internal,
                 block_on(put_bin(&store, &digest, body.clone(), SEAM_ONLY)),
             ),
-            (internal, block_on(get_bin_range(&store, &digest, 0, 10))),
+            (
+                internal,
+                block_on(get_bin_range(&store, &digest, 0, 10, None)),
+            ),
             (
                 internal,
                 block_on(put_meta(&store, "v1", &id, body.clone())),
@@ -2159,7 +2162,7 @@ fn every_handler_future_is_send() {
     let digest = digest_of(&body);
     let id = GrainId::of(&body);
     assert_send(put_bin(&store, &digest, body.clone(), SEAM_ONLY));
-    assert_send(get_bin_range(&store, &digest, 0, 1));
+    assert_send(get_bin_range(&store, &digest, 0, 1, None));
     assert_send(put_meta(&store, "v1", &id, body.clone()));
     assert_send(get_meta(&store, "v1", &id));
     assert_send(put_root(&store, "v1", 1, body.clone()));
