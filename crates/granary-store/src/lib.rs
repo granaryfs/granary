@@ -16,7 +16,7 @@
 
 #[cfg(feature = "backend")]
 pub mod backend;
-// NOT feature-gated, unlike every other module here: `bounds` holds two
+// Available without features: `bounds` holds two
 // `u64`s derived from granary-core values alone, and gating them behind
 // `backend` would make naming a number cost the whole `object_store`
 // closure. `backend` re-exports both, so its existing callers are
@@ -29,6 +29,8 @@ pub mod crypto;
 // With `backend`, which owns the object_store dependency it plugs into.
 #[cfg(feature = "backend")]
 pub mod http_client;
+// The shield depends only on the store traits in granary-core.
+pub mod shield;
 // Gated with `codec` for the same reason `verify` below is: the probe's
 // whole body is a `verify_bin` call. Test/fuzz instrumentation shipped
 // in `src/` and not behind `cfg(test)`, deliberately — an integration
