@@ -22,7 +22,7 @@ fn keys_of(signers: &[&SigningKey]) -> TrustedKeys {
     TrustedKeys::new(signers.iter().map(|k| *k.public_key())).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn draft(volume: &str, seq: u64, parent: Option<GrainId>) -> RootDoc {
+pub(crate) fn draft(volume: &str, seq: u64, parent: Option<GrainId>) -> RootDoc {
     RootDoc {
         volume: VolumeName::new(volume.to_owned()).unwrap_or_else(|e| panic!("{e}")),
         seq,
@@ -43,13 +43,7 @@ fn draft(volume: &str, seq: u64, parent: Option<GrainId>) -> RootDoc {
 
 /// A root signed by each of `signers`, in order, over its own signing
 /// prefix — the way a publisher signs.
-fn signed_root(
-    volume: &str,
-    seq: u64,
-    parent: Option<GrainId>,
-    signers: &[&SigningKey],
-) -> Vec<u8> {
-    let mut doc = draft(volume, seq, parent);
+pub(crate) fn signed_root(mut doc: RootDoc, signers: &[&SigningKey]) -> Vec<u8> {
     let prefix = root::signing_prefix_of(&doc).unwrap_or_else(|e| panic!("{e}"));
     for signer in signers {
         doc.sigs.push(RootSig {
@@ -62,7 +56,7 @@ fn signed_root(
 
 /// A seq-1 root, the simplest valid head.
 fn first_root(signers: &[&SigningKey]) -> Vec<u8> {
-    signed_root(VOL, 1, None, signers)
+    signed_root(draft(VOL, 1, None), signers)
 }
 
 // ------------------------------------------------------------ key set
@@ -197,7 +191,7 @@ fn head_refuses_bytes_that_do_not_decode() {
 #[test]
 fn head_refuses_a_root_of_another_volume() {
     let k = key(1);
-    let bytes = signed_root("other-vol", 1, None, &[&k]);
+    let bytes = signed_root(draft("other-vol", 1, None), &[&k]);
     assert_eq!(
         check_head(&bytes, VOL, 1, &keys_of(&[&k])),
         Err(HeadError::Identity(RootIdentityError::VolumeMismatch {
@@ -223,7 +217,7 @@ fn head_refuses_a_root_at_another_seq() {
 #[test]
 fn head_checks_identity_before_it_reads_a_signature() {
     let (trusted, stranger) = (key(1), key(9));
-    let bytes = signed_root("other-vol", 1, None, &[&stranger]);
+    let bytes = signed_root(draft("other-vol", 1, None), &[&stranger]);
     assert!(matches!(
         check_head(&bytes, VOL, 1, &keys_of(&[&trusted])),
         Err(HeadError::Identity(
