@@ -10,7 +10,7 @@
 //! `granary-server`, `granary-cli`) and its own `tests/` directory
 //! (`crates/granary-client/tests/`), so the module's own tests move
 //! out of the parent file while it keeps its path and declares
-//! `#[cfg(test)] mod tests;` — the sibling-directory form.
+//! `#[cfg(test)] pub(crate) mod tests;` — the sibling-directory form.
 #![cfg(test)]
 #![expect(
     clippy::disallowed_methods,
@@ -237,6 +237,10 @@ fn vol(s: &str) -> VolumeName {
 /// test double, matching `Clock`/`Rng`'s pinned-value pattern.
 struct FixedFreeSpace(FreeSpaceInfo);
 
+pub(crate) fn fixed_free_space(info: FreeSpaceInfo) -> Box<dyn FreeSpace> {
+    Box::new(FixedFreeSpace(info))
+}
+
 impl FreeSpace for FixedFreeSpace {
     fn free_space(&self) -> io::Result<FreeSpaceInfo> {
         Ok(self.0)
@@ -281,10 +285,10 @@ impl FreeSpace for CountingFreeSpace {
 /// sandbox could put under 1 GiB, silently no-opping every insert
 /// in a test that never meant to exercise the gate at all).
 fn plenty() -> Box<dyn FreeSpace> {
-    Box::new(FixedFreeSpace(FreeSpaceInfo {
+    fixed_free_space(FreeSpaceInfo {
         free_bytes: 1_000_000_000_000,
         capacity_bytes: 2_000_000_000_000,
-    }))
+    })
 }
 
 fn open(dir: &Path, quota: u64) -> Cache {
@@ -2370,6 +2374,11 @@ fn ql_oversized_file_that_hashes_to_its_id_is_refused_before_read() {
 }
 
 struct ErringFreeSpace;
+
+pub(crate) fn erring_free_space() -> Box<dyn FreeSpace> {
+    Box::new(ErringFreeSpace)
+}
+
 impl FreeSpace for ErringFreeSpace {
     fn free_space(&self) -> io::Result<FreeSpaceInfo> {
         Err(io::Error::other("simulated free-space query failure"))
@@ -2379,9 +2388,8 @@ impl FreeSpace for ErringFreeSpace {
 #[test]
 fn ql_free_space_query_error_is_fail_safe() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open_with_free_space(&dir.0, 1_000_000, &origin(), Box::new(ErringFreeSpace))
-            .unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open_with_free_space(&dir.0, 1_000_000, &origin(), erring_free_space())
+        .unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = id_of(91);
 
     cache.insert(&id, &bytes);

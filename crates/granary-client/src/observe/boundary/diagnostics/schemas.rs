@@ -1007,6 +1007,16 @@ pub(super) static MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META: Met
                 "wants_total",
                 "cache_hits",
                 "cache_misses",
+                "ram_hits",
+                "ram_misses",
+                "ram_evictions",
+                "ram_oversized_bypasses",
+                "ram_entries",
+                "ram_bytes",
+                "ram_peak_entries",
+                "ram_peak_bytes",
+                "ram_max_entries",
+                "ram_max_bytes",
             ],
             Identifier(&MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_SITE),
         ),
@@ -1826,6 +1836,16 @@ pub(in crate::observe::boundary) fn numeric(name: &str) -> bool {
             | "adoption_cap"
             | "cache_hits"
             | "cache_misses"
+            | "ram_hits"
+            | "ram_misses"
+            | "ram_evictions"
+            | "ram_oversized_bypasses"
+            | "ram_entries"
+            | "ram_bytes"
+            | "ram_peak_entries"
+            | "ram_peak_bytes"
+            | "ram_max_entries"
+            | "ram_max_bytes"
             | "candidate"
             | "dropped"
             | "dropped_bytes"

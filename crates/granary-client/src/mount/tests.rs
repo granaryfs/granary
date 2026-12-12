@@ -2087,30 +2087,15 @@ fn still_compares_a_cached_root_backdated_by_a_year() {
     );
 }
 
-/// `fetch_grain` must refuse bytes SHORTER than the
-/// manifest declares. The fetcher rejects a grain longer than
-/// declared but not a short one, and the mount skips `emit_target`
-/// where `gran cat`'s own `GrainLenMismatch` lives — this seam is
-/// the only place the check exists, and nothing pinned it.
+/// `fetch_grain` must refuse bytes SHORTER than the manifest declares.
+/// The mount skips `emit_target`, where `gran cat` checks the exact length.
+/// On disk and wire deliveries the fetcher already refuses LONG grains
+/// with `FetchError::OverDeclared`, so only a short grain can reach
+/// `check_fetched_grain` with the wrong length on those paths.
 ///
-/// **Only the SHORT direction, deliberately.** This test's own
-/// production check is `bytes.len() != unpacked_len` — an inequality,
-/// not a one-sided comparison — but the LONG direction, a
-/// `bytes.len()` ABOVE `unpacked_len`, is unreachable at this call
-/// site to construct honestly: the fetcher's own residency guard
-/// already refuses an over-wide grain UPSTREAM, so `fetch_grain`
-/// never sees one — the `outcome.map_err(...)` a few lines above this
-/// method's own length check returns `Err` first, with
-/// [`FetchError::OverDeclared`]. That guard is on BOTH delivery
-/// paths, and saying so matters here because this call site is
-/// CACHE-FIRST: `finish()` covers the wire, and `deliver_cache_hit`
-/// only started covering a cache hit once the fetcher enforced that
-/// guard there too — before, this "unreachable" was false for exactly
-/// the cached case. This check's `!=` form is still correct (it is
-/// the seam's own stated contract, answering for itself rather than
-/// trusting the fetcher's upstream guard across the boundary), and
-/// the SHORT direction below is the only one this test can honestly
-/// assert without fabricating a fixture that proves nothing.
+/// Retained grains bypass the fetcher. The mount's independent length
+/// check covers both directions on RAM hits, exercised in `ram.rs` by
+/// `verification_and_binmap_checks_apply_before_retention_and_on_hits`.
 #[test]
 fn fetch_grain_refuses_a_grain_shorter_than_declared() {
     let tree = PublishedTree::publish("short-grain");
@@ -3899,4 +3884,5 @@ impl MountMetrics for ChmodBeforeReservedSeq {
     }
 }
 
+mod ram;
 mod writable;

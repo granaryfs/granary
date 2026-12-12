@@ -527,6 +527,7 @@ impl<R: BinStore + Sync> Grains<'_, R> {
             id,
             unpacked_len,
         )
+        .map(|(bytes, _)| bytes)
     }
 }
 

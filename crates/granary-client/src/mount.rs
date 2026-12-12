@@ -25,11 +25,13 @@ use granary_fuse::FUSE_SERVE_LIMITS;
 use granary_net::config::SIGNING_KEY_LEN;
 use granary_vfs::{AttrPolicy, GrainUnavailable, Snapshot, SnapshotError};
 
-use crate::cache::{Cache, CacheError, CacheOrigin};
+use crate::cache::{Cache, CacheError, CacheOrigin, InsertOutcome};
 use crate::fetcher::{FetchState, Fetcher, Want};
 use crate::resolve::{
     AnchorError, MetadataBudget, Preamble, ResolveError, RootVerifier, preamble, resolve_root,
 };
+
+mod ram;
 
 /// How a mount decides what content to trust. Three modes, no
 /// silent default — omitting all three is an error, not a fallback.
@@ -373,6 +375,12 @@ impl From<ResolveError> for MountError {
 /// A binmap's entries and its bin table, which the entries index by ordinal.
 pub(crate) type Binmap<'a> = (&'a BTreeMap<GrainId, ShardEntry>, &'a [[u8; 32]]);
 
+#[derive(Clone, Copy)]
+enum ContentView<'a> {
+    ReadOnly,
+    Writable(Option<Binmap<'a>>),
+}
+
 /// The ranged wire read that fetches `id` at its declared `unpacked_len`,
 /// located through a binmap's entries and bin table. Shared by the
 /// mount's grain seam and [`crate::PublishedRevision`]'s preview, so the
@@ -419,15 +427,12 @@ pub(crate) fn fetch_checked_grain<R: BinStore>(
     want: Want,
     id: &GrainId,
     unpacked_len: u32,
-) -> Result<Vec<u8>, GrainUnavailable> {
-    let mut results = runtime
-        .block_on(fetcher.fetch(cache, [want]))
-        .map_err(|e| GrainUnavailable::new(e.to_string()))?;
-    let outcome = results
-        .remove(id)
+) -> Result<(Vec<u8>, Option<InsertOutcome>), GrainUnavailable> {
+    let (delivery, insert) = runtime.block_on(fetcher.fetch_one(cache, want));
+    let outcome = delivery
         .ok_or_else(|| GrainUnavailable::new(format!("{id}: the fetch produced no outcome")))?;
     let bytes = outcome.map_err(|e| GrainUnavailable::new(e.to_string()))?;
-    check_fetched_grain(id, unpacked_len, bytes)
+    Ok((check_fetched_grain(id, unpacked_len, bytes)?, insert))
 }
 
 /// The grain seam's contract, checked on the bytes a fetch returned for
@@ -437,14 +442,7 @@ fn check_fetched_grain(
     unpacked_len: u32,
     bytes: Vec<u8>,
 ) -> Result<Vec<u8>, GrainUnavailable> {
-    // Verify the returned bytes hash to the id before returning
-    // them — the fetcher already does this on BOTH delivery paths
-    // (`finish`'s own hash check on the wire; `Cache::get`'s, which
-    // is what makes a hit's id honest, on a cache hit), and doing it
-    // again here is the seam's stated
-    // contract: one hash on a path that just did a network round
-    // trip, in exchange for never trusting a borrowed invariant
-    // across a crate boundary this function is the edge of.
+    // Verify every delivery independently, including copies from RAM.
     if GrainId::of(&bytes) != *id {
         return Err(GrainUnavailable::new(format!(
             "{id}: fetched bytes do not hash to the id that named them"
@@ -481,6 +479,7 @@ pub struct MountSession<R> {
     /// `self`, so a value a `&mut self` method must be able to close has
     /// to live behind an `Option` the method can `take()`.
     cache: Option<Cache>,
+    ram: ram::RetainedGrains,
     /// The mode and verifier this session was opened with. A root accepted
     /// after open is checked against these, never against a key a caller
     /// hands in.
@@ -752,6 +751,7 @@ impl<R: RootStore + BinStore + Send + 'static> granary_fuse::MountBackend for Mo
             return Ok(());
         };
         self.report_read_path_instrument(crate::observe::TeardownCause::Shutdown);
+        self.ram = ram::RetainedGrains::default();
         // WARN HERE, not only in `Drop`.
         // `Drop` already warns on a close
         // failure, but `Drop` only reaches the close when `shutdown` was
@@ -775,6 +775,7 @@ crate::observe::OperatorDiagnostic::mount_session_shutdown_closing_the_cache_fai
         // consumes the value and performs no close: the crash guard is
         // the point.
         if let Some(cache) = self.cache.take() {
+            self.ram = ram::RetainedGrains::default();
             cache.abandon();
         }
     }
@@ -817,8 +818,8 @@ impl<R> MountSession<R> {
     /// **What it is FOR.** The cold whole-tree read measured granary
     /// 3.54x slower than CernVM-FS while moving 0.09%
     /// different bytes, and the reading offered for that gap is that
-    /// this path is serial — `fetch_grain` fetches a ONE-element array
-    /// per `read`, behind `granary-fuse`'s single-threaded loop. Armed
+    /// this path is serial — each RAM miss submits one want
+    /// at a time, behind `granary-fuse`'s single-threaded loop. Armed
     /// at the phase boundary in `open`, this should therefore print
     /// `1`. **If a real mount ever prints more, that reading is wrong**
     /// and the counter set built on it is aimed at the wrong layer.
@@ -846,6 +847,16 @@ impl<R> MountSession<R> {
             c.wants_bin + c.wants_meta,
             c.cache_hits,
             c.cache_misses,
+            self.ram.hits,
+            self.ram.misses,
+            self.ram.evictions,
+            self.ram.oversized_bypasses,
+            self.ram.len() as u64,
+            self.ram.bytes as u64,
+            self.ram.peak_entries as u64,
+            self.ram.peak_bytes as u64,
+            ram::MAX_ENTRIES as u64,
+            ram::MAX_BYTES as u64,
         )
         .emit();
     }
@@ -1503,6 +1514,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
             remote: std::sync::Arc::new(remote),
             volume,
             cache: Some(cache),
+            ram: ram::RetainedGrains::default(),
             trust,
             verifier,
             fetch_state,
@@ -1558,9 +1570,8 @@ impl<R: RootStore + BinStore> MountSession<R> {
         discovered: bool,
         sink: &mut dyn crate::LocalReporter,
     ) -> Result<(), MountError> {
-        // `shutdown` takes the cache (`Cache::close` consumes it), as
-        // `fetch_grain` notes: a root accepted after shutdown has nowhere to
-        // persist its floor, so it is refused rather than silently kept.
+        // As in `fetch_content`, `shutdown` takes the cache. Refuse a root
+        // after shutdown because there is nowhere to persist its floor.
         let cache = self
             .cache
             .as_mut()
@@ -1629,11 +1640,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
         Ok(())
     }
 
-    /// The `GrainFetch`-shaped fetch: cache first, then the wire
-    /// through a [`Fetcher`] built from `self.remote.as_ref()` and
-    /// `&mut self.fetch_state`, `block_on`'d on `self.runtime`. Owns
-    /// nothing new — every piece it touches is a field this session
-    /// already holds.
+    /// Read-only content checks retained grains before the disk and wire path.
     ///
     /// The inherent method the `GrainFetch` impl delegates to. Inherent
     /// rather than written directly in the impl so this module's own tests
@@ -1643,50 +1650,60 @@ impl<R: RootStore + BinStore> MountSession<R> {
         id: &GrainId,
         unpacked_len: u32,
     ) -> Result<Vec<u8>, GrainUnavailable> {
-        self.fetch_mapped_grain(None, id, unpacked_len)
+        self.fetch_content(ContentView::ReadOnly, id, unpacked_len)
     }
 
-    /// [`Self::fetch_grain`] with `id` looked up in `mapping`, a binmap's
-    /// entries and bin table, in place of the binmap this session opened
-    /// with. A writable mount passes the view it serves, which a landing
-    /// can move past the session's own.
+    /// Writable reads use the opening binmap or the view a landing installed.
+    /// Neither participates in read-only retention.
     pub(crate) fn fetch_mapped_grain(
         &mut self,
         mapping: Option<Binmap<'_>>,
         id: &GrainId,
         unpacked_len: u32,
     ) -> Result<Vec<u8>, GrainUnavailable> {
-        let want = binmap_want(
-            mapping.unwrap_or((&self.pre.entries, self.pre.bins.as_slice())),
-            id,
-            unpacked_len,
-        )?;
+        self.fetch_content(ContentView::Writable(mapping), id, unpacked_len)
+    }
+
+    fn fetch_content(
+        &mut self,
+        view: ContentView<'_>,
+        id: &GrainId,
+        unpacked_len: u32,
+    ) -> Result<Vec<u8>, GrainUnavailable> {
+        let opening = (&self.pre.entries, self.pre.bins.as_slice());
+        let (mapping, mut ram) = match view {
+            ContentView::ReadOnly => (opening, Some(&mut self.ram)),
+            ContentView::Writable(mapping) => (mapping.unwrap_or(opening), None),
+        };
+        let want = binmap_want(mapping, id, unpacked_len)?;
 
         // `shutdown` takes the cache (`Cache::close` consumes it), so a
-        // read that arrives after shutdown finds `None` here. This must
-        // REFUSE rather than hand `None` down to `Fetcher::fetch`:
-        // `fetch(None, ..)` is a SUPPORTED, silent cacheless path — it
-        // goes straight to the wire and still succeeds — so passing it
-        // unconditionally would make a use-after-shutdown invisible. A
-        // read after `destroy` is a bug in the caller, and this seam
-        // says so rather than serving it.
+        // read after shutdown finds `None` here. Passing that through to
+        // `Fetcher::fetch_one` would silently allow a cacheless wire read,
+        // hiding a caller bug after `destroy`. Refuse before the RAM lookup
+        // too, so a closed session serves nothing.
         let cache = self
             .cache
             .as_mut()
             .ok_or_else(|| GrainUnavailable::new("mount session has already shut down"))?;
 
-        // Cache first, then the wire — both inside `Fetcher::fetch`
-        // itself (its own admission loop checks the cache before ever
-        // seating a wire slot, and `finish` inserts on a wire hit), so
-        // this call site does not duplicate that lookaside.
-        fetch_checked_grain(
+        if let Some(retained) = &mut ram
+            && let Some(bytes) = retained.get(id, unpacked_len)?
+        {
+            return Ok(bytes);
+        }
+        let (bytes, insert) = fetch_checked_grain(
             &self.runtime,
             Fetcher::new(self.remote.as_ref(), &mut self.fetch_state),
             Some(cache),
             want,
             id,
             unpacked_len,
-        )
+        )?;
+        if let (Some(retained), Some(InsertOutcome::Watermark)) = (ram, insert) {
+            retained.retain(*id, &bytes);
+        }
+        Ok(bytes)
     }
 
     /// The equivocation record, if this mount saw one — the cached

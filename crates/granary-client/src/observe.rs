@@ -1348,7 +1348,7 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Closed recovery outcomes; no pathname or content is emitted.
 #[derive(Debug, Clone, Copy)]

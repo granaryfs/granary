@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2688
+// @file-disposition-lines: 2703
 // @file-disposition: SPLIT — DISCHARGED. All five children landed (paths, write,
 // marker, anchor, index_load); cache.rs is under the 3,000-line trigger and
 // owes no directive. Kept to say the split is finished rather than pending.
@@ -1110,7 +1110,7 @@ impl WriterState {
     // and never accumulates on disk. That is the price of learning
     // whether this cache can write at all before spending what it
     // already holds.
-    fn insert(&mut self, root: &Path, id: &GrainId, bytes: &[u8]) {
+    fn insert(&mut self, root: &Path, id: &GrainId, bytes: &[u8]) -> InsertOutcome {
         let len = bytes.len() as u64; // usize -> u64: always widening on real targets
         let dest = object_path(root, id);
         // The fanout guard runs FIRST — before the leaf is classified or
@@ -1125,14 +1125,14 @@ impl WriterState {
         let Some(fanout) = dest.parent() else {
             crate::observe::OperatorDiagnostic::cache_insert_the_object_path_has_no_fanout_parent()
                 .emit();
-            return;
+            return InsertOutcome::Failed;
         };
         if let Err(e) = refuse_foreign_object_fanout(fanout, "cache insert: stat object fanout") {
             crate::observe::OperatorDiagnostic::cache_insert_refused_the_object_fanout_is_not_a(
                 e.failure_class(),
             )
             .emit();
-            return;
+            return InsertOutcome::Failed;
         }
         // Put-if-absent's own decision point, and the only thing it
         // decides. It runs here, before the quota check, before
@@ -1168,11 +1168,11 @@ impl WriterState {
         //     clears the name.
         match fs::symlink_metadata(&dest) {
             Ok(meta) if meta.is_file() => {
-                return; // already cached — idempotent, matches store::put's precedent
+                return InsertOutcome::Cached; // already cached — idempotent, matches store::put's precedent
             }
             Ok(meta) if meta.is_dir() => {
                 crate::observe::OperatorDiagnostic::cache_insert_declined_a_directory_occupies_the_object_path().emit_paths(&[crate::observe::PathSlot::Path("path", crate::LogPath::file(&dest))]);
-                return;
+                return InsertOutcome::Failed;
             }
             Ok(_) => {
                 crate::observe::OperatorDiagnostic::cache_insert_a_foreign_entry_sits_at_the_object().emit_paths(&[crate::observe::PathSlot::Path("path", crate::LogPath::file(&dest))]);
@@ -1183,12 +1183,12 @@ impl WriterState {
                     crate::FailureClass::Io,
                 )
                 .emit();
-                return;
+                return InsertOutcome::Failed;
             }
         }
         if len > self.quota_bytes {
             crate::observe::OperatorDiagnostic::cache_insert_refused_object_is_larger_than_the_whole(len, self.quota_bytes).emit();
-            return;
+            return InsertOutcome::Quota;
         }
         // STAGE BEFORE ANYTHING IS SPENT. `txn/` unwritable is a real
         // state this cache does not detect at open (a `0o555` `txn/` is
@@ -1213,11 +1213,11 @@ impl WriterState {
                 // what the line says: nothing was evicted, and nothing
                 // became visible at the object path.
                 crate::observe::OperatorDiagnostic::cache_insert_failed_to_stage_the_object_nothing_was(e.failure_class()).emit();
-                return;
+                return InsertOutcome::Failed;
             }
         };
         if !self.evict_to_fit(root, len) {
-            return;
+            return InsertOutcome::Quota;
         }
 
         // Quota eviction still comes before the filesystem watermark
@@ -1240,7 +1240,7 @@ impl WriterState {
                 len,
             )
             .emit();
-            return;
+            return InsertOutcome::Watermark;
         }
 
         if let Err(e) = create_structural_dir(fanout, "create fanout dir") {
@@ -1248,14 +1248,14 @@ impl WriterState {
                 e.failure_class(),
             )
             .emit();
-            return;
+            return InsertOutcome::Failed;
         }
         if let Err(e) = staged.rename_into(&dest) {
             crate::observe::OperatorDiagnostic::cache_insert_failed_to_write_the_object(
                 e.failure_class(),
             )
             .emit();
-            return;
+            return InsertOutcome::Failed;
         }
 
         let Ok(size) = u32::try_from(len) else {
@@ -1263,7 +1263,7 @@ impl WriterState {
                 len,
             )
             .emit();
-            return;
+            return InsertOutcome::Failed;
         };
         // An id already live REPLACES: subtract its OLD size first, so
         // a re-insert (the `symlink_metadata` guard above only catches an
@@ -1281,6 +1281,7 @@ impl WriterState {
         self.total_bytes = self.total_bytes.saturating_add(u64::from(size));
         self.debug_assert_index_invariant();
         self.append_journal_record(&Record::Insert { id: *id, size });
+        InsertOutcome::Cached
     }
 
     // Put-if-absent classifies with `fs::symlink_metadata`, never
@@ -1701,6 +1702,17 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
             }
         }
     }
+}
+
+/// The publication decision for one best-effort object insert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InsertOutcome {
+    Cached,
+    /// Includes an unavailable space reading, which closes the same gate.
+    Watermark,
+    Quota,
+    Degraded,
+    Failed,
 }
 
 enum Mode {
@@ -2272,11 +2284,14 @@ impl Cache {
     /// skip the insert (each reported at DEBUG or WARN).
     /// See the module doc for the crash windows this accepts.
     pub fn insert(&mut self, id: &GrainId, bytes: &[u8]) {
-        let root = self.root.clone();
+        self.insert_with_outcome(id, bytes);
+    }
+
+    pub(crate) fn insert_with_outcome(&mut self, id: &GrainId, bytes: &[u8]) -> InsertOutcome {
         let Mode::Writer(w) = &mut self.mode else {
-            return;
+            return InsertOutcome::Degraded;
         };
-        w.insert(&root, id, bytes);
+        w.insert(&self.root, id, bytes)
     }
 
     /// Cache a verified root's bytes (writer only; a silent no-op in
@@ -2685,4 +2700,4 @@ impl Cache {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

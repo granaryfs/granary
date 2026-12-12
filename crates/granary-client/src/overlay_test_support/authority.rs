@@ -48,6 +48,8 @@ pub(crate) struct AuthorityState {
     pub(crate) fail_next_read: bool,
     /// How the next bin range read fails once, leaving metadata reads served.
     pub(crate) next_range_fault: Option<RangeFault>,
+    #[cfg(test)]
+    pub(crate) ranges_offline: bool,
     /// The store error a root read at each seq answers; every other seq is
     /// served.
     pub(crate) root_fault: BTreeMap<u64, RootStoreError>,
@@ -419,6 +421,12 @@ impl BinStore for Authority {
         let fault = {
             let mut state = self.state.lock().unwrap();
             state.ranges.push((*digest, offset, length));
+            #[cfg(test)]
+            if state.ranges_offline {
+                return Err(RootStoreError::Backend(
+                    "range transport disabled".to_owned(),
+                ));
+            }
             let fault = state.next_range_fault.take();
             if std::mem::take(&mut state.fail_next_read)
                 || matches!(fault, Some(RangeFault::Unavailable))
