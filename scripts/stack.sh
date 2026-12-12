@@ -382,11 +382,9 @@ start_stack() {
     die "gran client failed its execution probe (rc=$gran_probe_rc): expected gran's version or legacy usage banner. The file may be for the wrong OS/architecture: $GRAN"
   fi
 
-  # granary-server has no CLI help surface; with its first composition-root
-  # variable deliberately absent, its own stable startup refusal is the
-  # executable signature. Populate the fake's earlier strict-env fields so it
-  # reaches that same GRANARY_LISTEN arm rather than stopping at GRANARY_STORE.
-  if server_probe="$(env -u GRANARY_LISTEN \
+  # The missing GRANARY_LISTEN diagnostic identifies the executable. Clear
+  # the write setting checked first and satisfy the fake's store checks.
+  if server_probe="$(env -u GRANARY_LISTEN -u GRANARY_ALLOW_UNAUTHENTICATED_WRITES \
       GRANARY_STORE=execution-probe \
       GRANARY_STORE_BUCKET=execution-probe \
       GRANARY_STORE_ENDPOINT=execution-probe \
@@ -488,6 +486,7 @@ start_stack() {
   AWS_ACCESS_KEY_ID="granary-test" \
   AWS_SECRET_ACCESS_KEY="granary-test-secret" \
   GRANARY_LISTEN="127.0.0.1:0" \
+  GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true \
   GRANARY_TLS_CERT="$cert_pem" \
   GRANARY_TLS_KEY="$key_pem" \
     "$GRANARY_SERVER" > "$server_log" 2>&1 &

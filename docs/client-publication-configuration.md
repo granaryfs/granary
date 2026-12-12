@@ -4,9 +4,11 @@
 # Client publication configuration
 
 `gran publish` uses authority publication for served volumes on pinned server
-routes. The default `--publish-mode auto` runs the recovery coordinator. A
-server without authority endpoints requires explicit
-`--publish-mode legacy-server`. An unserved fallback identifies its route and
+routes. The default `--publish-mode auto` runs the recovery coordinator.
+To publish to a server run without an authority, pass `--publish-mode legacy-server`
+on the client and set `GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true` on the server.
+In authority mode, the server refuses to start if the variable is set.
+An unserved fallback identifies its route and
 exact checked status evidence on stderr and its success record.
 In `auto`, fallback requires both preflight and coordinator bootstrap to answer
 `404 unknown-volume` on a fresh publication before any POST. An observed

@@ -10,8 +10,13 @@
 //! admission order, drain budget, accept envelope and exit codes. The
 //! composition required by [`run_authority_host`]'s contract is spelled
 //! here: write drain begins before transport shutdown is forwarded, and
-//! the accept loop's deadline equals the host budget. This wiring adds no
-//! policy beyond that contract.
+//! the accept loop's deadline equals the host budget.
+//!
+//! **Without an authority, storage is read-only by default.** Only
+//! `GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true` admits writes from every
+//! TLS peer. An unset variable or `false` keeps the service read-only.
+//! Any other value refuses startup. In authority mode enrollment governs
+//! writes, so setting the variable at all refuses startup.
 //!
 //! **The STORE schema lives in [`granary_server::config`], not here.**
 //! This file reads `GRANARY_LISTEN` and the two TLS paths — the boot
@@ -107,6 +112,41 @@ const WIRE_SNAPSHOT: &str = "GRANARY_WIRE_SNAPSHOT";
 const WIRE_RUN_ID: &str = "GRANARY_WIRE_RUN_ID";
 /// The role stamped into the snapshot, verbatim.
 const WIRE_ROLE: &str = "GRANARY_WIRE_ROLE";
+
+/// Whether a server WITHOUT an authority admits storage writes.
+///
+/// Outside authority mode nothing authenticates a writer: TLS asks for no
+/// client certificate, so every peer that completes a handshake could `PUT`
+/// bins, meta, roots and hints for any volume. Root writes are create-only, so
+/// one junk root at a high seq becomes a volume's head for good. Writes are
+/// therefore OFF unless the operator opts in: `true` admits them, `false`
+/// or absent serves read-only, any other value refuses startup. In
+/// authority mode the enrollment set decides who writes, so setting the
+/// variable at all refuses startup rather than suggesting it does something.
+const ALLOW_UNAUTHENTICATED_WRITES: &str = "GRANARY_ALLOW_UNAUTHENTICATED_WRITES";
+
+/// The decision [`ALLOW_UNAUTHENTICATED_WRITES`] states, or the refusal.
+fn unauthenticated_writes(
+    value: Option<&std::ffi::OsStr>,
+    authority: bool,
+) -> Result<bool, String> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    if authority {
+        return Err(format!(
+            "{ALLOW_UNAUTHENTICATED_WRITES}: not available in authority mode, where enrolled \
+             client certificates decide who writes"
+        ));
+    }
+    match value.to_str() {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(format!(
+            "{ALLOW_UNAUTHENTICATED_WRITES}: expected `true` or `false`"
+        )),
+    }
+}
 
 /// Read `name` from the environment the way [`wire_snapshot_env`] needs
 /// to: `Some` for genuinely SET (whatever the bytes), `None` only for
@@ -263,6 +303,11 @@ fn main() {
             ));
         }
     }
+    let allow_unauthenticated_writes = unauthenticated_writes(
+        std::env::var_os(ALLOW_UNAUTHENTICATED_WRITES).as_deref(),
+        authority.is_some(),
+    )
+    .unwrap_or_else(|reason| startup_failure(&reason));
     let authority = authority.map(|config| {
         let boot = host_boot_id().unwrap_or_else(|reason| startup_failure(&reason.to_string()));
         (config, boot)
@@ -584,6 +629,21 @@ fn main() {
         store_config.dispatch_deadline,
     )
     .with_capture(capture);
+    // No authority reaches this point, so nothing authenticates a writer:
+    // serve read-only unless the operator opted in.
+    let service = if allow_unauthenticated_writes {
+        tracing::warn!(
+            variable = ALLOW_UNAUTHENTICATED_WRITES,
+            "storage writes are admitted from every TLS peer without authentication"
+        );
+        service
+    } else {
+        tracing::info!(
+            variable = ALLOW_UNAUTHENTICATED_WRITES,
+            "serving read-only: storage writes are refused without an authority"
+        );
+        service.with_read_only()
+    };
 
     // Taken from `service` BEFORE it moves into `serve_and_exit`
     // below — the same `Arc` every serving clone charges, so the totals
@@ -984,6 +1044,9 @@ mod lifecycle_dispatch_tests;
 
 #[cfg(test)]
 mod intent_maintenance_tests;
+
+#[cfg(test)]
+mod unauthenticated_writes_tests;
 
 #[cfg(test)]
 mod startup_log_tests {

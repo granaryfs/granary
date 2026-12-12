@@ -209,7 +209,7 @@ on_venue "cd '$REMOTE_DIR'
       echo \"m10-venue: refused -- target/\$p/gran did not report its version or legacy usage (rc=\$rc): \$(cat \"\$out_file\" \"\$err_file\")\" >&2
       exit 1
     fi
-    out=\"\$(env -u GRANARY_LISTEN GRANARY_STORE=probe GRANARY_STORE_BUCKET=probe GRANARY_STORE_ENDPOINT=probe GRANARY_STORE_REGION=probe AWS_ACCESS_KEY_ID=probe AWS_SECRET_ACCESS_KEY=probe GRANARY_TLS_CERT=probe GRANARY_TLS_KEY=probe ./target/\$p/granary-server 2>&1 || true)\"
+    out=\"\$(env -u GRANARY_LISTEN -u GRANARY_ALLOW_UNAUTHENTICATED_WRITES GRANARY_STORE=probe GRANARY_STORE_BUCKET=probe GRANARY_STORE_ENDPOINT=probe GRANARY_STORE_REGION=probe AWS_ACCESS_KEY_ID=probe AWS_SECRET_ACCESS_KEY=probe GRANARY_TLS_CERT=probe GRANARY_TLS_KEY=probe ./target/\$p/granary-server 2>&1 || true)\"
     case \"\$out\" in *'startup failed: GRANARY_LISTEN:'*) ;; *) echo \"m10-venue: refused -- target/\$p/granary-server did not print its GRANARY_LISTEN startup refusal: \$out\" >&2; exit 1 ;; esac
   done"
 

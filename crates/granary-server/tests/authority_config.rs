@@ -4,8 +4,9 @@
 //! The shipped binary consults authority configuration before ordinary
 //! serving setup, then requires production boot identity. Library parser tests
 //! alone cannot see whether the binary asks the parser at all. Each child clears
-//! inherited environment. Partial configurations must name the fault; complete
-//! configurations reach `NotLinux` on macOS or the authority's client-CA read
+//! inherited environment. Partial configurations and incompatible settings
+//! must name the fault before boot identity. Valid authority configurations
+//! reach `NotLinux` on macOS or the authority's client-CA read
 //! on Linux, without altering state. Ordinary startup does not read that CA.
 //! Run default and `crash-points` builds to exercise both compositions.
 
@@ -126,7 +127,7 @@ fn a_complete_authority_configuration_reaches_boot_identity() {
     ]);
 }
 
-fn authority_wire_refusal(wire: &[(&str, &str)]) {
+fn authority_mode_refusal(settings: &[(&str, &str)], reason: &str) {
     let mut vars = vec![
         (ENV_AUTHORITY, AUTHORITY_SINGLE_PROCESS),
         (ENV_STATE_DIR, "/var/lib/granary/authority"),
@@ -138,17 +139,28 @@ fn authority_wire_refusal(wire: &[(&str, &str)]) {
             "ed25519:0101010101010101010101010101010101010101010101010101010101010101",
         ),
     ];
-    vars.extend_from_slice(wire);
+    vars.extend_from_slice(settings);
     let (code, stderr) = refusal(&vars);
     assert_eq!(code, Some(EXIT_STARTUP_FAILED), "{stderr}");
     assert!(stderr.contains("startup failed:"), "{stderr}");
-    assert!(
-        stderr.contains("wire snapshot is not available in authority mode"),
-        "{stderr}"
-    );
-    for (name, _) in wire {
+    assert!(stderr.contains(reason), "{settings:?}: {stderr}");
+    for (name, _) in settings {
         assert!(stderr.contains(name), "missing {name}: {stderr}");
     }
+}
+
+#[test]
+fn any_unauthenticated_writes_setting_in_authority_mode_refuses_before_boot_identity() {
+    for value in ["true", "false", ""] {
+        authority_mode_refusal(
+            &[("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", value)],
+            "not available in authority mode",
+        );
+    }
+}
+
+fn authority_wire_refusal(wire: &[(&str, &str)]) {
+    authority_mode_refusal(wire, "wire snapshot is not available in authority mode");
 }
 
 #[test]
