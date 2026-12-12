@@ -161,24 +161,6 @@ pub fn wire_snapshot_trio_is_valid(dest: &Path, run_id: &str, role: &str) -> Res
     validate(dest, run_id, role).map_err(|error| error.to_string())
 }
 
-fn write_json_string(out: &mut String, v: &str) {
-    out.push('"');
-    for c in v.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 /// Render the snapshot body — the exact bytes [`write_server_snapshot`]
 /// writes, factored out so the golden-fixture test can call it directly
 /// against fixed inputs with no filesystem in the way.
@@ -188,10 +170,10 @@ fn render(run_id: &str, role: &str, listen_addr: &str, totals: ServerTotals) -> 
     out.push_str("  \"format_version\": 1,\n");
     out.push_str("  \"writer_kind\": \"granary-server\",\n");
     out.push_str("  \"run_id\": ");
-    write_json_string(&mut out, run_id);
+    out.push_str(&crate::measurement::json_string(run_id));
     out.push_str(",\n");
     out.push_str("  \"role\": ");
-    write_json_string(&mut out, role);
+    out.push_str(&crate::measurement::json_string(role));
     out.push_str(",\n");
     let poisoned = totals.request_bytes.is_none();
     out.push_str("  \"poisoned\": ");
@@ -218,7 +200,7 @@ fn render(run_id: &str, role: &str, listen_addr: &str, totals: ServerTotals) -> 
     );
     out.push_str("  \"drain_outcome\": \"drained\",\n");
     out.push_str("  \"listen_addr\": ");
-    write_json_string(&mut out, listen_addr);
+    out.push_str(&crate::measurement::json_string(listen_addr));
     out.push('\n');
     out.push_str("}\n");
     out

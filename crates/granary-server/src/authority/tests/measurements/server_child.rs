@@ -12,6 +12,7 @@ use super::observers::{Attempt, AttemptOutcome, landed_growth};
 use super::rows::{Driver, Fixture, LogSetup, RAISED, runtime_thread};
 use super::transport::{CredentialPaths, Material};
 use super::*;
+use crate::json_string;
 use granary_client::{OwnedCandidate, PublishRequest, PublishResponse};
 use granary_core::intent::{self, Ownership, OwnershipMode};
 use granary_core::retained_submission::Scope;
@@ -356,30 +357,6 @@ fn run_directory(parent: &Path) -> Result<PathBuf, String> {
         .create(&path)
         .map_err(|error| format!("server observer cannot create run directory: {error}"))?;
     Ok(path)
-}
-
-fn json_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            value if value.is_control() => {
-                let value = u32::from(value);
-                out.push_str("\\u");
-                for shift in [12, 8, 4, 0] {
-                    out.push(char::from_digit((value >> shift) & 0xf, 16).unwrap_or('0'));
-                }
-            }
-            value => out.push(value),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn write_attempts(
