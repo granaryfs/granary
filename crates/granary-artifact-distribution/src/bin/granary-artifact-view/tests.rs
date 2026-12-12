@@ -3,19 +3,36 @@
 
 use std::path::Path;
 
-use super::verify::{Mount, check_report, mount_at, mount_volume, probe_path};
+use granary_artifact_distribution::{Mount, check_report, mount_at};
+
+use super::verify::{mount_volume, probe_path};
 
 #[test]
 fn report_binds_volume_sequence_and_signed_root_independently() -> std::io::Result<()> {
     let root = format!("blake3:{}", "a".repeat(64));
     let line =
         format!("gran mount: pinned volume=cache seq=7 root={root} manifest-root=blake3:manifest");
-    assert!(check_report(&line, "cache", 7, &root)?);
-    assert!(!check_report("unrelated log message", "cache", 7, &root)?);
-    assert!(check_report(&line, "other", 7, &root).is_err());
-    assert!(check_report(&line, "cache", 6, &root).is_err());
-    assert!(check_report(&line, "cache", 7, "blake3:manifest").is_err());
-    assert!(check_report(&line.replace("root=", "manifest-root="), "cache", 7, &root).is_err());
+    assert!(check_report(&line, "cache", 7, &root, None)?);
+    assert!(!check_report(
+        "unrelated log message",
+        "cache",
+        7,
+        &root,
+        None
+    )?);
+    assert!(check_report(&line, "other", 7, &root, None).is_err());
+    assert!(check_report(&line, "cache", 6, &root, None).is_err());
+    assert!(check_report(&line, "cache", 7, "blake3:manifest", None).is_err());
+    assert!(
+        check_report(
+            &line.replace("root=", "manifest-root="),
+            "cache",
+            7,
+            &root,
+            None
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -28,11 +45,23 @@ fn mount_inspection_refuses_unowned_or_stacked_targets() -> std::io::Result<()> 
         id: 101,
         device: "0:99".into(),
     };
-    assert_eq!(mount_at(row, at)?, Some(expected));
-    assert_eq!(mount_at(unrelated, at)?, None);
-    assert!(mount_at(&row.replace("fuse gran", "tmpfs tmpfs"), at).is_err());
-    assert!(mount_at(&row.replace(" / /run", " /subdir /run"), at).is_err());
-    assert!(mount_at(&format!("{row}\n{row}"), at).is_err());
+    assert_eq!(mount_at(row.as_bytes(), at)?, Some(expected.clone()));
+    let unprivileged = row.replace("fuse gran", "fuse.gran gran");
+    assert_eq!(mount_at(unprivileged.as_bytes(), at)?, Some(expected));
+    assert_eq!(mount_at(unrelated.as_bytes(), at)?, None);
+    assert!(mount_at(row.replace("fuse gran", "tmpfs gran").as_bytes(), at).is_err());
+    assert!(mount_at(row.replace("fuse gran", "fuse.gran other").as_bytes(), at).is_err());
+    assert!(mount_at(row.replace(" / /run", " /subdir /run").as_bytes(), at).is_err());
+    assert!(mount_at(format!("{row}\n{row}").as_bytes(), at).is_err());
+    Ok(())
+}
+
+#[test]
+fn mount_inspection_matches_mountinfo_escapes_in_paths() -> std::io::Result<()> {
+    let at = Path::new("/run/private workspace/mount");
+    let row = br"101 12 0:99 / /run/private\040workspace/mount ro - fuse gran rw";
+    assert!(mount_at(row, at)?.is_some());
+    assert!(mount_at(row, Path::new("/run/privateworkspace/mount"))?.is_none());
     Ok(())
 }
 

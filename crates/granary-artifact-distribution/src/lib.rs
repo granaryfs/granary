@@ -3,11 +3,17 @@
 
 mod catalog;
 mod managed_view;
+mod mount;
+#[cfg(feature = "nix-release")]
+pub mod nix_release;
 mod receipt;
 #[cfg(target_os = "linux")]
 mod service_manager;
 
 pub use catalog::{Catalog, DATA_LIMIT, Selector, read_bounded};
+pub use mount::{Mount, check_report, mount_at};
+#[cfg(target_os = "linux")]
+pub use mount::{detach_mount, mounted, stop_mount};
 pub use receipt::{Receipt, digest_hex, identifier, unix_time};
 
 #[cfg(target_os = "linux")]

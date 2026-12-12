@@ -11,19 +11,17 @@ use std::task::Poll;
 use std::time::Duration;
 
 use granary_artifact_distribution::{
-    Catalog, Receipt, digest_hex, notify_ready, read_bounded, unix_time,
+    Catalog, Receipt, check_report, digest_hex, mounted, notify_ready, read_bounded, stop_mount,
+    unix_time,
 };
-use nix::errno::Errno;
-use nix::sys::signal::kill;
-use nix::unistd::Pid;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{sleep, timeout};
 
-use super::runtime::{Runtime, mounted};
-use super::verify::{check_report, mount_volume, probe_path};
+use super::runtime::Runtime;
+use super::verify::{mount_volume, probe_path};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,7 +154,7 @@ async fn supervise(
     )
     .await;
     let unpublish = runtime.unpublish();
-    let stopped = stop_mount(&mut child).await;
+    let stopped = stop_mount(&mut child).await.map(|_| ());
     let detached = runtime.detach_source();
     result.and(unpublish).and(stopped).and(detached)
 }
@@ -218,7 +216,13 @@ async fn verify_and_publish(
             .await?
             .ok_or_else(|| io::Error::other("mount closed its report pipe before readiness"))?;
         writeln!(io::stderr().lock(), "{line}")?;
-        if check_report(&line, &receipt.volume, receipt.sequence, &receipt.root)? {
+        if check_report(
+            &line,
+            &receipt.volume,
+            receipt.sequence,
+            &receipt.root,
+            None,
+        )? {
             break;
         }
     }
@@ -276,19 +280,5 @@ fn scan_tree(root: &Path) -> io::Result<()> {
             }
         }
     }
-    Ok(())
-}
-
-async fn stop_mount(child: &mut Child) -> io::Result<()> {
-    if let Some(pid) = child.id() {
-        match kill(
-            Pid::from_raw(i32::try_from(pid).map_err(io::Error::other)?),
-            nix::sys::signal::Signal::SIGTERM,
-        ) {
-            Ok(()) | Err(Errno::ESRCH) => {}
-            Err(error) => return Err(io::Error::other(error)),
-        }
-    }
-    child.wait().await?;
     Ok(())
 }

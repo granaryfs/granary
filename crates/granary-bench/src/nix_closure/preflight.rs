@@ -605,7 +605,11 @@ fn restage_one(
     Ok(())
 }
 
-fn succeed(
+/// Run a Nix command and require a successful exit.
+///
+/// # Errors
+/// Returns a command error if the host cannot run it or it exits unsuccessfully.
+pub fn succeed(
     host: &mut impl NixHost,
     step: &'static str,
     program: Program,
@@ -631,7 +635,8 @@ fn succeed(
 }
 
 /// The first [`STDERR_KEEP`] bytes, lossily decoded.
-fn cut(bytes: &[u8]) -> String {
+#[must_use]
+pub fn cut(bytes: &[u8]) -> String {
     let keep = bytes.get(..STDERR_KEEP).unwrap_or(bytes);
     String::from_utf8_lossy(keep).into_owned()
 }
@@ -740,6 +745,19 @@ use tests::start_client;
 #[cfg(not(test))]
 fn start_client<T>(start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     start()
+}
+
+/// Run `exe` with `args` and stdin closed, collecting its whole output.
+///
+/// # Errors
+/// Returns the I/O error if the process cannot be started or waited for.
+pub fn run_to_completion(exe: &Path, args: &[OsString]) -> io::Result<CommandOutput> {
+    let out = Command::new(exe).args(args).stdin(Stdio::null()).output()?;
+    Ok(CommandOutput {
+        status: out.status.code(),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
 }
 
 impl NixHost for ProcessHost {

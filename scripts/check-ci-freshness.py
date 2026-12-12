@@ -77,6 +77,46 @@ def worker_ids(names):
 
 
 DETECTOR = Path(__file__).with_name("ci-changes.py")
+LINUX_NEXTEST = (
+    'run: cargo nextest run --profile ci --locked --features granary-artifact-distribution/nix-release '
+    '--partition "hash:$PARTITION/2" --no-tests fail')
+NIX_CLIPPY = "run: cargo clippy --locked -p granary-artifact-distribution --all-targets --features nix-release"
+LINUX_NIX_CLIPPY = NIX_CLIPPY + "\n        timeout-minutes: 15"
+MAC_NIX_CLIPPY = NIX_CLIPPY + "\n        if: matrix.partition == 2\n        timeout-minutes: 15"
+LINUX_DEFAULT_CLIPPY = "run: cargo clippy --workspace --all-targets\n        timeout-minutes: 15"
+MAC_DEFAULT_CLIPPY = (
+    "run: cargo clippy --locked --workspace --all-targets\n"
+    "        if: matrix.partition == 3\n        timeout-minutes: 15")
+NIX_FEATURE = " --features granary-artifact-distribution/nix-release"
+DOC = "run: cargo doc --locked --workspace --no-deps"
+DOC_SETTINGS = '\n        timeout-minutes: 15\n        env: { RUSTDOCFLAGS: "-D warnings" }'
+DEFAULT_DOC = DOC + DOC_SETTINGS
+NIX_DOC = DOC + NIX_FEATURE + DOC_SETTINGS
+NIX_MSRV = r"""name: check workspace on MSRV
+        if: ${{ !cancelled() && steps.workspace-guard.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.MSRV }}
+          CARGO_BUILD_WARNINGS: warn
+        run: |
+          [[ $RUSTUP_TOOLCHAIN =~ ^1\.[0-9]+\.0$ ]] || { echo "invalid MSRV toolchain: '$RUSTUP_TOOLCHAIN'" >&2; exit 1; }
+          cargo check --workspace --locked --features granary-artifact-distribution/nix-release"""
+LINUX_METRICS = r"""name: Require the Linux metrics listener rows
+        if: matrix.partition == 1
+        run: |
+          listing=$(cargo nextest list --locked -p granary-net -p granary-cli -p granary-client -p granary-artifact-distribution --features granary-artifact-distribution/nix-release -E 'test(metrics_linux_)')
+          for anchor in \
+            'metrics_listener::tests::metrics_linux_tls_head_byte_cap_with_controlled_reads' \
+            'metrics_listener::tests::metrics_linux_occupied_and_free_ipv4_ipv6' \
+            'metrics_listener::tests::metrics_linux_fifth_connection_closes_and_cancellation_drains' \
+            'attach::metrics_export::tests::metrics_linux_occupied_degrades_and_invalid_configuration_refuses' \
+            'metrics::tests::metrics_linux_stalled_snapshot_allows_recording_collection_and_cancellation'; do
+            printf '%s\n' "$listing" | grep -Eq "^[^[:space:]]+ ${anchor}$"
+          done"""
+DOCTEST = "run: cargo test --doc --locked" + NIX_FEATURE
+LINUX_DOCTEST = DOCTEST + "\n        if: matrix.partition == 2"
+MAC_DOCTEST = DOCTEST + "\n        if: matrix.partition == 1"
+
 # Workflow-level and job-level env, byte for byte. Any other env at those
 # levels, or a change to these, refuses: such env reaches every step,
 # including the pinned test steps below, without changing their text.
@@ -185,14 +225,21 @@ def inventory(workflow, workers, detector=None, public=False):
         # strategies that the block-matrix parser below cannot inspect.
         if strategies != ([""] if name in {"test", "test-macos"} else []):
             raise ValueError("matrix inventory differs from ci.yml")
+    lint = steps(jobs["lint"])
+    if DEFAULT_DOC not in lint or NIX_DOC not in lint:
+        raise ValueError("lint rustdoc step differs from ci.yml")
+    if NIX_MSRV not in lint:
+        raise ValueError("MSRV check step differs from ci.yml")
+    if LINUX_DEFAULT_CLIPPY not in lint or LINUX_NIX_CLIPPY not in lint:
+        raise ValueError("Linux clippy step differs from ci.yml")
     linux = jobs["test"]
     if block(linux, "    ", ("strategy",)) != [("", "      fail-fast: false\n      matrix:\n        partition: [1, 2]\n")]:
         raise ValueError("Linux matrix inventory differs from ci.yml")
     if suites(linux) != [
-            'run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/2" --no-tests fail\n'
+            LINUX_NEXTEST + '\n'
             '        env:\n'
             '          PARTITION: ${{ matrix.partition }}',
-            "run: cargo test --doc --locked\n        if: matrix.partition == 2"]:
+            LINUX_DOCTEST]:
         raise ValueError("Linux partition test steps differ from ci.yml")
     # Each leg's other gates: a changed condition could drop a gate from both legs.
     if step_conditions(linux) != [
@@ -200,24 +247,34 @@ def inventory(workflow, workers, detector=None, public=False):
             ("name: Require the Linux metrics listener rows", "matrix.partition == 1"),
             ("name: Self-test the resolved licence gate", "matrix.partition == 2"),
             ("run: python3 -I scripts/check-licence-resolved.py", "matrix.partition == 2"),
-            ("run: cargo test --doc --locked", "matrix.partition == 2"),
+            (DOCTEST, "matrix.partition == 2"),
             ("name: no server may survive this job", "always()")]:
         raise ValueError("Linux leg assignment differs from ci.yml")
+    if LINUX_METRICS not in steps(linux):
+        raise ValueError("Linux metrics step differs from ci.yml")
     mac = jobs["test-macos"]
     if block(mac, "    ", ("strategy",)) != [("", "      fail-fast: false\n      matrix:\n        partition: [1, 2, 3]\n")]:
         raise ValueError("macOS matrix inventory differs from ci.yml")
+    mac_steps = steps(mac)
+    if MAC_DEFAULT_CLIPPY not in mac_steps or MAC_NIX_CLIPPY not in mac_steps:
+        raise ValueError("macOS clippy step differs from ci.yml")
     if suites(mac) != [
-            'run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/3" --no-tests fail\n'
+            'run: cargo nextest run --profile ci --locked --features granary-artifact-distribution/nix-release '
+            '--partition "hash:$PARTITION/3" --no-tests fail\n'
             '        env:\n'
             '          PARTITION: ${{ matrix.partition }}',
-            "run: cargo test --doc --locked\n        if: matrix.partition == 1"]:
+            MAC_DOCTEST]:
         raise ValueError("macOS partition test steps differ from ci.yml")
 
 
+def steps(job):
+    """A comment after a step belongs to the next one."""
+    return [without_trailing_comments(step).rstrip() for step in job.split("\n      - ")[1:]]
+
+
 def suites(job):
-    """The nextest and doctest steps of a job. A comment after a step belongs to the next one."""
-    steps = [without_trailing_comments(step).rstrip() for step in job.split("\n      - ")[1:]]
-    return [step for step in steps if "cargo nextest run" in step or "cargo test --doc" in step]
+    """The nextest and doctest steps of a job."""
+    return [step for step in steps(job) if "cargo nextest run" in step or "cargo test --doc" in step]
 
 
 def step_conditions(job):
@@ -499,8 +556,8 @@ def self_test(workers):
                 ("tab before a job env colon", text.replace("  lint:\n", "  lint:\n    env\t: {CARGO_TERM_COLOR: always}\n"),
                  "job-level env differs"),
                 ("NEXTEST through GITHUB_ENV", text.replace(
-                    '      - run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/2"',
-                    '      - run: echo NEXTEST_RETRIES=5 >> "$GITHUB_ENV"\n      - run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/2"'),
+                    "      - " + LINUX_NEXTEST,
+                    '      - run: echo NEXTEST_RETRIES=5 >> "$GITHUB_ENV"\n      - ' + LINUX_NEXTEST, 1),
                  "NEXTEST_")]:
             fixture.write_text(replacement)
             refused(label, lambda: inventory(fixture, workers), message)
@@ -571,10 +628,11 @@ def self_test(workers):
                 ("SKIPPABLE check name changed with the same id", "SKIPPABLE = " + repr((names[0] + " (extra)",) + names[1:]), mismatch)]:
             detector.write_text(source)
             refused(label, lambda: inventory(".github/workflows/ci.yml", workers, detector), diagnostic)
-        shortened = workers - {"lint"}
+        # Keep the pinned lint and test steps intact in the smaller inventory.
+        shortened = workers - {"purity"}
         detector.write_text("SKIPPABLE = " + repr(tuple(sorted(shortened))) + "\n")
-        fixture.write_text(re.sub(r"(?ms)^  lint:.*?(?=^  [a-z][a-z0-9-]*:)", "", text)
-                           .replace("needs: [lint, test,", "needs: [test,"))
+        fixture.write_text(re.sub(r"(?ms)^  purity:.*?(?=^  [a-z][a-z0-9-]*:)", "", text)
+                           .replace(", purity, gates,", ", gates,"))
         inventory(fixture, shortened, detector)
         refused("ci.yml and SKIPPABLE both one short", lambda: inventory(fixture, workers, detector), mismatch)
     # One recent incomplete run plus arbitrarily deep historical runs must
@@ -677,6 +735,41 @@ def public_self_test(workers):
                  "Linux matrix inventory differs from ci.yml"),
                 ("worker job-level env", text.replace("  test-macos:\n", "  test-macos:\n    env: { CARGO_TERM_COLOR: always }\n"),
                  "job-level env differs"),
+                ("missing default rustdoc", text.replace(DEFAULT_DOC, NIX_DOC), "lint rustdoc step differs"),
+                ("rustdoc allows warnings", text.replace(
+                    NIX_DOC, NIX_DOC.split("\n        env:")[0]), "lint rustdoc step differs"),
+                ("rustdoc omits Nix adapter", text.replace(NIX_DOC, DEFAULT_DOC),
+                 "lint rustdoc step differs"),
+                ("MSRV omits Nix adapter", text.replace(NIX_MSRV, NIX_MSRV.removesuffix(NIX_FEATURE)),
+                 "MSRV check step differs"),
+                ("MSRV exits before cargo", text.replace(
+                    NIX_MSRV, NIX_MSRV.replace("          cargo check", "          exit 0\n          cargo check")),
+                 "MSRV check step differs"),
+                ("Linux default clippy enables Nix adapter", text.replace(
+                    LINUX_DEFAULT_CLIPPY, LINUX_DEFAULT_CLIPPY.replace("--all-targets", "--all-targets" + NIX_FEATURE)),
+                 "Linux clippy step differs"),
+                ("Linux clippy omits Nix adapter", text.replace(
+                    LINUX_NIX_CLIPPY, LINUX_NIX_CLIPPY.replace(" --features nix-release", "")),
+                 "Linux clippy step differs"),
+                ("changed macOS default clippy partition", text.replace(
+                    MAC_DEFAULT_CLIPPY, MAC_DEFAULT_CLIPPY.replace("partition == 3", "partition == 2")),
+                 "macOS clippy step differs"),
+                ("Linux metrics omit Nix adapter", text.replace(
+                    LINUX_METRICS, LINUX_METRICS.replace(NIX_FEATURE, "")), "Linux metrics step differs"),
+                ("macOS clippy omits Nix adapter", text.replace(
+                    MAC_NIX_CLIPPY, MAC_NIX_CLIPPY.replace(" --features nix-release", "")),
+                 "macOS clippy step differs"),
+                ("changed macOS clippy partition", text.replace(
+                    MAC_NIX_CLIPPY, MAC_NIX_CLIPPY.replace("partition == 2", "partition == 1")),
+                 "macOS clippy step differs"),
+                ("macOS omits Nix adapter", text.replace(
+                    '--features granary-artifact-distribution/nix-release --partition "hash:$PARTITION/3"',
+                    '--partition "hash:$PARTITION/3"'),
+                 "macOS partition test steps differ from ci.yml"),
+                ("Linux omits Nix adapter", text.replace(
+                    '--features granary-artifact-distribution/nix-release --partition "hash:$PARTITION/2"',
+                    '--partition "hash:$PARTITION/2"'),
+                 "Linux partition test steps differ from ci.yml"),
                 ("constant macOS partition index", text.replace(
                     '"hash:$PARTITION/3" --no-tests fail\n        env:\n          PARTITION: ${{ matrix.partition }}',
                     '"hash:$PARTITION/3" --no-tests fail\n        env:\n          PARTITION: "1"'),
@@ -709,7 +802,7 @@ def public_self_test(workers):
                     "      - name: Require the Linux metrics listener rows\n        'if': matrix.partition == 3\n"),
                  "Linux leg assignment differs from ci.yml"),
                 ("changed doctest partition", text.replace(
-                    "cargo test --doc --locked\n        if: matrix.partition == 1", "cargo test --doc --locked\n        if: matrix.partition == 2"),
+                    MAC_DOCTEST, LINUX_DOCTEST),
                  "macOS partition test steps differ from ci.yml"),
                 ("missing Linux partition", text.replace("partition: [1, 2]\n", "partition: [1]\n"), "Linux matrix inventory"),
                 ("changed Linux partition count", text.replace('"hash:$PARTITION/2"', '"hash:$PARTITION/3"'),
@@ -719,7 +812,7 @@ def public_self_test(workers):
                     "          PARTITION: ${{ matrix.partition }}\n        if: matrix.partition == 1\n      # The RESOLVED"),
                  "Linux partition test steps differ from ci.yml"),
                 ("changed Linux doctest partition", text.replace(
-                    "cargo test --doc --locked\n        if: matrix.partition == 2", "cargo test --doc --locked\n        if: matrix.partition == 1"),
+                    LINUX_DOCTEST, MAC_DOCTEST),
                  "Linux partition test steps differ from ci.yml"),
                 ("missing need", text.replace("needs: [lint, test,", "needs: [test,"), "worker inventory"),
                 ("extra worker", text + "  extra-worker:\n    runs-on: ubuntu-24.04\n", "worker inventory"),

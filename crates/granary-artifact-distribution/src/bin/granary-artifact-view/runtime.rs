@@ -7,12 +7,11 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use granary_artifact_distribution::{
-    MANAGED_VIEWS, ManagedView, identifier, invocation_id, read_bounded,
+    MANAGED_VIEWS, ManagedView, Mount, detach_mount, identifier, invocation_id, mounted,
+    read_bounded,
 };
-use nix::mount::{MntFlags, MsFlags, mount, umount2};
+use nix::mount::{MsFlags, mount};
 use serde::{Deserialize, Serialize};
-
-use super::verify::{Mount, mount_at};
 
 pub(super) struct Runtime {
     pub(super) id: String,
@@ -166,7 +165,7 @@ impl Runtime {
         {
             fs::remove_file(self.root.join("ready.json"))?;
         }
-        detach(&self.view, |current| {
+        detach_mount(&self.view, |current| {
             ownership.view.as_ref().map_or_else(
                 || {
                     ownership
@@ -183,7 +182,7 @@ impl Runtime {
         let Some(ownership) = self.ownership()? else {
             return Ok(());
         };
-        detach(&self.source, |current| {
+        detach_mount(&self.source, |current| {
             ownership
                 .source
                 .as_ref()
@@ -232,26 +231,6 @@ impl Runtime {
         fs::write(&pending, serde_json::to_vec(ownership)?)?;
         fs::rename(pending, self.private.join("ownership.json"))
     }
-}
-
-pub(super) fn mounted(path: &Path) -> io::Result<Option<Mount>> {
-    mount_at(
-        &String::from_utf8_lossy(&fs::read("/proc/self/mountinfo")?),
-        path,
-    )
-}
-
-fn detach(path: &Path, owns: impl FnOnce(&Mount) -> bool) -> io::Result<()> {
-    if let Some(mount) = mounted(path)? {
-        if !owns(&mount) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "refusing to detach a replaced mount",
-            ));
-        }
-        umount2(path, MntFlags::MNT_DETACH).map_err(io::Error::other)?;
-    }
-    Ok(())
 }
 
 fn ensure_directory(path: &Path, mode: u32) -> io::Result<()> {

@@ -37,6 +37,17 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def clear_stale_socket(sock):
+    """Remove a stale gateway socket left by a stopped process, refusing anything else."""
+    try:
+        metadata = sock.lstat()
+    except FileNotFoundError:
+        return
+    require(stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == EDGE,
+            "unexpected socket replacement")
+    sock.unlink()
+
+
 def run(*args, data=None, ok=True):
     result = subprocess.run(args, input=data, capture_output=True, timeout=30)
     require((result.returncode == 0) == ok,
@@ -265,8 +276,7 @@ https://localhost:{port} {{
     def gateway(bundle, version):
         # Equivalent to a supervisor clearing its private runtime directory
         # after confirming the previous process has stopped.
-        if sock.is_socket():
-            sock.unlink()
+        clear_stale_socket(sock)
         log = out / f"gateway-{version}.log"
         with process([*identity(EDGE), bundle / "bin/granary-artifact-gateway",
                       readonly, creds, sock], log, environment) as child:
