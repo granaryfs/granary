@@ -142,7 +142,16 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
 
 impl<B> ShieldedStore<B> {
     /// The verified volume, sequence and hash of the signed root as received.
-    /// Length-only shields return `None`.
+    /// Length-only shields return `None`. Selecting another release
+    /// requires a fresh builder.
+    ///
+    /// ```compile_fail,E0599
+    /// use granary_core::{binstore::BinStore, rootstore::RootStore};
+    /// use granary_store::{crypto::TrustedKeys, shield::ShieldedStore};
+    /// async fn rebind<B: BinStore + RootStore>(store: ShieldedStore<B>, keys: &TrustedKeys) {
+    ///     let _ = store.build_verified("volume", 2, keys, 100, 0).await;
+    /// }
+    /// ```
     #[must_use]
     pub fn release(&self) -> Option<(&str, u64, GrainId)> {
         let (volume, seq, id) = &self.verification.as_ref()?.release;
