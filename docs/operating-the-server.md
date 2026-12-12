@@ -100,6 +100,59 @@ queue acceptance, not destination delivery. With no entries the producer checks
 one atomic flag and constructs no diagnostic fields or output buffer. Baseline
 events retain their callbacks and incur one fixed metadata-routing branch.
 
+## Read failover behind a balancer
+
+Several read servers can serve the same publications when each reads a store
+that holds them. To let readers move between them, put the servers behind one
+balancer address and give clients that address as `--endpoint`. Run the
+balancer in TCP mode so that TLS reaches each server unchanged, and give the
+client the TLS pin of every server behind it by repeating `--pin`. The client
+then accepts, at that address, any server whose key matches one of those pins.
+Before you send readers to a server, check that its store holds the complete
+publication they read.
+
+A server whose store stops answering keeps its client connections open. It
+holds each store request for up to 30 seconds before it answers
+`503 unavailable`. Eight permits cover metadata and content requests. When all
+eight are in use, further such requests wait up to 5 seconds for a permit, and
+the server answers `503 unavailable` if none becomes available. A client keeps
+using its open connection, so an established reader such as a `gran mount`
+keeps sending reads to that server.
+
+To move readers off a server, take it out of rotation **and close its client
+sessions** in the same step. If you only drain it, established readers can keep
+using their connections to it. Each request that reaches the stalled store can
+wait up to 30 seconds; a client deadline can cut that wait short, and a retry
+can extend it. With HAProxy, define both servers in a TCP backend, the standby
+disabled:
+
+```text
+backend gran
+    mode tcp
+    server a 192.0.2.10:8443 weight 100
+    server b 192.0.2.20:8443 weight 100 disabled
+```
+
+To move readers from `a` to `b`, send these runtime API commands:
+
+```text
+set weight gran/a 0
+set server gran/a state drain
+set server gran/b state ready
+set weight gran/b 100
+shutdown sessions server gran/a
+```
+
+Set absolute weights as shown. A percentage is relative to the server's
+configured weight, so on a server configured with weight 0, `100%` sets the
+runtime weight to 0.
+Readers whose sessions were closed can reconnect through the balancer on their
+next request, and a running `gran mount` can continue without a remount.
+A read that was receiving its response when the session closed can still fail,
+so confirm the switch with a read of uncached content through the balancer
+address. Move readers back the same way once the old server's store answers
+again.
+
 ## The publication authority
 
 **Authority activation is Linux-only. Its formats are frozen v1 (2026-10-06).**
