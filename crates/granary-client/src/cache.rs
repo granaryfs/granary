@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2698
+// @file-disposition-lines: 2700
 // @file-disposition: SPLIT — DISCHARGED. All five children landed (paths, write,
 // marker, anchor, index_load); cache.rs is under the 3,000-line trigger and
 // owes no directive. Kept to say the split is finished rather than pending.
@@ -2696,3 +2696,5 @@ impl Cache {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::plenty;

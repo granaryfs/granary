@@ -38,7 +38,7 @@ fn the_detach_target_diagnostic_reports_its_class_and_never_the_path() {
 #[test]
 fn every_diagnostic_names_the_callsite_its_values_are_built_for() {
     let diagnostics = fixtures::diagnostics();
-    assert_eq!(diagnostics.len(), 106, "nonempty exhaustive inventory");
+    assert_eq!(diagnostics.len(), 107, "nonempty exhaustive inventory");
     for diagnostic in diagnostics {
         let event = ClientEvent {
             payload: Payload::Diagnostic(diagnostic.inner),
@@ -61,7 +61,7 @@ fn every_diagnostic_schema_admits_its_typed_constructor_in_both_formats() {
             let events = fixtures::diagnostics();
             assert_eq!(
                 events.len(),
-                106,
+                107,
                 "nonempty exhaustive constructor inventory"
             );
             for event in events {
@@ -69,7 +69,7 @@ fn every_diagnostic_schema_admits_its_typed_constructor_in_both_formats() {
             }
         });
         let lines = output.lines();
-        assert_eq!(lines.len(), 106, "no event lost or refused");
+        assert_eq!(lines.len(), 107, "no event lost or refused");
         assert!(
             lines
                 .iter()
@@ -132,7 +132,7 @@ fn only_structure_walk_steps_are_routine_progress() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    assert_eq!(routine.len(), 106, "every diagnostic reached the writer");
+    assert_eq!(routine.len(), 107, "every diagnostic reached the writer");
     let teardown = routine
         .iter()
         .filter(|(line, _)| line.contains("teardown.read.path.counters"))

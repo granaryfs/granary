@@ -95,6 +95,12 @@ pub struct MountOptions {
 /// A store without a metrics producer returns `None`.
 pub trait MountMetrics {
     fn client_metrics(&self) -> Option<&crate::ClientMetrics>;
+
+    /// Cumulative HTTP calls started on this session, including those before
+    /// open. Direct stores bypass the facade and have no such calls.
+    fn head_request_count(&self, _route: crate::HeadRoute) -> u64 {
+        0
+    }
 }
 
 impl<S: object_store::ObjectStore> MountMetrics for granary_store::backend::GranaryStore<S> {
@@ -914,7 +920,7 @@ impl<R> MountSession<R> {
         self.fetch_state.metrics()
     }
 
-    /// Read-path instrument. ONE line per mount,
+    /// Read-path instrument. ONE line per session,
     /// at teardown — deliberately not per grain: a per-grain
     /// record is what forced the cold metadata-acquisition benchmark's
     /// counted and timed repetitions apart; the content read is ~100,000 grains.
@@ -938,21 +944,8 @@ impl<R> MountSession<R> {
     /// alone (a worker-thread panic never reaches `destroy`) would
     /// otherwise measure and report nothing.
     fn report_read_path_instrument(&self, via: crate::observe::TeardownCause) {
-        let c = self.fetch_state.counters();
-        crate::observe::OperatorDiagnostic::mount_teardown_read_path_counters_for_the_read_phase(
-            via,
-            (self.fetch_state.inflight_high_water()) as u64,
-            (self.fetch_state.window()) as u64,
-            c.origin_requests,
-            c.origin_sheds,
-            c.origin_requests_total(),
-            c.wants_bin,
-            c.wants_meta,
-            c.wants_bin + c.wants_meta,
-            c.cache_hits,
-            c.cache_misses,
-        )
-        .emit();
+        crate::observe::OperatorDiagnostic::mount_teardown(via, fetch_counters(&self.fetch_state))
+            .emit();
     }
 }
 
@@ -1113,6 +1106,46 @@ struct OpenResult {
     candidate_seq: u64,
     pub(crate) pre: Preamble,
     equivocation: Option<crate::EquivocationNotice>,
+}
+
+/// Both mount phases report the live window and the same accounting of
+/// requests (including retries) and distinct wants.
+fn fetch_counters(state: &FetchState) -> crate::observe::MountFetchCounters {
+    let c = state.counters();
+    crate::observe::MountFetchCounters {
+        inflight_high_water: state.inflight_high_water() as u64,
+        window: state.window() as u64,
+        origin_requests: c.origin_requests,
+        origin_sheds: c.origin_sheds,
+        origin_requests_total: c.origin_requests_total(),
+        wants_bin: c.wants_bin,
+        wants_meta: c.wants_meta,
+        wants_total: c.wants_bin + c.wants_meta,
+        cache_hits: c.cache_hits,
+        cache_misses: c.cache_misses,
+    }
+}
+
+/// Report what the mount preamble fetched, once, before
+/// [`FetchState::arm_read_phase`] zeroes the counters that hold it.
+///
+/// The teardown event covers only the read phase, so without this the
+/// preamble's request counts are counted and then discarded. `preamble_us`
+/// measures [`MountSession::open`] up to this boundary in whole microseconds.
+/// A missing clock reading or a submicrosecond interval appears as `0`.
+fn report_startup_instrument(
+    fetch_state: &FetchState,
+    [hint, root, max_seq]: [u64; 3],
+    preamble: Option<std::time::Duration>,
+) {
+    crate::observe::OperatorDiagnostic::mount_startup(
+        preamble.map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
+        hint,
+        root,
+        max_seq,
+        fetch_counters(fetch_state),
+    )
+    .emit();
 }
 
 /// The degraded-cache check through the floor raise —
@@ -1466,6 +1499,47 @@ impl<R: RootStore + BinStore> MountSession<R> {
     where
         R: MountMetrics,
     {
+        Self::open_with_clock(
+            remote,
+            volume,
+            root_key,
+            manifest_root,
+            trust_server,
+            seq,
+            cache_dir,
+            cache_quota_bytes,
+            cache_origin,
+            options,
+            sink,
+            &crate::InstantClock::default(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the same inputs as open plus the monotonic clock for the preamble"
+    )]
+    fn open_with_clock(
+        remote: R,
+        volume: VolumeName,
+        root_key: Option<Box<[u8; SIGNING_KEY_LEN]>>,
+        manifest_root: Option<GrainId>,
+        trust_server: bool,
+        seq: Option<u64>,
+        cache_dir: &Path,
+        cache_quota_bytes: u64,
+        cache_origin: &CacheOrigin,
+        options: MountOptions,
+        sink: &mut dyn crate::LocalReporter,
+        clock: &dyn crate::MonotonicClock,
+    ) -> Result<Self, MountError>
+    where
+        R: MountMetrics,
+    {
+        use crate::HeadRoute::{Hint, MaxSeq, Root};
+
+        let started = clock.start();
+
         // The trust gate. Exactly one of the three; zero
         // is an error naming all three.
         let given_count = [root_key.is_some(), manifest_root.is_some(), trust_server]
@@ -1520,6 +1594,10 @@ impl<R: RootStore + BinStore> MountSession<R> {
 
         // Open the cache after selecting the verifier.
         let mut cache = Cache::open(cache_dir, cache_quota_bytes, cache_origin)?;
+
+        // A writable session can have used this facade before the base mount.
+        // Sample the cumulative M23 cells without resetting the session.
+        let before = [Hint, Root, MaxSeq].map(|route| (route, remote.head_request_count(route)));
 
         // The degraded-cache check through the floor raise —
         // pulled into `open_with_cache` so every one of their
@@ -1602,6 +1680,11 @@ impl<R: RootStore + BinStore> MountSession<R> {
         // reported at teardown a statement about the CONTENT read path
         // rather than about the preamble's width.
         let mut fetch_state = fetch_state;
+        report_startup_instrument(
+            &fetch_state,
+            before.map(|(route, start)| remote.head_request_count(route).saturating_sub(start)),
+            started.and_then(|start| clock.elapsed(&start)),
+        );
         fetch_state.arm_read_phase();
 
         Ok(Self {

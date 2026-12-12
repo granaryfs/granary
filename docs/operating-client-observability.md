@@ -548,6 +548,18 @@ its
 manifest declaration is still counted as a hit, even though delivery is refused.
 Deferred wants and single-flight duplicates do not count again. Changing from
 startup to reads resets the separate read-path instrument, never these counters.
+Just before that reset, each successful mount session open emits
+`client.mount.startup.preamble.counters.before.the.read.phase` at INFO level.
+This includes the base session opened for a writable mount.
+`preamble_us` measures the session open to that boundary, before snapshot
+construction and the kernel FUSE mount. The event includes the fetcher's
+request, shed, want and cache counts. The three head fields report the change
+in M23's HTTP facade counters during this open. `head_hint_requests` covers
+`hint`, `head_root_requests` covers `root`, and `head_max_seq_requests` covers
+`max_seq`. They exclude calls made before open and stay outside the fetcher's
+`origin_requests_total`. The facade counts calls even without a metrics
+recorder. Direct object storage bypasses the facade and reports zero in
+all three fields.
 
 Transport counts are **offered/observed, not wire-exact**: a failed connection
 still contributes its offered request body, and a retry contributes it again.

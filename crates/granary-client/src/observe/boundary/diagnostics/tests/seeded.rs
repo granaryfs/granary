@@ -116,7 +116,7 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
             });
             assert_eq!(
                 (registered == expected, registered.len()),
-                (true, 150),
+                (true, 151),
                 "registered identity/field inventory must be exactly and completely exercised: registered={registered:?}, expected={expected:?}"
             );
             // The bundle's log member names exactly these events, and the
@@ -148,6 +148,24 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
                     );
                     let actual: Vec<_> = meta.fields().iter().map(|field| field.name()).collect();
                     assert!(actual == *expected, "independent event field set mismatch");
+                    // Distinct constructor arguments pin each number to its named slot.
+                    if let Some(first) = match *identity {
+                        "client.mount.startup.preamble.counters.before.the.read.phase" => Some(101),
+                        "client.mount.teardown.read.path.counters.for.the.read.phase" => Some(201),
+                        _ => None,
+                    } {
+                        for ((name, value), want) in expected
+                            .iter()
+                            .zip(&fields)
+                            .skip_while(|(name, _)| matches!(**name, "event" | "message" | "via"))
+                            .zip(first..)
+                        {
+                            assert!(
+                                matches!(value, Scalar::Number(n) if *n == want),
+                                "{identity}.{name} expected {want}, got {value:?}"
+                            );
+                        }
+                    }
                     let mut slots = Vec::new();
                     for field in *expected {
                         if let Some(class) = path_class(meta, field) {

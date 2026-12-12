@@ -32,23 +32,6 @@ use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::sync::Mutex;
 
-#[derive(Debug, Clone, Default)]
-struct Events(Arc<Mutex<Vec<u8>>>);
-impl io::Write for Events {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Events {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
 impl Events {
     fn subscriber(&self) -> Box<dyn tracing::Subscriber + Send + Sync> {
         self.formatted(crate::LogFormat::Json)
@@ -72,12 +55,7 @@ impl Events {
             })
     }
     fn commit_stopped(&self) -> Vec<String> {
-        String::from_utf8(self.0.lock().unwrap().clone())
-            .unwrap()
-            .lines()
-            .filter(|line| line.contains("\"event\":\"commit.stopped\""))
-            .map(str::to_owned)
-            .collect()
+        self.lines_of("commit.stopped")
     }
 }
 

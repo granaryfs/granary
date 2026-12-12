@@ -59,6 +59,8 @@ pub(crate) struct Counts {
     /// kept out of [`Self::total`] for the reason given there. A reader
     /// that must never discover asserts this stays zero.
     pub(crate) discovery: AtomicU64,
+    hint: AtomicU64,
+    max_seq: AtomicU64,
     /// The seq of the most recent `get_root` call.
     pub(crate) last_root_seq: AtomicU64,
     /// Set by every `get_bin_range` call, so a test can hand it to a
@@ -71,6 +73,7 @@ pub(crate) struct Counts {
     fail_range_len: AtomicU64,
     shed_once_len: AtomicU64,
     shed_after_ms: AtomicU64,
+    shed_next_meta: AtomicBool,
 }
 
 impl Counts {
@@ -112,6 +115,9 @@ pub(crate) struct CountingRemote<'a, R> {
     counts: Arc<Counts>,
     metrics: Option<crate::ClientMetrics>,
     admitted_probe: Option<AdmittedProbe>,
+    // Drive the real HTTP read up to local volume validation, then use the
+    // fixture tree for the answer. No socket, retry or HTTP server is needed.
+    facade: Option<crate::HttpStore>,
 }
 
 impl<'a, R> CountingRemote<'a, R> {
@@ -126,6 +132,7 @@ impl<'a, R> CountingRemote<'a, R> {
                 counts: Arc::clone(&counts),
                 metrics: None,
                 admitted_probe: None,
+                facade: None,
             },
             counts,
         )
@@ -143,6 +150,12 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
     }
 
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
+        if let Some(facade) = &self.facade {
+            assert!(matches!(
+                facade.get_root("-invalid", seq).await,
+                Err(RootStoreError::InvalidVolume { .. })
+            ));
+        }
         self.counts.root.fetch_add(1, Ordering::SeqCst);
         self.counts.last_root_seq.store(seq, Ordering::SeqCst);
         if self.counts.fail_root.load(Ordering::SeqCst) {
@@ -164,6 +177,13 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
         volume: &str,
         cached: Option<&granary_core::rootstore::HintToken>,
     ) -> Result<granary_core::rootstore::HintRead, RootStoreError> {
+        self.counts.hint.fetch_add(1, Ordering::SeqCst);
+        if let Some(facade) = &self.facade {
+            assert!(matches!(
+                facade.read_hint("-invalid", cached).await,
+                Err(RootStoreError::InvalidVolume { .. })
+            ));
+        }
         self.counts.discovery.fetch_add(1, Ordering::SeqCst);
         self.inner.read_hint(volume, cached).await
     }
@@ -173,11 +193,25 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
     }
 
     async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
+        self.counts.max_seq.fetch_add(1, Ordering::SeqCst);
+        if let Some(facade) = &self.facade {
+            assert!(matches!(
+                facade.max_seq("-invalid").await,
+                Err(RootStoreError::InvalidVolume { .. })
+            ));
+        }
         self.counts.discovery.fetch_add(1, Ordering::SeqCst);
         self.inner.max_seq(volume).await
     }
 
     async fn max_seq_above(&self, volume: &str, floor: u64) -> Result<Option<u64>, RootStoreError> {
+        self.counts.max_seq.fetch_add(1, Ordering::SeqCst);
+        if let Some(facade) = &self.facade {
+            assert!(matches!(
+                facade.max_seq_above("-invalid", floor).await,
+                Err(RootStoreError::InvalidVolume { .. })
+            ));
+        }
         self.counts.discovery.fetch_add(1, Ordering::SeqCst);
         self.inner.max_seq_above(volume, floor).await
     }
@@ -203,6 +237,12 @@ impl<R: BinStore> BinStore for CountingRemote<'_, R> {
 
     async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
         self.counts.meta.fetch_add(1, Ordering::SeqCst);
+        if self.counts.shed_next_meta.swap(false, Ordering::SeqCst) {
+            return Err(RootStoreError::Unavailable {
+                operation: "GET meta",
+                status: 503,
+            });
+        }
         self.inner.get_meta(volume, id).await
     }
 
@@ -555,6 +595,422 @@ fn root_key_mode_mounts_and_reads_a_file() {
             .unwrap()
             .contains("cache_lookups_total{phase=\"read\",result=\"miss\"} 1\n")
     );
+}
+
+// ------------------------------------------------ startup instrument (#153)
+
+#[derive(Debug, Clone, Default)]
+struct Events(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Events {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Events {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+impl Events {
+    fn lines_of(&self, event: &str) -> Vec<String> {
+        let needle = format!("\"event\":\"{event}\"");
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(&needle))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+const STARTUP_EVENT: &str = "client.mount.startup.preamble.counters.before.the.read.phase";
+const TEARDOWN_EVENT: &str = "client.mount.teardown.read.path.counters.for.the.read.phase";
+
+/// The number in `field` of a JSON event line.
+fn number_field(line: &str, field: &str) -> Option<u64> {
+    line.split_once(&format!("\"{field}\":"))
+        .map(|(_, rest)| {
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|digits| digits.parse().ok())
+}
+
+#[track_caller]
+fn counter(line: &str, name: &str) -> u64 {
+    number_field(line, name).unwrap_or_else(|| panic!("missing or invalid {name} in {line}"))
+}
+
+/// What one open reported, beside what the counting store saw by the time
+/// `open` returned (before any read).
+#[derive(Debug)]
+struct StartupObservation {
+    event: String,
+    teardown: String,
+    seam_hint: u64,
+    seam_max_seq: u64,
+    seam_root: u64,
+    seam_meta: u64,
+    seam_bin: u64,
+}
+
+/// Open `tree` on `cache_dir` through a counting store, capture the startup
+/// event, then drop the session and capture the teardown event.
+fn open_and_observe(
+    tree: &PublishedTree,
+    cache_dir: &ScratchDir,
+    seq: Option<u64>,
+    shed_meta: bool,
+    clock: &dyn crate::MonotonicClock,
+    facade: Option<crate::HttpStore>,
+) -> StartupObservation {
+    let (mut remote, counts) = CountingRemote::new(&tree.remote);
+    remote.facade = facade;
+    counts.shed_next_meta.store(shed_meta, Ordering::SeqCst);
+    observe_open_with_remote(tree, cache_dir, seq, remote, clock)
+}
+
+fn observe_open_with_remote(
+    tree: &PublishedTree,
+    cache_dir: &ScratchDir,
+    seq: Option<u64>,
+    remote: CountingRemote<'_, GranaryStore<Arc<InMemory>>>,
+    clock: &dyn crate::MonotonicClock,
+) -> StartupObservation {
+    let capture = Events::default();
+    let counts = Arc::clone(&remote.counts);
+    let mut sink = Vec::new();
+    let subscriber = crate::subscriber(
+        crate::LogFormat::Json,
+        tracing_subscriber::EnvFilter::new("info"),
+        capture.clone(),
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        let session = MountSession::open_with_clock(
+            remote,
+            tree.volume.clone(),
+            Some(Box::new(*tree.key.public_key())),
+            None,
+            false,
+            seq,
+            &cache_dir.0,
+            1_000_000,
+            &origin(),
+            MountOptions::default(),
+            &mut sink,
+            clock,
+        )
+        .unwrap_or_else(|e| panic!("a healthy tree must mount: {e}"));
+        let mut startup = capture.lines_of(STARTUP_EVENT);
+        assert_eq!(startup.len(), 1, "one startup event per open: {startup:?}");
+        assert!(capture.lines_of(TEARDOWN_EVENT).is_empty());
+        let seam_hint = counts.hint.load(Ordering::SeqCst);
+        let seam_max_seq = counts.max_seq.load(Ordering::SeqCst);
+        let seam_root = counts.root.load(Ordering::SeqCst);
+        let seam_meta = counts.meta.load(Ordering::SeqCst);
+        let seam_bin = counts.bin.load(Ordering::SeqCst);
+        // `MountBackend::shutdown` needs a `'static` remote and this one
+        // borrows `tree`; the session's `Drop` closes the cache and reports
+        // the teardown counters the same way.
+        drop(session);
+        assert_eq!(
+            capture.lines_of(STARTUP_EVENT),
+            startup,
+            "drop must not report startup again"
+        );
+        let mut teardown = capture.lines_of(TEARDOWN_EVENT);
+        assert_eq!(
+            teardown.len(),
+            1,
+            "one teardown event per session: {teardown:?}"
+        );
+        StartupObservation {
+            event: startup.remove(0),
+            teardown: teardown.remove(0),
+            seam_hint,
+            seam_max_seq,
+            seam_root,
+            seam_meta,
+            seam_bin,
+        }
+    })
+}
+
+/// Seed the warm fixture through the verified preamble. The observed opens
+/// still use the production free-space check, including on low-space hosts.
+fn prime_preamble_cache(tree: &PublishedTree, cache_dir: &ScratchDir) {
+    let mut cache =
+        Cache::open_with_free_space(&cache_dir.0, 1_000_000, &origin(), crate::cache::plenty())
+            .unwrap_or_else(|e| panic!("open the fixture cache: {e}"));
+    let public = *tree.key.public_key();
+    let verifier = RootVerifier::trusting(public).unwrap_or_else(|e| panic!("fixture key: {e}"));
+    open_with_cache(
+        &tree.remote,
+        &tree.volume,
+        &TrustMode::RootKey(Box::new(public)),
+        &verifier,
+        Some(tree.seq),
+        &mut cache,
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap_or_else(|e| panic!("prime the fixture cache: {e}"));
+    cache
+        .close()
+        .unwrap_or_else(|e| panic!("close the fixture cache: {e}"));
+}
+
+#[test]
+fn startup_reports_whole_microseconds_or_zero_without_a_reading() {
+    struct Clock {
+        domain: crate::MonotonicDomain,
+        counts: Arc<Counts>,
+        start: Option<Duration>,
+        end: Option<Duration>,
+    }
+    impl Clock {
+        // The first get_root advances time once, even if the mount reads
+        // the clock for the first time after root discovery.
+        fn now(&self) -> Option<Duration> {
+            if self.counts.root.load(Ordering::SeqCst) == 0 {
+                self.start
+            } else {
+                self.end
+            }
+        }
+    }
+    impl crate::MonotonicClock for Clock {
+        fn start(&self) -> Option<crate::MonotonicToken> {
+            Some(self.domain.token(self.now()?))
+        }
+        fn elapsed(&self, start: &crate::MonotonicToken) -> Option<Duration> {
+            self.domain.elapsed(start, self.now()?)
+        }
+    }
+
+    let tree = PublishedTree::publish("startup-clock");
+    let start = Some(Duration::from_secs(2));
+    let end = Some(Duration::from_nanos(3_234_567_999));
+    for (start, end, expected) in [
+        (start, end, 1_234_567),
+        (None, end, 0),
+        (start, None, 0),
+        (start, Some(Duration::from_nanos(2_000_000_999)), 0),
+    ] {
+        let (remote, counts) = CountingRemote::new(&tree.remote);
+        let clock = Clock {
+            domain: crate::MonotonicDomain::default(),
+            counts,
+            start,
+            end,
+        };
+        let run = observe_open_with_remote(&tree, &scratch_cache_dir(), None, remote, &clock);
+        assert_eq!(
+            counter(&run.event, "preamble_us"),
+            expected,
+            "{start:?} to {end:?}"
+        );
+    }
+}
+
+#[test]
+fn startup_counts_a_metadata_shed_as_an_extra_request_but_only_one_want() {
+    let tree = PublishedTree::publish("startup-shed");
+    let clock = crate::InstantClock::default();
+    let cold = open_and_observe(&tree, &scratch_cache_dir(), None, false, &clock, None);
+    let retry = open_and_observe(&tree, &scratch_cache_dir(), None, true, &clock, None);
+    assert_eq!(retry.seam_meta, cold.seam_meta + 1);
+    assert_eq!(retry.seam_bin, cold.seam_bin);
+    let wants = cold.seam_meta + cold.seam_bin;
+    assert_eq!(counter(&cold.event, "origin_requests_total"), wants);
+    assert_eq!(counter(&cold.event, "wants_total"), wants);
+    assert_eq!(counter(&retry.event, "wants_meta"), cold.seam_meta);
+    assert_eq!(counter(&retry.event, "wants_bin"), cold.seam_bin);
+    assert_eq!(counter(&retry.event, "wants_total"), wants);
+    assert_eq!(counter(&retry.event, "cache_misses"), wants);
+    assert_eq!(counter(&retry.event, "origin_requests"), wants);
+    assert_eq!(counter(&retry.event, "origin_sheds"), 1);
+    assert_eq!(
+        counter(&retry.event, "origin_requests_total"),
+        retry.seam_meta + retry.seam_bin
+    );
+    // The first metadata request halves the window. Each answer then earns one slot.
+    let reduced = crate::fetcher::FETCH_WINDOW as u64 / 2 + wants;
+    assert_eq!(counter(&retry.event, "window"), reduced);
+    assert_eq!(counter(&retry.teardown, "window"), reduced);
+    assert_eq!(counter(&retry.teardown, "origin_sheds"), 0);
+}
+
+#[test]
+fn direct_store_startup_reports_no_http_head_calls() {
+    let tree = PublishedTree::publish("startup-direct");
+    let cold = open_and_observe(
+        &tree,
+        &scratch_cache_dir(),
+        None,
+        false,
+        &crate::InstantClock::default(),
+        None,
+    );
+    // A direct store has no HTTP head calls, even when it discovers a root.
+    assert!(cold.seam_root > 0 && cold.seam_max_seq > 0);
+    for field in [
+        "head_hint_requests",
+        "head_root_requests",
+        "head_max_seq_requests",
+    ] {
+        assert_eq!(counter(&cold.event, field), 0, "{field}");
+    }
+}
+
+fn assert_startup_routes(label: &str, run: &StartupObservation) {
+    for (route, count) in [
+        ("hint", run.seam_hint),
+        ("root", run.seam_root),
+        ("max_seq", run.seam_max_seq),
+    ] {
+        let observed = counter(&run.event, &format!("head_{route}_requests"));
+        assert_eq!(observed, count, "{label}: {route}");
+    }
+}
+
+fn assert_m23(metrics: &crate::ClientMetrics, hint: u64, root: u64, max_seq: u64) {
+    let samples = metrics.snapshot().unwrap().render_prometheus().unwrap();
+    for (route, count) in [("hint", hint), ("root", root), ("max_seq", max_seq)] {
+        let sample = format!("granary_client_head_requests_total{{route=\"{route}\"}} {count}\n");
+        assert!(samples.contains(&sample), "{sample} missing from M23");
+    }
+}
+
+async fn seed_head_requests(facade: &crate::HttpStore) {
+    assert!(facade.read_hint("-invalid", None).await.is_err());
+    for seq in 1..=2 {
+        assert!(facade.get_root("-invalid", seq).await.is_err());
+    }
+    for _ in 0..3 {
+        assert!(facade.max_seq("-invalid").await.is_err());
+    }
+}
+
+/// #153: the mount reports its preamble before the read phase resets the
+/// fetcher's counters. Cold, the event's request total is exactly what the
+/// counting store saw for metadata and content. Head calls are separate,
+/// even on a warm open without a metrics recorder.
+#[test]
+fn the_startup_event_reports_the_preamble_before_the_read_phase_reset() {
+    let tree = PublishedTree::publish("startup-instrument");
+    let clock = crate::InstantClock::default();
+    let cache_dir = scratch_cache_dir();
+    let facade =
+        crate::HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork)
+            .unwrap();
+    let metrics = crate::metrics::tests::metrics();
+    let metered = facade.with_metrics(metrics.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(seed_head_requests(&metered));
+    assert_m23(&metrics, 1, 2, 3);
+    let cold = open_and_observe(
+        &tree,
+        &cache_dir,
+        None,
+        false,
+        &clock,
+        Some(metered.writable_read_facade()),
+    );
+    assert!(runtime.block_on(metered.max_seq("-invalid")).is_err());
+    // Startup covers only the writable view's preamble. M23 spans all three periods.
+    assert_startup_routes("cold", &cold);
+    assert_m23(
+        &metrics,
+        1 + cold.seam_hint,
+        2 + cold.seam_root,
+        3 + cold.seam_max_seq + 1,
+    );
+    prime_preamble_cache(&tree, &cache_dir);
+    assert!(facade.client_metrics().is_none());
+    // Earlier calls on the same facade must stay outside the preamble.
+    runtime.block_on(seed_head_requests(&facade));
+    let named = open_and_observe(
+        &tree,
+        &cache_dir,
+        Some(tree.seq),
+        false,
+        &clock,
+        Some(facade.writable_read_facade()),
+    );
+    let warm = open_and_observe(&tree, &cache_dir, None, false, &clock, Some(facade));
+
+    assert_startup_routes("warm", &warm);
+    assert_startup_routes("named", &named);
+    for (label, run) in [("cold", &cold), ("warm", &warm), ("named", &named)] {
+        assert_eq!(counter(&run.event, "wants_bin"), cold.seam_bin, "{label}");
+        assert_eq!(counter(&run.event, "wants_meta"), cold.seam_meta, "{label}");
+        assert_eq!(
+            counter(&run.event, "window"),
+            crate::fetcher::FETCH_WINDOW as u64,
+            "{label}"
+        );
+        assert_eq!(counter(&run.teardown, "inflight_high_water"), 0, "{label}");
+        // The preamble count is the fetcher's: metadata and content only.
+        assert_eq!(
+            counter(&run.event, "origin_requests_total"),
+            run.seam_meta + run.seam_bin,
+            "{label}: the preamble's request total must equal the seam's meta and bin calls"
+        );
+        assert_eq!(
+            counter(&run.event, "origin_requests_total"),
+            counter(&run.event, "origin_requests") + counter(&run.event, "origin_sheds"),
+            "{label}"
+        );
+        assert_eq!(
+            counter(&run.event, "wants_total"),
+            counter(&run.event, "cache_hits") + counter(&run.event, "cache_misses"),
+            "{label}: every preamble want is a hit or a miss"
+        );
+        // The reset still happens: the teardown reports an empty read phase.
+        assert_eq!(
+            counter(&run.teardown, "origin_requests_total"),
+            0,
+            "{label}: no read was served, so the read phase must start from zero"
+        );
+        assert_eq!(counter(&run.teardown, "wants_total"), 0, "{label}");
+    }
+
+    // Cold: every preamble want missed and went to the origin.
+    assert_eq!(counter(&cold.event, "inflight_high_water"), 1, "{cold:?}");
+    assert!(counter(&cold.event, "cache_misses") > 0, "{cold:?}");
+    assert_eq!(counter(&cold.event, "cache_hits"), 0, "{cold:?}");
+    assert_eq!(
+        counter(&cold.event, "origin_requests"),
+        counter(&cold.event, "cache_misses"),
+        "{cold:?}"
+    );
+    assert!(cold.seam_root >= 1, "{cold:?}");
+    assert!(cold.seam_max_seq >= 1, "{cold:?}");
+
+    // Warm: the same wants, all served from cache.
+    for (label, run) in [("warm", &warm), ("named", &named)] {
+        assert_eq!(
+            counter(&run.event, "wants_total"),
+            counter(&cold.event, "wants_total"),
+            "{label}"
+        );
+        assert_eq!(counter(&run.event, "inflight_high_water"), 0, "{label}");
+        assert_eq!(counter(&run.event, "cache_misses"), 0, "{label}: {run:?}");
+        assert_eq!(counter(&run.event, "origin_requests_total"), 0, "{label}");
+        assert_eq!(run.seam_meta + run.seam_bin, 0, "{label}");
+    }
+    // A named seq skips head discovery.
+    assert_eq!(named.seam_hint + named.seam_max_seq, 0, "{named:?}");
 }
 
 /// Opening a mount must maintain an already oversized cache journal.
@@ -3931,7 +4387,15 @@ fn state_from_published_accepts_read_side_counter_maxima() {
 
 impl<R> MountMetrics for CountingRemote<'_, R> {
     fn client_metrics(&self) -> Option<&crate::ClientMetrics> {
-        self.metrics.as_ref()
+        self.metrics
+            .as_ref()
+            .or_else(|| self.facade.as_ref().and_then(MountMetrics::client_metrics))
+    }
+
+    fn head_request_count(&self, route: crate::HeadRoute) -> u64 {
+        self.facade
+            .as_ref()
+            .map_or(0, |facade| facade.head_request_count(route))
     }
 }
 impl MountMetrics for FixedMaxSeq {
@@ -4492,6 +4956,10 @@ fn check_pair_shed(probe: bool, shed_after_ms: u64, expected_calls: u64) {
     let counters = session.fetch_state.counters();
     assert_eq!(counters.origin_sheds, 1);
     assert_eq!(counters.origin_requests_total(), calls);
+    assert_eq!(
+        fetch_counters(&session.fetch_state).origin_requests_total,
+        calls
+    );
     // The first shed halves the full window. Each successful exact
     // response grows it by one. Cancellation earns no growth.
     assert_eq!(
