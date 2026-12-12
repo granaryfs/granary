@@ -28,8 +28,9 @@ use granary_store::crypto::SigningKey;
 use object_store::memory::InMemory;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
-use crate::cache::JOURNAL_COMPACT_RECORDS;
+use crate::cache::{FreeSpace, FreeSpaceInfo, JOURNAL_COMPACT_RECORDS};
 use crate::publish::{Policy, publish};
 use crate::store::Store;
 
@@ -53,6 +54,7 @@ pub(crate) struct Counts {
     pub(crate) root: AtomicU64,
     pub(crate) meta: AtomicU64,
     pub(crate) bin: AtomicU64,
+    range_cutoffs: std::sync::Mutex<Vec<Option<tokio::time::Instant>>>,
     /// Head DISCOVERY calls (`read_hint`, `max_seq`, `max_seq_above`),
     /// kept out of [`Self::total`] for the reason given there. A reader
     /// that must never discover asserts this stays zero.
@@ -64,6 +66,11 @@ pub(crate) struct Counts {
     pub(crate) raised_by_bin: AtomicBool,
     fail_root: AtomicBool,
     shed_root: AtomicBool,
+    corrupt_range_len: AtomicU64,
+    stall_range_len: AtomicU64,
+    fail_range_len: AtomicU64,
+    shed_once_len: AtomicU64,
+    shed_after_ms: AtomicU64,
 }
 
 impl Counts {
@@ -104,6 +111,7 @@ pub(crate) struct CountingRemote<'a, R> {
     inner: &'a R,
     counts: Arc<Counts>,
     metrics: Option<crate::ClientMetrics>,
+    admitted_probe: Option<AdmittedProbe>,
 }
 
 impl<'a, R> CountingRemote<'a, R> {
@@ -117,6 +125,7 @@ impl<'a, R> CountingRemote<'a, R> {
                 inner,
                 counts: Arc::clone(&counts),
                 metrics: None,
+                admitted_probe: None,
             },
             counts,
         )
@@ -204,11 +213,48 @@ impl<R: BinStore> BinStore for CountingRemote<'_, R> {
         len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
         self.counts.bin.fetch_add(1, Ordering::SeqCst);
+        self.counts
+            .range_cutoffs
+            .lock()
+            .unwrap()
+            .push(crate::http_store::pair_cutoff());
         self.counts.raised_by_bin.store(true, Ordering::SeqCst);
         if let Some(metrics) = &self.metrics {
             metrics.record_transport(crate::ByteDirection::Up, 7);
         }
-        self.inner.get_bin_range(digest, offset, len).await
+        if let Some(probe) = &self.admitted_probe
+            && digest == &probe.digest
+        {
+            probe.await_admission(offset, len).await?;
+        }
+        if self
+            .counts
+            .shed_once_len
+            .compare_exchange(u64::from(len), 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            tokio::time::advance(Duration::from_millis(
+                self.counts.shed_after_ms.load(Ordering::SeqCst),
+            ))
+            .await;
+            return Err(RootStoreError::Unavailable {
+                operation: "GET bin",
+                status: 503,
+            });
+        }
+        if self.counts.fail_range_len.load(Ordering::SeqCst) == u64::from(len) {
+            return Err(RootStoreError::NotFound);
+        }
+        if self.counts.stall_range_len.load(Ordering::SeqCst) == u64::from(len) {
+            return std::future::pending().await;
+        }
+        let mut body = self.inner.get_bin_range(digest, offset, len).await?;
+        if self.counts.corrupt_range_len.load(Ordering::SeqCst) == u64::from(len)
+            && let Some(byte) = body.last_mut()
+        {
+            *byte ^= 1;
+        }
+        Ok(body)
     }
 }
 
@@ -3900,3 +3946,725 @@ impl MountMetrics for ChmodBeforeReservedSeq {
 }
 
 mod writable;
+
+fn install_pair_bin<R: RootStore + BinStore>(
+    session: &mut MountSession<R>,
+    store: &impl BinStore,
+    packed: &[u8],
+    index: &[granary_core::binfmt::BinIndexEntry],
+) {
+    let digest = *GrainId::of(packed).digest();
+    session
+        .runtime
+        .block_on(store.put_bin(&digest, packed.to_vec()))
+        .unwrap();
+    let bin_ordinal = u32::try_from(session.pre.bins.len()).unwrap();
+    session.pre.bins.push(digest);
+    for entry in index {
+        session.pre.entries.insert(
+            entry.id,
+            ShardEntry {
+                id: entry.id,
+                bin_ordinal,
+                offset: entry.offset,
+                comp_len: entry.comp_len,
+            },
+        );
+    }
+}
+
+/// The two grains the touching-pair tests pack side by side in one bin.
+const PAIR_BYTES: [&[u8]; 2] = [b"merge left frame", b"merge right one"];
+/// The pair deadline `D` for [`PAIR_BYTES`]: 45 s, as the first frame is far below 64 KiB.
+const PAIR_BUDGET: Duration = Duration::from_secs(45);
+
+/// Pack [`PAIR_BYTES`] into one bin and return its bytes, its index and the
+/// caller-ordered slices that make the two grains a touching pair.
+fn pair_bin() -> (
+    Vec<u8>,
+    Vec<granary_core::binfmt::BinIndexEntry>,
+    [GrainSlice; 2],
+) {
+    pack_pair(PAIR_BYTES)
+}
+
+fn pack_pair(
+    contents: [&[u8]; 2],
+) -> (
+    Vec<u8>,
+    Vec<granary_core::binfmt::BinIndexEntry>,
+    [GrainSlice; 2],
+) {
+    use granary_core::binfmt::{PackedFrame, decode_bin, encode_bin};
+    use granary_store::codec::GrainCodec;
+
+    let mut codec = GrainCodec::new().unwrap();
+    let frames = contents.map(|bytes| PackedFrame {
+        id: GrainId::of(bytes),
+        frame: codec.compress_grain(bytes).unwrap(),
+    });
+    let packed = encode_bin(&frames).unwrap();
+    let index = decode_bin(&packed).unwrap();
+    let slices = contents.map(|bytes| GrainSlice {
+        id: GrainId::of(bytes),
+        unpacked_len: u32::try_from(bytes.len()).unwrap(),
+        skip: 0,
+        take: u32::try_from(bytes.len()).unwrap(),
+    });
+    (packed, index, slices)
+}
+
+/// Open a pinned-seq session over `remote` for the touching-pair tests.
+fn open_pair_session<R: RootStore + BinStore + MountMetrics + Send>(
+    remote: R,
+    tree: &PublishedTree,
+    scratch: &ScratchDir,
+) -> MountSession<R> {
+    MountSession::open(
+        remote,
+        tree.volume.clone(),
+        None,
+        None,
+        true,
+        Some(1),
+        &scratch.0,
+        1_000_000,
+        &origin(),
+        MountOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap()
+}
+
+/// Reopen the session's cache with a free-space reading far above the
+/// watermark, so the host's own free space cannot refuse inserts, calling
+/// `on_space_check` on every reading.
+fn replace_pair_cache<R>(
+    session: &mut MountSession<R>,
+    scratch: &ScratchDir,
+    on_space_check: impl Fn() + Send + 'static,
+) {
+    struct PairCacheSpace<F>(F);
+
+    impl<F: Fn() + Send> FreeSpace for PairCacheSpace<F> {
+        fn free_space(&self) -> std::io::Result<FreeSpaceInfo> {
+            (self.0)();
+            Ok(FreeSpaceInfo {
+                capacity_bytes: 1_000_000,
+                free_bytes: 1_000_000,
+            })
+        }
+    }
+
+    drop(session.cache.take());
+    session.cache = Some(
+        Cache::open_with_free_space(
+            &scratch.0,
+            1_000_000,
+            &origin(),
+            Box::new(PairCacheSpace(on_space_check)),
+        )
+        .unwrap(),
+    );
+}
+
+#[test]
+fn exact_merge_preserves_verified_cache_checks_and_bounded_scalar_recovery() {
+    use crate::sync::SyncRuntime as _;
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("merge-cold-frames");
+    let (packed, index, [left, right]) = pair_bin();
+
+    for (cached, corrupt_merge, stall_merge, stalled_exact, expected_calls) in [
+        (None, false, false, None, 1),
+        (Some(left), false, false, None, 1),
+        (Some(right), false, false, None, 1),
+        (None, true, false, None, 3),
+        (None, false, true, None, 3),
+        (None, true, false, Some(right.id), 2),
+        (None, true, false, Some(left.id), 3),
+    ] {
+        let scratch = scratch_cache_dir();
+        let (remote, counts) = CountingRemote::new(&tree.remote);
+        let mut session = open_pair_session(remote, &tree, &scratch);
+        replace_pair_cache(&mut session, &scratch, || {});
+        install_pair_bin(&mut session, &tree.remote, &packed, &index);
+        session.merge_exact_reads = true;
+        let merged_length: u64 = index.iter().map(|entry| u64::from(entry.comp_len)).sum();
+        if corrupt_merge {
+            counts
+                .corrupt_range_len
+                .store(merged_length, Ordering::SeqCst);
+        }
+        let stall_length =
+            stalled_exact.map(|id| u64::from(session.pre.entries.get(&id).unwrap().comp_len));
+        if let Some(length) = stall_length.or(stall_merge.then_some(merged_length)) {
+            counts.stall_range_len.store(length, Ordering::SeqCst);
+            session.runtime.block_on(async { tokio::time::pause() });
+        }
+        if let Some(cached) = cached {
+            session.grain(&cached.id, cached.unpacked_len).unwrap();
+        }
+        let before = counts.bin.load(Ordering::SeqCst);
+        counts.range_cutoffs.lock().unwrap().clear();
+        let started = session.runtime.block_on(async { TokioSyncRuntime.now() });
+        // Ask for the pair in reverse physical order.
+        let result = session.grain_pair(right, left);
+        if let Some(stalled) = stalled_exact {
+            assert_eq!(result.unwrap(), Err(pair_elapsed()));
+            assert_eq!(counts.bin.load(Ordering::SeqCst) - before, expected_calls);
+            assert!(session.cache.as_mut().unwrap().get(&left.id).is_none());
+            assert_eq!(
+                session.cache.as_mut().unwrap().get(&right.id).is_some(),
+                stalled == left.id
+            );
+            if stalled == left.id {
+                // The second exact call was cancelled. Fetch that same
+                // grain outside the pair and check the scope at each GET.
+                counts.stall_range_len.store(0, Ordering::SeqCst);
+                assert_eq!(
+                    session.grain(&left.id, left.unpacked_len).unwrap(),
+                    PAIR_BYTES[0]
+                );
+                let probe = Some(started + PAIR_BUDGET / 3);
+                let pair = Some(started + PAIR_BUDGET);
+                assert_eq!(
+                    *counts.range_cutoffs.lock().unwrap(),
+                    [probe, pair, pair, None]
+                );
+            }
+            continue;
+        }
+        let [actual_right, actual_left] = if cached.is_some() {
+            assert!(result.is_none());
+            [
+                session.grain(&right.id, right.unpacked_len).unwrap(),
+                session.grain(&left.id, left.unpacked_len).unwrap(),
+            ]
+        } else {
+            result.unwrap().unwrap()
+        };
+        let [left_bytes, right_bytes] = PAIR_BYTES;
+        assert_eq!(actual_right, right_bytes);
+        assert_eq!(actual_left, left_bytes);
+        assert_eq!(counts.bin.load(Ordering::SeqCst) - before, expected_calls);
+    }
+}
+
+#[test]
+fn touching_merged_insert_crosses_probe_deadline_without_refetch() {
+    assert_cache_insert_crossing_deadline(false, 1, false, PAIR_BUDGET / 3);
+}
+
+#[test]
+fn merged_probe_finishing_verification_after_pair_deadline_returns_both_grains() {
+    assert_cache_insert_crossing_deadline(false, 1, false, PAIR_BUDGET);
+}
+
+#[test]
+fn second_exact_finishing_verification_after_pair_deadline_returns_both_grains() {
+    assert_cache_insert_crossing_deadline(true, 3, false, PAIR_BUDGET);
+}
+
+#[test]
+fn first_exact_crossing_pair_deadline_prevents_second_dispatch_but_scalar_succeeds() {
+    assert_cache_insert_crossing_deadline(false, 1, true, PAIR_BUDGET);
+    assert_cache_insert_crossing_deadline(true, 2, false, PAIR_BUDGET);
+}
+
+#[track_caller]
+fn assert_cache_insert_crossing_deadline(
+    corrupt_merge: bool,
+    expected_calls: u64,
+    scalar: bool,
+    budget: Duration,
+) {
+    use crate::sync::SyncRuntime as _;
+    use granary_vfs::GrainFetch as _;
+    use std::cell::Cell;
+    use std::future::Future as _;
+    use std::task::{Context, Poll, Waker};
+
+    let tree = PublishedTree::publish("merge-verification-deadline");
+    let (packed, index, [first, second]) = pair_bin();
+    let scratch = scratch_cache_dir();
+    let (remote, counts) = CountingRemote::new(&tree.remote);
+    let mut session = open_pair_session(remote, &tree, &scratch);
+    install_pair_bin(&mut session, &tree.remote, &packed, &index);
+    session.merge_exact_reads = true;
+    if corrupt_merge {
+        counts.corrupt_range_len.store(
+            index.iter().map(|entry| u64::from(entry.comp_len)).sum(),
+            Ordering::SeqCst,
+        );
+    }
+    let started = session.runtime.block_on(async {
+        tokio::time::pause();
+        TokioSyncRuntime.now()
+    });
+    let deadline = started + budget;
+    let before = counts.bin.load(Ordering::SeqCst);
+    let requests = Arc::clone(&counts);
+    let advanced = Cell::new(false);
+    replace_pair_cache(&mut session, &scratch, move || {
+        if requests.bin.load(Ordering::SeqCst) == before + expected_calls && !advanced.replace(true)
+        {
+            // Cache insertion follows fetcher verification and precedes
+            // the mount's final hash and length checks in the same poll.
+            let now = TokioSyncRuntime.now();
+            assert!(now < deadline, "response must be ready before the cutoff");
+            let mut advance = std::pin::pin!(tokio::time::advance(
+                deadline - now + Duration::from_millis(1)
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_eq!(advance.as_mut().poll(&mut cx), Poll::Pending);
+            assert_eq!(advance.poll(&mut cx), Poll::Ready(()));
+            if !scalar {
+                // Synchronous insertion can finish in one poll even under
+                // an expired probe timer. Check that its scope has ended.
+                assert_eq!(
+                    crate::http_store::pair_cutoff(),
+                    Some(started + PAIR_BUDGET)
+                );
+            }
+        }
+    });
+
+    let [left, right] = PAIR_BYTES.map(<[u8]>::to_vec);
+    if scalar {
+        assert_eq!(session.grain(&first.id, first.unpacked_len).unwrap(), left);
+    } else {
+        let result = session.grain_pair(first, second).unwrap();
+        if expected_calls == 2 {
+            assert_eq!(result, Err(pair_elapsed()));
+        } else {
+            assert_eq!(result.unwrap(), [left.clone(), right.clone()]);
+        }
+    }
+    assert_eq!(counts.bin.load(Ordering::SeqCst) - before, expected_calls);
+    assert!(session.runtime.block_on(async { TokioSyncRuntime.now() }) > deadline);
+    let cache = session.cache.as_mut().unwrap();
+    assert_eq!(cache.get(&first.id), Some(left));
+    assert_eq!(
+        cache.get(&second.id),
+        (!scalar && expected_calls != 2).then_some(right)
+    );
+}
+
+fn pair_elapsed() -> GrainUnavailable {
+    GrainUnavailable::new("touching pair network deadline expired after 45s")
+}
+
+#[test]
+fn touching_pair_deadline_uses_first_demand_across_three_size_tiers() {
+    use crate::sync::SyncRuntime as _;
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("touching-tiers");
+    // Deterministic incompressible frames, with the sum in a third tier.
+    let bytes: Vec<u8> = (0_u32..4300)
+        .flat_map(|n| *GrainId::of(&n.to_le_bytes()).digest())
+        .collect();
+    let (small, large) = bytes.split_at(55_000);
+    let (packed, index, [a, b]) = pack_pair([small, large]);
+    let width = |id| index.iter().find(|entry| entry.id == id).unwrap().comp_len;
+    assert_eq!(
+        (
+            width(a.id) / 65_536,
+            width(b.id) / 65_536,
+            (width(a.id) + width(b.id)) / 65_536
+        ),
+        (0, 1, 2)
+    );
+    for (first, second, seconds) in [(a, b, 45), (b, a, 46)] {
+        let scratch = scratch_cache_dir();
+        let (remote, counts) = CountingRemote::new(&tree.remote);
+        let mut session = open_pair_session(remote, &tree, &scratch);
+        install_pair_bin(&mut session, &tree.remote, &packed, &index);
+        session.merge_exact_reads = true;
+        counts
+            .corrupt_range_len
+            .store(u64::from(width(a.id) + width(b.id)), Ordering::SeqCst);
+        counts
+            .stall_range_len
+            .store(u64::from(width(first.id)), Ordering::SeqCst);
+        let before = counts.bin.load(Ordering::SeqCst);
+        let started = session.runtime.block_on(async {
+            tokio::time::pause();
+            TokioSyncRuntime.now()
+        });
+        let error = session.grain_pair(first, second).unwrap().unwrap_err();
+        let elapsed = session.runtime.block_on(async { TokioSyncRuntime.now() }) - started;
+        let budget = Duration::from_secs(seconds);
+        assert!((budget..budget + Duration::from_millis(10)).contains(&elapsed));
+        assert_eq!(counts.bin.load(Ordering::SeqCst) - before, 2);
+        assert_eq!(
+            error,
+            GrainUnavailable::new(format!(
+                "touching pair network deadline expired after {seconds}s"
+            ))
+        );
+    }
+}
+
+/// A server-side read permit that the merged probe takes on admission and keeps
+/// past the client's probe timeout, refusing exact reads with 503 while held.
+struct AdmittedProbe {
+    digest: [u8; DIGEST_LEN],
+    merged_length: u32,
+    permit: Arc<tokio::sync::Semaphore>,
+    stalled_exact_offset: Option<u64>,
+}
+
+impl AdmittedProbe {
+    async fn await_admission(&self, offset: u64, len: u32) -> Result<(), RootStoreError> {
+        use crate::sync::SyncRuntime as _;
+
+        if len == self.merged_length {
+            let permit = Arc::clone(&self.permit).try_acquire_owned().unwrap();
+            // The server owns the permit past the client's probe timeout.
+            // Release it between the first exact request and its retry.
+            drop(TokioSyncRuntime.spawn(async move {
+                TokioSyncRuntime.sleep(Duration::from_millis(15_250)).await;
+                drop(permit);
+            }));
+            return std::future::pending().await;
+        }
+        if self.permit.available_permits() == 0 {
+            return Err(RootStoreError::Unavailable {
+                operation: "GET bin",
+                status: 503,
+            });
+        }
+        if self.stalled_exact_offset == Some(offset) {
+            return std::future::pending().await;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn admitted_stalled_probe_holding_a_permit_can_shed_the_exact_fallback() {
+    use crate::sync::SyncRuntime as _;
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("merge-admitted-stalled-probe");
+    let (packed, index, [first, second]) = pair_bin();
+    let second_offset = index
+        .iter()
+        .find(|entry| entry.id == second.id)
+        .unwrap()
+        .offset;
+    for stalled_exact_offset in [None, Some(second_offset)] {
+        let scratch = scratch_cache_dir();
+        let (mut remote, counts) = CountingRemote::new(&tree.remote);
+        remote.admitted_probe = Some(AdmittedProbe {
+            digest: *GrainId::of(&packed).digest(),
+            merged_length: index.iter().map(|entry| entry.comp_len).sum(),
+            permit: Arc::new(tokio::sync::Semaphore::new(1)),
+            stalled_exact_offset,
+        });
+        let mut session = open_pair_session(remote, &tree, &scratch);
+        install_pair_bin(&mut session, &tree.remote, &packed, &index);
+        session.merge_exact_reads = true;
+        let before = session.fetch_state.counters();
+        let before_wire = counts.bin.load(Ordering::SeqCst);
+        let started = session.runtime.block_on(async {
+            tokio::time::pause();
+            TokioSyncRuntime.now()
+        });
+
+        let result = session.grain_pair(first, second).unwrap();
+
+        let elapsed = session.runtime.block_on(async { TokioSyncRuntime.now() }) - started;
+        let after = session.fetch_state.counters();
+        assert_eq!(after.origin_requests - before.origin_requests, 3);
+        assert_eq!(after.origin_sheds - before.origin_sheds, 1);
+        assert_eq!(counts.bin.load(Ordering::SeqCst) - before_wire, 4);
+        if stalled_exact_offset.is_some() {
+            assert_eq!(result, Err(pair_elapsed()));
+            // Allow for Tokio's millisecond timer granularity at the original deadline.
+            assert!((PAIR_BUDGET..PAIR_BUDGET + Duration::from_millis(10)).contains(&elapsed));
+        } else {
+            assert_eq!(result.unwrap(), PAIR_BYTES.map(<[u8]>::to_vec));
+            assert!((Duration::from_millis(15_500)..PAIR_BUDGET).contains(&elapsed));
+        }
+    }
+}
+
+fn assert_read_misses<R>(session: &MountSession<R>, misses: u64) {
+    let counters = session.fetch_state.counters();
+    let report = session
+        .fetch_state
+        .metrics()
+        .unwrap()
+        .snapshot()
+        .unwrap()
+        .render_prometheus()
+        .unwrap();
+    assert_eq!(
+        (
+            counters.wants_bin,
+            counters.cache_misses,
+            counters.cache_hits
+        ),
+        (misses, misses, 0),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!(
+            "cache_lookups_total{{phase=\"read\",result=\"miss\"}} {misses}\n"
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains("cache_lookups_total{phase=\"read\",result=\"hit\"} 0\n"),
+        "{report}"
+    );
+}
+
+#[test]
+fn touching_retry_runs_before_but_never_at_the_pair_deadline() {
+    // Allow for the timer wheel rounding up. Exercise admission 10 ms before D and
+    // the tie where Tokio polls the inner future before its timeout.
+    check_pair_shed(false, 44_490, 4);
+    check_pair_shed(false, 44_500, 2);
+}
+
+#[test]
+fn touching_probe_shed_just_before_expiry_keeps_the_entire_backoff() {
+    check_pair_shed(true, 14_900, 3);
+}
+
+#[test]
+fn touching_refused_probe_counts_a_shed_and_only_real_calls() {
+    check_pair_shed(true, 0, 3);
+}
+
+#[test]
+fn touching_cancellation_during_exact_backoff_counts_no_retry() {
+    check_pair_shed(false, 44_750, 2);
+}
+
+#[track_caller]
+fn check_pair_shed(probe: bool, shed_after_ms: u64, expected_calls: u64) {
+    use crate::sync::SyncRuntime as _;
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("touching-shed");
+    let (packed, index, [first, second]) = pair_bin();
+    let scratch = scratch_cache_dir();
+    let (mut remote, counts) = CountingRemote::new(&tree.remote);
+    remote.metrics = Some(crate::metrics::tests::metrics());
+    let mut session = open_pair_session(remote, &tree, &scratch);
+    install_pair_bin(&mut session, &tree.remote, &packed, &index);
+    session.merge_exact_reads = true;
+    let merged = index.iter().map(|e| u64::from(e.comp_len)).sum();
+    let refused = if probe {
+        merged
+    } else {
+        counts.corrupt_range_len.store(merged, Ordering::SeqCst);
+        u64::from(session.pre.entries[&first.id].comp_len)
+    };
+    counts.shed_once_len.store(refused, Ordering::SeqCst);
+    counts.shed_after_ms.store(shed_after_ms, Ordering::SeqCst);
+    let before = counts.bin.load(Ordering::SeqCst);
+    let started = session.runtime.block_on(async {
+        tokio::time::pause();
+        TokioSyncRuntime.now()
+    });
+    let result = session.grain_pair(first, second).unwrap();
+    let elapsed = session.runtime.block_on(async { TokioSyncRuntime.now() }) - started;
+    let calls = counts.bin.load(Ordering::SeqCst) - before;
+    assert_eq!(
+        calls, expected_calls,
+        "shed at {shed_after_ms}ms, elapsed {elapsed:?}"
+    );
+    if expected_calls > 2 {
+        let ready = Duration::from_millis(shed_after_ms + 500);
+        assert!(
+            (ready..ready + Duration::from_millis(10)).contains(&elapsed),
+            "recovered after {elapsed:?}"
+        );
+        assert_eq!(result.as_ref().unwrap(), &PAIR_BYTES.map(<[u8]>::to_vec));
+    }
+    let counters = session.fetch_state.counters();
+    assert_eq!(counters.origin_sheds, 1);
+    assert_eq!(counters.origin_requests_total(), calls);
+    // The first shed halves the full window. Each successful exact
+    // response grows it by one. Cancellation earns no growth.
+    assert_eq!(
+        session.fetch_state.window(),
+        if expected_calls == 2 { 16 } else { 18 }
+    );
+    assert_read_misses(&session, 2);
+    if expected_calls == 2 {
+        assert_eq!(result, Err(pair_elapsed()));
+        assert!((PAIR_BUDGET..PAIR_BUDGET + Duration::from_millis(10)).contains(&elapsed));
+    }
+}
+
+#[test]
+fn touching_cache_observations_cover_success_recovery_failure_and_cancellation() {
+    use granary_vfs::GrainFetch as _;
+    let tree = PublishedTree::publish("touching-cold-misses");
+    let (packed, index, [first, second]) = pair_bin();
+    for (corrupt, fail, stall, calls) in [
+        (false, false, false, 1),
+        (true, false, false, 3),
+        (true, true, false, 2),
+        (true, false, true, 2),
+    ] {
+        let scratch = scratch_cache_dir();
+        let (mut remote, counts) = CountingRemote::new(&tree.remote);
+        remote.metrics = Some(crate::metrics::tests::metrics());
+        let mut session = open_pair_session(remote, &tree, &scratch);
+        install_pair_bin(&mut session, &tree.remote, &packed, &index);
+        session.merge_exact_reads = true;
+        let first_len = u64::from(session.pre.entries[&first.id].comp_len);
+        if corrupt {
+            counts.corrupt_range_len.store(
+                index.iter().map(|e| u64::from(e.comp_len)).sum(),
+                Ordering::SeqCst,
+            );
+        }
+        if fail {
+            counts.fail_range_len.store(first_len, Ordering::SeqCst);
+        }
+        if stall {
+            counts.stall_range_len.store(first_len, Ordering::SeqCst);
+            session.runtime.block_on(async { tokio::time::pause() });
+        }
+        let before = counts.bin.load(Ordering::SeqCst);
+        let result = session.grain_pair(first, second).unwrap();
+        assert_eq!(counts.bin.load(Ordering::SeqCst) - before, calls);
+        assert_eq!(result.is_err(), fail || stall);
+        if fail {
+            // Only the second frame was corrupt. The failed first exact
+            // fetch must leave neither frame from the probe in the cache.
+            let cache = session.cache.as_mut().unwrap();
+            assert!(cache.get(&first.id).is_none());
+            assert!(cache.get(&second.id).is_none());
+        }
+        assert_read_misses(&session, 2);
+    }
+}
+
+#[test]
+fn touching_default_session_declines_an_eligible_pair() {
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("touching-default");
+    let scratch = scratch_cache_dir();
+    let (packed, index, [left, right]) = pair_bin();
+    let (remote, counts) = CountingRemote::new(&tree.remote);
+    let mut session = open_pair_session(remote, &tree, &scratch);
+    install_pair_bin(&mut session, &tree.remote, &packed, &index);
+    let before = counts.bin.load(Ordering::SeqCst);
+    assert_eq!(session.grain_pair(left, right), None);
+    assert_eq!(counts.bin.load(Ordering::SeqCst), before);
+}
+
+/// Resolve the preamble in memory so the HTTP fixture only sees bin reads.
+pub(crate) fn check_touching_http_opt_in(http: crate::HttpStore) {
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("touching-http");
+    let scratch = scratch_cache_dir();
+    let mut cache = Cache::open(&scratch.0, 1_000_000, &origin()).unwrap();
+    let trust = TrustMode::TrustServer;
+    let verifier = RootVerifier::unverified();
+    let mut opened = open_with_cache(
+        &tree.remote,
+        &tree.volume,
+        &trust,
+        &verifier,
+        Some(1),
+        &mut cache,
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
+    opened.fetch_state.arm_read_phase();
+    let mut session = MountSession {
+        remote: Arc::new(http),
+        volume: tree.volume.clone(),
+        cache: Some(cache),
+        trust,
+        verifier,
+        fetch_state: opened.fetch_state,
+        runtime: opened.runtime,
+        merge_exact_reads: false,
+        pre: opened.pre,
+        equivocation: opened.equivocation,
+    };
+    let (packed, index, [left, right]) = pair_bin();
+    install_pair_bin(&mut session, &tree.remote, &packed, &index);
+    session.enable_benchmark_touching_pairs();
+    // The connector rejects the merged probe and the first exact recovery.
+    assert!(matches!(session.grain_pair(left, right), Some(Err(_))));
+    assert_eq!(session.fetch_state.counters().origin_requests_total(), 2);
+}
+
+#[test]
+fn touching_read_at_preserves_partial_slices_declines_tail_and_pair_errors() {
+    use granary_core::manifest::{FileGrains, GrainRef};
+    use granary_vfs::ReaderError;
+
+    let tree = PublishedTree::publish("touching-read-at");
+    let (packed, index, [left, right]) = pair_bin();
+    let [a, b] = PAIR_BYTES;
+    // The published file lives in another bin. Putting it first forces
+    // a decline before the eligible pair, putting it last leaves a scalar tail.
+    for (enabled, contents, fail, calls) in [
+        (false, vec![b, a], false, 2),
+        (true, vec![b, a], false, 1),
+        (true, vec![FILE_CONTENT, b, a], false, 2),
+        (true, vec![b, a, FILE_CONTENT], false, 2),
+        (true, vec![b, a], true, 2),
+    ] {
+        let scratch = scratch_cache_dir();
+        let (mut remote, counts) = CountingRemote::new(&tree.remote);
+        remote.metrics = Some(crate::metrics::tests::metrics());
+        let mut session = open_pair_session(remote, &tree, &scratch);
+        install_pair_bin(&mut session, &tree.remote, &packed, &index);
+        if enabled {
+            // CountingRemote supports fault injection. The HTTP-only setter
+            // is exercised separately by touching_http_pair_requires_benchmark_opt_in.
+            session.merge_exact_reads = true;
+        }
+        let snapshot = session.snapshot(AttrPolicy { uid: 0, gid: 0 }).unwrap();
+        if fail {
+            counts.corrupt_range_len.store(
+                index.iter().map(|e| u64::from(e.comp_len)).sum(),
+                Ordering::SeqCst,
+            );
+            counts.fail_range_len.store(
+                u64::from(session.pre.entries[&right.id].comp_len),
+                Ordering::SeqCst,
+            );
+        }
+        let grains = FileGrains::Inline(
+            contents
+                .iter()
+                .map(|bytes| GrainRef {
+                    id: GrainId::of(bytes),
+                    unpacked_len: u32::try_from(bytes.len()).unwrap(),
+                })
+                .collect(),
+        );
+        let whole = contents.concat();
+        let size = u32::try_from(whole.len()).unwrap();
+        let before = counts.bin.load(Ordering::SeqCst);
+        let result = snapshot.read_at(&mut session, &grains, u64::from(size), 3, size - 5);
+        if fail {
+            assert_eq!(result, Err(ReaderError::GrainUnavailable));
+            assert!(session.cache.as_mut().unwrap().get(&left.id).is_none());
+        } else {
+            assert_eq!(result.unwrap(), whole[3..whole.len() - 2]);
+        }
+        assert_eq!(counts.bin.load(Ordering::SeqCst) - before, calls);
+        assert_read_misses(&session, contents.len() as u64);
+    }
+}

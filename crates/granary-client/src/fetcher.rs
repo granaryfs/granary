@@ -71,15 +71,15 @@
 //! it back toward full, erasing the caution the persisted window
 //! exists to carry. Other terminal failures (a `NotFound`, a failed
 //! verification) do grow it: the server answered authoritatively, and
-//! an answer is not congestion. **The bound this leaves on one want's
-//! total wire attempts is FOUR**: this layer polls the seam at most
-//! twice per want (the original attempt plus the one re-poll), and
-//! `HttpStore::send` retries at most once more underneath each of
-//! those two, for the separate transport-failure classes handled by `HttpStore::send` — 2 ×
-//! 2. Four bounded attempts costs one operator-visible failure on a
-//! genuinely persistent outage, which is the point of a BOUNDED retry:
-//! an unbounded one would hide that outage as latency instead of
-//! reporting it.
+//! an answer is not congestion.
+//!
+//! A scalar want makes at most two seam calls, each with at most one
+//! transport retry in `HttpStore::send`, for four wire attempts. An opt-in
+//! touching pair can add one merged probe before the two exact fetches.
+//! The probe never repeats at this layer. That gives at most five seam
+//! calls or ten wire attempts per pair, six involving either grain.
+//! A refused probe backs off before exact recovery under the shared
+//! pair deadline, even when the shorter probe timeout would cut the wait.
 //!
 //! **Why `tokio::time::timeout(delay, pending())` and not a sleep.**
 //! `tokio::time::sleep`/`sleep_until` are clippy-banned in this crate
@@ -121,6 +121,11 @@ use granary_store::bounds::META_MAX_BYTES;
 use granary_store::codec::{CodecError, GrainCodec};
 
 use crate::cache::Cache;
+use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
+use tokio::time::Instant;
+
+mod touching;
+pub(crate) use touching::{Probe, TouchingPair};
 
 /// The most seam calls that may be in flight at once (measured on one
 /// connection: 253 requests at 100 ms RTT took 0.84 s at this value and
@@ -394,23 +399,64 @@ struct Slot<'r> {
     /// Whether this want has already been re-polled once — the retry
     /// bound: a second `Unavailable` surfaces rather than retrying.
     retried: bool,
-    step: Pin<Box<dyn Future<Output = Step> + Send + 'r>>,
+    // None until the first poll of an initial call or retry. Constructing
+    // a new slot or finishing a delay alone issues no request.
+    step: Option<StepFuture<'r>>,
 }
 
-/// Is this wire answer an `Unavailable` congestion signal? ONE definition,
-/// consulted by both the halve arm and the growth suppression below, so
-/// the two sides of the AIMD rule can never drift apart on what counts
-/// as a shed.
-fn sheds(result: &Result<Vec<u8>, RootStoreError>) -> bool {
-    matches!(result, Err(RootStoreError::Unavailable { .. }))
+type StepFuture<'r> = Pin<Box<dyn Future<Output = Step> + Send + 'r>>;
+
+impl<'r> Slot<'r> {
+    fn poll_step<R: BinStore>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        remote: &'r R,
+        cutoff: Option<Instant>,
+        counters: &mut ReadPathCounters,
+    ) -> Poll<Step> {
+        if let Some(step) = &mut self.step {
+            return step.as_mut().poll(cx);
+        }
+
+        let call = wire_step(remote, &self.want);
+        // The enclosing timeout polls its inner future first. Leave
+        // it to report pair expiry even on a tie with the retry timer.
+        if cutoff.is_some_and(|end| TokioSyncRuntime.now() >= end) {
+            return Poll::Pending;
+        }
+        counters.dispatch(self.retried);
+        self.step.insert(call).as_mut().poll(cx)
+    }
+}
+
+/// Apply AIMD once per answer. A terminal shed is observable too, but
+/// only the first shed halves the window and asks for a delay. A timed
+/// out call supplied no answer and earns no growth.
+fn observe_response(
+    result: &Result<Vec<u8>, RootStoreError>,
+    retried: bool,
+    window: &mut usize,
+    counters: &mut ReadPathCounters,
+) -> bool {
+    match result {
+        Err(RootStoreError::Unavailable { .. }) => {
+            counters.origin_sheds += 1;
+            if !retried {
+                *window = (*window / 2).max(WINDOW_FLOOR);
+            }
+            !retried
+        }
+        Err(RootStoreError::Elapsed { .. }) => false,
+        _ => {
+            *window = (*window + 1).min(FETCH_WINDOW);
+            false
+        }
+    }
 }
 
 /// Build the wire-call future for `want`. `Send + 'r` because it
 /// borrows `remote` for exactly as long as [`Fetcher::fetch`] runs.
-fn wire_step<'r, R: BinStore>(
-    remote: &'r R,
-    want: &Want,
-) -> Pin<Box<dyn Future<Output = Step> + Send + 'r>> {
+fn wire_step<'r, R: BinStore>(remote: &'r R, want: &Want) -> StepFuture<'r> {
     match want.clone() {
         Want::BinRange {
             digest,
@@ -429,9 +475,13 @@ fn wire_step<'r, R: BinStore>(
 /// The bounded re-poll's wait — see the module doc's timeout-idiom
 /// paragraph for why this is `timeout(delay, pending())` and not a
 /// sleep.
-fn delay_step() -> Pin<Box<dyn Future<Output = Step> + Send>> {
+pub(crate) async fn backoff() {
+    drop(tokio::time::timeout(UNAVAILABLE_RETRY_DELAY, std::future::pending::<()>()).await);
+}
+
+fn delay_step() -> StepFuture<'static> {
     Box::pin(async {
-        drop(tokio::time::timeout(UNAVAILABLE_RETRY_DELAY, std::future::pending::<()>()).await);
+        backoff().await;
         Step::DelayElapsed
     })
 }
@@ -555,7 +605,7 @@ fn finish(
 fn admit_or_refuse<E>(
     wants: impl IntoIterator<Item = Result<Want, E>>,
     mut on_complete: impl FnMut(GrainId, Result<Vec<u8>, FetchError>, bool) -> u64,
-    counters: &mut ReadPathCounters,
+    counters: Option<&mut ReadPathCounters>,
 ) -> Result<VecDeque<Want>, E> {
     let mut queue = VecDeque::new();
     let mut seen: BTreeSet<GrainId> = BTreeSet::new();
@@ -602,8 +652,10 @@ fn admit_or_refuse<E>(
         queue.push_back(want);
     }
     // Past every `?`: the batch is whole, so the tally is real.
-    counters.wants_bin += tally.wants_bin;
-    counters.wants_meta += tally.wants_meta;
+    if let Some(counters) = counters {
+        counters.wants_bin += tally.wants_bin;
+        counters.wants_meta += tally.wants_meta;
+    }
     Ok(queue)
 }
 
@@ -752,20 +804,12 @@ where
 /// compared against.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReadPathCounters {
-    /// Wants ADMITTED to the wire — one per want that reached the origin
-    /// at least once.
-    ///
-    /// **This is not the request total on its own.** A shed want is
-    /// retried exactly once (the shed arm is guarded by
-    /// `!slot.retried`), and that retry is a second request at the
-    /// origin. So the quantity that pairs with CernVM-FS's
-    /// `download.n_requests` is **`origin_requests + origin_sheds`**,
-    /// and the two are kept apart because their difference is itself the
-    /// backpressure signal.
+    /// Initial seam calls dispatched, including one per merged probe.
     pub(crate) origin_requests: u64,
-    /// Admitted wants the origin shed (503/backpressure). Each costs an
-    /// extra round trip and halves the AIMD window, so this is both a
-    /// term of the request total and the reason a run was slow.
+    /// Retries actually dispatched after backoff.
+    origin_retries: u64,
+    /// Every observed origin refusal, including probes and terminal sheds.
+    /// A shed need not result in another request.
     pub(crate) origin_sheds: u64,
     /// Wants ACCEPTED onto the admission queue, split by kind — one per
     /// distinct id, after single-flight dedup and after both refusal
@@ -791,30 +835,24 @@ pub(crate) struct ReadPathCounters {
 }
 
 impl ReadPathCounters {
-    /// Count one admitted origin request and pass its charge through.
-    ///
-    /// A pass-through rather than a bare increment on purpose: it counts
-    /// without adding a statement to `fetch_streaming`, which sits one
-    /// line under clippy's `too_many_lines` bound.
-    ///
-    /// **Called where a want is SEATED, never where one is considered.**
-    /// It is called past the in-flight byte gate, which pushes a want
-    /// back onto the queue: called before it, a deferred want would be
-    /// counted once per pass and the total would run ahead of what the
-    /// origin saw. The row `a_byte_gate_deferral_is_not_a_round_trip`
-    /// holds that line.
-    fn admit(&mut self, charge: u64, observation: CacheObservation<'_>) -> u64 {
-        self.origin_requests += 1;
-        // THE CACHE MISS IS COUNTED HERE TOO, and for the same reason the
-        // request is: this is the one point a want is seated, reached
-        // exactly once per want. `deliver_cache_hit` sees a want as often
-        // as the byte gate defers it, so counting the miss there counted
-        // the same object repeatedly. Only the MISS path reaches `admit`
-        // — a hit returns `Done` or `Defer` and never falls through to
-        // the admission code — so this is a miss by construction.
+    const fn dispatch(&mut self, retry: bool) {
+        if retry {
+            self.origin_retries += 1;
+        } else {
+            self.origin_requests += 1;
+        }
+    }
+
+    /// Total seam calls comparable to the origin request count. Lower
+    /// level HTTP transport retries remain internal to the store.
+    pub(crate) const fn origin_requests_total(&self) -> u64 {
+        self.origin_requests + self.origin_retries
+    }
+
+    /// The byte gate can defer a cache lookup. Only a seated miss counts.
+    fn admit(&mut self, observation: CacheObservation<'_>) {
         self.cache_misses += 1;
         observation.record(crate::CacheResult::Miss);
-        charge
     }
 
     /// Count one want accepted onto the queue, by kind.
@@ -878,9 +916,9 @@ impl FetchState {
     /// delivered without ever seating a slot, so a fetch served entirely
     /// from cache leaves this untouched, by design.
     ///
-    /// Mount reads submit one grain per callback, whereas the preamble submits
-    /// batches. Resetting at the read boundary prevents startup concurrency
-    /// from obscuring the read path's depth.
+    /// Mount callbacks fetch serially, one grain or an opt-in pair at a time.
+    /// Resetting at the read boundary keeps preamble batches from
+    /// obscuring the read path's depth.
     pub(crate) const fn inflight_high_water(&self) -> usize {
         self.counters.inflight_high_water
     }
@@ -911,15 +949,7 @@ impl FetchState {
     /// a mark that resets per call is not a mark.
     pub(crate) fn arm_read_phase(&mut self) {
         self.phase = crate::CachePhase::Read;
-        self.counters = ReadPathCounters {
-            origin_requests: 0,
-            origin_sheds: 0,
-            wants_bin: 0,
-            wants_meta: 0,
-            cache_hits: 0,
-            cache_misses: 0,
-            inflight_high_water: 0,
-        };
+        self.counters = ReadPathCounters::default();
     }
 }
 
@@ -930,11 +960,17 @@ impl FetchState {
 pub(crate) struct Fetcher<'r, R> {
     remote: &'r R,
     state: &'r mut FetchState,
+    /// Set only during recovery of two already admitted cold wants.
+    pair_deadline: Option<Instant>,
 }
 
 impl<'r, R: BinStore> Fetcher<'r, R> {
     pub(crate) const fn new(remote: &'r R, state: &'r mut FetchState) -> Self {
-        Self { remote, state }
+        Self {
+            remote,
+            state,
+            pair_deadline: None,
+        }
     }
 
     /// The seam this fetcher was built over — for a caller that ALSO
@@ -1189,7 +1225,8 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
         // `FnMut`, so the reborrow leaves `on_complete` usable below and
         // clippy's `redundant_closure` has nothing to object to. (CI denies
         // warnings, so the closure form fails the lint lane outright.)
-        let mut queue: VecDeque<Want> = admit_or_refuse(wants, &mut on_complete, counters)?;
+        let fresh = self.pair_deadline.is_none();
+        let mut queue = admit_or_refuse(wants, &mut on_complete, fresh.then_some(&mut *counters))?;
 
         let window = &mut self.state.window;
         // The instrument lives on the STATE because a mount holds one
@@ -1267,8 +1304,9 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                     // empty ∧ no admission never occurs again. A future
                     // edit that re-queues a refused want instead of
                     // finishing it is the one that would break this.
+                    // A cold pair has already completed its cache lookups.
                     match deliver_cache_hit(
-                        cache.as_deref_mut(),
+                        if fresh { cache.as_deref_mut() } else { None },
                         &want,
                         &mut in_flight_bytes,
                         in_flight.is_empty(),
@@ -1290,19 +1328,14 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                         queue.push_front(want);
                         break;
                     }
-                    // COUNTED PAST THE BYTE GATE, not before it. The gate
-                    // above pushes the want back onto the queue, so a want
-                    // counted before it is counted AGAIN on every later
-                    // pass — measured at 8 for six objects, and the
-                    // fetches that defer most are the large ones the cold-read
-                    // decomposition cares about. Folded into the `+=`
-                    // rather than added as a statement because
-                    // `fetch_streaming` sits at its `too_many_lines`
-                    // bound; `admit` returns its argument for exactly this.
-                    in_flight_bytes += counters.admit(charge, observation);
+                    // Exact recovery serves an already counted pair miss.
+                    if fresh {
+                        counters.admit(observation);
+                    }
+                    in_flight_bytes += charge;
                     in_flight.push(Slot {
                         charge,
-                        step: wire_step(self.remote, &want),
+                        step: None,
                         want,
                         retried: false,
                     });
@@ -1318,75 +1351,60 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                 counters.observe_depth(in_flight.len());
 
                 let mut progressed = false;
-                in_flight.retain_mut(|slot| match slot.step.as_mut().poll(cx) {
-                    Poll::Pending => true,
-                    Poll::Ready(Step::DelayElapsed) => {
-                        progressed = true;
-                        slot.step = wire_step(self.remote, &slot.want);
-                        true
-                    }
-                    Poll::Ready(Step::Wire(result)) if sheds(&result) && !slot.retried => {
-                        progressed = true;
-                        counters.origin_sheds += 1;
-                        slot.retried = true;
-                        *window = (*window / 2).max(WINDOW_FLOOR);
-                        slot.step = delay_step();
-                        true
-                    }
-                    Poll::Ready(Step::Wire(result)) => {
-                        progressed = true;
-                        // Growth is earned by an ANSWER — the module
-                        // doc's rationale for growing on non-shed
-                        // failures is "the server answered
-                        // authoritatively, and an answer is not
-                        // congestion". An `Elapsed` is the opposite of
-                        // an answer (the peer said nothing for the whole
-                        // per-call deadline), so it earns neither the
-                        // shed's halving nor the answer's +1: the
-                        // window a wedged peer times out against stays
-                        // exactly where the last real signal left it.
-                        if !sheds(&result) && !matches!(result, Err(RootStoreError::Elapsed { .. }))
-                        {
-                            *window = (*window + 1).min(FETCH_WINDOW);
+                in_flight.retain_mut(|slot| {
+                    match slot.poll_step(cx, self.remote, self.pair_deadline, counters) {
+                        Poll::Pending => true,
+                        Poll::Ready(Step::DelayElapsed) => {
+                            progressed = true;
+                            slot.step = None;
+                            true
                         }
-                        let id = slot.want.id();
-                        let outcome = finish(&slot.want, result, codec, cache.as_deref_mut());
-                        match outcome {
-                            Ok(bytes) => {
-                                // Reconcile BEFORE the callback runs —
-                                // see this method's own doc for why:
-                                // `finish()`'s own guard already refused
-                                // any BinRange whose actual size exceeds
-                                // its charge, so this can only ever
-                                // release, a no-op at most for an honest
-                                // BinRange or Meta — never grow the
-                                // running total.
-                                let actual = bytes.len() as u64;
-                                in_flight_bytes = in_flight_bytes
-                                    .saturating_sub(slot.charge)
-                                    .saturating_add(actual);
-                                let released = on_complete(id, Ok(bytes), true);
-                                // Never below zero: a caller reporting
-                                // more than this pool actually holds
-                                // cannot underflow the running total.
-                                in_flight_bytes = in_flight_bytes.saturating_sub(released);
+                        Poll::Ready(Step::Wire(result)) => {
+                            progressed = true;
+                            if observe_response(&result, slot.retried, window, counters) {
+                                slot.retried = true;
+                                slot.step = Some(delay_step());
+                                return true;
                             }
-                            Err(e) => {
-                                // Unconditional: an error retains
-                                // nothing, so the ORIGINAL admission
-                                // charge always releases in full,
-                                // regardless of the callback's return.
-                                // That return value means something else
-                                // here — see this method's own doc — an
-                                // EXTRA flush the caller reports on TOP
-                                // of this want's own charge.
-                                let extra = on_complete(id, Err(e), true);
-                                in_flight_bytes = in_flight_bytes
-                                    .saturating_sub(slot.charge)
-                                    .saturating_sub(extra);
+                            let id = slot.want.id();
+                            let outcome = finish(&slot.want, result, codec, cache.as_deref_mut());
+                            match outcome {
+                                Ok(bytes) => {
+                                    // Reconcile BEFORE the callback runs —
+                                    // see this method's own doc for why:
+                                    // `finish()`'s own guard already refused
+                                    // any BinRange whose actual size exceeds
+                                    // its charge, so this can only ever
+                                    // release, a no-op at most for an honest
+                                    // BinRange or Meta — never grow the
+                                    // running total.
+                                    let actual = bytes.len() as u64;
+                                    in_flight_bytes = in_flight_bytes
+                                        .saturating_sub(slot.charge)
+                                        .saturating_add(actual);
+                                    let released = on_complete(id, Ok(bytes), true);
+                                    // Never below zero: a caller reporting
+                                    // more than this pool actually holds
+                                    // cannot underflow the running total.
+                                    in_flight_bytes = in_flight_bytes.saturating_sub(released);
+                                }
+                                Err(e) => {
+                                    // Unconditional: an error retains
+                                    // nothing, so the ORIGINAL admission
+                                    // charge always releases in full,
+                                    // regardless of the callback's return.
+                                    // That return value means something else
+                                    // here — see this method's own doc — an
+                                    // EXTRA flush the caller reports on TOP
+                                    // of this want's own charge.
+                                    let extra = on_complete(id, Err(e), true);
+                                    in_flight_bytes = in_flight_bytes
+                                        .saturating_sub(slot.charge)
+                                        .saturating_sub(extra);
+                                }
                             }
+                            false
                         }
-                        false
                     }
                 });
 

@@ -4909,6 +4909,19 @@ impl granary_vfs::GrainFetch for LiveBackend {
     fn grain(&mut self, _: &GrainId, _: u32) -> Result<Vec<u8>, granary_vfs::GrainUnavailable> {
         unreachable!()
     }
+
+    fn grain_pair(
+        &mut self,
+        first: granary_vfs::GrainSlice,
+        second: granary_vfs::GrainSlice,
+    ) -> Option<Result<[Vec<u8>; 2], granary_vfs::GrainUnavailable>> {
+        self.query_calls.push("pair");
+        assert_eq!(
+            (first.id, second.id),
+            (GrainId::of(b"abc"), GrainId::of(b"def"))
+        );
+        Some(Ok([b"abc".to_vec(), b"def".to_vec()]))
+    }
 }
 impl granary_fuse::MountBackend for LiveBackend {
     type DirectoryCursor = (
@@ -5252,13 +5265,27 @@ fn daemon_view_binding_reaches_the_session_and_keeps_shutdown_reporting() {
     )
     .unwrap();
     let cache_close = std::sync::Arc::default();
+    let mut backend = DaemonBackend {
+        session: LiveBackend::default(),
+        cache_close: std::sync::Arc::clone(&cache_close),
+        exit: std::sync::mpsc::channel().0,
+    };
+    let grains = granary_core::manifest::FileGrains::Inline(
+        [b"abc", b"def"]
+            .map(|bytes| granary_core::manifest::GrainRef {
+                id: GrainId::of(bytes),
+                unpacked_len: 3,
+            })
+            .to_vec(),
+    );
+    assert_eq!(
+        snapshot.read_at(&mut backend, &grains, 6, 1, 4).unwrap(),
+        b"bcde"
+    );
+    assert_eq!(backend.session.query_calls, ["pair"]);
     let mut fs = granary_fuse::GranaryFs::new(
         snapshot,
-        DaemonBackend {
-            session: LiveBackend::default(),
-            cache_close: std::sync::Arc::clone(&cache_close),
-            exit: std::sync::mpsc::channel().0,
-        },
+        backend,
         1,
         granary_fuse::MountWritability::Writable,
     )
