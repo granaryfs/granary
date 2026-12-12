@@ -212,6 +212,33 @@ impl ByteDirection {
     }
 }
 
+/// The head wire route one `RootStore` seam call took. The facade cannot tell
+/// a forward probe from a root readback, so both count as `root`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadRoute {
+    Hint,
+    Root,
+    MaxSeq,
+}
+
+impl HeadRoute {
+    pub const ALL: &'static [Self] = &[Self::Hint, Self::Root, Self::MaxSeq];
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hint => "hint",
+            Self::Root => "root",
+            Self::MaxSeq => "max_seq",
+        }
+    }
+    /// Refuse any value outside this closed domain without echoing it.
+    /// # Errors
+    /// Returns `InvalidLabel` for an unknown spelling.
+    pub fn parse(text: &str) -> Result<Self, MetricsError> {
+        parse_label(text, Self::ALL, Self::as_str)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Metric {
     SchemaVersion,
@@ -236,6 +263,7 @@ pub(super) enum Metric {
     Scrapes,
     FuseRequests,
     MountViewStale,
+    HeadRequests,
 }
 
 /// Stable catalogue metadata, with no registration or arbitrary-label interface.
@@ -402,5 +430,12 @@ pub const METRICS_CATALOGUE: &[MetricSpec] = &[
         name: "granary_client_mount_view_stale",
         kind: "gauge",
         help: "Writable mount authority view in the unreachable state.",
+    },
+    MetricSpec {
+        metric: Metric::HeadRequests,
+        code: "M23",
+        name: "granary_client_head_requests_total",
+        kind: "counter",
+        help: "Head read calls started on the HTTP facade, by route.",
     },
 ];

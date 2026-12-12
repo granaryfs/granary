@@ -353,6 +353,80 @@ async fn metrics_offered_bytes_count_failed_attempts_on_independent_pooled_facad
     );
 }
 
+#[tokio::test]
+async fn head_seam_calls_count_once_per_route_on_the_metered_facade_only() {
+    use crate::MountMetrics as _;
+    let store =
+        HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork).unwrap();
+    let a = crate::metrics::tests::metrics();
+    let metered = store.with_metrics(a.clone());
+    // Each metered head read fails to connect and retries, and still counts once,
+    // when it starts. The hint write and the unmetered reads count nothing.
+    assert!(metered.read_hint("vol", None).await.is_err());
+    assert!(metered.get_root("vol", 1).await.is_err());
+    assert!(metered.get_root("vol", 2).await.is_err());
+    assert!(metered.get_root("vol", 3).await.is_err());
+    assert!(metered.max_seq("vol").await.is_err());
+    assert!(metered.max_seq_above("vol", 1).await.is_err());
+    assert!(metered.write_hint("vol", 1).await.is_err());
+    assert!(store.read_hint("vol", None).await.is_err());
+    assert!(store.max_seq("vol").await.is_err());
+    let text = a.snapshot().unwrap().render_prometheus().unwrap();
+    for sample in [
+        "granary_client_head_requests_total{route=\"hint\"} 1\n",
+        "granary_client_head_requests_total{route=\"root\"} 3\n",
+        "granary_client_head_requests_total{route=\"max_seq\"} 2\n",
+    ] {
+        assert!(text.contains(sample), "{sample}: {text}");
+    }
+    assert!(store.client_metrics().is_none());
+}
+
+#[test]
+fn head_read_is_counted_while_pending_and_after_cancellation() {
+    use crate::SyncRuntime as _;
+    use std::task::{Context, Waker};
+
+    // Hold the only blocking worker so the connector's localhost lookup
+    // stays pending until we cancel the read, without racing a socket.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let (started, ready) = std::sync::mpsc::channel();
+    let _worker = crate::TokioSyncRuntime.blocking(move || {
+        started.send(()).unwrap();
+        let _ = blocked.recv();
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let metrics = crate::metrics::tests::metrics();
+    let store = HttpStore::new("https://localhost:1", vec![[1; 32]], &crate::AmbientNetwork)
+        .unwrap()
+        .with_metrics(metrics.clone());
+    let assert_one_root = || {
+        let text = metrics.snapshot().unwrap().render_prometheus().unwrap();
+        assert!(
+            text.contains("granary_client_head_requests_total{route=\"root\"} 1\n"),
+            "{text}"
+        );
+    };
+
+    let mut read = Box::pin(store.get_root("vol", 1));
+    assert!(
+        read.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_one_root();
+    drop(read);
+    assert_one_root();
+    drop(release);
+}
+
 #[test]
 fn http_facade_supplies_the_same_handle_to_cache_and_transport() {
     use crate::MountMetrics as _;

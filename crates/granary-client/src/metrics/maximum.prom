@@ -36,6 +36,7 @@ granary_client_metrics_overflow{metric="M17"} 0
 granary_client_metrics_overflow{metric="M18"} 0
 granary_client_metrics_overflow{metric="M20"} 0
 granary_client_metrics_overflow{metric="M21"} 0
+granary_client_metrics_overflow{metric="M23"} 0
 # HELP granary_client_commits_total Local terminal observations per logical commit.
 # TYPE granary_client_commits_total counter
 granary_client_commits_total{result="ok"} 18446744073709551614
@@ -400,3 +401,8 @@ granary_client_fuse_requests_total{callback="getxtimes",outcome="refused"} 18446
 # HELP granary_client_mount_view_stale Writable mount authority view in the unreachable state.
 # TYPE granary_client_mount_view_stale gauge
 granary_client_mount_view_stale 1
+# HELP granary_client_head_requests_total Head read calls started on the HTTP facade, by route.
+# TYPE granary_client_head_requests_total counter
+granary_client_head_requests_total{route="hint"} 18446744073709551614
+granary_client_head_requests_total{route="root"} 18446744073709551614
+granary_client_head_requests_total{route="max_seq"} 18446744073709551614

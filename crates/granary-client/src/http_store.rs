@@ -861,6 +861,14 @@ impl HttpStore {
         }
     }
 
+    /// One head seam call started on this facade, counted before its deadline
+    /// and retries so a call that never reaches the wire still counts once.
+    fn record_head_request(&self, route: crate::HeadRoute) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_head_request(route);
+        }
+    }
+
     fn request_attempt(
         &self,
         req: Request<Full<Bytes>>,
@@ -1783,6 +1791,7 @@ impl RootStore for HttpStore {
     /// `PublishError::ProbeUnresolved` carries both
     /// messages rather than discarding the probe's.
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
+        self.record_head_request(crate::HeadRoute::Root);
         // Transfer size: ROOT_MAX_BYTES, the cap this read is already
         // bounded to.
         under_seam_deadline("GET root", ROOT_MAX_BYTES, async {
@@ -1814,6 +1823,7 @@ impl RootStore for HttpStore {
         volume: &str,
         cached: Option<&HintToken>,
     ) -> Result<HintRead, RootStoreError> {
+        self.record_head_request(crate::HeadRoute::Hint);
         // Transfer size: SEQ_KEY_DIGITS, the existing cap this read's own
         // `read_capped` call below bounds a hint body to.
         under_seam_deadline("GET hint", SEQ_KEY_DIGITS as u64, async {
@@ -1947,6 +1957,7 @@ impl RootStore for HttpStore {
     /// listing walk, which no byte count describes. The base alone is
     /// what a listing gets.
     async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
+        self.record_head_request(crate::HeadRoute::MaxSeq);
         under_seam_deadline("GET max-seq", 0, async {
             let resp = self
                 .get(
