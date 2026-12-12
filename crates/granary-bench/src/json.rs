@@ -306,14 +306,14 @@ fn parse_string(bytes: &[u8], pos: &mut usize) -> Result<String, ParseError> {
                             at: *pos,
                             why: "truncated \\u escape",
                         })?;
-                        let hex_str = core::str::from_utf8(hex).map_err(|_| ParseError {
-                            at: *pos,
-                            why: "non-ASCII \\u escape",
-                        })?;
-                        let n = u32::from_str_radix(hex_str, 16).map_err(|_| ParseError {
-                            at: *pos,
-                            why: "non-hex \\u escape",
-                        })?;
+                        let n = core::str::from_utf8(hex)
+                            .ok()
+                            .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .and_then(|s| u32::from_str_radix(s, 16).ok())
+                            .ok_or(ParseError {
+                                at: *pos,
+                                why: "non-hex \\u escape",
+                            })?;
                         // The writer only emits \u for C0 controls;
                         // surrogates are refused rather than paired.
                         let c = char::from_u32(n).ok_or(ParseError {
