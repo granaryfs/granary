@@ -270,6 +270,27 @@ const _: () = assert!(
 /// clock's to keep.
 pub const SEAM_DEADLINE_BASE: Duration = Duration::from_secs(45);
 
+// BinStore is transport independent. Scope the HTTP cutoff to polls of
+// this one read, never to the shared connection pool. A nested probe
+// temporarily narrows the cutoff and restores the pair budget on drop.
+tokio::task_local! {
+    static PAIR_CUTOFF: tokio::time::Instant;
+}
+
+pub(crate) fn pair_cutoff() -> Option<tokio::time::Instant> {
+    PAIR_CUTOFF.try_with(|end| *end).ok()
+}
+
+pub(crate) async fn pair_timeout<T: Send>(
+    cutoff: tokio::time::Instant,
+    work: impl Future<Output = T> + Send,
+) -> Result<T, crate::sync::SyncRuntimeError> {
+    use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
+    TokioSyncRuntime
+        .timeout_at(cutoff, PAIR_CUTOFF.scope(cutoff, work))
+        .await
+}
+
 const fn seam_deadline_secs(transfer_size: u64) -> u64 {
     SEAM_DEADLINE_BASE.as_secs() + transfer_size / SEAM_FLOOR_RATE_BYTES_PER_SEC
 }
@@ -869,20 +890,39 @@ impl HttpStore {
         }
     }
 
+    /// Check both physical offers, including a retry after a failed
+    /// connection. Only [`pair_timeout`] sets this cutoff. On expiry
+    /// the enclosing timeout reports the probe or pair diagnostic.
     fn request_attempt(
         &self,
         req: Request<Full<Bytes>>,
+        retry: Option<crate::observe::OperatorDiagnostic>,
     ) -> impl std::future::Future<Output = Result<Response<Incoming>, hyper_util::client::legacy::Error>>
     {
-        if let Some(metrics) = &self.metrics {
-            metrics.record_transport(
-                crate::ByteDirection::Up,
-                hyper::body::Body::size_hint(req.body())
-                    .exact()
-                    .unwrap_or(0),
-            );
-        }
-        self.client.request(req)
+        use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
+
+        let bytes = hyper::body::Body::size_hint(req.body())
+            .exact()
+            .unwrap_or(0);
+        let mut offer = Some((bytes, retry));
+        let mut response = self.client.request(req);
+        std::future::poll_fn(move |cx| {
+            // Hyper dispatches on first poll. Tokio polls us before its timer,
+            // so leave even synchronous diagnostics until after that poll.
+            if offer.is_some() && pair_cutoff().is_some_and(|end| TokioSyncRuntime.now() >= end) {
+                return std::task::Poll::Pending;
+            }
+            let result = std::pin::Pin::new(&mut response).poll(cx);
+            if let Some((bytes, retry)) = offer.take() {
+                if let Some(metrics) = &self.metrics {
+                    metrics.record_transport(crate::ByteDirection::Up, bytes);
+                }
+                if let Some(diagnostic) = retry {
+                    diagnostic.emit();
+                }
+            }
+            result
+        })
     }
 
     /// The loaded TLS key identity for protected-file publication exclusions.
@@ -977,7 +1017,7 @@ impl HttpStore {
         insert_request_id(&mut parts.headers);
         let retry_req = Request::from_parts(parts.clone(), body.clone());
         let first_req = Request::from_parts(parts, body);
-        match self.request_attempt(first_req).await {
+        match self.request_attempt(first_req, None).await {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
                 let class = retry::classify_lib_error(&first_err);
@@ -986,7 +1026,7 @@ impl HttpStore {
                     return Err(self.transport_failure(&first_err));
                 }
                 // Retain the seam and retry class; provider error chains stay local.
-                crate::observe::OperatorDiagnostic::seam_attempt_failed_retrying_once(
+                let retry = crate::observe::OperatorDiagnostic::seam_attempt_failed_retrying_once(
                     crate::observe::HttpSeam::from_adapter(seam),
                     match class {
                         crate::retry::RetryClass::Unsent => crate::observe::WireRetryClass::Unsent,
@@ -1005,9 +1045,8 @@ impl HttpStore {
                     } else {
                         crate::FailureClass::Unavailable
                     },
-                )
-                .emit();
-                self.request_attempt(retry_req)
+                );
+                self.request_attempt(retry_req, Some(retry))
                     .await
                     .map_err(|second_err| self.transport_failure(&second_err))
             }

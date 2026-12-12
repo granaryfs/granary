@@ -427,8 +427,8 @@ fn head_read_is_counted_while_pending_and_after_cancellation() {
     drop(release);
 }
 
-#[test]
-fn http_facade_supplies_the_same_handle_to_cache_and_transport() {
+#[tokio::test]
+async fn http_facade_supplies_the_same_handle_to_cache_and_transport() {
     use crate::MountMetrics as _;
     let store =
         HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork).unwrap();
@@ -443,11 +443,11 @@ fn http_facade_supplies_the_same_handle_to_cache_and_transport() {
         .expect("facade's recorder")
         .record_cache(crate::CachePhase::Read, crate::CacheResult::Hit);
     let req = Request::builder()
-        .uri("https://127.0.0.1:1/fixture")
+        .uri("http://127.0.0.1:1/fixture")
         .body(Full::new(Bytes::from_static(b"12345")))
         .unwrap();
-    // Offering the known body is counted synchronously; polling would connect.
-    drop(first.request_attempt(req));
+    // Poll the offer without opening a socket on the HTTPS-only connector.
+    assert!(first.request_attempt(req, None).await.is_err());
     let text = a.snapshot().unwrap().render_prometheus().unwrap();
     assert!(text.contains("direction=\"up\"} 5\n"), "{text}");
     assert!(
@@ -572,4 +572,119 @@ fn check_base_refuses_an_invalid_or_zero_port() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn touching_http_pair_requires_benchmark_opt_in() {
+    let mut store =
+        HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork).unwrap();
+    // Force a deterministic transport error after admission without a socket.
+    store.base = "http://127.0.0.1:1".to_owned();
+    crate::mount::tests::check_touching_http_opt_in(store);
+}
+
+#[tokio::test(start_paused = true)]
+async fn touching_http_retry_checks_cutoff_at_first_transport_poll() {
+    use crate::observe::{HttpSeam, OperatorDiagnostic, WireRetryClass};
+    use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
+
+    for expired in [false, true] {
+        let metrics = crate::metrics::tests::metrics();
+        let store = HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork)
+            .unwrap()
+            .with_metrics(metrics.clone());
+        // The HTTPS-only connector rejects plain HTTP on its first poll,
+        // so a late transport poll is observable without opening a socket.
+        let req = Request::builder()
+            .uri("http://127.0.0.1:1/fixture")
+            .body(Full::new(Bytes::from_static(b"12345")))
+            .unwrap();
+        let retry = OperatorDiagnostic::seam_attempt_failed_retrying_once(
+            HttpSeam::GetBinRange,
+            WireRetryClass::Unsent,
+            crate::FailureClass::Unavailable,
+        );
+        let budget = Duration::from_secs(1);
+        let cutoff = TokioSyncRuntime.now() + budget;
+        let attempt = PAIR_CUTOFF.sync_scope(cutoff, || store.request_attempt(req, Some(retry)));
+        if expired {
+            tokio::time::advance(budget).await;
+        }
+        let result = pair_timeout(cutoff, attempt).await;
+        if expired {
+            assert!(result.is_err(), "transport polled at cutoff: {result:?}");
+        } else {
+            assert!(matches!(result, Ok(Err(e)) if e.is_connect()));
+        }
+        let text = metrics.snapshot().unwrap().render_prometheus().unwrap();
+        let offered = if expired { 0 } else { 5 };
+        assert!(
+            text.contains(&format!("direction=\"up\"}} {offered}\n")),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn touching_http_transport_retry_cannot_start_at_cutoff() {
+    use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
+    use tracing_subscriber::prelude::*;
+    // Advance when hyper drops the failed request, independently of any diagnostic.
+    #[derive(Clone)]
+    struct AdvanceOnDrop(Arc<AtomicBool>);
+    impl Drop for AdvanceOnDrop {
+        fn drop(&mut self) {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                let mut tick = std::pin::pin!(tokio::time::advance(Duration::from_secs(1)));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert_eq!(tick.as_mut().poll(&mut cx), Poll::Pending);
+                assert_eq!(tick.poll(&mut cx), Poll::Ready(()));
+            }
+        }
+    }
+    struct RecordRetry(Arc<AtomicBool>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RecordRetry {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().name() == "client.seam.attempt.failed.retrying.once" {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let retried = Arc::new(AtomicBool::new(false));
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(RecordRetry(Arc::clone(&retried))),
+    );
+    for expired in [false, true] {
+        let metrics = crate::metrics::tests::metrics();
+        let store = HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork)
+            .unwrap()
+            .with_metrics(metrics.clone());
+        let mut req = Request::builder()
+            // Reject plain HTTP on the first poll so paused time cannot
+            // advance while waiting for the OS to refuse a connection.
+            .uri("http://127.0.0.1:1/metrics-fixture")
+            .body(Full::new(Bytes::from_static(b"12345")))
+            .unwrap();
+        if expired {
+            req.extensions_mut().insert(AdvanceOnDrop(Arc::default()));
+        }
+        let cutoff = TokioSyncRuntime.now() + Duration::from_secs(1);
+        let call = store.send(req, "GET bin", RetryPolicy::Idempotent);
+        assert_eq!(pair_timeout(cutoff, call).await.is_err(), expired);
+        let text = metrics.snapshot().unwrap().render_prometheus().unwrap();
+        let offered = if expired { 5 } else { 10 };
+        assert!(
+            text.contains(&format!("direction=\"up\"}} {offered}\n")),
+            "{text}"
+        );
+        assert_eq!(
+            retried.swap(false, Ordering::SeqCst),
+            !expired,
+            "retry diagnostic with expired={expired}"
+        );
+    }
 }

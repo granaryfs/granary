@@ -642,6 +642,7 @@ async fn a_second_unavailable_leaves_the_window_halved() {
         ),
         "the second Unavailable surfaces"
     );
+    assert_eq!(fetcher.state.counters().origin_sheds, 2);
     assert_eq!(
         fetcher.state.window,
         FETCH_WINDOW / 2,
@@ -649,16 +650,10 @@ async fn a_second_unavailable_leaves_the_window_halved() {
     );
 }
 
-/// The AIMD machinery reacts to `Unavailable`
-/// SPECIFICALLY — [`sheds`] matches nothing else — so a
-/// `RootStoreError::Elapsed` from a want rides the generic
-/// remote-error path with NO window signal and NO bounded re-poll.
-/// A single shed token, unlike the `Unavailable` row above's two: an
-/// `Unavailable` earns one bounded re-poll before it can surface, so
-/// pinning "no re-poll" needs the FIRST answer to already be the one
-/// that surfaces, which is what one `Elapsed` token gives directly
-/// (a second would only prove the SAME thing twice, at a re-poll
-/// this shape never takes).
+/// [`observe_response`] backs off and requests a bounded re-poll only
+/// on the first `Unavailable`. It counts a second shed without backing
+/// off again. `Elapsed` leaves the window unchanged and surfaces immediately.
+/// Other responses grow the window up to its cap.
 #[tokio::test]
 async fn an_elapsed_want_neither_repolls_nor_touches_the_window() {
     let scratch = ScratchDir::new();
@@ -707,7 +702,7 @@ async fn an_elapsed_want_neither_repolls_nor_touches_the_window() {
     assert_eq!(
         seam.bin_call_count(&digest),
         1,
-        "no bounded re-poll: Elapsed is not the Unavailable congestion signal `sheds` matches"
+        "an Elapsed want must surface on the first call without a bounded re-poll"
     );
     assert_eq!(
         fetcher.state.window, window_before,
@@ -1081,10 +1076,10 @@ async fn duplicate_wants_fetch_once() {
 
 /// The FALSIFIER for the claim that serial mount reads explain the measured cold-read gap.
 ///
-/// `mount.rs`'s `read` path fetches a ONE-element array, so however
-/// wide [`FETCH_WINDOW`] is, a mount read can never seat more than one
-/// slot. This row asserts that shape at the fetcher, where it is
-/// deterministic, instead of inferring it from a venue timing.
+/// Scalar mount reads pass a one-element array to the fetcher, so each
+/// fetch occupies one slot regardless of [`FETCH_WINDOW`]. The opt-in
+/// merged probe bypasses that array and issues one range request for
+/// both grains. Any exact recovery requests also run serially.
 ///
 /// Its partner below is the POSITIVE CONTROL: without one, "the
 /// high-water mark is 1" is equally consistent with a counter that is
@@ -1272,7 +1267,7 @@ async fn arming_the_read_phase_discards_the_preamble_width() {
 ///
 /// One want already in the cache and two that are not: the cache
 /// term must be 1, the wire term 2, and the request total must equal
-/// `origin_requests + origin_sheds` with no shed in a clean run.
+/// the initial dispatch count with no retries in a clean run.
 #[tokio::test]
 async fn the_counters_decompose_a_fetch_into_cache_and_wire_terms() {
     let scratch = ScratchDir::new();
@@ -1329,9 +1324,9 @@ async fn the_counters_decompose_a_fetch_into_cache_and_wire_terms() {
     );
     assert_eq!(c.origin_sheds, 0, "the seam shed nothing in this run");
     assert_eq!(
-        c.origin_requests + c.origin_sheds,
+        c.origin_requests_total(),
         2,
-        "the request TOTAL is the sum, and it is the quantity comparable \
+        "the request TOTAL is the quantity comparable \
          to CernVM-FS's download.n_requests"
     );
     assert_eq!(c.inflight_high_water, 2, "both misses admitted in one pass");
@@ -1346,7 +1341,7 @@ async fn the_counters_decompose_a_fetch_into_cache_and_wire_terms() {
     );
 }
 
-/// A shed is a SECOND request for the same want, and the counters
+/// A dispatched retry is a SECOND request for the same want, and the counters
 /// have to say so — otherwise a run that shed every want reports the
 /// same request total as one that shed none.
 #[tokio::test]
@@ -1383,9 +1378,9 @@ async fn a_shed_adds_a_request_and_is_counted_apart_from_the_admission() {
     assert_eq!(c.origin_sheds, 1, "the seam shed exactly once");
     assert_eq!(c.origin_requests, 1, "one want was admitted");
     assert_eq!(
-        c.origin_requests + c.origin_sheds,
+        c.origin_requests_total(),
         2,
-        "one admission plus one shed is TWO round trips at the origin — \
+        "one initial dispatch plus one retry is TWO round trips at the origin — \
          the whole reason the two terms are kept apart"
     );
 }
@@ -2799,4 +2794,38 @@ async fn metrics_cache_disabled_misses_survive_the_read_phase_reset() {
         );
     }
     assert!(text.contains("metrics_available{group=\"cache\"} 1\n"));
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "admit_pair requires the enclosing pair_timeout")]
+async fn touching_admission_requires_pair_timeout() {
+    use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
+    let remote = CountingSeam::default();
+    let mut state = FetchState::new().unwrap();
+    Fetcher::new(&remote, &mut state).admit_pair(TokioSyncRuntime.now());
+}
+
+#[tokio::test(start_paused = true)]
+async fn touching_expired_probe_never_calls_the_store() {
+    use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
+    let scratch = ScratchDir::new();
+    let mut cache = fresh_cache(&scratch);
+    let remote = CountingSeam::default();
+    let mut state = FetchState::new().unwrap();
+    let mut fetcher = Fetcher::new(&remote, &mut state);
+    let range = |offset: u64| Want::BinRange {
+        id: GrainId::of(&offset.to_le_bytes()),
+        digest: [1; DIGEST_LEN],
+        offset,
+        comp_len: 50,
+        unpacked_len: 1,
+    };
+    let pair = TouchingPair::new(&range(0), &range(50)).unwrap();
+    let cutoff = TokioSyncRuntime.now();
+    let _ = TokioSyncRuntime
+        .timeout_at(cutoff, fetcher.fetch_touching(&mut cache, pair, cutoff))
+        .await;
+    assert!(remote.bin_calls.lock().unwrap().is_empty());
+    assert_eq!(state.counters().origin_requests, 0);
 }

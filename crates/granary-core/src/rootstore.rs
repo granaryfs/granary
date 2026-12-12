@@ -303,12 +303,10 @@ pub enum RootStoreError {
         /// The HTTP status supplied by the peer (`429` or `503`).
         status: u16,
     },
-    /// A per-seam-call deadline expired before this
-    /// call either completed or failed — a wedged peer, cut. Never a
-    /// whole-flow figure: the caller's own choreography (the ONE-PROBE
-    /// RULE among others) is built from a finite sequence of these
-    /// individually-bounded calls, so nothing above this seam times out
-    /// on its own.
+    /// This seam call reached its own deadline before it completed or
+    /// failed. Callers can also impose cancellation deadlines, such as
+    /// those for a touching pair and its merged probe. Cancelling a call
+    /// at a caller's deadline does not produce `Elapsed`.
     ///
     /// Deliberately typed rather than folded into [`Self::Backend`]'s
     /// free-text bucket, the same reason [`Self::Unavailable`] is: a
