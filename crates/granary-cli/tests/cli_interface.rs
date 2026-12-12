@@ -1365,3 +1365,85 @@ fn support_bundle_output_named_help_runs_as_on_main() {
         "gran: support bundle: invalid output path\n"
     );
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "copies executables into a test-owned directory"
+)]
+fn artifact_addon_dispatches_only_to_its_installed_sibling() -> std::io::Result<()> {
+    use std::fs;
+    use std::io::Write as _;
+    use std::os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _};
+
+    let home = support::Home::new();
+    let cli = home.0.join("gran");
+    let alternate = home.0.join("alternate-bin");
+    fs::create_dir(&alternate)?;
+    fs::copy(env!("CARGO_BIN_EXE_gran"), &cli)?;
+    let helper_name = "granary-artifact-admin";
+    let write_executable = |path: &std::path::Path, contents| -> std::io::Result<()> {
+        fs::write(path, contents)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    };
+    write_executable(&alternate.join(helper_name), "#!/bin/sh\nexit 98\n")?;
+    let command = || {
+        let mut cmd = Command::new(&cli);
+        home.environment(&mut cmd);
+        cmd.env("PATH", &alternate);
+        cmd
+    };
+    let root_help = command().arg("--help").output()?;
+    assert!(root_help.status.success(), "{root_help:?}");
+    assert!(!String::from_utf8_lossy(&root_help.stdout).contains("artifact"));
+    let addon_help = command().args(["addon", "--help"]).output()?;
+    assert!(addon_help.status.success(), "{addon_help:?}");
+    assert!(String::from_utf8_lossy(&addon_help.stdout).contains("optional install"));
+
+    let output = command()
+        .args(["addon", "artifact", "--version"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("install"));
+
+    let help = command().args(["addon", "artifact", "--help"]).output()?;
+    assert!(help.status.success(), "{help:?}");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("granary-artifact-admin"));
+    assert_eq!(
+        command()
+            .args(["completion", "--candidates", "art", "addon"])
+            .output()?
+            .stdout,
+        b"artifact\n"
+    );
+
+    write_executable(
+        &home.0.join(helper_name),
+        "#!/bin/sh\nif [ \"$1\" = signal ]; then kill -TERM $$; fi\nread -r line\nprintf '%s\\n' \"$@\" \"$line\"\nexit 23\n",
+    )?;
+    let mut child = command()
+        .args(["addon", "artifact", "--arg", "with spaces", "--log-format"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(b"stdin data\n")?;
+    }
+    let result = child.wait_with_output()?;
+    assert_eq!(result.status.code(), Some(23));
+    assert_eq!(
+        result.stdout,
+        b"--arg\nwith spaces\n--log-format\nstdin data\n"
+    );
+    let result = command().args(["addon", "artifact", "signal"]).output()?;
+    assert_eq!(result.status.signal(), Some(libc::SIGTERM));
+
+    for args in [
+        &["addon", "../artifact"][..],
+        &["--log-format=json", "addon", "artifact", "--version"],
+    ] {
+        let result = command().args(args).output()?;
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+    }
+    Ok(())
+}
