@@ -2637,17 +2637,6 @@ fn text_field(line: &str, field: &str) -> Option<String> {
         .map(|(value, _)| value.to_owned())
 }
 
-/// The number in `field` of a JSON event line.
-fn number_field(line: &str, field: &str) -> Option<u64> {
-    line.split_once(&format!("\"{field}\":"))
-        .map(|(_, rest)| {
-            rest.chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-        })
-        .and_then(|digits| digits.parse().ok())
-}
-
 /// What a report says in the event's own fields: its outcome and cause
 /// labels, its counts, its seq for a released outcome, and its time.
 type EventFields = (

@@ -1104,7 +1104,7 @@ fn bundle_record_key_sets_are_closed_per_event() {
     );
     assert_eq!(keys_of("op.nope"), None);
     let events: Vec<&str> = bundle_record_events().collect();
-    assert_eq!(events.len(), 148);
+    assert_eq!(events.len(), 149);
     let mut every_key: Vec<&str> = events.iter().flat_map(|e| keys_of(e).unwrap()).collect();
     every_key.sort_unstable();
     every_key.dedup();
@@ -1126,7 +1126,7 @@ fn bundle_record_key_sets_are_closed_per_event() {
             }
         }
     }
-    assert!(accepted == 148 && refused > 6000, "{accepted} {refused}");
+    assert!(accepted == 149 && refused > 6000, "{accepted} {refused}");
 }
 
 /// The escapes admitted are exactly the ones the client's encoder writes: the

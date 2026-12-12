@@ -89,6 +89,7 @@ use schemas::{
     MOUNT_ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_META,
     MOUNT_SESSION_DROP_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,
     MOUNT_SESSION_SHUTDOWN_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,
+    MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META,
     MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META,
     REFUSING_TO_UNLINK_AN_OBJECT_PATH_THAT_HAS_NO_META,
     REFUSING_TO_UNLINK_AN_OBJECT_THROUGH_A_FOREIGN_FANOUT_META,
@@ -114,7 +115,7 @@ use super::{
     ClientEvent, DefaultCallsite, FailureClass, FieldSet, Identifier, Level, Metadata, Payload,
     Scalar,
 };
-use crate::observe::{FuseConnection, MountListing};
+use crate::observe::{FuseConnection, MountFetchCounters, MountListing};
 
 const SESSION_DID_NOT_END_MESSAGE: &str =
     "gran mount: stopped waiting for the FUSE session to end after its unmount";
@@ -395,6 +396,27 @@ impl Age {
         }
     }
 }
+impl MountFetchCounters {
+    fn fields<const N: usize>(&self, prefix: [Scalar; N]) -> Vec<Scalar> {
+        let counters = [
+            self.inflight_high_water,
+            self.window,
+            self.origin_requests,
+            self.origin_sheds,
+            self.origin_requests_total,
+            self.wants_bin,
+            self.wants_meta,
+            self.wants_total,
+            self.cache_hits,
+            self.cache_misses,
+        ];
+        prefix
+            .into_iter()
+            .chain(counters.map(Scalar::Number))
+            .collect()
+    }
+}
+
 /// An exhaustively typed diagnostic; no public payload or generic fields.
 ///
 /// ```compile_fail,E0308
@@ -571,18 +593,16 @@ pub(super) enum Diagnostic {
     MountSessionShutdownClosingTheCacheFailedTheCrash {
         error: FailureClass,
     },
+    MountStartupPreambleCountersBeforeTheReadPhase {
+        preamble_us: u64,
+        head_hint_requests: u64,
+        head_root_requests: u64,
+        head_max_seq_requests: u64,
+        fetch: MountFetchCounters,
+    },
     MountTeardownReadPathCountersForTheReadPhase {
         via: TeardownCause,
-        inflight_high_water: u64,
-        window: u64,
-        origin_requests: u64,
-        origin_sheds: u64,
-        origin_requests_total: u64,
-        wants_bin: u64,
-        wants_meta: u64,
-        wants_total: u64,
-        cache_hits: u64,
-        cache_misses: u64,
+        fetch: MountFetchCounters,
     },
     MountSessionDropClosingTheCacheFailedTheCrash {
         error: FailureClass,
@@ -1165,6 +1185,70 @@ impl OperatorDiagnostic {
             inner: Diagnostic::MountSessionShutdownClosingTheCacheFailedTheCrash { error },
         }
     }
+    /// mount startup: preamble counters before the read phase.
+    ///
+    /// The preamble's twin of the teardown counters, emitted once just before
+    /// the mount arms its read phase and zeroes the fetcher's counters.
+    /// The three M23 route counts cover HTTP head calls during open.
+    /// They stay outside the fetcher's `origin_requests_total`.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the startup instrument reports its complete named counter tuple"
+    )]
+    pub fn mount_startup_preamble_counters_before_the_read_phase(
+        preamble_us: u64,
+        head_hint_requests: u64,
+        head_root_requests: u64,
+        head_max_seq_requests: u64,
+        inflight_high_water: u64,
+        window: u64,
+        origin_requests: u64,
+        origin_sheds: u64,
+        origin_requests_total: u64,
+        wants_bin: u64,
+        wants_meta: u64,
+        wants_total: u64,
+        cache_hits: u64,
+        cache_misses: u64,
+    ) -> Self {
+        Self::mount_startup(
+            preamble_us,
+            head_hint_requests,
+            head_root_requests,
+            head_max_seq_requests,
+            MountFetchCounters {
+                inflight_high_water,
+                window,
+                origin_requests,
+                origin_sheds,
+                origin_requests_total,
+                wants_bin,
+                wants_meta,
+                wants_total,
+                cache_hits,
+                cache_misses,
+            },
+        )
+    }
+
+    pub(crate) fn mount_startup(
+        preamble_us: u64,
+        head_hint_requests: u64,
+        head_root_requests: u64,
+        head_max_seq_requests: u64,
+        fetch: MountFetchCounters,
+    ) -> Self {
+        Self {
+            inner: Diagnostic::MountStartupPreambleCountersBeforeTheReadPhase {
+                preamble_us,
+                head_hint_requests,
+                head_root_requests,
+                head_max_seq_requests,
+                fetch,
+            },
+        }
+    }
     /// mount teardown: read-path counters for the read phase.
     #[must_use]
     #[expect(
@@ -1184,9 +1268,9 @@ impl OperatorDiagnostic {
         cache_hits: u64,
         cache_misses: u64,
     ) -> Self {
-        Self {
-            inner: Diagnostic::MountTeardownReadPathCountersForTheReadPhase {
-                via,
+        Self::mount_teardown(
+            via,
+            MountFetchCounters {
                 inflight_high_water,
                 window,
                 origin_requests,
@@ -1198,6 +1282,12 @@ impl OperatorDiagnostic {
                 cache_hits,
                 cache_misses,
             },
+        )
+    }
+
+    pub(crate) fn mount_teardown(via: TeardownCause, fetch: MountFetchCounters) -> Self {
+        Self {
+            inner: Diagnostic::MountTeardownReadPathCountersForTheReadPhase { via, fetch },
         }
     }
     /// mount session drop: closing the cache failed.
@@ -1732,6 +1822,9 @@ impl Diagnostic {
             }
             Self::MountSessionShutdownClosingTheCacheFailedTheCrash { .. } => {
                 &MOUNT_SESSION_SHUTDOWN_CLOSING_THE_CACHE_FAILED_THE_CRASH_META
+            }
+            Self::MountStartupPreambleCountersBeforeTheReadPhase { .. } => {
+                &MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META
             }
             Self::MountTeardownReadPathCountersForTheReadPhase { .. } => {
                 &MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META
@@ -2523,35 +2616,30 @@ impl Diagnostic {
                     Scalar::text(error.as_str()),
                 ],
             ),
-            Self::MountTeardownReadPathCountersForTheReadPhase {
-                via,
-                inflight_high_water,
-                window,
-                origin_requests,
-                origin_sheds,
-                origin_requests_total,
-                wants_bin,
-                wants_meta,
-                wants_total,
-                cache_hits,
-                cache_misses,
+            Self::MountStartupPreambleCountersBeforeTheReadPhase {
+                preamble_us,
+                head_hint_requests,
+                head_root_requests,
+                head_max_seq_requests,
+                fetch,
             } => (
+                &MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META,
+                fetch.fields([
+                    Scalar::text(MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META.name()),
+                    Scalar::text("mount startup: preamble counters before the read phase"),
+                    Scalar::Number(*preamble_us),
+                    Scalar::Number(*head_hint_requests),
+                    Scalar::Number(*head_root_requests),
+                    Scalar::Number(*head_max_seq_requests),
+                ]),
+            ),
+            Self::MountTeardownReadPathCountersForTheReadPhase { via, fetch } => (
                 &MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META,
-                vec![
+                fetch.fields([
                     Scalar::text(MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META.name()),
                     Scalar::text("mount teardown: read-path counters for the read phase"),
                     Scalar::text(via.as_str()),
-                    Scalar::Number(*inflight_high_water),
-                    Scalar::Number(*window),
-                    Scalar::Number(*origin_requests),
-                    Scalar::Number(*origin_sheds),
-                    Scalar::Number(*origin_requests_total),
-                    Scalar::Number(*wants_bin),
-                    Scalar::Number(*wants_meta),
-                    Scalar::Number(*wants_total),
-                    Scalar::Number(*cache_hits),
-                    Scalar::Number(*cache_misses),
-                ],
+                ]),
             ),
             Self::MountSessionDropClosingTheCacheFailedTheCrash { error } => (
                 &MOUNT_SESSION_DROP_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,

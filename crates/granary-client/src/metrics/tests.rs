@@ -450,7 +450,7 @@ fn every_overflow_family_is_marked_and_healthy_siblings_remain() {
         &m.0.rechunks,
         &m.0.cache[0][0],
         &m.0.transport[0],
-        &m.0.head[0],
+        &m.0.head.cells[0],
     ] {
         cell.0.store(INVALID, Ordering::Relaxed);
     }

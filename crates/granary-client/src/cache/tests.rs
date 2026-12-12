@@ -280,7 +280,7 @@ impl FreeSpace for CountingFreeSpace {
 /// never the real filesystem's free space (which a constrained CI
 /// sandbox could put under 1 GiB, silently no-opping every insert
 /// in a test that never meant to exercise the gate at all).
-fn plenty() -> Box<dyn FreeSpace> {
+pub(crate) fn plenty() -> Box<dyn FreeSpace> {
     Box::new(FixedFreeSpace(FreeSpaceInfo {
         free_bytes: 1_000_000_000_000,
         capacity_bytes: 2_000_000_000_000,

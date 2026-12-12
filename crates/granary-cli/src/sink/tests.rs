@@ -1213,7 +1213,6 @@ fn every_event_seeded_sweep_inspects_held_queue_and_each_output_destination() {
                 let inventory: Vec<_> = fixtures::INVENTORY
                     .iter()
                     .chain(fixtures::EVENT_INVENTORY)
-                    .map(|(name, _)| *name)
                     .collect();
                 // The bundle keeps the INFO-and-above part of what telemetry queued.
                 let queued_bundled;
@@ -1248,7 +1247,7 @@ fn every_event_seeded_sweep_inspects_held_queue_and_each_output_destination() {
                             "queued path absence before drain"
                         );
                     }
-                    for (record, name) in records.iter().zip(&inventory) {
+                    for (record, (name, fields)) in records.iter().zip(&inventory) {
                         assert!(
                             fixtures::has_identity(record, name),
                             "every independent event identity must reach queue"
@@ -1257,6 +1256,29 @@ fn every_event_seeded_sweep_inspects_held_queue_and_each_output_destination() {
                             !record.contains("log.record_refused"),
                             "legitimate queued event refused"
                         );
+                        if format == LogFormat::Json {
+                            let first = match *name {
+                                "client.mount.startup.preamble.counters.before.the.read.phase" => {
+                                    101
+                                }
+                                "client.mount.teardown.read.path.counters.for.the.read.phase" => {
+                                    201
+                                }
+                                _ => continue,
+                            };
+                            for (field, value) in fields
+                                .iter()
+                                .skip_while(|field| matches!(**field, "event" | "message" | "via"))
+                                .zip(first..)
+                            {
+                                assert!(
+                                    record
+                                        .split_once(&format!("\"{field}\":{value}"))
+                                        .is_some_and(|(_, rest)| rest.starts_with([',', '}'])),
+                                    "{name}.{field} expected {value} in {record}"
+                                );
+                            }
+                        }
                     }
                 }
                 // One no-file subcase keeps the destination held through
@@ -1390,7 +1412,7 @@ fn every_event_seeded_sweep_inspects_held_queue_and_each_output_destination() {
                     Ok(()),
                     "history path absence"
                 );
-                for name in &inventory {
+                for (name, _) in &inventory {
                     assert!(
                         outputs
                             .iter()

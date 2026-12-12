@@ -354,14 +354,14 @@ async fn metrics_offered_bytes_count_failed_attempts_on_independent_pooled_facad
 }
 
 #[tokio::test]
-async fn head_seam_calls_count_once_per_route_on_the_metered_facade_only() {
+async fn head_seam_calls_count_once_per_route_on_each_session_facade() {
     use crate::MountMetrics as _;
     let store =
         HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork).unwrap();
     let a = crate::metrics::tests::metrics();
     let metered = store.with_metrics(a.clone());
     // Each metered head read fails to connect and retries, and still counts once,
-    // when it starts. The hint write and the unmetered reads count nothing.
+    // when it starts. The hint write and unmetered reads leave M23 unchanged.
     assert!(metered.read_hint("vol", None).await.is_err());
     assert!(metered.get_root("vol", 1).await.is_err());
     assert!(metered.get_root("vol", 2).await.is_err());
@@ -380,6 +380,15 @@ async fn head_seam_calls_count_once_per_route_on_the_metered_facade_only() {
         assert!(text.contains(sample), "{sample}: {text}");
     }
     assert!(store.client_metrics().is_none());
+    let read = store.writable_read_facade();
+    for (route, unmetered, recorded) in [
+        (crate::HeadRoute::Hint, 1, 1),
+        (crate::HeadRoute::Root, 0, 3),
+        (crate::HeadRoute::MaxSeq, 1, 2),
+    ] {
+        assert_eq!(read.head_request_count(route), unmetered);
+        assert_eq!(metered.head_request_count(route), recorded);
+    }
 }
 
 #[test]

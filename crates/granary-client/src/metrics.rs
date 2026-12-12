@@ -54,7 +54,7 @@ pub use catalogue::{
 };
 pub use granary_fuse::Callback as FuseCallback;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Cell(AtomicU64);
 impl Cell {
     fn new() -> Self {
@@ -78,6 +78,23 @@ impl Cell {
     }
     fn load(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// One session's M23 cells. An HTTP facade can own these without the rest
+/// of the recorder, and a metered facade shares the recorder's cells.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct HeadRequests {
+    cells: Arc<[Cell; 3]>,
+}
+
+impl HeadRequests {
+    pub(crate) fn record(&self, route: HeadRoute) {
+        add_at(self.cells.as_ref(), route as usize, 1);
+    }
+
+    pub(crate) fn count(&self, route: HeadRoute) -> u64 {
+        self.cells.get(route as usize).map_or(INVALID, Cell::load)
     }
 }
 
@@ -176,7 +193,7 @@ struct Store {
     view_stale: AtomicBool,
     cache: [[Cell; 2]; 2],
     transport: [Cell; 2],
-    head: [Cell; 3],
+    head: HeadRequests,
     listener: AtomicU8,
     scrapes: [Cell; 4],
 }
@@ -222,7 +239,7 @@ impl ClientMetrics {
             view_stale: AtomicBool::new(false),
             cache: std::array::from_fn(|_| std::array::from_fn(|_| Cell::new())),
             transport: std::array::from_fn(|_| Cell::new()),
-            head: std::array::from_fn(|_| Cell::new()),
+            head: HeadRequests::default(),
             listener: AtomicU8::new(0),
             scrapes: std::array::from_fn(|_| Cell::new()),
         }))
@@ -329,7 +346,10 @@ impl ClientMetrics {
     }
     /// Count one head seam call when it starts; retries inside it do not count again.
     pub fn record_head_request(&self, route: HeadRoute) {
-        add_at(&self.0.head, route as usize, 1);
+        self.0.head.record(route);
+    }
+    pub(crate) fn head_requests(&self) -> HeadRequests {
+        self.0.head.clone()
     }
     /// Mark a configured listener down or up.
     pub fn set_metrics_listener_up(&self, up: bool) {
@@ -388,7 +408,7 @@ impl ClientMetrics {
                 .each_ref()
                 .map(|v| v.each_ref().map(Cell::load)),
             transport: self.0.transport.each_ref().map(Cell::load),
-            head: self.0.head.each_ref().map(Cell::load),
+            head: self.0.head.cells.each_ref().map(Cell::load),
             listener: self.0.listener.load(Ordering::Relaxed),
             scrapes: self.0.scrapes.each_ref().map(Cell::load),
         })

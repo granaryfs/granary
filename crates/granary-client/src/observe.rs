@@ -42,6 +42,21 @@ pub use boundary::{
 };
 pub(crate) use boundary::{PathSlot, current_operation_id, current_operation_span};
 
+/// The numeric fields common to the mount's startup and teardown diagnostics.
+#[derive(Debug)]
+pub(crate) struct MountFetchCounters {
+    pub(crate) inflight_high_water: u64,
+    pub(crate) window: u64,
+    pub(crate) origin_requests: u64,
+    pub(crate) origin_sheds: u64,
+    pub(crate) origin_requests_total: u64,
+    pub(crate) wants_bin: u64,
+    pub(crate) wants_meta: u64,
+    pub(crate) wants_total: u64,
+    pub(crate) cache_hits: u64,
+    pub(crate) cache_misses: u64,
+}
+
 /// How many random bytes a correlation id carries. Every byte comes from the
 /// draw: 64 bits is a collision bound for the operations of one process and
 /// its logs, which is all a correlation id is asked to distinguish.

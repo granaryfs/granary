@@ -648,12 +648,17 @@ pub struct HttpStore {
     /// See [`ResponseByteCounter`]'s own doc for why this is a separate
     /// type from the server's `WriteBudget`.
     wire: Arc<ResponseByteCounter>,
+    head: crate::metrics::HeadRequests,
     metrics: Option<crate::ClientMetrics>,
 }
 
 impl crate::MountMetrics for HttpStore {
     fn client_metrics(&self) -> Option<&crate::ClientMetrics> {
         self.metrics.as_ref()
+    }
+
+    fn head_request_count(&self, route: crate::HeadRoute) -> u64 {
+        self.head.count(route)
     }
 }
 
@@ -800,6 +805,7 @@ impl HttpStore {
             pin_rejected: AtomicBool::new(false),
             key_identity,
             wire: Arc::new(ResponseByteCounter::new()),
+            head: crate::metrics::HeadRequests::default(),
             metrics: None,
         })
     }
@@ -878,6 +884,9 @@ impl HttpStore {
             pin_rejected: AtomicBool::new(false),
             key_identity: self.key_identity,
             wire: Arc::clone(&self.wire),
+            head: metrics
+                .as_ref()
+                .map_or_else(|| self.head.clone(), crate::ClientMetrics::head_requests),
             metrics,
         }
     }
@@ -885,9 +894,7 @@ impl HttpStore {
     /// One head seam call started on this facade, counted before its deadline
     /// and retries so a call that never reaches the wire still counts once.
     fn record_head_request(&self, route: crate::HeadRoute) {
-        if let Some(metrics) = &self.metrics {
-            metrics.record_head_request(route);
-        }
+        self.head.record(route);
     }
 
     /// Check both physical offers, including a retry after a failed
