@@ -527,6 +527,9 @@ pub struct MountSession<R> {
 /// were proposed; this is the one that convention requires.
 impl MountSession<crate::HttpStore> {
     /// Enable the opt-in touching-range experiment for this HTTP read-only mount.
+    /// An admitted probe holds a server read permit across the store call. Once
+    /// charged, the response body holds the byte charge in its place. Contention
+    /// can shed the exact fallback. The pair deadline bounds the attempt cooperatively.
     #[doc(hidden)]
     pub fn enable_benchmark_touching_pairs(&mut self) {
         self.merge_exact_reads = true;
@@ -576,7 +579,7 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
                     .to_string(),
                 )
             };
-            TokioSyncRuntime
+            let grains = TokioSyncRuntime
                 .timeout_at(deadline, async {
                     if let Ok(Some([left, right])) = TokioSyncRuntime
                         .timeout_at(merged_deadline, fetcher.fetch_touching(cache, pair))
@@ -587,8 +590,7 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
                             check_fetched_grain(&second.id, second.unpacked_len, right)?,
                         ]);
                     }
-                    // Exact recovery keeps the normal cache checks, retries,
-                    // verification and caller order under the original bound.
+                    // Start each exact request only while the pair has time left.
                     if TokioSyncRuntime.now() >= deadline {
                         return Err(elapsed());
                     }
@@ -614,7 +616,13 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
                     Ok([left, right])
                 })
                 .await
-                .map_err(|_| elapsed())?
+                .map_err(|_| elapsed())??;
+            // Synchronous verification and cache inserts can cross the deadline
+            // in the same poll that returns either verified pair.
+            if TokioSyncRuntime.now() >= deadline {
+                return Err(elapsed());
+            }
+            Ok(grains)
         }))
     }
 }

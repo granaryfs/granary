@@ -19,7 +19,7 @@
 //! credential field reads are `euid` and `egid`; the pin parser selects
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! `cmd_mount_gran` stays in the crate root because it calls `usage`.
-// @file-disposition-lines: 4514
+// @file-disposition-lines: 4517
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -2870,6 +2870,9 @@ pub(crate) fn mount_attempt_with_credentials(
             return Err(MountRefusal::SessionOpen);
         }
     };
+    // An admitted probe holds a server read permit across the store call. Once
+    // charged, the response body holds the byte charge in its place. Contention
+    // can shed the exact fallback. The pair deadline bounds the attempt cooperatively.
     if std::env::var_os("GRANARY_BENCH_MERGE_EXACT_READS").as_deref()
         == Some(std::ffi::OsStr::new("1"))
     {
