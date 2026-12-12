@@ -180,6 +180,14 @@ chmod +x "$FIXTURE_REPO/scripts/minio-harness.sh"
 cat > "$FIXTURE_REPO/target/debug/granary-server" <<'FAKE_SERVER'
 #!/usr/bin/env bash
 set -euo pipefail
+# The binary validates any supplied write setting before it reads GRANARY_LISTEN.
+case "${GRANARY_ALLOW_UNAUTHENTICATED_WRITES-false}" in
+  true|false) ;;
+  *)
+    echo 'startup failed: GRANARY_ALLOW_UNAUTHENTICATED_WRITES: expected `true` or `false`' >&2
+    exit 2
+    ;;
+esac
 for name in \
   GRANARY_STORE \
   GRANARY_STORE_BUCKET \
@@ -189,13 +197,18 @@ for name in \
   AWS_SECRET_ACCESS_KEY \
   GRANARY_LISTEN \
   GRANARY_TLS_CERT \
-  GRANARY_TLS_KEY
+  GRANARY_TLS_KEY \
+  GRANARY_ALLOW_UNAUTHENTICATED_WRITES
 do
   if [ -z "${!name-}" ]; then
     echo "fake granary-server missing required environment variable: $name" >&2
     exit 2
   fi
 done
+if [ "$GRANARY_ALLOW_UNAUTHENTICATED_WRITES" != true ]; then
+  echo 'fake granary-server requires GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true' >&2
+  exit 2
+fi
 trap 'exit 0' TERM INT
 printf '%s\n' "$$" >> "$GRANARY_SELFTEST_TRACE_DIR/server-pids"
 : > "$GRANARY_SELFTEST_TRACE_DIR/alive-$$"
@@ -326,6 +339,7 @@ fixture_stack() {
     GRANARY_LISTEN= \
     GRANARY_TLS_CERT= \
     GRANARY_TLS_KEY= \
+    GRANARY_ALLOW_UNAUTHENTICATED_WRITES= \
     "$@"
 }
 
@@ -373,6 +387,7 @@ fixture_stack_extra_path() {
     GRANARY_LISTEN= \
     GRANARY_TLS_CERT= \
     GRANARY_TLS_KEY= \
+    GRANARY_ALLOW_UNAUTHENTICATED_WRITES= \
     "$@"
 }
 
@@ -398,7 +413,7 @@ run_stop_extra_path() {
 }
 
 expect_dropped_server_env_refused() {
-  local name="$1" before after state env_file err_file server_log
+  local name="$1" before after state env_file err_file server_log expected
   before="$(awk -v name="$name" '$0 ~ "^  " name "=" { count++ } END { print count + 0 }' "$STACK_SCRIPT")"
   [ "$before" -eq 1 ] \
     || fail "the $name mutation anchor occurs exactly once"
@@ -421,8 +436,12 @@ expect_dropped_server_env_refused() {
   if [ "$RUN_RC" -eq 0 ]; then
     fail "dropping $name makes the strict fake server reject start"
   fi
-  if [ ! -f "$server_log" ] \
-      || ! grep -Fqx "fake granary-server missing required environment variable: $name" "$server_log"; then
+  expected="fake granary-server missing required environment variable: $name"
+  if [ "$name" = GRANARY_ALLOW_UNAUTHENTICATED_WRITES ]; then
+    # Dropping the explicit opt-in exposes the fixture's exported empty value.
+    expected="startup failed: $name: expected \`true\` or \`false\`"
+  fi
+  if [ ! -f "$server_log" ] || ! grep -Fqx "$expected" "$server_log"; then
     echo "drop-$name stderr:" >&2
     cat "$err_file" >&2
     [ ! -f "$server_log" ] || cat "$server_log" >&2
@@ -440,7 +459,8 @@ for server_env in \
   AWS_SECRET_ACCESS_KEY \
   GRANARY_LISTEN \
   GRANARY_TLS_CERT \
-  GRANARY_TLS_KEY
+  GRANARY_TLS_KEY \
+  GRANARY_ALLOW_UNAUTHENTICATED_WRITES
 do
   expect_dropped_server_env_refused "$server_env"
 done

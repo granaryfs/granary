@@ -131,6 +131,7 @@ def check_server(engine, image, fuse):
             run(engine, 'create', '--network', 'none', '--name', name,
                 '--entrypoint', '/usr/local/bin/granary-server',
                 '-e', 'GRANARY_STORE=memory:',
+                '-e', 'GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true',
                 '-e', 'GRANARY_LISTEN=127.0.0.1:8443', '-e', 'RUST_LOG=info',
                 '-e', 'GRANARY_TLS_CERT=/run/granary-tls/cert.pem',
                 '-e', 'GRANARY_TLS_KEY=/run/granary-tls/key.pem', image)

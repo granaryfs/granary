@@ -102,6 +102,7 @@ async fn rejects_malformed_rust_log_before_readiness() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_granary-server"));
         command
             .env("GRANARY_STORE", "memory:")
+            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", addr.to_string())
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)
@@ -191,6 +192,7 @@ fn sigterm_drains_with_stderr_backpressured() {
     let mut child = Reaped(Some(
         Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env("GRANARY_STORE", "memory:")
+            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)
@@ -305,6 +307,7 @@ fn sigterm_drains_with_stderr_backpressured_and_a_refused_wire_snapshot() {
     let mut child = Reaped(Some(
         Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env("GRANARY_STORE", "memory:")
+            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)
@@ -415,20 +418,21 @@ const GRAIN_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 /// take the hard-exit path on every SIGTERM that lands during a publish,
 /// dropping the rest of the in-flight work with it.
 ///
-/// **The park proof is the ABSENCE of an answer.** The request target is
-/// grammatical and the method is defined, so a gate refusal would be
-/// answered at once; nothing arriving within [`BEAT`] means the server is
-/// inside the counting accept with the body still open. Without that
-/// check a SIGTERM landing after the request had already been answered
-/// would drain an idle server and pass while proving nothing.
+/// Silence for [`BEAT`] rules out an immediate answer, but a read-only
+/// refusal can spend two seconds draining the body. Check the upload's
+/// shutdown 503 on its own connection because stderr can lose records.
 #[test]
 fn sigterm_drains_during_an_in_flight_upload() {
+    const EXPECTED: &[u8] = b"HTTP/1.1 503 ";
+
     let dir = scratch("binary-signals-upload");
     let (chain, key) = mint_into(&dir);
 
     let mut child = Reaped(Some(
         Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env("GRANARY_STORE", "memory:")
+            // The open upload must reach write admission before shutdown.
+            .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "true")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)
@@ -457,7 +461,7 @@ fn sigterm_drains_during_an_in_flight_upload() {
     // still be in flight when the drain starts, and a client that has gone
     // away is a connection the server could legitimately have finished
     // with.
-    let held = runtime.block_on(async {
+    let mut held = runtime.block_on(async {
         let mut stream = tls_connect(addr, &tls_connector(&chain))
             .await
             .unwrap_or_else(|error| panic!("TLS connect {addr}: {error}"));
@@ -504,6 +508,21 @@ fn sigterm_drains_during_an_in_flight_upload() {
          accept clock is longer than the drain deadline, so an upload the \
          drain cannot abandon runs that deadline out and forces the exit \
          path that exists for undrained work\n--- binary stderr ---\n{}",
+        captured(&log)
+    );
+
+    let mut prefix = [0_u8; EXPECTED.len()];
+    runtime.block_on(async {
+        tokio::time::timeout(WALL_BOUND, held.read_exact(&mut prefix))
+            .await
+            .unwrap_or_else(|_| panic!("no upload response within {WALL_BOUND:?}"))
+            .unwrap_or_else(|error| panic!("reading the upload response: {error}"));
+    });
+    assert_eq!(
+        &prefix,
+        EXPECTED,
+        "shutdown must interrupt an admitted put_bin with 503, got {:?}\n{}",
+        String::from_utf8_lossy(&prefix),
         captured(&log)
     );
 
@@ -578,6 +597,7 @@ fn drains_on(signal: &str) {
     let mut child = Reaped(Some(
         Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env("GRANARY_STORE", "memory:")
+            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)

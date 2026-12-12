@@ -80,6 +80,8 @@
 
 #![cfg(unix)]
 
+#[path = "process/output.rs"]
+mod output;
 mod process;
 
 use std::io::{BufRead as _, BufReader, Read as _};
@@ -90,6 +92,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use granary_core::binfmt::{PackedFrame, encode_bin};
 use granary_core::hash::GrainId;
 use granary_net::alpn::ALPN_HTTP11;
 use granary_server::EXIT_STARTUP_FAILED;
@@ -97,6 +100,8 @@ use granary_server::config::{
     ENV_AWS_ACCESS_KEY_ID, ENV_AWS_SECRET_ACCESS_KEY, ENV_STORE, ENV_STORE_BUCKET,
     ENV_STORE_ENDPOINT, ENV_STORE_REGION, STORE_DISPATCH_DEADLINE, STORE_MEMORY, STORE_S3,
 };
+use granary_store::codec::GrainCodec;
+use output::CommandExt as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject as _;
@@ -143,6 +148,9 @@ fn the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store() {
             .env(ENV_STORE_REGION, "us-east-1")
             .env(ENV_AWS_ACCESS_KEY_ID, "an-id")
             .env(ENV_AWS_SECRET_ACCESS_KEY, "a-secret")
+            // The `PUT meta` arm must reach the stalled store: without an
+            // authority the binary refuses every write unless opted in.
+            .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "true")
             // An ambient proxy the store must ignore, carrying a credential
             // the log must never show. The endpoint is plain HTTP, so this is
             // the variable reqwest would read; the exclusions and the CGI
@@ -270,6 +278,7 @@ fn an_unknown_store_form_refuses_to_start_naming_the_variable() {
     let mut child = Reaped(Some(
         Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env(ENV_STORE, "disk:")
+            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)
@@ -350,6 +359,7 @@ fn a_role_outside_the_closed_vocabulary_refuses_to_start_before_serving() {
     let mut child = Reaped(Some(
         Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env(ENV_STORE, STORE_MEMORY)
+            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)
@@ -412,6 +422,141 @@ fn a_role_outside_the_closed_vocabulary_refuses_to_start_before_serving() {
     );
 }
 
+/// **`GRANARY_ALLOW_UNAUTHENTICATED_WRITES` takes `true` or `false` and
+/// nothing else.** A misspelled value must not fall back to either
+/// meaning: silently read-only would break a trusted loopback publisher,
+/// and silently writable would open the store to every TLS peer.
+#[test]
+fn a_malformed_unauthenticated_writes_value_refuses_to_start_before_serving() {
+    let (chain, key) = mint_into(&scratch("shipped-unauthenticated-writes-bad-value"));
+    let output = memory_server_command(&chain, &key)
+        .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "yes")
+        .guarded_output()
+        .unwrap_or_else(|error| panic!("running the binary: {error}"));
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_STARTUP_FAILED),
+        "a malformed GRANARY_ALLOW_UNAUTHENTICATED_WRITES must refuse startup: {:?}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("GRANARY_ALLOW_UNAUTHENTICATED_WRITES: expected `true` or `false`"),
+        "the binary must report the malformed value: {stderr}"
+    );
+}
+
+/// The shipped binary enforces the no-authority write policy on the wire.
+#[test]
+fn unauthenticated_storage_writes_require_an_explicit_opt_in() {
+    let (chain, key) = mint_into(&scratch("shipped-unauthenticated-writes-policy"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| panic!("parent runtime: {error}"));
+    let root = write_request("/volume/v1/root/00000000000000000001", b"opaque root");
+    let grain = b"a single grain";
+    let mut codec = GrainCodec::new().unwrap_or_else(|error| panic!("grain codec: {error}"));
+    let bin = encode_bin(&[PackedFrame {
+        id: GrainId::of(grain),
+        frame: codec
+            .compress_grain(grain)
+            .unwrap_or_else(|error| panic!("compressing grain: {error}")),
+    }])
+    .unwrap_or_else(|error| panic!("encoding bin: {error}"));
+    let bin = write_request(&format!("/bin/{}", GrainId::of(&bin).digest_hex()), &bin);
+    let meta = meta_write_request();
+    let read = format!(
+        "GET {} HTTP/1.1\r\nhost: {HOST}\r\nconnection: close\r\n\r\n",
+        meta_path()
+    );
+
+    for (setting, write_status, read_status) in [
+        (None, 405, 404),
+        (Some("false"), 405, 404),
+        (Some("true"), 201, 200),
+    ] {
+        let mut command = memory_server_command(&chain, &key);
+        if let Some(value) = setting {
+            command.env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", value);
+        }
+        let mut child = Reaped(Some(
+            command
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
+        ));
+        let Some(stderr) = child.get().stderr.take() else {
+            panic!("the binary was spawned without a stderr pipe");
+        };
+        let log = Arc::new(Mutex::new(String::new()));
+        let addr = read_readiness(stderr, &log)
+            .parse()
+            .unwrap_or_else(|error| panic!("parsing readiness address: {error}"));
+
+        // GET meta must reach the store and find the object only if PUT succeeded.
+        for (arm, request, expected_status) in [
+            ("PUT bin", bin.as_slice(), write_status),
+            ("PUT root", root.as_slice(), write_status),
+            ("PUT meta", meta.as_slice(), write_status),
+            ("GET meta", read.as_bytes(), read_status),
+        ] {
+            let response = runtime.block_on(async {
+                tokio::time::timeout(READY_BOUND, async {
+                    let mut stream = tls_connect(addr, &chain).await;
+                    stream
+                        .write_all(request)
+                        .await
+                        .unwrap_or_else(|error| panic!("writing the request: {error}"));
+                    stream
+                        .flush()
+                        .await
+                        .unwrap_or_else(|error| panic!("flushing the request: {error}"));
+                    read_response(&mut stream).await
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{arm} under {setting:?}: {error}\n{}", captured(&log))
+                })
+            });
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+                "{arm} under {setting:?} must answer {expected_status}: {response}\n{}",
+                captured(&log)
+            );
+            if expected_status == 405 {
+                assert!(
+                    response
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("allow: GET")),
+                    "{arm} under {setting:?}: {response}"
+                );
+            }
+            if expected_status == 404 {
+                assert!(
+                    response
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("granary-error: not-found")),
+                    "{response}"
+                );
+            }
+        }
+    }
+}
+
+fn memory_server_command(chain: &Path, key: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_granary-server"));
+    command
+        .env_clear()
+        .env(ENV_STORE, STORE_MEMORY)
+        .env("GRANARY_LISTEN", "127.0.0.1:0")
+        .env("GRANARY_TLS_CERT", chain)
+        .env("GRANARY_TLS_KEY", key)
+        .env("RUST_LOG", "info");
+    command
+}
+
 /// `GRANARY_WIRE_SNAPSHOT=""` — an unexpanded
 /// shell variable's shape — refuses to start, naming the path, rather
 /// than passing startup and only producing a symptom at shutdown: a stray
@@ -429,6 +574,7 @@ fn an_empty_wire_snapshot_path_refuses_to_start_before_serving() {
     let mut child = Reaped(Some(
         Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env(ENV_STORE, STORE_MEMORY)
+            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)
@@ -516,6 +662,7 @@ fn a_non_utf8_wire_snapshot_path_refuses_to_start_naming_the_variable() {
     let mut child = Reaped(Some(
         Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env(ENV_STORE, STORE_MEMORY)
+            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", &chain)
             .env("GRANARY_TLS_KEY", &key)
@@ -727,6 +874,7 @@ impl Spawned {
     fn refusing(chain: &Path, key: &Path) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env(ENV_STORE, "disk:")
+            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", "127.0.0.1:0")
             .env("GRANARY_TLS_CERT", chain)
             .env("GRANARY_TLS_KEY", key)
@@ -950,15 +1098,23 @@ fn max_seq_request() -> Vec<u8> {
 /// onto the response, and the absence of that header is this row's
 /// discriminator between the dispatch deadline's `503` and an over-cap drain's.
 fn meta_write_request() -> Vec<u8> {
-    let body = b"granary: the shipped write arm's meta object".to_vec();
-    let id = GrainId::of(&body);
+    write_request(&meta_path(), META_BODY)
+}
+
+fn write_request(path: &str, body: &[u8]) -> Vec<u8> {
     let mut request = format!(
-        "PUT /volume/v1/meta/{id} HTTP/1.1\r\nhost: {HOST}\r\ncontent-length: {}\r\n\r\n",
+        "PUT {path} HTTP/1.1\r\nhost: {HOST}\r\ncontent-length: {}\r\n\r\n",
         body.len()
     )
     .into_bytes();
-    request.extend_from_slice(&body);
+    request.extend_from_slice(body);
     request
+}
+
+const META_BODY: &[u8] = b"granary: the shipped write arm's meta object";
+
+fn meta_path() -> String {
+    format!("/volume/v1/meta/{}", GrainId::of(META_BODY))
 }
 
 /// One arm: a fresh connection, the whole request, the PARK PROOF, then
