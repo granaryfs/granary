@@ -28,6 +28,7 @@ pub mod cost;
 pub mod covariates;
 pub mod json;
 pub mod manifest_bytes;
+pub mod nix_closure;
 pub mod report;
 pub mod reproduce;
 pub mod sweep;

@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! A dry-run closure planner and staging preflight for Nix store objects
+//! that are already realized on the host.
+//!
+//! This is a prototype the Linux acceptance runner can use to turn a set of
+//! already-built Nix outputs into a staged tree for publication. It never
+//! publishes: the caller supplies a [`preflight::ClosurePublisher`] and the
+//! preflight only calls it after every check passed.
+//!
+//! The planner is pinned to ONE client and ONE output schema, named by
+//! [`QUALIFIED_NIX_VERSION`] and [`path_info::PATH_INFO_FORMAT`].
+//! Any other client version, schema version or unknown field is refused
+//! rather than interpreted: a schema drift must surface as a refusal, not as
+//! a silently different closure.
+//!
+//! The submodules split along one-way seams:
+//! - [`store_path`]: what a store object basename may be.
+//! - [`path_info`]: parsing one `nix path-info` answer into entries.
+//! - [`plan`]: turning entries into a complete, deduplicated closure.
+//! - [`staging`]: proving a staged copy is representable in a Granary tree.
+//! - [`preflight`]: the command boundary, GC-root lifetime and call order.
+
+pub mod path_info;
+pub mod plan;
+pub mod preflight;
+pub mod staging;
+pub mod store_path;
+
+/// The exact `nix --version` line of the one client the planner is
+/// qualified against. The project names no qualified Nix version, so this is
+/// the version its fixtures were recorded with; a different client is
+/// refused, not assumed compatible.
+pub const QUALIFIED_NIX_VERSION: &str = "nix (Nix) 2.34.6";
+
+/// Upper bound on the problems one refusal reports. The total count is
+/// always reported, so a long list is visibly truncated, never silently.
+pub const MAX_DIAGNOSTICS: usize = 16;
