@@ -36,3 +36,4 @@ granary_client_metrics_overflow{metric="M17"} 0
 granary_client_metrics_overflow{metric="M18"} 0
 granary_client_metrics_overflow{metric="M20"} 0
 granary_client_metrics_overflow{metric="M21"} 0
+granary_client_metrics_overflow{metric="M23"} 0

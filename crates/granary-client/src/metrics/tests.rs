@@ -51,6 +51,12 @@ fn active() -> ClientMetrics {
     }
     m.record_transport(ByteDirection::Up, 13);
     m.record_transport(ByteDirection::Down, 17);
+    m.record_head_request(HeadRoute::Hint);
+    m.record_head_request(HeadRoute::Root);
+    m.record_head_request(HeadRoute::Root);
+    for _ in 0..3 {
+        m.record_head_request(HeadRoute::MaxSeq);
+    }
     m
 }
 fn golden(text: &str) -> &str {
@@ -80,12 +86,12 @@ fn renderer_goldens_and_catalogue_census() {
         .iter()
         .map(|v| v.rsplit_once(' ').unwrap().0)
         .collect();
-    assert_eq!((samples.len(), identities.len()), (360, 360));
+    assert_eq!((samples.len(), identities.len()), (364, 364));
     assert!(output.len() <= 65_536 && output.lines().all(|v| v.len() < 512));
     assert!(std::mem::size_of::<MetricsSnapshot>() <= 16_384);
     assert_eq!(
         METRICS_CATALOGUE.iter().map(|s| s.code).collect::<Vec<_>>(),
-        (1..=22).map(|i| format!("M{i:02}")).collect::<Vec<_>>()
+        (1..=23).map(|i| format!("M{i:02}")).collect::<Vec<_>>()
     );
     assert_eq!(escape_help("a\\b\nc"), "a\\\\b\\nc");
     assert!(!output.contains("metrics_listener_up") && !output.contains("metrics_scrapes_total"));
@@ -169,6 +175,12 @@ fn label_domains_refuse_hostile_values() {
         ByteDirection::parse,
         &attacks,
     );
+    cases += check_domain(
+        HeadRoute::ALL,
+        HeadRoute::as_str,
+        HeadRoute::parse,
+        &attacks,
+    );
     // Existing logging domains remain closed and are not widened by metrics.
     for attack in attacks {
         assert_eq!(
@@ -177,7 +189,7 @@ fn label_domains_refuse_hostile_values() {
         );
         cases += 1;
     }
-    assert_eq!(cases, 80);
+    assert_eq!(cases, 90);
 }
 
 #[test]
@@ -424,6 +436,8 @@ fn stores_are_independent_and_log_filters_do_not_change_observations() {
 
 #[test]
 fn every_overflow_family_is_marked_and_healthy_siblings_remain() {
+    use std::collections::BTreeSet;
+
     let m = active();
     for cell in [
         &m.0.commits[0],
@@ -436,6 +450,7 @@ fn every_overflow_family_is_marked_and_healthy_siblings_remain() {
         &m.0.rechunks,
         &m.0.cache[0][0],
         &m.0.transport[0],
+        &m.0.head[0],
     ] {
         cell.0.store(INVALID, Ordering::Relaxed);
     }
@@ -448,16 +463,22 @@ fn every_overflow_family_is_marked_and_healthy_siblings_remain() {
         .0
         .store(INVALID, Ordering::Relaxed);
     let text = m.snapshot().unwrap().render_prometheus().unwrap();
-    let codes = [
+    let overflowed: BTreeSet<_> = text
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("granary_client_metrics_overflow{metric=\"")?
+                .strip_suffix("\"} 1")
+        })
+        .collect();
+    let expected = BTreeSet::from([
         "M05", "M06", "M07", "M08", "M10", "M11", "M12", "M13", "M14", "M15", "M16", "M17", "M18",
-    ];
-    for code in codes {
-        assert!(
-            text.contains(&format!("metrics_overflow{{metric=\"{code}\"}} 1\n")),
-            "{code}: {text}"
-        );
-    }
-    assert_eq!(codes.len(), 13);
+        "M23",
+    ]);
+    assert_eq!(overflowed, expected);
+    assert!(
+        !text.contains("head_requests_total{route=\"hint\"}"),
+        "{text}"
+    );
     for healthy in [
         "commits_total{result=\"conflict\"} 1",
         "commit_retries_total{reason=\"conflict\"} 1",
@@ -466,6 +487,8 @@ fn every_overflow_family_is_marked_and_healthy_siblings_remain() {
         "sync_uploaded_bytes_total{object=\"meta\"} 11",
         "cache_lookups_total{phase=\"read\",result=\"hit\"} 1",
         "transport_body_bytes_total{direction=\"down\"} 17",
+        "head_requests_total{route=\"root\"} 2\n",
+        "head_requests_total{route=\"max_seq\"} 3\n",
     ] {
         assert!(text.contains(healthy), "{healthy}: {text}");
     }
@@ -488,6 +511,7 @@ fn maximum_valid_values_have_a_bounded_exact_golden() {
     snapshot.rechunks = u64::MAX - 1;
     snapshot.cache = [[u64::MAX - 1, 0]; 2];
     snapshot.transport.fill(u64::MAX - 1);
+    snapshot.head.fill(u64::MAX - 1);
     for hist in snapshot
         .commit_duration
         .iter_mut()
@@ -501,7 +525,7 @@ fn maximum_valid_values_have_a_bounded_exact_golden() {
     assert_eq!(output, golden(include_str!("maximum.prom")));
     assert_eq!(
         output.lines().filter(|line| !line.starts_with('#')).count(),
-        360
+        364
     );
     assert!(output.len() <= 65_536 && output.lines().all(|line| line.len() < 512));
 }
@@ -647,7 +671,7 @@ fn every_catalogue_entry_has_an_explicit_renderer() {
 fn each_presence_gate_uses_its_named_group() {
     let families = [
         (MetricsGroup::Cache, vec!["M16", "M17"]),
-        (MetricsGroup::Transport, vec!["M18"]),
+        (MetricsGroup::Transport, vec!["M18", "M23"]),
         (
             MetricsGroup::Sync,
             vec!["M10", "M11", "M12", "M13", "M14", "M15", "M22"],
@@ -742,6 +766,29 @@ fn mount_view_stale_gauge_follows_the_state() {
 }
 
 #[test]
+fn head_requests_count_by_route_only_with_the_transport_group() {
+    let m = metrics();
+    m.record_head_request(HeadRoute::MaxSeq);
+    let absent = m.snapshot().unwrap().render_prometheus().unwrap();
+    m.set_available(MetricsGroup::Transport, true);
+    m.record_head_request(HeadRoute::Hint);
+    m.record_head_request(HeadRoute::Root);
+    m.record_head_request(HeadRoute::Root);
+    let present = m.snapshot().unwrap().render_prometheus().unwrap();
+    let doc = include_str!("../../../../docs/operating-client-observability.md");
+    assert_eq!(
+        (
+            absent.contains("granary_client_head_requests_total"),
+            present.contains("granary_client_head_requests_total{route=\"hint\"} 1\n"),
+            present.contains("granary_client_head_requests_total{route=\"root\"} 2\n"),
+            present.contains("granary_client_head_requests_total{route=\"max_seq\"} 1\n"),
+            doc.contains("| M23 | `head_requests_total` | counter |"),
+        ),
+        (false, true, true, true, true)
+    );
+}
+
+#[test]
 fn bundle_projection_preserves_distinct_fields_and_stored_buckets() {
     let histogram = |base| HistogramSnapshot {
         buckets: std::array::from_fn(|i| base + i as u64),
@@ -766,6 +813,7 @@ fn bundle_projection_preserves_distinct_fields_and_stored_buckets() {
         view_stale: true,
         cache: [[71, 72], [73, 74]],
         transport: [81, 82],
+        head: [85, 86, 87],
         listener: 2,
         scrapes: [91, 92, 93, 94],
     };

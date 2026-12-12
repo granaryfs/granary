@@ -109,6 +109,7 @@ pub fn metrics_labels_probe(data: &[u8]) {
     let _ = crate::CacheResult::parse(text);
     let _ = crate::UploadObject::parse(text);
     let _ = crate::ByteDirection::parse(text);
+    let _ = crate::HeadRoute::parse(text);
     let _ = granary_fuse::Callback::parse(text);
     let _ = crate::observe::Outcome::parse(text);
 }
