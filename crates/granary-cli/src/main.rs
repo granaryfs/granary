@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2401
-// @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink whose writes never block on the destination, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
+// @file-disposition-lines: 2412
+// @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the granary CLI. `gran thresh <file>` prints the grain
 //! table (offset, length, grain id) and the pinned chunker algorithm, version and parameters.
@@ -94,7 +94,7 @@ use path_separation::{refuse_nesting, refuse_store_as_source};
 mod admission;
 use admission::{ProcessCredentials, process_credentials, set_id_refusal};
 
-// The stderr sink: a write that never blocks on the destination, with
+// The stderr sink: admission never blocks on the destination, with
 // reserved admission and priority of service for a user-facing result. A
 // peer who can provoke a log line can fill this process's stderr pipe, and a
 // synchronous write to a backpressured stderr blocks the thread performing
@@ -1447,6 +1447,8 @@ struct CatArgs {
     /// complaint and `u64::MAX` as a bare absence — neither of which
     /// names the reason.
     seq: Option<u64>,
+    /// The ID of the complete root object, including its signatures.
+    expected_root: Option<GrainId>,
     /// The local object/root cache. Absent (the default) is
     /// today's behaviour unchanged — no lookaside, no degraded fallback
     /// when the transport is down.
@@ -1522,7 +1524,7 @@ fn cat_profile_selector(arg: &OsStr) -> Result<(VolumeName, ProfileName), String
 /// Parse `gran cat`'s operands.
 ///
 /// **Which flags are last-wins and which accumulate, and why they
-/// differ.** `--endpoint` and `--root-key` are LAST-WINS: each names one
+/// differ.** `--endpoint`, `--root-key` and `--expect-root` are LAST-WINS: each names one
 /// thing, and a second occurrence is a correction. `--pin` ACCUMULATES,
 /// exactly as it does in [`parse_publish_checked`]: a pin set is a SET (RFC
 /// 7469's primary plus a pre-generated backup), so a second `--pin`
@@ -1569,6 +1571,7 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
     let mut pins: Vec<SpkiPin> = Vec::new();
     let mut root_key: Option<[u8; SIGNING_KEY_LEN]> = None;
     let mut seq: Option<u64> = None;
+    let mut expected_root = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut wire_snapshot: Option<PathBuf> = None;
     let mut wire_run_id: Option<String> = None;
@@ -1608,6 +1611,11 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
                         );
                     }
                     "--seq" => seq = Some(parse_cat_seq(&as_string()?)?),
+                    "--expect-root" => {
+                        expected_root = Some(as_string()?.parse().map_err(
+                            |_| "--expect-root: expected blake3:<64 lowercase hex digits>",
+                        )?);
+                    }
                     // LAST-WINS, like `--endpoint`/`--root-key`: one cache
                     // dir, so a repeat is a correction.
                     "--cache-dir" => cache_dir = Some(PathBuf::from(value)),
@@ -1639,6 +1647,7 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
         path: (*path).clone(),
         trust,
         seq,
+        expected_root,
         cache_dir,
         wire,
     })
@@ -1877,7 +1886,7 @@ async fn cat_resolve<R: RootStore + BinStore>(
     revision: CatRevision,
     verifier: &RootVerifier,
     cache: Option<&mut Cache>,
-    path: &[Name],
+    target: ResolveTarget<'_>,
     out: &mut impl std::io::Write,
 ) -> Result<ResolveOutcome, ResolveError> {
     // `cache` is `None` when `--cache-dir` was not given, which
@@ -1893,7 +1902,6 @@ async fn cat_resolve<R: RootStore + BinStore>(
     let mut sink = |_id: GrainId, bytes: &[u8]| -> Result<(), String> {
         out.write_all(bytes).map_err(|e| e.to_string())
     };
-    let target = ResolveTarget::Path(path);
     match revision {
         CatRevision::Head { live } => {
             // Constructed HERE, at the edge — never inside library code:
@@ -1950,7 +1958,7 @@ fn cat_resolve_message(seq: Option<u64>, err: &ResolveError) -> String {
 ///
 /// **Path-scoped emission through the verified resolve — never a
 /// name→node lookup run against the wire on its own.** `cat_resolve`
-/// names ONE file (`ResolveTarget::Path`) and hands the resolve a sink;
+/// names ONE file (`ResolveTarget::Cat`) and hands the resolve a sink;
 /// content grains for that file are fetched on demand and streamed
 /// straight to stdout as the resolve runs, never proven whole and
 /// buffered first. What is NOT scoped down is the tree's own
@@ -2138,7 +2146,10 @@ fn cmd_cat_with_credentials(
         ),
         &verifier,
         cache_guard.0.as_mut(),
-        &path,
+        ResolveTarget::Cat {
+            path: &path,
+            expected_root: args.expected_root,
+        },
         &mut out,
     ));
     if let Err(e) = resolve_result {

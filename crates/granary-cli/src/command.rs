@@ -92,6 +92,7 @@ const CAT_OPTIONS: &[(&str, Value)] = &[
     ("--pin", TrustWord),
     ("--root-key", TrustWord),
     ("--seq", Word),
+    ("--expect-root", Word),
     ("--cache-dir", Path),
     ("--wire-snapshot", Path),
     ("--wire-run-id", Word),
@@ -635,8 +636,8 @@ fn write_information<T: AsRef<str>>(render: impl FnOnce(bool) -> T) -> ExitCode 
 /// here and stays. So the literal moves out and the same loop runs over
 /// it.
 pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --pin sha256/... \
-     [--root-key ed25519:<64 hex>] [--seq N] [--cache-dir <path>]\n\
-     gran cat <volume>@<profile> <path> [--seq N] [--cache-dir <path>] \
+     [--root-key ed25519:<64 hex>] [--seq N] [--expect-root blake3:<64 lowercase hex>] [--cache-dir <path>]\n\
+     gran cat <volume>@<profile> <path> [--seq N] [--expect-root blake3:<64 lowercase hex>] [--cache-dir <path>] \
      [--wire-snapshot <path> --wire-run-id <id> --wire-role <role>]\n\
      \x20        A saved profile supplies the endpoint, TLS pins and mandatory publisher key.\n\
      \x20        Profile reads require a live pinned connection and a valid publisher signature;\n\
@@ -655,6 +656,10 @@ pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --p
      \x20        engages by itself: without it, a head that will not resolve \
      stays an\n\
      \x20        error rather than becoming a quiet read of an older tree.\n\
+     \x20        Before file bytes, cat tries to report volume, seq, root and manifest-root\n\
+     \x20        on stderr. A closed or stalled stderr does not stop the read.\n\
+     \x20        --expect-root compares the content ID of the entire root object.\n\
+     \x20        A mismatch exits 1 with no file bytes, even at the same seq.\n\
      \x20        --cache-dir <path> caches fetched objects and roots on disk, \
      reused\n\
      \x20        across runs. It is bound to ONE trust configuration — the \

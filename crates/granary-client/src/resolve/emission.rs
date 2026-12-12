@@ -97,7 +97,7 @@ pub(super) async fn emit_target<R: BinStore>(
     degraded: Option<&RootStoreError>,
 ) -> Result<(), ResolveError> {
     match target {
-        ResolveTarget::Path(path) => {
+        ResolveTarget::Cat { path, .. } | ResolveTarget::Path(path) => {
             let Some((file_name, dirs)) = path.split_last() else {
                 return Err(ResolveError::NoSuchTarget {
                     message: "the path names no file".to_owned(),

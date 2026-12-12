@@ -32,9 +32,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use granary_client::{
-    AnchorError, Cache, CacheOrigin, HeadContext, HintUpdate, Policy, PublishError, ResolveError,
-    ResolveOutcome, ResolveTarget, RootVerifier, commit, prepare_from_manifest, resolve_at,
-    resolve_at_verified, resolve_head, resolve_head_verified,
+    AnchorError, Cache, CacheOrigin, FreeSpace, FreeSpaceInfo, HeadContext, HintUpdate, Policy,
+    PublishError, ResolveError, ResolveOutcome, ResolveTarget, RootVerifier, commit,
+    prepare_from_manifest, resolve_at, resolve_at_verified, resolve_head, resolve_head_verified,
 };
 use granary_core::binstore::BinStore;
 use granary_core::clock::Clock;
@@ -1367,8 +1367,31 @@ fn cache_origin() -> CacheOrigin {
     }
 }
 
+// A warm resolve can persist its anchor but skip the root and objects when
+// the host is below the free-space watermark. The receipt test needs both.
+struct FixedFreeSpace;
+
+impl FreeSpace for FixedFreeSpace {
+    fn free_space(&self) -> std::io::Result<FreeSpaceInfo> {
+        Ok(FreeSpaceInfo {
+            free_bytes: 8 << 30,
+            capacity_bytes: 16 << 30,
+        })
+    }
+}
+
 fn fresh_cache(dir: &ScratchDir) -> Cache {
     Cache::open(&dir.0, 1024 * 1024 * 1024, &cache_origin()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn fresh_cache_with_room(dir: &ScratchDir) -> Cache {
+    Cache::open_with_free_space(
+        &dir.0,
+        1024 * 1024 * 1024,
+        &cache_origin(),
+        Box::new(FixedFreeSpace),
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Both `cache.put_root_bytes` call sites — the head's, at
@@ -2196,6 +2219,136 @@ async fn server_down_after_a_fresh_process_still_serves_cached_reads() {
         degraded_collected, warm_collected,
         "byte-identical content, object for object"
     );
+}
+
+// The installed local writer belongs to the process for its entire lifetime.
+fn in_local_report_child(identity: &str) -> bool {
+    if std::env::var("GRANARY_LOCAL_REPORT_TEST_CHILD")
+        .ok()
+        .as_deref()
+        == Some(identity)
+    {
+        return true;
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+    let output = std::process::Command::new(exe)
+        .args(["--exact", identity, "--nocapture"])
+        .env("GRANARY_LOCAL_REPORT_TEST_CHILD", identity)
+        .output()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(output.status.success(), "{output:?}");
+    // A stale identity runs zero tests and still exits 0: require this one ran.
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("test {identity} ... ok")),
+        "{output:?}"
+    );
+    false
+}
+
+#[tokio::test]
+async fn cat_receipts_follow_the_root_that_serves_the_file() {
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Receipts(Mutex<Vec<u8>>);
+    impl granary_client::LocalRecordWriter for Receipts {
+        fn write_local(&self, record: &granary_client::LocalRecord) {
+            // A degraded read also emits a warning on this channel.
+            if record.as_bytes().starts_with(b"gran cat: pinned ") {
+                self.0.lock().unwrap().extend(record.as_bytes());
+            }
+        }
+    }
+    if !in_local_report_child("cat_receipts_follow_the_root_that_serves_the_file") {
+        return;
+    }
+
+    let reports = Arc::new(Receipts::default());
+    granary_client::install_local_reports(reports.clone()).unwrap();
+    let (remote, view) = published_volume().await;
+    let trusted = anchor(key().public_key());
+    let path = [manifest::Name::new(b"f".to_vec()).unwrap()];
+    let root = GrainId::of(&view.root_bytes);
+    let manifest = view.doc.manifest_root;
+    let read = async |verifier: &RootVerifier, cache: Option<&mut Cache>, expected_root| {
+        let mut bytes = Vec::new();
+        let result = resolve_head_verified(
+            &remote,
+            volume().as_str(),
+            verifier,
+            &head_ctx(),
+            cache,
+            ResolveTarget::Cat {
+                path: &path,
+                expected_root,
+            },
+            &mut |_, grain| {
+                assert!(
+                    !reports.0.lock().unwrap().is_empty(),
+                    "file bytes before receipt"
+                );
+                bytes.extend_from_slice(grain);
+                Ok(())
+            },
+        )
+        .await;
+        let receipt = std::mem::take(&mut *reports.0.lock().unwrap());
+        if let Ok(outcome) = &result {
+            let actual = GrainId::of(&outcome.root_bytes);
+            assert_eq!(bytes, b"a grain that never touched a disk");
+            assert_eq!(receipt, format!("gran cat: pinned volume=seam-vol seq=1 root={actual} manifest-root={manifest}\n").as_bytes());
+        } else {
+            assert!(receipt.is_empty());
+            assert!(bytes.is_empty());
+        }
+        result
+    };
+    for verifier in [&trusted, &RootVerifier::unverified()] {
+        let scratch = ScratchDir::new();
+        let mut cache = fresh_cache_with_room(&scratch);
+        read(verifier, None, None).await.unwrap();
+        read(verifier, Some(&mut cache), None).await.unwrap();
+        read(verifier, Some(&mut cache), Some(root)).await.unwrap();
+    }
+    assert!(matches!(
+        read(&anchor(&[1; 32]), None, Some(root)).await,
+        Err(ResolveError::UnknownSigner { .. })
+    ));
+
+    // Keep the manifest and signing key fixed. Only the signed root changes.
+    let scratch = ScratchDir::new();
+    let mut cache = fresh_cache_with_room(&scratch);
+    read(&trusted, Some(&mut cache), Some(root)).await.unwrap();
+    assert_eq!(cache.read_anchor(&volume()).map(|a| a.seq), Some(1));
+    assert_eq!(
+        cache
+            .get_root_bytes(&volume(), 1)
+            .as_deref()
+            .map(GrainId::of),
+        Some(root),
+        "the warm read must cache the original root before replacement"
+    );
+    remote.remove_root(volume().as_str(), 1);
+    let mut draft = Draft {
+        doc: view.doc,
+        sheaf: view.sheaf,
+    };
+    draft.doc.timestamp.nanos = 1;
+    let other = draft.store_signed_by(&remote, Some(&key())).await;
+    let replacement = GrainId::of(&other.root_bytes);
+    assert_ne!(root, replacement);
+    read(&trusted, None, Some(replacement)).await.unwrap();
+    assert!(matches!(
+        read(&trusted, Some(&mut cache), Some(root)).await,
+        Err(ResolveError::UnexpectedRoot { expected, actual }) if expected == root && actual == replacement
+    ));
+
+    remote.go_down();
+    read(&trusted, Some(&mut cache), Some(root)).await.unwrap();
+    assert!(matches!(
+        read(&trusted, Some(&mut cache), Some(replacement)).await,
+        Err(ResolveError::UnexpectedRoot { expected, actual }) if expected == replacement && actual == root
+    ));
 }
 
 /// Test 3: never-silently-partial. One grain of a two-grain file is

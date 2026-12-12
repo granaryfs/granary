@@ -1692,10 +1692,12 @@ fn cat_argv(extra: &[&str]) -> Vec<OsString> {
 
 #[test]
 fn profile_cat_parses_selector_and_refuses_trust_flags() {
+    let root = GrainId::of(b"expected publication");
     let mut argv = [
         "example@demo",
         "unused",
         "--seq=7",
+        &format!("--expect-root={root}"),
         "--cache-dir",
         "/tmp/cache",
         "--wire-snapshot=/tmp/snap.json",
@@ -1710,6 +1712,7 @@ fn profile_cat_parses_selector_and_refuses_trust_flags() {
     assert_eq!(parsed.volume.as_str(), "example");
     assert_eq!(parsed.path, native_path);
     assert_eq!(parsed.seq, Some(7));
+    assert_eq!(parsed.expected_root, Some(root));
     assert_eq!(parsed.cache_dir.as_deref(), Some(Path::new("/tmp/cache")));
     let wire = parsed.wire.unwrap_or_else(|| panic!("expected wire flags"));
     assert_eq!(wire.path, Path::new("/tmp/snap.json"));
@@ -1780,7 +1783,8 @@ fn profile_cat_parses_selector_and_refuses_trust_flags() {
     assert!(matches!(usage.as_slice(), [explicit, profile]
         if explicit.starts_with("gran cat <volume> <path> --endpoint")
         && profile.starts_with("gran cat <volume>@<profile> <path>")
-        && ["--seq", "--cache-dir", "--wire-snapshot", "--wire-run-id", "--wire-role"]
+        && explicit.contains("--expect-root")
+        && ["--seq", "--expect-root", "--cache-dir", "--wire-snapshot", "--wire-run-id", "--wire-role"]
             .iter().all(|flag| profile.contains(flag))));
     assert!(CAT_HELP.contains("mandatory publisher key"));
     assert!(help.contains("Profiles on Linux and macOS are stored in $XDG_CONFIG_HOME/granary/profiles, or $HOME/.config/granary/profiles if XDG_CONFIG_HOME is unset, empty or relative."));
@@ -2219,12 +2223,72 @@ async fn cat_read_bytes<R: RootStore + BinStore>(
         seq.map_or(CatRevision::Head { live: false }, CatRevision::Seq),
         verifier,
         None,
-        &cat_path(name),
+        ResolveTarget::Cat {
+            path: &cat_path(name),
+            expected_root: None,
+        },
         &mut out,
     )
     .await
     .map_err(|e| cat_resolve_message(seq, &e))?;
     Ok(out)
+}
+
+async fn read_live_cat_files<R: RootStore + BinStore>(
+    remote: &R,
+    vol: &str,
+    verifier: &RootVerifier,
+    manifest_root: GrainId,
+    writer: &mut std::io::PipeWriter,
+) -> (String, Vec<u8>) {
+    // The profile's live head path. One pipe observes the worker's actual
+    // receipt write and the first file write in order, even across threads.
+    let root = GrainId::of(&remote.get_root(vol, 1).await.unwrap().unwrap());
+    let receipt =
+        format!("gran cat: pinned volume={vol} seq=1 root={root} manifest-root={manifest_root}\n");
+    let mut expected = Vec::new();
+    for (name, bytes) in [("f.txt", HONEST_HEAD_BYTES), ("empty", &[])] {
+        cat_resolve(
+            remote,
+            vol,
+            CatRevision::Head { live: true },
+            verifier,
+            None,
+            ResolveTarget::Cat {
+                path: &cat_path(name),
+                expected_root: Some(root),
+            },
+            writer,
+        )
+        .await
+        .unwrap();
+        expected.extend_from_slice(receipt.as_bytes());
+        expected.extend_from_slice(bytes);
+    }
+    (receipt, expected)
+}
+
+// The installed local writer belongs to the process for its entire lifetime.
+fn in_local_report_child(identity: &str) -> bool {
+    if std::env::var("GRANARY_LOCAL_REPORT_TEST_CHILD")
+        .ok()
+        .as_deref()
+        == Some(identity)
+    {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", identity, "--nocapture"])
+        .env("GRANARY_LOCAL_REPORT_TEST_CHILD", identity)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // A stale identity runs zero tests and still exits 0: require this one ran.
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("test {identity} ... ok")),
+        "{output:?}"
+    );
+    false
 }
 
 /// **THE MOTIVATING SCENARIO, end to end.**
@@ -2247,11 +2311,16 @@ async fn cat_read_bytes<R: RootStore + BinStore>(
 /// in the way of the thing under test.
 #[tokio::test]
 async fn seq_reads_the_honest_head_of_a_volume_a_planted_root_denied() {
+    if !in_local_report_child("tests::seq_reads_the_honest_head_of_a_volume_a_planted_root_denied")
+    {
+        return;
+    }
     let dir = ScratchDir::new();
     let source = dir.0.join("source");
     let store_dir = dir.0.join("store");
     std::fs::create_dir_all(&source).unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(source.join("f.txt"), HONEST_HEAD_BYTES).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(source.join("empty"), []).unwrap();
 
     let mem = Arc::new(InMemory::new());
     let remote = GranaryStore::new(Arc::clone(&mem));
@@ -2279,20 +2348,30 @@ async fn seq_reads_the_honest_head_of_a_volume_a_planted_root_denied() {
 
     let verifier = RootVerifier::trusting(*key.public_key()).unwrap_or_else(|e| panic!("{e}"));
     let vol = volume.as_str();
+    let (mut receipts, mut writer) = std::io::pipe().unwrap();
+    let (sink, mut worker) = sink::sink_to_writer(writer.try_clone().unwrap());
+    sink.install_local_reports().unwrap();
+
+    let (receipt, mut expected) =
+        read_live_cat_files(&remote, vol, &verifier, summary.manifest_root, &mut writer).await;
+    drop(writer);
+    let mut read = async |seq| {
+        let result = cat_read_bytes(&remote, vol, seq, &verifier, "f.txt").await;
+        if result.is_ok() {
+            expected.extend_from_slice(receipt.as_bytes());
+        }
+        result
+    };
 
     // POSITIVE CONTROL 1: on a HEALTHY volume the two paths agree,
     // and both produce the source bytes.
-    let by_head = cat_read_bytes(&remote, vol, None, &verifier, "f.txt")
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
+    let by_head = read(None).await.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         by_head.as_slice(),
         HONEST_HEAD_BYTES,
         "the head path reads the file"
     );
-    let by_seq = cat_read_bytes(&remote, vol, Some(1), &verifier, "f.txt")
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
+    let by_seq = read(Some(1)).await.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         by_seq, by_head,
         "--seq at the actual head is the same read, byte for byte"
@@ -2305,7 +2384,7 @@ async fn seq_reads_the_honest_head_of_a_volume_a_planted_root_denied() {
         .put_root(vol, 2, b"not a root at all".to_vec())
         .await
         .unwrap_or_else(|e| panic!("{e}"));
-    let denied = cat_read_bytes(&remote, vol, None, &verifier, "f.txt")
+    let denied = read(None)
         .await
         .expect_err("the head path is exactly what a planted root denies");
     assert!(
@@ -2324,7 +2403,7 @@ async fn seq_reads_the_honest_head_of_a_volume_a_planted_root_denied() {
     );
 
     // THE FEATURE: the honest head is still readable, and identical.
-    let recovered = cat_read_bytes(&remote, vol, Some(1), &verifier, "f.txt")
+    let recovered = read(Some(1))
         .await
         .unwrap_or_else(|e| panic!("--seq is the in-band escape hatch: {e}"));
     assert_eq!(
@@ -2334,13 +2413,21 @@ async fn seq_reads_the_honest_head_of_a_volume_a_planted_root_denied() {
 
     // And an UNOCCUPIED seq is a clear, distinguishable refusal —
     // not the empty-volume message, on a volume holding two roots.
-    let empty = cat_read_bytes(&remote, vol, Some(3), &verifier, "f.txt")
-        .await
-        .expect_err("nothing is stored at seq 3");
+    let empty = read(Some(3)).await.expect_err("nothing is stored at seq 3");
     assert!(empty.contains("seq 3"), "got: {empty}");
     assert!(
         !empty.contains("the volume has no head"),
         "an unoccupied seq is not an unpublished volume, got: {empty}"
+    );
+
+    worker.close();
+    let after_worker_close = cat_read_bytes(&remote, vol, Some(1), &verifier, "f.txt").await;
+    assert_eq!(after_worker_close.as_deref(), Ok(HONEST_HEAD_BYTES));
+    let mut lines = Vec::new();
+    std::io::Read::read_to_end(&mut receipts, &mut lines).unwrap();
+    assert_eq!(
+        lines, expected,
+        "one receipt per successful read, including the empty file"
     );
 }
 

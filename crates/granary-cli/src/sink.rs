@@ -14,17 +14,19 @@
 //! a whole formatted message at once. Bare writes accumulate until flush/drop.
 //! Typed reporting flushes any earlier Protected pending message before Local
 //! admission, preserving ordering at the writer as well as at the queue.
+//! A cat receipt alone waits up to the close bound for the worker's write
+//! to finish. File output proceeds even if the receipt cannot be confirmed.
 //!
 //! Loss accounting distinguishes all three streams. Local/Protected loss
 //! notices have reserved service priority but are delivered to telemetry's
 //! destination. Permanent destination failure can prevent delivery of both
-//! records and loss notices; it never blocks producers. One 500 ms close wait
+//! records and loss notices. One 500 ms close wait
 //! covers both destinations, after which the blocked worker is detached.
 
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 /// How many complete messages may wait for the worker before a new one is
@@ -56,9 +58,11 @@ pub(crate) enum Stream {
     Telemetry,
 }
 
+type Confirmation = Arc<mpsc::Sender<()>>;
+
 #[derive(Default)]
 struct Queues {
-    protected: VecDeque<(Stream, Vec<u8>)>,
+    protected: VecDeque<(Stream, Vec<u8>, Option<Confirmation>)>,
     telemetry: VecDeque<Vec<u8>>,
     /// Telemetry messages refused admission.
     dropped_telemetry: u64,
@@ -361,7 +365,7 @@ fn worker<W: Write>(
                     break (None, Some((0, protected, local)), false);
                 }
                 if let Some(m) = q.telemetry.pop_front() {
-                    break (Some((Stream::Telemetry, m)), None, false);
+                    break (Some((Stream::Telemetry, m, None)), None, false);
                 }
                 // Telemetry accounting is itself disposable and stays below
                 // the telemetry queue: it reports a loss the design ACCEPTS.
@@ -381,7 +385,7 @@ fn worker<W: Write>(
         if done {
             return;
         }
-        if let Some((stream, bytes)) = message {
+        if let Some((stream, bytes, delivered)) = message {
             // The destination is written to with the lock RELEASED, so a
             // blocked write never stops a producer from being refused
             // quickly and moving on.
@@ -393,6 +397,8 @@ fn worker<W: Write>(
                 // Original standard error failed. It is not the telemetry
                 // destination: count the lost record and keep draining.
                 lose(shared, stream);
+            } else if let Some(delivered) = delivered {
+                let _ = delivered.send(());
             }
             continue;
         }
@@ -438,7 +444,11 @@ fn give_up(shared: &Arc<Shared>) {
         Err(poisoned) => poisoned.into_inner(),
     };
     q.closed = true;
-    q.protected.clear();
+    while let Some((stream, _, _)) = q.protected.pop_front() {
+        if stream == Stream::Local {
+            q.lost_local = q.lost_local.saturating_add(1);
+        }
+    }
     q.telemetry.clear();
 }
 
@@ -478,6 +488,15 @@ impl Sink {
     /// an error would make `tracing-subscriber` print to stderr itself, which
     /// is the synchronous write this whole type removes).
     fn submit(&self, stream: Stream, bytes: Vec<u8>) -> bool {
+        self.submit_with_confirmation(stream, bytes, None)
+    }
+
+    fn submit_with_confirmation(
+        &self,
+        stream: Stream,
+        bytes: Vec<u8>,
+        delivered: Option<Confirmation>,
+    ) -> bool {
         if bytes.is_empty() {
             return true;
         }
@@ -507,7 +526,7 @@ impl Sink {
                     // Protected may use the WHOLE queue; telemetry may not
                     // touch the reserve.
                     Stream::Protected | Stream::Local if q.queued() < CAPACITY => {
-                        q.protected.push_back((stream, bytes));
+                        q.protected.push_back((stream, bytes, delivered));
                         true
                     }
                     Stream::Telemetry if q.queued() < CAPACITY - PROTECTED_RESERVE => {
@@ -531,6 +550,25 @@ impl Sink {
         };
         self.shared.ready.notify_all();
         admitted
+    }
+
+    fn withdraw_receipt(&self, pending: &Confirmation) {
+        let mut q = self
+            .shared
+            .queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Removal and the worker's pop take the same lock. Once popped, only
+        // the worker knows whether the write succeeded, even after timeout.
+        if let Some(index) = q
+            .protected
+            .iter()
+            .position(|(_, _, sender)| sender.as_ref().is_some_and(|s| Arc::ptr_eq(s, pending)))
+        {
+            q.protected.remove(index);
+            q.lost_local = q.lost_local.saturating_add(1);
+            self.shared.ready.notify_all();
+        }
     }
 }
 
@@ -690,6 +728,20 @@ impl std::fmt::Debug for SinkWriter {
 impl granary_client::LocalRecordWriter for Sink {
     fn write_local(&self, record: &granary_client::LocalRecord) {
         let _admitted = self.submit(Stream::Local, record.as_bytes().to_vec());
+    }
+
+    fn write_before_output(&self, record: &granary_client::LocalRecord) {
+        let (delivered, confirmation) = mpsc::channel();
+        let delivered = Arc::new(delivered);
+        // A weak handle identifies this receipt without keeping the channel
+        // open when a failed write drops the sender.
+        let pending = Arc::downgrade(&delivered);
+        if self.submit_with_confirmation(Stream::Local, record.as_bytes().to_vec(), Some(delivered))
+            && confirmation.recv_timeout(CLOSE_BOUND) == Err(mpsc::RecvTimeoutError::Timeout)
+            && let Some(sender) = pending.upgrade()
+        {
+            self.withdraw_receipt(&sender);
+        }
     }
 }
 impl granary_client::LocalReporter for SinkWriter {
