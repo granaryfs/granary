@@ -19,7 +19,7 @@ pub const HASH_LEN: usize = 32;
 pub const NAME_PART_MAX: usize = 211;
 
 /// The nix32 alphabet (`e`, `o`, `t`, `u` are absent).
-const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+pub const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// A validated store object basename, e.g.
 /// `dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3`.

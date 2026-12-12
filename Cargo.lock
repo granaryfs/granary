@@ -751,8 +751,12 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "granary-artifact-distribution"
 version = "0.4.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "blake3",
+ "granary-bench",
+ "granary-core",
+ "granary-fuse",
  "http-body-util",
  "hyper",
  "hyper-util",

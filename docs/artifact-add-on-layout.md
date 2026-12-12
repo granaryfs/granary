@@ -14,7 +14,7 @@ addons/artifact-distribution/
   README.md
   contract/          Receipt format, capability semantics and shared test fixtures
   adapters/
-    nix/             Stock cache export and consumer setup
+    nix/             Cache publication, verification and consumer setup
     apt/             Signed repository staging and stock APT setup
 crates/granary-artifact-distribution/
   Cargo.toml
@@ -22,6 +22,8 @@ crates/granary-artifact-distribution/
     lib.rs           Shared read-only receipt and catalog code
     receipt.rs       Receipt parsing and required capability checks
     catalog.rs       Read-only catalog lookup
+    nix_release.rs   Optional Nix binary cache adapter
+    nix_release/     Narinfo checks, release validation, publishing and pinned mount verification
     bin/
       granary-artifact-gateway/
         main.rs      Serving process and startup
@@ -34,7 +36,9 @@ crates/granary-artifact-distribution/
         service.rs   Per-receipt mount supervision
         runtime.rs   Mount ownership and readiness records
         verify.rs    Pinned mount and probe checks
-  tests/             Receipt, policy and service integration tests
+      granary-artifact-nix-release/
+        main.rs      Publish and verify a Nix release
+  tests/             Receipt, policy, service and native Nix release integration tests
 scripts/
   artifact-gateway-lab.py
   artifact-native-clients-lab.py
@@ -55,7 +59,7 @@ and credential configuration.
 
 ## Executable names
 
-- `granary-artifact-distribution` is the Cargo package for three executables.
+- `granary-artifact-distribution` is the Cargo package for four executables.
   The bundle includes the gateway and admin on all supported platforms
   and adds the view supervisor on Linux.
 - `granary-artifact-gateway` is the serving executable. Its project prefix
@@ -75,6 +79,8 @@ and credential configuration.
 - `granary-artifact-view` supervises a pinned read-only mount for one
   receipt under systemd. It verifies the mount and probe before publishing
   the serving bind and reporting readiness.
+- [`granary-artifact-nix-release`](../addons/artifact-distribution/adapters/nix/README.md)
+  runs on the Linux publishing host. The server bundle omits it.
 - Adapter directories use the native ecosystem names `nix` and `apt`.
   Keep those names at the integration layer. The gateway and shared
   receipt format serve more than one ecosystem.
@@ -82,8 +88,16 @@ and credential configuration.
 The workspace discovers packages under `crates/*`. Declare inherited
 package settings and lints in the new manifest. The member shares the
 toolchain, lockfile and dependency inventory. Whole-workspace builds and
-tests include the new package. Build the separately shipped add-on with
-`cargo build --locked --release -p granary-artifact-distribution`.
+tests include the new package. The server bundle builds the serving and
+operator binaries with the default features using
+`cargo build --locked --release -p granary-artifact-distribution --bins`.
+On the Linux publishing host, enable the optional `nix-release` feature
+to build the publisher separately.
+
+```sh
+cargo build --locked --release -p granary-artifact-distribution --features nix-release --bin granary-artifact-nix-release
+```
+
 The standard Containerfile and Debian packaging select the CLI and server
 packages by name. Build the optional bundle using the
 [add-on instructions](../addons/artifact-distribution/README.md).

@@ -107,7 +107,13 @@ jobs:
       # on every merge — the fips LANE covers that feature
       - run: cargo clippy --workspace --all-targets
         timeout-minutes: 15
-      - run: cargo doc --workspace --no-deps
+      # The server bundle and default workspace checks omit the Nix publisher.
+      - run: cargo clippy --locked -p granary-artifact-distribution --all-targets --features nix-release
+        timeout-minutes: 15
+      - run: cargo doc --locked --workspace --no-deps
+        timeout-minutes: 15
+        env: { RUSTDOCFLAGS: "-D warnings" }
+      - run: cargo doc --locked --workspace --no-deps --features granary-artifact-distribution/nix-release
         timeout-minutes: 15
         env: { RUSTDOCFLAGS: "-D warnings" }
       - name: Linux rustdoc surface is present
@@ -201,7 +207,7 @@ jobs:
           CARGO_BUILD_WARNINGS: warn
         run: |
           [[ $RUSTUP_TOOLCHAIN =~ ^1\.[0-9]+\.0$ ]] || { echo "invalid MSRV toolchain: '$RUSTUP_TOOLCHAIN'" >&2; exit 1; }
-          cargo check --workspace --locked
+          cargo check --workspace --locked --features granary-artifact-distribution/nix-release
       # An aarch64 musl leg needs its own job on ubuntu-24.04-arm (GitHub's fleet).
       # Add that job to ci-green's needs and to SKIPPABLE (scripts/ci-changes.py)
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -285,7 +291,7 @@ jobs:
       - name: Require the Linux metrics listener rows
         if: matrix.partition == 1
         run: |
-          listing=$(cargo nextest list --locked -p granary-net -p granary-cli -p granary-client -E 'test(metrics_linux_)')
+          listing=$(cargo nextest list --locked -p granary-net -p granary-cli -p granary-client -p granary-artifact-distribution --features granary-artifact-distribution/nix-release -E 'test(metrics_linux_)')
           for anchor in \
             'metrics_listener::tests::metrics_linux_tls_head_byte_cap_with_controlled_reads' \
             'metrics_listener::tests::metrics_linux_occupied_and_free_ipv4_ipv6' \
@@ -294,15 +300,18 @@ jobs:
             'metrics::tests::metrics_linux_stalled_snapshot_allows_recording_collection_and_cancellation'; do
             printf '%s\n' "$listing" | grep -Eq "^[^[:space:]]+ ${anchor}$"
           done
-      - run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/2" --no-tests fail
+      - run: cargo nextest run --profile ci --locked --features granary-artifact-distribution/nix-release --partition "hash:$PARTITION/2" --no-tests fail
         env:
           PARTITION: ${{ matrix.partition }}
       # The RESOLVED-GRAPH licence-boundary gate: `check-licence-boundary.sh`
       # reads committed TEXT and names what a content scan cannot reach; this
       # reads `cargo metadata`'s resolve graph and rustc's own dep-info,
-      # which closes exactly those gaps. It runs here, after nextest, so its
-      # default-features build is largely incremental on this job's own; its
-      # second build compiles what the non-fips, non-default features add.
+      # which closes exactly those gaps. The gate builds with default features
+      # first, then adds non-default features other than fips.
+      # Both workspace nextest runs enable granary-artifact-distribution/nix-release,
+      # so Cargo unifies nix's dir and user features and tokio's rt-multi-thread
+      # into the test build. The lint job's `cargo clippy --workspace --all-targets`
+      # still compiles all targets with default features.
       # Self-test first, same shape as every other gate with one.
       - name: Self-test the resolved licence gate
         if: matrix.partition == 2
@@ -315,7 +324,7 @@ jobs:
           python3 -I scripts/check-licence-resolved.py --self-test
       - run: python3 -I scripts/check-licence-resolved.py
         if: matrix.partition == 2
-      - run: cargo test --doc --locked
+      - run: cargo test --doc --locked --features granary-artifact-distribution/nix-release
         if: matrix.partition == 2
       - name: no server may survive this job
         if: always()
@@ -369,10 +378,18 @@ jobs:
           # Store custody rejects symlinked ancestors, including macOS's /var alias.
           test_tmpdir=$(cd "${TMPDIR:-/tmp}" && pwd -P)
           printf 'TMPDIR=%s\n' "$test_tmpdir" >> "$GITHUB_ENV"
-      - run: cargo nextest run --profile ci --locked --partition "hash:$PARTITION/3" --no-tests fail
+      - run: cargo nextest run --profile ci --locked --features granary-artifact-distribution/nix-release --partition "hash:$PARTITION/3" --no-tests fail
         env:
           PARTITION: ${{ matrix.partition }}
-      - run: cargo test --doc --locked
+      # Lint the non-Linux publisher paths once, on a leg without doctests.
+      - run: cargo clippy --locked -p granary-artifact-distribution --all-targets --features nix-release
+        if: matrix.partition == 2
+        timeout-minutes: 15
+      # Keep default-feature coverage for macOS-only code on the remaining leg.
+      - run: cargo clippy --locked --workspace --all-targets
+        if: matrix.partition == 3
+        timeout-minutes: 15
+      - run: cargo test --doc --locked --features granary-artifact-distribution/nix-release
         if: matrix.partition == 1
       - name: no server may survive this job
         if: always()

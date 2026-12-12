@@ -22,9 +22,9 @@ import tempfile
 import time
 
 lab = runpy.run_path(str(Path(__file__).with_name("artifact-gateway-lab.py")))
-run, require, identity, own, process, wait_for, json_file, file_hash, sha = (
+run, require, identity, own, process, wait_for, json_file, file_hash, sha, clear_stale_socket = (
     lab[name] for name in ("run", "require", "identity", "own", "process", "wait_for",
-                          "json_file", "file_hash", "sha")
+                          "json_file", "file_hash", "sha", "clear_stale_socket")
 )
 EDGE, OPERATOR = lab["EDGE"], lab["OPERATOR"]
 PACKAGE = "granary-adapter-fixture"
@@ -265,8 +265,7 @@ http://localhost:{plaintext_port} {{
 
     @contextmanager
     def gateway(bundle, stage):
-        if sock.is_socket():
-            sock.unlink()
+        clear_stale_socket(sock)
         log = args.results / f"gateway-{stage}.log"
         with process([*identity(EDGE), bundle / "bin/granary-artifact-gateway",
                       read_only, policy, sock], log, edge_env) as child:

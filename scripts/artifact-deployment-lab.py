@@ -177,9 +177,7 @@ def lifecycle(args, work, private, bundle, cert, key, conn, receipts, payloads):
 
     @contextmanager
     def gateway(read_only, label):
-        if sock.exists():
-            require(sock.is_socket() and sock.stat().st_uid == EDGE, "unexpected socket replacement")
-            sock.unlink()
+        lab["clear_stale_socket"](sock)
         log = args.results / f"gateway-{label}.log"
         with process([*identity(EDGE), bundle / "bin/granary-artifact-gateway",
                       read_only, policy, sock], log, environment) as child:
