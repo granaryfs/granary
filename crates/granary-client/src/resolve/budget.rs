@@ -118,7 +118,17 @@ impl MetadataBudget {
         if attempted > METADATA_BUDGET_BYTES {
             return Err(ResolveError::MetadataBudgetExceeded { attempted });
         }
+        #[cfg(test)]
+        Self::record_peak(attempted);
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn record_peak(accepted: u64) {
+        let _ = super::structure::PEAKS.try_with(|p| {
+            let mut peak = p.borrow_mut();
+            peak.meta = peak.meta.max(accepted);
+        });
     }
 
     /// Fold a fetch's ACTUAL bytes into `retained_bytes`, once it has
@@ -138,7 +148,7 @@ impl MetadataBudget {
     /// `retained_nodes` and admit a meta fetch after the structure walk
     /// against a smaller total than the walk itself used. This shared
     /// definition prevents that mismatch.
-    fn retained_total(&self) -> u64 {
+    pub(super) fn retained_total(&self) -> u64 {
         let entries_cost = u64::try_from(self.entries_len)
             .unwrap_or(u64::MAX)
             .saturating_mul(ENTRY_COST_BYTES);
@@ -164,6 +174,8 @@ impl MetadataBudget {
         if attempted > METADATA_BUDGET_BYTES {
             return Err(ResolveError::MetadataBudgetExceeded { attempted });
         }
+        #[cfg(test)]
+        Self::record_peak(attempted);
         Ok(())
     }
 
@@ -172,6 +184,9 @@ impl MetadataBudget {
     pub(super) fn fold_structure_node(&mut self, actual_bytes: usize) {
         self.fold(actual_bytes);
         self.retained_nodes = self.retained_nodes.saturating_add(1);
+        #[cfg(test)]
+        let _ =
+            super::structure::PEAKS.try_with(|p| p.borrow_mut().retained = self.retained_total());
     }
 
     /// Count `n` MORE entries into the running charge — the binmap

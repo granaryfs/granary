@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2481
+// @file-disposition-lines: 2491
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -122,8 +122,8 @@
 //!    `fetcher.rs` REFUSES (`FetchError::OverDeclared`) any completion
 //!    whose actual length exceeds it, before those bytes are handed to
 //!    a caller — on BOTH delivery paths: `finish()` on the wire (which
-//!    also refuses ahead of its own `cache.insert`, so such bytes are
-//!    never cached), and `deliver_cache_hit` on a CACHE HIT (where the
+//!    may still cache a verified speculative structure node within
+//!    the demand ceiling), and `deliver_cache_hit` on a CACHE HIT (where the
 //!    object is already cached and stays so — the id is honest, only
 //!    the declaration lies, and nothing is evicted). The bound depends
 //!    on BOTH, so a reader reaching for the enforcement point must not
@@ -134,7 +134,12 @@
 //!    a SEPARATE pool: the H2 connection window (`H2_CONN_WINDOW`)
 //!    paces those independently, uncharged
 //!    against this budget — the true worst-case peak the two pools
-//!    together can hold is their SUM, never either alone.
+//!    together can hold is their SUM, never either alone. One
+//!    exception: an opt-in frontier-prefetch structure hint declares at
+//!    least its frame's `comp_len` (`structure::hint_declaration`), so
+//!    its buffered compressed response is charged here too. These are
+//!    payload lengths: a response buffer grown in pieces can hold more
+//!    allocated capacity than its payload.
 //! 3. **One in-flight decompress, ≤
 //!    [`granary_core::manifest::GRAIN_UNPACKED_MAX`].** Bound 2's
 //!    refusal runs AFTER `GrainCodec::decompress_frame` has already
@@ -178,7 +183,8 @@
 //! `prefetch_hints` call to `into_inner` and bounded by
 //! `HINT_WORK_MAX` ids rather than by the pool; `hint_tried` is a
 //! further uncharged term, bounded by the distinct child ids named by
-//! charged nodes rather than by the nodes themselves) + `2 *
+//! resident nodes. The optional frontier queues one ID per admission,
+//! one parent's pending children and up to 256 previous offers) + `2 *
 //! GRAIN_UNPACKED_MAX` + O(unique grains + stored-edge spine) +
 //! **O(expanded paths × that file's inline refs), for the `WholeTree`
 //! walk only** — whatever the volume's history — not by the volume's
@@ -531,9 +537,11 @@ pub enum ResolveError {
     /// declared — caught by the fetcher itself
     /// (`FetchError::OverDeclared`'s own doc), before the bytes are ever
     /// held by a caller, rather than at [`Self::GrainLenMismatch`]'s own
-    /// drain-time check. Not "before they are cached": that is true of
-    /// the WIRE path, where `finish()` refuses ahead of its own
-    /// `cache.insert`, but the refusal also fires for a CACHE HIT, where
+    /// drain-time check. Not "before they are cached": on the WIRE path
+    /// `finish()` refuses ahead of its own `cache.insert`, except that a
+    /// frontier-prefetch structure hint keeps a hash-verified node within
+    /// the manifest node ceiling in the cache for demand; and the refusal
+    /// also fires for a CACHE HIT, where
     /// the object was read from the cache and stays there — the id is
     /// honest and the bytes hash to it, so nothing is evicted; only this
     /// want's declaration is a lie. A sibling of that variant rather
@@ -1847,6 +1855,7 @@ pub(crate) async fn preamble<R: BinStore>(
     root_bytes: Vec<u8>,
     doc: RootDoc,
     budget: &mut MetadataBudget,
+    manifest_prefetch: bool,
 ) -> Result<Preamble, ResolveError> {
     let index_bytes = fetch_meta_budgeted(
         fetcher,
@@ -1939,11 +1948,11 @@ pub(crate) async fn preamble<R: BinStore>(
         &bins,
         &doc.manifest_root,
         budget,
+        manifest_prefetch,
         #[cfg(test)]
         None,
     )
     .await?;
-
     // Cheap and unconditional over the WHOLE tree (no fetch: every
     // reachable grain ref is checked for binmap membership only) —
     // see `check_reachable_grains`'s doc for why the LENGTH half of
@@ -2030,6 +2039,7 @@ async fn resolve_at_verified_impl<R: RootStore + BinStore>(
         root_bytes,
         doc,
         &mut budget,
+        false,
     )
     .await?;
 

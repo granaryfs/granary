@@ -44,6 +44,7 @@ use crate::fetcher::{FetchError, Fetcher, Want};
 // imported here through the parent's `pub(crate) use` re-export of
 // it, so every name on the set is spelled `super::`.
 use super::{MetadataBudget, ResolveError, map_fetch_err};
+use frontier::Frontier;
 
 /// Test-only visit accounting for `fetch_tree_structure`'s VALIDATION
 /// closure (never the hint closure): how many times the walk asked
@@ -166,6 +167,13 @@ impl RoundLog {
 /// A missing id the binmap does not map at all is not a fetch target —
 /// it is [`ResolveError::Tree`], exactly as an eagerly-fetched walk
 /// would report it.
+#[cfg_attr(
+    test,
+    expect(
+        clippy::too_many_arguments,
+        reason = "tests also count validation visits"
+    )
+)]
 pub(super) async fn fetch_tree_structure<R: BinStore>(
     fetcher: &mut Fetcher<'_, R>,
     mut cache: Option<&mut Cache>,
@@ -173,6 +181,7 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
     bins: &[[u8; DIGEST_LEN]],
     root: &GrainId,
     budget: &mut MetadataBudget,
+    manifest_prefetch: bool,
     #[cfg(test)] visits: Option<&mut VisitCounter>,
 ) -> Result<(BTreeMap<GrainId, Vec<u8>>, TreeStats, BTreeSet<GrainId>), ResolveError> {
     let mut nodes: BTreeMap<GrainId, Vec<u8>> = BTreeMap::new();
@@ -203,9 +212,16 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
     #[cfg(test)]
     let visits = RefCell::new(visits);
     let mut cursor = manifest::TreeCursor::new(*root);
+    // Only over a writable cache: speculation leaves a cached node to
+    // demand and keeps a wide verified node for demand on disk, and a
+    // degraded or absent cache can do neither.
+    let writable_cache = cache.as_deref().is_some_and(|c| !c.is_read_only_degraded());
+    let mut frontier = (manifest_prefetch && writable_cache).then(Frontier::default);
     let mut log = RoundLog::default();
     loop {
         log.round = log.round.saturating_add(1);
+        #[cfg(test)]
+        let _ = PEAKS.try_with(|p| p.borrow_mut().observe_round(log.round, pool_used));
         // 1. Resume — NOT `?`: promotion runs before the outcome is
         //    dispatched, on every arm.
         let outcome = cursor.resume(&|id| {
@@ -302,16 +318,8 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
                 source: ValidateError::MissingObject { id },
             });
         }
-        let bytes = fetch_one_need(
-            fetcher,
-            cache.as_deref_mut(),
-            entries,
-            bins,
-            budget,
-            root,
-            id,
-        )
-        .await?;
+        let demand_cache = cache.as_deref_mut();
+        let bytes = fetch_one_need(fetcher, demand_cache, entries, bins, budget, root, id).await?;
         nodes.insert(id, bytes);
         log.needs = log.needs.saturating_add(1);
         // 4. THE HINTS, the provenance the pool's eviction rule reads,
@@ -324,7 +332,14 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
         //    `is_eviction_victim` inside `prefetch_structure_nodes`,
         //    where the eviction decision is actually made. The fold runs
         //    before that call and the order is normative.
-        let (hints, reached) = hints_for_round(&cursor, &nodes, &pool);
+        let (mut hints, reached) = hints_for_round(&cursor, &nodes, &pool);
+        if let Some(frontier) = &mut frontier {
+            frontier.note_resident(id);
+            // Cursor provenance wins ties. Additional children have the
+            // same eviction priority as speculative queued roots.
+            let extra = frontier.hints(&nodes, &pool, &hint_tried);
+            hints.extend(extra.into_iter().map(|child| (child, true)));
+        }
         // THE SCOPE IS RESOLVE-WIDE, AND NOTHING PINS IT AT THIS
         // LINE. Do NOT clear `demoted` HERE, before the fold. A
         // per-round scope was designed, reviewed and RETIRED: the
@@ -361,6 +376,7 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
             &mut hint_tried,
             hints,
             &demoted,
+            frontier.as_mut(),
         )
         .await;
         log.admits = log.admits.saturating_add(admitted as u64);
@@ -559,10 +575,7 @@ fn is_eviction_victim(entry: &(GrainId, bool), demoted: &BTreeSet<GrainId>) -> b
     *admitted_as_queued_root && !demoted.contains(id)
 }
 
-/// THE NEED, ALONE — today's single-want path, byte for byte except the
-/// structure-node charge, including per-node overhead. Hoisted out of the round loop so
-/// `fetch_tree_structure` stays under `clippy::too_many_lines` (125/100
-/// with it inline); the loop keeps its four numbered steps, in order.
+/// Demand always reserves the full node ceiling before dispatch.
 async fn fetch_one_need<R: BinStore>(
     fetcher: &mut Fetcher<'_, R>,
     cache: Option<&mut Cache>,
@@ -606,6 +619,8 @@ async fn fetch_one_need<R: BinStore>(
         // charges this fetch at.
         unpacked_len: node_ceiling,
     };
+    #[cfg(test)]
+    let _ = PEAKS.try_with(|p| p.borrow_mut().hint_charge = 0);
     let mut result = fetcher
         .fetch(cache, [want])
         .await
@@ -633,8 +648,86 @@ async fn fetch_one_need<R: BinStore>(
 /// Speculative pool cap: pool-resident actual bytes plus in-flight
 /// worst-case declarations. Equal to the fetcher's own in-flight bound,
 /// so a chunk at an empty pool is at most the ~10 max-declared wants the
-/// fetcher's byte gate admits anyway.
+/// fetcher's byte gate admits anyway. With frontier prefetch each want
+/// declares [`hint_declaration`] instead, so a chunk holds more wants,
+/// and the same cap bounds both their decoded reservations and the
+/// compressed responses buffered for them.
 const POOL_CAP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Minimum decoded bytes reserved per speculative node with frontier
+/// prefetch. A wider verified node can warm the disk cache but cannot
+/// enter the pool.
+const HINT_RESERVE_BYTES: u32 = 64 * 1024;
+
+/// What a frontier-mode speculative want declares, and so what both the
+/// pool and the fetcher's in-flight gate charge for it: at least
+/// [`HINT_RESERVE_BYTES`], and never less than the frame's compressed
+/// length, because the transport buffers the whole compressed response
+/// before it is decoded. `None` for a frame wider than the node ceiling:
+/// it is left to demand, which charges the full ceiling.
+fn hint_declaration(comp_len: u32) -> Option<u32> {
+    let declared = comp_len.max(HINT_RESERVE_BYTES);
+    (declared <= MANIFEST_NODE_MAX_BYTES).then_some(declared)
+}
+
+/// Make room in the pool for a chunk whose worst-case reservations
+/// total `reserved`, or report that the candidate must be deferred.
+///
+/// - **An empty pool must fit the chunk first.** The chunk's own
+///   reservations are not pool-resident and no eviction reduces them;
+///   without this check an over-full chunk would evict every victim,
+///   ban each one in `hint_tried`, and defer anyway.
+/// - **Eviction is all-or-nothing against the need.** A victim leaves
+///   the pool AND is banned from speculation for the rest of the
+///   resolve, so victims are spent only when the eligible ones
+///   ([`is_eviction_victim`]) together free enough bytes.
+/// - **Queued roots and frontier children never evict** another entry.
+fn make_room_for_hint(
+    reserved: u64,
+    is_queued_root: bool,
+    pool: &mut BTreeMap<GrainId, Vec<u8>>,
+    pool_used: &mut u64,
+    pool_order: &mut VecDeque<(GrainId, bool)>,
+    hint_tried: &mut BTreeSet<GrainId>,
+    demoted: &BTreeSet<GrainId>,
+) -> bool {
+    let need = pool_used.saturating_add(reserved);
+    if need <= POOL_CAP_BYTES {
+        return true;
+    }
+    if is_queued_root || reserved > POOL_CAP_BYTES {
+        return false;
+    }
+    let evictable: u64 = pool_order
+        .iter()
+        .filter(|slot| is_eviction_victim(slot, demoted))
+        .filter_map(|(id, _)| pool.get(id).map(|bytes| bytes.len() as u64))
+        .sum();
+    if need.saturating_sub(evictable) > POOL_CAP_BYTES {
+        return false;
+    }
+    while pool_used.saturating_add(reserved) > POOL_CAP_BYTES {
+        let Some(pos) = pool_order
+            .iter()
+            .position(|slot| is_eviction_victim(slot, demoted))
+        else {
+            return false;
+        };
+        let Some((victim, _)) = pool_order.remove(pos) else {
+            return false;
+        };
+        if let Some(evicted) = pool.remove(&victim) {
+            *pool_used = pool_used.saturating_sub(evicted.len() as u64);
+        }
+        // REMEMBERED: an eviction consumes the only speculative attempt
+        // at this id. Without the mark, the next hint pass would name it
+        // again (worklist entries are not residency-checked) and fetch it
+        // speculatively a second time. Demand still reads it on the need
+        // path, cache first.
+        hint_tried.insert(victim);
+    }
+    true
+}
 
 /// Fetch a hint chunk into the speculative pool. NEVER an error: a hint
 /// that cannot be mapped, whose ordinal is bad, whose fetch fails or
@@ -644,10 +737,10 @@ const POOL_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// walk order. A hint deferred for CAPACITY was never attempted and is
 /// not remembered.
 ///
-/// **Eviction, in full, because this is the function that performs it.**
+/// **Eviction by [`make_room_for_hint`].**
 /// A victim must be a never-asked entry whose ADMISSION provenance is
 /// QUEUED ROOT *and* which `demoted` does not contain — that pair is
-/// `is_eviction_victim`, and BOTH readers here go through it: the
+/// `is_eviction_victim`, and both checks use it: the
 /// `evictable` sufficiency sum and the victim search. `true` alone is
 /// NOT the rule; a queued root some hint pass has reached through the
 /// directory being entered is a dependency of the walk in progress and
@@ -675,11 +768,10 @@ async fn prefetch_structure_nodes<R: BinStore>(
     hint_tried: &mut BTreeSet<GrainId>,
     hints: Vec<(GrainId, bool)>,
     demoted: &BTreeSet<GrainId>,
+    mut frontier: Option<&mut Frontier>,
 ) -> usize {
-    let node_ceiling = MANIFEST_NODE_MAX_BYTES;
-    let worst = u64::from(node_ceiling);
     let mut seen: BTreeSet<GrainId> = BTreeSet::new();
-    let mut chunk: Vec<(Want, GrainId, bool)> = Vec::new();
+    let mut chunk: Vec<(Want, GrainId, bool, u32)> = Vec::new();
     let mut chunk_worst: u64 = 0;
     let mut admitted: usize = 0;
     for (id, is_queued_root) in hints {
@@ -698,111 +790,80 @@ async fn prefetch_structure_nodes<R: BinStore>(
             hint_tried.insert(id);
             continue;
         };
-        // Capacity. FIRST: a candidate that would not fit even
-        // against an EMPTY pool never evicts anything. The chunk's
-        // own worst-case reservations (`chunk_worst`) are not
-        // pool-resident bytes and no eviction can reduce them, so
-        // without this the eleventh entering-directory candidate of
-        // a full chunk walks the whole `pool_order`, evicts every
-        // queued root in it that is still a victim — and that
-        // is the never-demoted ones, not simply every `true` entry
-        // — marks each one `hint_tried`, and then defers anyway,
-        // having emptied the pool of what it could take and banned
-        // that from speculation for the rest of the resolve.
-        if chunk_worst.saturating_add(worst) > POOL_CAP_BYTES {
-            break; // deferred: no eviction can make room for this chunk
-        }
-        // THEN: evict never-asked queued roots for an ENTERING-DIRECTORY
-        // hint; otherwise defer (not remembered). Eviction is
-        // ALL-OR-NOTHING against the need: a victim leaves the pool AND
-        // is banned in `hint_tried` for the rest of the resolve, so it
-        // is only ever spent when the eligible victims are ENOUGH to
-        // admit this candidate. "Eligible" is `is_eviction_victim`, not
-        // the raw flag: a queued root SOME hint pass has
-        // reached is not a victim at all — any pass, not only this
-        // round's, because `demoted` is monotone for the life of a pool
-        // entry. Without the sufficiency test the loop drains every
-        // queued root it MAY take, re-checks, and defers anyway — the
-        // pool emptied of those and their contents banned for an
-        // admission that could never happen. The guard above does not
-        // cover this: it refuses only a chunk too big for an EMPTY pool,
-        // and here the chunk fits while the VICTIMS are insufficient.
-        let need = pool_used.saturating_add(chunk_worst).saturating_add(worst);
-        let evictable: u64 = if need > POOL_CAP_BYTES && !is_queued_root {
-            pool_order
-                .iter()
-                .filter(|slot| is_eviction_victim(slot, demoted))
-                .filter_map(|(vid, _)| pool.get(vid).map(|b| b.len() as u64))
-                .sum()
+        let declared = if frontier.is_some() {
+            // A node whose object file may be in the cache needs no
+            // network round. Leave its only read and hash to demand,
+            // which ignores hint_tried and reads the cache first: reading
+            // it here could be repeated if it decodes wider than its
+            // declaration or the pool later evicts it. The check is the
+            // object name, not the writer index, which can miss a healthy
+            // object (a crash before its journal record, the rebuild's
+            // adoption cap).
+            let cached = cache.as_deref().is_some_and(|c| !c.definitely_missing(&id));
+            let Some(declared) = hint_declaration(entry.comp_len).filter(|_| !cached) else {
+                hint_tried.insert(id);
+                continue;
+            };
+            declared
         } else {
-            0
+            MANIFEST_NODE_MAX_BYTES
         };
-        while need.saturating_sub(evictable) <= POOL_CAP_BYTES
-            && pool_used.saturating_add(chunk_worst).saturating_add(worst) > POOL_CAP_BYTES
-        {
-            // UNREACHABLE since the sufficiency test above: a queued-root
-            // candidate gets `evictable = 0`, so the first clause is false
-            // whenever the second is true. Kept as defence in depth — it is
-            // what makes "a queued root never evicts" true by reading, not
-            // by an argument about the clause above it.
-            if is_queued_root {
-                break;
-            }
-            let Some(pos) = pool_order
-                .iter()
-                .position(|slot| is_eviction_victim(slot, demoted))
-            else {
-                break;
-            };
-            let Some((victim, _)) = pool_order.remove(pos) else {
-                break;
-            };
-            if let Some(evicted) = pool.remove(&victim) {
-                *pool_used = pool_used.saturating_sub(evicted.len() as u64);
-            }
-            // REMEMBERED. Without this the next round's hint pass lists
-            // the same queued root again (worklist entries are not
-            // residency-checked), finds it in neither `nodes`, `pool`
-            // nor `hint_tried`, and fetches it SPECULATIVELY a second
-            // time — so "every id is fetched speculatively at most once"
-            // would not hold, and a `bin_call_count == 2` could be two
-            // speculative fetches rather than one speculative and one
-            // need. The victim is marked attempted; the walk will fetch
-            // it on the need path when
-            // it enters it.
-            hint_tried.insert(victim);
+        let reserved = chunk_worst.saturating_add(u64::from(declared));
+        if !make_room_for_hint(
+            reserved,
+            is_queued_root,
+            pool,
+            pool_used,
+            pool_order,
+            hint_tried,
+            demoted,
+        ) {
+            break;
         }
-        if pool_used.saturating_add(chunk_worst).saturating_add(worst) > POOL_CAP_BYTES {
-            break; // deferred: the rest of this pass waits for the next
-        }
-        chunk_worst = chunk_worst.saturating_add(worst);
+        chunk_worst = reserved;
         chunk.push((
             Want::BinRange {
                 id,
                 digest,
                 offset: entry.offset,
                 comp_len: entry.comp_len,
-                unpacked_len: node_ceiling,
+                unpacked_len: declared,
             },
             id,
             is_queued_root,
+            declared,
         ));
     }
     if chunk.is_empty() {
         return 0;
     }
-    let wants: Vec<Want> = chunk.iter().map(|(w, _, _)| w.clone()).collect();
-    let Ok(mut results) = fetcher.fetch(cache, wants).await else {
+    let wants: Vec<Want> = chunk.iter().map(|(w, ..)| w.clone()).collect();
+    #[cfg(test)]
+    let _ = PEAKS.try_with(|p| {
+        p.borrow_mut()
+            .observe_hints(&wants, *pool_used + chunk_worst);
+    });
+    let got = if frontier.is_some() {
+        fetcher.for_structure_hints().fetch(cache, wants).await
+    } else {
+        fetcher.fetch(cache, wants).await
+    };
+    let Ok(mut results) = got else {
         // Unreachable for an infallible want iterator; nothing was
         // inserted, nothing to release.
         return 0;
     };
-    for (_, id, is_queued_root) in chunk {
+    #[cfg(test)]
+    let _ = PEAKS.try_with(|p| p.borrow_mut().observe_results(&results));
+    for (_, id, is_queued_root, declared) in chunk {
         match results.remove(&id) {
-            Some(Ok(bytes)) if bytes.len() <= node_ceiling as usize => {
+            Some(Ok(bytes)) if bytes.len() <= declared as usize => {
                 *pool_used = pool_used.saturating_add(bytes.len() as u64);
                 pool_order.push_back((id, is_queued_root));
                 pool.insert(id, bytes);
+                if let Some(frontier) = &mut frontier {
+                    frontier.note_resident(id);
+                }
                 admitted = admitted.saturating_add(1);
             }
             _ => {
@@ -812,6 +873,11 @@ async fn prefetch_structure_nodes<R: BinStore>(
     }
     admitted
 }
+
+mod frontier;
+
+#[cfg(test)]
+pub(super) use tests::reservation::PEAKS;
 
 #[cfg(test)]
 mod tests;

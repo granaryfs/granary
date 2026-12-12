@@ -702,7 +702,7 @@ fn observe_open_with_remote(
             &cache_dir.0,
             1_000_000,
             &origin(),
-            MountOptions::default(),
+            MountOptions::default().into(),
             &mut sink,
             clock,
         )
@@ -759,6 +759,7 @@ fn prime_preamble_cache(tree: &PublishedTree, cache_dir: &ScratchDir) {
         &mut cache,
         &mut Vec::new(),
         None,
+        false,
     )
     .unwrap_or_else(|e| panic!("prime the fixture cache: {e}"));
     cache
@@ -5038,6 +5039,7 @@ pub(crate) fn check_touching_http_opt_in(http: crate::HttpStore) {
         &mut cache,
         &mut Vec::new(),
         None,
+        false,
     )
     .unwrap();
     opened.fetch_state.arm_read_phase();

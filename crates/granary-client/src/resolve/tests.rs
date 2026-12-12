@@ -19,6 +19,9 @@
 
 use super::*;
 
+#[cfg(unix)]
+mod prefetch_mount;
+
 // The child's items the PARENT's own rows still touch, imported by name.
 // This is a `#[cfg(test)]` module, so an import used only by tests raises no
 // `unused_imports` in a production build — which is why these four live here
@@ -346,6 +349,7 @@ impl StdFuture for YieldOnce {
 /// rather than a real backend.
 #[derive(Default)]
 pub(super) struct FakeSeam {
+    pub(super) accept_writes: bool,
     roots: Mutex<StdBTreeMap<(String, u64), Vec<u8>>>,
     metas: Mutex<StdBTreeMap<(String, GrainId), Vec<u8>>>,
     bins: Mutex<StdBTreeMap<[u8; DIGEST_LEN], Vec<u8>>>,
@@ -354,6 +358,7 @@ pub(super) struct FakeSeam {
     /// unique per object, and `get_bin_range` never sees a claimed
     /// id — only the extent it was asked to read.
     bin_calls: Mutex<StdBTreeMap<([u8; DIGEST_LEN], u64), usize>>,
+    range_bytes: AtomicU64,
     concurrent_bytes: AtomicU64,
     high_water_bytes: AtomicU64,
     /// Sheds the FIRST `get_bin_range` call at this extent with
@@ -486,7 +491,15 @@ impl FakeSeam {
             .unwrap_or(0)
     }
 
-    fn high_water_bytes(&self) -> u64 {
+    pub(super) fn ranges(&self) -> (u64, u64) {
+        let calls = self.bin_calls.lock().unwrap_or_else(|e| panic!("{e}"));
+        (
+            calls.values().sum::<usize>() as u64,
+            self.range_bytes.load(Ordering::SeqCst),
+        )
+    }
+
+    pub(super) fn high_water_bytes(&self) -> u64 {
         self.high_water_bytes.load(Ordering::SeqCst)
     }
 
@@ -501,13 +514,10 @@ impl FakeSeam {
 }
 
 impl RootStore for FakeSeam {
-    async fn put_root(
-        &self,
-        _volume: &str,
-        _seq: u64,
-        _bytes: Vec<u8>,
-    ) -> Result<(), RootStoreError> {
-        unimplemented!("resolve never writes")
+    async fn put_root(&self, volume: &str, seq: u64, bytes: Vec<u8>) -> Result<(), RootStoreError> {
+        assert!(self.accept_writes, "resolve never writes");
+        self.put_root(volume, seq, bytes);
+        Ok(())
     }
 
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
@@ -541,8 +551,10 @@ impl RootStore for FakeSeam {
         })
     }
 
-    async fn write_hint(&self, _volume: &str, _seq: u64) -> Result<(), RootStoreError> {
-        unimplemented!("resolve never writes")
+    async fn write_hint(&self, _volume: &str, seq: u64) -> Result<(), RootStoreError> {
+        assert!(self.accept_writes, "resolve never writes");
+        self.set_hint(seq, "published");
+        Ok(())
     }
 
     async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
@@ -565,19 +577,25 @@ impl RootStore for FakeSeam {
 impl BinStore for FakeSeam {
     async fn put_bin(
         &self,
-        _digest: &[u8; DIGEST_LEN],
-        _bytes: Vec<u8>,
+        digest: &[u8; DIGEST_LEN],
+        bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
-        unimplemented!("resolve never writes")
+        assert!(self.accept_writes, "resolve never writes");
+        assert_eq!(GrainId::of(&bytes).digest(), digest);
+        let mut bins = self.bins.lock().unwrap_or_else(|e| panic!("{e}"));
+        Ok(bins.insert(*digest, bytes).is_none())
     }
 
     async fn put_meta(
         &self,
-        _volume: &str,
-        _id: &GrainId,
-        _bytes: Vec<u8>,
+        volume: &str,
+        id: &GrainId,
+        bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
-        unimplemented!("resolve never writes")
+        assert!(self.accept_writes, "resolve never writes");
+        assert_eq!(GrainId::of(&bytes), *id);
+        let mut metas = self.metas.lock().unwrap_or_else(|e| panic!("{e}"));
+        Ok(metas.insert((volume.to_owned(), *id), bytes).is_none())
     }
 
     async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
@@ -614,7 +632,23 @@ impl BinStore for FakeSeam {
         for _ in 0..self.take_slow(*digest, offset) {
             YieldOnce::default().await;
         }
+        self.range_bytes.fetch_add(u64::from(len), Ordering::SeqCst);
         self.begin_bytes(u64::from(len));
+        // The seam sees only the extent. Match it to the declaration
+        // recorded for that want, including in a mixed-size batch.
+        let charge = super::structure::PEAKS
+            .try_with(|p| {
+                let mut peak = p.borrow_mut();
+                if peak.hint_charge == 0 {
+                    return 0;
+                }
+                let charge = peak.by_extent[&(*digest, offset)];
+                peak.active += charge;
+                assert!(peak.active <= peak.hint_charge);
+                peak.declared = peak.declared.max(peak.active);
+                charge
+            })
+            .unwrap_or(0);
         YieldOnce::default().await;
         let result = if self.take_shed(*digest, offset) {
             Err(RootStoreError::Unavailable {
@@ -634,6 +668,10 @@ impl BinStore for FakeSeam {
                 .ok_or(RootStoreError::NotFound)
         };
         self.end_bytes(u64::from(len));
+        let _ = super::structure::PEAKS.try_with(|p| {
+            let mut peak = p.borrow_mut();
+            peak.active -= charge;
+        });
         result
     }
 }
@@ -644,7 +682,7 @@ pub(super) fn volume() -> VolumeName {
     VolumeName::new(TEST_VOLUME.to_owned()).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn stamp() -> Timestamp {
+pub(super) fn stamp() -> Timestamp {
     Timestamp {
         secs: 1_760_000_000,
         nanos: 0,
@@ -4988,5 +5026,27 @@ fn degraded_announcement_keeps_volume_sequence_and_age_on_local_when_logging_is_
         assert!(text.contains(&format!("volume=synthetic-local-volume seq=21 age={age}")));
         assert!(text.contains("possibly stale") && text.contains("fails closed"));
         assert!(!text.contains("synthetic-unused-token"));
+    }
+}
+
+/// Keep the scratch directory alive until its walk cache is dropped.
+pub(super) struct WalkCache {
+    pub(super) cache: Cache,
+    _scratch: crate::overlay_test_support::ScratchDir,
+}
+
+impl WalkCache {
+    pub(super) fn new() -> Self {
+        let scratch = crate::overlay_test_support::ScratchDir::new();
+        let cache = Cache::open(
+            &scratch.0,
+            1024 * 1024 * 1024,
+            &crate::overlay_test_support::origin(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        Self {
+            cache,
+            _scratch: scratch,
+        }
     }
 }
