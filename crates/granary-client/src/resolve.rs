@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2432
+// @file-disposition-lines: 2481
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -428,6 +428,13 @@ pub enum ResolveError {
     /// all. A legitimate state rather than a defect, and not the only
     /// one — see this enum's own doc.
     NoHead,
+    /// The selected publication differs from the caller's requested root.
+    UnexpectedRoot {
+        /// ID supplied by the reader.
+        expected: GrainId,
+        /// ID of the complete stored root bytes.
+        actual: GrainId,
+    },
     /// The store itself failed.
     Remote(RootStoreError),
     /// An object a root names is not there.
@@ -736,6 +743,12 @@ impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoHead => write!(f, "the volume has no head"),
+            Self::UnexpectedRoot { expected, actual } => {
+                write!(
+                    f,
+                    "--expect-root mismatch: expected {expected}, actual {actual}"
+                )
+            }
             Self::Remote(e) => write!(f, "remote: {e}"),
             Self::Missing { what, id } => write!(f, "{what} {id} is missing"),
             Self::Decode { what, source } => write!(f, "decode {what}: {source}"),
@@ -1287,6 +1300,15 @@ pub enum ResolveTarget<'a> {
     /// weakening); structure nodes are fetched for that but never
     /// handed to the sink.
     Path(&'a [Name]),
+    /// Like [`Self::Path`], with a best-effort local receipt before the
+    /// first byte, including a receipt for an empty file. The root check
+    /// applies even when the receipt cannot be delivered.
+    Cat {
+        /// File path from the manifest root.
+        path: &'a [Name],
+        /// Optional content ID of the complete root object, signatures included.
+        expected_root: Option<GrainId>,
+    },
 }
 
 /// Resolve the volume's HEAD, completely.
@@ -2034,6 +2056,25 @@ async fn resolve_at_verified_impl<R: RootStore + BinStore>(
     )
     .await?;
 
+    // A transport failure fetching the first grain can still switch a head
+    // read to a different cached root. Keep the receipt with this attempt
+    // until it actually serves bytes, or succeeds with an empty file.
+    let mut receipt = if let ResolveTarget::Cat { expected_root, .. } = target {
+        let actual = GrainId::of(&pre.root_bytes);
+        if let Some(expected) = expected_root
+            && expected != actual
+        {
+            return Err(ResolveError::UnexpectedRoot { expected, actual });
+        }
+        Some(crate::LocalReport::cat_pinned(
+            pre.doc.volume.clone(),
+            seq,
+            actual,
+            pre.doc.manifest_root,
+        ))
+    } else {
+        None
+    };
     emit_target(
         &mut fetcher,
         cache.as_deref_mut(),
@@ -2042,10 +2083,18 @@ async fn resolve_at_verified_impl<R: RootStore + BinStore>(
         &pre.doc.manifest_root,
         &pre.nodes,
         target,
-        sink,
+        &mut |id, bytes| {
+            if let Some(report) = receipt.take() {
+                report.emit_before_output();
+            }
+            sink(id, bytes)
+        },
         degraded,
     )
     .await?;
+    if let Some(report) = receipt {
+        report.emit_before_output();
+    }
 
     // Every ancestor root `check_chain` read is already written through
     // `put_root_bytes` inside it, into the client cache; the head

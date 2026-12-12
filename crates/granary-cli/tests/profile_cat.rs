@@ -17,7 +17,7 @@ use granary_core::{
     hash::GrainId,
     identity::WriterIdentity,
     overlay_discard::hex,
-    root::{Timestamp, VolumeName},
+    root::{Timestamp, VolumeName, decode_root},
     rootstore::RootStore as _,
 };
 use granary_net::{
@@ -178,7 +178,11 @@ fn publisher(seed_byte: u8) -> SigningKey {
     clippy::disallowed_methods,
     reason = "creates the sample source file in a test-owned scratch directory"
 )]
-fn signed_sample(runtime: &tokio::runtime::Runtime, signer: &SigningKey) -> Arc<Publication> {
+fn signed_sample(
+    runtime: &tokio::runtime::Runtime,
+    signer: &SigningKey,
+    nanos: u32,
+) -> Arc<Publication> {
     let remote = Arc::new(Publication::new(InMemory::new()));
     let scratch = Home::new();
     let source = scratch.0.join("source");
@@ -198,7 +202,7 @@ fn signed_sample(runtime: &tokio::runtime::Runtime, signer: &SigningKey) -> Arc<
             &WriterIdentity::from_bytes(*b"profile-cat-test"),
             Timestamp {
                 secs: 1_760_000_000,
-                nanos: 0,
+                nanos,
             },
             Policy::default(),
         ))
@@ -219,7 +223,7 @@ impl Fixture {
     fn new() -> Self {
         let runtime = loopback_runtime();
         let signer = publisher(1);
-        let publication = Arc::new(Mutex::new(signed_sample(&runtime, &signer)));
+        let publication = Arc::new(Mutex::new(signed_sample(&runtime, &signer, 0)));
         let requests = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&requests);
         let serving_publication = Arc::clone(&publication);
@@ -270,11 +274,189 @@ impl Fixture {
     fn traffic(&self) -> (usize, usize) {
         (self.server.accepts(), self.requests.load(Ordering::SeqCst))
     }
+
+    fn explicit(&self, home: &Home, keyed: bool) -> Command {
+        let mut command = home.command();
+        command.args([
+            "cat",
+            SAMPLE_VOLUME,
+            "hello",
+            "--endpoint",
+            &self.server.endpoint,
+            "--pin",
+            &format!("sha256/{}", encode_pin(&self.server.pin)),
+        ]);
+        if keyed {
+            command.args([
+                "--root-key",
+                &format!("ed25519:{}", hex(&self.publisher_key)),
+            ]);
+        }
+        command
+    }
+
+    fn receipt(&self) -> (GrainId, String) {
+        let publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .clone();
+        let bytes = self
+            .runtime
+            .block_on(publication.get_root(SAMPLE_VOLUME, 1))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("missing signed root"));
+        let root = GrainId::of(&bytes);
+        let manifest = decode_root(&bytes)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .manifest_root;
+        (
+            root,
+            format!("gran cat: pinned volume=example seq=1 root={root} manifest-root={manifest}"),
+        )
+    }
 }
 
 fn assert_sample(output: &Output) {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, SAMPLE, "{output:?}");
+}
+
+#[track_caller]
+fn assert_receipt(output: &Output, expected: &str) {
+    assert_sample(output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let receipts: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("gran cat: pinned"))
+        .collect();
+    assert_eq!(receipts, [expected], "{stderr}");
+}
+
+#[track_caller]
+fn assert_root_mismatch(output: &Output, expected: &str) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostics: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("gran cat:") && !line.starts_with("gran cat: warning:"))
+        .collect();
+    assert_eq!(diagnostics, [expected], "{stderr}");
+}
+
+#[test]
+fn cat_refuses_another_signed_root_at_the_same_sequence_before_stdout() {
+    let fixture = Fixture::new();
+    let home = Home::new();
+    install(
+        &home,
+        &mut home.command(),
+        &encode(&fixture.card()).unwrap(),
+        None,
+    );
+    let (expected, original_receipt) = fixture.receipt();
+    let mut command = fixture.explicit(&home, true);
+    command.args([
+        "--cache-dir",
+        "cache",
+        "--expect-root",
+        &expected.to_string(),
+    ]);
+    assert_receipt(&command.output().unwrap(), &original_receipt);
+
+    let replacement = signed_sample(&fixture.runtime, &publisher(1), 1);
+    *fixture.publication.lock().unwrap() = replacement;
+    let (actual, receipt) = fixture.receipt();
+    assert_ne!(actual, expected);
+    let accepted = fixture
+        .explicit(&home, true)
+        .args(["--seq", "1"])
+        .output()
+        .unwrap();
+    assert_receipt(&accepted, &receipt);
+
+    let error = format!("gran cat: --expect-root mismatch: expected {expected}, actual {actual}");
+    assert_root_mismatch(&command.output().unwrap(), &error);
+    let profile = home
+        .command()
+        .args([
+            "cat",
+            "example@demo",
+            "hello",
+            "--seq",
+            "1",
+            "--expect-root",
+            &expected.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_root_mismatch(
+        &profile,
+        &format!("{error}; run 'gran cat --help' for usage."),
+    );
+    let keyless_read = fixture.explicit(&home, false).output().unwrap();
+    assert_receipt(&keyless_read, &receipt);
+    let warning = String::from_utf8(keyless_read.stderr).unwrap();
+    assert!(warning.contains("SIGNATURE is NOT checked"));
+    let keyless = fixture
+        .explicit(&home, false)
+        .args(["--expect-root", &expected.to_string()])
+        .output()
+        .unwrap();
+    assert_root_mismatch(&keyless, &error);
+}
+
+#[test]
+fn cat_with_closed_stderr_still_serves_only_the_expected_root() {
+    use std::{net::Shutdown, os::fd::OwnedFd, os::unix::net::UnixStream};
+
+    let fixture = Fixture::new();
+    let home = Home::new();
+    let (root, _) = fixture.receipt();
+    // Rust can reopen a closed fd 2 on /dev/null. A shut-down peer makes
+    // the receipt write itself fail, even if another process holds a copy.
+    let (stderr, peer) = UnixStream::pair().unwrap();
+    peer.shutdown(Shutdown::Both).unwrap();
+    let mut command = fixture.explicit(&home, true);
+    command
+        .env("GRANARY_LOG_FILTER", "off")
+        .stderr(OwnedFd::from(stderr));
+    assert_sample(&command.output().unwrap());
+    command.arg(format!("--expect-root={root}"));
+    assert_sample(&command.output().unwrap());
+    let wrong = GrainId::of(b"different publication");
+    let refused = command
+        .arg(format!("--expect-root={wrong}"))
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+}
+
+#[test]
+fn cat_malformed_expected_root_is_a_usage_error_without_echoing_it() {
+    let home = Home::new();
+    for value in [
+        "private-value".to_owned(),
+        format!("blake3:{}", "AB".repeat(32)),
+    ] {
+        let output = home
+            .command()
+            .args([
+                "cat",
+                "example@demo",
+                "hello",
+                &format!("--expect-root={value}"),
+            ])
+            .output()
+            .unwrap();
+        assert_refusal(
+            &output,
+            2,
+            "gran cat: --expect-root: expected blake3:<64 lowercase hex digits>; run 'gran cat --help' for usage.",
+        );
+    }
 }
 
 fn assert_pin_refusal(output: &Output, name: &str, alias_args: &str) {
@@ -299,13 +481,14 @@ fn profile_cat_reads_signed_sample() {
     let imported = home.paste(card.as_bytes(), &[]);
     assert!(imported.status.success(), "{imported:?}");
     let before = fixture.traffic();
-    assert_sample(
-        &home
-            .command()
-            .args(["cat", "example@demo", "hello"])
-            .output()
-            .unwrap_or_else(|error| panic!("run subprocess: {error}")),
-    );
+    let (root, receipt) = fixture.receipt();
+    let output = home
+        .command()
+        .args(["cat", "example@demo", "hello"])
+        .arg(format!("--expect-root={root}"))
+        .output()
+        .unwrap();
+    assert_receipt(&output, &receipt);
     let after = fixture.traffic();
     assert!(after.0 > before.0 && after.1 > before.1);
 
@@ -483,7 +666,7 @@ fn profile_cat_wrong_publisher_is_fatal() {
             .unwrap_or_else(|error| panic!("run subprocess: {error}")),
     );
 
-    let replacement = signed_sample(&fixture.runtime, &wrong_signer);
+    let replacement = signed_sample(&fixture.runtime, &wrong_signer, 0);
     *fixture.publication.lock().unwrap() = replacement;
     assert_refusal(
         &warm

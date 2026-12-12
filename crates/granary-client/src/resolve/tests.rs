@@ -284,6 +284,10 @@ async fn assert_full_repeated_leaf_refuses_without_position_walk(target: Resolve
     let path = [file_name];
     let target = match target {
         ResolveTarget::Path(_) => ResolveTarget::Path(&path),
+        ResolveTarget::Cat { expected_root, .. } => ResolveTarget::Cat {
+            path: &path,
+            expected_root,
+        },
         ResolveTarget::WholeTree => ResolveTarget::WholeTree,
     };
     let outcome = resolve_at(&seam, TEST_VOLUME, 1, None, target, &mut discard_sink()).await;

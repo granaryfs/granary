@@ -83,6 +83,7 @@ fn typed_reports_keep_required_operator_information_and_class_only_debug() {
         LocalReport::signature_unchecked(),
         LocalReport::degraded(volume(), 42, Age::Seconds(123)),
         LocalReport::degraded(volume(), 42, Age::Unknown),
+        LocalReport::cat_pinned(volume(), 42, root, cached),
     ];
     let output: Vec<_> = reports.iter().map(text).collect();
     assert_eq!(
@@ -103,6 +104,12 @@ fn typed_reports_keep_required_operator_information_and_class_only_debug() {
     assert!(output[5].contains("SIGNATURE is NOT checked"));
     assert!(output[6].contains("volume=synthetic-volume seq=42 age=123s"));
     assert!(output[7].contains("age=unknown"));
+    assert_eq!(
+        output[8],
+        format!(
+            "gran cat: pinned volume=synthetic-volume seq=42 root={root} manifest-root={cached}\n"
+        )
+    );
     assert_eq!(format!("{evidence:?}"), "<equivocation>");
     for report in reports {
         assert_eq!(format!("{report:?}"), "<local-report>");

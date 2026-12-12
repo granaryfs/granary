@@ -712,8 +712,11 @@ fn the_mount_destination_does_not_block_its_caller() {
     {
         let mut q = sink.shared.queues.lock().expect("queue lock");
         for n in 0..CAPACITY {
-            q.protected
-                .push_back((Stream::Protected, format!("filler {n}\n").into_bytes()));
+            q.protected.push_back((
+                Stream::Protected,
+                format!("filler {n}\n").into_bytes(),
+                None,
+            ));
         }
     }
 
@@ -875,7 +878,7 @@ fn local_overflow_keeps_whole_records_and_reports_local_loss_to_telemetry_file()
             assert!(
                 q.protected
                     .iter()
-                    .all(|(stream, bytes)| *stream == Stream::Local
+                    .all(|(stream, bytes, _)| *stream == Stream::Local
                         && bytes == b"gran mount: history: not checked\n")
             );
             assert!(
@@ -913,8 +916,69 @@ fn local_overflow_keeps_whole_records_and_reports_local_loss_to_telemetry_file()
 }
 
 #[test]
+fn an_in_flight_receipt_confirms_only_after_delivery_and_is_not_lost() {
+    let record = granary_client::LocalReport::history().render();
+    let destination = Destination::new();
+    destination.hold();
+    let (sink, mut worker) = sink_to(destination.clone());
+    let release = ReleaseOnDrop {
+        destination: destination.clone(),
+    };
+    let (delivered, confirmation) = mpsc::channel();
+    let pending = Arc::new(delivered);
+    assert!(sink.submit_with_confirmation(
+        Stream::Local,
+        record.as_bytes().to_vec(),
+        Some(Arc::clone(&pending)),
+    ));
+    destination.wait_until("receipt write in flight", |state| state.entered == 1);
+    assert_eq!(confirmation.try_recv(), Err(mpsc::TryRecvError::Empty));
+    // Drive the timeout path only once the worker owns the write.
+    sink.withdraw_receipt(&pending);
+    drop(release);
+    confirmation.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(destination.written().as_bytes(), record.as_bytes());
+    worker.close();
+    assert_eq!(sink.shared.queues.lock().unwrap().lost_local, 0);
+}
+
+#[test]
+fn a_timed_out_queued_receipt_is_withdrawn_and_counted_once() {
+    use granary_client::LocalRecordWriter as _;
+
+    let record = granary_client::LocalReport::history().render();
+    let destination = Destination::new();
+    destination.hold();
+    let (sink, mut worker) = sink_to(destination.clone());
+    let release = ReleaseOnDrop {
+        destination: destination.clone(),
+    };
+    assert!(sink.submit(Stream::Telemetry, b"blocker\n".to_vec()));
+    destination.wait_until("worker blocked before receipt", |state| state.entered == 1);
+    let waiting = sink.clone();
+    crate::tests::within_deadline("local receipt on stalled stderr", move || {
+        waiting.write_before_output(&record);
+    });
+    {
+        let q = sink.shared.queues.lock().unwrap();
+        assert!(q.protected.is_empty());
+        assert_eq!(q.lost_local, 1);
+    }
+    drop(release);
+    worker.close();
+    assert!(worker.drained_wait(Duration::from_secs(20)));
+    let written = destination.written();
+    assert!(written.starts_with("blocker\n"));
+    assert!(!written.contains("gran mount: history"));
+    assert_eq!(written.matches("local_lost=1").count(), 1);
+    assert_eq!(sink.shared.queues.lock().unwrap().lost_local, 1);
+}
+
+#[test]
 fn a_failing_original_stderr_is_counted_without_closing_the_telemetry_file() {
-    use granary_client::LocalReporter as _;
+    use granary_client::{LocalRecordWriter as _, LocalReporter as _};
+    // A real pipe reader can be inherited briefly by a concurrent spawn.
+    // Force the worker's write to fail independently of descriptor lifetime.
     struct ClosedPipe;
     impl Write for ClosedPipe {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -940,6 +1004,7 @@ fn a_failing_original_stderr_is_counted_without_closing_the_telemetry_file() {
     ));
     let mut reports = sink.protected_writer();
     reports.report(&granary_client::LocalReport::history());
+    sink.write_before_output(&granary_client::LocalReport::history().render());
     writeln!(reports, "protected line").unwrap();
     let mut telemetry = sink.writer(Stream::Telemetry);
     writeln!(telemetry, "telemetry after the failed stderr").unwrap();
@@ -953,8 +1018,7 @@ fn a_failing_original_stderr_is_counted_without_closing_the_telemetry_file() {
         text.contains("telemetry after the failed stderr"),
         "later telemetry was lost with the original stderr: {text}"
     );
-    // The worker may report the two refusals in one loss record or, if it
-    // drains between them, in two; the totals are what must hold.
+    // The worker may drain between refusals. Check the totals across records.
     let total = |field: &str| -> u64 {
         text.lines()
             .filter(|line| line.contains("\"event\":\"log.sink_loss\""))
@@ -970,7 +1034,7 @@ fn a_failing_original_stderr_is_counted_without_closing_the_telemetry_file() {
     };
     assert_eq!(
         (total("protected_lost"), total("local_lost")),
-        (1, 1),
+        (1, 2),
         "the refused local and protected records must be accounted: {text}"
     );
     assert!(

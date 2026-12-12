@@ -58,3 +58,44 @@ redirection such as `2>/dev/null` that starts a word.
 For automatic loading, save the Zsh script as `_gran` in an `fpath`
 directory before running `compinit`, or save the Fish script as
 `~/.config/fish/completions/gran.fish`.
+
+## Checking which publication supplied a file
+
+`gran cat` writes file bytes to stdout. After checking the publication it
+sends one receipt to stderr, even for an empty file. When stderr accepts the
+receipt within 500 ms, the receipt precedes the first file byte. If stderr
+is closed or stalls, the read continues. At the 500 ms limit, `gran cat`
+withdraws a receipt still in the queue. A write already in progress can
+finish later, so the receipt can appear after file bytes if stderr and
+stdout share a destination. The receipt has the same fields as a mount's
+startup receipt.
+
+```text
+gran cat: pinned volume=<volume> seq=<sequence> root=blake3:<64 lowercase hex digits> manifest-root=blake3:<64 lowercase hex digits>
+```
+
+`root` identifies the exact stored root object, including its signatures.
+`manifest-root` identifies the tree. Two publications can share a sequence
+and a tree but have different root IDs. To read from a particular publication,
+copy the `root` value from a trusted receipt and pass it with `--expect-root`.
+For example, if `$root` holds that value and the receipt says `seq=7`, run
+
+```sh
+gran cat example@demo hello --seq 7 --expect-root "$root"
+```
+
+The check applies to saved profiles and explicit connections, with or without
+`--cache-dir`. Without `--seq`, it checks the selected head, including the
+cached head if a keyed read falls back when the transport is down. The
+degraded-read warning still applies. Profile reads require a live connection.
+
+A profile supplies the publisher key. On an explicit connection without
+`--root-key`, the warning remains and the receipt identifies the bytes only.
+The signature is unchecked. Neither the receipt nor a match proves freshness.
+
+Use `--expect-root` to guarantee that only the requested root can supply
+file bytes, even when stderr is unavailable. A mismatch exits 1, reports the
+expected and actual IDs on stderr when possible, and writes zero bytes to
+stdout. A malformed ID exits 2.
+Check the exit status even after a receipt. A later grain or output failure
+can leave a partial file.

@@ -21,6 +21,12 @@ static REPORTS: OnceLock<Arc<dyn LocalRecordWriter>> = OnceLock::new();
 pub trait LocalRecordWriter: Send + Sync {
     /// Submit one whole record without blocking on the destination.
     fn write_local(&self, record: &LocalRecord);
+
+    /// Attempt delivery before the caller's first file write. Queued
+    /// destinations can wait for confirmation within a bounded interval.
+    fn write_before_output(&self, record: &LocalRecord) {
+        self.write_local(record);
+    }
 }
 
 /// Bind local reports to the process's bounded sink before mounting.
@@ -161,6 +167,7 @@ pub struct LocalReport(Report);
 #[derive(Clone)]
 enum Report {
     Pinned(VolumeName, u64, GrainId, GrainId),
+    CatPinned(VolumeName, u64, GrainId, GrainId),
     History,
     Equivocation(EquivocationNotice),
     CacheUnverified(VolumeName, u64),
@@ -189,6 +196,16 @@ impl LocalReport {
     #[must_use]
     pub fn pinned(volume: VolumeName, seq: u64, root: GrainId, manifest: GrainId) -> Self {
         Self(Report::Pinned(volume, seq, root, manifest))
+    }
+    /// The root selected for a file read, with or without a signing key.
+    #[must_use]
+    pub(crate) fn cat_pinned(
+        volume: VolumeName,
+        seq: u64,
+        root: GrainId,
+        manifest: GrainId,
+    ) -> Self {
+        Self(Report::CatPinned(volume, seq, root, manifest))
     }
     /// The explicit history-check disclosure.
     #[must_use]
@@ -277,6 +294,14 @@ impl LocalReport {
             writer.write_local(&self.render());
         }
     }
+    /// Wait within the sink's bound when the destination supports confirmation.
+    /// A withdrawn receipt or failed write counts as local loss. A write
+    /// already in progress can finish after the caller continues.
+    pub(crate) fn emit_before_output(&self) {
+        if let Some(writer) = REPORTS.get() {
+            writer.write_before_output(&self.render());
+        }
+    }
     /// Encode before delivery. There is no telemetry projection of this record.
     #[must_use]
     pub fn render(&self) -> LocalRecord {
@@ -284,6 +309,9 @@ impl LocalReport {
         match &self.0 {
             Report::Pinned(volume, seq, root, manifest) => {
                 let _ = write!(out, "gran mount: pinned volume={} seq={seq} root={root} manifest-root={manifest}", volume.as_str());
+            }
+            Report::CatPinned(volume, seq, root, manifest) => {
+                let _ = write!(out, "gran cat: pinned volume={} seq={seq} root={root} manifest-root={manifest}", volume.as_str());
             }
             Report::History => out.push_str("gran mount: history: not checked"),
             Report::Equivocation(notice) => {
