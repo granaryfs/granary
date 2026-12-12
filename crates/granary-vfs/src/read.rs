@@ -411,6 +411,35 @@ fn exact_spill_plan(
     }
 }
 
+fn copy_grain(
+    slice: GrainSlice,
+    grain: &[u8],
+    output: &mut [u8],
+    written: &mut usize,
+) -> Result<(), ReaderError> {
+    let declared_len =
+        usize::try_from(slice.unpacked_len).map_err(|_| ReaderError::Inconsistent)?;
+    if grain.len() != declared_len {
+        return Err(ReaderError::Inconsistent);
+    }
+    let start = usize::try_from(slice.skip).map_err(|_| ReaderError::Inconsistent)?;
+    let end = slice
+        .skip
+        .checked_add(slice.take)
+        .ok_or(ReaderError::Inconsistent)?;
+    let end = usize::try_from(end).map_err(|_| ReaderError::Inconsistent)?;
+    let bytes = grain.get(start..end).ok_or(ReaderError::Inconsistent)?;
+    let output_end = written
+        .checked_add(bytes.len())
+        .ok_or(ReaderError::Inconsistent)?;
+    let target = output
+        .get_mut(*written..output_end)
+        .ok_or(ReaderError::Inconsistent)?;
+    target.copy_from_slice(bytes);
+    *written = output_end;
+    Ok(())
+}
+
 impl Snapshot {
     /// Plans which grain ranges contribute to a byte-offset read.
     ///
@@ -474,31 +503,21 @@ impl Snapshot {
         let capacity = usize::try_from(want).map_err(|_| ReaderError::Inconsistent)?;
         let mut output = vec![0_u8; capacity];
         let mut written = 0_usize;
-        for slice in plan {
-            let grain = fetch
-                .grain(&slice.id, slice.unpacked_len)
-                .map_err(|_| ReaderError::GrainUnavailable)?;
-            let declared_len =
-                usize::try_from(slice.unpacked_len).map_err(|_| ReaderError::Inconsistent)?;
-            if grain.len() != declared_len {
-                return Err(ReaderError::Inconsistent);
+        let mut remaining = plan.into_iter().peekable();
+        while let Some(slice) = remaining.next() {
+            if let Some(&next) = remaining.peek()
+                && let Some(pair) = fetch.grain_pair(slice, next)
+            {
+                let [first, second] = pair.map_err(|_| ReaderError::GrainUnavailable)?;
+                copy_grain(slice, &first, &mut output, &mut written)?;
+                copy_grain(next, &second, &mut output, &mut written)?;
+                remaining.next();
+            } else {
+                let grain = fetch
+                    .grain(&slice.id, slice.unpacked_len)
+                    .map_err(|_| ReaderError::GrainUnavailable)?;
+                copy_grain(slice, &grain, &mut output, &mut written)?;
             }
-            let start = usize::try_from(slice.skip).map_err(|_| ReaderError::Inconsistent)?;
-            let end_u32 = slice
-                .skip
-                .checked_add(slice.take)
-                .ok_or(ReaderError::Inconsistent)?;
-            let end = usize::try_from(end_u32).map_err(|_| ReaderError::Inconsistent)?;
-            let bytes = grain.get(start..end).ok_or(ReaderError::Inconsistent)?;
-            let output_end = written
-                .checked_add(bytes.len())
-                .ok_or(ReaderError::Inconsistent)?;
-            let target = output
-                .get_mut(written..output_end)
-                .ok_or(ReaderError::Inconsistent)?;
-            target.copy_from_slice(bytes);
-            written = output_end;
-            drop(grain);
         }
         if written != capacity {
             return Err(ReaderError::Inconsistent);

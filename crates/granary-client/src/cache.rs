@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2688
+// @file-disposition-lines: 2698
 // @file-disposition: SPLIT — DISCHARGED. All five children landed (paths, write,
 // marker, anchor, index_load); cache.rs is under the 3,000-line trigger and
 // owes no directive. Kept to say the split is finished rather than pending.
@@ -2668,6 +2668,16 @@ impl Cache {
     #[must_use]
     pub fn is_read_only_degraded(&self) -> bool {
         matches!(self.mode, Mode::ReadOnlyDegraded)
+    }
+
+    /// Only skip the guarded cache read when the object name is absent.
+    pub(crate) fn definitely_missing(&self, id: &GrainId) -> bool {
+        let path = object_path(&self.root, id);
+        matches!(self.mode, Mode::Writer(_))
+            && path.parent().is_some_and(|fanout| {
+                refuse_foreign_object_fanout(fanout, "cache pairing: stat object fanout").is_ok()
+            })
+            && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
     }
 
     /// The cache's root directory — DIAGNOSTIC-only. [`Self::close`]

@@ -53,4 +53,16 @@ pub trait GrainFetch: Send {
     /// variant to `EIO` — a mount has no way to tell a caller "the
     /// network is down" except by failing the read.
     fn grain(&mut self, id: &GrainId, unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable>;
+
+    /// Optionally fetch two successive entries from the same byte-read plan.
+    /// A successful pair contains two complete, verified grains in argument
+    /// order, each with its declared unpacked length. Returning `None` leaves
+    /// the entries to the ordinary single-grain path.
+    fn grain_pair(
+        &mut self,
+        _first: crate::GrainSlice,
+        _second: crate::GrainSlice,
+    ) -> Option<Result<[Vec<u8>; 2], GrainUnavailable>> {
+        None
+    }
 }
