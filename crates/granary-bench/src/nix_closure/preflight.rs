@@ -605,6 +605,39 @@ impl ProcessHost {
     }
 }
 
+/// Copy `from` to `to` until `from` ends, then close `to`, returning the
+/// byte count.
+///
+/// This is a plain read and write loop on purpose. `io::copy` between two
+/// pipes uses `splice` on Linux, and `splice` refuses with `EPIPE` once
+/// `nix-store --restore` has read the end of the NAR and exited while
+/// `nix-store --dump` still holds its stdout open, although every byte
+/// arrived. Here a write only happens for bytes the dump actually produced,
+/// so a broken pipe means the restore closed its input while the dump still
+/// had bytes to give it. The caller's NAR length and hash checks decide
+/// whether what was restored is complete.
+fn copy_counted(mut from: impl io::Read, mut to: impl io::Write) -> io::Result<u64> {
+    let mut buffer = vec![0; 64 << 10];
+    let mut total: u64 = 0;
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let bytes = buffer
+            .get(..read)
+            .ok_or_else(|| io::Error::other("invalid read length"))?;
+        to.write_all(bytes)?;
+        total = total
+            .checked_add(u64::try_from(read).map_err(io::Error::other)?)
+            .ok_or_else(|| io::Error::other("NAR length overflows u64"))?;
+    }
+    drop(to);
+    Ok(total)
+}
+
 impl NixHost for ProcessHost {
     fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
         let out = Command::new(self.exe(program))
@@ -640,7 +673,7 @@ impl NixHost for ProcessHost {
             }
         };
         let copied = match (dump.stdout.take(), restore.stdin.take()) {
-            (Some(mut from), Some(mut to)) => io::copy(&mut from, &mut to),
+            (Some(from), Some(to)) => copy_counted(from, to),
             _ => Err(io::Error::other("pipe not available")),
         };
         if copied.is_err() {
@@ -649,7 +682,12 @@ impl NixHost for ProcessHost {
         }
         let dumped = dump.wait();
         let restored = restore.wait();
-        let total = copied?;
+        let total = copied.map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("copy to nix-store --restore: {e} (dump {dumped:?}, restore {restored:?})"),
+            )
+        })?;
         let dumped = dumped?;
         let restored = restored?;
         if !dumped.success() {

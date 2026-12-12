@@ -682,6 +682,47 @@ esac
 }
 
 #[test]
+fn process_host_restages_when_the_restore_exits_before_the_dump_closes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // `nix-store --restore` exits as soon as it has read the whole NAR,
+    // while `--dump` may still hold its stdout open. On Linux, `io::copy`
+    // between the two pipes used `splice`, which then failed with EPIPE.
+    let dir = scratch("restore-first");
+    let fake = dir.join("nix-store");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$1" in
+  --dump)
+    head -c 1048576 /dev/zero
+    sleep 1
+    ;;
+  --restore)
+    head -c 1048576 > "$2"
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .expect("write");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    let mut host = ProcessHost::new(PathBuf::from("/nonexistent/nix"), fake);
+    let copied = host
+        .restage(&n(HELLO), &dir.join("stage/object"))
+        .expect("every byte reached the restore");
+    assert_eq!(copied, 1_048_576);
+    assert_eq!(
+        fs::metadata(dir.join("stage/object"))
+            .expect("restored")
+            .len(),
+        1_048_576
+    );
+    fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
 fn process_host_reports_a_missing_executable_as_a_command_failure() {
     let dir = scratch("noexe");
     let mut host = ProcessHost::new(
