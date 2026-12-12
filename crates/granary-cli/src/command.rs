@@ -12,6 +12,7 @@ use crate::{
     terminal::{self, Color},
 };
 
+mod addon;
 mod completion;
 mod explore;
 pub(crate) mod profile;
@@ -114,7 +115,7 @@ pub(super) fn cat_trust_flag(name: &str) -> bool {
     matches!(cat_option_kind(name), Some(TrustWord))
 }
 
-pub(super) const REFUSES_LOGGING: &[&str] = &["overlay", "profile"];
+pub(super) const REFUSES_LOGGING: &[&str] = &["addon", "overlay", "profile"];
 
 const COMMANDS: &[Command] = &[
     Command::new(
@@ -202,6 +203,16 @@ const COMMANDS: &[Command] = &[
              \n\
              Run 'gran overlay discard --help' or 'gran overlay reconcile --help'.",
             "Inspect, discard, or reconcile local overlays",
+            &[],
+            &[],
+        )
+    },
+    Command {
+        children: Some(ADDON_COMMANDS),
+        ..Command::new(
+            "addon",
+            "gran addon <name> [arguments]\n\n  artifact  Manage artifact distribution releases (optional install)",
+            "Run a separately installed Granary add-on",
             &[],
             &[],
         )
@@ -315,6 +326,18 @@ const COMMANDS: &[Command] = &[
 pub(super) const STORE_HELP: &str = "\
 Profiles on Linux and macOS are stored in $XDG_CONFIG_HOME/granary/profiles, or $HOME/.config/granary/profiles if XDG_CONFIG_HOME is unset, empty or relative.\n\
 Set GRANARY_PROFILE_DIR to an absolute directory to override the store location.";
+
+const ADDON_COMMANDS: &[Command] = &[Command::new(
+    "artifact",
+    "gran addon artifact <command> [arguments]\n\nInstall granary-artifact-admin beside gran. Run 'gran addon artifact help' for installed commands.",
+    "Manage the optional artifact distribution catalog",
+    &[],
+    &[],
+)];
+
+pub(super) fn invoke_addon(operands: &[OsString]) -> ExitCode {
+    addon::invoke(operands)
+}
 
 const PROFILE_COMMANDS: &[Command] = &[Command {
     help_footer: Some(STORE_HELP),

@@ -895,7 +895,10 @@ EXPECTED_LICENSED_SITES=232
 # browsed fixture directory: 60 + 1 = 61.
 # Each production site states its custody rule; test licences cover only their
 # owned fixtures.
-EXPECTED_CLI_LICENSED_SITES=61
+# command/addon.rs resolves the running executable once, after set-ID
+# admission, to locate a fixed sibling in its trusted installation directory.
+# The resolver takes no path from command operands or the environment: 61 + 1.
+EXPECTED_CLI_LICENSED_SITES=62
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

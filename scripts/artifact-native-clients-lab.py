@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+"""Qualify stock Nix and APT over packaged artifact gateway TLS routes."""
+
+import argparse
+import base64
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+lab = runpy.run_path(str(Path(__file__).with_name("artifact-gateway-lab.py")))
+run, require, identity, own, process, wait_for, json_file, file_hash, sha = (
+    lab[name] for name in ("run", "require", "identity", "own", "process", "wait_for",
+                          "json_file", "file_hash", "sha")
+)
+EDGE, OPERATOR = lab["EDGE"], lab["OPERATOR"]
+PACKAGE = "granary-adapter-fixture"
+DEB = f"pool/{PACKAGE}.deb"
+
+
+def command(args, *, env=None, cwd=None, ok=True):
+    result = subprocess.run(args, env=env, cwd=cwd, capture_output=True, timeout=120)
+    if ok:
+        require(result.returncode == 0, f"{args[0]} failed: {result.stderr.decode(errors='replace')}")
+    else:
+        require(result.returncode != 0 and b"403" in result.stderr,
+                f"{args[0]} expected HTTP denial: {result.stderr.decode(errors='replace')}")
+    return result.stdout
+
+
+def nix_copy(args, url, work, store_path, trusted, env, cert=None, token=None, *, ok=True):
+    work.mkdir(mode=0o700)
+    root = work / "root"
+    root.mkdir()
+    netrc = work / "netrc"
+    netrc.write_text(f"machine localhost login granary password {token}\n" if token else "")
+    netrc.chmod(0o600)
+    settings = ("experimental-features = nix-command\nbuild-users-group =\n"
+                "substituters =\nrequire-sigs = true\n"
+                f"trusted-public-keys = {trusted}\nnetrc-file = {netrc}\n")
+    if cert:
+        settings += f"ssl-cert-file = {cert}\n"
+    config = env | {"NIX_CONFIG": settings, "XDG_CACHE_HOME": str(work / "cache")}
+    store = f"local?root={root}"
+    command([args.nix, "copy", "--from", url, "--to", store, store_path], env=config, ok=ok)
+    if not ok:
+        result = subprocess.run([args.nix, "path-info", "--store", store, store_path],
+                                env=config, capture_output=True, timeout=30)
+        require(result.returncode != 0, "refused Nix output registered in the destination")
+        return None
+    command([args.nix, "store", "verify", "--store", store, "--recursive", "--sigs-needed", "1",
+             store_path], env=config)
+    rows = json.loads(command([args.nix, "path-info", "--json", "--recursive",
+                               "--store", store, store_path], env=config))
+    items = rows.items() if isinstance(rows, dict) else ((row["path"], row) for row in rows)
+    closure = {
+        path: {"narHash": info["narHash"], "narSize": info["narSize"],
+               "references": sorted(info["references"]), "signatures": sorted(info["signatures"])}
+        for path, info in items
+    }
+    require(store_path in closure and all(info["signatures"] for info in closure.values()),
+            "Nix closure lacks a signed path")
+    return {"paths": len(closure), "closure_sha256": sha(json.dumps(closure, sort_keys=True).encode())}
+
+
+def apt_repository(private, arch, sequence, keyhome):
+    tree = private / f"deb-{sequence}"
+    control = tree / "DEBIAN/control"
+    control.parent.mkdir(parents=True)
+    version = f"{sequence}.0"
+    control.write_text(
+        f"Package: {PACKAGE}\nVersion: {version}\nArchitecture: {arch}\n"
+        "Maintainer: Fixture <fixture@example.invalid>\nDescription: Disposable test package\n"
+    )
+    asset = tree / "usr/share/granary-fixture/release"
+    asset.parent.mkdir(parents=True)
+    asset.write_text(f"release {sequence}\n")
+    repo = private / f"apt-{sequence}"
+    package = repo / DEB
+    package.parent.mkdir(parents=True)
+    run("dpkg-deb", "--build", "--root-owner-group", tree, package)
+    dist = repo / "dists/stable"
+    relative = f"main/binary-{arch}/Packages"
+    index = dist / relative
+    index.parent.mkdir(parents=True)
+    package_hash = file_hash(package)
+    index.write_text(control.read_text() + f"Filename: {DEB}\nSize: {package.stat().st_size}\n"
+                     f"SHA256: {package_hash}\n\n")
+    index_hash = file_hash(index)
+    by_hash = index.parent / "by-hash/SHA256" / index_hash
+    by_hash.parent.mkdir(parents=True)
+    by_hash.write_bytes(index.read_bytes())
+    now = datetime.now(timezone.utc)
+    release = dist / "Release"
+    release.write_text(
+        "Origin: Granary fixture\nLabel: Granary fixture\nSuite: stable\nCodename: stable\n"
+        f"Architectures: {arch}\nComponents: main\nAcquire-By-Hash: yes\n"
+        f"Date: {format_datetime(now, usegmt=True)}\n"
+        f"Valid-Until: {format_datetime(now + timedelta(days=1), usegmt=True)}\n"
+        f"SHA256:\n {index_hash} {index.stat().st_size} {relative}\n"
+    )
+    run("gpg", "--homedir", keyhome, "--batch", "--output", dist / "InRelease",
+        "--clearsign", release)
+    evidence = sha(json.dumps({
+        "dists/stable/InRelease": file_hash(dist / "InRelease"),
+        f"dists/stable/{relative}": index_hash,
+        DEB: package_hash,
+    }, sort_keys=True).encode())
+    return repo, version, package_hash, evidence
+
+
+def apt_options(work, url, token, key, cert, arch):
+    work.mkdir(mode=0o700)
+    source, login = work / "fixture.sources", work / "auth.conf"
+    source.write_text(f"Types: deb\nURIs: {url}\nSuites: stable\nComponents: main\n"
+                      f"Architectures: {arch}\nSigned-By: {key}\n")
+    login.write_text(f"machine {url}/ login granary password {token}\n" if token else "")
+    login.chmod(0o600)
+    lists = work / "lists"
+    lists.mkdir()
+    settings = {
+        "Dir::Etc::sourcelist": source, "Dir::Etc::sourceparts": "-",
+        "Dir::Etc::netrc": login, "Dir::Etc::netrcparts": "-",
+        "Dir::State::lists": lists, "Dir::Cache": work / "cache",
+        "APT::Architecture": arch, "APT::Sandbox::User": "root",
+        "Acquire::Languages": "none", "Acquire::Retries": "0", "Acquire::https::CaInfo": cert,
+        "Acquire::AllowInsecureRepositories": "false",
+        "Acquire::AllowDowngradeToInsecureRepositories": "false",
+        "APT::Get::AllowUnauthenticated": "false",
+    }
+    return ["apt-get", *(value for name, item in settings.items() for value in ("-o", f"{name}={item}"))]
+
+
+def apt_download(options, work, version, expected):
+    command([*options, "download", f"{PACKAGE}={version}"], cwd=work)
+    downloaded, = work.glob("*.deb")
+    actual = file_hash(downloaded)
+    require(actual == expected, "APT retrieved different package bytes")
+    return {"deb_sha256": actual}
+
+
+def publish_view(args, work, private, stack, conn, stage, sequence, name, scope, evidence):
+    seed = private / "publisher"
+    output = run(args.gran, "publish", private / "writer", stage, "artifact-releases",
+                 "--publish-mode", "legacy-server", "--key-seed", seed, "--json", *conn)
+    report, = [json.loads(line) for line in output.splitlines() if line.startswith(b'{"schema_version"')]
+    require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
+            "native fixture did not land")
+    (args.results / f"publish-{sequence}.json").write_text(json.dumps(report, indent=2) + "\n")
+    publisher = "ed25519:" + seed.with_suffix(".pub").read_bytes().hex()
+    view = work / f"view-{name}"
+    view.mkdir(mode=0o000)
+    root = stack.enter_context(lab["mount"](args, view, sequence, publisher, private / name, conn))
+    require(root == report["completion"]["id"], "verified read and publish roots differ")
+    for directory, directories, files in os.walk(view, onerror=lab["raise_walk_error"]):
+        require(all(stat.S_ISDIR((Path(directory) / item).lstat().st_mode) for item in directories)
+                and all(stat.S_ISREG((Path(directory) / item).lstat().st_mode) for item in files),
+                "native pinned snapshot contains a link or special file")
+    receipt = {
+        "version": 1, "required": [], "id": name, "scope": scope, "adapter": scope,
+        "adapter_version": "1", "origin": "loopback", "volume": "artifact-releases",
+        "sequence": sequence, "publisher": publisher, "root": root, "evidence": evidence,
+        "expires_at": int(time.time()) + 3600,
+    }
+    if name.endswith("-b"):
+        receipt.update(required=["audience"], audience="workers")
+    return view, receipt
+
+
+def exercise(args, work, private, bundles, cert, key, views, receipts, native):
+    older, newer = bundles
+    catalog, read_only = work / "catalog", work / "catalog-ro"
+    catalog.mkdir()
+    own(catalog, OPERATOR, 0o750)
+    for name in ("receipts", "selectors"):
+        path = catalog / name
+        path.mkdir()
+        own(path, OPERATOR, 0o2750)
+    read_only.mkdir()
+    run("mount", "--bind", catalog, read_only)
+    try:
+        run("mount", "-o", "remount,bind,ro", read_only)
+        return serve(args, work, private, older, newer, cert, key, views, receipts,
+                     native, catalog, read_only)
+    finally:
+        run("umount", read_only)
+
+
+def serve(args, work, private, older, newer, cert, key, views, receipts, native, catalog, read_only):
+    state = work / "edge"
+    state.mkdir()
+    own(state, EDGE, 0o700)
+    sock, policy, trace = (state / name for name in ("auth.sock", "policy.json", "file-access.trace"))
+    port, plaintext_port = lab["local_port"](), lab["local_port"]()
+    root = f"https://localhost:{port}/releases"
+    own(key, EDGE, 0o400)
+    cert.chmod(0o444)
+    caddy = work / "caddy"
+    caddy.write_bytes(args.caddy.read_bytes())
+    caddy.chmod(0o755)
+    config = work / "Caddyfile"
+    routes = "\n".join(f"import artifact_release {name} {receipt['root']} {views[name]} {sock}"
+                       for name, receipt in receipts.items())
+    config.write_text(f"""{{
+    admin off
+    auto_https disable_redirects
+    servers {{
+        protocols h1 h2
+    }}
+}}
+import {newer / 'share/Caddyfile.release'}
+https://localhost:{port} {{
+    bind 127.0.0.1
+    tls {cert} {key} {{
+        protocols tls1.3
+    }}
+    log
+    {routes}
+    handle {{
+        respond 404
+    }}
+}}
+http://localhost:{plaintext_port} {{
+    bind 127.0.0.1
+    {routes}
+}}
+""")
+    edge_env = {"PATH": os.environ["PATH"], "HOME": str(state), "XDG_DATA_HOME": str(state),
+                "XDG_CONFIG_HOME": str(state)}
+    tokens = {scope: secrets.token_hex(32) for scope in ("nix", "apt")}
+
+    def admin(bundle, *commands, data=None):
+        return run(*identity(OPERATOR), bundle / "bin/granary-artifact-admin", *commands, data=data)
+
+    grants = {
+        scope: {"digest": admin(newer, "credential-digest", data=token.encode()).decode().strip(),
+                "scopes": [scope], "audiences": ["workers"]}
+        for scope, token in tokens.items()
+    }
+    json_file(policy, list(grants.values()), EDGE, 0o600)
+    inputs = work / "receipts"
+    inputs.mkdir()
+
+    def register(bundle, name):
+        source = inputs / f"{name}.json"
+        json_file(source, receipts[name], OPERATOR, 0o640)
+        admin(bundle, "register", catalog, source)
+
+    def select(bundle, scope, revision, release):
+        output = admin(bundle, "select", catalog, scope, scope, "stable", str(revision), release)
+        require(json.loads(output) == {"revision": revision + 1, "id": release}, "selector mismatch")
+
+    @contextmanager
+    def gateway(bundle, stage):
+        if sock.is_socket():
+            sock.unlink()
+        log = args.results / f"gateway-{stage}.log"
+        with process([*identity(EDGE), bundle / "bin/granary-artifact-gateway",
+                      read_only, policy, sock], log, edge_env) as child:
+            wait_for(child, lambda: sock.is_socket() and stat.S_IMODE(sock.stat().st_mode) == 0o600, log)
+            yield child
+
+    def file_operations():
+        lines = trace.read_text(errors="replace").splitlines()
+        return {name: sum(f"{path}/" in line for line in lines) for name, path in views.items()}
+
+    checks = []
+    clients = private / "clients"
+    clients.mkdir()
+    environment = {"PATH": os.environ["PATH"], "HOME": str(private), "LC_ALL": "C"}
+
+    def native_request(name, case, *, token, ok=True, prepared=None):
+        workdir = clients / case
+        url = f"{root}/{name}"
+        before = file_operations()
+        if name.startswith("nix-"):
+            result = nix_copy(args, url, workdir, native[name]["store_path"], native["nix-key"],
+                              environment, cert, token, ok=ok)
+            if ok:
+                require(result == native[name]["baseline"], "Nix closure differs from direct signed cache")
+        else:
+            options, where = prepared or (
+                apt_options(workdir, url, token, native["apt-key"], cert, native["arch"]), workdir,
+            )
+            if prepared:
+                command([*options, "download", f"{PACKAGE}={native[name]['version']}"], cwd=where, ok=ok)
+                require(not list(where.glob("*.deb")), "refused APT archive was written")
+                result = None
+            else:
+                command([*options, "update"], cwd=where, ok=ok)
+                result = apt_download(options, where, native[name]["version"], native[name]["sha256"]) if ok else None
+        after = file_operations()
+        delta = {release: after[release] - before[release] for release in views}
+        if ok:
+            require(delta[name] > 0 and all(value == 0 for release, value in delta.items()
+                                           if release != name), "native request touched the wrong view")
+        else:
+            require(not any(delta.values()), "denied native request touched a pinned view")
+        checks.append({"case": case, "release": name, "outcome": "verified" if ok else "refused",
+                       "view_path_operations": delta, "result": result})
+
+    def edge_control(case, url, auth, status):
+        before = file_operations()
+        actual = run("curl", "--silent", "--show-error", "--max-time", "8", "--noproxy", "*",
+                     "--cacert", cert, "--output", "/dev/null", "--write-out", "%{http_code}",
+                     "--config", "-", url,
+                     data=f'header = "Authorization: {auth}"\n'.encode())
+        require(actual.decode() == str(status), f"unexpected status for {case}")
+        after = file_operations()
+        delta = {name: after[name] - before[name] for name in views}
+        if status == 403:
+            require(not any(delta.values()), "plaintext Basic request touched a pinned view")
+        else:
+            require(delta["nix-a"] > 0, "bearer control did not reach the pinned view")
+        checks.append({"case": case, "client": "curl", "status": status,
+                       "view_path_operations": delta})
+
+    edge_log = args.results / "caddy.log"
+    with process([*identity(EDGE), "strace", "-f", "-s", "256", "-e", "trace=%file",
+                  "-o", trace, caddy, "run", "--config", config, "--adapter", "caddyfile"],
+                 edge_log, edge_env) as edge:
+        wait_for(edge, lambda: "serving initial configuration" in edge_log.read_text(), edge_log)
+        for scope in tokens:
+            register(older, f"{scope}-a")
+            select(older, scope, 0, f"{scope}-a")
+        with gateway(older, "pre-upgrade"):
+            for scope, token in tokens.items():
+                native_request(f"{scope}-a", f"{scope}-on-bearer-only-build", token=token, ok=False)
+
+        with gateway(newer, "first") as live:
+            edge_control("bearer-remains-available", f"{root}/nix-a/nix-cache-info",
+                         f"Bearer {tokens['nix']}", 200)
+            login = base64.b64encode(f"granary:{tokens['nix']}".encode()).decode()
+            edge_control("basic-requires-tls-edge",
+                         f"http://localhost:{plaintext_port}/releases/nix-a/nix-cache-info",
+                         f"Basic {login}", 403)
+            for scope, token in tokens.items():
+                native_request(f"{scope}-a", f"{scope}-retained-a-after-upgrade", token=token)
+                register(newer, f"{scope}-b")
+                select(newer, scope, 1, f"{scope}-b")
+                native_request(f"{scope}-b", f"{scope}-b-after-promotion", token=token)
+            native_request("nix-b", "nix-without-credential", token=None, ok=False)
+            native_request("apt-b", "apt-without-credential", token=None, ok=False)
+            native_request("nix-b", "nix-using-apt-grant", token=tokens["apt"], ok=False)
+            native_request("apt-b", "apt-using-nix-grant", token=tokens["nix"], ok=False)
+            pending = clients / "apt-between-steps"
+            options = apt_options(pending, f"{root}/apt-b", tokens["apt"],
+                                  native["apt-key"], cert, native["arch"])
+            command([*options, "update"], cwd=pending)
+            json_file(policy, [grants["nix"]], EDGE, 0o600)
+            native_request("apt-b", "apt-revoked-before-deb", token=tokens["apt"], ok=False,
+                           prepared=(options, pending))
+            native_request("nix-b", "nix-after-apt-revocation", token=tokens["nix"])
+            json_file(policy, [grants["apt"]], EDGE, 0o600)
+            native_request("nix-b", "nix-revoked-after-warm-download", token=tokens["nix"], ok=False)
+            json_file(policy, list(grants.values()), EDGE, 0o600)
+            live.send_signal(signal.SIGKILL)
+            live.wait(timeout=5)
+        with gateway(older, "downgraded"):
+            for scope, token in tokens.items():
+                native_request(f"{scope}-b", f"{scope}-downgrade-after-warm-download",
+                               token=token, ok=False)
+        with gateway(newer, "restart"):
+            for scope, token in tokens.items():
+                native_request(f"{scope}-b", f"{scope}-b-after-restart", token=token)
+                select(newer, scope, 2, f"{scope}-a")
+                native_request(f"{scope}-a", f"{scope}-a-after-rollback", token=token)
+                native_request(f"{scope}-b", f"{scope}-b-pinned-after-rollback", token=token)
+    (args.results / "caddy-files.trace").write_bytes(trace.read_bytes())
+    return checks
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("old-bundle", "new-bundle", "gran", "granary-server", "minio", "caddy", "nix",
+                 "nix-cache-a", "nix-cache-b", "nix-key", "results"):
+        parser.add_argument(f"--{name}", required=True, type=lambda path: Path(path).resolve())
+    for name in ("store-path-a", "store-path-b"):
+        parser.add_argument(f"--{name}", required=True)
+    args = parser.parse_args()
+    require(sys.platform == "linux" and os.getuid() == 0, "run in an isolated Linux FUSE namespace")
+    args.results.mkdir()
+    with tempfile.TemporaryDirectory(dir="/run", prefix="gna-") as tmp:
+        work = Path(tmp)
+        work.chmod(0o755)
+        private = work / "private"
+        private.mkdir(mode=0o700)
+        env = {"PATH": os.environ["PATH"], "HOME": str(private), "LC_ALL": "C"}
+        bundles = []
+        for version, archive in (("0.2.0", args.old_bundle), ("0.3.0", args.new_bundle)):
+            bundle = work / version
+            bundle.mkdir()
+            run("tar", "-xzf", archive, "-C", bundle)
+            for tool in ("admin", "gateway"):
+                name = f"granary-artifact-{tool}"
+                require(run(bundle / "bin" / name, "--version").decode().strip()
+                        == f"{name} {version}", "bundle version mismatch")
+            bundles.append(bundle)
+        keyhome = private / "gpg"
+        keyhome.mkdir(mode=0o700)
+        run("gpg", "--homedir", keyhome, "--batch", "--pinentry-mode", "loopback",
+            "--passphrase", "", "--quick-generate-key", "Fixture <fixture@example.invalid>",
+            "ed25519", "sign", "1d")
+        public = private / "apt.gpg"
+        public.write_bytes(run("gpg", "--homedir", keyhome, "--batch", "--export"))
+        arch = run("dpkg", "--print-architecture").decode().strip()
+        cert, key, pin = lab["tls_keys"](work)
+        native = {"arch": arch, "apt-key": public, "nix-key": args.nix_key.read_text().strip()}
+        stages = {}
+        for label, cache, path, seq in (("a", args.nix_cache_a, args.store_path_a, 1),
+                                        ("b", args.nix_cache_b, args.store_path_b, 2)):
+            baseline = nix_copy(args, cache.as_uri(), private / f"direct-{label}", path,
+                                native["nix-key"], env)
+            nix_release, apt_release = f"nix-{label}", f"apt-{label}"
+            native[nix_release] = {"store_path": path, "baseline": baseline}
+            stages[nix_release] = (cache, "nix", baseline["closure_sha256"])
+            repo, version, package_hash, evidence = apt_repository(private, arch, seq, keyhome)
+            check = private / f"verify-apt-{label}"
+            options = apt_options(check, repo.as_uri(), None, public, cert, arch)
+            command([*options, "update"], cwd=check)
+            apt_download(options, check, version, package_hash)
+            stages[apt_release] = (repo, "apt", evidence)
+            native[apt_release] = {"version": version, "sha256": package_hash}
+        with lab["origin"](args, work, private, cert, key, pin) as conn, ExitStack() as lifetimes:
+            views, receipts = {}, {}
+            for seq, (name, (stage, scope, evidence)) in enumerate(stages.items(), 1):
+                proof = run(bundles[1] / "bin/granary-artifact-admin", "credential-digest",
+                            data=evidence.encode()).decode().strip()
+                views[name], receipts[name] = publish_view(
+                    args, work, private, lifetimes, conn, stage, seq, name, scope, f"blake3:{proof}",
+                )
+            results = exercise(args, work, private, bundles, cert, key, views, receipts, native)
+        report = {
+            "cases": results, "roots": {name: receipt["root"] for name, receipt in receipts.items()},
+            "nix_version": run(args.nix, "--version").decode().strip(),
+            "apt_version": run("apt-get", "--version").decode().splitlines()[0],
+            "linux": os.uname().release,
+            "input_sha256": {item.name: file_hash(item) for item in
+                             (args.gran, args.granary_server, args.minio, args.caddy,
+                              args.old_bundle, args.new_bundle)},
+        }
+        (args.results / "native-clients.json").write_text(json.dumps(report, indent=2) + "\n")
+        total = sum(case.get("client") != "curl" for case in results)
+        print(f"Verified {total} stock package-client cases and {len(results) - total} edge controls")
+
+
+if __name__ == "__main__":
+    main()

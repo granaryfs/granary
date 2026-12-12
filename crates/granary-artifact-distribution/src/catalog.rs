@@ -1,0 +1,127 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Receipt, identifier};
+
+/// Upper bound on the size of a receipt, selector or authorization policy.
+pub const DATA_LIMIT: u64 = 64 * 1024;
+
+/// An atomic operator selection snapshot. Revision zero denotes absence.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Selector {
+    pub revision: u64,
+    pub id: String,
+}
+
+/// Read-only view of a trusted, locally administered catalog.
+#[derive(Debug)]
+pub struct Catalog {
+    root: PathBuf,
+}
+
+impl Catalog {
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Check that the serving identity can list and traverse the receipts directory.
+    ///
+    /// # Errors
+    /// Returns an error when the receipts directory cannot be read or traversed.
+    pub fn check_readable(&self) -> io::Result<()> {
+        let receipts = self.root.join("receipts");
+        std::fs::read_dir(&receipts)?.next().transpose()?;
+        std::fs::metadata(receipts.join("."))?;
+        Ok(())
+    }
+
+    /// Load an unexpired receipt from its immutable catalog name.
+    ///
+    /// # Errors
+    /// Returns an error if the file is missing or its contents are invalid.
+    pub fn receipt(&self, id: &str, now: u64) -> io::Result<Receipt> {
+        let receipt = Receipt::parse(&read_bounded(&self.receipt_path(id)?)?, now)?;
+        if receipt.id != id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "receipt ID mismatch",
+            ));
+        }
+        Ok(receipt)
+    }
+
+    /// # Errors
+    /// Returns an error if the receipt ID is not canonical.
+    pub fn receipt_path(&self, id: &str) -> io::Result<PathBuf> {
+        if !identifier(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid receipt ID",
+            ));
+        }
+        Ok(self.root.join("receipts").join(format!("{id}.json")))
+    }
+
+    /// # Errors
+    /// Returns an error if the scope or selector name is not canonical.
+    pub fn selector_path(&self, scope: &str, adapter: &str, name: &str) -> io::Result<PathBuf> {
+        if ![scope, adapter, name].into_iter().all(identifier) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid selector name",
+            ));
+        }
+        Ok(self
+            .root
+            .join("selectors")
+            .join(format!("{scope}.{adapter}.{name}.json")))
+    }
+
+    /// Load the current selector, if present.
+    ///
+    /// # Errors
+    /// Returns an error for malformed selectors or failed file access.
+    pub fn selector(&self, scope: &str, adapter: &str, name: &str) -> io::Result<Option<Selector>> {
+        match read_bounded(&self.selector_path(scope, adapter, name)?) {
+            Ok(bytes) => {
+                let selector: Selector = serde_json::from_slice(&bytes)?;
+                if selector.revision == 0 || !identifier(&selector.id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid selector",
+                    ));
+                }
+                Ok(Some(selector))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Read one bounded file from a trusted local directory.
+///
+/// # Errors
+/// Returns an error on an I/O failure or if the file exceeds the limit.
+pub fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
+    read_bounded_file(File::open(path)?)
+}
+
+pub(crate) fn read_bounded_file(file: File) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(DATA_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > DATA_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "catalog file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
