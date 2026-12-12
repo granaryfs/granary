@@ -10,7 +10,8 @@
 //! `granary-server`, `granary-cli`) and its own `tests/` directory
 //! (`crates/granary-client/tests/`), so the module's own tests move
 //! out of the parent file while it keeps its path and declares
-//! `#[cfg(test)] mod tests;` — the sibling-directory form.
+//! `#[cfg(test)] pub(crate) mod tests;` so tests elsewhere in this crate
+//! can share fixtures.
 #![cfg(test)]
 #![expect(
     clippy::disallowed_methods,
@@ -78,7 +79,7 @@ fn fresh_cache(dir: &ScratchDir) -> Cache {
 /// naming this grain, always returned alongside the frame so every
 /// site building a `Want::BinRange` from it charges admission at
 /// the same figure this grain will actually decompress to.
-fn frame_for(codec: &mut GrainCodec, payload: &[u8]) -> (GrainId, Vec<u8>, u32) {
+pub(crate) fn frame_for(codec: &mut GrainCodec, payload: &[u8]) -> (GrainId, Vec<u8>, u32) {
     let id = GrainId::of(payload);
     let frame = codec
         .compress_grain(payload)

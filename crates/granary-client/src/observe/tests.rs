@@ -49,7 +49,7 @@ impl Capture {
 }
 
 /// Run `body` under a subscriber built by the production assembler.
-fn capture(format: LogFormat, filter: &str, body: impl FnOnce()) -> Vec<String> {
+pub(crate) fn capture(format: LogFormat, filter: &str, body: impl FnOnce()) -> Vec<String> {
     let out = Capture::default();
     let filter = EnvFilter::try_new(filter).unwrap_or_else(|e| panic!("{e}"));
     let dispatch = subscriber(format, filter, out.clone());

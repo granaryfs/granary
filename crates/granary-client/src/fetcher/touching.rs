@@ -7,8 +7,8 @@ use granary_core::binfmt::decode_frame_header;
 
 use super::{
     Cache, CacheObservation, DIGEST_LEN, Duration, FETCH_INFLIGHT_BYTES, FRAME_COMP_MAX, Fetcher,
-    GRAIN_UNPACKED_MAX, GrainCodec, GrainId, Instant, TokioSyncRuntime, Want, observe_response,
-    verify_bin_range_frame,
+    GRAIN_UNPACKED_MAX, GrainCodec, GrainId, InsertOutcome, Instant, TokioSyncRuntime, Want,
+    observe_response, verify_bin_range_frame,
 };
 use crate::http_store::{pair_cutoff, pair_timeout};
 use crate::sync::SyncRuntime as _;
@@ -112,7 +112,7 @@ impl Frame {
 }
 
 pub(crate) enum Probe {
-    Verified([Vec<u8>; 2]),
+    Verified([Vec<u8>; 2], [InsertOutcome; 2]),
     Shed,
     Recover,
 }
@@ -170,10 +170,13 @@ impl<R: BinStore> Fetcher<'_, R> {
         else {
             return Probe::Recover;
         };
-        for (frame, bytes) in pair.frames.into_iter().zip(&decoded) {
-            cache.insert(&frame.id, bytes);
-        }
-        Probe::Verified(decoded)
+        let [first, second] = pair.frames;
+        let [left, right] = &decoded;
+        let inserts = [
+            cache.insert_with_outcome(&first.id, left),
+            cache.insert_with_outcome(&second.id, right),
+        ];
+        Probe::Verified(decoded, inserts)
     }
 }
 
