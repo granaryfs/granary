@@ -194,9 +194,9 @@ scopeguard v1.2.0
 security-framework v3.7.0
 security-framework-sys v2.17.0
 semver v1.0.28
-serde v1.0.229
-serde_core v1.0.229
-serde_derive v1.0.229 (proc-macro)
+serde v1.0.230
+serde_core v1.0.230
+serde_derive v1.0.230 (proc-macro)
 serde_json v1.0.157
 serde_urlencoded v0.7.1
 sharded-slab v0.1.7
