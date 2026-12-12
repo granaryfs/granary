@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! Verified read-only content whose disk publication hit the space gate.
+
+use super::{GrainId, GrainUnavailable, check_fetched_grain};
+use std::collections::VecDeque;
+
+pub(super) const MAX_ENTRIES: usize = 8;
+pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct RetainedGrains {
+    // Oldest first. Linear lookup keeps one ordering and one copy of each key.
+    entries: VecDeque<(GrainId, Box<[u8]>)>,
+    pub(super) bytes: usize,
+    pub(super) peak_bytes: usize,
+    pub(super) peak_entries: usize,
+    pub(super) hits: u64,
+    pub(super) misses: u64,
+    pub(super) evictions: u64,
+    pub(super) oversized_bypasses: u64,
+}
+
+impl RetainedGrains {
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn get(
+        &mut self,
+        id: &GrainId,
+        unpacked_len: u32,
+    ) -> Result<Option<Vec<u8>>, GrainUnavailable> {
+        let Some((index, (_, bytes))) = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, (key, _))| key == id)
+        else {
+            self.misses += 1;
+            return Ok(None);
+        };
+        let delivery = check_fetched_grain(id, unpacked_len, bytes.to_vec())?;
+        if let Some(hit) = self.entries.remove(index) {
+            self.entries.push_back(hit);
+        }
+        self.hits += 1;
+        Ok(Some(delivery))
+    }
+
+    /// Called only on a verified miss under exclusive session access. The
+    /// fetcher's in-flight budget has already released the delivery buffer.
+    pub(super) fn retain(&mut self, id: GrainId, bytes: &[u8]) {
+        let len = bytes.len();
+        if len > MAX_BYTES {
+            self.oversized_bypasses += 1;
+            return;
+        }
+        while self.len() >= MAX_ENTRIES || self.bytes > MAX_BYTES - len {
+            let Some((_, victim)) = self.entries.pop_front() else {
+                return;
+            };
+            self.bytes -= victim.len();
+            self.evictions += 1;
+        }
+        if self.entries.try_reserve(1).is_err() {
+            return;
+        }
+
+        // Reserve the full charge before copying. Exact capacity also keeps
+        // into_boxed_slice from needing an infallible shrinking allocation.
+        self.bytes += len;
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(len).is_err() || copy.capacity() != len {
+            self.bytes -= len;
+            return;
+        }
+        copy.extend_from_slice(bytes);
+        self.entries.push_back((id, copy.into_boxed_slice()));
+        self.peak_entries = self.peak_entries.max(self.len());
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
+    }
+}

@@ -1,0 +1,494 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+#![cfg(test)]
+
+use super::*;
+use crate::cache::tests::{erring_free_space, fixed_free_space};
+use crate::cache::{FreeSpace, FreeSpaceInfo, object_path};
+use crate::fetcher::tests::frame_for;
+use crate::observe::tests::capture;
+use granary_core::manifest::{FileGrains, GrainRef};
+use granary_core::support::BundleCache;
+use granary_fuse::MountBackend;
+use granary_store::codec::GrainCodec;
+use std::sync::Mutex;
+
+const MIB: usize = 1024 * 1024;
+const QUOTA: u64 = 64 * 1024 * 1024;
+
+fn under_watermark() -> Box<dyn FreeSpace> {
+    fixed_free_space(FreeSpaceInfo {
+        capacity_bytes: 1_077_936_128,
+        free_bytes: 1_069_547_520,
+    })
+}
+
+fn above_watermark() -> Box<dyn FreeSpace> {
+    fixed_free_space(FreeSpaceInfo {
+        capacity_bytes: 1_077_936_128,
+        free_bytes: 1_077_936_128,
+    })
+}
+
+struct Reads {
+    session: MountSession<Authority>,
+    snapshot: Snapshot,
+    state: Arc<Mutex<AuthorityState>>,
+    pause: Arc<RangeReadPause>,
+    dir: ScratchDir,
+}
+
+impl Reads {
+    fn new() -> Self {
+        let tree = PublishedTree::publish("ram-reads");
+        Self::open(&tree, scratch_cache_dir(), under_watermark(), QUOTA)
+    }
+
+    fn open(tree: &PublishedTree, dir: ScratchDir, space: Box<dyn FreeSpace>, quota: u64) -> Self {
+        let state = Arc::new(Mutex::new(AuthorityState::default()));
+        let pause = RangeReadPause::unarmed();
+        let remote = Authority::new(tree, &state)
+            .with_publication()
+            .with_range_pause(pause.clone());
+        let setup = scratch_cache_dir();
+        let mut session = MountSession::open(
+            remote,
+            tree.volume.clone(),
+            None,
+            Some(tree.manifest_root),
+            false,
+            None,
+            &setup.0,
+            QUOTA,
+            &origin(),
+            MountOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let snapshot = session.snapshot(AttrPolicy { uid: 0, gid: 0 }).unwrap();
+        // Isolate the content cache and GET counts from preamble admission.
+        session.cache.take().unwrap().close().unwrap();
+        session.cache = Some(Cache::open_with_free_space(&dir.0, quota, &origin(), space).unwrap());
+        state.lock().unwrap().ranges.clear();
+        Self {
+            session,
+            snapshot,
+            state,
+            pause,
+            dir,
+        }
+    }
+
+    fn grain(&mut self, tag: u8, len: usize) -> GrainRef {
+        let (id, frame, unpacked_len) = frame_for(&mut GrainCodec::new().unwrap(), &vec![tag; len]);
+        let digest = *GrainId::of(&frame).digest();
+        let comp_len = u32::try_from(frame.len()).unwrap();
+        self.session
+            .runtime
+            .block_on(self.session.remote.put_bin(&digest, frame))
+            .unwrap();
+        let bin_ordinal = u32::try_from(self.session.pre.bins.len()).unwrap();
+        self.session.pre.bins.push(digest);
+        self.session.pre.entries.insert(
+            id,
+            ShardEntry {
+                id,
+                bin_ordinal,
+                offset: 0,
+                comp_len,
+            },
+        );
+        GrainRef { id, unpacked_len }
+    }
+
+    fn gets(&self, expected: usize) {
+        assert_eq!(self.state.lock().unwrap().ranges.len(), expected);
+        assert!(self.session.ram.len() <= 8);
+        assert!(self.session.ram.bytes <= 4_194_304);
+    }
+
+    fn read(&mut self, grain: GrainRef, tag: u8, gets: usize) {
+        let len = grain.unpacked_len;
+        let bytes = self
+            .snapshot
+            .read_at(
+                &mut self.session,
+                &FileGrains::Inline(vec![grain]),
+                u64::from(len),
+                0,
+                len,
+            )
+            .unwrap();
+        assert_eq!(bytes.as_slice(), vec![tag; len as usize].as_slice());
+        self.gets(gets);
+    }
+
+    fn refused(&self, grain: GrainRef) {
+        assert!(!object_path(&self.dir.0, &grain.id).try_exists().unwrap());
+        assert!(matches!(
+            self.session.bundle_cache().unwrap(),
+            BundleCache::Writer {
+                live_objects: 0,
+                total_bytes: 0,
+                ..
+            }
+        ));
+    }
+
+    fn report(&mut self, expected: &[(&str, u64)]) {
+        let lines = capture(crate::LogFormat::Json, "info", || {
+            self.session.shutdown().unwrap();
+            self.session.shutdown().unwrap();
+        });
+        assert_eq!((self.session.ram.len(), self.session.ram.bytes), (0, 0));
+        let reports: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("client.mount.teardown.read.path"))
+            .collect();
+        assert_eq!(reports.len(), 1, "{lines:?}");
+        for &(field, value) in expected {
+            assert_report_field(reports[0], field, value);
+        }
+    }
+}
+
+fn assert_report_field(report: &str, field: &str, value: u64) {
+    let number = format!("\"{field}\":{value}");
+    assert!(
+        report.contains(&format!("{number},")) || report.contains(&format!("{number}}}")),
+        "{number} missing in {report}"
+    );
+}
+
+#[test]
+fn entry_pressure_promotes_hits_and_retries_evicted_grains() {
+    let mut reads = Reads::new();
+    let grains: Vec<_> = (b'A'..=b'I').map(|tag| reads.grain(tag, MIB / 4)).collect();
+    let lines = capture(crate::LogFormat::Json, "debug", || {
+        for (index, tag) in (b'A'..=b'H').enumerate() {
+            reads.read(grains[index], tag, index + 1);
+            reads.refused(grains[index]);
+        }
+        for (index, tag) in (b'A'..=b'H').enumerate() {
+            reads.read(grains[index], tag, 8);
+        }
+        assert_eq!(reads.session.ram.hits, 8);
+        assert_eq!(reads.session.ram.bytes, 2_097_152);
+        reads.read(grains[0], b'A', 8);
+        reads.read(grains[8], b'I', 9);
+        reads.refused(grains[8]);
+        reads.read(grains[1], b'B', 10);
+        reads.refused(grains[1]);
+        assert_eq!(reads.session.ram.hits, 9);
+    });
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("client.cache.insert.refused.by.the.free.space.watermark"))
+            .count(),
+        10
+    );
+    reads.state.lock().unwrap().ranges_offline = true;
+    reads.read(grains[1], b'B', 10);
+    assert!(
+        reads
+            .session
+            .fetch_grain(&grains[2].id, grains[2].unpacked_len)
+            .is_err()
+    );
+    reads.gets(11);
+    reads.report(&[
+        ("ram_hits", 10),
+        ("ram_misses", 11),
+        ("ram_evictions", 2),
+        ("ram_entries", 8),
+        ("ram_bytes", 2_097_152),
+        ("ram_peak_entries", 8),
+        ("ram_peak_bytes", 2_097_152),
+        ("ram_max_entries", 8),
+        ("ram_max_bytes", 4_194_304),
+        ("cache_hits", 0),
+    ]);
+}
+
+#[test]
+fn byte_pressure_evicts_before_the_entry_limit() {
+    let mut reads = Reads::new();
+    let grains: Vec<_> = (b'A'..=b'E').map(|tag| reads.grain(tag, MIB)).collect();
+    for (index, tag) in (b'A'..=b'E').enumerate() {
+        reads.read(grains[index], tag, index + 1);
+        reads.refused(grains[index]);
+    }
+    reads.read(grains[1], b'B', 5);
+    reads.read(grains[0], b'A', 6);
+    reads.state.lock().unwrap().ranges_offline = true;
+    assert!(
+        reads
+            .session
+            .fetch_grain(&grains[2].id, grains[2].unpacked_len)
+            .is_err()
+    );
+    reads.gets(7);
+    reads.report(&[
+        ("ram_hits", 1),
+        ("ram_evictions", 2),
+        ("ram_peak_entries", 4),
+        ("ram_entries", 4),
+        ("ram_bytes", 4_194_304),
+        ("ram_peak_bytes", 4_194_304),
+    ]);
+}
+
+#[test]
+fn oversized_bypass_preserves_residents_and_recency() {
+    let mut reads = Reads::new();
+    let grains: Vec<_> = (b'A'..=b'E').map(|tag| reads.grain(tag, MIB)).collect();
+    for (index, tag) in (b'A'..=b'D').enumerate() {
+        reads.read(grains[index], tag, index + 1);
+    }
+    let big = reads.grain(b'X', 5 * MIB);
+    let lines = capture(crate::LogFormat::Json, "debug", || {
+        for count in [5, 6] {
+            reads.read(big, b'X', count);
+            reads.refused(big);
+            assert_eq!(reads.session.ram.evictions, 0);
+            assert_eq!(reads.session.ram.bytes, 4_194_304);
+        }
+    });
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("client.cache.insert.refused.by.the.free.space.watermark"))
+            .count(),
+        2
+    );
+    reads.read(grains[4], b'E', 7);
+    for (index, tag) in (b'B'..=b'D').enumerate() {
+        reads.read(grains[index + 1], tag, 7);
+    }
+    reads.read(grains[0], b'A', 8);
+    reads.report(&[
+        ("ram_oversized_bypasses", 2),
+        ("ram_evictions", 2),
+        ("ram_bytes", 4_194_304),
+    ]);
+}
+
+#[test]
+fn retained_reads_survive_an_outage_until_shutdown() {
+    let mut reads = Reads::new();
+    let grain = reads.grain(b'A', 512);
+    reads.read(grain, b'A', 1);
+    reads.state.lock().unwrap().ranges_offline = true;
+    reads.read(grain, b'A', 1);
+    reads.session.shutdown().unwrap();
+    assert_eq!((reads.session.ram.len(), reads.session.ram.bytes), (0, 0));
+    assert!(
+        reads
+            .session
+            .fetch_grain(&grain.id, 512)
+            .unwrap_err()
+            .to_string()
+            .contains("shut down")
+    );
+    reads.gets(1);
+}
+
+#[test]
+fn verification_and_binmap_checks_apply_before_retention_and_on_hits() {
+    let mut reads = Reads::new();
+    let grain = reads.grain(b'A', 512);
+    reads.state.lock().unwrap().next_range_fault = Some(RangeFault::Corrupt);
+    assert!(reads.session.fetch_grain(&grain.id, 512).is_err());
+    reads.gets(1);
+    for (declared, count) in [(511, 2), (513, 3)] {
+        assert!(reads.session.fetch_grain(&grain.id, declared).is_err());
+        reads.gets(count);
+    }
+    reads.read(grain, b'A', 4);
+    for declared in [511, 513] {
+        assert!(reads.session.fetch_grain(&grain.id, declared).is_err());
+        reads.gets(4);
+    }
+    reads.read(grain, b'A', 4);
+    reads.session.pre.entries.remove(&grain.id);
+    assert!(reads.session.fetch_grain(&grain.id, 512).is_err());
+    reads.gets(4);
+    reads.refused(grain);
+    reads.report(&[("ram_hits", 1), ("ram_entries", 1)]);
+}
+
+#[test]
+fn failed_space_query_refuses_disk_and_retention_ends_with_session() {
+    let tree = PublishedTree::publish("ram-query");
+    let mut reads = Reads::open(&tree, scratch_cache_dir(), erring_free_space(), QUOTA);
+    let grain = reads.grain(b'A', 512);
+    reads.read(grain, b'A', 1);
+    reads.read(grain, b'A', 1);
+    reads.refused(grain);
+    reads.report(&[("ram_hits", 1), ("ram_entries", 1)]);
+    let mut next = Reads::open(&tree, reads.dir, erring_free_space(), QUOTA);
+    let grain = next.grain(b'A', 512);
+    next.read(grain, b'A', 1);
+    next.refused(grain);
+}
+
+#[test]
+fn sufficient_space_admits_to_disk_and_survives_reopen_without_ram() {
+    let tree = PublishedTree::publish("ram-disk");
+    let mut reads = Reads::open(&tree, scratch_cache_dir(), above_watermark(), QUOTA);
+    let grain = reads.grain(b'A', 512);
+    reads.read(grain, b'A', 1);
+    assert!(object_path(&reads.dir.0, &grain.id).try_exists().unwrap());
+    reads.read(grain, b'A', 1);
+    reads.report(&[
+        ("cache_hits", 1),
+        ("ram_misses", 2),
+        ("ram_hits", 0),
+        ("ram_peak_bytes", 0),
+    ]);
+    let mut next = Reads::open(&tree, reads.dir, above_watermark(), QUOTA);
+    let grain = next.grain(b'A', 512);
+    next.state.lock().unwrap().ranges_offline = true;
+    next.read(grain, b'A', 0);
+    next.report(&[
+        ("cache_hits", 1),
+        ("ram_misses", 1),
+        ("ram_hits", 0),
+        ("ram_peak_bytes", 0),
+    ]);
+}
+
+#[test]
+fn quota_refusal_does_not_fill_ram() {
+    let tree = PublishedTree::publish("ram-quota");
+    let mut reads = Reads::open(&tree, scratch_cache_dir(), under_watermark(), 128);
+    let grain = reads.grain(b'A', 512);
+    reads.read(grain, b'A', 1);
+    reads.read(grain, b'A', 2);
+    reads.refused(grain);
+    reads.report(&[("ram_hits", 0), ("ram_entries", 0)]);
+}
+
+#[test]
+fn writable_mapping_bypasses_ram() {
+    let mut reads = Reads::new();
+    let grain = reads.grain(b'A', 512);
+    let entries = reads.session.pre.entries.clone();
+    let bins = reads.session.pre.bins.clone();
+    for count in [1, 2] {
+        let bytes = reads
+            .session
+            .fetch_mapped_grain(Some((&entries, &bins)), &grain.id, 512)
+            .unwrap();
+        assert_eq!(bytes, vec![b'A'; 512]);
+        reads.gets(count);
+    }
+    reads.read(grain, b'A', 3);
+    reads.read(grain, b'A', 3);
+    reads.report(&[("ram_hits", 1), ("ram_misses", 1)]);
+}
+
+#[test]
+fn competing_adapter_reads_share_one_refused_grain() {
+    let mut reads = Reads::new();
+    let grain = reads.grain(b'A', 512);
+    reads.pause.arm();
+    let fs = granary_fuse::GranaryFs::new(
+        reads.snapshot,
+        reads.session,
+        1,
+        granary_fuse::MountWritability::ReadOnly,
+    )
+    .unwrap();
+    let gate = fs.view_handle();
+    // Use the adapter's actual backend lock without a kernel mount.
+    let read = || {
+        gate.try_install(|session, _| session.fetch_grain(&grain.id, 512).unwrap())
+            .unwrap_or_else(|_| panic!("adapter gone"))
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(read);
+        assert!(reads.pause.wait_entered());
+        let second = scope.spawn(|| {
+            let busy = matches!(
+                gate.try_observe(|_| ()),
+                Err((granary_fuse::SlotBusy::Taken, _))
+            );
+            reads.pause.release();
+            assert!(busy);
+            read()
+        });
+        for thread in [first, second] {
+            assert_eq!(thread.join().unwrap(), vec![b'A'; 512]);
+        }
+    });
+    assert_eq!(reads.state.lock().unwrap().ranges.len(), 1);
+    let totals = gate
+        .try_observe(|session| (session.ram.hits, session.ram.len(), session.ram.bytes))
+        .ok();
+    assert_eq!(totals, Some((1, 1, 512)));
+}
+
+#[test]
+fn degraded_cache_cannot_populate_ram() {
+    let tree = PublishedTree::publish("ram-degraded");
+    let dir = scratch_cache_dir();
+    let writer = Cache::open_with_free_space(&dir.0, QUOTA, &origin(), under_watermark()).unwrap();
+    let mut reads = Reads::open(&tree, dir, under_watermark(), QUOTA);
+    assert!(
+        reads
+            .session
+            .cache
+            .as_ref()
+            .unwrap()
+            .is_read_only_degraded()
+    );
+    let grain = reads.grain(b'A', 512);
+    reads.read(grain, b'A', 1);
+    reads.read(grain, b'A', 2);
+    reads.report(&[("ram_hits", 0), ("ram_entries", 0)]);
+    writer.close().unwrap();
+}
+
+#[test]
+fn failed_staging_does_not_populate_ram() {
+    let mut reads = Reads::new();
+    let grain = reads.grain(b'A', 512);
+    std::fs::remove_dir(reads.dir.0.join("txn")).unwrap();
+    reads.read(grain, b'A', 1);
+    reads.read(grain, b'A', 2);
+    reads.refused(grain);
+    reads.report(&[("ram_hits", 0), ("ram_entries", 0)]);
+}
+
+#[test]
+fn drop_reports_retained_storage_once() {
+    let mut reads = Reads::new();
+    let grain = reads.grain(b'A', 512);
+    reads.read(grain, b'A', 1);
+    let lines = capture(crate::LogFormat::Json, "info", || drop(reads.session));
+    let reports: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("client.mount.teardown.read.path"))
+        .collect();
+    assert_eq!(reports.len(), 1, "{lines:?}");
+    assert_report_field(reports[0], "ram_bytes", 512);
+}
+
+#[test]
+fn writable_reads_of_the_opening_view_bypass_retained_content() {
+    let mut reads = Reads::new();
+    let grain = reads.grain(b'A', 512);
+    reads.read(grain, b'A', 1);
+    for count in [2, 3] {
+        let bytes = reads
+            .session
+            .fetch_mapped_grain(None, &grain.id, 512)
+            .unwrap();
+        assert_eq!(bytes, vec![b'A'; 512]);
+        reads.gets(count);
+    }
+    reads.report(&[("ram_hits", 0), ("ram_misses", 1)]);
+}

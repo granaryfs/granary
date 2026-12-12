@@ -107,8 +107,7 @@ exemption is load-bearing: it is the documented escape hatch from a floor a
 stranger poisoned. See the `StaleHead` note near the end for when to reach for it
 and what it costs.
 
-`--cache-dir` is required — the whole read path serves through it for the life of
-the session, and there is no default-directory convention.
+`--cache-dir` is required and has no default.
 `--foreground` is required too: backgrounding is **not implemented**. There is no
 pidfile and no log-redirection contract yet, so whatever supervises the mount is
 what holds it open. The systemd unit below and the CI lane both pass it.
@@ -723,6 +722,20 @@ Either way: writes fail `EROFS`, and the mount always carries `nosuid` and `node
 It deliberately does **not** carry `noexec` — executing a binary from the mount is
 a supported operation, and the exec bit it honours is the one the publisher signed.
 
+## Read-only content under disk pressure
+
+When the free-space watermark prevents disk publication, a read-only mount can
+keep verified content in RAM. A failed space query closes the same gate. Each
+mount keeps at most eight grains and 4 MiB of decoded payload, evicting the
+least recently used grains first. Larger grains bypass RAM. Delivery buffers
+and filesystem read output are separate from this limit.
+
+Every read still requires a binmap entry and checks the content hash and exact
+declared length. Retained grains can serve reads during an outage. A miss tries
+the disk cache and then the store as usual. Staging can still consume temporary
+disk space before the watermark check. RAM retention never authorizes a disk
+write. It ends with the session and cannot support offline startup.
+
 ## One request at a time
 
 The mount is **deliberately serial**: one FUSE worker under one global mutex.
@@ -731,7 +744,7 @@ would buy nothing. Real concurrency is a successor design, not a configuration.
 
 Two consequences worth planning around: a slow read stalls every other reader of
 that mount, and so does a cache compaction (compaction is triggered from a journal
-append, and a cache HIT appends a touch record, so it runs on the serving path).
+append, and a disk cache hit appends a touch record, so it runs on the serving path).
 
 **How big is that compaction stall?** Measured on a 100,001-entry volume, reading
 every file once: the one read that carried the compaction took **3.63 ms against a

@@ -921,7 +921,7 @@ impl<R: RootStore + BinStore + Send, P: OverlayIo + Send> granary_vfs::GrainFetc
         id: &GrainId,
         length: u32,
     ) -> Result<Vec<u8>, granary_vfs::GrainUnavailable> {
-        granary_vfs::GrainFetch::grain(&mut self.session, id, length)
+        self.session.fetch_mapped_grain(None, id, length)
     }
 }
 impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>

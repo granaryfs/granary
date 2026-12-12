@@ -49,8 +49,8 @@
 //! vector are both built fresh, local to each `fetch_streaming`
 //! invocation — `FetchState` carries forward only the AIMD window and the
 //! codec, nothing that tracks which ids are in flight or already
-//! answered. Two callbacks racing on the same `GrainId`, even under one
-//! shared `FetchState`, still cost two wire calls.
+//! answered. Reuse across calls comes from the disk cache or the
+//! read-only mount's separately bounded retained grains.
 //!
 //! **The 503 response handling, AIMD, stated once here rather than at every
 //! call site.** [`granary_core::rootstore::RootStoreError::Unavailable`]
@@ -120,7 +120,7 @@ use granary_core::rootstore::RootStoreError;
 use granary_store::bounds::META_MAX_BYTES;
 use granary_store::codec::{CodecError, GrainCodec};
 
-use crate::cache::Cache;
+use crate::cache::{Cache, InsertOutcome};
 
 /// The most seam calls that may be in flight at once (measured on one
 /// connection: 253 requests at 100 ms RTT took 0.84 s at this value and
@@ -505,6 +505,7 @@ fn finish(
     result: Result<Vec<u8>, RootStoreError>,
     codec: &mut GrainCodec,
     cache: Option<&mut Cache>,
+    content_insert: &mut impl FnMut(InsertOutcome),
 ) -> Result<Vec<u8>, FetchError> {
     let bytes = result.map_err(FetchError::Remote)?;
     match want {
@@ -517,7 +518,7 @@ fn finish(
             let (id, comp_len, unpacked_len) = (*id, *comp_len, *unpacked_len);
             let decoded = verify_bin_range_frame(id, comp_len, unpacked_len, &bytes, codec)?;
             if let Some(cache) = cache {
-                cache.insert(&id, &decoded);
+                content_insert(cache.insert_with_outcome(&id, &decoded));
             }
             Ok(decoded)
         }
@@ -611,12 +612,6 @@ fn admit_or_refuse<E>(
 /// `(declared, got)` pair `finish()` refuses on the wire path. `None`
 /// for a hit at or under its declaration, and for [`Want::Meta`], which
 /// declares no extent to violate.
-///
-/// Hoisted out of [`Fetcher::fetch_streaming`]'s
-/// cache-hit branch rather than written inline: inline,
-/// that function crosses `clippy::too_many_lines`
-/// (110/100), and an `#[expect]` on a security-surface
-/// function is a worse trade than a named predicate.
 fn over_declared(want: &Want, got: usize) -> Option<(u32, usize)> {
     match want {
         Want::BinRange { unpacked_len, .. } if got > *unpacked_len as usize => {
@@ -626,7 +621,7 @@ fn over_declared(want: &Want, got: usize) -> Option<(u32, usize)> {
     }
 }
 
-/// What [`Fetcher::fetch_streaming`]'s cache-hit branch decided.
+/// What the cache-hit branch of [`Fetcher::stream`] decided.
 enum CacheHit {
     /// Nothing cached under this id — the want goes to the wire.
     Miss,
@@ -637,13 +632,6 @@ enum CacheHit {
     Defer,
 }
 
-/// Serve one want from the cache, if it is there: enforce the
-/// declaration, ride the byte gate, deliver. Split out of
-/// [`Fetcher::fetch_streaming`] because the declaration check
-/// pushes that function past `clippy::too_many_lines` (106/100
-/// with only `over_declared` hoisted, 110/100 with the check
-/// written inline) — and an `#[expect]` on a security-surface
-/// function is a worse trade than two named pieces.
 #[derive(Clone, Copy)]
 struct CacheObservation<'a> {
     metrics: Option<&'a crate::ClientMetrics>,
@@ -660,6 +648,7 @@ impl<'a> CacheObservation<'a> {
     }
 }
 
+/// Serve a cache hit through the same declaration and byte limits as a wire read.
 fn deliver_cache_hit<F>(
     cache: Option<&mut Cache>,
     want: &Want,
@@ -793,10 +782,6 @@ pub(crate) struct ReadPathCounters {
 impl ReadPathCounters {
     /// Count one admitted origin request and pass its charge through.
     ///
-    /// A pass-through rather than a bare increment on purpose: it counts
-    /// without adding a statement to `fetch_streaming`, which sits one
-    /// line under clippy's `too_many_lines` bound.
-    ///
     /// **Called where a want is SEATED, never where one is considered.**
     /// It is called past the in-flight byte gate, which pushes a want
     /// back onto the queue: called before it, a deferred want would be
@@ -923,6 +908,17 @@ impl FetchState {
     }
 }
 
+/// `fetch` and `fetch_one` release each charged success in full, including
+/// cache hits. Under [`Fetcher::fetch_streaming`]'s accounting contract the
+/// engine releases a failed want's charge itself. Neither collector holds
+/// earlier charges to flush on a failure or an uncharged refusal.
+fn immediate_release(outcome: &Result<Vec<u8>, FetchError>, charged: bool) -> u64 {
+    match outcome {
+        Ok(bytes) if charged => bytes.len() as u64,
+        _ => 0,
+    }
+}
+
 /// The windowed, budgeted, deduplicating fetcher — see the module doc
 /// for the mechanism, the admission rule, the 503/AIMD backpressure and
 /// the single-flight scope.
@@ -973,36 +969,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                 cache,
                 wants.into_iter().map(Ok::<Want, std::convert::Infallible>),
                 |id, outcome, charged| {
-                    let released = match &outcome {
-                        // A cache hit is charged like any other success — see
-                        // `fetch_streaming`'s own admission loop — so this arm
-                        // also covers it: release its bytes in full, same as a
-                        // wire completion's.
-                        Ok(bytes) if charged => bytes.len() as u64,
-                        // Uncharged: nothing of this want's OWN to release.
-                        // Two cases reach here, not one — a pre-admission
-                        // refusal, and a cache hit refused `OverDeclared`.
-                        // THIS collector returns 0 for both, which is right
-                        // because it holds nothing back; but the return value
-                        // is NOT ignored on the second: `fetch_streaming`
-                        // applies it as an extra release, exactly as it does
-                        // for a failed wire completion, so a caller that DOES
-                        // hold other charged completions must report its
-                        // flush here. (This collector is not one: it releases
-                        // at once. Its own residency bound is that three of
-                        // its four production call sites pass exactly ONE
-                        // want, and the fourth sends a chunk whose worst-case
-                        // reservations were capped at `POOL_CAP_BYTES` before
-                        // it is sent — the results map below retains each
-                        // outcome until the batch returns.) Charged failure:
-                        // `fetch_streaming` itself releases the original
-                        // admission charge unconditionally (that method's own
-                        // doc) — this return value is not consulted FOR THAT
-                        // RELEASE. (It is still applied as an EXTRA release,
-                        // like the refusal's above — read `fetch_streaming`'s
-                        // doc as the contract, not this sentence.)
-                        _ => 0,
-                    };
+                    let released = immediate_release(&outcome, charged);
                     results.insert(id, outcome);
                     released
                 },
@@ -1129,9 +1096,8 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
     /// same one: `emit_file` is pre-bounded by `duplicate_span_peak`
     /// before it fetches at all and drains its in-order prefix, so it
     /// holds only what that sweep already capped. [`Fetcher::fetch`] is
-    /// safe for a DIFFERENT and narrower reason — of its four production
-    /// call sites THREE pass exactly ONE want, and the fourth
-    /// (`prefetch_structure_nodes`) passes a chunk whose worst-case
+    /// bounded by its callers, which pass one want or, for
+    /// `prefetch_structure_nodes`, a chunk whose worst-case
     /// reservations are capped at `POOL_CAP_BYTES` before it is sent, so
     /// the batch is bounded either way. Its collector does release each
     /// completion into the gate at once, so `in_flight_bytes` never
@@ -1170,15 +1136,45 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
     /// Returns the first error yielded by `wants`, before any cache or
     /// wire admission. Fetch outcomes are delivered through
     /// `on_complete`, as before.
-    // No `#[expect(clippy::too_many_lines)]`: the function is under
-    // clippy's `too_many_lines` bound, so nothing is suppressed. The
-    // admission loop is one piece; splitting it would be its own change
-    // with its own review.
     pub(crate) async fn fetch_streaming<E>(
+        &mut self,
+        cache: Option<&mut Cache>,
+        wants: impl IntoIterator<Item = Result<Want, E>>,
+        on_complete: impl FnMut(GrainId, Result<Vec<u8>, FetchError>, bool) -> u64,
+    ) -> Result<(), E> {
+        self.stream(cache, wants, on_complete, |_| {}).await
+    }
+
+    /// A single want scopes the insertion decision to this delivery. A disk hit,
+    /// cacheless read or failed verification has no content insert to report.
+    pub(crate) async fn fetch_one(
+        &mut self,
+        cache: Option<&mut Cache>,
+        want: Want,
+    ) -> (Option<Result<Vec<u8>, FetchError>>, Option<InsertOutcome>) {
+        let mut delivery = None;
+        let mut insert = None;
+        let Ok(()) = self
+            .stream(
+                cache,
+                [Ok::<_, std::convert::Infallible>(want)],
+                |_, outcome, charged| {
+                    let released = immediate_release(&outcome, charged);
+                    delivery = Some(outcome);
+                    released
+                },
+                |outcome| insert = Some(outcome),
+            )
+            .await;
+        (delivery, insert)
+    }
+
+    async fn stream<E>(
         &mut self,
         mut cache: Option<&mut Cache>,
         wants: impl IntoIterator<Item = Result<Want, E>>,
         mut on_complete: impl FnMut(GrainId, Result<Vec<u8>, FetchError>, bool) -> u64,
+        mut on_insert: impl FnMut(InsertOutcome),
     ) -> Result<(), E> {
         // Hoisted ABOVE `admit_or_refuse` because the want counters are
         // taken there — at the queue, after dedup and both refusal gates.
@@ -1242,8 +1238,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                     // gate, and NOT the same reason: `emit_file` is
                     // pre-bounded by `duplicate_span_peak` and drains
                     // its in-order prefix; `Fetcher::fetch` is safe
-                    // because three of its four production call sites
-                    // pass exactly ONE want and the fourth is pre-capped
+                    // because callers pass one want or a chunk pre-capped
                     // at `POOL_CAP_BYTES` (the prefetch hint chunk) —
                     // its collector does release at once, but it also
                     // RETAINS every outcome until the batch returns,
@@ -1295,10 +1290,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                     // counted before it is counted AGAIN on every later
                     // pass — measured at 8 for six objects, and the
                     // fetches that defer most are the large ones the cold-read
-                    // decomposition cares about. Folded into the `+=`
-                    // rather than added as a statement because
-                    // `fetch_streaming` sits at its `too_many_lines`
-                    // bound; `admit` returns its argument for exactly this.
+                    // decomposition cares about.
                     in_flight_bytes += counters.admit(charge, observation);
                     in_flight.push(Slot {
                         charge,
@@ -1313,8 +1305,6 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                 // seats up to the whole window before anything is polled,
                 // and the `retain_mut` below only ever removes. Sampling
                 // after the poll would read the survivors, not the peak.
-                // One statement rather than an `if`: this function sits one
-                // line under clippy's `too_many_lines` bound.
                 counters.observe_depth(in_flight.len());
 
                 let mut progressed = false;
@@ -1350,17 +1340,14 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                             *window = (*window + 1).min(FETCH_WINDOW);
                         }
                         let id = slot.want.id();
-                        let outcome = finish(&slot.want, result, codec, cache.as_deref_mut());
-                        match outcome {
+                        let disk = cache.as_deref_mut();
+                        match finish(&slot.want, result, codec, disk, &mut on_insert) {
                             Ok(bytes) => {
-                                // Reconcile BEFORE the callback runs —
-                                // see this method's own doc for why:
-                                // `finish()`'s own guard already refused
-                                // any BinRange whose actual size exceeds
-                                // its charge, so this can only ever
-                                // release, a no-op at most for an honest
-                                // BinRange or Meta — never grow the
-                                // running total.
+                                // `fetch_streaming`'s accounting contract
+                                // reconciles the charge BEFORE the callback.
+                                // `finish` refuses any BinRange larger than its
+                                // charge, and a Meta is bounded by the store's
+                                // capped read, so this only releases.
                                 let actual = bytes.len() as u64;
                                 in_flight_bytes = in_flight_bytes
                                     .saturating_sub(slot.charge)
@@ -1372,14 +1359,10 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                                 in_flight_bytes = in_flight_bytes.saturating_sub(released);
                             }
                             Err(e) => {
-                                // Unconditional: an error retains
-                                // nothing, so the ORIGINAL admission
-                                // charge always releases in full,
-                                // regardless of the callback's return.
-                                // That return value means something else
-                                // here — see this method's own doc — an
-                                // EXTRA flush the caller reports on TOP
-                                // of this want's own charge.
+                                // Under `fetch_streaming`'s accounting contract
+                                // a failure releases the full admission charge.
+                                // The callback reports only an EXTRA flush of
+                                // bytes held from earlier completions.
                                 let extra = on_complete(id, Err(e), true);
                                 in_flight_bytes = in_flight_bytes
                                     .saturating_sub(slot.charge)
@@ -1405,4 +1388,4 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -78,7 +78,7 @@ fn fresh_cache(dir: &ScratchDir) -> Cache {
 /// naming this grain, always returned alongside the frame so every
 /// site building a `Want::BinRange` from it charges admission at
 /// the same figure this grain will actually decompress to.
-fn frame_for(codec: &mut GrainCodec, payload: &[u8]) -> (GrainId, Vec<u8>, u32) {
+pub(crate) fn frame_for(codec: &mut GrainCodec, payload: &[u8]) -> (GrainId, Vec<u8>, u32) {
     let id = GrainId::of(payload);
     let frame = codec
         .compress_grain(payload)
