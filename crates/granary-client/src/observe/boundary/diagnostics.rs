@@ -115,7 +115,7 @@ use super::{
     ClientEvent, DefaultCallsite, FailureClass, FieldSet, Identifier, Level, Metadata, Payload,
     Scalar,
 };
-use crate::observe::{FuseConnection, MountFetchCounters, MountListing};
+use crate::observe::{FuseConnection, MountFetchCounters, MountListing, MountRamCounters};
 
 const SESSION_DID_NOT_END_MESSAGE: &str =
     "gran mount: stopped waiting for the FUSE session to end after its unmount";
@@ -603,6 +603,7 @@ pub(super) enum Diagnostic {
     MountTeardownReadPathCountersForTheReadPhase {
         via: TeardownCause,
         fetch: MountFetchCounters,
+        ram: MountRamCounters,
     },
     MountSessionDropClosingTheCacheFailedTheCrash {
         error: FailureClass,
@@ -1267,6 +1268,16 @@ impl OperatorDiagnostic {
         wants_total: u64,
         cache_hits: u64,
         cache_misses: u64,
+        ram_hits: u64,
+        ram_misses: u64,
+        ram_evictions: u64,
+        ram_oversized_bypasses: u64,
+        ram_entries: u64,
+        ram_bytes: u64,
+        ram_peak_entries: u64,
+        ram_peak_bytes: u64,
+        ram_max_entries: u64,
+        ram_max_bytes: u64,
     ) -> Self {
         Self::mount_teardown(
             via,
@@ -1282,12 +1293,28 @@ impl OperatorDiagnostic {
                 cache_hits,
                 cache_misses,
             },
+            MountRamCounters {
+                hits: ram_hits,
+                misses: ram_misses,
+                evictions: ram_evictions,
+                oversized_bypasses: ram_oversized_bypasses,
+                entries: ram_entries,
+                bytes: ram_bytes,
+                peak_entries: ram_peak_entries,
+                peak_bytes: ram_peak_bytes,
+                max_entries: ram_max_entries,
+                max_bytes: ram_max_bytes,
+            },
         )
     }
 
-    pub(crate) fn mount_teardown(via: TeardownCause, fetch: MountFetchCounters) -> Self {
+    pub(crate) fn mount_teardown(
+        via: TeardownCause,
+        fetch: MountFetchCounters,
+        ram: MountRamCounters,
+    ) -> Self {
         Self {
-            inner: Diagnostic::MountTeardownReadPathCountersForTheReadPhase { via, fetch },
+            inner: Diagnostic::MountTeardownReadPathCountersForTheReadPhase { via, fetch, ram },
         }
     }
     /// mount session drop: closing the cache failed.
@@ -2633,14 +2660,29 @@ impl Diagnostic {
                     Scalar::Number(*head_max_seq_requests),
                 ]),
             ),
-            Self::MountTeardownReadPathCountersForTheReadPhase { via, fetch } => (
-                &MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META,
-                fetch.fields([
+            Self::MountTeardownReadPathCountersForTheReadPhase { via, fetch, ram } => {
+                let mut fields = fetch.fields([
                     Scalar::text(MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META.name()),
                     Scalar::text("mount teardown: read-path counters for the read phase"),
                     Scalar::text(via.as_str()),
-                ]),
-            ),
+                ]);
+                fields.extend([
+                    Scalar::Number(ram.hits),
+                    Scalar::Number(ram.misses),
+                    Scalar::Number(ram.evictions),
+                    Scalar::Number(ram.oversized_bypasses),
+                    Scalar::Number(ram.entries),
+                    Scalar::Number(ram.bytes),
+                    Scalar::Number(ram.peak_entries),
+                    Scalar::Number(ram.peak_bytes),
+                    Scalar::Number(ram.max_entries),
+                    Scalar::Number(ram.max_bytes),
+                ]);
+                (
+                    &MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META,
+                    fields,
+                )
+            }
             Self::MountSessionDropClosingTheCacheFailedTheCrash { error } => (
                 &MOUNT_SESSION_DROP_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,
                 vec![

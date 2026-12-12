@@ -57,6 +57,21 @@ pub(crate) struct MountFetchCounters {
     pub(crate) cache_misses: u64,
 }
 
+/// Read-only retention is reported only at mount teardown.
+#[derive(Debug)]
+pub(crate) struct MountRamCounters {
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) evictions: u64,
+    pub(crate) oversized_bypasses: u64,
+    pub(crate) entries: u64,
+    pub(crate) bytes: u64,
+    pub(crate) peak_entries: u64,
+    pub(crate) peak_bytes: u64,
+    pub(crate) max_entries: u64,
+    pub(crate) max_bytes: u64,
+}
+
 /// How many random bytes a correlation id carries. Every byte comes from the
 /// draw: 64 bits is a collision bound for the operations of one process and
 /// its logs, which is all a correlation id is asked to distinguish.
@@ -1363,7 +1378,7 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Closed recovery outcomes; no pathname or content is emitted.
 #[derive(Debug, Clone, Copy)]

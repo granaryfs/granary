@@ -561,6 +561,16 @@ in M23's HTTP facade counters during this open. `head_hint_requests` covers
 recorder. Direct object storage bypasses the facade and reports zero in
 all three fields.
 
+The INFO event `client.mount.teardown.read.path.counters.for.the.read.phase`
+reports the read phase once on shutdown or normal fallback drop. Read-only
+mounts report verified RAM deliveries in `ram_hits` and absent grains in
+`ram_misses`. RAM hits bypass the fetcher, so they add no disk cache lookup,
+want or origin request. `ram_evictions` counts displaced grains and
+`ram_oversized_bypasses` counts watermark refusals too large to retain.
+`ram_entries` and `ram_bytes` give occupancy before release, `ram_peak_entries`
+and `ram_peak_bytes` give the session peaks, and `ram_max_entries` and
+`ram_max_bytes` give the limits. Bytes count retained decoded payload.
+
 Transport counts are **offered/observed, not wire-exact**: a failed connection
 still contributes its offered request body, and a retry contributes it again.
 Partial responses and the DATA frame crossing a response cap count before
