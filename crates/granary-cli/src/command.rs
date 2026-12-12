@@ -726,7 +726,9 @@ const EXPLORE_HELP: &str = "gran explore [--verify <store-or-cache-root>]\n\
      \x20        observation, not a revision this client verified. --pin is\n\
      \x20        required and GRANARY_TLS_PINS is not read; no client credential\n\
      \x20        or cache is used. Press O to select and confirm a published\n\
-     \x20        sequence and browse its root folder. Add --root-key\n\
+     \x20        sequence and browse its folders. Up/Down select an entry and\n\
+     \x20        Left/Right change pages. Enter opens a folder. Escape returns\n\
+     \x20        to the parent folder, or to Status at the root. Add --root-key\n\
      \x20        ed25519:<64 lowercase hex digits> to check its root signature.\n\
      \x20        Without the key the revision opens in integrity-only mode.";
 
