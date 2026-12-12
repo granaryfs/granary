@@ -49,7 +49,7 @@ impl std::error::Error for MetricsError {}
 mod catalogue;
 use catalogue::Metric;
 pub use catalogue::{
-    ByteDirection, CachePhase, CacheResult, CommitResult, METRICS_CATALOGUE, MetricSpec,
+    ByteDirection, CachePhase, CacheResult, CommitResult, HeadRoute, METRICS_CATALOGUE, MetricSpec,
     MetricsGroup, RegistrationResult, UploadObject,
 };
 pub use granary_fuse::Callback as FuseCallback;
@@ -176,6 +176,7 @@ struct Store {
     view_stale: AtomicBool,
     cache: [[Cell; 2]; 2],
     transport: [Cell; 2],
+    head: [Cell; 3],
     listener: AtomicU8,
     scrapes: [Cell; 4],
 }
@@ -221,6 +222,7 @@ impl ClientMetrics {
             view_stale: AtomicBool::new(false),
             cache: std::array::from_fn(|_| std::array::from_fn(|_| Cell::new())),
             transport: std::array::from_fn(|_| Cell::new()),
+            head: std::array::from_fn(|_| Cell::new()),
             listener: AtomicU8::new(0),
             scrapes: std::array::from_fn(|_| Cell::new()),
         }))
@@ -325,6 +327,10 @@ impl ClientMetrics {
     pub fn record_transport(&self, direction: ByteDirection, bytes: u64) {
         add_at(&self.0.transport, direction as usize, bytes);
     }
+    /// Count one head seam call when it starts; retries inside it do not count again.
+    pub fn record_head_request(&self, route: HeadRoute) {
+        add_at(&self.0.head, route as usize, 1);
+    }
     /// Mark a configured listener down or up.
     pub fn set_metrics_listener_up(&self, up: bool) {
         self.0
@@ -382,6 +388,7 @@ impl ClientMetrics {
                 .each_ref()
                 .map(|v| v.each_ref().map(Cell::load)),
             transport: self.0.transport.each_ref().map(Cell::load),
+            head: self.0.head.each_ref().map(Cell::load),
             listener: self.0.listener.load(Ordering::Relaxed),
             scrapes: self.0.scrapes.each_ref().map(Cell::load),
         })
@@ -436,6 +443,7 @@ pub struct MetricsSnapshot {
     view_stale: bool,
     cache: [[u64; 2]; 2],
     transport: [u64; 2],
+    head: [u64; 3],
     listener: u8,
     scrapes: [u64; 4],
 }
@@ -592,12 +600,14 @@ impl MetricsSnapshot {
             | Metric::Rechunks
             | Metric::MountViewStale => self.available(MetricsGroup::Sync),
             Metric::CacheLookups | Metric::CacheHitRatio => self.available(MetricsGroup::Cache),
-            Metric::TransportBytes => self.available(MetricsGroup::Transport),
+            Metric::TransportBytes | Metric::HeadRequests => {
+                self.available(MetricsGroup::Transport)
+            }
             Metric::ListenerUp | Metric::Scrapes => self.listener != 0,
             Metric::FuseRequests => self.available(MetricsGroup::Fuse),
         }
     }
-    fn overflows(&self) -> [(&'static str, bool); 17] {
+    fn overflows(&self) -> [(&'static str, bool); 18] {
         [
             ("M02", false),
             ("M05", self.commits.contains(&INVALID)),
@@ -616,6 +626,7 @@ impl MetricsSnapshot {
             ("M18", self.transport.contains(&INVALID)),
             ("M20", self.scrapes.contains(&INVALID)),
             ("M21", self.fuse.iter().any(|row| row.contains(&INVALID))),
+            ("M23", self.head.contains(&INVALID)),
         ]
     }
     fn render_with_limits(
@@ -750,6 +761,12 @@ impl MetricsSnapshot {
                 "direction",
                 ByteDirection::ALL.iter().map(|v| v.as_str()),
                 &self.transport,
+            )?,
+            Metric::HeadRequests => text.labelled(
+                name,
+                "route",
+                HeadRoute::ALL.iter().map(|v| v.as_str()),
+                &self.head,
             )?,
             Metric::FuseRequests => self.render_fuse(text, name)?,
             Metric::ListenerUp => text.sample(name, "", u8::from(self.listener == 2))?,

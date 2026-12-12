@@ -201,7 +201,7 @@ pub use http_store::{
     WireByteHandle,
 };
 pub use metrics::{
-    ByteDirection, CachePhase, CacheResult, ClientMetrics, CommitResult, FuseCallback,
+    ByteDirection, CachePhase, CacheResult, ClientMetrics, CommitResult, FuseCallback, HeadRoute,
     METRICS_CATALOGUE, METRICS_CONTENT_TYPE, METRICS_MAX_BYTES, METRICS_MAX_LINE,
     METRICS_MAX_SERIES, METRICS_SCHEMA_VERSION, MetricSpec, MetricsError, MetricsGroup,
     MetricsSnapshot, RegistrationResult, ScrapeResult, UploadObject,

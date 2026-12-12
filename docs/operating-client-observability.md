@@ -513,7 +513,7 @@ new schema and a collection discontinuity.
 | M01 | `metrics_schema_version` | gauge | constant 2 |
 | M02 | `metrics_incarnation` | gauge | `word=0,1,2,3`; four unsigned 32-bit words from a fresh cryptographic draw |
 | M03 | `metrics_available` | gauge | `group=cache,transport,sync,commit,contention,fuse`; usable producer is 1 |
-| M04 | `metrics_overflow` | gauge | `metric=M02,M05,M06,M07,M08,M09,M10,M11,M12,M13,M14,M15,M16,M17,M18,M20,M21`; sticky family invalidity |
+| M04 | `metrics_overflow` | gauge | `metric=M02,M05,M06,M07,M08,M09,M10,M11,M12,M13,M14,M15,M16,M17,M18,M20,M21,M23`; sticky family invalidity |
 | M05 | `commits_total` | counter | `result=ok,conflict,exhausted,failed,cancelled,unknown`; one local terminal observation per logical commit |
 | M06 | `commit_duration_seconds` | histogram | same result domain; first attempt through local termination, including retries and backoff, excluding coalescing wait |
 | M07 | `commit_retries_total` | counter | `reason=transient,conflict,unavailable`; additional attempts actually started |
@@ -532,6 +532,7 @@ new schema and a collection discontinuity.
 | M20 | `metrics_scrapes_total` | counter | `result=ok,refused,limited,failed`; one terminal result per TLS-admitted connection |
 | M21 | `fuse_requests_total` | counter | closed callback identity, `outcome=ok,failed,cancelled,refused`; one completion per dispatched reply, including explicit fsync refusals |
 | M22 | `mount_view_stale` | gauge | 1 while the mount is in the unreachable state, 0 otherwise |
+| M23 | `head_requests_total` | counter | `route=hint,root,max_seq`; one per head read call started on the HTTP facade, before its retries |
 
 Commit and sync entries reserve recording interfaces for their producers.
 Unavailable producers omit their families and report availability 0; an idle
@@ -554,6 +555,16 @@ Partial responses and the DATA frame crossing a response cap count before
 refusal. Headers, TLS and TCP are excluded. Direct object-storage interfaces
 cannot observe frames, so their transport metrics are unavailable. A successful
 upload counter does not establish durability or remote receipt.
+
+Each head read counts once when it starts, even if it then retries, elapses
+or fails before reaching the wire. Hint writes contribute zero. The `root`
+route includes forward probes and the root readback that follows discovery.
+Writable recovery's `probe_root_once` probes use the authority transport, not
+the facade, and are not counted; recovery reads through `get_root` are.
+The HTTP facade delegates `max_seq_above` to `max_seq` and counts it once under
+`max_seq`. A fresh hint reused without calling the facade contributes zero.
+These counters accumulate across startup and reads for the session.
+Direct object-storage interfaces omit the family.
 
 Both histograms have upper bounds, in seconds, of **0.001, 0.005, 0.01, 0.025,
 0.05, 0.1, 0.25, 0.5, 1, 5, 30**, followed by `+Inf`. Durations round down to
