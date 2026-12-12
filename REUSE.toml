@@ -23,6 +23,8 @@ path = ["**/*.md", ".gitignore", ".claude/**", ".vscode/**", ".github/**",
         # Per-crate on purpose, same AGPL-stamping rule as above.
         "crates/granary-core/tests/*.proptest-regressions",
         "crates/granary-bench/tests/*.proptest-regressions",
+        # Recorded `nix path-info` output: JSON carries no header.
+        "crates/granary-bench/tests/fixtures/**",
         "crates/granary-net/tests/*.proptest-regressions",
         "crates/granary-store/tests/vectors/**",
         "crates/granary-client/tests/fixtures/**",

@@ -66,6 +66,14 @@ fn a_committed_record_snippet_parses() {
 }
 
 #[test]
+fn unicode_escapes_require_four_ascii_hex_digits() {
+    assert_eq!(Json::parse(r#""\u0069\u00Af""#), Ok(Json::s("i¯")));
+    for bad in [r#""\u+069""#, r#""\u069""#, r#""\u00g0""#, r#""\u00é""#] {
+        assert!(Json::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn invalid_json_number_spellings_are_refused() {
     let spellings = ["01", "-01", "01.5", "20.", "20.e1", "-.5"];
     assert_eq!(
