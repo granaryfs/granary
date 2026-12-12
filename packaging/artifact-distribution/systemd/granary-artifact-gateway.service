@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+[Unit]
+Description=Granary artifact authorization gateway
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=granary-artifact
+Group=granary-artifact
+RuntimeDirectory=granary-artifact
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/granary-artifact-gateway /var/lib/granary-artifacts/catalog /etc/granary/artifacts/credentials.json /run/granary-artifact/auth.sock
+Restart=on-failure
+RestartSec=1s
+TimeoutStartSec=15s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+ReadOnlyPaths=/var/lib/granary-artifacts/catalog
+
+[Install]
+WantedBy=multi-user.target
