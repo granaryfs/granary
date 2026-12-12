@@ -72,6 +72,7 @@ generic-array v0.14.7
 getrandom v0.3.4
 getrandom v0.4.3
 glob v0.3.4
+granary-artifact-distribution v0.4.0
 granary-bench v0.0.1
 granary-cli v0.0.1
 granary-client v0.0.1

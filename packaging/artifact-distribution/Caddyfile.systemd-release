@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# import artifact_systemd_release RECEIPT_ID BLAKE3_ROOT
+(artifact_systemd_release) {
+	handle /releases/{args[0]}/* {
+		route {
+			header Cache-Control "private, no-store"
+			request_header -X-Granary-Serving-Root
+			forward_auth unix//run/granary-artifact/auth.sock {
+				uri /authorize-managed
+				header_up X-Granary-Release {args[0]}
+				header_up X-Granary-Root {args[1]}
+				header_up X-Granary-Scheme {scheme}
+				copy_headers X-Granary-Serving-Root
+				transport http {
+					dial_timeout 2s
+					response_header_timeout 5s
+				}
+			}
+			@missing_view_{args[0]} not header X-Granary-Serving-Root *
+			respond @missing_view_{args[0]} 503
+			uri strip_prefix /releases/{args[0]}
+			root * {http.request.header.X-Granary-Serving-Root}
+			try_files {path} =404
+			file_server {
+				disable_canonical_uris
+			}
+		}
+	}
+}

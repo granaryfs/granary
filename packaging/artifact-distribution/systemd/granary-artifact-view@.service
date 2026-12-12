@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+[Unit]
+Description=Verified Granary artifact release %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=granary-artifact
+RuntimeDirectory=granary-artifact-views/%i
+RuntimeDirectoryMode=0750
+# The supervisor cleans its own mount IDs. Retain the protected slot across
+# restarts so systemd does not remove paths below a refused foreign mount.
+RuntimeDirectoryPreserve=yes
+CacheDirectory=granary-artifact-views/%i
+CacheDirectoryMode=0700
+ExecStart=/usr/local/bin/granary-artifact-view %i /etc/granary/artifacts/views/%i.json /usr/local/bin/gran /var/lib/granary-artifacts/catalog
+ExecStopPost=/usr/local/bin/granary-artifact-view --cleanup %i
+# The supervisor removes the serving bind before signaling gran. Let it
+# handle SIGTERM first, while retaining systemd's cgroup cleanup on failure.
+KillMode=mixed
+TimeoutStartSec=90s
+Restart=no
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/fuse rw
+# Keep this service in the host mount namespace so Caddy sees the bind.
+
+[Install]
+WantedBy=multi-user.target

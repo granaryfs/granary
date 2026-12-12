@@ -9,6 +9,7 @@
 # Inventory derived from the CLI dispatch and its local callees:
 #   main.rs: dispatch, pins/origin/wire arguments, clock, snapshot exit;
 #   command.rs and command/completion.rs: help, version and completion;
+#   command/addon.rs: the add-on dispatch, which execs only an installed sibling;
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
@@ -82,7 +83,7 @@ PRODUCTION = {
     "attach/control/support.rs",
     "attach/control/transport.rs",
     "attach/metrics_export.rs",
-    "command.rs", "command/completion.rs", "command/explore.rs",
+    "command.rs", "command/addon.rs", "command/completion.rs", "command/explore.rs",
     "command/explore/details.rs", "command/explore/revision.rs",
     "command/explore/status.rs", "command/explore/tty.rs",
     "command/explore/picker.rs", "command/explore/picker/presentation.rs",
@@ -124,7 +125,7 @@ TESTS = {
     "command/explore/tty/tests.rs",
     "command/explore/picker/tests.rs", "command/explore/picker/presentation/tests.rs",
     "command/explore/verify/tests.rs",
-    "command/profile/tests.rs",
+    "command/addon/tests.rs", "command/profile/tests.rs",
 }
 # These are item identities, never spans. Their bodies belong to other verbs.
 OUTSIDE = {
@@ -146,6 +147,7 @@ REQUIRED = {
     "attach/control/transport.rs": {"allocate_body"},
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
     "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information"},
+    "command/addon.rs": {"executable", "invoke"},
     "command/completion.rs": {"candidates", "invoke"},
     "command/explore.rs": {"invoke"},
     "main.rs": {"main", "usage", "cmd_mount_gran", "env_filter_from",
