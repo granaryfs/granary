@@ -85,8 +85,8 @@ fn cli_requires_explicit_values_and_accepts_repeated_flags() {
     reason = "process-scoped CLI test directory"
 )]
 fn cli_requires_an_existing_regular_seed_before_preflight() {
-    let scratch = PathBuf::from(format!(
-        "/tmp/granary-artifact-nix-release-cli-{}",
+    let scratch = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "granary-artifact-nix-release-cli-{}",
         std::process::id()
     ));
     fs::create_dir(&scratch).unwrap();
@@ -122,8 +122,8 @@ fn cli_requires_an_existing_regular_seed_before_preflight() {
     reason = "process-scoped CLI test directory"
 )]
 fn cli_refuses_an_unpinned_nix_client_before_creating_output() {
-    let scratch = PathBuf::from(format!(
-        "/tmp/granary-artifact-nix-release-unpinned-{}",
+    let scratch = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "granary-artifact-nix-release-unpinned-{}",
         std::process::id()
     ));
     fs::create_dir(&scratch).unwrap();
