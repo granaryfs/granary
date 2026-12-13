@@ -877,24 +877,36 @@ struct Disk {
     fail_directory_read: Option<PathBuf>,
 }
 
+fn ancestor_read_requirement(root: &Path, ancestor: &Path) -> Option<&'static str> {
+    if root.parent() == Some(ancestor) {
+        Some(
+            "Cannot open the store's parent directory. Check search permission on its ancestors and read permission on the parent for writes that need to sync it.",
+        )
+    } else if cfg!(target_vendor = "apple") {
+        Some("an ancestor that cannot be read cannot have its ACL checked")
+    } else {
+        None
+    }
+}
+
 /// Walk the store path on held descriptors, optionally creating missing directories.
 pub(crate) fn open_control_root(root: &Path, euid: u32, create: bool) -> Result<File, StoreError> {
     judge_shape(root).map_err(|broken| control_refusal(root, &broken.reason(root)))?;
     let mut prefix = PathBuf::from("/");
     let mut components = root.components().skip(1).peekable();
     let is_root = components.peek().is_none();
-    let mut directory = if is_root || cfg!(target_vendor = "apple") {
+    let mut directory = if is_root || ancestor_read_requirement(root, &prefix).is_some() {
         fsguard::open_directory(&prefix)
     } else {
         fsguard::at::anchor(&prefix, false)
     }
-    .map_err(|err| control_open_error(&prefix, is_root, err))?;
+    .map_err(|err| control_open_error(root, &prefix, err))?;
     check_control_directory(&directory, &prefix, is_root, euid)?;
     while let Some(component) = components.next() {
         prefix.push(component);
         let is_root = components.peek().is_none();
         let open_child = || {
-            if is_root || cfg!(target_vendor = "apple") {
+            if is_root || ancestor_read_requirement(root, &prefix).is_some() {
                 fsguard::at::directory(&directory, component.as_os_str())
             } else {
                 fsguard::at::search_directory(&directory, component.as_os_str())
@@ -915,7 +927,7 @@ pub(crate) fn open_control_root(root: &Path, euid: u32, create: bool) -> Result<
             }
             found => found,
         }
-        .map_err(|err| control_open_error(&prefix, is_root, err))?;
+        .map_err(|err| control_open_error(root, &prefix, err))?;
         check_control_directory(&child, &prefix, is_root, euid)?;
         directory = child;
     }
@@ -954,12 +966,12 @@ fn control_refusal(path: &Path, reason: &str) -> StoreError {
     }
 }
 
-fn control_open_error(path: &Path, is_root: bool, source: io::Error) -> StoreError {
-    if cfg!(target_vendor = "apple") && !is_root && source.raw_os_error() == Some(libc::EACCES) {
-        return control_refusal(
-            path,
-            "an ancestor that cannot be read cannot have its ACL checked",
-        );
+fn control_open_error(root: &Path, path: &Path, source: io::Error) -> StoreError {
+    if path != root
+        && source.raw_os_error() == Some(libc::EACCES)
+        && let Some(reason) = ancestor_read_requirement(root, path)
+    {
+        return control_refusal(path, reason);
     }
     if matches!(source.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
         return StoreError::Incompatible {
@@ -1022,18 +1034,9 @@ impl Disk {
                         }
                         judge_ancestor(meta.uid(), meta.mode(), self.euid)
                             .map_err(|broken| error(&prefix, broken.reason(&prefix)))?;
-                        if root.parent() == Some(prefix.as_path()) {
-                            return Err(error(
-                                &prefix,
-                                "The store's parent directory must be readable because every write syncs it. Move the store root so its immediate parent is readable.",
-                            ));
+                        if let Some(reason) = ancestor_read_requirement(root, &prefix) {
+                            return Err(error(&prefix, reason));
                         }
-                        #[cfg(target_vendor = "apple")]
-                        return Err(error(
-                            &prefix,
-                            "an ancestor that cannot be read cannot have its ACL checked",
-                        ));
-                        #[cfg(not(target_vendor = "apple"))]
                         continue;
                     }
                     Err(e) => return Err(directory_open_error(&prefix, &e)),

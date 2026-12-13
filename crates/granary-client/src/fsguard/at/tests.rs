@@ -85,6 +85,133 @@ fn an_interrupted_call_is_retried_and_other_failures_are_not() {
 
 use crate::overlay_test_support::ScratchDir;
 
+#[derive(Clone, Copy)]
+enum Interrupt {
+    Before,
+    After,
+}
+
+std::thread_local! {
+    static INTERRUPT_NEXT: std::cell::Cell<Option<Interrupt>> = const { std::cell::Cell::new(None) };
+}
+
+fn interrupt_once(call: impl FnOnce() -> nix::Result<()>) -> nix::Result<()> {
+    match INTERRUPT_NEXT.take() {
+        Some(Interrupt::Before) => Err(Errno::EINTR),
+        Some(Interrupt::After) => {
+            call()?;
+            Err(Errno::EINTR)
+        }
+        None => call(),
+    }
+}
+
+pub(super) fn renameat(
+    from_directory: &fs::File,
+    from: &OsStr,
+    to_directory: &fs::File,
+    to: &OsStr,
+) -> nix::Result<()> {
+    interrupt_once(|| nix::fcntl::renameat(from_directory, from, to_directory, to))
+}
+
+pub(super) fn unlinkat(
+    directory: &fs::File,
+    name: &OsStr,
+    flags: nix::unistd::UnlinkatFlags,
+) -> nix::Result<()> {
+    interrupt_once(|| nix::unistd::unlinkat(directory, name, flags))
+}
+
+#[test]
+fn interrupted_rename_publishes_the_staged_file() -> io::Result<()> {
+    let root = ScratchDir::new();
+    let directory = held(&root);
+    fs::write(root.0.join("stage"), b"content")?;
+    let staged = fs::File::open(root.0.join("stage"))?;
+    INTERRUPT_NEXT.set(Some(Interrupt::Before));
+    super::rename_file(
+        &staged,
+        &directory,
+        OsStr::new("stage"),
+        &directory,
+        OsStr::new("final"),
+    )?;
+    assert_eq!(fs::read(root.0.join("final"))?, b"content");
+    assert!(!root.0.join("stage").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_unlink_removes_the_staged_file() -> io::Result<()> {
+    let root = ScratchDir::new();
+    let directory = held(&root);
+    fs::write(root.0.join("stage"), b"content")?;
+    INTERRUPT_NEXT.set(Some(Interrupt::Before));
+    super::unlink_file(&directory, OsStr::new("stage"))?;
+    assert!(!root.0.join("stage").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_rename_recognizes_a_completed_move_across_directories() -> io::Result<()> {
+    let root = ScratchDir::new();
+    let directory = held(&root);
+    fs::create_dir(root.0.join("txn"))?;
+    let txn = super::directory(&directory, OsStr::new("txn"))?;
+    fs::write(root.0.join("txn/stage"), b"content")?;
+    let staged = fs::File::open(root.0.join("txn/stage"))?;
+    fs::write(root.0.join("final"), b"old")?;
+    INTERRUPT_NEXT.set(Some(Interrupt::After));
+    super::rename_file(
+        &staged,
+        &txn,
+        OsStr::new("stage"),
+        &directory,
+        OsStr::new("final"),
+    )?;
+    assert_eq!(fs::read(root.0.join("final"))?, b"content");
+    assert!(!root.0.join("txn/stage").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_rename_rejects_a_different_file_with_identical_bytes() -> io::Result<()> {
+    let root = ScratchDir::new();
+    let directory = held(&root);
+    fs::write(root.0.join("stage"), b"content")?;
+    let staged = fs::File::open(root.0.join("stage"))?;
+    fs::remove_file(root.0.join("stage"))?;
+    fs::write(root.0.join("final"), b"content")?;
+    INTERRUPT_NEXT.set(Some(Interrupt::Before));
+    let error = super::rename_file(
+        &staged,
+        &directory,
+        OsStr::new("stage"),
+        &directory,
+        OsStr::new("final"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    Ok(())
+}
+
+#[test]
+fn interrupted_unlink_recognizes_a_completed_removal() -> io::Result<()> {
+    let root = ScratchDir::new();
+    let directory = held(&root);
+    let stage = OsStr::new("stage");
+    fs::write(root.0.join(stage), b"content")?;
+    INTERRUPT_NEXT.set(Some(Interrupt::After));
+    super::unlink_file(&directory, stage)?;
+    assert!(!root.0.join(stage).try_exists()?);
+    assert_eq!(
+        super::unlink_file(&directory, stage).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    Ok(())
+}
+
 /// `root`, opened for reading through its parent, as verify opens a
 /// directory it lists.
 fn held(root: &ScratchDir) -> fs::File {

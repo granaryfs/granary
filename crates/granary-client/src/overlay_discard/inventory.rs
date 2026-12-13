@@ -447,7 +447,7 @@ pub(super) fn refusal_requires_recovery(
     }
     let bytes =
         Walk::bound_file(mount, area, "journal", j::JOURNAL_MAX, overlay)?.ok_or(MISSING)?;
-    let mut open = BTreeSet::new();
+    let mut matching = BTreeSet::new();
     // A complete scan is needed to rule out a boundary for a reportable
     // archive. Damage before the boundary can hide it from the callback.
     let scan = j::scan_journal_with(&bytes, |index, record| match record {
@@ -464,12 +464,16 @@ pub(super) fn refusal_requires_recovery(
             .refusal_archives
             .contains(&(*publication_id, *candidate)) =>
         {
-            open.insert(index);
-        }
-        j::Record::LandedCommit { boundary_seq, .. } => {
-            open.remove(boundary_seq);
+            matching.insert(index);
         }
         _ => {}
     });
-    Ok(!open.is_empty() || !scan.is_ok_and(|scan| scan.end == j::JournalEnd::Clean))
+    let Ok(scan) = scan else {
+        return Ok(true);
+    };
+    Ok(scan.end != j::JournalEnd::Clean
+        || scan
+            .state
+            .open_boundaries()
+            .any(|seq| matching.contains(&seq)))
 }

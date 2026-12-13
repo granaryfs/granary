@@ -1422,6 +1422,12 @@ pub(crate) fn journal_condition(
     Ok(Some((scan.header, clean)))
 }
 
+pub(crate) struct OpenBoundary {
+    pub(crate) publication: [u8; 16],
+    pub(crate) candidate: GrainId,
+    pub(crate) fenced: bool,
+}
+
 /// Landed commit records in the overlay journal before the overlay opens.
 /// The same bounded, stable read and writer binding used by replay applies.
 pub(crate) struct LandedJournal {
@@ -1434,9 +1440,8 @@ pub(crate) struct LandedJournal {
     pub(crate) highest_generation: u64,
     /// The newest boundary, including one already answered by a landing.
     pub(crate) latest_boundary: Option<u64>,
-    /// Each boundary no landed commit answered: its publication and whether
-    /// a fence record was admitted for it.
-    pub(crate) open: Vec<([u8; 16], bool)>,
+    /// Boundaries no landed commit answered, in journal order.
+    pub(crate) open: Vec<OpenBoundary>,
     pub(crate) complete_framing: bool,
 }
 
@@ -1537,14 +1542,18 @@ fn scan_landed_commits(
         .map_err(|_| OverlayError::refused("writer ceiling or identity"))?;
     let mut open = Vec::new();
     for boundary in scan.state.open_boundaries() {
-        let (publication, _) = *boundaries
+        let (publication, candidate) = *boundaries
             .get(&boundary)
             .ok_or_else(|| OverlayError::refused("journal fenced"))?;
         let fenced = scan
             .state
             .commit_progress(&publication)
             .is_some_and(|progress| progress.fenced);
-        open.push((publication, fenced));
+        open.push(OpenBoundary {
+            publication,
+            candidate,
+            fenced,
+        });
     }
     let complete_framing = scan.end == codec::JournalEnd::Clean;
     let sealed = scan

@@ -18,7 +18,7 @@ use granary_core::{
     binstore::BinStore,
     clock::Clock,
     hash::GrainId,
-    intent::{self, Verdict},
+    intent,
     overlay_journal::JournalHeader,
     overlay_ownership::{Operation, Phase},
     retained_submission::Scope,
@@ -1697,7 +1697,10 @@ where
         }
         _ => return Err(invalid("WritableDiscoveryInvalid")),
     }
-    readback(&remote, runtime, scope, &input.volume, &public, None)?;
+    {
+        let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
+        judge_readback(&reply, &input.volume, &public)?;
+    }
     if input.reset_floor {
         let mut cache = Cache::open(cache_path, input.cache_quota, &input.cache_origin)
             .map_err(|error| WritableStartError::ReadView(MountError::Cache(error)))?;
@@ -1760,33 +1763,32 @@ where
     }
     let mut fresh_succession = false;
     if mediator.has_unresolved_ordinary_registration() {
-        let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
-        if !reply.matches_scope(scope, &input.volume) {
-            return Err(invalid("WritableIntentDiscoveryInvalid"));
-        }
-        let Verdict::Accepted(observed) =
-            reply.readback(&input.volume, |doc, prefix| verifies(&public, doc, prefix))
-        else {
-            return Err(invalid("WritableIntentDiscoveryInvalid"));
-        };
-        let row = unique_writer_row(&observed.rows, mediator.writer_uuid())?;
-        let current = intent::decode_receipt(&mediator.snapshot().current)
-            .map_err(|_| refusal("WritableRecoveryRequired"))?;
-        let request = match row {
-            Some(row)
-                if row.epoch > current.epoch && mediator.snapshot().phase != Phase::Unowned =>
-            {
-                // The authority, not readback alone, must fence the stale owner.
-                mediator.prepare_succession(clock)?
+        let prepare = |mediator: &mut WritableStore<P>, attempted: Option<u64>| {
+            let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
+            let observed = scoped_readback(&reply, scope, &input.volume, &public)?;
+            let row = unique_writer_row(&observed.rows, mediator.writer_uuid())?;
+            if let Some(generation) = attempted {
+                if row.is_none_or(|row| row.generation <= generation) {
+                    return Err(refusal("WritableRecoveryRequired"));
+                }
+            } else {
+                let current = intent::decode_receipt(&mediator.snapshot().current)
+                    .map_err(|_| refusal("WritableRecoveryRequired"))?;
+                if mediator.snapshot().phase != Phase::Unowned
+                    && row.is_none_or(|row| row.epoch > current.epoch)
+                {
+                    // Only the authority can fence the stale owner.
+                    return Ok(mediator.prepare_succession(clock)?);
+                }
             }
-            Some(row) => mediator.prepare_succession_from_row(row, clock, |doc, prefix| {
-                verifies(&public, doc, prefix)
-            })?,
-            None if mediator.snapshot().phase != Phase::Unowned => {
-                mediator.prepare_succession(clock)?
-            }
-            None => return Err(refusal("WritableRecoveryRequired")),
+            let row = row.ok_or_else(|| refusal("WritableRecoveryRequired"))?;
+            Ok(
+                mediator.prepare_succession_from_row(row, clock, |doc, prefix| {
+                    verifies(&public, doc, prefix)
+                })?,
+            )
         };
+        let request = prepare(&mut mediator, None)?;
         let attempted_generation = match intent::decode_ownership(request.bytes())
             .map_err(|_| invalid("WritableIntentDiscoveryInvalid"))?
             .mode
@@ -1813,23 +1815,7 @@ where
                 CoordinationError::Refused("IntentSelectionChanged")
             ))
         ) {
-            let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
-            if !reply.matches_scope(scope, &input.volume) {
-                return Err(invalid("WritableIntentDiscoveryInvalid"));
-            }
-            let Verdict::Accepted(observed) =
-                reply.readback(&input.volume, |doc, prefix| verifies(&public, doc, prefix))
-            else {
-                return Err(invalid("WritableIntentDiscoveryInvalid"));
-            };
-            let row = unique_writer_row(&observed.rows, mediator.writer_uuid())?
-                .ok_or_else(|| refusal("WritableRecoveryRequired"))?;
-            if row.generation <= attempted_generation {
-                return Err(refusal("WritableRecoveryRequired"));
-            }
-            let retry = mediator.prepare_succession_from_row(row, clock, |doc, prefix| {
-                verifies(&public, doc, prefix)
-            })?;
+            let retry = prepare(&mut mediator, Some(attempted_generation))?;
             drive(
                 &mut mediator,
                 &remote,
@@ -1869,14 +1855,7 @@ where
             return Err(refusal("WritableRecoveryRequired"));
         }
         let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
-        if !reply.matches_scope(scope, &input.volume) {
-            return Err(invalid("WritableIntentDiscoveryInvalid"));
-        }
-        let Verdict::Accepted(observed) =
-            reply.readback(&input.volume, |doc, prefix| verifies(&public, doc, prefix))
-        else {
-            return Err(invalid("WritableIntentDiscoveryInvalid"));
-        };
+        let observed = scoped_readback(&reply, scope, &input.volume, &public)?;
         if observed
             .rows
             .iter()
@@ -2173,27 +2152,46 @@ fn readback<R: WritableAuthority>(
     public: &[u8; 32],
     deadline: Option<tokio::time::Instant>,
 ) -> Result<IntentReply, WritableStartError> {
-    let reply = run_before(
+    run_before(
         runtime,
         deadline,
         remote.writable_readback(scope, volume, public),
     )?
-    .map_err(|error| match error {
-        IntentTransportError::Backend | IntentTransportError::InvalidRequest => {
-            invalid("WritableIntentDiscoveryInvalid")
+    .map_err(crate::writable_store::readback_transport_error)
+    .map_err(readback_error)
+}
+
+fn readback_error(error: CoordinationError) -> WritableStartError {
+    match error {
+        CoordinationError::Refused(name) => {
+            WritableStartError::Refused(name, coordination_class(&error))
         }
-        _ => unavailable("WritableIntentUnavailable"),
-    })?;
-    match reply.readback(volume, |doc, prefix| verifies(public, doc, prefix)) {
-        Verdict::Accepted(_) => Ok(reply),
-        Verdict::NotImplemented => Err(refusal("WritableIntentResourcesMissing")),
-        Verdict::Refused(intent::Refusal::UnknownVolume) => Err(refusal("WritableVolumeUnserved")),
-        Verdict::Refused(intent::Refusal::NoPrincipal | intent::Refusal::NotEnrolled) => {
-            Err(refusal("WritableIntentAccessRefused"))
-        }
-        Verdict::Backend(_) => Err(invalid("WritableIntentDiscoveryInvalid")),
-        _ => Err(unavailable("WritableIntentUnavailable")),
+        error => error.into(),
     }
+}
+
+fn scoped_readback<'a>(
+    reply: &'a IntentReply,
+    scope: &Scope,
+    volume: &VolumeName,
+    public: &[u8; 32],
+) -> Result<intent::Readback<'a>, WritableStartError> {
+    let observed = judge_readback(reply, volume, public)?;
+    if !reply.matches_scope(scope, volume) {
+        return Err(invalid("WritableIntentDiscoveryInvalid"));
+    }
+    Ok(observed)
+}
+
+fn judge_readback<'a>(
+    reply: &'a IntentReply,
+    volume: &VolumeName,
+    public: &[u8; 32],
+) -> Result<intent::Readback<'a>, WritableStartError> {
+    crate::writable_store::judge_readback(reply, volume, |doc, prefix| {
+        verifies(public, doc, prefix)
+    })
+    .map_err(readback_error)
 }
 
 pub(crate) fn unique_writer_row<'rows, 'root>(
@@ -2435,15 +2433,8 @@ pub(crate) fn drive_inner<R: WritableAuthority, P: OverlayIo>(
             .and_then(|millis| millis.checked_add(u64::from(time.nanos / 1_000_000)))
             .ok_or_else(|| refusal("IntentClockInvalid"))?;
         if landed_replay && now >= expires {
-            let readback_reply =
-                readback(remote, runtime, scope, request.volume(), public, deadline)?;
-            let Verdict::Accepted(observed) = readback_reply
-                .readback(request.volume(), |doc, prefix| {
-                    verifies(public, doc, prefix)
-                })
-            else {
-                return Err(invalid("WritableIntentDiscoveryInvalid"));
-            };
+            let reply = readback(remote, runtime, scope, request.volume(), public, deadline)?;
+            let observed = judge_readback(&reply, request.volume(), public)?;
             let row = unique_writer_row(&observed.rows, mediator.writer_uuid())?;
             mediator.settle_expired_landed_replay(
                 classification
@@ -3511,12 +3502,4 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
 }
 
 #[cfg(test)]
-#[test]
-fn degraded_cache_refusal_displays_separate_cache_guidance() {
-    let error = WritableStartError::ReadView(MountError::DegradedCacheRefused);
-    assert_eq!(error.name(), "DegradedCacheRefused");
-    assert_eq!(
-        error.to_string(),
-        "DegradedCacheRefused: another writer holds the cache lock. Give this mount its own --cache-dir."
-    );
-}
+mod tests;

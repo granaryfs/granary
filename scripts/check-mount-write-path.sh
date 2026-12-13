@@ -98,6 +98,7 @@ CLIENT_HELPERS = {
     "local_report.rs": {"install_local_reports", "escaped_path"},
     "signing_input.rs": {"load_existing_signing_key", "load_key_from_paths", "signing_seed_paths", "read_public_key_sidecar"},
     "writable_start.rs": {"start_writable", "start_with", "start_inner", "check_rails", "check_empty_mountpoint", "load_local", "readback", "drive", "check_managed_paths"},
+    "writable_start/tests.rs": {"degraded_cache_refusal_displays_separate_cache_guidance"},
     "writable_start/finish.rs": {"finish_interrupted_shutdown", "close_session"},
     "writable_start/shared_finish.rs": {"finish_bound_store", "finish_with"},
     "writable_start/sync.rs": {"attach_sync", "observe_engine_view"},
@@ -487,7 +488,10 @@ def scan():
             sync_start = unique(source.t, "mod sync;", "writable start sync module")
             finish_start = unique(source.t, "mod finish;", "writable start finish module")
             shared_start = unique(source.t, "mod shared_finish;", "writable start shared finish module")
-            need(modules == sorted([finish_start, shared_start, sync_start]), "unlisted common mount helper module: writable_start.rs")
+            test_start = unique(source.t, "#[cfg(test)] mod tests;", "writable start test boundary")
+            test_module = test_start + len(values("#[cfg(test)]"))
+            need(modules == sorted([finish_start, shared_start, sync_start, test_module]), "unlisted common mount helper module: writable_start.rs")
+            need("writable_start/tests.rs" in CLIENT_HELPERS, "start tests missing from common helper inventory")
             need("writable_start/finish.rs" in CLIENT_HELPERS, "finish phase missing from common helper inventory")
             need("writable_start/shared_finish.rs" in CLIENT_HELPERS, "shared finish missing from common helper inventory")
         elif name == "writable_start/sync.rs":

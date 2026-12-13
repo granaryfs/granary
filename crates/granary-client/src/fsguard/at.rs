@@ -7,29 +7,35 @@
 //! component only; every intermediate component is resolved again by name
 //! on every call. These take a held directory and ONE leaf name, so a
 //! caller that anchors a root once and descends one component at a time
-//! never resolves a component by name twice: a directory renamed or
-//! replaced after it was opened is not the one read. Every open carries
+//! keeps reading the opened directory after a rename. A replacement at
+//! its old path is outside that walk. Every open carries
 //! `O_CLOEXEC`. Opens carry `O_NOFOLLOW` except for `anchor(path, true)`,
 //! which follows a final symlink to its directory target. Regular-file
 //! opens also carry `O_NONBLOCK`, so a FIFO fails promptly.
 //!
-//! An absent leaf is `NotFound`. When `O_NOFOLLOW` refuses a final
-//! symlink, Linux and macOS report `ENOTDIR` for opens with `O_DIRECTORY`
-//! and `ELOOP` for regular-file opens. A leaf opened for reading that is
-//! not a regular file is `InvalidData` naming `display`, the path the
-//! caller shows the operator.
+//! [`regular_read`] reports `NotFound` for an absent leaf and `InvalidData`
+//! naming `display` for an opened non-regular file. On Linux and macOS a
+//! final symlink gives `ELOOP` for that read and `ENOTDIR` for directory
+//! opens that refuse links. [`regular_write`] creates an absent leaf.
+//! Exclusive creation reports `EEXIST` for any existing name, including a symlink.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use granary_dir_stream::DirStream;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, openat, renameat};
-use nix::sys::stat::{FileStat, Mode, fstatat, mkdirat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
+#[cfg(not(test))]
+use nix::fcntl::renameat;
+use nix::fcntl::{AtFlags, OFlag, openat};
+use nix::sys::stat::{FileStat, Mode, fstat, fstatat, mkdirat};
+use nix::unistd::UnlinkatFlags;
+#[cfg(not(test))]
+use nix::unistd::unlinkat;
+#[cfg(test)]
+use tests::{renameat, unlinkat};
 
 mod stream;
 
@@ -192,19 +198,47 @@ pub(crate) fn regular_write(
     super::refuse_non_sole_regular(File::from(fd), display, "a writable store file")
 }
 
-/// Move a name between two held directories.
+/// An interrupted mutation may already have consumed the source name.
+/// Only a retry's `ENOENT` permits checking whether the operation completed.
+fn retry_mutation(
+    call: impl Fn() -> nix::Result<()>,
+    completed: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<()> {
+    match call() {
+        Err(Errno::EINTR) => {}
+        result => return result.map_err(Into::into),
+    }
+    match retrying(call) {
+        Err(Errno::ENOENT) if completed()? => Ok(()),
+        result => result.map_err(Into::into),
+    }
+}
+
+/// Move the open staged file between two held directories. Keep its descriptor
+/// live so a different file at the destination cannot reuse its inode.
 pub(crate) fn rename_file(
+    staged: &File,
     from_directory: &File,
     from: &OsStr,
     to_directory: &File,
     to: &OsStr,
 ) -> io::Result<()> {
-    Ok(renameat(from_directory, from, to_directory, to)?)
+    retry_mutation(
+        || renameat(from_directory, from, to_directory, to),
+        || {
+            let expected = retrying(|| fstat(staged))?;
+            let actual = stat(to_directory, to)?;
+            Ok((actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino))
+        },
+    )
 }
 
 /// Remove a non-directory name under a held directory.
 pub(crate) fn unlink_file(directory: &File, name: &OsStr) -> io::Result<()> {
-    Ok(unlinkat(directory, name, UnlinkatFlags::NoRemoveDir)?)
+    retry_mutation(
+        || unlinkat(directory, name, UnlinkatFlags::NoRemoveDir),
+        || Ok(true), // Absence alone satisfies unlink.
+    )
 }
 
 /// Open the regular file `name` directly under `parent` for reading,
@@ -303,18 +337,7 @@ pub(crate) fn is_symlink(parent: &File, name: &OsStr) -> io::Result<bool> {
 /// Iterate names through a fresh reader of the pinned directory.
 /// Its independent open file description leaves the held handle's offset alone.
 pub(crate) fn entry_names(parent: &File) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
-    let stream = fresh_directory_stream(parent)?;
-    Ok(stream.filter_map(|record| match record {
-        Err(error) => Some(Err(error)),
-        Ok(record) => {
-            let bytes = record.name.into_bytes();
-            if matches!(bytes.as_slice(), b"." | b"..") {
-                None
-            } else {
-                Some(Ok(OsString::from_vec(bytes)))
-            }
-        }
-    }))
+    Ok(stream::entries(fresh_directory_stream(parent)?).map(|entry| entry.map(|entry| entry.name)))
 }
 
 /// Collect the entries of a pinned directory without their metadata.

@@ -331,17 +331,10 @@ pub fn write_client_snapshot(
 /// `create_regular_exclusive`'s own `EEXIST`, an opaque `Io` naming
 /// the TEMP path rather than the failure that actually caused it —
 /// permanently disabling the snapshot for that destination over one
-/// transient failure. The same shape `store.rs`'s own
-/// `atomic_write` already uses for its txn-staged write.
+/// transient failure.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the best-effort cleanup of this function's OWN just-created temp file on its \
-              own failure path — the identical `let _ = fs::remove_file(&tmp)` shape \
-              `store.rs::atomic_write` already licenses for the same reason: `from` is a name \
-              this process itself created moments ago via `fsguard::create_regular_exclusive` \
-              and never anything a symlink/hard-link/FIFO plant could redirect, so this is not \
-              the class of write-through-a-planted-name hazard fsguard's guarded opens defend \
-              against"
+    reason = "after create_regular_exclusive succeeds, remove_file cleans up the temporary name on failure without masking the original error"
 )]
 fn write_body_and_publish(
     dest: &Path,

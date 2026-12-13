@@ -25,16 +25,16 @@ impl<P: OverlayIo> WritableStore<P> {
             .store
             .publications_read_only(self.config.euid)
             .map_err(|_| refused("WritableRefusalReportsPending"))?;
-        let mut open = journal.boundaries;
-        for (index, _, _) in journal.commits {
-            open.remove(&index);
-        }
-        for (publication, candidate) in open.into_values() {
+        for boundary in journal.open {
             let archive = archives
-                .observe_exact_archive(&self.config.scope, &self.config.volume, publication)
+                .observe_exact_archive(
+                    &self.config.scope,
+                    &self.config.volume,
+                    boundary.publication,
+                )
                 .map_err(|_| refused("WritableRefusalReportsPending"))?;
             if archive.is_some_and(|record| {
-                GrainId::of(&record.frozen.initial_root) == candidate
+                GrainId::of(&record.frozen.initial_root) == boundary.candidate
                     && reportable_refusal(&record).is_some()
             }) {
                 return Err(refused("WritableRefusalReportsPending"));

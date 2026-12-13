@@ -11,9 +11,9 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
-use nix::fcntl::{OFlag, openat, renameat};
-use nix::sys::stat::{Mode, fchmod, mkdirat};
-use nix::unistd::{UnlinkatFlags, fsync, unlinkat};
+use nix::fcntl::{OFlag, openat};
+use nix::sys::stat::{Mode, fchmod};
+use nix::unistd::fsync;
 
 use super::{at, check_sole_regular, open_directory};
 use crate::custody::{refuse_granting_acl_on_fd, refuse_granting_directory_acl_on_fd};
@@ -196,9 +196,10 @@ impl ProfileDirectory {
     ) -> Result<(), ProfileStoreError> {
         let stage_path = self.path.join(STAGE);
         let stage_io = |error: io::Error| pre_rename_io(&stage_path, error);
-        match at::retrying(|| unlinkat(&self.directory, STAGE, UnlinkatFlags::NoRemoveDir)) {
-            Ok(()) | Err(Errno::ENOENT) => {}
-            Err(error) => return Err(stage_io(error.into())),
+        match at::unlink_file(&self.directory, OsStr::new(STAGE)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(stage_io(error)),
         }
         let fd = at::retrying(|| {
             openat(
@@ -220,8 +221,14 @@ impl ProfileDirectory {
             return Err(stage_io(Errno::EIO.into()));
         }
         let path = self.path.join(leaf);
-        at::retrying(|| renameat(&self.directory, STAGE, &self.directory, leaf))
-            .map_err(|error| pre_rename_io(&path, error))?;
+        at::rename_file(
+            &file,
+            &self.directory,
+            OsStr::new(STAGE),
+            &self.directory,
+            OsStr::new(leaf),
+        )
+        .map_err(|error| pre_rename_io(&path, error))?;
         #[cfg(test)]
         let sync_result = if fault == Some(SaveFault::DirectorySync) {
             Err(Errno::EIO)
@@ -314,10 +321,7 @@ fn create_child(
     // handles the override's parent, which was initially opened for search.
     let parent =
         at::directory(parent, OsStr::new(".")).map_err(|error| pre_rename_io(path, error))?;
-    match at::retrying(|| mkdirat(&parent, leaf, Mode::S_IRWXU)) {
-        Ok(()) | Err(Errno::EEXIST) => {}
-        Err(error) => return Err(pre_rename_io(path, error)),
-    }
+    at::make_directory(&parent, leaf, Mode::S_IRWXU).map_err(|error| pre_rename_io(path, error))?;
     let file = at::directory(&parent, leaf).map_err(|error| unsafe_location(path, &error))?;
     check_directory(&file, path, euid, mask)?;
     at::retrying(|| fsync(&parent)).map_err(|error| pre_rename_io(path, error))?;
@@ -447,9 +451,10 @@ fn unsafe_location(path: &Path, reason: &(impl ToString + ?Sized)) -> ProfileSto
 
 fn read_open_error(path: &Path, error: io::Error) -> ProfileStoreError {
     // Operational failures do not show that the profile needs quarantine.
-    match error.raw_os_error() {
-        Some(libc::EMFILE | libc::ENFILE | libc::EIO | libc::ESTALE) => pre_rename_io(path, error),
-        _ => unsafe_target(path, &error),
+    if super::operational_io(&error) {
+        pre_rename_io(path, error)
+    } else {
+        unsafe_target(path, &error)
     }
 }
 
@@ -468,37 +473,4 @@ fn pre_rename_io(path: &Path, source: impl Into<io::Error>) -> ProfileStoreError
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn profile_open_reports_operational_errors_as_io() {
-        let path = Path::new("/profiles/example.card");
-        for errno in [libc::EMFILE, libc::ENFILE, libc::EIO, libc::ESTALE] {
-            let error = read_open_error(path, io::Error::from_raw_os_error(errno));
-            match error {
-                ProfileStoreError::PreRenameIo {
-                    path: reported,
-                    source,
-                } => {
-                    assert_eq!(reported, path);
-                    assert_eq!(source.raw_os_error(), Some(errno));
-                }
-                other => panic!("expected I/O failure for errno {errno}, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn profile_open_preserves_unsafe_target_errors() {
-        let path = Path::new("/profiles/example.card");
-        let error = read_open_error(
-            path,
-            io::Error::new(io::ErrorKind::InvalidData, "not a regular file"),
-        );
-        assert!(matches!(
-            error,
-            ProfileStoreError::UnsafeTarget { path: reported, .. } if reported == path
-        ));
-    }
-}
+mod tests;

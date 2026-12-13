@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
-use crate::fsguard::{self, MarkerProbe, at};
+use crate::fsguard::{self, MarkerProbe, at, file_identity};
 use crate::lock::LockedFile;
 
 use granary_core::grainsource::{GrainSource, GrainSourceError};
@@ -246,15 +246,11 @@ fn read_opened_marker(opened: io::Result<File>) -> io::Result<MarkerRead> {
 }
 
 /// An open store with the exclusive writer lock held (flock via
-/// `File::try_lock` — std, stable since 1.89). Dropping releases it:
-/// `_lock`'s owner unlocks the flock explicitly before the descriptor
-/// closes, because a plain close leaves the lock held while another
-/// descriptor of the same open file description is open, and a
-/// same-process reopen right after the drop would otherwise observe
-/// `StoreError::Locked` (`File::unlock` releases the lock even while
-/// that other descriptor is open) — the window a concurrently
-/// launched process opens by inheriting the parent's descriptors
-/// until its exec applies close-on-exec.
+/// `File::try_lock`). On drop, `Store::lock` attempts an explicit unlock
+/// before closing the descriptor. Unlock errors are ignored. On Linux and
+/// macOS, close alone can leave the lock held while a child still has an
+/// inherited descriptor open before exec, so an immediate reopen can see
+/// `StoreError::Locked`.
 pub struct Store {
     root: PathBuf,
     directory: File,
@@ -290,11 +286,6 @@ impl RefusalReportBinding {
         }
         Ok(store)
     }
-}
-
-fn file_identity(file: &File) -> io::Result<(u64, u64)> {
-    let meta = file.metadata()?;
-    Ok((meta.dev(), meta.ino()))
 }
 
 fn check_control_file(file: &File, path: &Path, uid: u32, mode: u32) -> Result<(), StoreError> {
@@ -987,7 +978,8 @@ impl GrainSource for Store {
 
 /// Reserve a staging name exclusively, sync its body, then make it
 /// read-only before moving it into the held destination directory.
-/// A failed write or move leaves no published destination from this attempt.
+/// If an interrupted move cannot be verified, report the error and clean
+/// up only the staging name. The destination may already be published.
 #[expect(
     clippy::disallowed_methods,
     reason = "process id namespaces staging files against other processes, with no effect on object identity or on-disk bytes"
@@ -1006,7 +998,7 @@ fn atomic_write(staging: &File, destination: &File, leaf: &OsStr, bytes: &[u8]) 
         file.write_all(bytes)?;
         file.sync_all()?;
         file.set_permissions(fs::Permissions::from_mode(0o444))?;
-        at::rename_file(staging, name, destination, leaf)
+        at::rename_file(&file, staging, name, destination, leaf)
     })();
     if result.is_err() {
         let _ = at::unlink_file(staging, name);

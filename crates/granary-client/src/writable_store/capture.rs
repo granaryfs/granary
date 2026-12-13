@@ -762,8 +762,8 @@ impl<P: OverlayIo> WritableStore<P> {
     }
 
     /// Durably fail a reopened caller when its capture cannot be reconstructed.
-    /// The exact network evidence is preserved; an unresolved network request
-    /// still requires reconciliation even after its local caller has failed.
+    /// Unresolved requests survive for reconciliation, as do selected proof
+    /// markers. Unselected terminal registrations are pruned.
     /// # Errors
     /// Stale handoff, a live process-local capture, fencing or persistence failure.
     pub fn fail_reopened_capture(
@@ -786,21 +786,14 @@ impl<P: OverlayIo> WritableStore<P> {
             &next.selected_root,
             &self.config.volume,
             retained,
-        ) || (intent::decode_ownership(&next.handshake).is_ok_and(|ownership| {
-            matches!(
-                ownership.mode,
-                intent::OwnershipMode::Takeover {
-                    recovery_ack: true,
-                    ..
-                }
-            )
-        }) && Self::selected_ordinary_recovery_evidence(
-            &next.current,
-            &next.root,
-            &next.handshake,
-            &self.config.volume,
-            retained,
-        ));
+        ) || (super::takeover_ack(&next.handshake) == Some(true)
+            && Self::selected_ordinary_recovery_evidence(
+                &next.current,
+                &next.root,
+                &next.handshake,
+                &self.config.volume,
+                retained,
+            ));
         if retained.terminal && !selected {
             next.pending.remove(index);
         } else {

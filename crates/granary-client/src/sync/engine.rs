@@ -553,7 +553,8 @@ mod tests {
 /// completion and subsequent checkpoint reads, under their own cache policy.
 pub trait SyncContent: GrainSource + Send + Sync {
     /// Give the commit engine its own content bridge. Local providers share
-    /// their existing handle; mounted content may narrow its admission.
+    /// their existing handle. Mounted content also admits internal commit
+    /// reads while a durably marked landing refresh is pending.
     fn for_commit_lane(self: Arc<Self>) -> Arc<Self> {
         self
     }

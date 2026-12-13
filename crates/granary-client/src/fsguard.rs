@@ -63,6 +63,32 @@ pub use private_archive::{
     publish_private_archive,
 };
 
+/// Identify the held file even if the name used to open it has changed.
+pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Device, filesystem and resource errors do not establish that a record is unsafe.
+pub(crate) fn operational_io(cause: &io::Error) -> bool {
+    matches!(
+        cause.raw_os_error(),
+        Some(
+            libc::EIO
+                | libc::ESTALE
+                | libc::ENOMEM
+                | libc::ENFILE
+                | libc::EMFILE
+                | libc::ETIMEDOUT
+                | libc::ENOSPC
+                | libc::EDQUOT
+                | libc::EINTR
+                | libc::EAGAIN
+        )
+    )
+}
+
 /// What probing a marker-shaped file found. **A tri-state, because a
 /// `bool` cannot say the one thing root-type detection has to know.**
 /// "There is no marker of this kind here" lets the OTHER marker decide

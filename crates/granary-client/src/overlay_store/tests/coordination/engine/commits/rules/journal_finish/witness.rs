@@ -764,12 +764,8 @@ fn accepted_ordinary_foreign_descendant_requires_exact_published_selection() {
             store.dispatch(&request, &Tick(90)).unwrap();
             request
         };
-        let recorded = intent::decode_register(
-            request.bytes(),
-            &fixture.store.lock().unwrap().snapshot().volume,
-            |_, _| true,
-        )
-        .unwrap();
+        let recorded =
+            intent::decode_register(request.bytes(), request.volume(), |_, _| true).unwrap();
         {
             let mut authority = fixture.remote.authority.lock().unwrap();
             authority.row.as_mut().unwrap().generation = recorded.generation;
@@ -782,6 +778,8 @@ fn accepted_ordinary_foreign_descendant_requires_exact_published_selection() {
         let known_registrations = cut.remote.authority.lock().unwrap().sends.clone();
         let registrations = known_registrations.len();
         let publications = cut.remote.publication_sends.lock().unwrap().len();
+        let events = super::super::selected::Events::default();
+        let _events = events.guard();
         let result = cut.recover(&runtime, false, FaultControl::default());
         if selected_published {
             assert!(
@@ -815,6 +813,10 @@ fn accepted_ordinary_foreign_descendant_requires_exact_published_selection() {
                 "unpublished selection must not publish"
             );
             assert!(start(&cut.scratch, &cut.io, 168).has_selected_ordinary_recovery_evidence());
+            assert_eq!(
+                events.recover(),
+                ["journal_blocked reason=selected-root-not-proved-published"]
+            );
         }
     }
 }

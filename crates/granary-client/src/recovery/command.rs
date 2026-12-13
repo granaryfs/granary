@@ -434,7 +434,7 @@ impl<
             .map_err(CoordinationError::from)?
             .open
             .iter()
-            .any(|(_, fenced)| *fenced);
+            .any(|boundary| boundary.fenced);
         let overlay_io = io.clone();
         let existing = io
             .length(&area.join("ownership"))
