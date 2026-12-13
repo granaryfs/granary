@@ -40,7 +40,7 @@ The optional flags are:
 |---|---|
 | `--construction-workspace-mib N` | Local construction budget, 1024 through 16384 MiB; default 1024. Supply the same policy again on a retry. |
 | `--overlay-cap-bytes N` | Runtime overlay cap in bytes, at least 44,938,292; default 134,217,728. It is not persisted, so supply it again on a retry. |
-| `--acknowledge-takeover "$WRITER"` | Consent to take over the exact authority row selected by `--writer`. The values must match. Without consent, recovery reports the selected epoch, generation, root and parent sequence and changes no local state. Inspect those public identifiers before retrying with consent. |
+| `--acknowledge-takeover "$WRITER"` | Consent to take over the exact authority row selected by `--writer`. The values must match. Without consent, recovery reports the selected epoch, generation, root and parent sequence for a proposed takeover and does not create a missing store. Inspect those public identifiers before retrying with consent. In an existing store, the separate reporting pass can durably acknowledge refusal reports without consent, even on `NothingOwed`. |
 | `--acknowledge-resend "$PUBLICATION_ID"` | Permit one exact resend of the named live publication after `RecoveryUnresolved` or `missing-reference`. Archived evidence is ineligible. Any existing fence still requires settlement. |
 
 `gran recover --help`, `gran recover -h` and `gran help recover` print the
@@ -54,7 +54,7 @@ commands.
 | `NothingOwed` | 0 | The store owes no recovery action. For an `Unowned` carrier, readback also found no Live row for this writer. A Released row can still exist. No completion line is printed. |
 | `Released` | 0 | This run released the writer row without finishing a journal, or completed a Release a previous run left pending. When a publication landed in this run, one it sent or a retained publication it confirmed, stderr reads `Released: A recovery publication landed at seq <n> and recovery released the writer row. ...`, with the last such seq. Otherwise it reads `Released: Recovery released the writer row; no publication landed in this run. ...`. Start the writable mount with this store. |
 | `JournalFinished` | 0 | All admitted journal work is durable, the journal is clean, retained obligations are absent, and release is durably confirmed. Start the writable mount with this store. |
-| Refusal reports pending after local recovery | 1 | A report still needs delivery or acknowledgement. Preserve the store and retry recovery. Any completion line describes durable recovery work and omits the instruction to start the writable mount. |
+| Refusal reports pending after local recovery | 1 | Recovery could not confirm that reporting completed. Preserve the store and retry recovery. Any completion line describes durable recovery work and omits the instruction to start the writable mount. |
 | Any recovery refusal or runtime error | 1 | Recovery did not complete. Preserve the store and use the refusal table below. A settlement action may already be durable. |
 | Invalid syntax, missing required flags, or invalid flag values | 2 | Correct the invocation; stderr names the problem and points to `gran recover --help`. No recovery run starts. |
 
@@ -119,7 +119,7 @@ changing it.
 | Open boundary with no matching retained record | An unfenced unsubmitted boundary is reconciled. A fenced boundary, multiple boundaries, or an unsettled foreign record refuses `SyncCommitRecoveryRequired`. |
 | Open boundary with archived evidence | Probe read-only. A proved non-landing can be stripped; unresolved or landed archived evidence keeps the store unchanged and takes its specific refusal. Never resend from an archive. |
 | No boundary, incomplete retained publication | Resume its exact retained publication. A non-landing ending refuses; a landing continues into journal finishing, or, without a journal, into the remaining recovery steps and then release. |
-| Dirty journal without a boundary | Replay and finish it once within the shared 30-second recovery deadline. The selected prepared root must be proved published before recovery can register over it or release it. |
+| Dirty journal without a boundary | Replay and finish it once within the shared 30-second recovery deadline. When recovery has retained selected ordinary recovery evidence, it requires a publication witness before registering over or releasing that selected prepared root, unless the root is a signed direct child of the authenticated journal base with this writer's ID, the next sequence and exactly the base's tree. |
 | Clean journal and a live selected prepared root | Compare that root with the verified published chain. Equal, descendant or equal-manifest subsumption publishes nothing; an unchanged parent publishes exactly; disjoint changes merge against the prepared root's own parent; stale ancestry, corruption or a same-path change refuses. A store with an acknowledged takeover and no journal is classified the same way; that run then releases the row and returns `Released`. |
 | Published or installed root with only release owed | Replay or send the retained release. Success requires the durable released receipt. A run that still finishes a clean journal returns `JournalFinished`; otherwise the run returns `Released`. |
 | Clean journal and no live row | Return `NothingOwed`. |
