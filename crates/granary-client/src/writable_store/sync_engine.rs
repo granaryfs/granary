@@ -704,7 +704,10 @@ impl<P: OverlayIo> WritableStore<P> {
             || submission.volume != self.carrier.volume
             || submission.publication_id != publication
             || journal.boundaries.get(&boundary) != Some(&(publication, initial))
-            || !journal.open.iter().any(|(id, _)| *id == publication)
+            || !journal
+                .open
+                .iter()
+                .any(|boundary| boundary.publication == publication)
         {
             return Err(refused("RefusalReportBoundaryBinding"));
         }

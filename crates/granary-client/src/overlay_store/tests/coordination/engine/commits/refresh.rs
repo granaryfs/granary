@@ -334,11 +334,12 @@ async fn expired_live_landed_refresh_settles_recorded_answer_before_resume() {
         first.as_deref(),
         Some("intent refused: IntentBackendDisagreement")
     );
+    let published = fixture.remote.published.lock().unwrap()[&2].clone();
     let expires = fixture
         .store
         .lock()
         .unwrap()
-        .marked_landed_replay()
+        .marked_landed_replay(&published)
         .unwrap()
         .unwrap()
         .expires();
@@ -431,11 +432,12 @@ async fn expired_live_landed_refresh_replaces_an_unrecorded_request() {
         first.as_deref(),
         Some("intent refused: IntentBackendDisagreement")
     );
+    let published = fixture.remote.published.lock().unwrap()[&2].clone();
     let expires = fixture
         .store
         .lock()
         .unwrap()
-        .marked_landed_replay()
+        .marked_landed_replay(&published)
         .unwrap()
         .unwrap()
         .expires();
@@ -507,11 +509,12 @@ async fn expired_live_landed_refresh_refuses_conflicting_or_unavailable_readback
             first.as_deref(),
             Some("intent refused: IntentBackendDisagreement")
         );
+        let published = fixture.remote.published.lock().unwrap()[&2].clone();
         let expires = fixture
             .store
             .lock()
             .unwrap()
-            .marked_landed_replay()
+            .marked_landed_replay(&published)
             .unwrap()
             .unwrap()
             .expires();
@@ -566,7 +569,7 @@ async fn expired_live_landed_refresh_refuses_conflicting_or_unavailable_readback
                 .store
                 .lock()
                 .unwrap()
-                .marked_landed_replay()
+                .marked_landed_replay(&published)
                 .unwrap()
                 .is_some()
         );

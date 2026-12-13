@@ -94,7 +94,9 @@ pub enum ProfileStoreError {
         /// The affected path under the checked store.
         path: PathBuf,
     },
-    /// I/O failed before a replacement could be published.
+    /// I/O failed before publication could be confirmed. If an interrupted
+    /// rename could not be verified, the next save rechecks the target
+    /// under the import lock before replacing it.
     PreRenameIo {
         /// The affected path.
         path: PathBuf,

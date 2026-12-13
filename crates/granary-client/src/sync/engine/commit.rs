@@ -1226,18 +1226,9 @@ where
         // refresh: re-dispatching the expired bytes can never make progress.
         let expired = self.local(|local| {
             local.check_commit_lane(lane.serial)?;
-            let Some(replay) = local.marked_landed_replay()? else {
+            let Some(replay) = local.marked_landed_replay(published.bytes())? else {
                 return Ok(None);
             };
-            let sent = granary_core::intent::decode_register(
-                replay.request().bytes(),
-                replay.request().volume(),
-                |_, _| true,
-            )
-            .map_err(|_| refused("IntentLandedReplayInvalid"))?;
-            if sent.root != published.bytes() {
-                return Err(refused("IntentLandedReplayInvalid"));
-            }
             Ok(
                 (crate::writable_store::now(self.wall.as_ref())? >= replay.expires())
                     .then_some(replay),
@@ -1256,41 +1247,20 @@ where
                 )
                 .await
                 .map_err(|_| refused("SyncDeadline"))?
-                .map_err(|error| match error {
-                    crate::IntentTransportError::Backend
-                    | crate::IntentTransportError::InvalidRequest => {
-                        refused("WritableIntentDiscoveryInvalid")
-                    }
-                    _ => refused("WritableIntentUnavailable"),
-                })?;
+                .map_err(crate::writable_store::readback_transport_error)?;
             if !response.matches_scope(replay.request().scope(), replay.request().volume()) {
                 return Err(refused("WritableIntentDiscoveryInvalid"));
             }
-            let observed = match response.readback(replay.request().volume(), |doc, prefix| {
-                granary_store::crypto::check_signatures(doc, prefix, &self.trusted).is_ok()
-            }) {
-                granary_core::intent::Verdict::Accepted(observed) => observed,
-                granary_core::intent::Verdict::NotImplemented => {
-                    return Err(refused("WritableIntentResourcesMissing"));
-                }
-                granary_core::intent::Verdict::Refused(
-                    granary_core::intent::Refusal::UnknownVolume,
-                ) => return Err(refused("WritableVolumeUnserved")),
-                granary_core::intent::Verdict::Refused(
-                    granary_core::intent::Refusal::NoPrincipal
-                    | granary_core::intent::Refusal::NotEnrolled,
-                ) => return Err(refused("WritableIntentAccessRefused")),
-                granary_core::intent::Verdict::Backend(_) => {
-                    return Err(refused("WritableIntentDiscoveryInvalid"));
-                }
-                _ => return Err(refused("WritableIntentUnavailable")),
-            };
+            let observed = crate::writable_store::judge_readback(
+                &response,
+                replay.request().volume(),
+                |doc, prefix| {
+                    granary_store::crypto::check_signatures(doc, prefix, &self.trusted).is_ok()
+                },
+            )?;
             let writer = self.local(|local| Ok(local.writer_uuid()))?;
-            let mut matching = observed.rows.iter().filter(|row| row.writer == writer);
-            let row = matching.next();
-            if matching.next().is_some() {
-                return Err(refused("WritableIntentDiscoveryInvalid"));
-            }
+            let row = crate::writable_start::unique_writer_row(&observed.rows, writer)
+                .map_err(|_| refused("WritableIntentDiscoveryInvalid"))?;
             self.local(|local| {
                 local.check_commit_lane(lane.serial)?;
                 local.settle_expired_landed_replay(&replay, row, self.wall.as_ref())
@@ -1304,16 +1274,7 @@ where
             if local.landed_refresh_registered(published.bytes(), !lane.recovered)? {
                 return Ok(None);
             }
-            let request = if let Some(replay) = local.marked_landed_replay()? {
-                let sent = granary_core::intent::decode_register(
-                    replay.request().bytes(),
-                    replay.request().volume(),
-                    |_, _| true,
-                )
-                .map_err(|_| refused("IntentLandedReplayInvalid"))?;
-                if sent.root != published.bytes() {
-                    return Err(refused("IntentLandedReplayInvalid"));
-                }
+            let request = if let Some(replay) = local.marked_landed_replay(published.bytes())? {
                 replay.request().clone()
             } else {
                 local.prepare_registration_inner(

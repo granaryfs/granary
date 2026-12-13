@@ -1206,8 +1206,7 @@ impl VerifyRoot {
     /// # Errors
     /// The `fstat` failed.
     pub fn identity(&self) -> io::Result<(u64, u64)> {
-        let meta = self.dir.metadata()?;
-        Ok((meta.dev(), meta.ino()))
+        fsguard::file_identity(&self.dir)
     }
 
     /// The root's display path, used in diagnostics.

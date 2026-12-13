@@ -624,9 +624,10 @@ pub(super) fn load_index(
 /// (`E0364`). Nothing outside `cache` calls this function.
 ///
 /// Both files are read relative to `root`, the verify run's anchored root
-/// descriptor, through one held `index/` descriptor opened for search
-/// only (so, like the path-based reads, it needs no read permission on
-/// `index/`) and without following a symlink. An open that returns
+/// descriptor, through one held `index/` descriptor without following a
+/// symlink. Linux, Android, macOS and iOS need only search permission on
+/// `index/`. The read-only fallback elsewhere also needs read permission.
+/// An open that returns
 /// `NotFound` reads as two absent files. `ENOTDIR` means the open could
 /// not use the entry as a directory. A regular file gives the same error
 /// as a symlink on Linux and macOS.

@@ -91,10 +91,7 @@ pub(super) fn names(directory: &File) -> Result<Vec<OsString>, Error> {
     crate::fsguard::at::names(directory).map_err(|_| Error::Io)
 }
 
-pub(super) fn identity(file: &File) -> io::Result<(u64, u64)> {
-    let metadata = file.metadata()?;
-    Ok((metadata.dev(), metadata.ino()))
-}
+pub(super) use crate::fsguard::file_identity as identity;
 
 #[cfg(target_os = "linux")]
 pub(super) fn mount(file: &File) -> Result<u64, Error> {

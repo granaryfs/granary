@@ -213,6 +213,61 @@ pub(crate) fn landed_replay_wait(
     Ok((eligible > now).then(|| eligible - now))
 }
 
+pub(crate) fn readback_transport_error(error: IntentTransportError) -> CoordinationError {
+    match error {
+        IntentTransportError::Backend | IntentTransportError::InvalidRequest => {
+            CoordinationError::Refused("WritableIntentDiscoveryInvalid")
+        }
+        _ => CoordinationError::Refused("WritableIntentUnavailable"),
+    }
+}
+
+pub(crate) fn judge_readback<'a>(
+    reply: &'a IntentReply,
+    volume: &granary_core::root::VolumeName,
+    verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+) -> Result<intent::Readback<'a>, CoordinationError> {
+    match reply.readback(volume, verify) {
+        Verdict::Accepted(observed) => Ok(observed),
+        Verdict::NotImplemented => {
+            Err(CoordinationError::Refused("WritableIntentResourcesMissing"))
+        }
+        Verdict::Refused(intent::Refusal::UnknownVolume) => {
+            Err(CoordinationError::Refused("WritableVolumeUnserved"))
+        }
+        Verdict::Refused(intent::Refusal::NoPrincipal | intent::Refusal::NotEnrolled) => {
+            Err(CoordinationError::Refused("WritableIntentAccessRefused"))
+        }
+        Verdict::Backend(_) => Err(CoordinationError::Refused("WritableIntentDiscoveryInvalid")),
+        _ => Err(CoordinationError::Refused("WritableIntentUnavailable")),
+    }
+}
+
+/// A Takeover carries the recovery acknowledgement bit. Acquire does not.
+fn takeover_ack(handshake: &[u8]) -> Option<bool> {
+    match intent::decode_ownership(handshake).ok()?.mode {
+        OwnershipMode::Takeover { recovery_ack, .. } => Some(recovery_ack),
+        OwnershipMode::Acquire { .. } => None,
+    }
+}
+
+fn retire_covered_registers(
+    pending: &mut [Pending],
+    generation: u64,
+    receipt: &[u8],
+) -> Result<(), CoordinationError> {
+    for request in pending {
+        if request.operation == Operation::Register
+            && !request.answered
+            && request.generation()? <= generation
+        {
+            request.terminal = true;
+            receipt.clone_into(&mut request.answer);
+        }
+    }
+    Ok(())
+}
+
 fn retire_displaced_release(carrier: &mut Carrier, newer_epoch: u64) -> bool {
     if let Some(release) = carrier.pending.iter_mut().find(|pending| {
         pending.operation == Operation::Release
@@ -675,19 +730,20 @@ impl<P: OverlayIo> WritableStore<P> {
     /// Persistence, publication or malformed landed-lane evidence refusal.
     #[doc(hidden)]
     pub fn landed_replay(&mut self) -> Result<Option<LandedReplay>, CoordinationError> {
-        self.landed_replay_inner(true)
+        self.landed_replay_inner(None)
     }
 
     /// A live commit may reuse only a request durably prepared for its landing.
     pub(crate) fn marked_landed_replay(
         &mut self,
+        published: &[u8],
     ) -> Result<Option<LandedReplay>, CoordinationError> {
-        self.landed_replay_inner(false)
+        self.landed_replay_inner(Some(published))
     }
 
     fn landed_replay_inner(
         &mut self,
-        include_legacy: bool,
+        published: Option<&[u8]>,
     ) -> Result<Option<LandedReplay>, CoordinationError> {
         self.check()?;
         let Ok(current) = intent::decode_receipt(&self.carrier.current) else {
@@ -707,7 +763,8 @@ impl<P: OverlayIo> WritableStore<P> {
                 if pending.landing && register.generation != self.carrier.sent {
                     return Err(refused("IntentLandedReplayInvalid"));
                 }
-                if !pending.landing && (!include_legacy || register.generation != self.carrier.sent)
+                if !pending.landing
+                    && (published.is_some() || register.generation != self.carrier.sent)
                 {
                     continue;
                 }
@@ -725,6 +782,9 @@ impl<P: OverlayIo> WritableStore<P> {
         let mut relevant = Vec::new();
         for (body, expires, root, marked) in owner_registers {
             if self.stored_landing(&root)?.is_some() {
+                if published.is_some_and(|expected| expected != root) {
+                    return Err(refused("IntentLandedReplayInvalid"));
+                }
                 relevant.push((body, expires));
             } else if marked {
                 return Err(refused("IntentLandedReplayInvalid"));
@@ -1352,15 +1412,7 @@ impl<P: OverlayIo> WritableStore<P> {
         ) else {
             return false;
         };
-        let acknowledged_displacement = intent::decode_ownership(handshake).is_ok_and(|request| {
-            matches!(
-                request.mode,
-                OwnershipMode::Takeover {
-                    recovery_ack: true,
-                    ..
-                }
-            )
-        });
+        let acknowledged_displacement = takeover_ack(handshake) == Some(true);
         let selected = match current.state {
             ReceiptState::Live { prepared_root_id } => {
                 pending.context.is_empty()
@@ -1418,9 +1470,10 @@ impl<P: OverlayIo> WritableStore<P> {
         self.retire_proved_ordinary_recovery_evidence()
     }
 
-    /// The caller has proved that the selected signed root contains exactly
-    /// the authenticated journal base tree. Its marker can retire while the
-    /// journal still holds later work for the ordinary recovery lanes.
+    /// Retire the marker once the selection needs no further proof. The
+    /// journal is clean, its authenticated base has the same tree, the
+    /// selection is subsumed or covered by a proved boundary, or the
+    /// authority has accepted a published handoff.
     pub(crate) fn retire_proved_ordinary_recovery_evidence(
         &mut self,
     ) -> Result<(), CoordinationError> {
@@ -1774,15 +1827,7 @@ impl<P: OverlayIo> WritableStore<P> {
             settled.answer.clone_from(&answer);
             next.current = answer;
             next.root = sent.root.to_vec();
-            for pending in &mut next.pending {
-                if pending.operation == Operation::Register
-                    && !pending.answered
-                    && pending.generation()? <= sent.generation
-                {
-                    pending.terminal = true;
-                    pending.answer.clone_from(&next.current);
-                }
-            }
+            retire_covered_registers(&mut next.pending, sent.generation, &next.current)?;
         }
         next.pending.retain(|pending| {
             !(pending.operation == Operation::Register
@@ -2305,20 +2350,9 @@ impl<P: OverlayIo> WritableStore<P> {
                     }
                     // A conditional transfer binds the complete selected receipt. Old
                     // registrations remain evidence, but may never send under the new owner.
-                    if matches!(
-                        intent::decode_ownership(&request.body).map(|request| request.mode),
-                        Ok(OwnershipMode::Takeover { .. })
-                    ) {
-                        let displaced_by_acknowledged_epoch =
-                            intent::decode_ownership(&request.body).is_ok_and(|ownership| {
-                                matches!(
-                                    ownership.mode,
-                                    OwnershipMode::Takeover {
-                                        recovery_ack: true,
-                                        ..
-                                    }
-                                )
-                            }) && intent::decode_receipt(&next.selected).is_ok_and(|selected| {
+                    if let Some(acknowledged) = takeover_ack(&request.body) {
+                        let displaced_by_acknowledged_epoch = acknowledged
+                            && intent::decode_receipt(&next.selected).is_ok_and(|selected| {
                                 intent::decode_receipt(&self.carrier.current)
                                     .is_ok_and(|current| selected.epoch > current.epoch)
                             });
@@ -2386,15 +2420,7 @@ impl<P: OverlayIo> WritableStore<P> {
                         }
                         next.current.clone_from(&bytes);
                     }
-                    for p in &mut next.pending {
-                        if p.operation == Operation::Register
-                            && !p.answered
-                            && p.generation()? <= receipt.generation
-                        {
-                            p.terminal = true;
-                            p.answer.clone_from(&bytes);
-                        }
-                    }
+                    retire_covered_registers(&mut next.pending, receipt.generation, &bytes)?;
                     if request.operation == Operation::Release {
                         next.phase = Phase::Released;
                     }

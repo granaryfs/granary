@@ -1430,6 +1430,20 @@ async fn same_root_ordinary_register_is_not_a_landed_replay() {
 }
 
 #[tokio::test]
+async fn marked_landed_replay_refuses_a_different_publication() {
+    let (_scratch, _io, remote, mut local) = landed_refresh_cut().await.reload_carrier();
+    let published = remote.published.lock().unwrap();
+    let previous = &published[&1];
+    let landed = &published[&2];
+    assert_ne!(previous, landed);
+    assert!(local.marked_landed_replay(landed).unwrap().is_some());
+    assert!(matches!(
+        local.marked_landed_replay(previous),
+        Err(CoordinationError::Refused("IntentLandedReplayInvalid"))
+    ));
+}
+
+#[tokio::test]
 async fn legacy_unmarked_high_water_refresh_remains_replayable_after_upgrade() {
     let fixture = landed_refresh_cut().await;
     let (scratch, io, _remote, local) = fixture.reload_carrier();
@@ -1448,7 +1462,10 @@ async fn legacy_unmarked_high_water_refresh_remains_replayable_after_upgrade() {
     io.crash();
     let mut reopened = start(&scratch, &io, 121);
     assert!(
-        reopened.marked_landed_replay().unwrap().is_none(),
+        reopened
+            .marked_landed_replay(&legacy.root)
+            .unwrap()
+            .is_none(),
         "a live commit must mint beyond the old unmarked send"
     );
     let replay = reopened.landed_replay().unwrap().unwrap();

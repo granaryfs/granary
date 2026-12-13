@@ -144,7 +144,7 @@ fn select(
             let open = journal
                 .open
                 .iter()
-                .any(|(id, _)| *id == report.publication_id);
+                .any(|boundary| boundary.publication == report.publication_id);
             if !open || root.digest() != &report.initial_root || matching.next().is_some() {
                 pending = Some(UNAVAILABLE);
             } else if pending.is_none() {

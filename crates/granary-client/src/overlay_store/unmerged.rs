@@ -160,13 +160,12 @@ fn open_unmerged_directory(
     path: &Path,
     euid: u32,
 ) -> io::Result<(OwnedFd, DirStream)> {
-    let dir = openat(parent, c"unmerged", DIRECTORY_FLAGS, Mode::empty()).map_err(io_error)?;
+    let dir = open_directory(parent, c"unmerged", path, euid)?;
     let stream_fd = dir.try_clone()?;
     // SAFETY: the open is fresh and the only alias is dir. The custody
     // checks use fstat and ACL inspection, which preserve the offset and
     // status flags. The scan drops the stream before opening any leaves.
     let stream = unsafe { DirStream::from_owned(stream_fd) }?;
-    check_directory(&dir, path, euid)?;
     Ok((dir, stream))
 }
 

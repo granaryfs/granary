@@ -86,6 +86,20 @@ pub(super) struct ArchiveRecord {
     pub(super) settled: bool,
 }
 impl ArchiveRecord {
+    fn merge_alias(
+        found: Option<Self>,
+        archive: Self,
+    ) -> Result<Option<Self>, PublicationStoreError> {
+        match found {
+            Some(found) if found.bytes != archive.bytes => Err(error(
+                &archive.path,
+                "conflicting archive acknowledgement bytes",
+            )),
+            Some(found) if found.settled => Ok(Some(found)),
+            _ => Ok(Some(archive)),
+        }
+    }
+
     fn evidence(self) -> ArchiveEvidence {
         let uncertain = !self.settled
             && self
@@ -390,14 +404,7 @@ impl PublicationStore<'_> {
         archives
             .into_iter()
             .filter(|a| a.path == path || a.path == settled)
-            .try_fold(None, |found: Option<ArchiveRecord>, archive| match found {
-                Some(found) if found.bytes != archive.bytes => Err(error(
-                    &archive.path,
-                    "conflicting archive acknowledgement bytes",
-                )),
-                Some(found) if found.settled => Ok(Some(found)),
-                _ => Ok(Some(archive)),
-            })?
+            .try_fold(None, ArchiveRecord::merge_alias)?
             .map(ArchiveRecord::evidence)
             .ok_or_else(|| missing(&path))
     }
@@ -447,13 +454,7 @@ impl PublicationStore<'_> {
             let path = self.archive_path(&digest, volume, id, settled)?;
             if let Some(archive) = self.optional_archive(&path, &name)? {
                 matches_request(&archive.submission, scope, volume, id, &path)?;
-                if found
-                    .as_ref()
-                    .is_some_and(|prior| prior.bytes != archive.bytes)
-                {
-                    return Err(error(&path, "conflicting archive acknowledgement bytes"));
-                }
-                found = Some(archive);
+                found = ArchiveRecord::merge_alias(found, archive)?;
             }
         }
         Ok(found.map(|archive| archive.submission))
@@ -649,21 +650,7 @@ impl PublicationStore<'_> {
 // retry. Permission, custody and decode failures are the store's own state.
 pub(super) fn archive_read_error(path: &Path, cause: &io::Error) -> PublicationStoreError {
     let mut result = error(path, cause);
-    if matches!(
-        cause.raw_os_error(),
-        Some(
-            libc::EIO
-                | libc::ESTALE
-                | libc::ENOMEM
-                | libc::ENFILE
-                | libc::EMFILE
-                | libc::ETIMEDOUT
-                | libc::ENOSPC
-                | libc::EDQUOT
-                | libc::EINTR
-                | libc::EAGAIN
-        )
-    ) {
+    if fsguard::operational_io(cause) {
         result.kind = PublicationStoreErrorKind::Io;
     }
     result

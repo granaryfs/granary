@@ -1221,15 +1221,19 @@ fn trust_search_only_direct_parent_refuses() {
     let mut store = Store::open(&parent.join("root")).unwrap();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o111)).unwrap();
     let opened = fsguard::open_directory(&parent);
-    let result = store.publications(scratch.uid());
+    let result = store.publications(scratch.uid()).map(drop);
+    drop(store);
+    let existing = Store::open_existing(&parent.join("root")).err();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(opened.unwrap_err().raw_os_error(), Some(libc::EACCES));
     let err = result.unwrap_err();
     assert_eq!(err.path, parent);
-    assert_eq!(
-        err.reason,
-        "The store's parent directory must be readable because every write syncs it. Move the store root so its immediate parent is readable."
+    assert!(
+        matches!(&existing, Some(StoreError::Incompatible { detail }) if detail.contains(&err.reason)),
+        "expected the same direct-parent refusal, got {existing:?}"
     );
+    assert!(err.reason.contains("read permission"), "{err:?}");
+    assert!(err.reason.contains("search permission"), "{err:?}");
 }
 
 #[test]

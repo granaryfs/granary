@@ -2148,9 +2148,14 @@ fn run_with_mode(root: &Path, path: &Path, mode: u32) -> (u8, String, String) {
     result
 }
 
-/// Directories verify only TRAVERSES need search permission, never read
-/// permission, as the path-based walk needed: a store root and a cache's
-/// `index/` with mode 0311 verify clean.
+/// Search-only directory opens let verify traverse a store root and
+/// cache `index/` with mode 0311.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 #[test]
 fn traversed_directories_need_no_read_permission() {
     let store = ScratchDir::new();

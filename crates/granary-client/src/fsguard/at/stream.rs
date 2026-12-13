@@ -48,7 +48,11 @@ pub(super) unsafe fn open_rewound(
     // that operations through other descriptors preserve the shared offset
     // and status flags until the returned stream is dropped.
     let stream = unsafe { DirStream::from_owned(duplicate.into()) }?;
-    Ok(stream.filter_map(|record| match record {
+    Ok(entries(stream))
+}
+
+pub(super) fn entries(stream: DirStream) -> impl Iterator<Item = io::Result<Entry>> {
+    stream.filter_map(|record| match record {
         Err(error) => Some(Err(error)),
         Ok(DirRecord { name, d_type }) => {
             // The leaf already copied the name once, out of the record
@@ -64,7 +68,7 @@ pub(super) unsafe fn open_rewound(
                 }))
             }
         }
-    }))
+    })
 }
 
 /// The kind a record's `d_type` states, or `None` when the caller must

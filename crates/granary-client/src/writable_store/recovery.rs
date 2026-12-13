@@ -545,7 +545,8 @@ impl<P: OverlayIo> WritableStore<P> {
             .store
             .publications_read_only(self.config.euid)?
             .observe(&self.config.scope, &self.config.volume)?;
-        if let Some(&(publication, fenced)) = landed.open.first() {
+        if let Some(boundary) = landed.open.first() {
+            let (publication, fenced) = (boundary.publication, boundary.fenced);
             if landed.open.len() > 1 {
                 return Ok(RecoveryRule::BoundaryUnaccounted);
             }
