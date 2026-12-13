@@ -25,8 +25,8 @@ pub mod tree;
 // Named, not `pub use tree::*;` — same reason as node's, above.
 pub use tree::{
     BuiltTree, HINT_WORK_MAX, Hints, PREFETCH_HINT_MAX, Step, TreeCursor, TreeSource, TreeStats,
-    ValidateError, build_dir, build_grain_list, validate_dir_btree, validate_dir_btree_seeded,
-    validate_dir_tree,
+    ValidateError, build_dir, build_grain_list, structure_children, validate_dir_btree,
+    validate_dir_btree_seeded, validate_dir_tree,
 };
 
 /// Max entries per directory leaf (`C`). Format constant —
@@ -71,11 +71,13 @@ pub const GRAIN_UNPACKED_MAX: u32 = 8 * 1024 * 1024;
 ///
 /// A structure-node reader that does not yet know an object's true size
 /// (no manifest field declares one, unlike a content grain's own
-/// `GrainRef.unpacked_len`) charges and declares its fetch at this
-/// ceiling — `fetch_tree_structure` in `granary-client` is the one
-/// caller. No legal encoder output is ever wider than this, so a fetch
-/// that decodes wider is refused as over-declared: the bytes are
-/// corrupt or hostile, never a legitimate manifest node.
+/// `GrainRef.unpacked_len`) charges and declares its demand fetch at
+/// this ceiling — `fetch_tree_structure` in `granary-client` is the one
+/// caller; its opt-in speculative prefetch declares a smaller estimate
+/// and leaves a node that exceeds it to demand. No legal encoder output
+/// is ever wider than this ceiling, so a fetch that decodes wider is
+/// refused as over-declared: the bytes are corrupt or hostile, never a
+/// legitimate manifest node.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the const block asserts the u64 value fits before the cast"

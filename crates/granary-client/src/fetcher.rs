@@ -115,7 +115,7 @@ use std::time::Duration;
 use granary_core::binfmt::FRAME_COMP_MAX;
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
-use granary_core::manifest::GRAIN_UNPACKED_MAX;
+use granary_core::manifest::{GRAIN_UNPACKED_MAX, MANIFEST_NODE_MAX_BYTES};
 use granary_core::rootstore::RootStoreError;
 use granary_store::bounds::META_MAX_BYTES;
 use granary_store::codec::{CodecError, GrainCodec};
@@ -134,9 +134,11 @@ pub(crate) use touching::{Probe, TouchingPair};
 pub(crate) const FETCH_WINDOW: usize = 32;
 
 /// The most bytes that may be reserved across every in-flight want at
-/// once, charged at each want's DECLARED UNPACKED size (never the
+/// once, charged at each want's DECLARED UNPACKED size (not the
 /// compressed figure on the wire — a want's charge is what will be
-/// resident once it completes). At
+/// resident once it completes; an opt-in frontier-prefetch structure
+/// hint declares at least its `comp_len`, so its charge also covers the
+/// buffered response). At
 /// [`FETCH_WINDOW`] wants of [`granary_core::thresh::MAX_GRAIN`] apiece
 /// this is the tighter bound, which is why admission checks both gates
 /// rather than either one alone.
@@ -243,7 +245,9 @@ impl Want {
     ///
     /// A `BinRange` charges its caller-declared `unpacked_len` — what it
     /// will actually occupy once decompressed and held, not `comp_len`
-    /// (the wire-side figure, which for a highly-compressible grain can
+    /// (a frontier-prefetch structure hint is the one caller that
+    /// declares at least `comp_len`, to cover its buffered response;
+    /// the wire-side figure, which for a highly-compressible grain can
     /// be orders of magnitude smaller and would let a whole window's
     /// worth admit on a charge that has nothing to do with what ends up
     /// resident). "Will actually occupy" is ENFORCED, not merely
@@ -326,12 +330,9 @@ pub(crate) enum FetchError {
     /// residency uncharged for its true size — see
     /// [`Fetcher::fetch_streaming`]'s own doc for the bound this closes.
     ///
-    /// Raised on BOTH delivery paths, and they differ in what is
-    /// already on disk: on the wire path `finish()` refuses
-    /// before the object is cached, so it never is; on the CACHE
-    /// path, the object is already cached and STAYS cached — the
-    /// id is honest, the bytes hash to it, and only this want's
-    /// declaration is a lie. Nothing is evicted on a refusal.
+    /// A cache hit stays on disk. Wire refusals skip insertion except
+    /// for verified structure hints within the demand ceiling. Their
+    /// smaller speculative declaration limits residency only.
     OverDeclared {
         /// The want whose frame over-decompressed.
         id: GrainId,
@@ -495,6 +496,17 @@ pub(crate) fn verify_bin_range_frame(
     bytes: &[u8],
     codec: &mut GrainCodec,
 ) -> Result<Vec<u8>, FetchError> {
+    verify_frame(id, comp_len, unpacked_len, bytes, codec, None)
+}
+
+fn verify_frame(
+    id: GrainId,
+    comp_len: u32,
+    unpacked_len: u32,
+    bytes: &[u8],
+    codec: &mut GrainCodec,
+    wide_hint_cache: Option<&mut Cache>,
+) -> Result<Vec<u8>, FetchError> {
     if bytes.len() != comp_len as usize {
         return Err(FetchError::ShortExtent {
             id,
@@ -516,14 +528,15 @@ pub(crate) fn verify_bin_range_frame(
     // at drain (`ResolveError::GrainLenMismatch`), over the
     // declaration each position actually made, not the charge's
     // own max. Only `actual > charge` breaches what was
-    // reserved, and it can only mean the declaration this want
-    // was charged at understated the bin's own content — never
-    // a legitimate shape, since the id already proves the
-    // content (and therefore its true size) is fixed. Checked
-    // BEFORE caching or returning: a caller must never be able
-    // to observe, hold, or persist bytes wider than what was
-    // charged for them.
+    // reserved. A reduced structure hint can legitimately exceed
+    // its estimate. Save the verified node for cache-first demand,
+    // then drop it here so only the error enters the results map.
     if decoded.len() > unpacked_len as usize {
+        if decoded.len() <= MANIFEST_NODE_MAX_BYTES as usize
+            && let Some(cache) = wide_hint_cache
+        {
+            cache.insert(&id, &decoded);
+        }
         return Err(FetchError::OverDeclared {
             id,
             declared: unpacked_len,
@@ -554,7 +567,8 @@ fn finish(
     want: &Want,
     result: Result<Vec<u8>, RootStoreError>,
     codec: &mut GrainCodec,
-    cache: Option<&mut Cache>,
+    mut cache: Option<&mut Cache>,
+    cache_wide_hints: bool,
     content_insert: &mut impl FnMut(InsertOutcome),
 ) -> Result<Vec<u8>, FetchError> {
     let bytes = result.map_err(FetchError::Remote)?;
@@ -566,7 +580,14 @@ fn finish(
             ..
         } => {
             let (id, comp_len, unpacked_len) = (*id, *comp_len, *unpacked_len);
-            let decoded = verify_bin_range_frame(id, comp_len, unpacked_len, &bytes, codec)?;
+            let decoded = verify_frame(
+                id,
+                comp_len,
+                unpacked_len,
+                &bytes,
+                codec,
+                cache.as_deref_mut().filter(|_| cache_wide_hints),
+            )?;
             if let Some(cache) = cache {
                 content_insert(cache.insert_with_outcome(&id, &decoded));
             }
@@ -962,6 +983,7 @@ pub(crate) struct Fetcher<'r, R> {
     state: &'r mut FetchState,
     /// Set only during recovery of two already admitted cold wants.
     pair_deadline: Option<Instant>,
+    cache_wide_hints: bool,
 }
 
 impl<'r, R: BinStore> Fetcher<'r, R> {
@@ -970,6 +992,18 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
             remote,
             state,
             pair_deadline: None,
+            cache_wide_hints: false,
+        }
+    }
+
+    /// Scope wide-node cache writes to this speculative batch. Share
+    /// the window, codec and counters with ordinary demand fetches.
+    pub(crate) fn for_structure_hints(&mut self) -> Fetcher<'_, R> {
+        Fetcher {
+            remote: self.remote,
+            state: self.state,
+            pair_deadline: self.pair_deadline,
+            cache_wide_hints: true,
         }
     }
 
@@ -1071,10 +1105,12 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
     /// charge — `finish()`'s own `unpacked_len` guard is what makes
     /// that true.** [`FetchError::OverDeclared`] refuses a `BinRange`
     /// completion whose actual decompressed length exceeds its own
-    /// declared `unpacked_len` (the manifest disagreeing with the bin
-    /// it itself named — never legitimate content, since a grain's
-    /// declared length and its content hash are both written by the
-    /// same producer) BEFORE this method's caller ever sees an `Ok`
+    /// declared `unpacked_len` (for a content grain, the manifest
+    /// disagreeing with the bin it itself named, never legitimate since
+    /// a grain's declared length and its content hash are both written
+    /// by the same producer; for a frontier-prefetch structure hint, an
+    /// estimate the node legitimately exceeded) BEFORE this method's
+    /// caller ever sees an `Ok`
     /// for it — so by the time this reconciliation runs, `bytes.len()
     /// <= slot.charge` already holds for every `BinRange` that reaches
     /// it, the same way `bytes.len() <= META_MAX_BYTES` already did for
@@ -1240,6 +1276,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
         // unconverted charge, unconditionally), never unconditionally
         // at completion.
         let mut in_flight_bytes: u64 = 0;
+        let wide = self.cache_wide_hints;
 
         std::future::poll_fn(|cx| {
             loop {
@@ -1363,9 +1400,8 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                                 slot.step = Some(delay_step());
                                 return true;
                             }
-                            let id = slot.want.id();
                             let disk = cache.as_deref_mut();
-                            match finish(&slot.want, result, codec, disk, &mut on_insert) {
+                            match finish(&slot.want, result, codec, disk, wide, &mut on_insert) {
                                 Ok(bytes) => {
                                     // Reconcile BEFORE the callback runs —
                                     // see this method's own doc for why:
@@ -1379,7 +1415,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                                     in_flight_bytes = in_flight_bytes
                                         .saturating_sub(slot.charge)
                                         .saturating_add(actual);
-                                    let released = on_complete(id, Ok(bytes), true);
+                                    let released = on_complete(slot.want.id(), Ok(bytes), true);
                                     // Never below zero: a caller reporting
                                     // more than this pool actually holds
                                     // cannot underflow the running total.
@@ -1394,7 +1430,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                                     // here — see this method's own doc — an
                                     // EXTRA flush the caller reports on TOP
                                     // of this want's own charge.
-                                    let extra = on_complete(id, Err(e), true);
+                                    let extra = on_complete(slot.want.id(), Err(e), true);
                                     in_flight_bytes = in_flight_bytes
                                         .saturating_sub(slot.charge)
                                         .saturating_sub(extra);

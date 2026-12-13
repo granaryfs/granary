@@ -140,6 +140,7 @@ async fn fetch_tree_structure_asks_linearly_not_triangularly() {
             &fixture.bins,
             &fixture.root,
             &mut budget,
+            false,
             Some(&mut visits),
         )
         .await
@@ -209,6 +210,7 @@ async fn the_structure_walk_charge_is_the_manifest_node_ceiling() {
         &bins,
         &root_id,
         &mut budget,
+        false,
         None,
     )
     .await
@@ -247,6 +249,7 @@ async fn a_node_asked_more_than_once_is_charged_once() {
         &fixture.bins,
         &fixture.root,
         &mut budget,
+        false,
         Some(&mut visits),
     )
     .await
@@ -462,6 +465,7 @@ async fn promotion_follows_the_walks_ask_order_not_hash_order() {
         &tree.bins,
         &root_id,
         &mut budget,
+        false,
         Some(&mut VisitCounter::default()),
     )
     .await
@@ -525,6 +529,7 @@ async fn a_pool_node_consumed_on_the_final_resume_is_promoted_before_done() {
         &tree.bins,
         &root_id,
         &mut budget,
+        false,
         Some(&mut VisitCounter::default()),
     )
     .await
@@ -613,6 +618,7 @@ async fn a_budget_refusal_on_a_pool_node_preempts_a_later_validation_error() {
         &tree.bins,
         &root_id2,
         &mut budget,
+        false,
         Some(&mut VisitCounter::default()),
     )
     .await
@@ -660,6 +666,7 @@ impl PoolState {
             &mut self.tried,
             hints,
             &self.demoted,
+            None,
         )
         .await;
     }
@@ -1747,6 +1754,7 @@ async fn a_pooled_root_the_hint_pass_reached_is_not_evicted() {
         &tree.bins,
         &shape.root,
         &mut budget,
+        false,
         Some(&mut VisitCounter::default()),
     )
     .await
@@ -1852,6 +1860,7 @@ async fn a_repeated_ask_promotes_once() {
         &tree.bins,
         &root_id,
         &mut budget,
+        false,
         Some(&mut visits),
     )
     .await
@@ -1934,6 +1943,7 @@ async fn hints_never_move_the_budget() {
         &tree.bins,
         &root_id,
         &mut budget,
+        false,
         Some(&mut VisitCounter::default()),
     )
     .await
@@ -2068,6 +2078,7 @@ async fn visited_equals_nodes_keys_on_ok() {
         &fixture.bins,
         &fixture.root,
         &mut budget,
+        false,
         Some(&mut VisitCounter::default()),
     )
     .await
@@ -2096,6 +2107,7 @@ async fn the_walks_asks_stay_within_the_m7_observers_bounds() {
         &fixture.bins,
         &fixture.root,
         &mut budget,
+        false,
         Some(&mut visits),
     )
     .await
@@ -2181,6 +2193,7 @@ async fn the_round_loop_reports_every_round_and_a_complete_done_line() {
         &tree.bins,
         &root_id,
         &mut budget,
+        false,
         Some(&mut VisitCounter::default()),
     )
     .await
@@ -2256,3 +2269,5 @@ fn an_id_outside_the_entering_directory_is_a_queued_root() {
          directory cannot reach it"
     );
 }
+
+pub(super) mod reservation;

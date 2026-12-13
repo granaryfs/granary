@@ -5450,3 +5450,42 @@ fn load_index_read_only_path(root: &Path) -> Result<VerifyIndex, CacheError> {
     let anchored = crate::fsguard::at::anchor(root, true).unwrap_or_else(|e| panic!("{e}"));
     load_index_read_only(&anchored, root)
 }
+
+impl Cache {
+    /// Count just this object's pre-open hooks. A third read also trips the
+    /// test if an extra deferral occurs before the second completed hit.
+    /// Write a healthy object file without a journal record, as a writer
+    /// that crashed between the object rename and its record leaves it.
+    pub(crate) fn plant_unindexed(&self, id: &GrainId, bytes: &[u8]) {
+        let path = object_path(&self.root, id);
+        let fanout = path
+            .parent()
+            .unwrap_or_else(|| panic!("object path has a fanout"));
+        std::fs::create_dir_all(fanout).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    pub(crate) fn count_walk_reads(&self, id: &GrainId) -> impl FnOnce() -> u64 + use<> {
+        let path = object_path(&self.root, id);
+        let count = Arc::new(AtomicU64::new(0));
+        let mut hooks = PATH_READ_POST_STAT_HOOKS
+            .lock()
+            .unwrap_or_else(|e| panic!("{e}"));
+        for _ in 0..3 {
+            let seen = count.clone();
+            hooks.push(PathReadPostStatHook {
+                path: path.clone(),
+                action: Box::new(move || {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }),
+            });
+        }
+        move || {
+            PATH_READ_POST_STAT_HOOKS
+                .lock()
+                .unwrap_or_else(|e| panic!("{e}"))
+                .retain(|hook| hook.path != path);
+            count.load(Ordering::Relaxed)
+        }
+    }
+}

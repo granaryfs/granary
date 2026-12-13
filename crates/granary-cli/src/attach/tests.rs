@@ -27,6 +27,26 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
+fn manifest_prefetch_requires_an_exact_read_only_opt_in() {
+    for (value, enabled) in [
+        (None, false),
+        (Some(""), false),
+        (Some("0"), false),
+        (Some("true"), false),
+        (Some("1 "), false),
+        (Some("1"), true),
+    ] {
+        let options = read_only_mount_options(true, |key| {
+            assert_eq!(key, "GRANARY_BENCH_MANIFEST_PREFETCH");
+            value.map(OsString::from)
+        });
+        assert_eq!(options.manifest_prefetch, enabled, "{value:?}");
+        assert!(options.sharing.allow_other);
+        assert!(!options.sharing.allow_root);
+    }
+}
+
+#[test]
 fn construction_workspace_mount_flag_has_checked_writable_policy() {
     let key = root_key_str();
     let mut cases = 0;

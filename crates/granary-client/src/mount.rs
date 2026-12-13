@@ -93,6 +93,25 @@ pub struct MountOptions {
     pub allow_root: bool,
 }
 
+/// Options consumed at mount open. Existing sharing options alone select
+/// the ordinary cursor walk, including on writable mounts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MountOpenOptions {
+    /// Local access policy checked against the selected trust mode.
+    pub sharing: MountOptions,
+    /// Experimental frontier prefetch during the initial manifest walk.
+    pub manifest_prefetch: bool,
+}
+
+impl From<MountOptions> for MountOpenOptions {
+    fn from(sharing: MountOptions) -> Self {
+        Self {
+            sharing,
+            manifest_prefetch: false,
+        }
+    }
+}
+
 /// The store's session recorder, shared by transport and cache observations.
 /// A store without a metrics producer returns `None`.
 pub trait MountMetrics {
@@ -1210,6 +1229,7 @@ fn open_with_cache<R: RootStore + BinStore>(
     cache: &mut Cache,
     sink: &mut dyn crate::LocalReporter,
     metrics: Option<crate::ClientMetrics>,
+    manifest_prefetch: bool,
 ) -> Result<OpenResult, MountError> {
     // The response to a degraded open is per
     // mode — only the two modes that keep a floor
@@ -1355,6 +1375,7 @@ fn open_with_cache<R: RootStore + BinStore>(
             root_bytes,
             doc,
             &mut budget,
+            manifest_prefetch,
         )
         .await
     })?;
@@ -1519,7 +1540,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
         cache_dir: &Path,
         cache_quota_bytes: u64,
         cache_origin: &CacheOrigin,
-        options: MountOptions,
+        options: impl Into<MountOpenOptions>,
         sink: &mut dyn crate::LocalReporter,
     ) -> Result<Self, MountError>
     where
@@ -1535,7 +1556,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
             cache_dir,
             cache_quota_bytes,
             cache_origin,
-            options,
+            options.into(),
             sink,
             &crate::InstantClock::default(),
         )
@@ -1555,7 +1576,10 @@ impl<R: RootStore + BinStore> MountSession<R> {
         cache_dir: &Path,
         cache_quota_bytes: u64,
         cache_origin: &CacheOrigin,
-        options: MountOptions,
+        MountOpenOptions {
+            sharing: options,
+            manifest_prefetch,
+        }: MountOpenOptions,
         sink: &mut dyn crate::LocalReporter,
         clock: &dyn crate::MonotonicClock,
     ) -> Result<Self, MountError>
@@ -1640,6 +1664,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
             &mut cache,
             sink,
             remote.client_metrics().cloned(),
+            manifest_prefetch,
         );
         let OpenResult {
             fetch_state,

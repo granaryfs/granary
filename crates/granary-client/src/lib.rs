@@ -233,7 +233,9 @@ pub use observe::{
 // cross the crate boundary here, the same way `Cache`/`CacheOrigin` do two
 // blocks up. `TrustMode` and `Preamble` do NOT escape: nothing outside
 // `open`'s own body ever needs to name either.
-pub use mount::{FloorKind, MountError, MountMetrics, MountOptions, MountSession};
+pub use mount::{
+    FloorKind, MountError, MountMetrics, MountOpenOptions, MountOptions, MountSession,
+};
 // The published-revision browser crosses the crate boundary the same
 // way, for `gran explore`: one reader type and the plain values its
 // methods return. `resolve_root`, `Preamble` and the fetcher stay inside.

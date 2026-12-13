@@ -608,6 +608,74 @@ async fn a_grain_that_decompresses_past_its_declared_size_never_parks() {
     );
 }
 
+/// The frame and its hash are sound. Only the declaration is short,
+/// by one byte. Check the refusal and the cache independently.
+async fn assert_over_declared_wire_frame_is_not_cached(
+    fetcher: &mut Fetcher<'_, CountingSeam>,
+    decoded_len: u32,
+) {
+    let scratch = ScratchDir::new();
+    let mut cache = fresh_cache(&scratch);
+    let mut codec = GrainCodec::new().unwrap_or_else(|e| panic!("{e}"));
+    let (id, frame, _) = frame_for(&mut codec, &vec![0x5A; decoded_len as usize]);
+    let digest = [0x77; DIGEST_LEN];
+    let want = Want::BinRange {
+        id,
+        digest,
+        offset: 0,
+        comp_len: u32::try_from(frame.len()).unwrap_or_else(|e| panic!("{e}")),
+        unpacked_len: decoded_len - 1,
+    };
+    fetcher.remote().seed_bin(digest, frame);
+
+    let results = fetcher
+        .fetch(Some(&mut cache), [want])
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(fetcher.remote().bin_call_count(&digest), 1);
+    match results.get(&id) {
+        Some(Err(FetchError::OverDeclared {
+            id: got_id,
+            declared,
+            got,
+        })) => {
+            assert_eq!(*got_id, id);
+            assert_eq!(*declared, decoded_len - 1);
+            assert_eq!(*got, decoded_len as usize);
+        }
+        other => panic!("expected OverDeclared, got {other:?}"),
+    }
+    let granary_core::support::BundleCache::Writer { live_objects, .. } = cache.bundle_projection()
+    else {
+        panic!("expected a writable cache");
+    };
+    assert_eq!(
+        live_objects, 0,
+        "the refused frame must leave the cache empty"
+    );
+    assert!(cache.get(&id).is_none());
+}
+
+#[tokio::test]
+async fn ordinary_demand_does_not_cache_an_over_declared_frame_at_the_node_limit() {
+    let seam = CountingSeam::default();
+    let mut state = FetchState::new().unwrap_or_else(|e| panic!("{e}"));
+    let mut fetcher = Fetcher::new(&seam, &mut state);
+    assert_over_declared_wire_frame_is_not_cached(&mut fetcher, MANIFEST_NODE_MAX_BYTES).await;
+}
+
+#[tokio::test]
+async fn a_structure_hint_does_not_cache_a_frame_one_byte_over_the_node_limit() {
+    let seam = CountingSeam::default();
+    let mut state = FetchState::new().unwrap_or_else(|e| panic!("{e}"));
+    let mut fetcher = Fetcher::new(&seam, &mut state);
+    assert_over_declared_wire_frame_is_not_cached(
+        &mut fetcher.for_structure_hints(),
+        MANIFEST_NODE_MAX_BYTES + 1,
+    )
+    .await;
+}
+
 /// The second `Unavailable` IS the congestion signal, so the
 /// completion that surfaces it earns no +1 — the window stays at
 /// the halved value it forced.

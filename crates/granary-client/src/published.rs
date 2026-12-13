@@ -277,6 +277,7 @@ impl<R: RootStore + BinStore + Sync> PublishedRevision<R> {
                 root_bytes,
                 doc,
                 &mut budget,
+                false,
             )
             .await
         })?;

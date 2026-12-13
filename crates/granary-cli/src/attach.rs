@@ -19,7 +19,7 @@
 //! credential field reads are `euid` and `egid`; the pin parser selects
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! `cmd_mount_gran` stays in the crate root because it calls `usage`.
-// @file-disposition-lines: 4517
+// @file-disposition-lines: 4532
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -30,7 +30,9 @@ use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 use granary_client::WireByteHandle;
-use granary_client::{AmbientNetwork, Cache, HttpStore, MountError, MountOptions, MountSession};
+use granary_client::{
+    AmbientNetwork, Cache, HttpStore, MountError, MountOpenOptions, MountOptions, MountSession,
+};
 use granary_core::clock::Clock;
 use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
@@ -2655,6 +2657,22 @@ pub(crate) enum MountRefusal {
     Snapshot,
 }
 
+// The manifest walk runs during open. Only the read-only branch consults
+// this option, once per attempt, before handing the store to the session.
+fn read_only_mount_options(
+    allow_other: bool,
+    lookup: impl FnOnce(&'static str) -> Option<OsString>,
+) -> MountOpenOptions {
+    MountOpenOptions {
+        sharing: MountOptions {
+            allow_other,
+            allow_root: false,
+        },
+        manifest_prefetch: lookup("GRANARY_BENCH_MANIFEST_PREFETCH").as_deref()
+            == Some(OsStr::new("1")),
+    }
+}
+
 /// `gran mount`'s real body: pre-flight, open the session,
 /// build its [`granary_vfs::Snapshot`], then hand both to the
 /// platform-gated daemon body. Returns a typed [`MountRefusal`] on every
@@ -2857,10 +2875,7 @@ pub(crate) fn mount_attempt_with_credentials(
         cache_dir,
         DEFAULT_CACHE_QUOTA_BYTES,
         &origin,
-        MountOptions {
-            allow_other: margs.allow_other,
-            allow_root: false,
-        },
+        read_only_mount_options(margs.allow_other, std::env::var_os),
         log,
     );
     let mut session = match session {

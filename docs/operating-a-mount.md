@@ -736,6 +736,33 @@ the disk cache and then the store as usual. Staging can still consume temporary
 disk space before the watermark check. RAM retention never authorizes a disk
 write. It ends with the session and cannot support offline startup.
 
+## Experimental manifest prefetch
+
+Frontier prefetch is **off by default**. To try it on a read-only mount,
+prefix your usual `gran mount` command with
+`GRANARY_BENCH_MANIFEST_PREFETCH=1`. The CLI checks for exactly `1` when
+it opens the mount. Omit it on the next mount to return to the default. Writable
+mounts ignore it.
+
+During setup the reader can request up to 256 additional child nodes per
+walk round from manifest nodes it already holds. Each speculative request
+reserves 64 KiB, or the node's compressed size if that is larger, against
+the same 64 MiB limit that bounds speculation without the option. A larger
+verified node within the manifest size limit is kept in the disk cache for
+the walk instead. Nodes already in the cache are left to the walk,
+and prefetch stays off when the cache is opened read-only because another
+process holds it. If the cache cannot keep a node, for example when it is
+full, the reader may fetch it again when needed. A walk that fails
+validation can also fetch nodes it never uses.
+
+A prototype of this option was measured on one VM with a mixed GCC 14.3
+and zlib 1.3.2 fixture and injected delay giving about 20.8 ms round-trip
+time. Four interleaved cold trials per configuration took 533 structure
+rounds at baseline and 12 with prefetch. Median time to first listing was 15.67 s at baseline, 15.74 s with the
+option off and 1.73 s with it on. GET counts and body bytes were the same
+in those trials. Other tree shapes, cache states and network conditions
+can give different results.
+
 ## One request at a time
 
 The mount is **deliberately serial**: one FUSE worker under one global mutex.

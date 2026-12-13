@@ -1012,6 +1012,46 @@ fn open_structure_node<'b>(
     encoding::open_envelope(bytes).ok()
 }
 
+/// The manifest structure IDs that node `id`
+/// names directly, read from its own bytes. A `DirLeaf` names its
+/// subdirectory roots and its files' spill roots; a `DirInterior` and a
+/// `GrainListIndex` name their children; everything else names nothing.
+/// The bytes are hash-checked against `id` and size-capped first, exactly
+/// as the hint pass opens a node, so a refused or undecodable node names
+/// nothing. Every id returned is one the full-tree validation walk must
+/// visit on a well-formed tree, which is what makes a prefetch driven by
+/// it EXACT (no id outside the tree); it does not validate the child.
+#[must_use]
+pub fn structure_children(id: &GrainId, bytes: &[u8]) -> Vec<GrainId> {
+    let Some((ty, cursor)) = open_structure_node(id, bytes) else {
+        return Vec::new();
+    };
+    match ty {
+        ObjectType::DirLeaf => node::decode_dir_leaf(cursor)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EntryKind::Dir { child } => Some(*child),
+                        EntryKind::File {
+                            grains: FileGrains::Spill { root, .. },
+                            ..
+                        } => Some(*root),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ObjectType::DirInterior => node::decode_dir_interior(cursor)
+            .map(|children| children.iter().map(|c| c.child).collect())
+            .unwrap_or_default(),
+        ObjectType::GrainListIndex => node::decode_grain_list_index(cursor)
+            .map(|children| children.iter().map(|c| c.child).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// What one directory-tree node contributes to the hint pass, PROJECTED
 /// out of the encoded node so that neither the node's bytes nor its
 /// decoded entries outlive the projection.
