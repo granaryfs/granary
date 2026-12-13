@@ -13,9 +13,11 @@
 //! anchor path derived the wrong way reads or writes the wrong file,
 //! and a hex digest decoded loosely admits a name the layout forbids.
 //!
-//! It owns the four guarded-path helpers ([`create_structural_dir`],
+//! [`check_cache_root`] checks the resolved root's owner and write
+//! permissions. Below the root, this module guards structural directories
+//! and object leaves ([`create_structural_dir`],
 //! [`refuse_symlinked_structural_dir`], [`refuse_foreign_object_fanout`],
-//! [`unlink_object_leaf`]), the four path constructors
+//! [`unlink_object_leaf`]). It also owns the four path constructors
 //! ([`object_path`], [`root_bytes_path`], [`anchor_path`],
 //! [`mount_anchor_path`]) with the leaf width one of them renders
 //! ([`ROOT_SEQ_WIDTH`]), the lower-hex vocabulary the layout's names are
@@ -36,6 +38,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use granary_core::hash::{DIGEST_LEN, GrainId, HashAlgorithm};
@@ -50,6 +53,36 @@ pub(super) const ROOT_SEQ_WIDTH: usize = 20;
 pub(super) fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> CacheError {
     let context = context.into();
     move |source| CacheError::Io { context, source }
+}
+
+/// Check the resolved cache root's owner and Unix write mode bits.
+///
+/// The owner must be the effective user or root, and the group and other
+/// write bits must be clear. `meta` follows a symlinked root. The caller is
+/// responsible for protecting the ancestors and subtree, including ACLs.
+pub(super) fn check_cache_root(meta: &fs::Metadata) -> Result<(), CacheError> {
+    check_cache_root_permissions(meta.uid(), nix::unistd::geteuid().as_raw(), meta.mode())
+}
+
+pub(super) fn check_cache_root_permissions(
+    owner: u32,
+    euid: u32,
+    mode: u32,
+) -> Result<(), CacheError> {
+    if owner != euid && owner != 0 {
+        return Err(io_err("check cache root")(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the cache directory is owned by another user; use a directory you own",
+        )));
+    }
+    if mode & 0o022 != 0 {
+        return Err(io_err("check cache root")(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the cache directory is writable by group or others; remove those permissions \
+             (chmod go-w) or use a private directory",
+        )));
+    }
+    Ok(())
 }
 
 /// Create a structural cache subdirectory, refusing one that ALREADY

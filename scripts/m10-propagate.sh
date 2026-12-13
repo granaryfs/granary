@@ -127,6 +127,12 @@ note() {
   echo "m10-propagate: $*" >&2
 }
 
+# Keep new caches private even under umask 0002. Leave reused caches
+# unchanged so the client still checks their original permissions.
+create_mount_cache() {
+  [ -d "$1" ] || mkdir -m 700 "$1" || die "could not create the cache directory $1"
+}
+
 require_tools() {
   local tool
   for tool in cat find grep mktemp rm sha256sum sort tr wc xargs; do
@@ -1649,7 +1655,7 @@ instrument_self_test() {
 
   # ------------------- S4: expected == observed through a mount (the positive control)
   local cache="$W/cache-client-1"
-  mkdir -p "$cache"
+  create_mount_cache "$cache"
   local mount_log="$OUT/mount.err" mount_snapshot="$H/client-1.json"
   "$gran" mount "$GRAN_VOLUME" "$MNT" \
     --endpoint "$MEASURED_ENDPOINT" --pin "$GRAN_PIN" --root-key "$GRAN_ROOT_KEY" \
@@ -2929,7 +2935,7 @@ mount_read_sentinel() {
   [ -d "$mnt" ] || die "$label: the mountpoint is not a directory: $mnt"
   [ ! -e "$cache" ] || [ -d "$cache" ] \
     || die "$label: the cache path exists and is not a directory: $cache"
-  mkdir -p "$cache" || die "$label: could not create the cache directory $cache"
+  create_mount_cache "$cache"
 
   UNIT_MNT="$mnt"
   "$RUN_GRAN" mount "$RUN_VOLUME" "$mnt" \
@@ -5209,7 +5215,8 @@ propagation_run() {
   for k in 1 2 3; do
     cache_dir="$W/cache-$k"
     mnt_dir="$W/mnt-$k"
-    mkdir -p "$cache_dir" "$mnt_dir"
+    create_mount_cache "$cache_dir"
+    mkdir -p "$mnt_dir"
     # The warm-up's cache-dir MUST be empty: a cache carrying anything at all
     # makes `warmup-k.response_bytes` a number about an unknown starting
     # state, and the cold/warm ratio below rests on the cold side being cold.
@@ -5631,7 +5638,8 @@ propagation_run() {
   # keeps them apart.
   local nocache_digest="" stale_digest="" nocache_bytes=""
   local neg_pids
-  mkdir -p "$W/cache-nocache" "$W/mnt-nocache"
+  create_mount_cache "$W/cache-nocache"
+  mkdir -p "$W/mnt-nocache"
 
   # A NO-CACHE CLIENT MUST EXCEED THREE TIMES THE NOVEL-BYTE TOTAL. This is the
   # delta's discriminating power: without it, f is a number in a table and
@@ -5677,7 +5685,8 @@ propagation_run() {
   # requires no mount behavior from the stack.
   local saved_ready_ticks="$MOUNT_READY_TICKS" saved_gran="$RUN_GRAN"
   local leak_pid leak_ok=1
-  mkdir -p "$W/cache-leak" "$W/mnt-leak"
+  create_mount_cache "$W/cache-leak"
+  mkdir -p "$W/mnt-leak"
   {
     printf '#!/usr/bin/env bash\n'
     printf '# A stand-in for the mount daemon: alive, and it never attaches.\n'
@@ -5729,7 +5738,8 @@ propagation_run() {
   fi
 
   if [ "$negatives" -eq 1 ]; then
-    mkdir -p "$W/cache-stale" "$W/mnt-stale"
+    create_mount_cache "$W/cache-stale"
+    mkdir -p "$W/mnt-stale"
 
     # STALE CONTENT. A client pinned to n instead of n+1 reads the OLD tree,
     # exits 0, returns bytes and would pass every other floor here — which is

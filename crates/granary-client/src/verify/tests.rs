@@ -18,7 +18,7 @@
 
 use super::*;
 use granary_core::cacheindex;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
 // ------------------------------------------------------- output format
 
@@ -95,7 +95,10 @@ impl ScratchDir {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .unwrap_or_else(|e| panic!("{e}"));
         Self(dir)
     }
 }
@@ -1934,10 +1937,8 @@ fn an_anchored_root_replaced_by_rename_is_never_the_one_verified() {
     let parent = ScratchDir::new();
     let selected = parent.0.join("selected");
     let replacement = parent.0.join("replacement");
-    fs::create_dir(&selected).unwrap_or_else(|e| panic!("{e}"));
     drop(crate::store::Store::open(&selected).unwrap_or_else(|e| panic!("{e}")));
     let selected_hex = write_object(&selected, b"the selected store's clean object").digest_hex();
-    fs::create_dir(&replacement).unwrap_or_else(|e| panic!("{e}"));
     Cache::open(&replacement, 1_000_000, &cache_origin())
         .unwrap_or_else(|e| panic!("{e}"))
         .close()
@@ -2207,7 +2208,6 @@ fn a_root_with_no_permissions_is_cannot_open() {
 fn an_anchor_refuses_a_symlink_spelled_with_trailing_slashes() {
     let dir = ScratchDir::new();
     let store = dir.0.join("store");
-    fs::create_dir(&store).unwrap_or_else(|e| panic!("{e}"));
     drop(crate::store::Store::open(&store).unwrap_or_else(|e| panic!("{e}")));
     let link = dir.0.join("link");
     std::os::unix::fs::symlink(&store, &link).unwrap_or_else(|e| panic!("{e}"));

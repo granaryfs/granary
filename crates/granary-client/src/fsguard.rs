@@ -263,8 +263,8 @@ pub fn open_sole_regular_read(path: &Path, what: &str) -> io::Result<File> {
     reason = "the guarded LOCK primitive: deliberately NOT .truncate(true), because O_TRUNC acts at \
               open and would empty a hard-linked victim before any check could refuse it. The \
               file is opened intact, fstatted for regular-and-sole-link, and only then set_len(0). \
-              Private store locks use mode 0600 at creation and descriptor chmod on reopen; \
-              cache lock and guard files keep default creation and existing permissions"
+              Private locks (the store's, and the cache's lock and guard files) use mode 0600 at \
+              creation and descriptor chmod on reopen"
 )]
 pub(crate) fn create_regular_lock(path: &Path, private: bool) -> io::Result<File> {
     // NOT `.truncate(true)`: `O_TRUNC` acts at OPEN, so a hard link
