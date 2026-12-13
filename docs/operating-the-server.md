@@ -37,11 +37,14 @@ authority fenced. An observed fence takes precedence over deadline expiry and cl
 
 **Without an authority, nothing authenticates a writer.** The server asks for no
 client certificate, so with `GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true` anyone
-who can reach the listener can write any volume. Root writes are create-only, so a
-junk root written at a high sequence number stays the volume's head and can
-block publishing to it for good. Set the variable only on a loopback or
-otherwise trusted network, for `--publish-mode legacy-server` publishing; use
-the publication authority anywhere else.
+who can reach the listener can write any volume. Root writes are create-only,
+and a volume's head is the root at the highest usable sequence number (1 to
+2^64 − 2). A junk root written there becomes the head and blocks ordinary
+publishing until a root at a higher sequence number replaces it; no later
+publish can replace a junk root at the top of that range. Set the variable only
+on a loopback or otherwise trusted network, for
+`--publish-mode legacy-server` publishing; use the publication authority
+anywhere else.
 
 `GRANARY_WIRE_SNAPSHOT`, `GRANARY_WIRE_RUN_ID` and `GRANARY_WIRE_ROLE` are test
 harness instrumentation, all three or none outside authority mode; setting any

@@ -117,15 +117,8 @@ pub struct StagingError {
 
 impl fmt::Display for StagingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "staging refused: {} problem(s)", self.total)?;
-        for p in &self.problems {
-            write!(f, "; {p}")?;
-        }
-        let omitted = self.total.saturating_sub(self.problems.len());
-        if omitted > 0 {
-            write!(f, "; {omitted} more not shown")?;
-        }
-        Ok(())
+        f.write_str("staging refused: ")?;
+        super::fmt_problems(f, self.total, &self.problems)
     }
 }
 

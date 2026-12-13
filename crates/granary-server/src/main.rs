@@ -117,10 +117,12 @@ const WIRE_ROLE: &str = "GRANARY_WIRE_ROLE";
 ///
 /// Outside authority mode nothing authenticates a writer: TLS asks for no
 /// client certificate, so every peer that completes a handshake could `PUT`
-/// bins, meta, roots and hints for any volume. Root writes are create-only, so
-/// one junk root at a high seq becomes a volume's head for good. Writes are
-/// therefore OFF unless the operator opts in: `true` admits them, `false`
-/// or absent serves read-only, any other value refuses startup. In
+/// bins, meta, roots and hints for any volume. Root writes are create-only,
+/// and the head is the root at the highest usable seq (`1..=u64::MAX - 1`), so a
+/// junk root becomes the head and blocks ordinary publishing until a root at a
+/// higher seq replaces it; at `u64::MAX - 1` no later publish can. Writes are
+/// therefore OFF unless the operator opts in: `true` admits them, `false` or
+/// absent serves read-only, any other value refuses startup. In
 /// authority mode the enrollment set decides who writes, so setting the
 /// variable at all refuses startup rather than suggesting it does something.
 const ALLOW_UNAUTHENTICATED_WRITES: &str = "GRANARY_ALLOW_UNAUTHENTICATED_WRITES";

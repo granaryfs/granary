@@ -1,16 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use super::super::fixtures::{LIBIDN2, n};
 use super::super::path_info::{self, NarHash};
 use super::*;
 
 const HELLO_V2: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
 const HELLO: &str = "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3";
-const LIBIDN2: &str = "b595iz5p53fs9lgf9204vrcmis10b2pp-libidn2-2.3.8";
-
-fn n(s: &str) -> StoreBasename {
-    StoreBasename::parse(s).expect(s)
-}
 
 /// A synthetic basename: `i` in the hash part, `name` after it.
 fn syn(i: usize, name: &str) -> StoreBasename {
@@ -179,6 +175,21 @@ fn diagnostics_are_bounded_and_counted() {
     assert_eq!(err.total, 40);
     assert_eq!(err.problems.len(), MAX_DIAGNOSTICS);
     assert!(err.to_string().ends_with("; 24 more not shown"), "{err}");
+}
+
+#[test]
+fn refusal_displays_the_total_problems_and_omitted_count() {
+    let err = PlanError {
+        problems: vec![Problem::NoRoots, Problem::InvalidPath(n(HELLO))],
+        total: 5,
+    };
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "closure refused: 5 problem(s); no roots requested; \
+             {HELLO}: not valid in the store; 3 more not shown"
+        )
+    );
 }
 
 #[test]

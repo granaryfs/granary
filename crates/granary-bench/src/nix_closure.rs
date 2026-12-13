@@ -22,6 +22,8 @@
 //! - [`staging`]: proving a staged copy is representable in a Granary tree.
 //! - [`preflight`]: the command boundary, GC-root lifetime and call order.
 
+use core::fmt;
+
 pub mod path_info;
 pub mod plan;
 pub mod preflight;
@@ -37,3 +39,22 @@ pub const QUALIFIED_NIX_VERSION: &str = "nix (Nix) 2.34.6";
 /// Upper bound on the problems one refusal reports. The total count is
 /// always reported, so a long list is visibly truncated, never silently.
 pub const MAX_DIAGNOSTICS: usize = 16;
+
+fn fmt_problems(
+    f: &mut fmt::Formatter<'_>,
+    total: usize,
+    problems: &[impl fmt::Display],
+) -> fmt::Result {
+    write!(f, "{total} problem(s)")?;
+    for problem in problems {
+        write!(f, "; {problem}")?;
+    }
+    let omitted = total.saturating_sub(problems.len());
+    if omitted > 0 {
+        write!(f, "; {omitted} more not shown")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod fixtures;
