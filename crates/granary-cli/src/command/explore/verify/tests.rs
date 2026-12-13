@@ -74,8 +74,24 @@ fn enter_starts_one_scan_with_the_native_path() {
 
 #[test]
 fn narrow_view_can_scroll_the_escaped_root() {
-    let root = PathBuf::from("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\x1b");
-    let mut view = VerifyView::new(root);
+    let mut view = long_root_view();
+    assert_root_scroll_survives_resize(&mut view, "Ready", "Enter run  E path");
+}
+
+#[test]
+fn running_view_keeps_the_escaped_root_position_across_resize() {
+    let mut view = long_root_view();
+    let (_sent, received) = mpsc::channel();
+    view.handle_key(&Key::Enter, |_| Ok(received));
+    assert_root_scroll_survives_resize(&mut view, "Checking...", "Ctrl-C interrupt");
+}
+
+fn long_root_view() -> VerifyView {
+    VerifyView::new("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\x1b".into())
+}
+
+fn assert_root_scroll_survives_resize(view: &mut VerifyView, status: &str, keys: &str) {
+    let no_scan = |_| panic!("scroll must not start a scan");
     let size = Size { cols: 20, rows: 5 };
     let first = view.frame(size, Appearance::Plain);
     assert!(first.contains("Root: abc"));
@@ -83,12 +99,24 @@ fn narrow_view_can_scroll_the_escaped_root() {
     assert!(!first.contains(r"\x1B"));
     let mut last = Frame::default();
     for _ in 0..4 {
-        view.handle_key(&Key::Down, |_| panic!("scroll must not start a scan"));
+        view.handle_at(&Key::Down, size, no_scan);
         last = view.frame(size, Appearance::Plain);
     }
     assert!(last.contains(r"\x1B"));
-    assert!(last.contains("Ready"));
-    assert!(last.contains("Enter run  E path"));
+    assert!(last.contains(status));
+    assert!(last.contains(keys));
+
+    let tall = Size { cols: 20, rows: 12 };
+    let full = view.frame(tall, Appearance::Plain);
+    assert!(full.contains("Root: abc") && full.contains(r"\x1B"));
+    assert!(!full.contains("Up/Down scroll"));
+    assert!(view.frame(size, Appearance::Plain).contains(r"\x1B"));
+
+    view.frame(tall, Appearance::Plain);
+    view.handle_at(&Key::Down, tall, no_scan);
+    assert!(view.frame(size, Appearance::Plain).contains(r"\x1B"));
+    view.handle_at(&Key::Up, size, no_scan);
+    assert!(!view.frame(size, Appearance::Plain).contains(r"\x1B"));
 }
 
 #[test]
@@ -254,6 +282,18 @@ fn compact_verify_summary_scrolls_up_immediately_after_repeated_down() {
     assert!(bottom.contains("3.................."));
     assert!(bottom.contains("4.................."));
     assert_eq!(view.first, 3);
+
+    let tall = Size { cols: 20, rows: 12 };
+    assert!(
+        !view
+            .frame(tall, Appearance::Plain)
+            .contains("Up/Down scroll")
+    );
+    view.handle_at(&Key::Down, tall, no_scan);
+    assert!(
+        view.frame(size, Appearance::Plain)
+            .contains("4..................")
+    );
 
     view.handle_at(&Key::Up, size, no_scan);
     let previous = view.frame(size, Appearance::Plain);

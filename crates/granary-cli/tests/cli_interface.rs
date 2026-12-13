@@ -5,29 +5,14 @@ use std::os::{
     fd::OwnedFd,
     unix::{net::UnixStream, process::CommandExt as _},
 };
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
 #[expect(
     dead_code,
-    reason = "the interface suite only uses gran_command from shared test support"
+    reason = "the interface suite uses the command runners from shared test support"
 )]
 mod support;
-use support::gran_command;
-
-/// Run `gran <args>` without inheriting a logging or color preference, so
-/// the caller's environment cannot change the result.
-fn run(args: &[&str]) -> Output {
-    gran_command()
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("run gran {args:?}: {error}"))
-}
-
-fn stdout(output: Output) -> String {
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap_or_else(|error| panic!("decode stdout: {error}"))
-}
+use support::{gran_command, run, stdout};
 
 #[test]
 fn attached_global_values_match_space_values() {
@@ -128,7 +113,7 @@ fn help_to_a_closed_reader_is_best_effort() {
         let (closed, writer) =
             UnixStream::pair().unwrap_or_else(|error| panic!("socket pair: {error}"));
         drop(closed);
-        let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+        let output = gran_command()
             .args(args)
             .stdout(Stdio::from(OwnedFd::from(writer)))
             .output()
@@ -156,7 +141,7 @@ fn help_reports_another_stdout_write_failure() {
         let stdout = full
             .try_clone()
             .unwrap_or_else(|error| panic!("clone /dev/full: {error}"));
-        let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+        let output = gran_command()
             .args(args)
             .stdout(Stdio::from(stdout))
             .output()
@@ -297,7 +282,7 @@ fn help_has_short_sections_and_color_respects_the_requested_mode() {
 
 #[test]
 fn help_skips_log_initialization_and_leaves_usage_failures_on_stderr() {
-    let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+    let output = gran_command()
         .env("GRANARY_LOG_FORMAT", "invalid")
         .args(["--log-filter", "info", "cat", "--help"])
         .output()
@@ -428,7 +413,7 @@ fn mount_helper_usage_diagnostics_name_the_helper_once() {
             "expected 2 positional arguments (device, dir), got 1",
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+        let output = gran_command()
             .arg0("mount.gran")
             .args(args)
             .output()
@@ -1296,28 +1281,8 @@ fn overlay_parse_failures_name_the_problem() {
             &["overlay", "reconcile", "--store-dir"],
             "gran overlay reconcile: --store-dir needs a value; run 'gran overlay reconcile --help' for usage.\n",
         ),
-    ] {
-        let output = run(args);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            expected,
-            "{args:?}"
-        );
-    }
-}
-
-/// An unknown discard option is named on one line, never echoed with a
-/// value the caller typed, as the parser unit test asserts
-/// (`overlay_discard/tests.rs`). An attached `--name=value` is not
-/// option-shaped, so it is refused as an operand and no part of the word
-/// is echoed.
-#[test]
-fn overlay_discard_refuses_an_unknown_option_by_name() {
-    for (args, expected) in [
         (
-            &["overlay", "discard", "--frobnicate"][..],
+            &["overlay", "discard", "--frobnicate"],
             "gran overlay discard: unknown option --frobnicate; run 'gran overlay discard --help' for usage.\n",
         ),
         (

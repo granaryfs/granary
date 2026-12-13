@@ -429,6 +429,11 @@ fn a_failed_refresh_keeps_the_earlier_observation_separately() {
     let body = view.body(100);
     assert!(!body.contains("Earlier"), "{body}");
     assert!(body.contains("Sequence 8"));
+
+    view.fail("read could not start".into());
+    let body = view.body(100);
+    assert!(body.contains("Earlier     Observed"), "{body}");
+    assert!(body.contains("Head        Sequence 8"), "{body}");
 }
 
 #[test]
@@ -543,6 +548,11 @@ fn a_resize_keeps_the_field_at_the_top_of_the_body() {
         view.handle(&Key::Down, narrow, || panic!("scrolling must not read"));
         steps += 1;
     }
+    let tall = Size {
+        cols: 80,
+        rows: 100,
+    };
+    view.handle(&Key::Down, tall, || panic!("scrolling must not read"));
     let wide = Size { cols: 80, rows: 6 };
     let top = top_body_row(&view.frame(wide, Appearance::Plain));
     assert!(top.starts_with("Head"), "{top}");

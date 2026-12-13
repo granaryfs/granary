@@ -8,7 +8,7 @@ use std::os::unix::{ffi::OsStringExt as _, fs::symlink};
 use super::*;
 use crate::tests::ScratchDir;
 
-fn list_path(path: &Path) -> io::Result<Listing> {
+pub(super) fn list_path(path: &Path) -> io::Result<Listing> {
     list(Arc::new(open_root(path)?))
 }
 
@@ -124,7 +124,12 @@ fn row_and_typed_child_routes_refuse_a_stale_identity_before_classifying() {
     }
     for path in [PathBuf::from("./selected/."), root.0.join("./selected//.")] {
         assert!(!picker.key(&Key::Character('E'), SIZE, Appearance::Plain));
-        picker.editor.as_mut().unwrap().text = path.into_os_string().into_string().unwrap();
+        assert!(!picker.key(&Key::Clear, SIZE, Appearance::Plain));
+        let paste = Key::Paste {
+            search: String::new(),
+            path: Some(path.into_os_string().into_string().unwrap()),
+        };
+        assert!(!picker.key(&paste, SIZE, Appearance::Plain));
         assert!(!picker.key(&Key::Enter, SIZE, Appearance::Plain));
         assert_eq!(reply(&mut picker).err().unwrap(), refusal);
     }
@@ -432,18 +437,4 @@ fn explicit_paths_keep_ancestor_aliases_and_resolve_trailing_dotdot_once() {
         listing.root.path().file_name(),
         Some(std::ffi::OsStr::new("actual"))
     );
-}
-
-#[test]
-fn refusal_bytes_are_escaped_and_the_notice_wraps() {
-    let root = ScratchDir::new();
-    let picker = Picker {
-        listing: Some(list_path(&root.0).unwrap()),
-        notice: Some("cannot read \x1b\n0123456789ABCDEFGHIJKLMNO".into()),
-        ..Picker::default()
-    };
-    let frame = picker.frame(Size { cols: 24, rows: 12 }, Appearance::Plain);
-    assert!(frame.contains(r"cannot read \x1B\x0A"));
-    assert!(frame.contains("ABCDEFGHIJKLMNO"));
-    assert!(frame.contains("Use this folder"));
 }

@@ -37,7 +37,7 @@ def resize(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-class Terminal:
+class Terminal(Screen):
     """One `gran` run on a pseudo-terminal under a minimal job-control shell.
 
     The child side is the terminal's session leader. Like a job-control
@@ -101,38 +101,15 @@ class Terminal:
                 os.write(report_write, b"exit %d %s\n" % (code, b"restored" if same else b"raw"))
                 os._exit(0)
         os.close(report_write)
-        self.pid, self.fd, self.report = pid, fd, report_read
-        self.screen = b""
+        super().__init__(fd)
+        self.pid, self.report = pid, report_read
         self.reports = b""
         line = self.report_line()
         assert line.startswith("pid "), line
         self.gran = int(line[4:])
 
-    def read_some(self, deadline):
-        if not select.select([self.fd], [], [], max(0, deadline - time.monotonic()))[0]:
-            return False
-        try:
-            chunk = os.read(self.fd, 65536)
-        except OSError as error:
-            if error.errno != errno.EIO:
-                raise
-            return False
-        self.screen += chunk
-        return bool(chunk)
-
     def expect(self, *needles, absent=(), entered=0):
-        """Wait until the displayed rows hold every needle and none of
-        `absent`, after the console entered the alternate screen at least
-        `entered` times (so a frame from before a suspend cannot match)."""
-        deadline = time.monotonic() + 8
-        while True:
-            screen = self.screen
-            if screen.count(ENTER) >= entered:
-                visible, update, _ = snapshot(screen)
-                if update and all(n in visible for n in needles) and not any(a in visible for a in absent):
-                    return update
-            if time.monotonic() >= deadline or not self.read_some(deadline):
-                raise AssertionError((needles, absent, self.screen[-1500:]))
+        return super().expect(*needles, absent=absent, entered=entered, raw_update=True)
 
     def send(self, keys):
         os.write(self.fd, keys)
@@ -169,16 +146,30 @@ class Terminal:
 
     def finish(self):
         line = self.report_line()
-        while self.read_some(time.monotonic() + 0.2):
-            pass
-        os.waitpid(self.pid, 0)
-        os.close(self.fd)
-        os.close(self.report)
+        self.finish_quietly()
         return line
 
 
 def env(**extra):
     return {**BASE_ENV, "TERM": "xterm", "LANG": "C.UTF-8", **extra}
+
+
+def palette_freshness():
+    # Feed the palette matcher a single update followed by EOF.
+    reader, writer = os.pipe()
+    try:
+        with os.fdopen(writer, "wb") as stream:
+            stream.write(ENTER + BEGIN_FRAME + b"\x1b[2;1Hthresh\x1b[K" + END_FRAME)
+        term = Terminal.__new__(Terminal)
+        Screen.__init__(term, reader)
+        term.expect(b"thresh", absent=(b"overlay",), entered=1)
+        try:
+            term.expect(b"thresh", absent=(b"overlay",), entered=1)
+        except AssertionError:
+            return
+        raise AssertionError("palette accepted the same frame twice")
+    finally:
+        os.close(reader)
 
 
 def palette_plain():
@@ -273,7 +264,7 @@ def palette_interrupt():
 
 
 def stall(term):
-    """Queue over 100 KB of selection changes without reading the PTY."""
+    """Send selection changes without reading the PTY, skipping blocked writes."""
     mark = len(term.screen)
     # Non-blocking: if the console stops reading keys, the setup must not
     # hang on a full input queue; the assertions after it then fail.
@@ -290,9 +281,8 @@ def stall(term):
 
 
 def stalled(term, mark):
-    """After the run, prove the terminal's queue was full: a reader would
-    have received over 100 KB of redraws; a full queue holds a few KB on
-    macOS and under 100 KB on Linux."""
+    """Check the output bound and balanced frame markers. Queued input
+    can suppress redraws, so the byte count cannot establish queue fullness."""
     received = len(term.screen) - mark
     assert 0 < received < 100_000, ("terminal output did not stall", received)
     updates = term.screen[mark:]
@@ -305,7 +295,7 @@ def palette_stalled_output():
     # every update that starts can finish even with no further POLLOUT.
     term = Terminal(["explore"], env(NO_COLOR="1"), cols=32)
     term.expect(b"thresh")
-    # Each key redraws the screen; nothing reads it from here on.
+    # Send selection changes while leaving the terminal output unread.
     mark = stall(term)
     # One signal ends the console with the modes restored; leaving the
     # alternate screen waits a bounded time for the stalled terminal.
@@ -522,6 +512,7 @@ def other_commands():
 
 
 CASES = {
+    "palette-freshness": palette_freshness,
     "palette-plain": palette_plain,
     "palette-color": palette_color,
     "palette-interrupt": palette_interrupt,

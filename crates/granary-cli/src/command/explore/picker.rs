@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use granary_client::{VerifyChild, VerifyChildMetadata, VerifyRoot, VerifyRootKind};
 
 use super::details::{Details, Panel};
-use super::verify::{self, PathEditor};
+use super::verify::{self, Edit, PathEditor};
 use super::{Appearance, Event, Key, Size, tty, visible_first};
 
 mod presentation;
@@ -396,15 +396,13 @@ impl Picker {
             return false;
         }
         if let Some(editor) = &mut self.editor {
-            match key {
-                Key::Escape => self.editor = None,
-                Key::Enter if editor.text.is_empty() => editor.error = Some("Enter a path"),
-                Key::Enter => {
-                    let entered = PathBuf::from(std::mem::take(&mut editor.text));
+            match editor.handle_key(key) {
+                Edit::Editing => {}
+                Edit::Cancelled => self.editor = None,
+                Edit::Accepted(entered) => {
                     self.editor = None;
                     self.entered_path(entered);
                 }
-                _ => editor.handle_key(key),
             }
             return false;
         }

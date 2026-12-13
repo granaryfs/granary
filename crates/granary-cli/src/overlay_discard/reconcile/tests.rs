@@ -106,6 +106,16 @@ fn reconcile_row_refusals_preserve_tsv_and_report_events() {
     ).as_bytes());
 }
 
+fn reconcile_row(status: &str) -> String {
+    let scope = "11".repeat(32);
+    let writer = "22".repeat(16);
+    let incarnation = "33".repeat(32);
+    let publication = "44".repeat(16);
+    format!(
+        "overlay-reconcile-v1\t{scope}\tvol\t{writer}\t{incarnation}\t{publication}\t{status}\t-\t-\t-\n"
+    )
+}
+
 #[test]
 fn reconcile_row_output_probe() {
     for (status, reason, exit) in [
@@ -121,13 +131,7 @@ fn reconcile_row_output_probe() {
             ExitCode::FAILURE,
         ),
     ] {
-        let scope = "11".repeat(32);
-        let writer = "22".repeat(16);
-        let incarnation = "33".repeat(32);
-        let publication = "44".repeat(16);
-        let row = format!(
-            "overlay-reconcile-v1\t{scope}\tvol\t{writer}\t{incarnation}\t{publication}\t{status}\t-\t-\t-\n"
-        );
+        let row = reconcile_row(status);
         let mut output = Vec::new();
         assert_eq!(
             write_rows([(&row, reason)], &mut output, &std::io::stderr),
@@ -139,13 +143,7 @@ fn reconcile_row_output_probe() {
 
 #[test]
 fn reconcile_output_failures_refuse_for_durability() {
-    let row = format!(
-        "overlay-reconcile-v1\t{}\tvol\t{}\t{}\t{}\tnot-landed\t-\t-\t-\n",
-        "11".repeat(32),
-        "22".repeat(16),
-        "33".repeat(32),
-        "44".repeat(16),
-    );
+    let row = reconcile_row("not-landed");
     let mut write_error = crate::tests::InventoryWriter {
         fail_after: Some(0),
         ..crate::tests::InventoryWriter::default()

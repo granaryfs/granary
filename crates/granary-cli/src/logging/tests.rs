@@ -1269,11 +1269,11 @@ fn a_set_id_process_strips_a_switch_given_a_value_and_goes_on() {
     assert_eq!(tainted.args, args(&["thresh", "f"]));
 }
 
-/// The set-ID strip reads `-q` as `--quiet`, never takes a global option as a
-/// separate value, and takes a dash-prefixed word after a value option as
-/// that option's value (`-backup`), as `split` would.
+/// The set-ID strip leaves the same arguments whether `-q` is a switch
+/// or the separate value of `--log-file`. A word beginning with `--`
+/// starts another option, while `-backup` is consumed as a value.
 #[test]
-fn a_set_id_process_strips_short_quiet_and_never_swallows_a_global_option() {
+fn a_set_id_process_leaves_the_verb_after_stripping_global_options() {
     for (given, left) in [
         (&["-q", "thresh", "f"][..], &["thresh", "f"][..]),
         (&["--log-file", "-q", "thresh", "f"], &["thresh", "f"]),

@@ -25,7 +25,7 @@ use granary_core::root::VolumeName;
 use granary_core::sheaf::Timestamp;
 use granary_net::pin::SpkiPin;
 
-use crate::{logging::split_attached_long_option, publication_report::hex};
+use crate::{command::split_attached_long_option, publication_report::hex};
 
 use super::{Appearance, Event, Frame, Key, Size, line, revision, terminal_char, tty};
 
@@ -63,10 +63,9 @@ pub(in crate::command) fn requested(operands: &[OsString]) -> bool {
 
 /// Parse the Status endpoint, TLS pins and optional revision signing key.
 ///
-/// Like `gran cat`, `--pin` is required and `GRANARY_TLS_PINS` is not read:
-/// the endpoint and its trust are both named on this command line. Also like
-/// `gran cat`, a repeated `--endpoint` takes the last value and repeated
-/// `--pin` values add up; only `--status` must appear once.
+/// As with a bare-volume `gran cat` read, the command line must supply
+/// `--pin`. The parser ignores `GRANARY_TLS_PINS`, keeps the last
+/// `--endpoint` and accumulates pins. Only `--status` must appear once.
 pub(in crate::command) fn parse(operands: &[OsString]) -> Result<Target, String> {
     let mut volume = None;
     let mut endpoint = None;
@@ -195,7 +194,7 @@ pub(super) fn drive(
             continue;
         }
         // A frame gives way to an arriving key or signal, so every event but
-        // Idle (nothing arrived) draws again.
+        // Idle (no decoded event) draws again.
         redraw = true;
         match session.event(view.pending.is_some())? {
             Event::Resize => size = session.size()?,
@@ -316,8 +315,7 @@ impl Reading {
             Outcome::Refused(_) => "Refused",
             Outcome::Unavailable(_) => "Unavailable",
             Outcome::Internal => "Server error",
-            // Each failure names its kind, so even the compact view tells
-            // them apart.
+            // The compact view clips the kind if only the prefix fits.
             Outcome::Failed(Failure::Local(_)) => "Read failed: not sent",
             Outcome::Failed(Failure::Transport(_)) => "Read failed: exchange",
             Outcome::Failed(Failure::Elapsed) => "Read failed: deadline",
@@ -446,14 +444,18 @@ impl StatusView {
         true
     }
 
-    /// A read that produced no answer. The previous result is no longer
-    /// current; an observation stays visible as the earlier one.
-    fn fail(&mut self, error: String) {
+    fn preserve_observation(&mut self) {
         if let Some(previous) = self.current.take()
             && matches!(previous.outcome, Outcome::Observed(_))
         {
             self.last_observed = Some(previous);
         }
+    }
+
+    /// A read that produced no answer. The previous result is no longer
+    /// current; an observation stays visible as the earlier one.
+    fn fail(&mut self, error: String) {
+        self.preserve_observation();
         self.start_error = Some(error);
         self.anchor = (0, 0);
     }
@@ -462,10 +464,8 @@ impl StatusView {
         self.start_error = None;
         if matches!(reading.outcome, Outcome::Observed(_)) {
             self.last_observed = None;
-        } else if let Some(previous) = self.current.take()
-            && matches!(previous.outcome, Outcome::Observed(_))
-        {
-            self.last_observed = Some(previous);
+        } else {
+            self.preserve_observation();
         }
         self.current = Some(reading);
         self.anchor = (0, 0);
@@ -496,12 +496,9 @@ impl StatusView {
                 let rows = wrap_rows(&self.body(width), width);
                 let last = rows.len().saturating_sub(body_height(size));
                 let first = self.first(&rows, last);
-                let next = if matches!(key, Key::Up) {
-                    first.saturating_sub(1)
-                } else {
-                    (first + 1).min(last)
-                };
-                self.anchor = anchor_of(&rows, next);
+                if let Some(next) = super::details::scroll_step(key, first, last) {
+                    self.anchor = anchor_of(&rows, next);
+                }
             }
             _ => {}
         }

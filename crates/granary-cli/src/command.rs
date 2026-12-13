@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::process::ExitCode;
 
 use crate::{
@@ -18,6 +19,16 @@ mod explore;
 pub(crate) mod profile;
 
 use completion::Value::{self, Choices, Path, Switch, TrustWord, Word};
+
+/// Split only an attached long option. Its value can be a native path.
+pub(crate) fn split_attached_long_option(arg: &OsStr) -> Option<(&str, &OsStr)> {
+    let mut parts = arg.as_bytes().splitn(2, |&byte| byte == b'=');
+    let name = std::str::from_utf8(parts.next()?).ok()?;
+    if name.len() <= 2 || !name.starts_with("--") {
+        return None;
+    }
+    Some((name, OsStr::from_bytes(parts.next()?)))
+}
 
 struct Command {
     name: &'static str,
@@ -646,18 +657,8 @@ fn write_information<T: AsRef<str>>(render: impl FnOnce(bool) -> T) -> ExitCode 
     }
 }
 
-/// `gran cat`'s help, HOISTED OUT of [`crate::usage`] so a row can read it.
-///
-/// **The honest-guarantee rule binds this text.** It says
-/// it in as many words: neither the CLI's help nor its output
-/// may claim signature verification on the no-key path — and
-/// no mode may claim FRESHNESS, since the seq comes from
-/// the untrusted store's `max_seq`. The runtime warning in
-/// [`crate::reader_verifier`] is checked against exactly that list of forbidden
-/// words because its sink is a parameter; an inline `eprintln!` literal
-/// is unreachable from any assertion, which is how a claim gets added
-/// here and stays. So the literal moves out and the same loop runs over
-/// it.
+/// A signature identifies the publisher. The store chooses the head
+/// sequence, so even a valid signature cannot establish freshness.
 pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --pin sha256/... \
      [--root-key ed25519:<64 hex>] [--seq N] [--expect-root blake3:<64 lowercase hex>] [--cache-dir <path>]\n\
      gran cat <volume>@<profile> <path> [--seq N] [--expect-root blake3:<64 lowercase hex>] [--cache-dir <path>] \
@@ -665,13 +666,11 @@ pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --p
      \x20        A saved profile supplies the endpoint, TLS pins and mandatory publisher key.\n\
      \x20        Profile reads require a live pinned connection and a valid publisher signature;\n\
      \x20        they are never served from the cache when the transport is unreachable.\n\
-     \x20        WITH --root-key: the content, the structure AND the root \
-     SIGNATURE are checked.\n\
-     \x20        WITHOUT it: content and structure only — the bytes are what \
-     SOME writer\n\
-     \x20        published, not a writer you trust. Neither mode says the head \
-     is the\n\
-     \x20        newest one: the seq comes from the store being read.\n\
+     \x20        For a bare volume, --root-key adds a root SIGNATURE check to\n\
+     \x20        the content and structure checks. Without that key the bytes\n\
+     \x20        are what SOME writer published. You cannot tell which writer.\n\
+     \x20        Neither form proves the head is the newest one. The store\n\
+     \x20        supplies the sequence number.\n\
      \x20        --seq N reads exactly seq N instead of the head — the manual \
      way out of\n\
      \x20        a volume whose head one planted root has made unreadable. It \
@@ -683,41 +682,30 @@ pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --p
      \x20        on stderr. A closed or stalled stderr does not stop the read.\n\
      \x20        --expect-root compares the content ID of the entire root object.\n\
      \x20        A mismatch exits 1 with no file bytes, even at the same seq.\n\
-     \x20        --cache-dir <path> caches fetched objects and roots on disk, \
-     reused\n\
-     \x20        across runs. It is bound to ONE trust configuration — the \
-     endpoint, the\n\
-     \x20        pin set, and whether --root-key was given — and naming a \
-     different one\n\
-     \x20        against the same directory is refused rather than silently \
-     mixed. When\n\
-     \x20        the transport is unreachable and this cache already holds a \
-     resolvable\n\
-     \x20        head, a --root-key reader is served the cached tree instead of \
-     failing:\n\
-     \x20        every object is re-hashed on read, the served head is \
-     possibly stale,\n\
-     \x20        and the read is always announced on stderr. A reader with no \
-     --root-key\n\
-     \x20        never degrades this way — with no key to check a cached root \
-     against,\n\
-     \x20        it reports the transport failure instead.";
+     \x20        --cache-dir <path> caches objects and roots across runs. A\n\
+     \x20        directory accepts one trust configuration. It records the\n\
+     \x20        endpoint, a digest of the pin set and, when present, a digest\n\
+     \x20        of the publisher key. A different configuration is refused.\n\
+     \x20        Only bare-volume reads with --root-key can use a cached head\n\
+     \x20        when the transport is unreachable. A cached head must resolve.\n\
+     \x20        Every object is re-hashed on read. This possibly stale read is\n\
+     \x20        announced on stderr.";
 
 /// `gran explore`'s help.
 const EXPLORE_HELP: &str = "gran explore [--verify <store-or-cache-root>]\n\
      gran explore --status <volume> --endpoint <url> --pin sha256/... [--root-key <key>]\n\
      gran explore --list [<prefix>]\n\
-     \x20        Opens a read-only palette of gran's commands on an interactive\n\
-     \x20        terminal: type to filter, Enter or Shift-H for a command's help,\n\
-     \x20        ? for keys. It runs no command and writes no file. It must run in\n\
-     \x20        the foreground, with standard input and output on the terminal\n\
-     \x20        and TERM set and not dumb; otherwise it exits 2.\n\
-     \x20        Choosing verify in the palette browses folders, says whether\n\
-     \x20        the one selected is a store or a cache, and runs the read-only\n\
-     \x20        integrity check of gran verify on it with V.\n\
-     \x20        --verify opens that check for <store-or-cache-root> directly.\n\
-     \x20        The console checks the directory it opened, never a\n\
-     \x20        replacement at the same path.\n\
+     \x20        Type to filter the read-only palette. Enter opens the selection,\n\
+     \x20        Shift-H shows command help and ? lists shortcuts. The palette\n\
+     \x20        requires a foreground terminal on standard input and output\n\
+     \x20        with TERM set to a type other than dumb. Otherwise it exits 2.\n\
+     \x20        Enter on verify opens a folder picker that identifies stores\n\
+     \x20        and caches. Press Enter to choose a folder and open the\n\
+     \x20        confirmation, then V to run the read-only integrity check.\n\
+     \x20        The palette runs no other command.\n\
+     \x20        --verify opens the check directly. Press Enter to start it.\n\
+     \x20        The starting directory stays open until you choose another\n\
+     \x20        path with E. The check opens an edited path when it starts.\n\
      \x20        --list prints the commands whose names start with <prefix>, or\n\
      \x20        every command, one per line with its summary.\n\
      \x20        --status opens a read-only view of a server volume's status, read\n\

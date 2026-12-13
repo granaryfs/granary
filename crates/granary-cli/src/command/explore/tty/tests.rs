@@ -22,30 +22,39 @@ fn two_rows(first: &str, second: &str) -> Frame {
 }
 
 #[track_caller]
-fn capture(redraw: &mut Redraw, frame: Frame) -> Vec<u8> {
+fn capture(redraw: &mut Redraw, frame: Frame) -> Vec<(GiveWay, Vec<u8>)> {
     let mut output = Vec::new();
     redraw
-        .draw(frame, SIZE, Appearance::Plain, |bytes, _| {
-            output.extend_from_slice(bytes);
+        .draw(frame, SIZE, Appearance::Plain, |bytes, give_way| {
+            output.push((give_way, bytes.to_vec()));
             Ok(Written::Complete)
         })
         .unwrap();
     output
 }
 
+#[track_caller]
+fn capture_frame(redraw: &mut Redraw, frame: Frame) -> Vec<u8> {
+    let mut writes = capture(redraw, frame);
+    assert_eq!(writes.len(), 1, "expected exactly one frame write");
+    let (give_way, bytes) = writes.pop().unwrap();
+    assert!(matches!(give_way, GiveWay::Frame));
+    bytes
+}
+
 #[test]
 fn unchanged_frame_writes_nothing() {
     let mut redraw = Redraw::default();
-    assert!(!capture(&mut redraw, two_rows("first", "second")).is_empty());
+    assert!(!capture_frame(&mut redraw, two_rows("first", "second")).is_empty());
     assert!(capture(&mut redraw, two_rows("first", "second")).is_empty());
 }
 
 #[test]
 fn changed_row_is_positioned_and_erased_to_the_end() {
     let mut redraw = Redraw::default();
-    capture(&mut redraw, two_rows("first", "second"));
+    capture_frame(&mut redraw, two_rows("first", "second"));
     assert_eq!(
-        capture(&mut redraw, two_rows("first", "new")),
+        capture_frame(&mut redraw, two_rows("first", "new")),
         b"\x1b[?2026h\x1b[?25l\x1b[2;1Hnew\x1b[K\x1b[?2026l"
     );
 }
@@ -55,11 +64,11 @@ fn shorter_frame_erases_disappeared_rows() {
     let mut redraw = Redraw::default();
     let mut longer = two_rows("first", "second");
     longer.span(5, 1, 4, "last".into());
-    capture(&mut redraw, longer);
+    capture_frame(&mut redraw, longer);
     let mut shorter = Frame::default();
     shorter.span(1, 1, 5, "first".into());
     assert_eq!(
-        capture(&mut redraw, shorter),
+        capture_frame(&mut redraw, shorter),
         b"\x1b[?2026h\x1b[?25l\x1b[2;1H\x1b[K\x1b[5;1H\x1b[K\x1b[?2026l"
     );
 }
@@ -69,10 +78,10 @@ fn moving_the_cursor_without_changing_rows_only_positions_it() {
     let mut redraw = Redraw::default();
     let mut frame = two_rows("first", "second");
     frame.show_cursor(1, 1);
-    capture(&mut redraw, frame);
+    capture_frame(&mut redraw, frame);
     let mut frame = two_rows("first", "second");
     frame.show_cursor(1, 2);
-    assert_eq!(capture(&mut redraw, frame), b"\x1b[1;2H");
+    assert_eq!(capture_frame(&mut redraw, frame), b"\x1b[1;2H");
 }
 
 #[test]
@@ -83,11 +92,13 @@ fn possibly_wrapping_row_forces_full_repaints_until_replaced() {
         frame
     }
     let mut redraw = Redraw::default();
-    capture(&mut redraw, two_rows("first", "second"));
-    assert!(capture(&mut redraw, wide_frame()).starts_with(b"\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J"));
+    capture_frame(&mut redraw, two_rows("first", "second"));
+    assert!(
+        capture_frame(&mut redraw, wide_frame()).starts_with(b"\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J")
+    );
     assert!(capture(&mut redraw, wide_frame()).is_empty());
     assert!(
-        capture(&mut redraw, two_rows("first", "second"))
+        capture_frame(&mut redraw, two_rows("first", "second"))
             .starts_with(b"\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J")
     );
 }
@@ -150,14 +161,7 @@ fn first_frame_and_size_or_appearance_changes_clear_the_screen() {
 #[test]
 fn interrupted_frame_ends_synchronization_and_forces_a_repaint() {
     let mut redraw = Redraw::default();
-    redraw
-        .draw(
-            two_rows("first", "second"),
-            SIZE,
-            Appearance::Plain,
-            |_, _| Ok(Written::Complete),
-        )
-        .unwrap();
+    capture_frame(&mut redraw, two_rows("first", "second"));
 
     let mut output = Vec::new();
     redraw
@@ -182,19 +186,10 @@ fn interrupted_frame_ends_synchronization_and_forces_a_repaint() {
         .unwrap();
     assert_eq!(output, b"\x1b[?2026h\x1b[0m\x1b[?2026l");
 
-    redraw
-        .draw(
-            two_rows("first", "second"),
-            SIZE,
-            Appearance::Plain,
-            |bytes, _| {
-                assert!(bytes.windows(4).any(|bytes| bytes == b"\x1b[2J"));
-                assert!(bytes.windows(5).any(|bytes| bytes == b"first"));
-                assert!(bytes.ends_with(b"\x1b[?2026l"));
-                Ok(Written::Complete)
-            },
-        )
-        .unwrap();
+    assert_eq!(
+        capture_frame(&mut redraw, two_rows("first", "second")),
+        b"\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J\x1b[1;1Hfirst\x1b[K\x1b[2;1Hsecond\x1b[K\x1b[J\x1b[?2026l"
+    );
 }
 
 #[test]
@@ -275,34 +270,24 @@ fn pending_end_marker_waits_for_writable_output() {
 #[test]
 fn frame_that_gives_way_before_writing_leaves_the_terminal_alone() {
     let mut redraw = Redraw::default();
-    redraw
-        .draw(Frame::default(), SIZE, Appearance::Plain, |_, _| {
-            Ok(Written::Complete)
-        })
-        .unwrap();
+    capture_frame(&mut redraw, Frame::default());
+    let mut calls = Vec::new();
     redraw
         .draw(
             two_rows("first", "second"),
             SIZE,
             Appearance::Plain,
             |_, give_way| {
-                assert!(matches!(give_way, GiveWay::Frame));
+                calls.push(give_way);
                 Ok(Written::Unstarted)
             },
         )
         .unwrap();
-    redraw
-        .draw(
-            Frame::default(),
-            SIZE,
-            Appearance::Plain,
-            |bytes, give_way| {
-                assert!(matches!(give_way, GiveWay::Frame));
-                assert!(bytes.windows(4).any(|bytes| bytes == b"\x1b[2J"));
-                Ok(Written::Complete)
-            },
-        )
-        .unwrap();
+    assert!(matches!(calls.as_slice(), [GiveWay::Frame]));
+    assert_eq!(
+        capture_frame(&mut redraw, Frame::default()),
+        b"\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J\x1b[J\x1b[?2026l"
+    );
 }
 
 #[test]

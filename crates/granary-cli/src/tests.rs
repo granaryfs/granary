@@ -33,8 +33,8 @@ use super::*;
 use crate::attach::{MountOutcome, MountScratchDir, mount_exit_code};
 #[cfg(feature = "conformance-breakage")]
 use crate::attach::{MountRefusal, mount_attempt_with_credentials};
+use crate::command::CAT_HELP;
 use crate::keys::SeedScratchDir;
-use crate::{attach::MOUNT_HELP, command::CAT_HELP};
 use std::fs::File;
 // Test-only: the combined `prepare`+`commit` convenience wrapper.
 // `cmd_publish` calls the two separately, so this
@@ -724,7 +724,7 @@ fn parse_publish_refuses_cache_dir_with_direct_s3() {
 
 /// **Cache-origin composition and keyed/keyless behavior, from the
 /// function the CLI actually calls** — never re-derived by the test.
-/// `cat` without `--root-key` composes `root_key_id: None`;
+/// Bare-volume `cat` without `--root-key` composes `root_key_id: None`;
 /// `--root-key` given composes `Some(CacheOrigin::root_key_digest)`;
 /// `endpoint_url` is the `--endpoint` value VERBATIM; `pin_set_digest`
 /// is `CacheOrigin::pin_set_digest` over the exact pin slice given.
@@ -1096,7 +1096,7 @@ fn cat_path(path: &str) -> Vec<Name> {
 /// different lists.
 const OVERCLAIMS: [&str; 5] = ["verified", "authentic", "signed by", "latest", "up to date"];
 
-/// **Test 7:** without `--root-key` the read PROCEEDS and the
+/// For a bare volume without `--root-key` the read proceeds and the
 /// operator is told, on stderr, exactly what was and was not
 /// checked. The warning is not decoration: the two modes
 /// differ in the guarantee they deliver, and a reader who is
@@ -2580,21 +2580,6 @@ fn cmd_mount_gran_reports_usage_on_an_unparseable_invocation() {
     assert_eq!(cmd_mount_gran(&args, &mut Vec::new()), ExitCode::from(2));
 }
 
-#[test]
-fn catalog_includes_mount_and_umount_help() {
-    // The same "never printed is never called" property CAT_HELP's
-    // own doc comment names, pinned for MOUNT_HELP too.
-    assert_eq!(
-        command::help_for(&[osstr("mount")]).as_deref(),
-        Some(MOUNT_HELP)
-    );
-    assert!(
-        command::help_for(&[osstr("umount")])
-            .unwrap()
-            .contains("gran umount <mountpoint>")
-    );
-}
-
 // ------------------------------------- set-ID refusals for harvest, thresh, verify and cat
 
 /// A credential snapshot that `set_id_refusal` must reject, and one it must
@@ -3565,42 +3550,6 @@ fn either_reading_of_stripped_logging_refuses_the_request_after_it() {
         after_stripped_logging_either(&ordinary, &ordinary, refusal.as_deref()),
         None
     );
-}
-
-/// Only an information request is answered before logging starts, so only
-/// it has its logging values checked there. A trailing `--help` that an
-/// option consumes as its value is not a help form: that invocation runs as
-/// an ordinary command, as on main. An ordinary verb is not a request either,
-/// so a set-ID run reaches the verb's own set-ID refusal.
-#[test]
-fn only_information_requests_are_answered_early() {
-    let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
-    for request in [
-        &["--version"][..],
-        &["help"],
-        &["help", "verify"],
-        &["verify", "--help"],
-        &["support-bundle", "--help"],
-        &["support-bundle", "-h"],
-        &["completion", "bash"],
-    ] {
-        assert!(command::request(&args(request)).is_some(), "{request:?}");
-    }
-    for ordinary in [
-        &["thresh", "x"][..],
-        &["support-bundle", "--output", "--help"],
-        &[
-            "support-bundle",
-            "--offline",
-            "--cache-dir",
-            "none",
-            "--output",
-            "-h",
-        ],
-        &["verify", "--", "--help"],
-    ] {
-        assert!(command::request(&args(ordinary)).is_none(), "{ordinary:?}");
-    }
 }
 
 #[test]

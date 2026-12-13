@@ -37,6 +37,7 @@ use granary_net::secure_random::OsSecureRandom;
 use tracing_subscriber::EnvFilter;
 
 use crate::admission::{ProcessCredentials, process_credentials};
+use crate::command::split_attached_long_option;
 use crate::terminal::Color;
 
 /// The flags this module owns, in the order the usage text lists them.
@@ -85,16 +86,6 @@ impl std::fmt::Debug for Flags {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Flags(<log-file>, <configuration>)")
     }
-}
-
-/// Split only an attached long option. Its value can be a native path.
-pub(crate) fn split_attached_long_option(arg: &OsStr) -> Option<(&str, &OsStr)> {
-    let mut parts = arg.as_bytes().splitn(2, |&byte| byte == b'=');
-    let name = std::str::from_utf8(parts.next()?).ok()?;
-    if name.len() <= 2 || !name.starts_with("--") {
-        return None;
-    }
-    Some((name, OsStr::from_bytes(parts.next()?)))
 }
 
 fn global_option(arg: &OsStr) -> Option<(&str, Option<&OsStr>)> {

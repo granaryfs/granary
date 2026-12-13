@@ -62,6 +62,19 @@ impl Color {
     }
 }
 
+/// Quote one POSIX shell word if it can be rendered literally on a
+/// single terminal line.
+pub(crate) fn shell_word(value: &std::ffi::OsStr) -> Option<String> {
+    let value = value.to_str()?;
+    (one_line(value) == value).then(|| shell_quote(value))
+}
+
+/// Quote text already known to fit on a single terminal line, such as
+/// the fields of a validated connection card.
+pub(crate) fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// `text` with every control character (newline, carriage return, escape,
 /// next line U+0085, and the rest) and the Unicode line and paragraph
 /// separators (U+2028, U+2029) written as their Rust escapes, so it prints
@@ -219,14 +232,10 @@ pub(crate) fn write_line_to<W: Write + Send + 'static>(
     false
 }
 
-/// A writer that hands each complete line to `report` (without its newline),
-/// so a library's diagnostics reach stderr through [`write_line`]'s
-/// bound instead of a direct, possibly blocking write. `flush` reports a
-/// final partial line. Once `report` says a line did not finish in time (for
-/// stderr: [`stderr_stalled`]), the destination is stalled and every later line is dropped, so the whole
-/// writer waits at most one bound, however many lines follow. Lines are
-/// decoded lossily: they are diagnostics, and a path in one is already shown
-/// lossily.
+/// Hand each complete line to `report` without its newline, decoding
+/// diagnostics lossily. `flush` reports a final partial line. With
+/// [`write_line`], each attempt has its own timeout. Once `report` returns
+/// false, the writer drops all later lines without waiting again.
 pub(crate) struct BoundedLines<R: FnMut(fmt::Arguments<'_>) -> bool> {
     pending: Vec<u8>,
     stalled: bool,

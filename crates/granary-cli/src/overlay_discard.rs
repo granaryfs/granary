@@ -50,8 +50,6 @@ pub(super) enum Problem {
     NoPins,
     /// `--client-cert` without `--client-key`, or the reverse.
     CredentialPair,
-    /// The publication options, together, are inconsistent.
-    Configuration,
     /// The endpoint, pins and context do not form a publication route.
     Route,
     /// A publisher key could not be read.
@@ -73,7 +71,6 @@ impl std::fmt::Display for Problem {
             Self::CredentialPair => {
                 f.write_str("--client-cert and --client-key must be given together")
             }
-            Self::Configuration => f.write_str("inconsistent publication options"),
             Self::Route => {
                 f.write_str("the endpoint, pins and credential context do not form a route")
             }

@@ -305,8 +305,8 @@ pub(super) enum Event {
     Suspend,
     Eof,
     Exit(u8),
-    /// No input, signal or redraw within one poll bound, reported only to a
-    /// caller that asked to be woken while it waits on other work.
+    /// A poll round produced no decoded event. Input may be incomplete,
+    /// as during a paste. Only callers waiting on other work request this.
     Idle,
 }
 

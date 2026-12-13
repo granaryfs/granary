@@ -166,15 +166,12 @@ impl SinkWorker {
     /// is a red rather than a hung suite. Safe after `close` even when `close`
     /// detached the handle: the worker still holds `Arc<Shared>` and still
     /// sets `finished` before it exits.
-    ///
-    /// Deliberately a copy of `close`'s wait — the same `finished` predicate
-    /// and the same poison handling — rather than a helper `close` calls
-    /// too: sharing the helper would move `close`'s wait into it and rewrite
-    /// production source, and this test-only change keeps production source
-    /// unchanged. The copy must keep matching `close`'s wait: a change to
-    /// the worker's completion signal belongs in both.
     #[cfg(test)]
     pub(crate) fn drained_wait(&self, bound: Duration) -> bool {
+        self.wait_finished(bound)
+    }
+
+    fn wait_finished(&self, bound: Duration) -> bool {
         let guard = match self.shared.finished.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -211,23 +208,7 @@ impl SinkWorker {
         // a worker blocked inside `write(2)` on a destination nobody drains
         // never becomes joinable, and waiting on that is the hang this bound
         // exists to refuse.
-        let finished = {
-            let guard = match self.shared.finished.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let (guard, _timeout) =
-                match self
-                    .shared
-                    .done
-                    .wait_timeout_while(guard, CLOSE_BOUND, |done| !*done)
-                {
-                    Ok(pair) => pair,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-            *guard
-        };
-        if finished {
+        if self.wait_finished(CLOSE_BOUND) {
             if let Some(handle) = self.handle.take() {
                 let _drained = handle.join();
             }
