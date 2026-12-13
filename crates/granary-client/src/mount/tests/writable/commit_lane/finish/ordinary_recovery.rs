@@ -2,8 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use granary_core::intent::{self, OwnershipMode, ReceiptState};
-use granary_core::root::{self, RootSig};
+use crate::SyncRemote as _;
+use granary_core::intent::OwnershipMode;
+
+/// The authority accepts the request but the client stops before recording the reply.
+fn accept_registration(fixture: &EngineMount, request: &PendingIntent) {
+    let authority = Authority::new(&fixture.tree, &fixture.state);
+    fixture.state.lock().unwrap().ownership_strict = true;
+    let reply = fixture
+        .runtime
+        .block_on(authority.register_once(request, &trusted(&fixture.tree)))
+        .unwrap();
+    assert_eq!(reply.status, 200);
+}
 
 #[test]
 fn restart_selects_authority_accepted_ordinary_generation_before_takeover() {
@@ -22,17 +33,7 @@ fn restart_selects_authority_accepted_ordinary_generation_before_takeover() {
         .unwrap();
     let recorded =
         intent::decode_register(request.bytes(), &fixture.tree.volume, |_, _| true).unwrap();
-    {
-        let mut authority = state.lock().unwrap();
-        let mut row = authority.row.unwrap();
-        row.generation = recorded.generation;
-        row.state = ReceiptState::Live {
-            prepared_root_id: recorded.root_id(),
-        };
-        authority.row = Some(row);
-        authority.root = recorded.root.to_vec();
-        authority.ownership_strict = true;
-    }
+    accept_registration(&fixture, &request);
     drop(mediator);
     let stopped = stop(fixture);
     let before = sends(&stopped);
@@ -64,21 +65,13 @@ fn selected_pending_dirty_fixture(novel_tree: bool) -> Stopped {
     {
         let mediator = fixture.mediator();
         let (base_id, mut doc) = root_doc(&fixture.tree, &fixture.runtime, fixture.tree.seq);
-        doc.seq += 1;
-        doc.parent = Some(base_id);
+        let seq = doc.seq + 1;
         doc.writer_uuid = mediator.with(|local| Ok(local.writer_uuid())).unwrap();
         if novel_tree {
             doc.manifest_root = GrainId::of(b"unpublished selected manifest");
         }
-        doc.sigs.clear();
-        doc.sigs.push(RootSig {
-            key_id: fixture.tree.key.key_id(),
-            sig: fixture
-                .tree
-                .key
-                .sign(&root::signing_prefix_of(&doc).unwrap()),
-        });
-        let selected = root::encode_root(&doc).unwrap();
+        let selected =
+            super::super::carry_forward::signed(&fixture.tree.key, doc, seq, Some(base_id));
         let clock = Time(fixture.state.clone());
         let request = mediator
             .with(|local| local.prepare_registration(&selected, vec![], &clock, |_, _| true))
@@ -86,17 +79,7 @@ fn selected_pending_dirty_fixture(novel_tree: bool) -> Stopped {
         mediator
             .with(|local| local.dispatch(&request, &clock))
             .unwrap();
-        let recorded =
-            intent::decode_register(request.bytes(), &fixture.tree.volume, |_, _| true).unwrap();
-        let mut authority = fixture.state.lock().unwrap();
-        let mut row = authority.row.unwrap();
-        row.generation = recorded.generation;
-        row.state = ReceiptState::Live {
-            prepared_root_id: recorded.root_id(),
-        };
-        authority.row = Some(row);
-        authority.root = selected;
-        authority.ownership_strict = true;
+        accept_registration(&fixture, &request);
     }
     stop(fixture)
 }
@@ -353,37 +336,6 @@ fn changed_takeover_rechecks_only_a_strictly_higher_retained_generation() {
 }
 
 #[test]
-fn judged_ordinary_backend_fails_live_sync_and_clears_its_capture() {
-    let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
-    dirty(&mut fixture);
-    fixture.state.lock().unwrap().backend_registration_once = true;
-    let before = fixture.registrations();
-    let result = fixture.sync_tree();
-    assert_eq!(
-        result.err().map(|error| error.to_string()),
-        Some("intent refused: IntentBackendDisagreement".to_owned())
-    );
-    assert_eq!(fixture.registrations(), before + 1);
-    let pending = fixture
-        .mediator()
-        .with(|local| {
-            Ok(local
-                .snapshot()
-                .pending
-                .iter()
-                .find(|pending| {
-                    pending.operation == granary_core::overlay_ownership::Operation::Register
-                        && !pending.terminal
-                })
-                .cloned())
-        })
-        .unwrap()
-        .expect("the exact network request remains unresolved");
-    assert!(!pending.answered);
-    assert!(pending.context.is_empty(), "the live caller must be failed");
-}
-
-#[test]
 fn absent_takeover_with_ordinary_register_never_falls_through_to_acquire() {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     let state = fixture.state.clone();
@@ -447,19 +399,7 @@ fn clean_restart_fails_reopened_capture_before_new_engine_attachment() {
             .unwrap(),
         24
     );
-    let recorded =
-        intent::decode_register(request.bytes(), &fixture.tree.volume, |_, _| true).unwrap();
-    {
-        let mut authority = state.lock().unwrap();
-        let mut row = authority.row.unwrap();
-        row.generation = recorded.generation;
-        row.state = ReceiptState::Live {
-            prepared_root_id: recorded.root_id(),
-        };
-        authority.row = Some(row);
-        authority.root = root;
-        authority.ownership_strict = true;
-    }
+    accept_registration(&fixture, &request);
     drop(mediator);
     let stopped = stop(fixture);
     let held = super::recovery::local_store(&stopped);

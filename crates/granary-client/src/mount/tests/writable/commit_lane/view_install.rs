@@ -957,6 +957,71 @@ fn drive_to_eighth_refusal(
     pauses
 }
 
+/// A refused landing range follows the stall schedule. Transport framing
+/// and binmap extent failures follow the outage schedule.
+#[test]
+fn a_refused_node_range_stalls_the_live_driver() {
+    let fixture = HookedMount::new();
+    let pause = |error: &crate::CoordinationError| {
+        fixture
+            .engine
+            .live_refusal_pause_for_test(error)
+            .expect("the live driver retries")
+    };
+    let stall = pause(&crate::sync::refused("SyncBase"));
+    let outage = pause(&crate::OverlayError::ContentUnavailable.into());
+    assert_ne!(stall, outage, "premise: the two schedules start apart");
+    let remote = |kind| {
+        crate::sync::binmap_error(crate::PublishError::Remote(
+            RootStoreError::RefusedResponse {
+                reason: "a refused answer".to_owned(),
+                kind,
+            },
+        ))
+    };
+    let mut observed = Vec::new();
+    for (case, error) in [
+        (
+            "landing refusal",
+            crate::sync::refused("SyncBaseRangeRefused"),
+        ),
+        (
+            "landing framing",
+            remote(granary_core::rootstore::RefusalKind::Framing),
+        ),
+        (
+            "binmap extent",
+            remote(granary_core::rootstore::RefusalKind::Extent),
+        ),
+    ] {
+        let paused = pause(&error);
+        observed.push((
+            case,
+            crate::sync::failure_class(&error),
+            if paused == stall {
+                "stall"
+            } else if paused == outage {
+                "outage"
+            } else {
+                "other"
+            },
+        ));
+    }
+    assert_eq!(
+        observed,
+        vec![
+            ("landing refusal", crate::FailureClass::Refused, "stall"),
+            (
+                "landing framing",
+                crate::FailureClass::Unavailable,
+                "outage"
+            ),
+            ("binmap extent", crate::FailureClass::Unavailable, "outage"),
+        ],
+        "(case, failure class, live schedule)"
+    );
+}
+
 /// The eighth refusal enters a slow pause that incidental wakes cannot end,
 /// then the running loop drives and lands a later pass.
 #[test]

@@ -792,18 +792,9 @@ fn unmerged_disk_directory_count_is_bounded() {
     );
 }
 
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test-owned symlink exercises the production custody refusal"
-)]
-fn unmerged_symlink_custody_latches_corrupt() {
-    let (_scratch, mut disk, area, _) = disk_custody_fixture();
-    let leaf = area.join("unmerged/0000000000000063");
-    std::fs::remove_file(&leaf).unwrap();
-    std::os::unix::fs::symlink(area.join("writer"), &leaf).unwrap();
+fn assert_custody_refusal(disk: &mut OverlayDisk, area: &std::path::Path) {
     let mut retained = Fixture::new().overlay.bundle_projection();
-    let error = super::super::unmerged::inventory(&mut disk, &area, 1_048_576).unwrap_err();
+    let error = super::super::unmerged::inventory(disk, area, 1_048_576).unwrap_err();
     error.invalidate_bundle(&mut retained);
     assert_eq!(
         (error.to_string(), retained),
@@ -817,6 +808,19 @@ fn unmerged_symlink_custody_latches_corrupt() {
 #[test]
 #[expect(
     clippy::disallowed_methods,
+    reason = "test-owned symlink exercises the production custody refusal"
+)]
+fn unmerged_symlink_custody_latches_corrupt() {
+    let (_scratch, mut disk, area, _) = disk_custody_fixture();
+    let leaf = area.join("unmerged/0000000000000063");
+    std::fs::remove_file(&leaf).unwrap();
+    std::os::unix::fs::symlink(area.join("writer"), &leaf).unwrap();
+    assert_custody_refusal(&mut disk, &area);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
     reason = "test-owned regular file at the unmerged directory path exercises the production custody refusal"
 )]
 fn unmerged_regular_file_custody_leaves_file_untouched() {
@@ -824,21 +828,8 @@ fn unmerged_regular_file_custody_leaves_file_untouched() {
     let unmerged = area.join("unmerged");
     std::fs::remove_dir_all(&unmerged).unwrap();
     std::fs::write(&unmerged, b"foreign").unwrap();
-    let mut retained = Fixture::new().overlay.bundle_projection();
-    let error = super::super::unmerged::inventory(&mut disk, &area, 1_048_576).unwrap_err();
-    error.invalidate_bundle(&mut retained);
-    assert_eq!(
-        (
-            error.to_string(),
-            retained,
-            std::fs::read(&unmerged).unwrap()
-        ),
-        (
-            "overlay refused: unmerged custody".to_owned(),
-            Err(BundleRefusal::Corrupt),
-            b"foreign".to_vec(),
-        )
-    );
+    assert_custody_refusal(&mut disk, &area);
+    assert_eq!(std::fs::read(&unmerged).unwrap(), b"foreign");
 }
 
 #[cfg(target_os = "linux")]

@@ -1226,6 +1226,44 @@ fn boundary_command_with_ack(
     .map(|_| ())
 }
 
+fn with_recovery_command<T>(
+    scratch: &Scratch,
+    io: &SimIo,
+    remote: &Remote,
+    runtime: &tokio::runtime::Runtime,
+    writer: [u8; 16],
+    faults: FaultControl,
+    run: impl FnOnce(crate::RecoveryCommand<'_, Remote, SimIo>, SigningKey, Entropy, SeededRng) -> T,
+) -> T {
+    let key = SigningKey::from_seed(&[39; 32]).unwrap();
+    let keys = TrustedKeys::new([*key.public_key()]).unwrap();
+    let mut settings = config(&scratch.0);
+    settings.cap = 134_217_728;
+    settings.ownership_completion_reserve = granary_core::overlay_ownership::REPLACEMENT_RESERVE;
+    let command = crate::RecoveryCommand {
+        construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
+        local: Some((Store::open(&scratch.0).unwrap(), io.clone())),
+        config: settings,
+        transport: remote,
+        runtime,
+        signer: &key,
+        publisher_keys: &keys,
+        writer,
+        acknowledge_takeover: None,
+        acknowledge_resend: None,
+        faults,
+    };
+    run(
+        command,
+        SigningKey::from_seed(&[39; 32]).unwrap(),
+        Entropy(
+            130u8
+                .wrapping_add(u8::try_from(remote.recovery_sends.load(Ordering::Relaxed)).unwrap()),
+        ),
+        SeededRng::new(2),
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "recovery command inputs and explicit consent controls"
@@ -1240,32 +1278,18 @@ fn recovery_outcome(
     acknowledge_resend: Option<[u8; 16]>,
     faults: FaultControl,
 ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
-    let key = SigningKey::from_seed(&[39; 32]).unwrap();
-    let keys = TrustedKeys::new([*key.public_key()]).unwrap();
-    let mut settings = config(&scratch.0);
-    settings.cap = 134_217_728;
-    settings.ownership_completion_reserve = granary_core::overlay_ownership::REPLACEMENT_RESERVE;
-    crate::RecoveryCommand {
-        construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
-        local: Some((Store::open(&scratch.0).unwrap(), io.clone())),
-        config: settings,
-        transport: remote,
+    with_recovery_command(
+        scratch,
+        io,
+        remote,
         runtime,
-        signer: &key,
-        publisher_keys: &keys,
         writer,
-        acknowledge_takeover,
-        acknowledge_resend,
         faults,
-    }
-    .run(
-        &remote.time,
-        SigningKey::from_seed(&[39; 32]).unwrap(),
-        &mut Entropy(
-            130u8
-                .wrapping_add(u8::try_from(remote.recovery_sends.load(Ordering::Relaxed)).unwrap()),
-        ),
-        SeededRng::new(2),
+        |mut command, key, mut entropy, rng| {
+            command.acknowledge_takeover = acknowledge_takeover;
+            command.acknowledge_resend = acknowledge_resend;
+            command.run(&remote.time, key, &mut entropy, rng)
+        },
     )
 }
 
@@ -3573,24 +3597,7 @@ impl crate::WritableAuthority for Remote {
             return Err(error);
         }
         let mut authority = self.authority.lock().unwrap();
-        let rows = authority
-            .row
-            .into_iter()
-            .filter_map(|row| {
-                matches!(row.state, ReceiptState::Live { .. }).then_some(intent::ReadbackRow {
-                    writer: row.writer,
-                    epoch: row.epoch,
-                    generation: row.generation,
-                    root: &authority.root,
-                })
-            })
-            .collect::<Vec<_>>();
-        let response = reply(
-            200,
-            None,
-            Some(intent::MEDIA_READBACK),
-            intent::encode_readback(authority.cursor, &rows).unwrap(),
-        );
+        let response = authority.readback();
         if self.change_selection.swap(false, Ordering::Relaxed) {
             authority.row.as_mut().unwrap().generation += 1;
         }

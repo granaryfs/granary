@@ -27,7 +27,7 @@ const OPEN_PRIVATE: OFlag = OFlag::O_NOFOLLOW
     .union(OFlag::O_CLOEXEC)
     .union(OFlag::O_NONBLOCK);
 // Cap the work of a read even when the record keeps being replaced.
-pub(crate) const MAX_REOPENS: usize = 128;
+const MAX_REOPENS: usize = 128;
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -581,6 +581,103 @@ fn an_install_releases_waiting_preparations_and_reports_every_exit() {
     assert_eq!(cases, 5);
 }
 
+/// A landing's rebuild that meets a node range read refused on the store's
+/// response refuses with `SyncBaseRangeRefused`, neither a bad base nor an
+/// outage; one refused at the transport keeps the store's class. The
+/// refusal is the outer verdict, the one-shot fault was spent, no view is
+/// pending, and the pin, the mediator's base, the journal, the private
+/// floor and the cached root are as they were. The same rebuild, tried
+/// again once the store answers, verifies and is servable. Case count 2.
+#[test]
+fn landing_rebuild_refuses_a_refused_node_range_by_name() {
+    let mut cases = 0;
+    for (case, fault, reads, expected) in [
+        (
+            "refused",
+            RangeFault::Refused,
+            1,
+            crate::sync::refused("SyncBaseRangeRefused"),
+        ),
+        (
+            "framing",
+            RangeFault::Framing,
+            1,
+            crate::sync::binmap_error(crate::PublishError::Remote(
+                RootStoreError::RefusedResponse {
+                    reason: "a second trailer frame".to_owned(),
+                    kind: granary_core::rootstore::RefusalKind::Framing,
+                },
+            )),
+        ),
+    ] {
+        let fixture = BoundMount::new();
+        disjoint_head(&fixture.tree, &fixture.runtime);
+        let head = fixture.tree.seq + 1;
+        let before = fixture.untouched(head);
+        let deadline =
+            crate::SyncRuntime::now(&FastWaitRuntime) + std::time::Duration::from_mins(1);
+        let content = fixture
+            .with_mount(|mount| {
+                mount
+                    .sync_content(Arc::new(Authority::new(&fixture.tree, &fixture.state)))
+                    .unwrap()
+                    .with_deadline(Arc::new(FastWaitRuntime), deadline)
+            })
+            .unwrap();
+        let published = fixture
+            .runtime
+            .block_on(crate::sync::PublishedRoot::read(
+                &fixture.tree.remote,
+                &fixture.tree.volume,
+                head,
+                None,
+                &trusted(&fixture.tree),
+            ))
+            .unwrap();
+        let ranges = fixture.state.lock().unwrap().ranges.len();
+        fixture.state.lock().unwrap().next_range_fault = Some(fault);
+
+        let verdict = fixture
+            .runtime
+            .block_on(rebuild_verdict(&published, &content));
+
+        let (spent, read) = {
+            let state = fixture.state.lock().unwrap();
+            (
+                state.next_range_fault.is_none(),
+                state.ranges.len() - ranges,
+            )
+        };
+        assert_eq!(
+            (
+                format!("{:?}", verdict.map(|inner| inner.is_ok())),
+                spent,
+                read,
+                fixture.view_pending(),
+                fixture.untouched(head) == before,
+            ),
+            (
+                format!("{:?}", Err::<bool, _>(expected)),
+                true,
+                reads,
+                Some(false),
+                true
+            ),
+            "{case}: (verdict, fault spent, range reads, view pending, nothing changed)"
+        );
+        let again = fixture
+            .runtime
+            .block_on(rebuild_verdict(&published, &content));
+        assert_eq!(
+            format!("{:?}", again.map(|inner| inner.is_ok())),
+            "Ok(true)",
+            "{case}: the same rebuild verifies and is servable when tried again"
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
+}
+
 /// The mount accepts the landed root before the switch, so an install that
 /// then stops short keeps the root cached and the private floor at its seq.
 /// The landing's retry accepts the same root again and installs.

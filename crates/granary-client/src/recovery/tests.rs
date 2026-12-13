@@ -2169,7 +2169,7 @@ async fn eighth_answer_does_no_more_barrier_reconstruction_or_uploads() {
         mismatch(2),
     ] {
         let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
-        let r = second_root_record(&key);
+        let r = second_root_record();
         *transport.durable.lock().unwrap() = Some(r.clone());
         transport
             .remote

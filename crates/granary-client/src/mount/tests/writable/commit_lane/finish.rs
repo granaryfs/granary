@@ -6,6 +6,7 @@
 
 use super::shutdown::{HANG, PROFILES, controller, create, unmount_lines, wait_until};
 use super::*;
+use crate::overlay_test_support::{current_thread_runtime as runtime, within_wall_bound};
 use crate::sync::{Cause, Cut, MountShutdown as _, Outcome, Trigger};
 use crate::writable_start::{
     FinishFault, FinishHooks, finish_hooks_for_test, finish_report_for_test,
@@ -70,14 +71,14 @@ fn recover_stopped_with_ack(
     recover_stopped_outcome(stopped, faults, acknowledge_takeover).map(|_| ())
 }
 
-/// [`recover_stopped_with_ack`], keeping the command's outcome.
-pub(in crate::mount::tests::writable) fn recover_stopped_outcome(
+fn recover_with_faults(
     stopped: &Stopped,
+    writer: [u8; 16],
+    acknowledge: Option<[u8; 16]>,
+    entropy: u8,
     faults: crate::FaultControl,
-    acknowledge_takeover: Option<[u8; 16]>,
 ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
     let input = input(&stopped.tree, &stopped.paths);
-    let (header, _) = captured_records(&stopped.paths, &input);
     let runtime = runtime();
     let store = Store::open(&stopped.paths.store).unwrap();
     let io = OverlayDisk::new(store.publication_root(), input.euid);
@@ -99,17 +100,28 @@ pub(in crate::mount::tests::writable) fn recover_stopped_outcome(
         runtime: &runtime,
         signer: &key,
         publisher_keys: &keys,
-        writer: header.writer,
-        acknowledge_takeover,
+        writer,
+        acknowledge_takeover: acknowledge,
         acknowledge_resend: None,
         faults,
     }
     .run(
         &Arc::new(Time(stopped.state.clone())),
         SigningKey::from_seed(&stopped.tree.seed).unwrap(),
-        &mut Entropy(130),
+        &mut Entropy(entropy),
         granary_core::rng::SeededRng::new(2),
     )
+}
+
+/// [`recover_stopped_with_ack`], keeping the command's outcome.
+pub(in crate::mount::tests::writable) fn recover_stopped_outcome(
+    stopped: &Stopped,
+    faults: crate::FaultControl,
+    acknowledge_takeover: Option<[u8; 16]>,
+) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
+    let input = input(&stopped.tree, &stopped.paths);
+    let (header, _) = captured_records(&stopped.paths, &input);
+    recover_with_faults(stopped, header.writer, acknowledge_takeover, 130, faults)
 }
 
 #[test]
@@ -240,7 +252,7 @@ fn root_at(stopped: &Stopped, runtime: &tokio::runtime::Runtime, seq: u64) -> Op
 }
 
 /// The engine fixture in `profile`, its engine driven by two workers.
-fn fixture_with(profile: crate::SyncProfile) -> EngineMount {
+pub(super) fn fixture_with(profile: crate::SyncProfile) -> EngineMount {
     EngineMount::with_profile(
         Paths::new(),
         mounted_operation_tree(),
@@ -387,35 +399,6 @@ fn start_endings(events: &Events) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// Runs `body` on a worker thread and returns its result, failing the test if
-/// it does not finish within `bound`. A missing deadline then fails the test
-/// without releasing whatever the worker is held on.
-fn within_wall_bound<T: Send + 'static>(
-    name: &str,
-    bound: std::time::Duration,
-    body: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || {
-        let _ = sender.send(body());
-    });
-    match receiver.recv_timeout(bound) {
-        Ok(value) => {
-            worker.join().unwrap();
-            value
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("{name} exceeded its wall-clock failure bound")
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            if let Err(payload) = worker.join() {
-                std::panic::resume_unwind(payload);
-            }
-            panic!("{name} worker exited without results")
-        }
-    }
-}
-
 /// A start's committed ending at `seq`.
 fn committed(seq: u64) -> Vec<(String, String, String)> {
     vec![("start".to_owned(), "committed".to_owned(), seq.to_string())]
@@ -448,13 +431,6 @@ fn at(name: &[u8]) -> Location {
         parent: Parent::root(),
         name: granary_core::manifest::Name::new(name.to_vec()).unwrap(),
     }
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 /// A shutdown cut while its file's registration is held to the bound
@@ -2491,15 +2467,7 @@ fn a_cut_finish_returns_within_its_bound_and_slack() {
     // on the start's return check.
     let (start_returned, held_and_cut, result, report, elapsed) =
         within_wall_bound("cut finish test", HANG, || {
-            let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
-            create(fixture.ready.backend_for_test(), "a", DIRTY);
-            fixture.faults.arm(
-                "sync.registration",
-                "before_dispatch",
-                1,
-                crate::FaultAction::Block,
-            );
-            let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+            let stopped = outage::residual_work();
             let faults = crate::FaultControl::default();
             faults.arm(
                 "sync.commit",

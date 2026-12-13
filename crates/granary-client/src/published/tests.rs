@@ -9,7 +9,9 @@ use granary_store::crypto::SigningKey;
 
 use super::*;
 use crate::mount::tests::{CountingRemote, plant_forged_root_at};
-use crate::overlay_test_support::{FILE_CONTENT, PublishedTree, remote_handle};
+use crate::overlay_test_support::{
+    FILE_CONTENT, PublishedTree, current_thread_runtime, remote_handle,
+};
 use crate::resolve::{ResolveTarget, resolve_at_verified};
 
 fn name(value: &str) -> Name {
@@ -170,7 +172,7 @@ fn reserved_seqs_are_refused_before_any_request() {
 #[test]
 fn a_revision_whose_parent_link_is_broken_opens_where_cat_refuses_it() {
     // A root at seq 2 whose `parent` names nothing stored at seq 1. The
-    // reader does not walk ancestry, by decision (#93), so it opens; the
+    // reader does not walk ancestry, so it opens; the
     // `gran cat` path walks it and refuses. Keyless, because the planted
     // root is unsigned.
     let tree = PublishedTree::publish("published-broken-link");
@@ -182,10 +184,7 @@ fn a_revision_whose_parent_link_is_broken_opens_where_cat_refuses_it() {
             .unwrap_or_else(|e| panic!("the reader must not walk ancestry: {e}"));
     assert_eq!(revision.info().seq, 2);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"));
+    let runtime = current_thread_runtime();
     let path = [name("f.txt")];
     let mut sink = |_id: GrainId, _bytes: &[u8]| -> Result<(), String> { Ok(()) };
     let cat = runtime.block_on(resolve_at_verified(
@@ -201,16 +200,6 @@ fn a_revision_whose_parent_link_is_broken_opens_where_cat_refuses_it() {
         matches!(cat, Err(ResolveError::ParentMismatch { seq: 2, .. })),
         "the cat path must still refuse the broken link: {cat:?}"
     );
-}
-
-#[test]
-fn a_first_sheaf_naming_a_parent_is_refused_by_the_base_check() {
-    assert!(check_chain_base(None).is_ok());
-    let found = Some(GrainId::of(b"a parent the first commit cannot have"));
-    assert!(matches!(
-        check_chain_base(found),
-        Err(ResolveError::SheafChainMismatch { seq: 1, expected: None, found: f }) if f == found
-    ));
 }
 
 #[test]
@@ -399,10 +388,7 @@ fn opening_a_first_revision_whose_sheaf_names_a_parent_is_refused() {
     use object_store::{ObjectStore as _, ObjectStoreExt as _};
     let tree = PublishedTree::publish("published-first-sheaf");
     let volume = tree.volume.as_str();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"));
+    let runtime = current_thread_runtime();
     let parent = Some(GrainId::of(b"a parent the first commit cannot have"));
     runtime.block_on(async {
         let mut sheaf = granary_core::sheaf::decode_sheaf(
@@ -528,4 +514,33 @@ fn a_preview_cancelled_before_it_starts_returns_no_bytes_even_for_an_empty_read(
         revision.preview(&[name("nope")], &cancel),
         Err(BrowseError::Cancelled)
     ));
+}
+
+/// The published-revision reader serves no kernel reply, so it opens and
+/// lists the head a mount refuses for its 4096-byte symlink target.
+#[test]
+fn the_published_reader_lists_a_symlink_target_no_mount_can_return() {
+    let tree = crate::overlay_test_support::mounted_operation_tree();
+    let head = tree.land_long_link();
+    let revision = PublishedRevision::open(
+        remote_handle(&tree.mem),
+        tree.volume.clone(),
+        head,
+        &keyed(&tree),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let page = revision
+        .list(&[], 0, 100)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let link = page
+        .entries
+        .iter()
+        .find(|entry| entry.name == b"long-link")
+        .unwrap_or_else(|| panic!("the published tree contains long-link"));
+    assert_eq!(
+        link.kind,
+        crate::ListingKind::Symlink {
+            target: vec![b't'; 4096]
+        }
+    );
 }

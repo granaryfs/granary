@@ -411,6 +411,27 @@ impl BinStore for Remote {
         Ok(bytes)
     }
 }
+#[tokio::test]
+async fn released_receipt_with_retained_bytes_is_absent_from_sync_readback() {
+    let fixture = Fixture::new().await;
+    let settings = fixture.store.lock().unwrap().snapshot().clone();
+    let cursor = {
+        let mut authority = fixture.remote.authority.lock().unwrap();
+        assert!(!authority.root.is_empty());
+        authority.row.as_mut().unwrap().state = ReceiptState::Released;
+        authority.cursor
+    };
+    let key = SigningKey::from_seed(&[39; 32]).unwrap();
+    let keys = TrustedKeys::new([*key.public_key()]).unwrap();
+    let response = fixture
+        .remote
+        .readback_once(&settings.scope, &settings.volume, &keys)
+        .await
+        .unwrap();
+    let decoded = intent::decode_readback(&response.body, &settings.volume, |_, _| true).unwrap();
+    assert_eq!((decoded.cursor, decoded.rows.len()), (cursor, 0));
+}
+
 impl SyncRemote for Remote {
     async fn readback_once(
         &self,
@@ -424,25 +445,7 @@ impl SyncRemote for Remote {
         if let Some(response) = self.readback_response.lock().unwrap().take() {
             return Ok(response);
         }
-        let authority = self.authority.lock().unwrap();
-        let rows = authority
-            .row
-            .filter(|_| !authority.root.is_empty())
-            .map(|row| {
-                vec![intent::ReadbackRow {
-                    writer: row.writer,
-                    epoch: row.epoch,
-                    generation: row.generation,
-                    root: &authority.root,
-                }]
-            })
-            .unwrap_or_default();
-        Ok(reply(
-            200,
-            None,
-            Some(intent::MEDIA_READBACK),
-            intent::encode_readback(authority.cursor, &rows).unwrap(),
-        ))
+        Ok(self.authority.lock().unwrap().readback())
     }
     async fn register_once(
         &self,

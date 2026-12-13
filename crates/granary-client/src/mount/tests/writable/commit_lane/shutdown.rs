@@ -119,13 +119,10 @@ impl Probe {
     }
     /// How many registrations were sent.
     pub(super) fn registration_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap()
-            .sends
-            .iter()
-            .filter(|bytes| intent::decode_register(bytes, &self.volume, |_, _| true).is_ok())
-            .count()
+        crate::overlay_test_support::registration_count(
+            &self.state.lock().unwrap().sends,
+            &self.volume,
+        )
     }
     /// How many Releases were sent.
     pub(super) fn releases(&self) -> usize {

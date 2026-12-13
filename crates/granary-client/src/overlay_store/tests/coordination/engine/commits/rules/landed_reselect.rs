@@ -673,14 +673,10 @@ fn reselected(runtime: &tokio::runtime::Runtime) -> (LandingCut, granary_core::r
 
 /// The register intents the cut's authority has received for `volume`.
 fn registers(cut: &LandingCut, volume: &granary_core::root::VolumeName) -> usize {
-    cut.remote
-        .authority
-        .lock()
-        .unwrap()
-        .sends
-        .iter()
-        .filter(|bytes| intent::decode_register(bytes, volume, |_, _| true).is_ok())
-        .count()
+    crate::overlay_test_support::registration_count(
+        &cut.remote.authority.lock().unwrap().sends,
+        volume,
+    )
 }
 
 #[test]

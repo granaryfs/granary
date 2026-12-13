@@ -732,10 +732,9 @@ fn a_refusal_between_deferrals_reports_the_second_episode() {
     );
 }
 
-/// A store that dies while a write-capable descriptor is held is still
-/// closed at the next boundary: a deferral with the writer held skips only
-/// the probe, not the store's own check, so the view is closed and revoked
-/// with its one `op.failed{kind=view}`.
+/// With a writer held, the observer checks the pin before probing `max_seq`.
+/// A poisoned store fails that check, so the view closes and is revoked
+/// without a probe, with one `op.failed{kind=view}`.
 #[test]
 fn a_store_that_dies_under_a_held_writer_closes_at_the_next_boundary() {
     let fixture = BoundMount::new();

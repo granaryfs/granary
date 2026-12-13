@@ -9,7 +9,7 @@ mod engine;
 use super::*;
 use crate::intent_transport::{IntentReply, IntentTransportError};
 use crate::test_events::Events as LogCapture;
-use crate::writable_store::{CoordinationError, PendingIntent, WritableStore};
+use crate::writable_store::{CoordinationError, IntentCompletion, PendingIntent, WritableStore};
 use granary_core::clock::Clock;
 use granary_core::intent::{self, Grant, OwnershipMode, Receipt, ReceiptState};
 use granary_core::overlay_ownership::{Operation, Phase, REPLACEMENT_RESERVE};
@@ -64,6 +64,27 @@ struct Authority {
     sends: Vec<Vec<u8>>,
 }
 impl Authority {
+    fn readback(&self) -> IntentReply {
+        let rows = self
+            .row
+            .into_iter()
+            .filter_map(|row| {
+                matches!(row.state, ReceiptState::Live { .. }).then_some(intent::ReadbackRow {
+                    writer: row.writer,
+                    epoch: row.epoch,
+                    generation: row.generation,
+                    root: &self.root,
+                })
+            })
+            .collect::<Vec<_>>();
+        reply(
+            200,
+            None,
+            Some(intent::MEDIA_READBACK),
+            intent::encode_readback(self.cursor, &rows).unwrap(),
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "the deterministic fake applies each complete wire transition without network or callbacks"
@@ -241,20 +262,51 @@ fn try_start(
         |_, _| true,
     )
 }
+fn selection(
+    scope: &granary_core::retained_submission::Scope,
+    volume: &VolumeName,
+    authority: &Authority,
+) -> crate::SelectedRecovery {
+    crate::SelectedRecovery::from_readback(
+        scope.clone(),
+        volume.clone(),
+        authority.row.unwrap().writer,
+        &authority.readback(),
+        |_, _| true,
+    )
+    .unwrap()
+}
+
+fn exchange(
+    client: &mut WritableStore<SimIo>,
+    authority: &mut Authority,
+    request: &PendingIntent,
+    at: u64,
+) -> Result<IntentCompletion, CoordinationError> {
+    exchange_with(client, request, at, || authority.send(request))
+}
+
+fn exchange_with(
+    client: &mut WritableStore<SimIo>,
+    request: &PendingIntent,
+    at: u64,
+    send: impl FnOnce() -> IntentReply,
+) -> Result<IntentCompletion, CoordinationError> {
+    client.dispatch(request, &Tick(at))?;
+    let answer = send();
+    client.complete(
+        request,
+        Ok(&answer),
+        &Tick(at + 1),
+        &mut SeededRng::new(1),
+        0,
+        None,
+    )
+}
+
 fn acquire(client: &mut WritableStore<SimIo>, authority: &mut Authority) {
     let request = client.prepare_acquire(authority.cursor, &Tick(1)).unwrap();
-    client.dispatch(&request, &Tick(1)).unwrap();
-    let answer = authority.send(&request);
-    client
-        .complete(
-            &request,
-            Ok(&answer),
-            &Tick(2),
-            &mut SeededRng::new(1),
-            0,
-            None,
-        )
-        .unwrap();
+    exchange(client, authority, &request, 1).unwrap();
 }
 fn start(scratch: &Scratch, io: &SimIo, entropy: u8) -> WritableStore<SimIo> {
     try_start(scratch, io, entropy).unwrap()
@@ -280,18 +332,7 @@ fn register(
             |_, _| true,
         )
         .unwrap();
-    client.dispatch(&request, &Tick(3)).unwrap();
-    let answer = authority.send(&request);
-    client
-        .complete(
-            &request,
-            Ok(&answer),
-            &Tick(4),
-            &mut SeededRng::new(1),
-            0,
-            None,
-        )
-        .unwrap();
+    exchange(client, authority, &request, 3).unwrap();
     request
 }
 fn serving() -> (Scratch, SimIo, WritableStore<SimIo>, Authority) {

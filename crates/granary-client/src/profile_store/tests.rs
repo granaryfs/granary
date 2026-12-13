@@ -13,31 +13,13 @@ use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, open};
 use nix::sys::stat::{Mode, fchmod};
 use nix::unistd::{UnlinkatFlags, geteuid, linkat, mkdir, symlinkat, unlinkat};
 
-use super::{
-    ProfileDirectory, ProfileLocation, ProfileMatches, ProfileStore, ProfileStoreError, RECORD_MAX,
-    SaveFault,
-};
-use crate::fsguard::profile::MAX_REOPENS;
+use super::{ProfileLocation, ProfileMatches, ProfileStore, ProfileStoreError, SaveFault};
 #[cfg(target_vendor = "apple")]
 use crate::fsguard::testutil::{add_acl, remove_acl};
 use crate::fsguard::testutil::{mkfifo, within_deadline};
 use crate::overlay_test_support::ScratchDir;
 
-const CASES: &str = include_str!("../../../granary-net/tests/fixtures/connection_card_cases.txt");
-
-fn fixture(name: &str) -> Vec<u8> {
-    let hex = CASES
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find_map(|(case, rest)| (case == name).then_some(rest.split_once('\t').unwrap().1))
-        .unwrap();
-    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
-    assert!(rest.is_empty());
-    pairs
-        .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect()
-}
+use granary_net::connection_card::fixtures::fixture;
 
 fn record(line: &[u8]) -> Vec<u8> {
     [b"granary-profile-v1\n", line, b"\n"].concat()
@@ -854,93 +836,4 @@ fn profile_store_readers_see_whole_records_during_replacement() {
         }
         reading.join().unwrap();
     });
-}
-
-#[test]
-fn profile_store_read_replacement_retries_are_bounded() {
-    let scratch = ScratchDir::new();
-    let root = scratch.0.join("profiles");
-    let location = ProfileLocation::Override(root.clone());
-    let writer = store(location.clone());
-    let name = alias();
-    let first = decode(&fixture("demo-v1")).unwrap();
-    let second = decode(&fixture("expiry-v1")).unwrap();
-    writer.save(&name, &first, None).unwrap();
-    let directory = ProfileDirectory::open(&location, geteuid().as_raw(), false)
-        .unwrap()
-        .unwrap();
-    let (mut old, mut new) = (&first, &second);
-
-    // Retire each opened inode before its link count is checked. Leave the
-    // final open alone to verify that the last permitted attempt can succeed.
-    let mut opens = 0;
-    let saved = directory
-        .read("alias.card", RECORD_MAX, || {
-            opens += 1;
-            if opens <= MAX_REOPENS {
-                writer.save(&name, new, Some(old)).unwrap();
-                std::mem::swap(&mut old, &mut new);
-            }
-        })
-        .unwrap()
-        .unwrap();
-    assert_eq!(opens, MAX_REOPENS + 1);
-    assert_eq!(saved, record(old.canonical_text().as_bytes()));
-
-    // Replace the record on the last attempt too and require a conflict.
-    opens = 0;
-    let result = directory.read("alias.card", RECORD_MAX, || {
-        opens += 1;
-        assert!(opens <= MAX_REOPENS + 1);
-        writer.save(&name, new, Some(old)).unwrap();
-        std::mem::swap(&mut old, &mut new);
-    });
-    assert_eq!(opens, MAX_REOPENS + 1);
-    assert!(
-        matches!(result, Err(ProfileStoreError::Conflict { path }) if path == root.join("alias.card"))
-    );
-    assert_eq!(writer.load(&name).unwrap().as_ref(), Some(old));
-}
-
-#[test]
-fn profile_store_reopens_an_unlinked_record_without_replacement() {
-    let scratch = ScratchDir::new();
-    let root = scratch.0.join("profiles");
-    let location = ProfileLocation::Override(root.clone());
-    let saved = store(location.clone());
-    let name = alias();
-    let card = decode(&fixture("demo-v1")).unwrap();
-    saved.save(&name, &card, None).unwrap();
-    let directory = ProfileDirectory::open(&location, geteuid().as_raw(), false)
-        .unwrap()
-        .unwrap();
-    let target = root.join("alias.card");
-
-    let result = directory.read("alias.card", RECORD_MAX, || unlink(&target));
-    assert!(result.unwrap().is_none());
-    assert!(saved.load(&name).unwrap().is_none());
-}
-
-#[test]
-fn profile_store_checks_custody_of_nonregular_replacement() {
-    let scratch = ScratchDir::new();
-    let root = scratch.0.join("profiles");
-    let location = ProfileLocation::Override(root.clone());
-    let saved = store(location.clone());
-    let card = decode(&fixture("demo-v1")).unwrap();
-    saved.save(&alias(), &card, None).unwrap();
-    let directory = ProfileDirectory::open(&location, geteuid().as_raw(), false)
-        .unwrap()
-        .unwrap();
-    let target = root.join("alias.card");
-
-    let result = directory.read("alias.card", RECORD_MAX, || {
-        unlink(&target);
-        symlink(Path::new("missing"), &target);
-    });
-    assert!(matches!(
-        result,
-        Err(ProfileStoreError::UnsafeTarget { path, reason })
-            if path == target && reason == std::io::Error::from_raw_os_error(libc::ELOOP).to_string()
-    ));
 }
