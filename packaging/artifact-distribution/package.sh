@@ -10,14 +10,14 @@ if [ "$#" -ne 1 ]; then
 fi
 
 # Resolve the parent separately: in one assignment a failed cd would be masked.
-parent=$(cd "$(dirname "$1")" && pwd -P)
+parent=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P)
 output="$parent/$(basename "$1")"
 if [ -e "$output" ] || [ -L "$output" ]; then
     echo "output already exists: $output" >&2
     exit 2
 fi
 
-cd "$(dirname "$0")/../.."
+CDPATH='' cd -- "$(dirname -- "$0")/../.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 # Name the native target so a configured build target cannot redirect the
 # build while stale binaries are copied from the default directory.
@@ -45,4 +45,5 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 install -m 0644 LICENSE-APACHE "$stage/payload/share/LICENSE-APACHE"
 tar -C "$stage/payload" -czf "$stage/bundle.tar.gz" bin share
-ln "$stage/bundle.tar.gz" "$output"
+# link(1) creates only the exact path, even if a directory races publication.
+link "$stage/bundle.tar.gz" "$output"

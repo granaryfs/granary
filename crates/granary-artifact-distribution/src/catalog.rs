@@ -117,11 +117,16 @@ pub fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
 pub(crate) fn read_bounded_file(file: File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(DATA_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > DATA_LIMIT {
+    check_data_size(bytes.len())?;
+    Ok(bytes)
+}
+
+pub(crate) fn check_data_size(len: usize) -> io::Result<()> {
+    if len as u64 > DATA_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "catalog file exceeds size limit",
         ));
     }
-    Ok(bytes)
+    Ok(())
 }

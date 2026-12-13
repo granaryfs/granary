@@ -383,6 +383,8 @@ http://localhost:{plaintext_port} {{
 
 
 def main():
+    # The lab hands files to processes running under other UIDs.
+    os.umask(0o022)
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("old-bundle", "new-bundle", "gran", "granary-server", "minio", "caddy", "nix",
                  "nix-cache-a", "nix-cache-b", "nix-key", "results"):

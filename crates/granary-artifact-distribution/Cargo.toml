@@ -19,7 +19,6 @@ nix-release = [
     "dep:granary-bench",
     "dep:granary-core",
     "dep:granary-fuse",
-    "dep:nix",
     "nix/dir",
     "nix/user",
     "tokio/rt-multi-thread",
@@ -47,7 +46,7 @@ serde = { version = "=1.0.230", features = ["derive"] }
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-nix = { workspace = true, features = ["fs"], optional = true }
+nix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 granary-fuse = { path = "../granary-fuse", optional = true }
