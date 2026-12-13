@@ -473,14 +473,6 @@ impl Refusal {
         }
     }
 
-    /// `405` + `method-not-allowed` — step 2, carrying the parsed
-    /// resource's own `Allow` (§4.2).
-    fn method_not_allowed(resource: Resource) -> Self {
-        Self {
-            outcome: Outcome::method_not_allowed(resource),
-        }
-    }
-
     /// `400` + `bad-request` — step 3 (§5a.6).
     fn bad_request() -> Self {
         Self {
@@ -1062,19 +1054,9 @@ pub(crate) fn admit_service<'a>(
     // Step 2 — the method, against this resource's own set. `HEAD` and
     // every other token reach the same arm: `405` with an `Allow` that
     // names neither (§4.2).
-    let allowed = if mode == AdmissionMode::ReadOnly {
-        Allow::Get
-    } else {
-        resource.allow()
-    };
-    let method_refused = || {
-        if mode == AdmissionMode::ReadOnly {
-            Refusal {
-                outcome: Outcome::read_only_method_not_allowed(resource),
-            }
-        } else {
-            Refusal::method_not_allowed(resource)
-        }
+    let methods = resource.methods(mode == AdmissionMode::ReadOnly);
+    let method_refused = || Refusal {
+        outcome: methods.refusal(),
     };
     let verb = match head.method {
         "GET" => Verb::Get,
@@ -1082,7 +1064,7 @@ pub(crate) fn admit_service<'a>(
         "POST" => Verb::Post,
         _ => return Err(method_refused()),
     };
-    if !permits(allowed, verb) {
+    if !permits(methods.allow(), verb) {
         return Err(method_refused());
     }
 
@@ -1119,7 +1101,7 @@ pub(crate) fn admit_service<'a>(
                 (Resource::IntentOwnership, Verb::Post) => {
                     crate::authority::IntentOperation::Ownership
                 }
-                _ => return Err(Refusal::method_not_allowed(resource)),
+                _ => return Err(method_refused()),
             };
             Operation::Intent { volume, operation }
         }
@@ -1173,7 +1155,7 @@ pub(crate) fn admit_service<'a>(
         }
         (Target::VolumeStatus { volume }, Verb::Get) => Operation::VolumeStatus { volume },
         (Target::VolumeStatus { .. }, Verb::Put | Verb::Post) => {
-            return Err(Refusal::method_not_allowed(resource));
+            return Err(method_refused());
         }
         (Target::Publish { volume }, Verb::Post) => Operation::Publish { volume },
         (Target::MaxSeq { .. }, Verb::Put)
@@ -1185,7 +1167,7 @@ pub(crate) fn admit_service<'a>(
             | Target::Hint { .. }
             | Target::MaxSeq { .. },
             Verb::Post,
-        ) => return Err(Refusal::method_not_allowed(resource)),
+        ) => return Err(method_refused()),
         (Target::Bin { digest }, Verb::Put) => Operation::PutBin { digest },
         (Target::Meta { volume, id }, Verb::Get) => Operation::GetMeta { volume, id },
         (Target::Meta { volume, id }, Verb::Put) => Operation::PutMeta { volume, id },

@@ -1674,7 +1674,9 @@ async fn a_fast_drip_overflows_on_the_whole_wait_and_not_before() {
 /// this layer — not an `Err`, which the handlers already have a
 /// status for, but a future that is never `Ready`.
 #[derive(Debug, Default)]
-struct StalledSeam;
+struct StalledSeam {
+    range_read_started: AtomicBool,
+}
 
 impl RootStore for StalledSeam {
     async fn put_root(
@@ -1732,6 +1734,7 @@ impl BinStore for StalledSeam {
         _offset: u64,
         _len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
+        self.range_read_started.store(true, Ordering::Relaxed);
         std::future::pending().await
     }
 }
@@ -1759,7 +1762,7 @@ async fn against_stalled(
     range: Option<&str>,
     body: Vec<u8>,
 ) -> Response<Full<Bytes>> {
-    let store = StalledSeam;
+    let store = StalledSeam::default();
     let budget = Arc::new(WriteBudget::new(WRITE_BODY_BUDGET_BYTES));
     let read_budget = Arc::new(ReadBudget::new(READ_BODY_BUDGET_BYTES));
     let permits = Semaphore::new(verify_permits(TEST_WORKER_THREADS));
@@ -2081,92 +2084,32 @@ async fn a_dispatch_in_flight_is_abandoned_when_the_drain_is_raised() {
     }
 }
 
-/// One request through the whole adapter path, with every bound
-/// taken OFF A SERVICE VALUE.
-///
-/// The difference from [`against_stalled`] is the whole point:
-/// that helper builds `Bounds` out of fresh values, so it can say
-/// nothing about what a given service — or a CLONE of one — is
-/// carrying. This one reads the same bounds `Service::call` reads,
-/// `dispatch_deadline` included.
-///
-/// `Bounds` is a struct literal here, so a bound added to it stops
-/// this helper compiling rather than letting it quietly answer under
-/// some default.
+/// Use the connection clone's service settings, including the read-only
+/// gate and dispatch deadline, even when the store never answers.
 async fn through(
     service: &GrainService<StalledSeam>,
     method: &Method,
     target: &str,
     range: Option<&str>,
 ) -> Response<Full<Bytes>> {
-    let bounds = Bounds {
-        capture: None,
-        debug_grants: None,
-        authority: None,
-        read_only: false,
-        budget: &service.write_budget,
-        read_budget: &service.read_budget,
-        permits: &service.verify_permits,
-        read_permits: &service.read_permits,
-        permit_wait: service.permit_wait,
-        dispatch_deadline: service.dispatch_deadline,
-        #[cfg(feature = "crash-points")]
-        test_reply_deadline: service.test_reply_deadline,
-        draining: service.draining.subscribe(),
-    };
-    let mut headers = HeaderMap::new();
+    let mut request = Request::builder().method(method).uri(target);
     if let Some(range) = range {
-        let value = HeaderValue::from_str(range).unwrap_or_else(|e| panic!("{range:?}: {e}"));
-        let _replaced = headers.insert(RANGE, value);
+        request = request.header(RANGE, range);
     }
-    let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target:?}: {e}"));
-    answer(
-        &*service.store,
-        service.range_reader,
-        &service.base,
-        service.policy,
-        service.max_extent,
-        bounds,
-        method,
-        &uri,
-        &headers,
-        &hyper::http::Extensions::new(),
-        Some(0),
-        Full::new(Bytes::new()),
-        &mut None,
-        &mut None,
-        &mut None,
-    )
-    .await
+    service
+        .request_for_test(request.body(Full::new(Bytes::new())).unwrap())
+        .await
 }
 
-/// **The dispatch deadline survives `Clone` — and nothing else in this
-/// crate would notice if it did not.**
-///
-/// The accept loop clones one service per connection, so every
-/// request a peer makes is answered by a CLONE and never by the
-/// value the composition root built. `Clone` zeroing
-/// `dispatch_deadline` to `None` compiles and the whole lib suite
-/// stays green: the dispatch-deadline rows above build `Bounds` directly and
-/// never clone a service, and every other row that does clone one is
-/// running with no deadline anyway. The only guard was
-/// `shipped_store_config`'s thirty-second process test — a lone
-/// guard of that cost is the kind that gets `#[ignore]`d, and the
-/// division of labour is better served by a row that costs fifty
-/// milliseconds.
-///
-/// **A clone OF A CLONE**, because that is the shape production
-/// produces: `serve` is handed a clone and clones that again per
-/// connection.
-///
-/// **The outer bound is the DISCRIMINATOR, not decoration.** With
-/// the deadline lost, this store never answers and the request does
-/// not fail — it HANGS, which without a bound is a suite that wedges
-/// instead of a row that reports.
+/// `serve` receives a clone and clones it again per connection. A write
+/// must stop at admission, while a read reaches the stalled store and
+/// expires on the service deadline. The outer timeout bounds the test if
+/// either clone drops that deadline.
 #[tokio::test]
-async fn the_dispatch_deadline_survives_the_connection_clone() {
+async fn read_only_admission_and_dispatch_deadline_survive_the_connection_clone() {
+    let store = Arc::new(StalledSeam::default());
     let service = GrainService::for_test(
-        Arc::new(StalledSeam),
+        Arc::clone(&store),
         "",
         // SEAM-ONLY for the same reason as `against_stalled`: the row
         // is about the deadline, not about whether a body verifies.
@@ -2177,7 +2120,11 @@ async fn the_dispatch_deadline_survives_the_connection_clone() {
         VERIFY_PERMIT_MAX_WAIT,
         Some(Duration::from_millis(50)),
     );
-    let connection = service.clone().clone();
+    let connection = service.with_read_only().clone().clone();
+
+    let refused = through(&connection, &Method::PUT, "/volume/example/hint", None).await;
+    assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(field(&refused, &ALLOW).as_deref(), Some("GET"));
 
     let digest = [0xAA_u8; DIGEST_LEN];
     let target = format!("/bin/{}", hex64(&digest));
@@ -2204,6 +2151,10 @@ async fn the_dispatch_deadline_survives_the_connection_clone() {
         token(&response).as_deref(),
         Some("unavailable"),
         "and §8.2's token, from the same renderer"
+    );
+    assert!(
+        store.range_read_started.load(Ordering::Relaxed),
+        "the GET returned unavailable before reaching get_bin_range"
     );
 }
 
@@ -4037,8 +3988,9 @@ async fn a_read_permit_is_held_across_the_store_call() {
     // is the test being wrong rather than the guard. The scope is
     // what actually ends the future.
     {
+        let store = StalledSeam::default();
         let mut parked = pin!(read_under(
-            &StalledSeam,
+            &store,
             &read_budget,
             &read_permits,
             VERIFY_PERMIT_MAX_WAIT,

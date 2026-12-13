@@ -1719,10 +1719,31 @@ pub(crate) async fn bin_extent(
     )
 }
 
+#[test]
+fn successive_foreign_heads_preserve_each_signed_sequence() {
+    let fixture = Fixture::new();
+    fixture
+        .runtime
+        .run(1, 100_000, async {
+            foreign_head(&fixture).await;
+            foreign_head(&fixture).await;
+            for seq in [2, 3] {
+                let root = fixture
+                    .remote
+                    .get_root(volume().as_str(), seq)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(granary_core::root::decode_root(&root).unwrap().seq, seq);
+            }
+        })
+        .unwrap();
+}
+
 /// The authority's head moves on a path the commit does not touch.
 pub(crate) async fn foreign_head(fixture: &Fixture) {
     let root = foreign_root(fixture).await;
-    fixture.remote.published.lock().unwrap().insert(2, root);
+    fixture.publish_root(root);
 }
 
 /// A root over the current head with the tree [`foreign_head`] publishes,

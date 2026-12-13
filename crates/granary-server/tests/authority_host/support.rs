@@ -536,9 +536,8 @@ impl Process {
         }
         assert_eq!(status.code(), Some(code), "{}", self.output());
     }
-    /// The child is alive and has neither reported nor bound a listener. The
-    /// bind check reads the child's own descriptors, so a foreign listener on
-    /// any port cannot fail it.
+    /// Check that the child is alive, has not reported readiness and holds
+    /// no descriptor matching an IPv4 TCP LISTEN socket in this /proc sample.
     pub(super) fn not_ready(&mut self) {
         assert!(
             self.child.try_wait().unwrap().is_none(),
@@ -548,7 +547,7 @@ impl Process {
         assert!(!self.output().contains("listening"));
         assert!(
             !super::listener::owns_listener(self.child.id(), None).unwrap(),
-            "listener bound before replay"
+            "child holds an IPv4 TCP listener before replay"
         );
     }
 }

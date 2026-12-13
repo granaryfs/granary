@@ -10,10 +10,9 @@
 //! `keyid:` is the load-bearing case (accepting it leaves the reader unable to
 //! check any signature while every rejection-only test passes).
 //!
-//! **What is NOT here.** The pin-set COUNT cap and the all-zero-digest
-//! refusal live in [`crate::pin::PinnedServerVerifier::new`], where a pin
-//! set assembled by any route — not only this parser — has to pass them.
-//! A duplicate check here would be a second accept set to keep in step.
+//! [`crate::pin::PinnedServerVerifier::new`] and the connection card codec
+//! share the count cap and all-zero digest check in [`crate::pin`]. Every
+//! pin set passed to the verifier must satisfy both checks.
 
 use crate::b64::{self, B64Error};
 use crate::pin::{PIN_LEN, SpkiPin};

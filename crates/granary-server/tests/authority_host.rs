@@ -122,6 +122,33 @@ async fn every_host_refusal_carries_its_reason_under_parallel_spawns() {
     }
 }
 
+#[test]
+fn listener_probe_distinguishes_absence_from_descriptor_errors() {
+    let fx = Fixture::new(0);
+    let proc = fx.dir.join("proc");
+    let descriptors = proc.join("42/fd");
+    std::fs::create_dir_all(&descriptors).unwrap();
+    std::fs::create_dir(proc.join("net")).unwrap();
+    std::fs::write(
+        proc.join("net/tcp"),
+        "0: 0100007F:1F90 00000000:0000 0A 0:0 00:0 0 0 0 1234\n",
+    )
+    .unwrap();
+    let probe = |port| listener::owns_listener_in(&proc, 42, port);
+    assert!(!probe(None).unwrap());
+    let fd = descriptors.join("3");
+    std::fs::write(&fd, []).unwrap();
+    assert_eq!(
+        probe(None).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    std::fs::remove_file(&fd).unwrap();
+    std::os::unix::fs::symlink("socket:[1234]", fd).unwrap();
+    assert!(probe(None).unwrap());
+    assert!(probe(Some(8080)).unwrap());
+    assert!(!probe(Some(8081)).unwrap());
+}
+
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -139,6 +166,7 @@ async fn replay_of_later_volume_precedes_bind_and_readiness() {
     }
     fx.release();
     let addr = process.ready().await;
+    assert!(listener::owns_listener(process.child.id(), Some(addr.port())).unwrap());
     assert_eq!(
         addr.ip(),
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)

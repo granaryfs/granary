@@ -125,6 +125,15 @@ impl RunMetadata {
     }
 }
 
+/// The registered result record kind gated by this control suite.
+#[must_use]
+pub const fn record_kind(suite: SuiteKind) -> &'static str {
+    match suite {
+        SuiteKind::AverageSweep => "m3-grain-sweep",
+        SuiteKind::Factorial => "m4-floor-normalization-factorial",
+    }
+}
+
 /// Write a result record.
 ///
 /// The `controls` parameter is the point of this signature: a
@@ -143,7 +152,7 @@ impl RunMetadata {
 /// that minted it, and a caller-supplied requirement let a caller pair
 /// factorial metadata with an average-sweep token by simply asking for
 /// the weaker suite — the exact bypass the binding exists to prevent.
-/// A kind this table does not know is refused outright: an ungated
+/// A kind without a registered suite is refused outright: an ungated
 /// protocol must not be writable.
 ///
 /// # Errors
@@ -158,18 +167,18 @@ pub fn write_record(
     controls: ControlsPassed,
 ) -> io::Result<()> {
     reserved_check(&body)?;
-    let required_suite = match meta.kind() {
-        "m3-grain-sweep" => SuiteKind::AverageSweep,
-        "m4-floor-normalization-factorial" => SuiteKind::Factorial,
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "record kind `{other}` has no registered control suite — \
-                     refusing to write an ungated protocol's record"
-                ),
-            ));
-        }
+    let Some(required_suite) = [SuiteKind::AverageSweep, SuiteKind::Factorial]
+        .into_iter()
+        .find(|&suite| record_kind(suite) == meta.kind())
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "record kind `{}` has no registered control suite — \
+                 refusing to write an ungated protocol's record",
+                meta.kind()
+            ),
+        ));
     };
     if controls.suite() != required_suite {
         return Err(io::Error::new(
