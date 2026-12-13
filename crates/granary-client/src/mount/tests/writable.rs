@@ -33,16 +33,6 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::sync::Mutex;
 
 impl Events {
-    fn subscriber(&self) -> Box<dyn tracing::Subscriber + Send + Sync> {
-        self.formatted(crate::LogFormat::Json)
-    }
-    fn formatted(&self, format: crate::LogFormat) -> Box<dyn tracing::Subscriber + Send + Sync> {
-        crate::subscriber(
-            format,
-            tracing_subscriber::EnvFilter::new("trace"),
-            self.clone(),
-        )
-    }
     fn failed(&self, class: &str) -> bool {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()

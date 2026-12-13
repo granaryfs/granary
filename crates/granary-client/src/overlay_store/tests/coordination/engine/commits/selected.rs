@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::PublicationJournal as _;
+pub(super) use crate::test_events::Events;
 use granary_core::manifest::{DirEntry, EntryKind, GrainRef, Name};
 
 fn signer() -> SigningKey {
@@ -92,32 +93,7 @@ async fn prepare_tree(
     granary_core::root::encode_root(&doc).unwrap()
 }
 
-/// The JSON lines this thread's events render to while its guard is held.
-#[derive(Clone, Default)]
-pub(super) struct Events(Arc<Mutex<Vec<u8>>>);
-impl std::io::Write for Events {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Events {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
 impl Events {
-    pub(super) fn guard(&self) -> tracing::subscriber::DefaultGuard {
-        tracing::subscriber::set_default(crate::subscriber(
-            crate::LogFormat::Json,
-            tracing_subscriber::EnvFilter::new("trace"),
-            self.clone(),
-        ))
-    }
     /// Each `recover.*` event's name with its numeric and label fields.
     pub(super) fn recover(&self) -> Vec<String> {
         let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();

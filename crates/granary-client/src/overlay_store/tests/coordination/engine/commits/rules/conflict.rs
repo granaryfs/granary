@@ -53,7 +53,8 @@ fn check_conflict(mode: &str) {
         .unwrap();
     let mut cases = 0;
     for mode in [mode] {
-        let local_reports = crate::local_report::local_capture();
+        let local_reports = Arc::new(crate::local_report::Capture::default());
+        let _reports = local_reports.enter();
         let local_baseline = local_reports.len();
         let fixture = boundary(&runtime, mode);
         let record = budget::saved(&fixture);
@@ -232,7 +233,8 @@ fn check_landed(variant: bool) {
     persist_content(&fixture);
     let key = SigningKey::from_seed(&[39; 32]).unwrap();
     let keys = TrustedKeys::new([*key.public_key()]).unwrap();
-    let reports = crate::local_report::local_capture();
+    let reports = Arc::new(crate::local_report::Capture::default());
+    let _reports = reports.enter();
     {
         // A merge before the probe would report `local`: the head is strictly
         // past the landing and carries a foreign edit to the lane's changed path.
@@ -368,7 +370,8 @@ pub(super) fn check_unresolved(runtime: &tokio::runtime::Runtime, fixture: Fixtu
     let record = budget::saved(&fixture);
     let seq = record.candidates.last().unwrap().seq;
     let sends = fixture.remote.publication_sends.lock().unwrap().len();
-    let reports = crate::local_report::local_capture();
+    let reports = Arc::new(crate::local_report::Capture::default());
+    let _reports = reports.enter();
     let baseline = reports.len();
     let (scratch, io, remote, local) = fixture.reload_carrier();
     let writer = local.writer_uuid();
@@ -527,7 +530,8 @@ fn unanswered_conflict_reports_after_proof_before_archive_and_strip() {
     drop(local);
     let events = super::super::selected::Events::default();
     let _guard = events.guard();
-    let reports = crate::local_report::local_capture();
+    let reports = Arc::new(crate::local_report::Capture::default());
+    let _reports = reports.enter();
     let baseline = reports.len();
     let proof_reads = Arc::new(AtomicU64::new(0));
     let observed_reads = proof_reads.clone();

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::test_events::Events as TimingLog;
 use crate::{
     ClientMetrics, MonotonicClock, MonotonicDomain, MonotonicToken, SyncContent, SyncEngine,
     SyncOptions, SyncRemote, SyncRuntime, SyncTarget, TokioSyncRuntime,
@@ -2029,24 +2030,6 @@ async fn caller_deadline_clamps_unknown_send_and_retains_exact_network_evidence(
         .unwrap()
         .overlay_transaction(|t| t.truncate(stage, 0))
         .unwrap();
-}
-
-#[derive(Clone, Default)]
-struct TimingLog(Arc<Mutex<Vec<u8>>>);
-impl io::Write for TimingLog {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TimingLog {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
 }
 
 #[tokio::test]

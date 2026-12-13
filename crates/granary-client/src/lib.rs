@@ -289,6 +289,8 @@ pub use local_report::{
 
 #[cfg(test)]
 mod q3_client_child;
+#[cfg(test)]
+mod test_events;
 
 #[cfg(any(test, feature = "overlay-fault-tests"))]
 pub use overlay_store::RenameDirectoryFaultContext;

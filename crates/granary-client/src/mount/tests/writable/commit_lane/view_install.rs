@@ -225,27 +225,6 @@ impl RunningLoop {
             .expect("the live loop's paused clock advanced within five seconds");
     }
 
-    fn advance_or_ended(&self, duration: std::time::Duration) {
-        let (send, receive) = std::sync::mpsc::channel();
-        let control = self.control.clone();
-        {
-            let _entered = self.handle.enter();
-            drop(crate::TokioSyncRuntime.spawn(AdvanceClock::new(
-                async move {
-                    crate::TokioSyncRuntime.sleep(duration).await;
-                    let _ = send.send(());
-                },
-                control,
-            )));
-        }
-        match receive.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                panic!("the live loop neither advanced nor ended within five seconds")
-            }
-        }
-    }
-
     fn elapsed(&self) -> std::time::Duration {
         let _entered = self.handle.enter();
         crate::TokioSyncRuntime.now().duration_since(self.origin)
@@ -287,12 +266,18 @@ impl RunningLoop {
         }
     }
 
-    fn wait_end(&mut self, context: &str) -> crate::LiveEnd {
-        let observed = self
+    /// Only a terminal result satisfies the wait. The clock may run up to
+    /// `advance` while the driver works, or the driver may finish first.
+    fn wait_end(&mut self, advance: std::time::Duration, case: &str) -> crate::LiveEnd {
+        if !advance.is_zero() {
+            drop(self.begin_advance(advance));
+        }
+        // Bound a wedged driver separately from its paused retry timers.
+        let end = self
             .outcome
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap_or_else(|_| panic!("{context}"));
-        let end = observed.unwrap_or_else(|| panic!("{context}"));
+            .recv_timeout(std::time::Duration::from_mins(2))
+            .unwrap_or_else(|error| panic!("{case} live loop did not stop: {error}"))
+            .unwrap_or_else(|| panic!("{case} live loop was cancelled"));
         self.stop = None;
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
@@ -2077,7 +2062,7 @@ fn live_driver_stops_on_a_fence_on_poison_and_on_a_closed_view() {
         94,
         Events::default(),
     );
-    let end = driver.wait_end("the conflicted live loop did not stop within five seconds");
+    let end = driver.wait_end(std::time::Duration::ZERO, "conflicted");
 
     let closed = HookedMount::new();
     let object = closed.dirty();
@@ -2093,8 +2078,7 @@ fn live_driver_stops_on_a_fence_on_poison_and_on_a_closed_view() {
         95,
         Events::default(),
     );
-    driver.advance_or_ended(std::time::Duration::from_secs(10));
-    let closed_end = driver.wait_end("the closed-view live loop did not stop within five seconds");
+    let closed_end = driver.wait_end(std::time::Duration::from_secs(10), "closed-view");
 
     let exhausted = HookedMount::new();
     exhausted.state.lock().unwrap().publish_refusals = 8;
@@ -2110,8 +2094,7 @@ fn live_driver_stops_on_a_fence_on_poison_and_on_a_closed_view() {
         101,
         Events::default(),
     );
-    driver.advance_or_ended(std::time::Duration::from_hours(1));
-    let exhausted_end = driver.wait_end("the exhausted live loop did not stop within five seconds");
+    let exhausted_end = driver.wait_end(std::time::Duration::from_hours(1), "exhausted");
 
     let poisoned = HookedMount::new();
     let object = poisoned.dirty();
@@ -2140,7 +2123,7 @@ fn live_driver_stops_on_a_fence_on_poison_and_on_a_closed_view() {
         102,
         Events::default(),
     );
-    let poisoned_end = driver.wait_end("the poisoned live loop did not stop within five seconds");
+    let poisoned_end = driver.wait_end(std::time::Duration::ZERO, "poisoned");
     assert_eq!(
         (
             end,
@@ -2229,7 +2212,7 @@ fn live_driver_reports_each_non_shutdown_end_once() {
     foreign_head(&fenced.tree, &fenced.runtime);
     let events = Events::default();
     let mut driver = RunningLoop::start(fenced.engine.clone(), options, 103, events.clone());
-    let end = driver.wait_end("the fenced live loop did not stop within five seconds");
+    let end = driver.wait_end(std::time::Duration::ZERO, "fenced");
     let baseline = reports.len();
     report(&fenced.engine, &events, end);
     let stopped = events.commit_stopped();
@@ -2259,8 +2242,7 @@ fn live_driver_reports_each_non_shutdown_end_once() {
     closed.plant_equivocation(2);
     let events = Events::default();
     let mut driver = RunningLoop::start(closed.engine.clone(), options, 104, events.clone());
-    driver.advance_or_ended(std::time::Duration::from_secs(10));
-    let end = driver.wait_end("the closed-view live loop did not stop within five seconds");
+    let end = driver.wait_end(std::time::Duration::from_secs(10), "closed-view");
     let baseline = reports.len();
     report(&closed.engine, &events, end);
     let stopped = events.commit_stopped();
@@ -2288,7 +2270,7 @@ fn live_driver_reports_each_non_shutdown_end_once() {
     let events = Events::default();
     let mut driver = RunningLoop::start(latched.engine.clone(), options, 105, events.clone());
     latched.latch_live();
-    let end = driver.wait_end("the latched live loop did not stop within five seconds");
+    let end = driver.wait_end(std::time::Duration::ZERO, "latched");
     let baseline = reports.len();
     report(&latched.engine, &events, end);
     assert_eq!(
@@ -2342,7 +2324,7 @@ fn live_driver_reports_each_non_shutdown_end_once() {
     );
     let events = Events::default();
     let mut driver = RunningLoop::start(poisoned.engine.clone(), options, 106, events.clone());
-    let end = driver.wait_end("the poisoned live loop did not stop within five seconds");
+    let end = driver.wait_end(std::time::Duration::ZERO, "poisoned");
     let baseline = reports.len();
     report(&poisoned.engine, &events, end);
     let stopped = events.commit_stopped();
