@@ -211,18 +211,7 @@ fn coordination_round1_unanswered_transport_errors_retain_exact_acquire() {
         let mut client = start(&scratch, &io, 30);
         let retained = client.retained_requests().pop().unwrap();
         assert_eq!(retained.bytes(), request.bytes());
-        client.dispatch(&retained, &Tick(eligible)).unwrap();
-        let answer = Authority::default().send(&retained);
-        client
-            .complete(
-                &retained,
-                Ok(&answer),
-                &Tick(eligible + 1),
-                &mut SeededRng::new(1),
-                0,
-                None,
-            )
-            .unwrap();
+        exchange(&mut client, &mut Authority::default(), &retained, eligible).unwrap();
     }
 }
 
@@ -479,27 +468,6 @@ fn coordination_round1_unjudged_registration_past_its_horizon_counts_unknown() {
     );
 }
 
-fn selection(client: &OverlayConfig, authority: &Authority) -> crate::SelectedRecovery {
-    let row = authority.row.unwrap();
-    let bytes = intent::encode_readback(
-        authority.cursor,
-        &[intent::ReadbackRow {
-            writer: row.writer,
-            epoch: row.epoch,
-            generation: row.generation,
-            root: &authority.root,
-        }],
-    )
-    .unwrap();
-    crate::SelectedRecovery::from_readback(
-        client.scope.clone(),
-        client.volume.clone(),
-        row.writer,
-        &reply(200, None, Some(intent::MEDIA_READBACK), bytes),
-        |_, _| true,
-    )
-    .unwrap()
-}
 fn recovery_config(scratch: &Scratch) -> OverlayConfig {
     let mut client = config(&scratch.0);
     client.cap = 134_217_728;
@@ -513,7 +481,7 @@ fn coordination_round1_selected_takeover_superseded_fences_after_restart() {
     let scratch = Scratch::new();
     let io = SimIo::default();
     let config = recovery_config(&scratch);
-    let selected = selection(&config, &authority);
+    let selected = selection(&config.scope, &config.volume, &authority);
     let mut client = WritableStore::adopt_selected(
         Store::open(&scratch.0).unwrap(),
         config,
@@ -581,7 +549,7 @@ fn coordination_round1_recovery_release_serves_then_names_selected_generation() 
     let scratch = Scratch::new();
     let io = SimIo::default();
     let config = recovery_config(&scratch);
-    let selected = selection(&config, &authority);
+    let selected = selection(&config.scope, &config.volume, &authority);
     let mut client = WritableStore::adopt_selected(
         Store::open(&scratch.0).unwrap(),
         config,
@@ -663,7 +631,7 @@ fn coordination_round1_recovery_owner_requires_this_instances_grant() {
     let scratch = Scratch::new();
     let io = SimIo::default();
     let config = recovery_config(&scratch);
-    let selected = selection(&config, &authority);
+    let selected = selection(&config.scope, &config.volume, &authority);
     let mut client = WritableStore::adopt_selected(
         Store::open(&scratch.0).unwrap(),
         config,
@@ -760,7 +728,7 @@ fn coordination_round1_adoption_raises_existing_writer_before_carrier() {
         if fail {
             io.0.lock().unwrap().fail = Some("sync");
         }
-        let selected = selection(&config, &authority);
+        let selected = selection(&config.scope, &config.volume, &authority);
         let result = WritableStore::adopt_selected(
             store,
             config,
@@ -842,7 +810,7 @@ fn coordination_round1_adoption_beside_evidence_has_no_writer_side_effect() {
         }
         disk.create(&area.join(evidence)).unwrap();
         io.0.lock().unwrap().trace.clear();
-        let selected = selection(&config, &authority);
+        let selected = selection(&config.scope, &config.volume, &authority);
         let result = WritableStore::adopt_selected(
             store,
             config,
@@ -1077,7 +1045,7 @@ fn coordination_round1_selected_ceiling_capacity_refuses_before_rewrite() {
     .unwrap();
     let before = io.bytes(&area.join("writer"));
     config.cap = 1;
-    let selected = selection(&config, &authority);
+    let selected = selection(&config.scope, &config.volume, &authority);
     let result = WritableStore::adopt_selected(
         store,
         config,

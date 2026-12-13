@@ -37,13 +37,7 @@ pub(super) fn assert_refusal(output: &Output, code: i32, line: &str) {
 }
 
 pub(super) fn card_fixture(name: &str) -> Vec<u8> {
-    let text = include_str!("../../../granary-net/tests/fixtures/connection_card_cases.txt")
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find(|(case, _)| *case == name)
-        .and_then(|(_, rest)| rest.split_once('\t').map(|(_, raw)| raw))
-        .unwrap_or_else(|| panic!("missing card fixture {name}"));
-    hex_bytes(text)
+    granary_net::connection_card::fixtures::fixture(name)
 }
 
 pub(super) fn hex_bytes(text: &str) -> Vec<u8> {

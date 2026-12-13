@@ -297,6 +297,7 @@ fn authenticated_source_identity_binds_the_held_walk() {
 #[cfg(target_os = "linux")]
 mod linux_attacks {
     use super::*;
+    use nix::fcntl::{FcntlArg, fcntl};
 
     #[test]
     fn search_only_ancestor_rebinds_unchanged_output_parent() {
@@ -307,17 +308,31 @@ mod linux_attacks {
         std::fs::create_dir(&parent).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o111)).unwrap();
-        let search_only = std::fs::read_dir(&gate).is_err();
+        let gate_metadata = std::fs::symlink_metadata(&gate).unwrap();
+        let listing = std::fs::read_dir(&gate);
 
-        let rebound = prepare_private_archive_parent(
+        let prepared = prepare_private_archive_parent(
             &parent.join("bundle.gsb"),
             ArchiveSources::new(&[], None),
             scratch.uid(),
-        )
-        .map(|prepared| prepared.rebound());
+        );
+        let rebound = prepared.as_ref().is_ok_and(PrivateArchiveParent::rebound);
         std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(search_only, "premise: gate is search-only");
-        assert!(rebound.unwrap(), "unchanged output parent must rebind");
+        assert_eq!(gate_metadata.mode() & 0o777, 0o111);
+        match listing {
+            Err(error) => assert_eq!(error.raw_os_error(), Some(libc::EACCES)),
+            // Root can bypass read permissions. Check the actual gate descriptor below.
+            Ok(_) => assert!(nix::unistd::geteuid().is_root()),
+        }
+        let prepared = prepared.unwrap();
+        let gate_fd = prepared.held.iter().rev().nth(1).unwrap();
+        assert_eq!(
+            identity(&gate_fd.metadata().unwrap()),
+            identity(&gate_metadata)
+        );
+        let flags = fcntl(gate_fd, FcntlArg::F_GETFL).unwrap();
+        assert!(OFlag::from_bits_retain(flags).contains(OFlag::O_PATH));
+        assert!(rebound, "unchanged output parent must rebind");
     }
 
     #[test]

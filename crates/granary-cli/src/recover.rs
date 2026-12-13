@@ -371,11 +371,7 @@ fn run(
         &mut OsSecureRandom::new(),
         ProcessRng::new(),
         |reports, delivery_lock| {
-            let lines = reports.iter().map(|report| {
-                let token = report.refusal.token();
-                let publication = crate::publication_report::hex(&report.publication_id);
-                format!("gran recover: archived publication refusal {token} (publication {publication})\n")
-            }).collect();
+            let lines = reports.iter().map(archived_refusal_line).collect();
             terminal::write_recovery_reports(lines, delivery_lock)
         },
     );
@@ -384,6 +380,12 @@ fn run(
     runtime.shutdown_background();
     *pending = reports;
     outcome.map_err(RecoverRunError::Command)
+}
+
+fn archived_refusal_line(report: &granary_core::overlay_ownership::RefusalReport) -> String {
+    let token = report.refusal.token();
+    let publication = crate::publication_report::hex(&report.publication_id);
+    format!("gran recover: archived publication refusal {token} (publication {publication})\n")
 }
 
 fn overlay_config(

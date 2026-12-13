@@ -614,5 +614,8 @@ fn probe_decode(raw: &[u8]) -> Result<DecodedCard, CardError> {
     Ok(decoded)
 }
 
+#[cfg(any(test, feature = "connection-card-fixtures"))]
+pub mod fixtures;
+
 #[cfg(test)]
 mod tests;

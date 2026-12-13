@@ -5,40 +5,12 @@
 
 use super::*;
 use crate::test_events::Events as Capture;
-use crate::writable_store::IntentCompletion;
 use granary_core::overlay_ownership::{self as ownership, Carrier, Pending};
 
 mod absence;
 mod eviction;
 mod handshake;
 mod lifecycle;
-
-fn exchange(
-    client: &mut WritableStore<SimIo>,
-    authority: &mut Authority,
-    request: &PendingIntent,
-    at: u64,
-) -> Result<IntentCompletion, CoordinationError> {
-    exchange_with(client, request, at, || authority.send(request))
-}
-
-fn exchange_with(
-    client: &mut WritableStore<SimIo>,
-    request: &PendingIntent,
-    at: u64,
-    send: impl FnOnce() -> IntentReply,
-) -> Result<IntentCompletion, CoordinationError> {
-    client.dispatch(request, &Tick(at))?;
-    let answer = send();
-    client.complete(
-        request,
-        Ok(&answer),
-        &Tick(at + 1),
-        &mut SeededRng::new(1),
-        0,
-        None,
-    )
-}
 
 fn releases(carrier: &Carrier) -> impl Iterator<Item = &Pending> {
     carrier

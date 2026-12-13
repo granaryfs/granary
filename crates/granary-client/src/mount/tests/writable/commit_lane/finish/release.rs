@@ -314,38 +314,12 @@ fn recover_with(
     acknowledge: Option<[u8; 16]>,
     entropy: u8,
 ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
-    let input = input(&stopped.tree, &stopped.paths);
-    let runtime = runtime();
-    let store = Store::open(&stopped.paths.store).unwrap();
-    let io = OverlayDisk::new(store.publication_root(), input.euid);
-    let authority = Authority::new(&stopped.tree, &stopped.state).with_publication();
-    let key = SigningKey::from_seed(&stopped.tree.seed).unwrap();
-    let keys = granary_store::crypto::TrustedKeys::new([*key.public_key()]).unwrap();
-    crate::RecoveryCommand {
-        construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
-        local: Some((store, io)),
-        config: crate::OverlayConfig {
-            scope: input.scope.clone().unwrap(),
-            volume: input.volume.clone(),
-            euid: input.euid,
-            cap: 134_217_728,
-            ownership_completion_reserve: granary_core::overlay_ownership::REPLACEMENT_RESERVE,
-            instance: [0; 16],
-        },
-        transport: &authority,
-        runtime: &runtime,
-        signer: &key,
-        publisher_keys: &keys,
+    recover_with_faults(
+        stopped,
         writer,
-        acknowledge_takeover: acknowledge,
-        acknowledge_resend: None,
-        faults: crate::FaultControl::default(),
-    }
-    .run(
-        &Arc::new(Time(stopped.state.clone())),
-        SigningKey::from_seed(&stopped.tree.seed).unwrap(),
-        &mut Entropy(entropy),
-        granary_core::rng::SeededRng::new(2),
+        acknowledge,
+        entropy,
+        crate::FaultControl::default(),
     )
 }
 

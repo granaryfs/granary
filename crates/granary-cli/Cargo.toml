@@ -43,6 +43,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+granary-net = { path = "../granary-net", features = ["connection-card-fixtures"] }
 # `object_store` is a DEV-dependency here, not a normal one, and that
 # corrects a false claim the incumbent's manifest carried: it justified
 # object_store by "main names `AmazonS3Builder` directly", and that name

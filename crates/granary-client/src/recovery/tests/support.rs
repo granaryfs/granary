@@ -559,17 +559,24 @@ pub(super) fn parts<'a>(
         delay,
     }
 }
+pub(super) fn at_seq(number: u64, seq: u64) -> Candidate {
+    let mut doc = root::decode_root(&root_bytes(i64::try_from(number).unwrap())).unwrap();
+    doc.seq = seq;
+    doc.parent = (seq != 1).then(|| GrainId::of(b"parent"));
+    let mut c = candidate(
+        number,
+        1,
+        sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap()),
+    );
+    c.seq = seq;
+    c
+}
+
 /// [`record`] with its candidate re-signed as a second root on an unstored
 /// parent, so it does not extend the empty chain.
-pub(super) fn second_root_record(key: &SigningKey) -> Submission {
+pub(super) fn second_root_record() -> Submission {
     let mut r = record();
-    let mut doc = root::decode_root(&r.candidates[0].root).unwrap();
-    doc.seq = 2;
-    doc.parent = Some(GrainId::of(b"parent"));
-    r.candidates[0] = Candidate {
-        seq: 2,
-        ..candidate(1, 1, sign_doc(doc, key))
-    };
+    r.candidates[0] = at_seq(1, 2);
     retained_submission::validate(&r).unwrap();
     r
 }

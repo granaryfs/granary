@@ -746,6 +746,27 @@ fn archived_landing_remedies_preserve_evidence_and_require_a_trusted_chain() {
 }
 
 #[test]
+fn archived_refusals_identify_the_publication_without_unresolved_attempts() {
+    use granary_core::overlay_ownership::{RefusalReport, ReportRefusal};
+    for (refusal, token) in [
+        (ReportRefusal::InvalidReference, "invalid-reference"),
+        (ReportRefusal::PublishWorkLimit, "publish-work-limit"),
+    ] {
+        let report = RefusalReport {
+            publication_id: [0xab; 16],
+            initial_root: [0x11; 32],
+            refusal,
+        };
+        assert_eq!(
+            archived_refusal_line(&report),
+            format!(
+                "gran recover: archived publication refusal {token} (publication abababababababababababababababab)\n"
+            )
+        );
+    }
+}
+
+#[test]
 fn archived_recovery_refusals_exit_one_with_their_remedy() {
     let mut cases = 0;
     for error in [

@@ -5044,3 +5044,13 @@ impl WalkCache {
         }
     }
 }
+
+#[test]
+fn a_first_sheaf_naming_a_parent_is_refused_by_the_base_check() {
+    assert!(check_chain_base(None).is_ok());
+    let found = Some(GrainId::of(b"a parent the first commit cannot have"));
+    assert!(matches!(
+        check_chain_base(found),
+        Err(ResolveError::SheafChainMismatch { seq: 1, expected: None, found: f }) if f == found
+    ));
+}

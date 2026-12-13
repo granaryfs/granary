@@ -486,10 +486,7 @@ fn publish_tree(source: &Path, store_dir: &Path, volume_name: &str) -> Published
     let (key, seed) = SigningKey::generate().unwrap_or_else(|error| panic!("{error}"));
     let volume = vol(volume_name);
     let store = crate::Store::open(store_dir).unwrap_or_else(|error| panic!("{error}"));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
+    let runtime = current_thread_runtime();
     let summary = runtime
         .block_on(crate::publish(
             &remote,
@@ -1057,4 +1054,49 @@ mod tests {
         }
         assert_eq!(cases, 2);
     }
+}
+
+/// Runs `body` on a worker thread and returns its result, failing the test if
+/// it does not finish within `bound`. A missing deadline then fails the test
+/// without releasing whatever the worker is held on.
+#[cfg(test)]
+pub(crate) fn within_wall_bound<T: Send + 'static>(
+    name: &str,
+    bound: std::time::Duration,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let _ = sender.send(body());
+    });
+    match receiver.recv_timeout(bound) {
+        Ok(value) => {
+            worker.join().unwrap();
+            value
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{name} exceeded its wall-clock failure bound")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if let Err(payload) = worker.join() {
+                std::panic::resume_unwind(payload);
+            }
+            panic!("{name} worker exited without results")
+        }
+    }
+}
+
+pub(crate) fn current_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+#[cfg(test)]
+pub(crate) fn registration_count(sends: &[Vec<u8>], volume: &VolumeName) -> usize {
+    sends
+        .iter()
+        .filter(|bytes| granary_core::intent::decode_register(bytes, volume, |_, _| true).is_ok())
+        .count()
 }

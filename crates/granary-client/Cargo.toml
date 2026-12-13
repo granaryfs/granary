@@ -152,6 +152,7 @@ nix = { workspace = true, features = ["fs", "user"] }
 rustix = { version = "=1.1.6", features = ["fs"] }
 
 [dev-dependencies]
+granary-net = { path = "../granary-net", features = ["connection-card-fixtures"] }
 # The stub servers the HttpStore suite drives: a real TLS listener that
 # answers the adversarial rows a conforming granary server never sends.
 # `test-util`: `tokio::time::{pause, advance}` is what

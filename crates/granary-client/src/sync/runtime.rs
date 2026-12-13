@@ -79,6 +79,19 @@ pub trait SyncRuntime: Send + Sync {
 /// hidden in engine logic, so a deterministic scheduler can replace this seam.
 #[derive(Debug, Default)]
 pub struct TokioSyncRuntime;
+#[cfg(test)]
+thread_local! {
+    static BLOCKING_SUBMISSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl TokioSyncRuntime {
+    /// Count jobs submitted from this thread, including ones still queued.
+    pub(crate) fn blocking_submissions() -> u64 {
+        BLOCKING_SUBMISSIONS.get()
+    }
+}
+
 impl SyncRuntime for TokioSyncRuntime {
     #[expect(
         clippy::disallowed_methods,
@@ -110,6 +123,8 @@ impl SyncRuntime for TokioSyncRuntime {
     ) -> impl Future<Output = Result<T, SyncRuntimeError>> + Send {
         let context = OperationContext::current();
         let join = tokio::task::spawn_blocking(move || context.run(work));
+        #[cfg(test)]
+        BLOCKING_SUBMISSIONS.set(BLOCKING_SUBMISSIONS.get() + 1);
         async move { join.await.map_err(|_| SyncRuntimeError) }
     }
 

@@ -3,6 +3,7 @@
 //! `gran recover` rows for saved admission refusals.
 
 use super::*;
+use crate::overlay_test_support::current_thread_runtime as runtime;
 use granary_core::overlay_ownership::{RefusalReport, decode as decode_carrier};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +136,21 @@ fn recover(case: &Case, runtime: &tokio::runtime::Runtime, ack: Option<[u8; 16]>
     }
 }
 
+impl Case {
+    fn list_archives(
+        &self,
+        local: &mut WritableStore<SimIo>,
+    ) -> Vec<crate::publication_store::ArchiveEvidence> {
+        local
+            .publication_transaction(|journal| journal.list_archives(&self.record.volume))
+            .unwrap()
+    }
+
+    fn archives(&self, entropy: u8) -> Vec<crate::publication_store::ArchiveEvidence> {
+        self.list_archives(&mut start(&self.scratch, &self.io, entropy))
+    }
+}
+
 fn durable_reports(case: &Case) -> Option<Vec<RefusalReport>> {
     decode_carrier(&case.io.recovered_bytes("ownership").unwrap())
         .unwrap()
@@ -153,38 +169,17 @@ fn deliver(
     Result<crate::RecoveryOutcome, crate::RecoveryCommandError>,
     Option<&'static str>,
 ) {
-    let key = SigningKey::from_seed(&[39; 32]).unwrap();
-    let keys = TrustedKeys::new([*key.public_key()]).unwrap();
-    let mut settings = config(&case.scratch.0);
-    settings.cap = 134_217_728;
-    settings.ownership_completion_reserve = granary_core::overlay_ownership::REPLACEMENT_RESERVE;
-    crate::RecoveryCommand {
-        construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
-        local: Some((Store::open(&case.scratch.0).unwrap(), case.io.clone())),
-        config: settings,
-        transport: case.remote.as_ref(),
+    with_recovery_command(
+        &case.scratch,
+        &case.io,
+        &case.remote,
         runtime,
-        signer: &key,
-        publisher_keys: &keys,
-        writer: case.writer,
-        acknowledge_takeover: None,
-        acknowledge_resend: None,
+        case.writer,
         faults,
-    }
-    .run_with_refusal_reports(
-        &case.remote.time,
-        SigningKey::from_seed(&[39; 32]).unwrap(),
-        &mut Entropy(133),
-        SeededRng::new(2),
-        sink,
+        |command, key, mut entropy, rng| {
+            command.run_with_refusal_reports(&case.remote.time, key, &mut entropy, rng, sink)
+        },
     )
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 #[test]
@@ -346,16 +341,33 @@ fn recover_refusal_settles_without_an_error_after_archiving() {
     }
 }
 
-/// The never-landed proof makes the reported refusal certain.
+/// After proof of non-landing, recovery delivers the saved refusal for this publication.
 #[test]
-fn recover_refusal_text_is_certain_after_a_never_landed_proof() {
+fn recover_delivers_the_refusal_after_a_never_landed_proof() {
+    use granary_core::overlay_ownership::ReportRefusal;
     let runtime = runtime();
-    for refusal in [PublishPlan::InvalidReference, PublishPlan::WorkLimit] {
-        let case = case(&runtime, &[PublishPlan::Timeout, refusal], Reveal::Foreign);
-        let seen = recover(&case, &runtime, None);
-        assert!(
-            !(seen.archived && seen.result.contains("earlier attempts unresolved")),
-            "archived on a never-landed proof, reported as unresolved: {seen:?}"
+    for (plan, refusal) in [
+        (
+            PublishPlan::InvalidReference,
+            ReportRefusal::InvalidReference,
+        ),
+        (PublishPlan::WorkLimit, ReportRefusal::PublishWorkLimit),
+    ] {
+        let case = case(&runtime, &[PublishPlan::Timeout, plan], Reveal::Foreign);
+        let mut delivered = Vec::new();
+        let (outcome, pending) = deliver(&case, &runtime, FaultControl::default(), |reports, _| {
+            delivered.extend_from_slice(reports);
+            (reports.len(), None)
+        });
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(pending, None);
+        assert_eq!(
+            delivered,
+            [RefusalReport {
+                publication_id: case.record.publication_id,
+                initial_root: *GrainId::of(&case.record.frozen.initial_root).digest(),
+                refusal,
+            }]
         );
     }
 }
@@ -413,12 +425,7 @@ fn deliver_does_not_rescan_archives_after_completion() {
 
     let runtime = runtime();
     let case = case(&runtime, &[PublishPlan::InvalidReference], Reveal::Nothing);
-    let archives = {
-        let mut local = start(&case.scratch, &case.io, 131);
-        local
-            .publication_transaction(|journal| journal.list_archives(&case.record.volume))
-            .unwrap()
-    };
+    let archives = case.archives(131);
     let [archive] = archives.as_slice() else {
         panic!("expected the mount's sole archive, got {archives:?}");
     };
@@ -477,9 +484,7 @@ fn deliver_does_not_rescan_archives_after_completion() {
 fn archived_refusal_premise(case: &Case) -> (RecoveryRule, Vec<(bool, bool)>) {
     let mut local = start(&case.scratch, &case.io, 131);
     let rule = local.recovery_rule().unwrap();
-    let archives = local
-        .publication_transaction(|journal| journal.list_archives(&case.record.volume))
-        .unwrap();
+    let archives = case.list_archives(&mut local);
     drop(local);
     let area = crate::overlay_store::area_path(
         &case.scratch.0,
@@ -688,11 +693,7 @@ fn an_archived_refusal_is_not_reported_again_on_a_later_journal_on_its_base() {
         (Ok(crate::RecoveryOutcome::JournalFinished { .. }), None)
     ));
     assert_eq!(durable_reports(&case), Some(Vec::new()));
-    let mut local = start(&case.scratch, &case.io, 137);
-    let archives = local
-        .publication_transaction(|journal| journal.list_archives(&case.record.volume))
-        .unwrap();
-    drop(local);
+    let archives = case.archives(137);
     assert!(
         archives.len() == 1 && archives[0].settled,
         "premise: one settled archive: {archives:?}"
@@ -789,12 +790,7 @@ fn an_archived_boundary_reports_only_its_own_refusal() {
         faults.fired().len() == 1 && first.is_err(),
         "premise: the archive-sync cut fired and failed the first run: {first:?}"
     );
-    let archives = {
-        let mut local = start(&case.scratch, &case.io, 131);
-        local
-            .publication_transaction(|journal| journal.list_archives(&case.record.volume))
-            .unwrap()
-    };
+    let archives = case.archives(131);
     let [own] = archives.as_slice() else {
         panic!("premise: B's sole archive, got {archives:?}");
     };
@@ -1090,29 +1086,36 @@ fn queued_recovery_work_keeps_the_report_pass_out_of_the_store() {
     });
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    let faults = FaultControl::default();
-    faults.trace_sync();
-    let observed = faults.clone();
-    runtime.block_on(async {
-        drop(crate::TokioSyncRuntime.spawn(async move {
+    // Only the command can submit work from this current-thread runtime.
+    // With the sole worker occupied, admission proves a job is queued.
+    let before = crate::TokioSyncRuntime::blocking_submissions();
+    let advance = {
+        let _entered = runtime.enter();
+        crate::TokioSyncRuntime.spawn(async move {
             for _ in 0..1_000 {
-                if observed
-                    .sync_fired()
-                    .iter()
-                    .any(|event| event.name == "sync.capture" && event.phase == "after")
-                {
-                    break;
+                if crate::TokioSyncRuntime::blocking_submissions() > before {
+                    tokio::time::advance(
+                        crate::sync::DEFAULT_SHUTDOWN_BOUND + Duration::from_secs(1),
+                    )
+                    .await;
+                    return true;
                 }
                 tokio::task::yield_now().await;
             }
-            tokio::time::advance(crate::sync::DEFAULT_SHUTDOWN_BOUND + Duration::from_secs(1))
-                .await;
-        }));
-    });
+            // Let the command time out on a missing submission too. The caller
+            // must observe this failure even if the store happened to be busy.
+            tokio::time::resume();
+            false
+        })
+    };
 
-    let (outcome, reporting) = deliver(&case, &runtime, faults, |_, _| {
+    let (outcome, reporting) = deliver(&case, &runtime, FaultControl::default(), |_, _| {
         panic!("queued recovery work still owns the original store lock")
     });
+    assert!(
+        runtime.block_on(advance).unwrap(),
+        "recovery must queue blocking work before advancing time"
+    );
     assert_eq!(reporting, Some("report store busy"), "{outcome:?}");
     assert!(outcome.unwrap_err().to_string().contains("SyncDeadline"));
     assert_eq!(durable_reports(&case), Some(pending.clone()));

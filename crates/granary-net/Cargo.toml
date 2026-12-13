@@ -30,6 +30,7 @@ http-body-util = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [features]
+connection-card-fixtures = []
 fips = ["rustls/fips"]
 
 [lints]

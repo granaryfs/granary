@@ -494,9 +494,9 @@ fn first_attempt(
     }
 }
 
-/// Each commit-lane fault stops the first attempt; the retry lands once and
-/// only then does the old view close. A fault before or after a rebase retries
-/// on an explicit recovery and lands the merge.
+/// A `landed_refresh` fault stops serving the old view on the first attempt.
+/// Other faults leave it serving until the retry installs the landing.
+/// Faults around a rebase need explicit recovery to land the merge.
 #[test]
 fn commit_lane_fault_routes_fail_once_then_land_and_close_the_view() {
     use granary_fuse::{MountBackend as _, MountError, WriteError};
@@ -572,6 +572,37 @@ fn commit_lane_fault_routes_fail_once_then_land_and_close_the_view() {
         cases += 1;
     }
     assert_eq!(cases, 7);
+}
+
+#[test]
+fn judged_ordinary_backend_fails_live_sync_and_clears_its_capture() {
+    let mut fixture = finish::fixture_with(crate::SyncProfile::DurablePrepared);
+    dirty(&mut fixture);
+    fixture.state.lock().unwrap().backend_registration_once = true;
+    let before = fixture.registrations();
+    let result = fixture.sync_tree();
+    assert_eq!(
+        result.err().map(|error| error.to_string()),
+        Some("intent refused: IntentBackendDisagreement".to_owned())
+    );
+    assert_eq!(fixture.registrations(), before + 1);
+    let pending = fixture
+        .mediator()
+        .with(|local| {
+            Ok(local
+                .snapshot()
+                .pending
+                .iter()
+                .find(|pending| {
+                    pending.operation == granary_core::overlay_ownership::Operation::Register
+                        && !pending.terminal
+                })
+                .cloned())
+        })
+        .unwrap()
+        .expect("the exact network request remains unresolved");
+    assert!(!pending.answered);
+    assert!(pending.context.is_empty(), "the live caller must be failed");
 }
 
 /// A failed caller's retained Register keeps the mount serving and is still

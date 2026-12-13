@@ -9,37 +9,13 @@ use crate::config::parse_signing_key;
 use granary_core::root::VolumeName;
 
 const HRP: &str = "grancard-v1";
-// Independently framed vectors shared with the profile store and CLI tests.
-const CASES: &str = include_str!("../../tests/fixtures/connection_card_cases.txt");
+use super::fixtures::{fixture, fixture_cases};
 const KEY_TEXT: &str = "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 const PINS: [u8; 33] = {
     let mut pins = [0x11; 33];
     pins[0] = 1;
     pins
 };
-
-fn fixture_cases() -> impl Iterator<Item = (&'static str, &'static str, Vec<u8>)> {
-    CASES.lines().map(|line| {
-        let mut columns = line.split('\t');
-        let name = columns.next().unwrap();
-        let class = columns.next().unwrap();
-        let hex = columns.next().unwrap().as_bytes();
-        assert!(columns.next().is_none());
-        let (pairs, remainder) = hex.as_chunks::<2>();
-        assert!(remainder.is_empty());
-        let raw = pairs
-            .iter()
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect();
-        (name, class, raw)
-    })
-}
-
-fn fixture(name: &str) -> Vec<u8> {
-    fixture_cases()
-        .find_map(|(case_name, _, bytes)| (case_name == name).then_some(bytes))
-        .unwrap()
-}
 
 fn demo_fields(key: &[u8; 32]) -> [(u8, &[u8]); 6] {
     [

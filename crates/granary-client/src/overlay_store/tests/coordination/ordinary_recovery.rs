@@ -42,18 +42,7 @@ fn accepted_initial_register_from_released_receipt_remains_recoverable() {
         intent::decode_ownership(takeover.bytes()).unwrap().mode,
         OwnershipMode::Takeover { generation, .. } if generation == recorded.generation
     ));
-    client.dispatch(&takeover, &Tick(11)).unwrap();
-    let grant = authority.send(&takeover);
-    client
-        .complete(
-            &takeover,
-            Ok(&grant),
-            &Tick(12),
-            &mut SeededRng::new(1),
-            0,
-            None,
-        )
-        .unwrap();
+    exchange(&mut client, &mut authority, &takeover, 11).unwrap();
     assert_eq!(
         client.recovery_rule().unwrap(),
         crate::RecoveryRule::Classify
@@ -108,18 +97,7 @@ fn accepted_pending_row_selects_exact_root_without_promoting_current() {
             .terminal
     );
 
-    client.dispatch(&takeover, &Tick(11)).unwrap();
-    let grant = authority.send(&takeover);
-    client
-        .complete(
-            &takeover,
-            Ok(&grant),
-            &Tick(12),
-            &mut SeededRng::new(1),
-            0,
-            None,
-        )
-        .unwrap();
+    exchange(&mut client, &mut authority, &takeover, 11).unwrap();
     assert_eq!(client.snapshot().root, pending_root);
     assert!(client.has_selected_ordinary_recovery_evidence());
     assert!(client.snapshot().pending.iter().any(|p| {
@@ -444,26 +422,9 @@ fn explicit_selection_binds_accepted_pending_to_retained_instance() {
     client.dispatch(&request, &Tick(10)).unwrap();
     assert_eq!(authority.send(&request).status, 200);
     let recorded = authority.row.unwrap();
-    let row = intent::ReadbackRow {
-        writer: recorded.writer,
-        epoch: recorded.epoch,
-        generation: recorded.generation,
-        root: &authority.root,
-    };
-    let answer = reply(
-        200,
-        None,
-        Some(intent::MEDIA_READBACK),
-        intent::encode_readback(authority.cursor, &[row]).unwrap(),
-    );
-    let selected = crate::SelectedRecovery::from_readback(
-        client.snapshot().scope.clone(),
-        client.snapshot().volume.clone(),
-        client.writer_uuid(),
-        &answer,
-        |_, _| true,
-    )
-    .unwrap();
+    let snapshot = client.snapshot();
+    assert_eq!(recorded.writer, client.writer_uuid());
+    let selected = selection(&snapshot.scope, &snapshot.volume, &authority);
     assert_eq!(selected.selected_receipt().instance, [0; 16]);
     let bound = selected.bind_ordinary(&client, |_, _| true).unwrap();
     assert_eq!(bound.selected_receipt().generation, recorded.generation);
@@ -476,10 +437,6 @@ fn explicit_selection_binds_accepted_pending_to_retained_instance() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "both displaced generation schedules share one crash and capture cleanup proof"
-)]
 fn explicit_reselection_of_newer_epoch_retains_proof_marker() {
     for same_generation_different_root in [false, true] {
         let (scratch, io, mut client, mut authority) = serving();
@@ -539,42 +496,14 @@ fn explicit_reselection_of_newer_epoch_retains_proof_marker() {
         ));
         assert!(client.has_unresolved_ordinary_registration());
         let recorded = authority.row.unwrap();
-        let row = intent::ReadbackRow {
-            writer: recorded.writer,
-            epoch: recorded.epoch,
-            generation: recorded.generation,
-            root: &authority.root,
-        };
-        let answer = reply(
-            200,
-            None,
-            Some(intent::MEDIA_READBACK),
-            intent::encode_readback(authority.cursor, &[row]).unwrap(),
-        );
-        let selected = crate::SelectedRecovery::from_readback(
-            client.snapshot().scope.clone(),
-            client.snapshot().volume.clone(),
-            client.writer_uuid(),
-            &answer,
-            |_, _| true,
-        )
-        .unwrap();
+        let snapshot = client.snapshot();
+        assert_eq!(recorded.writer, client.writer_uuid());
+        let selected = selection(&snapshot.scope, &snapshot.volume, &authority);
         let selected = selected.bind_ordinary(&client, |_, _| true).unwrap();
         assert_eq!(selected.selected_receipt().epoch, recorded.epoch);
         let acknowledged = selected.acknowledge_takeover(client.writer_uuid()).unwrap();
         let takeover = client.reselect(acknowledged, &Tick(15)).unwrap();
-        client.dispatch(&takeover, &Tick(15)).unwrap();
-        let grant = authority.send(&takeover);
-        client
-            .complete(
-                &takeover,
-                Ok(&grant),
-                &Tick(16),
-                &mut SeededRng::new(1),
-                0,
-                None,
-            )
-            .unwrap();
+        exchange(&mut client, &mut authority, &takeover, 15).unwrap();
         assert!(client.has_selected_ordinary_recovery_evidence());
         assert!(client.snapshot().pending.iter().any(|pending| {
             pending.body == older.bytes() && pending.terminal && !pending.answered
@@ -616,18 +545,7 @@ fn later_accepted_generation_retires_backend_request_and_unblocks_release() {
     let higher = client
         .prepare_registration(&higher_root, vec![], &Tick(13), |_, _| true)
         .unwrap();
-    client.dispatch(&higher, &Tick(13)).unwrap();
-    let answer = authority.send(&higher);
-    client
-        .complete(
-            &higher,
-            Ok(&answer),
-            &Tick(14),
-            &mut SeededRng::new(1),
-            0,
-            None,
-        )
-        .unwrap();
+    exchange(&mut client, &mut authority, &higher, 13).unwrap();
     assert_eq!(client.snapshot().root, higher_root);
     assert!(
         client

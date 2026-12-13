@@ -905,27 +905,7 @@ fn recovery_command_resumes_the_retained_rebase_after_succession() {
     drop(client);
     io.crash();
     *fx.remote.authority.lock().unwrap() = authority;
-    let trusted = TrustedKeys::new([*signer().public_key()]).unwrap();
-    let result = crate::RecoveryCommand {
-        construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
-        acknowledge_resend: None,
-        faults: crate::FaultControl::default(),
-        local: Some((Store::open(&scratch.0).unwrap(), io)),
-        config: settings(&scratch),
-        transport: fx.remote.as_ref(),
-        runtime: &runtime,
-        signer: &signer(),
-        publisher_keys: &trusted,
-        writer: WRITER,
-        acknowledge_takeover: None,
-    }
-    .run(
-        &fx.remote.time,
-        signer(),
-        &mut Entropy(90),
-        SeededRng::new(2),
-    )
-    .map_err(|error| error.to_string());
+    let result = command_outcome_with_io(&scratch, &fx.remote, &runtime, WRITER, None, io);
     let root = fx.remote.published.lock().unwrap().get(&3).cloned();
     let names = root
         .as_ref()
@@ -2166,15 +2146,7 @@ async fn selected_recovery_merges_identical_concurrent_additions() {
 /// The REOPENED carrier's phase and its Release request, if any, as
 /// (attempts, terminal, answered).
 fn reopened_carrier(scratch: &Scratch, io: &SimIo) -> (Phase, Option<(u32, bool, bool)>) {
-    let store = WritableStore::new(
-        Store::open(&scratch.0).unwrap(),
-        settings(scratch),
-        io.clone(),
-        &mut Entropy(91),
-        crate::FaultControl::default(),
-        |_, _| true,
-    )
-    .unwrap();
+    let store = start(scratch, io, 91);
     let release = store
         .snapshot()
         .pending
