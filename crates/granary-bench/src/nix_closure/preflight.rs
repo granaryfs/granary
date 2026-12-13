@@ -127,7 +127,10 @@ pub trait ClosurePublisher {
     /// Publish `stage_root`, the staged copy of `plan`.
     ///
     /// # Errors
-    /// A description of why the publication did not land.
+    /// A description of why publication failed. The release may already
+    /// have landed, for example when the publisher's report is unreadable or
+    /// its exit status is unsuccessful, so an error does not mean that
+    /// nothing was published.
     fn publish(
         &mut self,
         stage_root: &Path,

@@ -28,9 +28,11 @@ Usage: granary-artifact-nix-release --nix-bin DIR --gran PATH --writer-dir DIR -
        --key-seed FILE --publisher-key ed25519:HEX --endpoint URL --pin sha256/PIN
        --root /nix/store/PATH --trusted-public-key NAME:BASE64 --output-dir NEW_DIR
 
-Repeat --root, --pin and --trusted-public-key as needed. --nix-bin is the
-bin directory of the qualified Nix inside the Nix store (for example
-/nix/store/HASH-nix-2.34.6/bin); other locations are refused. Supply an
+Repeat --root, --pin and --trusted-public-key as needed. --nix-bin is a
+directory whose nix and nix-store resolve, after following symlinks, into
+the qualified Nix in the Nix store (for example
+/nix/store/HASH-nix-2.34.6/bin, or a profile bin directory that links
+there); other locations are refused. Supply an
 existing regular signing seed file for gran. The output directory must not
 exist.
 Requires Linux. One pinned mount observes the landed signed root and checks
