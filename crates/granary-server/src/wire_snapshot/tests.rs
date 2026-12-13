@@ -635,3 +635,9 @@ fn tempdir() -> PathBuf {
 }
 
 mod testutil;
+
+#[test]
+fn render_preserves_del_and_c1_and_escapes_c0() {
+    let text = render("a\u{1f}\u{7f}\u{85}\u{9f}", "server", "addr", totals());
+    assert!(text.contains("\"run_id\": \"a\\u001f\u{7f}\u{85}\u{9f}\""));
+}

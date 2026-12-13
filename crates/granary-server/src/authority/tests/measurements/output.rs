@@ -4,6 +4,7 @@
 //! Export happens after the timed interval. The runner attaches venue metadata.
 
 use super::*;
+pub(super) use crate::quantile;
 use granary_core::authority_answer as codec;
 use http_body_util::{BodyExt as _, Full};
 use hyper::Response;
@@ -88,17 +89,6 @@ impl Progress {
     }
 }
 
-pub(super) fn quantile(values: &[u128], percent: usize) -> Result<u128, &'static str> {
-    if values.is_empty() {
-        return Err("no successful samples");
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    sorted
-        .get((sorted.len() * percent).div_ceil(100).saturating_sub(1))
-        .copied()
-        .ok_or("invalid percentile")
-}
 pub(super) fn checked_status(
     code: u16,
     token: bool,
@@ -228,8 +218,6 @@ fn authority_measurement_status_and_population_controls() {
     for (code, token, media, body, refusal) in cases {
         assert_eq!(checked_status(code, token, media, body), Err(refusal));
     }
-    assert_eq!(quantile(&[1, 2, 3, 4], 50), Ok(2));
-    assert_eq!(quantile(&[], 50), Err("no successful samples"));
     let mut fields = BTreeMap::new();
     distribution(&mut fields, "latency", &[1, 2, 3, 4, 5]);
     assert_eq!(fields.get("latency_p90_ns").map(String::as_str), Some("5"));
