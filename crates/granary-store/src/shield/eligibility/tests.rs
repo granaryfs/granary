@@ -79,9 +79,20 @@ impl Release {
         work: u64,
         refill: u8,
     ) -> Result<ShieldedStore<Origin>, VerificationError> {
+        self.build_with_cap(ceiling, work, refill, 0)
+    }
+
+    fn build_with_cap(
+        self,
+        ceiling: u64,
+        work: u64,
+        refill: u8,
+        cap: u64,
+    ) -> Result<ShieldedStore<Origin>, VerificationError> {
         block_on(
             ShieldedStore::builder(self.origin, cfg(ShieldMode::Retain))
                 .memory_ceiling(ceiling)
+                .delivery_pin_cap(cap)
                 .build_verified(VOLUME, self.seq, &self.keys, work, refill),
         )
     }
@@ -260,6 +271,68 @@ fn signed_release_retains_the_refill() -> Result<(), Box<dyn std::error::Error>>
         (1, 1, 1)
     );
     Ok(())
+}
+
+#[test]
+fn an_old_release_delivery_owner_outlives_its_store_and_releases_both_charges() {
+    let a = release(1, Layout::Normal);
+    let b = release(2, Layout::Normal);
+    let (common, old_only) = (a.shared, a.old);
+    assert_eq!((common, old_only), (b.shared, b.old));
+    let bytes = u64::from(common.len);
+    let one = a
+        .build_with_cap(4096, 100, 0, bytes)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let body = |store: &ShieldedStore<Origin>, key: Key| {
+        block_on(store.get_bin_range_body(&key.digest, key.offset, key.len))
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let old_bytes = read(&one, old_only);
+    let old = body(&one, common)
+        .try_into_pin()
+        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    let budget = one
+        .budget
+        .clone()
+        .unwrap_or_else(|| panic!("missing budget"));
+    assert_eq!(one.stats().charged_bytes(), bytes + u64::from(old_only.len));
+
+    let two = b
+        .build_with_cap(1024, 100, 0, bytes)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(one.release(), two.release());
+    let native = body(&two, old_only).try_into_pin().unwrap_err();
+    assert_eq!(native, old_bytes);
+    assert_eq!(two.stats().native_bytes(), u64::from(old_only.len));
+    assert_eq!(two.stats().charged_bytes(), 0);
+    assert_eq!(two.stats().delivery_pinned_bytes(), 0);
+    let fresh = body(&two, common)
+        .try_into_pin()
+        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    assert_ne!(old.as_ref().as_ptr(), fresh.as_ref().as_ptr());
+    let filled = two.stats();
+    assert_eq!(
+        (
+            filled.verified_fills(),
+            filled.hits(),
+            filled.origin_reads()
+        ),
+        (1, 0, 2)
+    );
+    assert_eq!(filled.charged_bytes(), bytes);
+    assert_eq!(filled.delivery_pinned_bytes(), bytes);
+    assert_eq!(filled.copied_out_bytes(), 0);
+
+    drop(one);
+    assert_eq!(old.as_ref(), fresh.as_ref());
+    assert_eq!(budget.charged.load(Ordering::SeqCst), bytes);
+    assert_eq!(budget.delivery_pinned.load(Ordering::SeqCst), bytes);
+    drop(old);
+    assert_eq!(budget.charged.load(Ordering::SeqCst), 0);
+    assert_eq!(budget.delivery_pinned.load(Ordering::SeqCst), 0);
+    assert_eq!(two.stats().delivery_pinned_bytes(), bytes);
+    drop(fresh);
+    assert_eq!(two.stats().delivery_pinned_bytes(), 0);
 }
 
 #[test]

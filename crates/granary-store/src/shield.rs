@@ -18,7 +18,10 @@
 //!
 //! [`ShieldConfig`] bounds shared work and retention. The optional
 //! [`ShieldBuilder::memory_ceiling`] also covers fills, decode output and
-//! shared buffers held after eviction. Other store methods delegate directly.
+//! shared buffers held after eviction. With a ceiling and a nonzero
+//! [`ShieldBuilder::delivery_pin_cap`], [`ShieldedStore::get_bin_range_body`]
+//! can lend those buffers to callers. [`BinStore::get_bin_range`] always
+//! copies shared bytes. Other store methods delegate directly.
 
 use std::collections::BTreeMap;
 #[cfg(not(feature = "codec"))]
@@ -85,6 +88,9 @@ pub struct ShieldStats {
     peak_charged_bytes: u64,
     bypass_budget_full: u64,
     copied_out_bytes: u64,
+    delivery_pinned_bytes: u64,
+    peak_delivery_pinned_bytes: u64,
+    delivery_cap_fallback_copies: u64,
     native_bytes: u64,
     verified_fills: u64,
     rejected_fills: u64,
@@ -115,6 +121,24 @@ impl ShieldStats {
     #[must_use]
     pub const fn copied_out_bytes(&self) -> u64 {
         self.copied_out_bytes
+    }
+
+    /// Ceiling bytes held by live delivery pins, counted once per allocation.
+    #[must_use]
+    pub const fn delivery_pinned_bytes(&self) -> u64 {
+        self.delivery_pinned_bytes
+    }
+
+    /// Largest simultaneous charge against the delivery pin cap.
+    #[must_use]
+    pub const fn peak_delivery_pinned_bytes(&self) -> u64 {
+        self.peak_delivery_pinned_bytes
+    }
+
+    /// Shared responses copied because pinning would exceed an enabled cap.
+    #[must_use]
+    pub const fn delivery_cap_fallback_copies(&self) -> u64 {
+        self.delivery_cap_fallback_copies
     }
 
     /// Bytes returned directly from the origin without sharing.
@@ -204,6 +228,7 @@ struct Counters {
     collapsed: AtomicU64,
     bypass_budget_full: AtomicU64,
     copied_out_bytes: AtomicU64,
+    delivery_cap_fallback_copies: AtomicU64,
     native_bytes: AtomicU64,
     verified_fills: AtomicU64,
     rejected_fills: AtomicU64,
@@ -228,27 +253,32 @@ struct Budget {
     ceiling: u64,
     charged: AtomicU64,
     peak: AtomicU64,
+    delivery_pin_cap: u64,
+    delivery_pinned: AtomicU64,
+    peak_delivery_pinned: AtomicU64,
+}
+
+fn try_charge(charged: &AtomicU64, peak: &AtomicU64, limit: u64, bytes: u64) -> Option<()> {
+    let mut cur = charged.load(Ordering::Relaxed);
+    loop {
+        let next = cur.checked_add(bytes).filter(|n| *n <= limit)?;
+        match charged.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => {
+                peak.fetch_max(next, Ordering::Relaxed);
+                return Some(());
+            }
+            Err(now) => cur = now,
+        }
+    }
 }
 
 impl Budget {
     fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
-        let mut cur = self.charged.load(Ordering::Relaxed);
-        loop {
-            let next = cur.checked_add(bytes).filter(|n| *n <= self.ceiling)?;
-            match self
-                .charged
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => {
-                    self.peak.fetch_max(next, Ordering::Relaxed);
-                    return Some(Charge {
-                        budget: Arc::clone(self),
-                        bytes,
-                    });
-                }
-                Err(now) => cur = now,
-            }
-        }
+        try_charge(&self.charged, &self.peak, self.ceiling, bytes)?;
+        Some(Charge {
+            budget: Arc::clone(self),
+            bytes,
+        })
     }
 }
 
@@ -272,6 +302,7 @@ impl Drop for Charge {
 struct Checked {
     bytes: Box<[u8]>,
     charge: Option<Charge>,
+    delivery_pins: Mutex<usize>,
 }
 
 impl Checked {
@@ -279,7 +310,37 @@ impl Checked {
         Arc::new(Self {
             bytes: bytes.into_boxed_slice(),
             charge,
+            delivery_pins: Mutex::new(0),
         })
+    }
+
+    fn pin_for_delivery(self: &Arc<Self>, counters: &Counters) -> Option<DeliveryPin> {
+        let charge = self.charge.as_ref()?;
+        let budget = &charge.budget;
+        if budget.delivery_pin_cap == 0 {
+            return None;
+        }
+
+        // Serialize the first admission and last release for this allocation.
+        // Distinct allocations compete for space in the same atomic counter.
+        let mut pins = lock(&self.delivery_pins);
+        let next = pins.checked_add(1)?;
+        if *pins == 0
+            && try_charge(
+                &budget.delivery_pinned,
+                &budget.peak_delivery_pinned,
+                budget.delivery_pin_cap,
+                charge.bytes,
+            )
+            .is_none()
+        {
+            counters
+                .delivery_cap_fallback_copies
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        *pins = next;
+        Some(DeliveryPin(Arc::clone(self)))
     }
 }
 
@@ -288,6 +349,7 @@ impl std::fmt::Debug for Checked {
         f.debug_struct("Checked")
             .field("len", &self.bytes.len())
             .field("charged", &self.charge.is_some())
+            .field("delivery_pins", &self.delivery_pins)
             .finish()
     }
 }
@@ -349,7 +411,103 @@ impl FrameCheck {
     }
 }
 
-/// Shared variants keep the same allocation alive through the final copy.
+/// A store-issued owner of a checked range. The last pin releases the
+/// delivery cap charge. The allocation stays charged to the memory ceiling
+/// until its last owner drops, even after eviction or store shutdown.
+///
+/// Raw bytes cannot stand in for a charged allocation.
+///
+/// ```compile_fail,E0423
+/// use granary_store::shield::DeliveryPin;
+/// let pin = DeliveryPin(vec![1_u8]);
+/// ```
+///
+/// Each additional pin requires admission by the store.
+///
+/// ```compile_fail,E0599
+/// use granary_store::shield::DeliveryPin;
+/// fn duplicate(pin: DeliveryPin) -> DeliveryPin { pin.clone() }
+/// ```
+#[derive(Debug)]
+pub struct DeliveryPin(Arc<Checked>);
+
+impl AsRef<[u8]> for DeliveryPin {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.bytes
+    }
+}
+
+impl Drop for DeliveryPin {
+    fn drop(&mut self) {
+        let mut pins = lock(&self.0.delivery_pins);
+        let Some(remaining) = pins.checked_sub(1) else {
+            return;
+        };
+        *pins = remaining;
+        if remaining == 0
+            && let Some(charge) = &self.0.charge
+        {
+            charge
+                .budget
+                .delivery_pinned
+                .fetch_sub(charge.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// A range response backed by an owned vector or a [`DeliveryPin`].
+///
+/// A caller cannot manufacture a pinned response from bytes.
+///
+/// ```compile_fail,E0423
+/// use granary_store::shield::Delivery;
+/// let body = Delivery(vec![1_u8]);
+/// ```
+///
+/// ```compile_fail,E0599
+/// use granary_store::shield::Delivery;
+/// let body = Delivery::Pinned(vec![1_u8]);
+/// ```
+pub struct Delivery(DeliveryKind);
+
+impl std::fmt::Debug for Delivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Delivery")
+            .field("len", &self.as_ref().len())
+            .field("pinned", &matches!(self.0, DeliveryKind::Pinned(_)))
+            .finish()
+    }
+}
+
+enum DeliveryKind {
+    Owned(Vec<u8>),
+    Pinned(DeliveryPin),
+}
+
+impl Delivery {
+    /// Take the pin without copying the payload.
+    ///
+    /// # Errors
+    /// Returns the original vector if the response owns its bytes.
+    #[must_use = "both outcomes carry the response bytes"]
+    pub fn try_into_pin(self) -> Result<DeliveryPin, Vec<u8>> {
+        match self.0 {
+            DeliveryKind::Pinned(pin) => Ok(pin),
+            DeliveryKind::Owned(bytes) => Err(bytes),
+        }
+    }
+}
+
+impl AsRef<[u8]> for Delivery {
+    fn as_ref(&self) -> &[u8] {
+        match &self.0 {
+            DeliveryKind::Owned(bytes) => bytes,
+            DeliveryKind::Pinned(pin) => pin.as_ref(),
+        }
+    }
+}
+
+/// Shared variants keep the allocation alive until it is copied or pinned.
 /// A native response moves the original vector to the caller.
 #[derive(Debug)]
 enum Lease {
@@ -472,6 +630,7 @@ pub struct ShieldBuilder<B> {
     inner: B,
     config: ShieldConfig,
     ceiling: Option<u64>,
+    delivery_pin_cap: u64,
 }
 
 impl<B> ShieldBuilder<B> {
@@ -485,6 +644,17 @@ impl<B> ShieldBuilder<B> {
     #[must_use]
     pub fn memory_ceiling(mut self, bytes: u64) -> Self {
         self.ceiling = Some(bytes);
+        self
+    }
+
+    /// Limit the bytes that [`ShieldedStore::get_bin_range_body`] can
+    /// pin within the [memory ceiling](Self::memory_ceiling). Multiple
+    /// deliveries of one allocation count once until the last pin drops.
+    /// With a zero cap (the default) or no ceiling, every shared response
+    /// is copied. The options can be set in either order.
+    #[must_use]
+    pub fn delivery_pin_cap(mut self, bytes: u64) -> Self {
+        self.delivery_pin_cap = bytes;
         self
     }
 
@@ -503,6 +673,9 @@ impl<B> ShieldBuilder<B> {
                     ceiling,
                     charged: AtomicU64::new(0),
                     peak: AtomicU64::new(0),
+                    delivery_pin_cap: self.delivery_pin_cap,
+                    delivery_pinned: AtomicU64::new(0),
+                    peak_delivery_pinned: AtomicU64::new(0),
                 })
             }),
             verification,
@@ -512,7 +685,23 @@ impl<B> ShieldBuilder<B> {
     }
 }
 
-/// Wraps one origin. Only [`BinStore::get_bin_range`] can share work.
+/// Wraps one origin. Limits are fixed when the store is built.
+///
+/// ```compile_fail,E0599
+/// use granary_core::binstore::BinStore;
+/// use granary_store::shield::ShieldedStore;
+/// fn reconfigure<B: BinStore>(store: ShieldedStore<B>) {
+///     store.delivery_pin_cap(4096);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use granary_core::binstore::BinStore;
+/// use granary_store::shield::ShieldedStore;
+/// fn reconfigure<B: BinStore>(store: ShieldedStore<B>) {
+///     store.memory_ceiling(4096);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct ShieldedStore<B> {
     inner: B,
@@ -544,6 +733,7 @@ impl<B> ShieldedStore<B> {
             inner,
             config,
             ceiling: None,
+            delivery_pin_cap: 0,
         }
     }
 
@@ -618,6 +808,15 @@ impl<B> ShieldedStore<B> {
                 .map_or(0, |b| b.peak.load(Ordering::Relaxed)),
             bypass_budget_full: c.bypass_budget_full.load(Ordering::Relaxed),
             copied_out_bytes: c.copied_out_bytes.load(Ordering::Relaxed),
+            delivery_pinned_bytes: self
+                .budget
+                .as_ref()
+                .map_or(0, |b| b.delivery_pinned.load(Ordering::Acquire)),
+            peak_delivery_pinned_bytes: self
+                .budget
+                .as_ref()
+                .map_or(0, |b| b.peak_delivery_pinned.load(Ordering::Relaxed)),
+            delivery_cap_fallback_copies: c.delivery_cap_fallback_copies.load(Ordering::Relaxed),
             native_bytes: c.native_bytes.load(Ordering::Relaxed),
             verified_fills: c.verified_fills.load(Ordering::Relaxed),
             rejected_fills: c.rejected_fills.load(Ordering::Relaxed),
@@ -747,6 +946,35 @@ impl Drop for Waiting {
 }
 
 impl<B: BinStore> ShieldedStore<B> {
+    /// Read a range and pin its checked allocation when the configured
+    /// [cap](ShieldBuilder::delivery_pin_cap) permits. Otherwise copy from
+    /// the same shared allocation. Native responses move their vectors.
+    ///
+    /// # Errors
+    /// Propagates errors from the origin's [`BinStore::get_bin_range`].
+    ///
+    /// # Cancellation safety
+    /// Dropping the future releases its waiter slot or abandons the fill
+    /// and wakes its waiters. Retry the full range.
+    pub async fn get_bin_range_body(
+        &self,
+        digest: &[u8; DIGEST_LEN],
+        offset: u64,
+        len: u32,
+    ) -> Result<Delivery, RootStoreError> {
+        let body = match self.get_bin_range_lease(digest, offset, len).await? {
+            Lease::Native(bytes) => DeliveryKind::Owned(bytes),
+            Lease::Hit(c) | Lease::Collapsed(c) | Lease::Filled(c) => {
+                if let Some(pin) = c.pin_for_delivery(&self.counters) {
+                    DeliveryKind::Pinned(pin)
+                } else {
+                    DeliveryKind::Owned(self.copy_out(&c, len))
+                }
+            }
+        };
+        Ok(Delivery(body))
+    }
+
     /// # Cancellation safety
     /// Dropping the future abandons the origin response. Retry the full range.
     async fn origin(&self, key: Key) -> Result<Vec<u8>, RootStoreError> {
@@ -875,6 +1103,13 @@ impl<B: BinStore> ShieldedStore<B> {
         }
         Ok(lease)
     }
+
+    fn copy_out(&self, c: &Checked, len: u32) -> Vec<u8> {
+        self.counters
+            .copied_out_bytes
+            .fetch_add(u64::from(len), Ordering::Relaxed);
+        c.bytes.to_vec()
+    }
 }
 
 impl<B: BinStore> BinStore for ShieldedStore<B> {
@@ -914,12 +1149,7 @@ impl<B: BinStore> BinStore for ShieldedStore<B> {
     ) -> Result<Vec<u8>, RootStoreError> {
         match self.get_bin_range_lease(digest, offset, len).await? {
             Lease::Native(bytes) => Ok(bytes),
-            Lease::Hit(c) | Lease::Collapsed(c) | Lease::Filled(c) => {
-                self.counters
-                    .copied_out_bytes
-                    .fetch_add(u64::from(len), Ordering::Relaxed);
-                Ok(c.bytes.to_vec())
-            }
+            Lease::Hit(c) | Lease::Collapsed(c) | Lease::Filled(c) => Ok(self.copy_out(&c, len)),
         }
     }
 }

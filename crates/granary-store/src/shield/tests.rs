@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Poll each request by hand while a gate holds the origin response.
-//! This fixes the interleaving without a runtime, clock or scheduler.
+//! Poll gated reads by hand to fix the interleaving. Admission races start
+//! scoped threads together.
 
-use super::{Key, Lease, ShieldConfig, ShieldMode, ShieldStats, ShieldedStore, Verification, lock};
+use super::{
+    Delivery, Key, Lease, ShieldBuilder, ShieldConfig, ShieldMode, ShieldStats, ShieldedStore,
+    Verification, lock,
+};
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
 use granary_core::manifest::GrainRef;
@@ -61,6 +64,7 @@ pub(super) struct Origin {
     pub(super) bins: Mutex<BTreeMap<[u8; DIGEST_LEN], Vec<u8>>>,
     gate: Gate,
     pub(super) reads: AtomicU64,
+    last_range_addr: AtomicUsize,
     pub(super) meta_reads: Arc<AtomicU64>,
     pub(super) fail_next: AtomicU64,
     overread: bool,
@@ -80,6 +84,7 @@ impl Origin {
                 wakers: Mutex::new(Vec::new()),
             },
             reads: AtomicU64::new(0),
+            last_range_addr: AtomicUsize::new(0),
             meta_reads: Arc::default(),
             fail_next: AtomicU64::new(0),
             overread: false,
@@ -159,6 +164,8 @@ impl BinStore for Origin {
                 self.gate.open.store(false, Ordering::SeqCst);
             }
         }
+        self.last_range_addr
+            .store(out.as_ptr().addr(), Ordering::SeqCst);
         Ok(out)
     }
 }
@@ -756,6 +763,17 @@ fn ceilinged(
     config: ShieldConfig,
     ceiling: u64,
 ) -> ShieldedStore<Origin> {
+    ceilinged_with_cap(origin, extents, refill_attempts, config, ceiling, 0)
+}
+
+fn ceilinged_with_cap(
+    origin: Origin,
+    extents: &[([u8; DIGEST_LEN], u64, u32)],
+    refill_attempts: u8,
+    config: ShieldConfig,
+    ceiling: u64,
+    cap: u64,
+) -> ShieldedStore<Origin> {
     let frames = extents
         .iter()
         .map(|&(digest, offset, len)| {
@@ -777,6 +795,7 @@ fn ceilinged(
         .collect();
     ShieldedStore::builder(origin, config)
         .memory_ceiling(ceiling)
+        .delivery_pin_cap(cap)
         .finish(Some(Verification {
             frames,
             refill_attempts,
@@ -1329,12 +1348,8 @@ fn cancelling_a_leader_during_a_refill_releases_the_reservation() {
 
 /// An unverified shield under a ceiling (no decode scratch), gate open.
 fn plain_ceilinged(ceiling: u64) -> (ShieldedStore<Origin>, [u8; DIGEST_LEN]) {
-    let (o, d) = planted();
-    o.gate.open();
-    let s = ShieldedStore::builder(o, cfg(ShieldMode::Retain))
-        .memory_ceiling(ceiling)
-        .build();
-    (s, d)
+    let (builder, digest) = delivery_builder();
+    (builder.memory_ceiling(ceiling).build(), digest)
 }
 
 #[test]
@@ -1610,4 +1625,563 @@ fn an_unpolled_waiter_keeps_the_fill_buffer_charged_until_it_is_dropped() {
     assert_eq!((st.resident_entries, st.charged_bytes), (0, 200));
     drop(stalled);
     assert_eq!(s.stats().charged_bytes, 0);
+}
+
+// ----------------------------------------------------- delivery pin cap
+
+const DELIVERY_LEN: u32 = 200;
+const DELIVERY_BYTES: u64 = 200;
+
+fn delivery_len() -> usize {
+    usize::try_from(DELIVERY_LEN).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn delivery_builder() -> (ShieldBuilder<Origin>, [u8; DIGEST_LEN]) {
+    let (origin, digest) = planted();
+    origin.gate.open();
+    let builder = ShieldedStore::builder(origin, cfg(ShieldMode::Retain));
+    (builder, digest)
+}
+
+fn delivery_store(ceiling: u64, cap: u64) -> (ShieldedStore<Origin>, [u8; DIGEST_LEN]) {
+    let (builder, digest) = delivery_builder();
+    let store = builder
+        .delivery_pin_cap(cap)
+        .memory_ceiling(ceiling)
+        .build();
+    (store, digest)
+}
+
+fn delivery_body(
+    store: &ShieldedStore<Origin>,
+    digest: &[u8; DIGEST_LEN],
+    offset: u64,
+) -> Delivery {
+    block_on(store.get_bin_range_body(digest, offset, DELIVERY_LEN))
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The frames are already retained. Start one thread per borrower so
+/// first-owner admission can race without depending on a fill or a wakeup.
+fn race_delivery_bodies(
+    store: &ShieldedStore<Origin>,
+    digest: &[u8; DIGEST_LEN],
+    offsets: &[u64],
+) -> Vec<Delivery> {
+    let start = std::sync::Barrier::new(offsets.len());
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = offsets
+            .iter()
+            .map(|&offset| {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    delivery_body(store, digest, offset)
+                })
+            })
+            .collect();
+        readers
+            .into_iter()
+            .map(|r| r.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+/// The ceiling and delivery pin cover the same frame. Concurrent hits
+/// hold that one pin until their last owner drops.
+#[test]
+fn concurrent_borrowers_of_one_allocation_share_its_last_pin_slot() {
+    let (store, digest) = delivery_store(DELIVERY_BYTES, DELIVERY_BYTES);
+    let retained = block_on(store.get_bin_range_lease(&digest, 0, DELIVERY_LEN))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let bodies = race_delivery_bodies(&store, &digest, &[0; 4]);
+    let expected = lock(&store.inner.bins)[&digest][..delivery_len()].to_vec();
+    for body in &bodies {
+        assert_eq!(body.as_ref(), expected);
+    }
+    assert_eq!(
+        store.stats().delivery_pinned_bytes(),
+        DELIVERY_BYTES,
+        "four concurrent borrowers charge one delivery pin"
+    );
+    let mut pins: Vec<_> = bodies
+        .into_iter()
+        .map(|body| {
+            body.try_into_pin()
+                .unwrap_or_else(|_| panic!("expected a delivery pin"))
+        })
+        .collect();
+    for pin in &pins {
+        assert_eq!(pin.as_ref().as_ptr(), retained.bytes().as_ptr());
+    }
+    let stats = store.stats();
+    assert_eq!(stats.origin_reads(), 1);
+    assert_eq!(store.inner.reads.load(Ordering::SeqCst), 1);
+    assert_eq!((stats.fills(), stats.hits()), (1, 4));
+    assert_eq!(
+        (stats.charged_bytes(), stats.resident_bytes()),
+        (DELIVERY_BYTES, DELIVERY_BYTES)
+    );
+    assert_eq!(stats.peak_delivery_pinned_bytes(), DELIVERY_BYTES);
+    assert_eq!(
+        (
+            stats.copied_out_bytes(),
+            stats.delivery_cap_fallback_copies()
+        ),
+        (0, 0)
+    );
+    let last = pins.pop().unwrap_or_else(|| panic!("missing pin"));
+    drop(pins);
+    assert_eq!(store.stats().delivery_pinned_bytes(), DELIVERY_BYTES);
+    drop(last);
+    let stats = store.stats();
+    assert_eq!(
+        (stats.delivery_pinned_bytes(), stats.charged_bytes()),
+        (0, DELIVERY_BYTES)
+    );
+    assert_eq!(retained.bytes(), expected);
+
+    let reacquired = delivery_body(&store, &digest, 0)
+        .try_into_pin()
+        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    assert_eq!(reacquired.as_ref().as_ptr(), retained.bytes().as_ptr());
+    assert_eq!(store.stats().delivery_pinned_bytes(), DELIVERY_BYTES);
+    drop(reacquired);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+}
+
+/// The ceiling covers both frames. At the delivery cap one concurrent
+/// borrower pins its frame and the other owns a copy.
+#[test]
+fn distinct_allocations_race_for_one_delivery_pin_slot() {
+    let (store, digest) = delivery_store(2 * DELIVERY_BYTES, DELIVERY_BYTES);
+    let offsets = [0, DELIVERY_BYTES];
+    for offset in offsets {
+        drop(
+            block_on(store.get_bin_range_lease(&digest, offset, DELIVERY_LEN))
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+    }
+    let bodies = race_delivery_bodies(&store, &digest, &offsets);
+    for (body, offset) in bodies.iter().zip(offsets) {
+        let start = usize::try_from(offset).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            body.as_ref(),
+            &lock(&store.inner.bins)[&digest][start..][..delivery_len()]
+        );
+    }
+    let (shared, owned): (Vec<_>, Vec<_>) = bodies
+        .into_iter()
+        .map(Delivery::try_into_pin)
+        .partition(Result::is_ok);
+    assert_eq!((shared.len(), owned.len()), (1, 1));
+    let stats = store.stats();
+    assert_eq!(
+        (
+            stats.delivery_pinned_bytes(),
+            stats.peak_delivery_pinned_bytes()
+        ),
+        (DELIVERY_BYTES, DELIVERY_BYTES)
+    );
+    assert_eq!(
+        (stats.charged_bytes(), stats.resident_bytes()),
+        (2 * DELIVERY_BYTES, 2 * DELIVERY_BYTES)
+    );
+    assert_eq!(
+        (
+            stats.copied_out_bytes(),
+            stats.delivery_cap_fallback_copies()
+        ),
+        (DELIVERY_BYTES, 1)
+    );
+    assert_eq!(
+        (
+            stats.fills(),
+            stats.hits(),
+            stats.bypass_budget_full(),
+            stats.origin_reads()
+        ),
+        (2, 2, 0, 2)
+    );
+    assert_eq!(store.inner.reads.load(Ordering::SeqCst), 2);
+    drop(owned);
+    assert_eq!(store.stats().delivery_pinned_bytes(), DELIVERY_BYTES);
+    drop(shared);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+    assert_eq!(store.stats().charged_bytes(), 2 * DELIVERY_BYTES);
+}
+
+#[test]
+fn the_cap_sums_distinct_lengths_and_vector_reads_do_not_pin() {
+    let (store, digest) = delivery_store(500, 300);
+    let first = delivery_body(&store, &digest, 0);
+    let second =
+        block_on(store.get_bin_range_body(&digest, 200, 100)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(store.stats().delivery_pinned_bytes(), 300);
+    let vector = block_on(store.get_bin_range(&digest, 300, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(vector, lock(&store.inner.bins)[&digest][300..500]);
+    assert_eq!(store.stats().delivery_cap_fallback_copies(), 0);
+    let copied = delivery_body(&store, &digest, 300)
+        .try_into_pin()
+        .unwrap_err();
+    assert_eq!(copied, vector);
+    assert_eq!(store.stats().delivery_cap_fallback_copies(), 1);
+    assert_eq!(store.stats().copied_out_bytes(), 400);
+    drop(first);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 100);
+    drop(second);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+    assert_eq!(store.stats().peak_delivery_pinned_bytes(), 300);
+    assert_eq!(store.stats().charged_bytes(), 500);
+    assert_eq!(store.stats().origin_reads(), 3);
+    assert_eq!(store.stats().bypass_budget_full(), 0);
+}
+
+fn assert_delivery_copies(
+    store: &ShieldedStore<Origin>,
+    digest: &[u8; DIGEST_LEN],
+    charged: u64,
+    cap_fallbacks: u64,
+) {
+    for _ in 0..2 {
+        let body = delivery_body(store, digest, 0);
+        let ptr = body.as_ref().as_ptr();
+        let body = body.try_into_pin().unwrap_err();
+        assert_eq!(body.as_ptr(), ptr);
+        assert_eq!(body, lock(&store.inner.bins)[digest][..delivery_len()]);
+    }
+    let stats = store.stats();
+    assert_eq!(
+        (stats.fills(), stats.hits(), stats.origin_reads()),
+        (1, 1, 1)
+    );
+    assert_eq!(store.inner.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        (stats.charged_bytes(), stats.resident_bytes()),
+        (charged, DELIVERY_BYTES)
+    );
+    assert_eq!(
+        (
+            stats.delivery_pinned_bytes(),
+            stats.peak_delivery_pinned_bytes()
+        ),
+        (0, 0)
+    );
+    assert_eq!(
+        (stats.copied_out_bytes(), stats.bypass_budget_full()),
+        (2 * DELIVERY_BYTES, 0)
+    );
+    assert_eq!(
+        stats.delivery_cap_fallback_copies(),
+        cap_fallbacks,
+        "only enabled delivery-cap refusals count as fallback copies"
+    );
+}
+
+/// A frame one byte over the pin cap stays on the ceiling only through
+/// retention. Each borrower owns a copy.
+#[test]
+fn one_byte_over_the_delivery_cap_copies_without_another_origin_read() {
+    let (store, digest) = delivery_store(DELIVERY_BYTES, DELIVERY_BYTES - 1);
+    assert_delivery_copies(&store, &digest, DELIVERY_BYTES, 2);
+}
+
+/// The ceiling covers the retained frame with delivery pins disabled.
+/// Each response owns a copy.
+#[test]
+fn a_zero_delivery_cap_keeps_counted_copy_delivery() {
+    let (store, digest) = plain_ceilinged(DELIVERY_BYTES);
+    assert_delivery_copies(&store, &digest, DELIVERY_BYTES, 0);
+    let (store, digest) = delivery_store(DELIVERY_BYTES, 0);
+    assert_delivery_copies(&store, &digest, DELIVERY_BYTES, 0);
+}
+
+/// Without a ceiling there is no delivery pin. Retention still works
+/// and each response owns a copy.
+#[test]
+fn a_delivery_cap_without_a_ceiling_keeps_counted_copy_delivery() {
+    let (builder, digest) = delivery_builder();
+    let store = builder.delivery_pin_cap(DELIVERY_BYTES).build();
+    assert_delivery_copies(&store, &digest, 0, 0);
+}
+
+#[test]
+fn eviction_and_refill_of_a_pinned_key_charge_distinct_allocations() {
+    let (origin, digest) = planted();
+    origin.gate.open();
+    let mut config = cfg(ShieldMode::Retain);
+    config.retain_max_entries = 1;
+    let store = ShieldedStore::builder(origin, config)
+        .memory_ceiling(3 * DELIVERY_BYTES)
+        .delivery_pin_cap(DELIVERY_BYTES)
+        .build();
+    let old = delivery_body(&store, &digest, 0)
+        .try_into_pin()
+        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    let expected = lock(&store.inner.bins)[&digest][..delivery_len()].to_vec();
+    assert_eq!(old.as_ref(), expected);
+    // A different retained extent displaces the first. Only delivery
+    // still owns its allocation when the original key fills again.
+    drop(
+        block_on(store.get_bin_range_lease(&digest, DELIVERY_BYTES, DELIVERY_LEN))
+            .unwrap_or_else(|e| panic!("{e}")),
+    );
+    let evicted = store.stats();
+    assert_eq!(evicted.evictions(), 1);
+    assert_eq!(evicted.charged_bytes(), 2 * DELIVERY_BYTES);
+    assert_eq!(evicted.delivery_pinned_bytes(), DELIVERY_BYTES);
+
+    let copied = delivery_body(&store, &digest, 0)
+        .try_into_pin()
+        .unwrap_err();
+    assert_eq!(copied, expected);
+    assert_ne!(old.as_ref().as_ptr(), copied.as_ptr());
+    let refilled = store.stats();
+    assert_eq!(refilled.evictions(), 2);
+    assert_eq!(refilled.charged_bytes(), 2 * DELIVERY_BYTES);
+    assert_eq!(refilled.resident_bytes(), DELIVERY_BYTES);
+    assert_eq!(refilled.delivery_pinned_bytes(), DELIVERY_BYTES);
+    assert_eq!((refilled.origin_reads(), refilled.fills()), (3, 3));
+    assert_eq!(refilled.bypass_budget_full(), 0);
+    assert_eq!(refilled.copied_out_bytes(), DELIVERY_BYTES);
+    assert_eq!(refilled.delivery_cap_fallback_copies(), 1);
+    assert_eq!(old.as_ref(), expected);
+    drop(old);
+    assert_eq!(store.stats().charged_bytes(), DELIVERY_BYTES);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+    let replacement = delivery_body(&store, &digest, 0)
+        .try_into_pin()
+        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    assert_eq!(replacement.as_ref(), expected);
+    assert_ne!(replacement.as_ref().as_ptr(), copied.as_ptr());
+    assert_eq!(store.stats().delivery_pinned_bytes(), DELIVERY_BYTES);
+    assert_eq!(store.stats().peak_delivery_pinned_bytes(), DELIVERY_BYTES);
+    assert_eq!(store.inner.reads.load(Ordering::SeqCst), 3);
+    assert_eq!(store.stats().hits(), 1);
+    assert_eq!(store.stats().copied_out_bytes(), DELIVERY_BYTES);
+    drop(replacement);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+    assert_eq!(store.stats().charged_bytes(), DELIVERY_BYTES);
+}
+
+#[test]
+fn scratch_denied_concurrent_deliveries_read_natively_without_parking() {
+    let (origin, digest) = planted();
+    let expected = lock(&origin.bins)[&digest][..delivery_len()].to_vec();
+    // The frame alone fits, but frame plus decode scratch never can, so
+    // neither request registers a fill or waits on one.
+    let store = ceilinged_with_cap(
+        origin,
+        &[(digest, 0, DELIVERY_LEN)],
+        0,
+        cfg(ShieldMode::Retain),
+        2 * DELIVERY_BYTES - 1,
+        DELIVERY_BYTES,
+    );
+    let mut first = delivery(&store, &digest, 0, DELIVERY_LEN);
+    let mut second = delivery(&store, &digest, 0, DELIVERY_LEN);
+    assert!(poll_once(first.as_mut(), Waker::noop()).is_pending());
+    assert!(poll_once(second.as_mut(), Waker::noop()).is_pending());
+    let parked = store.stats();
+    assert_eq!(
+        (
+            parked.charged_bytes(),
+            parked.active_fills(),
+            parked.active_waiters()
+        ),
+        (0, 0, 0)
+    );
+    store.inner.gate.open();
+    for read in [first, second] {
+        assert_eq!(native_delivery(&store, read), expected);
+    }
+    let settled = store.stats();
+    assert_eq!(
+        (
+            settled.bypass_budget_full(),
+            settled.origin_reads(),
+            settled.native_bytes(),
+            settled.copied_out_bytes(),
+            settled.delivery_cap_fallback_copies(),
+            settled.evictions(),
+        ),
+        (2, 2, 2 * DELIVERY_BYTES, 0, 0, 0)
+    );
+    assert_delivery_idle(&store);
+}
+
+type DeliveryRead<'a> = Pin<Box<dyn Future<Output = Result<Delivery, RootStoreError>> + Send + 'a>>;
+
+fn native_delivery(store: &ShieldedStore<Origin>, read: DeliveryRead<'_>) -> Vec<u8> {
+    let bytes = block_on(read)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .try_into_pin()
+        .unwrap_err();
+    assert_eq!(
+        bytes.as_ptr().addr(),
+        store.inner.last_range_addr.load(Ordering::SeqCst)
+    );
+    bytes
+}
+
+fn delivery<'a>(
+    s: &'a ShieldedStore<Origin>,
+    d: &'a [u8; DIGEST_LEN],
+    off: u64,
+    len: u32,
+) -> DeliveryRead<'a> {
+    Box::pin(s.get_bin_range_body(d, off, len))
+}
+
+fn parked_deliveries<'a>(
+    store: &'a ShieldedStore<Origin>,
+    digest: &'a [u8; DIGEST_LEN],
+) -> (DeliveryRead<'a>, DeliveryRead<'a>) {
+    let mut leader = delivery(store, digest, 0, DELIVERY_LEN);
+    let mut waiter = delivery(store, digest, 0, DELIVERY_LEN);
+    assert!(poll_once(leader.as_mut(), Waker::noop()).is_pending());
+    assert!(poll_once(waiter.as_mut(), Waker::noop()).is_pending());
+    let parked = store.stats();
+    assert_eq!(
+        (
+            parked.charged_bytes(),
+            parked.delivery_pinned_bytes(),
+            parked.active_fills(),
+            parked.active_waiters(),
+            parked.origin_reads()
+        ),
+        (DELIVERY_BYTES, 0, 1, 1, 1)
+    );
+    (leader, waiter)
+}
+
+#[test]
+fn collapsed_delivery_and_leader_share_a_pin_without_retention() {
+    let (origin, digest) = planted();
+    let store = ShieldedStore::builder(origin, cfg(ShieldMode::Collapse))
+        .memory_ceiling(DELIVERY_BYTES)
+        .delivery_pin_cap(DELIVERY_BYTES)
+        .build();
+    let (leader, waiter) = parked_deliveries(&store, &digest);
+    store.inner.gate.open();
+    let first = block_on(leader)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .try_into_pin()
+        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    let second = block_on(waiter)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .try_into_pin()
+        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    assert_eq!(first.as_ref().as_ptr(), second.as_ref().as_ptr());
+    assert_eq!(store.stats().collapsed(), 1);
+    assert_eq!(store.stats().origin_reads(), 1);
+    assert_eq!(store.stats().resident_bytes(), 0);
+    drop(first);
+    assert_eq!(store.stats().charged_bytes(), DELIVERY_BYTES);
+    assert_eq!(store.stats().delivery_pinned_bytes(), DELIVERY_BYTES);
+    drop(second);
+    assert_eq!(store.stats().charged_bytes(), 0);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+}
+
+fn assert_delivery_idle(store: &ShieldedStore<Origin>) {
+    let stats = store.stats();
+    assert_eq!(
+        (
+            stats.charged_bytes(),
+            stats.resident_bytes(),
+            stats.active_fills(),
+            stats.active_waiters(),
+            stats.delivery_pinned_bytes(),
+            stats.peak_delivery_pinned_bytes()
+        ),
+        (0, 0, 0, 0, 0, 0)
+    );
+}
+
+/// A rejected fill releases the ceiling reservation and waiter slot.
+/// Both responses own native bytes with no delivery pins.
+#[test]
+fn rejected_delivery_fills_leave_waiters_to_native_reads() {
+    // The fill registers and the origin's bytes fail verification. A fill
+    // that cannot fit with its scratch never registers: see
+    // `scratch_denied_concurrent_deliveries_read_natively_without_parking`.
+    let (origin, digest) = planted();
+    origin.corrupt_next.store(1, Ordering::SeqCst);
+    let expected = lock(&origin.bins)[&digest][..delivery_len()].to_vec();
+    let store = ceilinged_with_cap(
+        origin,
+        &[(digest, 0, DELIVERY_LEN)],
+        0,
+        cfg(ShieldMode::Retain),
+        2 * DELIVERY_BYTES,
+        DELIVERY_BYTES,
+    );
+    let (leader, waiter) = parked_deliveries(&store, &digest);
+    store.inner.gate.open();
+    let leader = native_delivery(&store, leader);
+    let waiter = native_delivery(&store, waiter);
+    assert_eq!(waiter, expected);
+    let mut corrupt = expected;
+    *corrupt
+        .last_mut()
+        .unwrap_or_else(|| panic!("missing frame bytes")) ^= 0x5a;
+    assert_eq!(leader, corrupt);
+
+    let settled = store.stats();
+    assert_eq!(
+        (
+            settled.rejected_fills(),
+            settled.bypass_budget_full(),
+            settled.origin_reads()
+        ),
+        (1, 0, 2)
+    );
+    assert_eq!(
+        (
+            settled.native_bytes(),
+            settled.copied_out_bytes(),
+            settled.delivery_cap_fallback_copies()
+        ),
+        (2 * DELIVERY_BYTES, 0, 0)
+    );
+    assert_delivery_idle(&store);
+}
+
+/// A gated refill holds a ceiling reservation but no delivery pin.
+/// Cancelling its waiter and leader returns the slot and reservation.
+#[test]
+fn cancelling_delivery_during_refill_releases_the_waiter_and_reservation() {
+    let (origin, digest) = planted();
+    origin.corrupt_next.store(1, Ordering::SeqCst);
+    origin.park_refill.store(true, Ordering::SeqCst);
+    let store = ceilinged_with_cap(
+        origin,
+        &[(digest, 0, DELIVERY_LEN)],
+        1,
+        cfg(ShieldMode::Retain),
+        2 * DELIVERY_BYTES,
+        DELIVERY_BYTES,
+    );
+    let (mut leader, waiter) = parked_deliveries(&store, &digest);
+    store.inner.gate.open();
+    assert!(poll_once(leader.as_mut(), Waker::noop()).is_pending());
+    let parked = store.stats();
+    assert_eq!(
+        (
+            parked.rejected_fills(),
+            parked.origin_reads(),
+            parked.charged_bytes(),
+            parked.active_fills(),
+            parked.active_waiters(),
+            parked.delivery_pinned_bytes()
+        ),
+        (1, 2, DELIVERY_BYTES, 1, 1, 0)
+    );
+
+    drop(waiter);
+    assert_eq!(store.stats().active_waiters(), 0);
+    assert_eq!(store.stats().charged_bytes(), DELIVERY_BYTES);
+    drop(leader);
+    assert_delivery_idle(&store);
 }
