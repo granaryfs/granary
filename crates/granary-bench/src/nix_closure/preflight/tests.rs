@@ -12,17 +12,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::rc::Rc;
 
+use super::super::fixtures::{LIBIDN2, n};
 use super::super::path_info::{self, Entry};
 use super::*;
 use crate::json::Json;
 
 const HELLO_V2: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
 const HELLO: &str = "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3";
-const LIBIDN2: &str = "b595iz5p53fs9lgf9204vrcmis10b2pp-libidn2-2.3.8";
-
-fn n(s: &str) -> StoreBasename {
-    StoreBasename::parse(s).expect(s)
-}
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
