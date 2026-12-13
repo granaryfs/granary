@@ -26,8 +26,9 @@
 //!   whose `complete-length` is literally `*` (§7.2);
 //! - `Retry-After` is [`Outcome::retry_after`] in delay-seconds, present on
 //!   exactly the `429`s (§3.2);
-//! - the content is [`Outcome::into_body`], and `Content-Length` is its
-//!   length.
+//! - the content is [`Outcome::body`], and `Content-Length` is its length.
+//!   The adapter moves the body out with its owner without copying pinned
+//!   bytes. [`Outcome::into_body`] copies pinned bytes into a vector.
 //!
 //! An adapter MUST NOT add a field this type does not carry. Three are
 //! worth naming because a well-meaning adapter would reach for them:
@@ -52,6 +53,8 @@
 //! [`Outcome`] constructor, so swapping two rows also fails the check.
 
 use std::num::NonZeroU64;
+
+use granary_store::shield::DeliveryPin;
 
 // ---------------------------------------------------------------- status
 
@@ -763,9 +766,9 @@ impl ETag {
 /// The extent a `206` declares, in the units `Content-Range` uses.
 ///
 /// Both positions are **inclusive** (RFC 9110 §14.1.2). The fields are
-/// private and the only constructor is [`Outcome::bin_range`], which
-/// derives them from the body it is given — so a declared extent that
-/// disagrees with the delivered one cannot be built, which is what §7.2
+/// private. [`Outcome::bin_range`] and `Outcome::bin_range_body` both use
+/// `bin_extent` to derive them from the delivered body — so a declared
+/// extent that disagrees with the delivered one cannot be built, which is what §7.2
 /// forbids in the direction that matters ("a body shorter than its own
 /// declared extent contradicts the field that describes it").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -889,6 +892,43 @@ mod answer {
 
 use answer::Answer;
 
+/// Only a store-issued pin can carry bytes outside the server read budget.
+/// A retained entry or pending fill can own the allocation after the last
+/// pin drops.
+///
+/// This is separate from the store's `Delivery` so [`Outcome`] can derive
+/// `PartialEq` and `Eq` across vectors and pins and charge vectors by capacity.
+pub(crate) enum ResponseBody {
+    Owned(Vec<u8>),
+    Pinned(DeliveryPin),
+}
+
+impl AsRef<[u8]> for ResponseBody {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Pinned(pin) => pin.as_ref(),
+        }
+    }
+}
+
+impl PartialEq for ResponseBody {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for ResponseBody {}
+
+impl std::fmt::Debug for ResponseBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseBody")
+            .field("len", &self.as_ref().len())
+            .field("pinned", &matches!(self, Self::Pinned(_)))
+            .finish()
+    }
+}
+
 /// The complete response a handler answers with.
 ///
 /// Every field is private and every constructor names one row of a §5.x
@@ -897,13 +937,9 @@ use answer::Answer;
 /// here. A `206` cannot be built without its extent, a bin response
 /// cannot be given an `ETag`, and a `204` cannot be given a body.
 ///
-/// Bodies are **owned**. The seam hands back an owned `Vec<u8>`
-/// (`get_bin_range` and `get_meta` are frozen that way in `granary-core`
-/// and shared with the client and the simulator), and an `Outcome` MOVES
-/// it: same pointer, same capacity, no copy. There is deliberately **no
-/// `Clone`** — the body reaches `BIN_MAX_BYTES` on the request path, and
-/// a derive nobody calls is a heap copy of a quarter of a gigabyte that
-/// no reviewer would see at the call site.
+/// The transport takes the vector with its pointer and capacity intact
+/// or the delivery pin that keeps a shared range alive.
+/// There is deliberately no `Clone`: a body can reach `BIN_MAX_BYTES`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Outcome {
     answer: Answer,
@@ -913,7 +949,7 @@ pub struct Outcome {
     etag: Option<ETag>,
     extent: Option<Extent>,
     retry_after: Option<u32>,
-    body: Vec<u8>,
+    body: ResponseBody,
 }
 
 impl Outcome {
@@ -943,7 +979,7 @@ impl Outcome {
             etag: None,
             extent: None,
             retry_after: None,
-            body: Vec::new(),
+            body: ResponseBody::Owned(Vec::new()),
         }
     }
 
@@ -969,7 +1005,7 @@ impl Outcome {
         };
         Self {
             content_type: Some(ty),
-            body,
+            body: ResponseBody::Owned(body),
             cache_control: Some(CacheControl::NoStore),
             ..base
         }
@@ -1016,7 +1052,7 @@ impl Outcome {
     pub fn meta(body: Vec<u8>) -> Self {
         Self {
             content_type: Some(ContentType::Meta),
-            body,
+            body: ResponseBody::Owned(body),
             ..Self::success(SuccessStatus::Ok)
         }
     }
@@ -1033,7 +1069,7 @@ impl Outcome {
         Self {
             content_type: Some(ContentType::Root),
             cache_control: Some(CacheControl::Immutable),
-            body,
+            body: ResponseBody::Owned(body),
             ..Self::success(SuccessStatus::Ok)
         }
     }
@@ -1060,7 +1096,7 @@ impl Outcome {
         Self {
             content_type: Some(ContentType::Text),
             cache_control: Some(CacheControl::NoStore),
-            body: seq_body(seq),
+            body: ResponseBody::Owned(seq_body(seq)),
             ..Self::success(SuccessStatus::Ok)
         }
     }
@@ -1090,7 +1126,7 @@ impl Outcome {
             content_type: Some(ContentType::Text),
             cache_control: Some(CacheControl::NoCache),
             etag: Some(etag),
-            body: seq_body(seq),
+            body: ResponseBody::Owned(seq_body(seq)),
             ..Self::success(SuccessStatus::Ok)
         }
     }
@@ -1124,18 +1160,40 @@ impl Outcome {
     /// is a statement about the request.
     #[must_use]
     pub fn bin_range(first_pos: u64, body: Vec<u8>) -> Option<Self> {
-        let width = u64::try_from(body.len()).ok()?;
-        // `last` is inclusive, so a one-byte body ends where it starts.
-        let last = first_pos.checked_add(width.checked_sub(1)?)?;
+        let extent = Self::bin_extent(first_pos, body.len())?;
         Some(Self {
             content_type: Some(ContentType::Bin),
             cache_control: Some(CacheControl::Immutable),
-            extent: Some(Extent {
-                first: first_pos,
-                last,
-            }),
-            body,
+            extent: Some(extent),
+            body: ResponseBody::Owned(body),
             ..Self::success(SuccessStatus::PartialContent)
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn bin_range_body(first_pos: u64, body: ResponseBody) -> Option<Self> {
+        if let ResponseBody::Owned(bytes) = body {
+            return Self::bin_range(first_pos, bytes);
+        }
+        let extent = Self::bin_extent(first_pos, body.as_ref().len())?;
+        // Take the fixed 206 headers from the smallest valid owned range.
+        // The gate checks each constructor's cache directive against
+        // `scripts/protocol-constants.tsv`. A second 206 writer would need
+        // its own reviewed row. Replace both variable fields without copying the pin.
+        Some(Self {
+            extent: Some(extent),
+            body,
+            ..Self::bin_range(first_pos, vec![0])?
+        })
+    }
+
+    fn bin_extent(first_pos: u64, len: usize) -> Option<Extent> {
+        let width = u64::try_from(len).ok()?;
+        // `last` is inclusive, so a one-byte body ends where it starts.
+        let last = first_pos.checked_add(width.checked_sub(1)?)?;
+        Some(Extent {
+            first: first_pos,
+            last,
         })
     }
 
@@ -1148,7 +1206,7 @@ impl Outcome {
         Self {
             content_type: Some(ContentType::AuthorityAnswer),
             cache_control: Some(CacheControl::NoStore),
-            body: answer,
+            body: ResponseBody::Owned(answer),
             ..Self::success(SuccessStatus::Ok)
         }
     }
@@ -1160,7 +1218,7 @@ impl Outcome {
         Self {
             content_type: Some(ContentType::AuthorityAnswer),
             cache_control: Some(CacheControl::NoStore),
-            body: answer,
+            body: ResponseBody::Owned(answer),
             ..Self::success(SuccessStatus::Accepted)
         }
     }
@@ -1172,7 +1230,7 @@ impl Outcome {
         Self {
             content_type: Some(ContentType::VolumeStatus),
             cache_control: Some(CacheControl::NoStore),
-            body: status,
+            body: ResponseBody::Owned(status),
             ..Self::success(SuccessStatus::Ok)
         }
     }
@@ -1396,7 +1454,7 @@ impl Outcome {
         Self {
             content_type: Some(ContentType::AuthorityAnswer),
             cache_control: Some(CacheControl::NoStore),
-            body: answer,
+            body: ResponseBody::Owned(answer),
             ..Self::refused(Status::Conflict, conflict.token())
         }
     }
@@ -1521,35 +1579,41 @@ impl Outcome {
     /// none.
     #[must_use]
     pub fn body(&self) -> &[u8] {
-        &self.body
+        self.body.as_ref()
     }
 
-    /// The response content, moved out.
+    /// The response content as a vector. Moves an owned vector and
+    /// copies the delivered slice of a shared owner.
     #[must_use]
     pub fn into_body(self) -> Vec<u8> {
+        match self.body {
+            ResponseBody::Owned(bytes) => bytes,
+            ResponseBody::Pinned(pin) => pin.as_ref().to_vec(),
+        }
+    }
+
+    /// Move the response body out with its original owner.
+    pub(crate) fn into_response_body(self) -> ResponseBody {
         self.body
     }
 
-    /// What the body's allocation OCCUPIES, which is not what it sends.
+    /// What the body's allocation occupies, which is not what it sends.
     ///
-    /// **Capacity, not length, and the difference is the whole reason
-    /// this exists.** A response body is moved into the transport
-    /// and stays resident until flow control has drained it at the
-    /// CLIENT's pace, so a server bounding what it holds has to bound the
-    /// allocation rather than the extent. `Bytes::from(Vec<u8>)` reuses
-    /// the buffer as it is and shrinks only on an exact `len == capacity`
-    /// fit, so a buffer that overshot stays overshot for the whole
-    /// response — an accounting that read `len()` would under-count by
-    /// however much the producer's growth curve happened to overshoot,
-    /// and under-counting is the failure mode a byte budget cannot have.
+    /// An owned vector counts at its full capacity. The transport keeps
+    /// the allocation alive while flow control drains the response at the
+    /// client's pace. Counting only the length would miss spare capacity
+    /// for as long as the client holds up delivery.
     ///
-    /// The seams this crate reads from now hand back exactly-sized
-    /// buffers, so the two figures agree in practice; they agree because
-    /// something makes them, not by construction, and this is the number
-    /// that is true either way.
+    /// A pinned body counts as zero here. The last delivery pin releases
+    /// the charge against the store's delivery pin cap. The allocation
+    /// stays charged to the memory ceiling until its last owner drops.
+    /// Use [`Self::body`]'s length for the number of bytes sent.
     #[must_use]
     pub fn body_capacity(&self) -> usize {
-        self.body.capacity()
+        match &self.body {
+            ResponseBody::Owned(bytes) => bytes.capacity(),
+            ResponseBody::Pinned(_) => 0,
+        }
     }
 }
 

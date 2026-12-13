@@ -44,16 +44,22 @@
 //! on which check ran first is not an accept set" — and the nine
 //! handlers are `pub(crate)` so that the order cannot be skipped by a
 //! caller that has an [`Admitted`] and reaches past it. An [`Admitted`]
-//! is evidence the gate ran; only routing it through [`dispatch`] makes
-//! that evidence load-bearing.
+//! is evidence the gate ran; only routing it through [`dispatch`], or the
+//! crate-private router behind it, makes that evidence load-bearing.
 //!
-//! **[`GrainService`] is the third exported item and it composes those
-//! two rather than widening them.** It is the hyper `Service` a
-//! composition root hands to the accept loop: it extracts the request
+//! **[`GrainService`] is the third exported item and it composes the
+//! same two steps rather than widening them.** It is the hyper `Service`
+//! a composition root hands to the accept loop: it extracts the request
 //! head as plain strings, runs the same ordered gate, routes through the
 //! policy, resolves a configured write principal, applies its controls,
-//! bounds the request content, and transcribes the [`Outcome`]. No hyper
-//! type reaches [`admit`] or the handlers through it.
+//! bounds the request content, and transcribes the [`Outcome`]. For the
+//! requests [`dispatch`] serves, it calls the router behind [`dispatch`],
+//! which differs only in taking an optional range reader: a service built
+//! with `with_shielded_delivery` reads admitted bin ranges through the
+//! store's pin-issuing reader instead of `BinStore::get_bin_range`.
+//! Authority operations never reach [`dispatch`]; the service answers
+//! them through its configured authority. No hyper type reaches [`admit`]
+//! or the handlers through it.
 //!
 //! **[`Draining`] is the fourth, and it is a caller OBLIGATION rather
 //! than a convenience.** The accept clock covers up to a maximal bin of

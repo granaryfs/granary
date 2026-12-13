@@ -106,10 +106,15 @@ struct ShieldLoop {
 
 impl ShieldLoop {
     async fn start(mode: ShieldMode, held: bool) -> Self {
-        Self::configured(mode, held, None).await
+        Self::configured(mode, held, None, None).await
     }
 
-    async fn configured(mode: ShieldMode, held: bool, ceiling: Option<u64>) -> Self {
+    async fn configured(
+        mode: ShieldMode,
+        held: bool,
+        ceiling: Option<u64>,
+        delivery_cap: Option<u64>,
+    ) -> Self {
         let inner = FakeSeam::default();
         plant(&inner).await;
         let bin_reads = Arc::new(AtomicU64::new(0));
@@ -133,8 +138,16 @@ impl ShieldLoop {
         if let Some(ceiling) = ceiling {
             builder = builder.memory_ceiling(ceiling);
         }
+        if let Some(cap) = delivery_cap {
+            builder = builder.delivery_pin_cap(cap);
+        }
         let store = Arc::new(builder.build());
         let service = GrainService::new(Arc::clone(&store), BASE, TEST_WORKER_THREADS);
+        let service = if delivery_cap.is_some() {
+            service.with_shielded_delivery()
+        } else {
+            service
+        };
         let server = Loopback::serve_store(store, service, AcceptConfig::default()).await;
         Self {
             server,
@@ -383,8 +396,13 @@ const WIDE_BIN: usize = 256 * 1024;
 const WIDE_BYTES: u64 = WIDE_BIN as u64;
 
 async fn wide_fixture(held: bool, ceiling: u64) -> (ShieldLoop, Vec<u8>, String) {
-    let fixture = ShieldLoop::configured(ShieldMode::Retain, held, Some(ceiling)).await;
-    let bin = vec![0x71; WIDE_BIN];
+    let fixture = ShieldLoop::configured(ShieldMode::Retain, held, Some(ceiling), None).await;
+    let (bin, target) = plant_wide_frame(&fixture, 0x71).await;
+    (fixture, bin, target)
+}
+
+async fn plant_wide_frame(fixture: &ShieldLoop, byte: u8) -> (Vec<u8>, String) {
+    let bin = vec![byte; WIDE_BIN];
     let target = target_for(&bin);
     let digest = *GrainId::of(&bin).digest();
     assert!(
@@ -395,7 +413,7 @@ async fn wide_fixture(held: bool, ceiling: u64) -> (ShieldLoop, Vec<u8>, String)
             .await
             .is_ok()
     );
-    (fixture, bin, target)
+    (bin, target)
 }
 
 type OpenRead = (H2, h2::client::ResponseFuture, h2::SendStream<Bytes>);
@@ -410,7 +428,7 @@ async fn open_wide_read(fixture: &ShieldLoop, target: &str) -> OpenRead {
 struct StalledRead {
     // Keep the connection alive even after a stream reset so that the
     // reset and the connection drop can each prove their own release.
-    _client: H2,
+    client: H2,
     send: h2::SendStream<Bytes>,
     body: h2::RecvStream,
 }
@@ -421,7 +439,7 @@ impl StalledRead {
         assert_eq!(response.status().as_u16(), 206);
         assert!(!response.body().is_end_stream());
         Self {
-            _client: client,
+            client,
             send,
             body: response.into_body(),
         }
@@ -445,6 +463,10 @@ struct ReadAccounting {
     peak_charged_bytes: u64,
     resident_bytes: u64,
     copied_out_bytes: u64,
+    delivery_pinned_bytes: u64,
+    peak_delivery_pinned_bytes: u64,
+    delivery_cap_fallback_copies: u64,
+    evictions: u64,
     native_bytes: u64,
     hits: u64,
     fills: u64,
@@ -466,15 +488,18 @@ async fn assert_read_accounting(
         (
             budget.in_flight(),
             fixture.server.service.read_permits_available(),
-        ) == (body_bytes, free_permits)
+            fixture.server.store.stats().delivery_pinned_bytes(),
+        ) == (body_bytes, free_permits, shield.delivery_pinned_bytes)
     })
     .await;
     assert!(
         settled.is_ok(),
-        "read budget and permits did not settle at {body_bytes} bytes and {free_permits} permits \
-         (got {} bytes and {} permits)",
+        "read accounting did not settle at {body_bytes} bytes, {free_permits} permits and {} pinned bytes \
+         (got {} bytes, {} permits and {} pinned bytes)",
+        shield.delivery_pinned_bytes,
         budget.in_flight(),
-        fixture.server.service.read_permits_available()
+        fixture.server.service.read_permits_available(),
+        fixture.server.store.stats().delivery_pinned_bytes()
     );
     assert_eq!(budget.in_flight(), body_bytes);
     assert_eq!(
@@ -489,6 +514,10 @@ async fn assert_read_accounting(
             peak_charged_bytes: stats.peak_charged_bytes(),
             resident_bytes: stats.resident_bytes(),
             copied_out_bytes: stats.copied_out_bytes(),
+            delivery_pinned_bytes: stats.delivery_pinned_bytes(),
+            peak_delivery_pinned_bytes: stats.peak_delivery_pinned_bytes(),
+            delivery_cap_fallback_copies: stats.delivery_cap_fallback_copies(),
+            evictions: stats.evictions(),
             native_bytes: stats.native_bytes(),
             hits: stats.hits(),
             fills: stats.fills(),
@@ -543,40 +572,48 @@ async fn stalled_filled_and_hit_responses_hold_separate_copy_charges() {
     drop(reset);
 }
 
-/// Before the origin answers, the shield ceiling covers the fill's
-/// reservation. When the waiters collapse, it covers the one retained
-/// buffer and the server's read budget holds a copy for each response.
-#[tokio::test]
-async fn stalled_collapsed_responses_hold_one_copy_charge_each() {
-    const READERS: usize = 4;
-    let (fixture, bin, target) = wide_fixture(true, 2 * WIDE_BYTES).await;
+const COLLAPSED_READERS: usize = 4;
+
+async fn open_collapsed_reads(
+    fixture: &ShieldLoop,
+    target: &str,
+) -> (Vec<OpenRead>, ReadAccounting) {
     let mut pending = Vec::new();
-    for _ in 0..READERS {
-        pending.push(open_wide_read(&fixture, &target).await);
+    for _ in 0..COLLAPSED_READERS {
+        pending.push(open_wide_read(fixture, target).await);
     }
-    let waiters = (READERS - 1) as u64;
-    fixture.wait_for_reads(READERS as u64).await;
-    let mut shield = ReadAccounting {
+    fixture.wait_for_reads(COLLAPSED_READERS as u64).await;
+    let gated = ReadAccounting {
         charged_bytes: WIDE_BYTES,
         peak_charged_bytes: WIDE_BYTES,
         fills: 1,
         origin_reads: 1,
         active_fills: 1,
-        active_waiters: READERS - 1,
+        active_waiters: COLLAPSED_READERS - 1,
         ..ReadAccounting::default()
     };
-    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS - READERS).await;
+    assert_read_accounting(fixture, &gated, 0, READ_PERMITS - COLLAPSED_READERS).await;
     assert!(fixture.open.send(true).is_ok());
+    (pending, gated)
+}
 
+/// Before the origin answers, the shield ceiling covers the fill's
+/// reservation. When the waiters collapse, it covers the one retained
+/// buffer and the server's read budget holds a copy for each response.
+#[tokio::test]
+async fn stalled_collapsed_responses_hold_one_copy_charge_each() {
+    let (fixture, bin, target) = wide_fixture(true, 2 * WIDE_BYTES).await;
+    let (pending, mut shield) = open_collapsed_reads(&fixture, &target).await;
     let mut stalled = Vec::new();
     for request in pending {
         stalled.push(StalledRead::park(request).await);
     }
+    let waiters = (COLLAPSED_READERS - 1) as u64;
     shield.active_fills = 0;
     shield.active_waiters = 0;
     shield.collapsed = waiters;
     shield.resident_bytes = WIDE_BYTES;
-    shield.copied_out_bytes = READERS as u64 * WIDE_BYTES;
+    shield.copied_out_bytes = COLLAPSED_READERS as u64 * WIDE_BYTES;
     assert_read_accounting(&fixture, &shield, shield.copied_out_bytes, READ_PERMITS).await;
 
     let mut completed = stalled
@@ -619,4 +656,206 @@ async fn stalled_native_bypasses_hold_a_read_charge_without_a_shield_charge() {
     assert_read_accounting(&fixture, &shield, WIDE_BYTES, READ_PERMITS).await;
     second.reset();
     assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+}
+
+async fn delivery_fixture(held: bool, ceiling: u64) -> ShieldLoop {
+    ShieldLoop::configured(ShieldMode::Retain, held, Some(ceiling), Some(WIDE_BYTES)).await
+}
+
+/// Withhold all stream credit after receiving the initial window. This
+/// establishes a flow-control stall independently of either byte count.
+struct FlowParkedRead {
+    read: StalledRead,
+    prefix_len: usize,
+}
+
+impl FlowParkedRead {
+    async fn park(request: OpenRead, expected: &[u8]) -> Self {
+        const INITIAL_WINDOW: usize = 65_535;
+        let mut read = StalledRead::park(request).await;
+        assert!(expected.len() > INITIAL_WINDOW);
+        let prefix = timeout(GENEROUS, async {
+            let mut prefix = Vec::new();
+            while prefix.len() < INITIAL_WINDOW {
+                let Some(Ok(piece)) = read.body.data().await else {
+                    panic!("stream ended before using its initial credit");
+                };
+                prefix.extend_from_slice(&piece);
+            }
+            prefix
+        })
+        .await
+        .unwrap_or_else(|e| panic!("initial DATA: {e}"));
+        assert_eq!(Some(prefix.as_slice()), expected.get(..INITIAL_WINDOW));
+        assert!(!read.body.is_end_stream());
+        Self {
+            read,
+            prefix_len: prefix.len(),
+        }
+    }
+
+    async fn finish(&mut self, expected: &[u8]) {
+        assert!(
+            self.read
+                .body
+                .flow_control()
+                .release_capacity(self.prefix_len)
+                .is_ok()
+        );
+        let suffix = expected
+            .get(self.prefix_len..)
+            .unwrap_or_else(|| panic!("expected body shorter than the parked prefix"));
+        self.read.finish(suffix).await;
+    }
+
+    async fn disconnect(mut self) {
+        // Keep the stream handles alive until the pump stops so their
+        // destructors cannot send a reset before the connection closes.
+        let pump = &mut self.read.client.pump;
+        pump.abort();
+        assert!(matches!(pump.await, Err(e) if e.is_cancelled()));
+    }
+}
+
+fn pinned_frame() -> ReadAccounting {
+    ReadAccounting {
+        charged_bytes: WIDE_BYTES,
+        peak_charged_bytes: WIDE_BYTES,
+        resident_bytes: WIDE_BYTES,
+        delivery_pinned_bytes: WIDE_BYTES,
+        peak_delivery_pinned_bytes: WIDE_BYTES,
+        fills: 1,
+        origin_reads: 1,
+        ..ReadAccounting::default()
+    }
+}
+
+/// The fill and three hits share a single pin charge. The retained
+/// allocation stays under the ceiling after the last response finishes.
+#[tokio::test]
+async fn stalled_fill_and_hits_hold_one_delivery_pin_until_the_last_finish() {
+    let fixture = delivery_fixture(false, 2 * WIDE_BYTES).await;
+    let (bin, target) = plant_wide_frame(&fixture, 0x71).await;
+    let mut last = FlowParkedRead::park(open_wide_read(&fixture, &target).await, &bin).await;
+    let mut hits = Vec::new();
+    for _ in 0..3 {
+        hits.push(FlowParkedRead::park(open_wide_read(&fixture, &target).await, &bin).await);
+    }
+    let mut shield = ReadAccounting {
+        hits: 3,
+        ..pinned_frame()
+    };
+    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+    for mut hit in hits {
+        hit.finish(&bin).await;
+        assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+    }
+    last.finish(&bin).await;
+    shield.delivery_pinned_bytes = 0;
+    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+}
+
+/// The gated reservation becomes one pinned frame. Reset the final
+/// stream with its connection still open to isolate release on RST.
+#[tokio::test]
+async fn stalled_collapsed_responses_hold_one_delivery_pin_until_the_last_reset() {
+    let fixture = delivery_fixture(true, 2 * WIDE_BYTES).await;
+    let (bin, target) = plant_wide_frame(&fixture, 0x71).await;
+    let (pending, _) = open_collapsed_reads(&fixture, &target).await;
+    let mut responses = Vec::new();
+    for request in pending {
+        responses.push(FlowParkedRead::park(request, &bin).await);
+    }
+    let mut shield = ReadAccounting {
+        collapsed: (COLLAPSED_READERS - 1) as u64,
+        ..pinned_frame()
+    };
+    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+    let Some(mut last) = responses.pop() else {
+        panic!("missing parked response");
+    };
+    for mut response in responses {
+        response.finish(&bin).await;
+        assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+    }
+    last.read.reset();
+    shield.delivery_pinned_bytes = 0;
+    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+    drop(last);
+}
+
+/// A ceiling one byte short of a fill forces native delivery even with
+/// a pin cap large enough for a frame.
+#[tokio::test]
+async fn stalled_native_responses_bypass_an_enabled_delivery_cap() {
+    let fixture = delivery_fixture(false, WIDE_BYTES - 1).await;
+    let (bin, target) = plant_wide_frame(&fixture, 0x71).await;
+    let mut first = FlowParkedRead::park(open_wide_read(&fixture, &target).await, &bin).await;
+    let mut second = FlowParkedRead::park(open_wide_read(&fixture, &target).await, &bin).await;
+    let shield = ReadAccounting {
+        native_bytes: 2 * WIDE_BYTES,
+        bypass_budget_full: 2,
+        origin_reads: 2,
+        ..ReadAccounting::default()
+    };
+    assert_read_accounting(&fixture, &shield, 2 * WIDE_BYTES, READ_PERMITS).await;
+    first.finish(&bin).await;
+    assert_read_accounting(&fixture, &shield, WIDE_BYTES, READ_PERMITS).await;
+    second.read.reset();
+    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+    drop(second);
+}
+
+/// A pins one frame and B travels as a copy. C can evict B even
+/// while that copy is stalled. A hit on C copies without an origin
+/// read. Disconnecting A makes the pin available again.
+#[tokio::test]
+async fn a_stalled_copy_stays_evictable_under_delivery_pin_pressure() {
+    let fixture = delivery_fixture(false, 2 * WIDE_BYTES).await;
+    let (a, target_a) = plant_wide_frame(&fixture, 0x61).await;
+    let (b, target_b) = plant_wide_frame(&fixture, 0x62).await;
+    let (c, target_c) = plant_wide_frame(&fixture, 0x63).await;
+
+    let shared = FlowParkedRead::park(open_wide_read(&fixture, &target_a).await, &a).await;
+    let mut copied = FlowParkedRead::park(open_wide_read(&fixture, &target_b).await, &b).await;
+    let mut shield = ReadAccounting {
+        charged_bytes: 2 * WIDE_BYTES,
+        peak_charged_bytes: 2 * WIDE_BYTES,
+        resident_bytes: 2 * WIDE_BYTES,
+        copied_out_bytes: WIDE_BYTES,
+        delivery_cap_fallback_copies: 1,
+        fills: 2,
+        origin_reads: 2,
+        ..pinned_frame()
+    };
+    assert_read_accounting(&fixture, &shield, WIDE_BYTES, READ_PERMITS).await;
+
+    shield.evictions = 1;
+    shield.fills = 3;
+    shield.origin_reads = 3;
+    for (hits, copies) in [(0, 2), (1, 3)] {
+        let mut parked = FlowParkedRead::park(open_wide_read(&fixture, &target_c).await, &c).await;
+        shield.hits = hits;
+        shield.delivery_cap_fallback_copies = copies;
+        shield.copied_out_bytes = copies * WIDE_BYTES;
+        assert_read_accounting(&fixture, &shield, 2 * WIDE_BYTES, READ_PERMITS).await;
+        parked.finish(&c).await;
+        assert_read_accounting(&fixture, &shield, WIDE_BYTES, READ_PERMITS).await;
+    }
+    copied.read.reset();
+    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+    shared.disconnect().await;
+    shield.delivery_pinned_bytes = 0;
+    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+
+    let mut replacement = FlowParkedRead::park(open_wide_read(&fixture, &target_b).await, &b).await;
+    shield.delivery_pinned_bytes = WIDE_BYTES;
+    shield.fills = 4;
+    shield.origin_reads = 4;
+    shield.evictions = 2;
+    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+    replacement.finish(&b).await;
+    shield.delivery_pinned_bytes = 0;
+    assert_read_accounting(&fixture, &shield, 0, READ_PERMITS).await;
+    drop(copied);
 }
