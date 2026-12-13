@@ -29,7 +29,7 @@ pub mod crypto;
 // With `backend`, which owns the object_store dependency it plugs into.
 #[cfg(feature = "backend")]
 pub mod http_client;
-// The shield depends only on the store traits in granary-core.
+// Only verified construction needs both the codec and root signatures.
 pub mod shield;
 // Gated with `codec` for the same reason `verify` below is: the probe's
 // whole body is a `verify_bin` call. Test/fuzz instrumentation shipped

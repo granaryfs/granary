@@ -4,9 +4,10 @@
 //! Poll each request by hand while a gate holds the origin response.
 //! This fixes the interleaving without a runtime, clock or scheduler.
 
-use super::{ShieldConfig, ShieldMode, ShieldStats, ShieldedStore, lock};
+use super::{Key, Lease, ShieldConfig, ShieldMode, ShieldStats, ShieldedStore, Verification, lock};
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
+use granary_core::manifest::GrainRef;
 use granary_core::rootstore::{HintRead, HintToken, RootStore, RootStoreError};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -46,19 +47,32 @@ impl Future for GateWait<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadFault {
+    MissingRoot,
+    RootError,
+    MetaError,
+}
+
 /// A scripted origin with the pinned `get_bin_range` semantics: short
 /// read on overhang, an error for `len == 0` or a start at/after the end.
 #[derive(Debug)]
-struct Origin {
-    bins: Mutex<BTreeMap<[u8; DIGEST_LEN], Vec<u8>>>,
+pub(super) struct Origin {
+    pub(super) bins: Mutex<BTreeMap<[u8; DIGEST_LEN], Vec<u8>>>,
     gate: Gate,
-    reads: AtomicU64,
-    fail_next: AtomicU64,
+    pub(super) reads: AtomicU64,
+    pub(super) meta_reads: Arc<AtomicU64>,
+    pub(super) fail_next: AtomicU64,
     overread: bool,
+    pub(super) corrupt_next: AtomicU64,
+    park_refill: AtomicBool,
+    pub(super) fault: Option<ReadFault>,
+    pub(super) root: Option<Vec<u8>>,
+    pub(super) meta: BTreeMap<GrainId, Vec<u8>>,
 }
 
 impl Origin {
-    fn new(open: bool) -> Self {
+    pub(super) fn new(open: bool) -> Self {
         Self {
             bins: Mutex::new(BTreeMap::new()),
             gate: Gate {
@@ -66,8 +80,14 @@ impl Origin {
                 wakers: Mutex::new(Vec::new()),
             },
             reads: AtomicU64::new(0),
+            meta_reads: Arc::default(),
             fail_next: AtomicU64::new(0),
             overread: false,
+            corrupt_next: AtomicU64::new(0),
+            park_refill: AtomicBool::new(false),
+            fault: None,
+            root: None,
+            meta: BTreeMap::new(),
         }
     }
 
@@ -91,8 +111,16 @@ impl BinStore for Origin {
     async fn put_meta(&self, _: &str, _: &GrainId, _: Vec<u8>) -> Result<bool, RootStoreError> {
         Ok(true)
     }
-    async fn get_meta(&self, _: &str, _: &GrainId) -> Result<Vec<u8>, RootStoreError> {
-        Ok(b"meta".to_vec())
+    async fn get_meta(&self, _: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
+        self.meta_reads.fetch_add(1, Ordering::SeqCst);
+        if self.fault == Some(ReadFault::MetaError) {
+            return Err(RootStoreError::Backend("injected metadata failure".into()));
+        }
+        Ok(self
+            .meta
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| b"meta".to_vec()))
     }
     async fn get_bin_range(
         &self,
@@ -119,7 +147,19 @@ impl BinStore for Origin {
         }
         let len = len.saturating_add(u32::from(self.overread));
         let end = (start + usize::try_from(len).unwrap_or_else(|e| panic!("{e}"))).min(bin.len());
-        Ok(bin[start..end].to_vec())
+        let mut out = bin[start..end].to_vec();
+        if self
+            .corrupt_next
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+            && let Some(b) = out.last_mut()
+        {
+            *b ^= 0x5a;
+            if self.park_refill.load(Ordering::SeqCst) {
+                self.gate.open.store(false, Ordering::SeqCst);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -128,7 +168,17 @@ impl RootStore for Origin {
         Ok(())
     }
     async fn get_root(&self, _: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
-        Ok(Some(seq.to_be_bytes().to_vec()))
+        if self.fault == Some(ReadFault::MissingRoot) {
+            return Ok(None);
+        }
+        if self.fault == Some(ReadFault::RootError) {
+            return Err(RootStoreError::Backend("injected root failure".into()));
+        }
+        Ok(Some(
+            self.root
+                .clone()
+                .unwrap_or_else(|| seq.to_be_bytes().to_vec()),
+        ))
     }
     async fn read_hint(&self, _: &str, _: Option<&HintToken>) -> Result<HintRead, RootStoreError> {
         Ok(HintRead::Missing)
@@ -157,7 +207,7 @@ fn poll_once<F: Future + ?Sized>(f: Pin<&mut F>, waker: &Waker) -> Poll<F::Outpu
     f.poll(&mut Context::from_waker(waker))
 }
 
-fn block_on<F: Future>(f: F) -> F::Output {
+pub(super) fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
     match poll_once(f.as_mut(), Waker::noop()) {
         Poll::Ready(v) => v,
@@ -165,7 +215,7 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
-const fn cfg(mode: ShieldMode) -> ShieldConfig {
+pub(super) const fn cfg(mode: ShieldMode) -> ShieldConfig {
     ShieldConfig {
         mode,
         max_extent: 4096,
@@ -470,8 +520,8 @@ fn a_departed_waiter_frees_its_slot() {
 
 #[test]
 fn an_origin_error_is_never_shared_or_cached() {
-    let s = ShieldedStore::new(Origin::new(false), cfg(ShieldMode::Retain));
-    let d = s.inner.plant(b"a", 1000);
+    let (s, d) = plain_ceilinged(64);
+    s.inner.gate.open.store(false, Ordering::SeqCst);
     s.inner.fail_next.store(1, Ordering::SeqCst);
     let got = burst(&s, (0..4).map(|_| read(&s, &d, 0, 64)).collect());
     // The leader sees ITS error; each waiter reads the origin itself.
@@ -483,9 +533,16 @@ fn an_origin_error_is_never_shared_or_cached() {
         (st.origin_reads, st.collapsed, st.resident_entries),
         (4, 0, 0)
     );
+    assert_eq!(
+        (st.peak_charged_bytes, st.charged_bytes, st.active_fills),
+        (64, 0, 0)
+    );
     assert_eq!(block_on(s.get_bin_range(&d, 0, 64)), Ok(want));
-    assert_eq!(s.stats().origin_reads, 5);
-    assert_eq!(s.stats().resident_entries, 1);
+    let st = s.stats();
+    assert_eq!(
+        (st.origin_reads, st.resident_entries, st.charged_bytes),
+        (5, 1, 64)
+    );
 }
 
 #[test]
@@ -499,11 +556,10 @@ fn a_missing_bin_is_not_found_for_every_request_and_not_cached() {
 
 #[test]
 fn short_and_overlong_reads_are_returned_but_never_shared_or_retained() {
-    for (offset, overread, range) in [(90, false, 90..100), (0, true, 0..51)] {
-        let mut origin = Origin::new(false);
-        origin.overread = overread;
-        let s = ShieldedStore::new(origin, cfg(ShieldMode::Retain));
-        let d = s.inner.plant(b"a", 100);
+    for (offset, overread, range) in [(990, false, 990..1000), (0, true, 0..51)] {
+        let (mut s, d) = plain_ceilinged(50);
+        s.inner.gate.open.store(false, Ordering::SeqCst);
+        s.inner.overread = overread;
         let got = burst(&s, (0..3).map(|_| read(&s, &d, offset, 50)).collect());
         let want = lock(&s.inner.bins)[&d][range].to_vec();
         assert!(got.iter().all(|r| r.as_ref() == Ok(&want)));
@@ -512,6 +568,14 @@ fn short_and_overlong_reads_are_returned_but_never_shared_or_retained() {
             (st.collapsed, st.resident_entries, st.origin_reads),
             (0, 0, 3)
         );
+        assert_eq!(
+            (st.peak_charged_bytes, st.charged_bytes, st.active_fills),
+            (50, 0, 0)
+        );
+        s.inner.overread = false;
+        let fresh = block_on(s.get_bin_range_lease(&d, 0, 50)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fresh.source(), LeaseSource::Filled);
+        assert_eq!(s.stats().charged_bytes, 50);
     }
 }
 
@@ -656,4 +720,894 @@ fn everything_but_bin_ranges_passes_straight_through() {
     assert_eq!(block_on(s.put_root("v", 3, vec![])), Ok(()));
     assert_eq!(block_on(s.write_hint("v", 3)), Ok(()));
     assert_eq!(s.stats(), ShieldStats::default());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseSource {
+    Filled,
+    Collapsed,
+    Hit,
+    Native,
+}
+
+impl Lease {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Filled(v) | Self::Hit(v) | Self::Collapsed(v) => &v.bytes,
+            Self::Native(v) => v,
+        }
+    }
+
+    fn source(&self) -> LeaseSource {
+        match self {
+            Self::Filled(_) => LeaseSource::Filled,
+            Self::Hit(_) => LeaseSource::Hit,
+            Self::Collapsed(_) => LeaseSource::Collapsed,
+            Self::Native(_) => LeaseSource::Native,
+        }
+    }
+}
+
+// Raw test grains let the accounting rows choose exact fill and scratch sizes.
+fn ceilinged(
+    origin: Origin,
+    extents: &[([u8; DIGEST_LEN], u64, u32)],
+    refill_attempts: u8,
+    config: ShieldConfig,
+    ceiling: u64,
+) -> ShieldedStore<Origin> {
+    let frames = extents
+        .iter()
+        .map(|&(digest, offset, len)| {
+            let start = usize::try_from(offset).unwrap_or_else(|e| panic!("{e}"));
+            let size = usize::try_from(len).unwrap_or_else(|e| panic!("{e}"));
+            let id = GrainId::of(&lock(&origin.bins)[&digest][start..][..size]);
+            (
+                Key {
+                    digest,
+                    offset,
+                    len,
+                },
+                GrainRef {
+                    id,
+                    unpacked_len: len,
+                },
+            )
+        })
+        .collect();
+    ShieldedStore::builder(origin, config)
+        .memory_ceiling(ceiling)
+        .finish(Some(Verification {
+            frames,
+            refill_attempts,
+            raw: true,
+            #[cfg(all(feature = "codec", feature = "crypto"))]
+            release: ("fixture".into(), 1, GrainId::of(b"fixture")),
+        }))
+}
+
+fn verified(
+    origin: Origin,
+    extents: &[([u8; DIGEST_LEN], u64, u32)],
+    refill: u8,
+) -> ShieldedStore<Origin> {
+    ceilinged(origin, extents, refill, cfg(ShieldMode::Retain), 10_000)
+}
+
+fn planted() -> (Origin, [u8; DIGEST_LEN]) {
+    let o = Origin::new(false);
+    let d = o.plant(b"v", 1000);
+    (o, d)
+}
+
+#[test]
+fn verified_bad_fill_is_never_retained_nor_released_to_waiters() {
+    let (o, d) = planted();
+    let want = lock(&o.bins)[&d][100..300].to_vec();
+    o.corrupt_next.store(1, Ordering::SeqCst);
+    let s = verified(o, &[(d, 100, 200)], 0);
+    let got = burst(&s, (0..8).map(|_| read(&s, &d, 100, 200)).collect());
+    // The leader gets the origin's bad answer exactly as pass-through
+    // would have given it (its reader refuses it); every waiter read the
+    // origin itself and got healthy bytes.
+    assert_ne!(got[0].as_ref().unwrap_or_else(|e| panic!("{e}")), &want);
+    assert!(got[1..].iter().all(|r| r.as_ref() == Ok(&want)));
+    let st = s.stats();
+    assert_eq!(
+        (st.rejected_fills, st.verified_fills, st.charged_bytes),
+        (1, 0, 0)
+    );
+    assert_eq!((st.collapsed, st.origin_reads), (0, 8));
+    assert_eq!((st.resident_entries, st.verified_fills), (0, 0));
+    assert_eq!(s.inner.reads.load(Ordering::SeqCst), 8);
+    // An ordinary reread afterwards is a fresh verified fill, then hits.
+    assert_eq!(block_on(s.get_bin_range(&d, 100, 200)), Ok(want.clone()));
+    assert_eq!(block_on(s.get_bin_range(&d, 100, 200)), Ok(want));
+    let st = s.stats();
+    assert_eq!((st.verified_fills, st.hits, st.resident_entries), (1, 1, 1));
+    assert_eq!(st.active_fills, 0);
+}
+
+#[test]
+fn verified_refill_recovers_inside_the_original_request() {
+    let (o, d) = planted();
+    let want = lock(&o.bins)[&d][100..300].to_vec();
+    o.corrupt_next.store(1, Ordering::SeqCst);
+    let s = verified(o, &[(d, 100, 200)], 1);
+    let got = burst(&s, (0..8).map(|_| read(&s, &d, 100, 200)).collect());
+    assert!(
+        got.iter().all(|r| r.as_ref() == Ok(&want)),
+        "every request healed in place"
+    );
+    let st = s.stats();
+    assert_eq!(
+        (st.rejected_fills, st.origin_reads, st.verified_fills),
+        (1, 2, 1)
+    );
+    assert_eq!((st.collapsed, st.native_bytes), (7, 0));
+    assert_eq!(s.inner.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(st.resident_entries, 1);
+}
+
+#[test]
+fn verified_persistent_corruption_costs_bounded_origin_reads_and_retains_nothing() {
+    let (o, d) = planted();
+    o.corrupt_next.store(u64::MAX, Ordering::SeqCst);
+    let s = verified(o, &[(d, 100, 200)], 1);
+    let got = burst(&s, (0..8).map(|_| read(&s, &d, 100, 200)).collect());
+    assert!(got.iter().all(Result::is_ok));
+    let st = s.stats();
+    // Leader: 1 + 1 refill; 7 waiters: one read each. Never more.
+    assert_eq!(s.inner.reads.load(Ordering::SeqCst), 9);
+    assert_eq!((st.rejected_fills, st.fills, st.native_bytes), (2, 1, 1600));
+    assert_eq!((st.resident_entries, st.verified_fills), (0, 0));
+}
+
+#[test]
+fn verified_unlisted_extents_pass_through_uncached() {
+    let (o, d) = planted();
+    let s = verified(o, &[(d, 100, 200)], 1);
+    // Same bin, other extents; a bin the table does not name.
+    let other = s.inner.plant(b"w", 1000);
+    for (dd, off, len) in [(d, 100, 199), (d, 0, 200), (other, 100, 200)] {
+        let got = burst(&s, (0..4).map(|_| read(&s, &dd, off, len)).collect());
+        assert!(got.iter().all(Result::is_ok));
+        s.inner.gate.open.store(false, Ordering::SeqCst);
+    }
+    let st = s.stats();
+    assert_eq!((st.origin_reads, st.fills, st.resident_entries), (12, 0, 0));
+    assert_eq!(s.inner.reads.load(Ordering::SeqCst), 12);
+}
+
+#[test]
+fn verified_cancelled_waiter_and_leader_leave_no_reservation() {
+    let (o, d) = planted();
+    let want = lock(&o.bins)[&d][100..300].to_vec();
+    let s = verified(o, &[(d, 100, 200)], 0);
+    let w = Waker::noop();
+    let mut leader = read(&s, &d, 100, 200);
+    let mut waiter = read(&s, &d, 100, 200);
+    let mut keeper = read(&s, &d, 100, 200);
+    assert!(poll_once(leader.as_mut(), w).is_pending());
+    assert!(poll_once(waiter.as_mut(), w).is_pending());
+    assert!(poll_once(keeper.as_mut(), w).is_pending());
+    assert_eq!(s.stats().active_waiters, 2);
+    assert_eq!(s.stats().charged_bytes, 200);
+    drop(waiter);
+    assert_eq!(s.stats().active_waiters, 1);
+    drop(leader);
+    assert_eq!(
+        s.stats().charged_bytes,
+        0,
+        "a dropped leader releases its reservation"
+    );
+    s.inner.gate.open();
+    assert_eq!(block_on(keeper), Ok(want));
+    let st = s.stats();
+    assert_eq!(
+        (st.fills, st.verified_fills, st.resident_entries),
+        (2, 1, 1)
+    );
+    assert_eq!(st.peak_charged_bytes, 400);
+}
+
+// ----------------------------------------------------- memory ceiling
+
+type LeaseRead<'a> = Pin<Box<dyn Future<Output = Result<Lease, RootStoreError>> + Send + 'a>>;
+
+fn lease<'a>(
+    s: &'a ShieldedStore<Origin>,
+    d: &'a [u8; DIGEST_LEN],
+    off: u64,
+    len: u32,
+) -> LeaseRead<'a> {
+    Box::pin(s.get_bin_range_lease(d, off, len))
+}
+
+/// Poll every request once (the gate may be shut or open), open the
+/// gate, and drive all of them to completion, keeping every lease.
+fn drive<'a>(
+    s: &'a ShieldedStore<Origin>,
+    mut reqs: Vec<LeaseRead<'a>>,
+) -> Vec<Result<Lease, RootStoreError>> {
+    let w = Waker::noop();
+    let mut done: Vec<Option<Result<Lease, RootStoreError>>> = Vec::new();
+    for r in &mut reqs {
+        done.push(match poll_once(r.as_mut(), w) {
+            Poll::Ready(v) => Some(v),
+            Poll::Pending => None,
+        });
+    }
+    s.inner.gate.open();
+    reqs.into_iter()
+        .zip(done)
+        .map(|(r, d)| d.unwrap_or_else(|| block_on(r)))
+        .collect()
+}
+
+#[test]
+fn ceiling_is_never_exceeded_by_concurrent_hits_waiters_and_fills() {
+    let o = Origin::new(false);
+    let d = o.plant(b"c", 4000);
+    let extents: Vec<([u8; DIGEST_LEN], u64, u32)> = (0..8u64).map(|i| (d, i * 300, 200)).collect();
+    let ceiling = 700;
+    let s = ceilinged(o, &extents, 0, cfg(ShieldMode::Retain), ceiling);
+    let s = &s;
+    let mut held: Vec<Lease> = Vec::new();
+    for round in 0..4 {
+        let reqs: Vec<LeaseRead<'_>> = extents
+            .iter()
+            .flat_map(|e| (0..4).map(move |_| lease(s, &e.0, e.1, e.2)))
+            .collect();
+        let got = drive(s, reqs);
+        for (i, r) in got.iter().enumerate() {
+            let start = (i / 4) * 300;
+            assert_eq!(
+                r.as_ref().unwrap_or_else(|e| panic!("{e}")).bytes(),
+                &lock(&s.inner.bins)[&d][start..][..200]
+            );
+        }
+        let st = s.stats();
+        assert!(st.charged_bytes <= ceiling, "round {round}: {st:?}");
+        assert!(st.peak_charged_bytes <= ceiling, "round {round}: {st:?}");
+        // Keep the previous round's leases alive across the next round.
+        held = got
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|e| panic!("{e}")))
+            .collect();
+    }
+    let st = s.stats();
+    assert_eq!(
+        s.budget
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing budget"))
+            .ceiling,
+        ceiling
+    );
+    assert!(st.bypass_budget_full > 0, "{st:?}");
+    assert!(
+        st.hits > 0 && st.collapsed > 0 && st.verified_fills > 0,
+        "{st:?}"
+    );
+    assert_eq!(st.active_fills, 0);
+    drop(held);
+    let st = s.stats();
+    assert_eq!(
+        st.charged_bytes, st.resident_bytes,
+        "only retained buffers stay charged"
+    );
+    assert!(st.peak_charged_bytes <= ceiling);
+}
+
+#[test]
+fn hits_and_waiters_share_one_charged_buffer() {
+    let (o, d) = planted();
+    let want = lock(&o.bins)[&d][100..300].to_vec();
+    let s = ceilinged(o, &[(d, 100, 200)], 0, cfg(ShieldMode::Retain), 10_000);
+    let mut leases: Vec<Lease> = drive(&s, (0..4).map(|_| lease(&s, &d, 100, 200)).collect())
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    leases.push(block_on(s.get_bin_range_lease(&d, 100, 200)).unwrap_or_else(|e| panic!("{e}")));
+    leases.push(block_on(s.get_bin_range_lease(&d, 100, 200)).unwrap_or_else(|e| panic!("{e}")));
+    let sources: Vec<LeaseSource> = leases.iter().map(Lease::source).collect();
+    let (filled, collapsed, hit) = (
+        LeaseSource::Filled,
+        LeaseSource::Collapsed,
+        LeaseSource::Hit,
+    );
+    assert_eq!(sources, [filled, collapsed, collapsed, collapsed, hit, hit]);
+    // One allocation behind every lease, charged once.
+    let ptr = leases[0].bytes().as_ptr();
+    assert!(
+        leases
+            .iter()
+            .all(|l| l.bytes().as_ptr() == ptr && l.bytes() == want.as_slice())
+    );
+    let st = s.stats();
+    assert_eq!(
+        (st.charged_bytes, st.resident_bytes, st.peak_charged_bytes),
+        (200, 200, 400)
+    );
+    assert_eq!((st.native_bytes, st.copied_out_bytes), (0, 0));
+    drop(leases);
+    assert_eq!(
+        s.stats().charged_bytes,
+        200,
+        "the retained entry keeps its charge"
+    );
+    // The Vec trait path copies once at the boundary, outside the ceiling.
+    assert_eq!(block_on(s.get_bin_range(&d, 100, 200)), Ok(want));
+    let st = s.stats();
+    assert_eq!((st.copied_out_bytes, st.charged_bytes), (200, 200));
+}
+
+#[test]
+fn an_evicted_but_leased_buffer_stays_charged_until_the_last_lease_drops() {
+    let (o, d) = planted();
+    let mut config = cfg(ShieldMode::Retain);
+    config.retain_max_entries = 1;
+    let s = ceilinged(o, &[(d, 0, 200), (d, 200, 300)], 0, config, 10_000);
+    s.inner.gate.open();
+    let first = block_on(s.get_bin_range_lease(&d, 0, 200)).unwrap_or_else(|e| panic!("{e}"));
+    let first_hit = block_on(s.get_bin_range_lease(&d, 0, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (first.source(), first_hit.source()),
+        (LeaseSource::Filled, LeaseSource::Hit)
+    );
+    // The second extent evicts the first from the table (entry bound) ...
+    let second = block_on(s.get_bin_range_lease(&d, 200, 300)).unwrap_or_else(|e| panic!("{e}"));
+    let st = s.stats();
+    assert_eq!(
+        (st.evictions, st.resident_entries, st.resident_bytes),
+        (1, 1, 300)
+    );
+    // ... but its buffer is still held, so it is still charged.
+    assert_eq!(st.charged_bytes, 500);
+    drop(first);
+    assert_eq!(s.stats().charged_bytes, 500, "one lease still holds it");
+    drop(first_hit);
+    assert_eq!(s.stats().charged_bytes, 300, "back to retained-only");
+    drop(second);
+    assert_eq!(s.stats().charged_bytes, 300);
+}
+
+#[test]
+fn a_shared_lease_keeps_its_bytes_and_charge_after_the_store_drops() {
+    let (s, d) = plain_ceilinged(200);
+    let want = lock(&s.inner.bins)[&d][..200].to_vec();
+    let budget = Arc::clone(
+        s.budget
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing budget")),
+    );
+    let frame = block_on(s.get_bin_range_lease(&d, 0, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(frame.source(), LeaseSource::Filled);
+    let st = s.stats();
+    assert_eq!((st.charged_bytes, st.resident_bytes), (200, 200));
+    assert_eq!((st.copied_out_bytes, st.native_bytes), (0, 0));
+
+    drop(s);
+    assert_eq!(frame.bytes(), want.as_slice());
+    assert_eq!(budget.charged.load(Ordering::Acquire), 200);
+    drop(frame);
+    assert_eq!(budget.charged.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn a_full_budget_bypasses_to_the_origin_natively_and_retains_nothing() {
+    let (o, d) = planted();
+    let want = lock(&o.bins)[&d][100..300].to_vec();
+    // Not even the future checked buffer fits.
+    let s = ceilinged(o, &[(d, 100, 200)], 0, cfg(ShieldMode::Retain), 100);
+    let got = drive(&s, (0..3).map(|_| lease(&s, &d, 100, 200)).collect());
+    for r in &got {
+        let l = r.as_ref().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            (l.bytes(), l.source()),
+            (want.as_slice(), LeaseSource::Native)
+        );
+    }
+    let st = s.stats();
+    assert_eq!((st.bypass_budget_full, st.fills, st.collapsed), (3, 0, 0));
+    assert_eq!(
+        (st.resident_entries, st.charged_bytes, st.peak_charged_bytes),
+        (0, 0, 0)
+    );
+    assert_eq!((st.native_bytes, st.origin_reads), (600, 3));
+    // The buffer fits alone. Both readers must reach the origin independently.
+    let (o, d) = planted();
+    let s = ceilinged(o, &[(d, 100, 200)], 0, cfg(ShieldMode::Retain), 300);
+    let mut first = lease(&s, &d, 100, 200);
+    let mut second = lease(&s, &d, 100, 200);
+    assert!(poll_once(first.as_mut(), Waker::noop()).is_pending());
+    assert!(poll_once(second.as_mut(), Waker::noop()).is_pending());
+    let st = s.stats();
+    assert_eq!(
+        (st.active_fills, st.active_waiters, st.origin_reads),
+        (0, 0, 2)
+    );
+    s.inner.gate.open();
+    for read in [first, second] {
+        assert!(
+            block_on(read).is_ok_and(|l| {
+                (l.bytes(), l.source()) == (want.as_slice(), LeaseSource::Native)
+            })
+        );
+    }
+    let st = s.stats();
+    assert_eq!(
+        (st.bypass_budget_full, st.fills, st.verified_fills),
+        (2, 0, 0)
+    );
+    assert_eq!(
+        (st.resident_entries, st.charged_bytes, st.peak_charged_bytes),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn a_rejected_fill_under_a_ceiling_releases_its_charge() {
+    for refill in [0, 1] {
+        let (o, d) = planted();
+        o.gate.open();
+        let healthy = lock(&o.bins)[&d][100..300].to_vec();
+        let s = ceilinged(
+            o,
+            &[(d, 0, 100), (d, 100, 200)],
+            refill,
+            cfg(ShieldMode::Retain),
+            1000,
+        );
+        assert!(block_on(s.get_bin_range_lease(&d, 0, 100)).is_ok());
+        assert_eq!(s.stats().charged_bytes, 100);
+
+        let rejected = 1 + u64::from(refill);
+        s.inner.corrupt_next.store(rejected, Ordering::SeqCst);
+        s.inner.gate.open.store(false, Ordering::SeqCst);
+        let got = drive(&s, (0..3).map(|_| lease(&s, &d, 100, 200)).collect());
+        let leader = got[0].as_ref().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(leader.source(), LeaseSource::Native);
+        assert_ne!(leader.bytes(), healthy.as_slice());
+        for waiter in &got[1..] {
+            let waiter = waiter.as_ref().unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(waiter.source(), LeaseSource::Native);
+            assert_eq!(waiter.bytes(), healthy.as_slice());
+        }
+        let st = s.stats();
+        assert_eq!((st.fills, st.collapsed), (2, 0));
+        assert_eq!(st.rejected_fills, rejected);
+        assert_eq!((st.verified_fills, st.resident_entries), (1, 1));
+        assert_eq!((st.charged_bytes, st.resident_bytes), (100, 100));
+        assert_eq!((st.native_bytes, st.origin_reads), (600, 3 + rejected));
+        assert_eq!(st.copied_out_bytes, 0);
+    }
+    // refill = 1 heals inside the request and charges the buffer once.
+    let (o, d) = planted();
+    o.gate.open();
+    let healthy = lock(&o.bins)[&d][100..300].to_vec();
+    o.corrupt_next.store(1, Ordering::SeqCst);
+    let s = ceilinged(o, &[(d, 100, 200)], 1, cfg(ShieldMode::Retain), 1000);
+    let l = block_on(s.get_bin_range_lease(&d, 100, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (l.bytes(), l.source()),
+        (healthy.as_slice(), LeaseSource::Filled)
+    );
+    let st = s.stats();
+    assert_eq!(
+        (st.rejected_fills, st.origin_reads, st.verified_fills),
+        (1, 2, 1)
+    );
+    assert_eq!((st.charged_bytes, st.resident_entries), (200, 1));
+    assert!(st.peak_charged_bytes <= 400);
+}
+
+#[test]
+fn cancelled_leader_and_waiter_under_a_ceiling_leave_no_reservation() {
+    let (o, d) = planted();
+    let want = lock(&o.bins)[&d][100..300].to_vec();
+    o.gate.open();
+    let s = ceilinged(
+        o,
+        &[(d, 0, 100), (d, 100, 200)],
+        0,
+        cfg(ShieldMode::Retain),
+        1000,
+    );
+    assert!(block_on(s.get_bin_range(&d, 0, 100)).is_ok());
+    assert_eq!(s.stats().charged_bytes, 100);
+    s.inner.gate.open.store(false, Ordering::SeqCst);
+    let noop = Waker::noop();
+    let mut leader = lease(&s, &d, 100, 200);
+    let mut waiter = lease(&s, &d, 100, 200);
+    let mut keeper = lease(&s, &d, 100, 200);
+    assert!(poll_once(leader.as_mut(), noop).is_pending());
+    assert!(poll_once(waiter.as_mut(), noop).is_pending());
+    assert!(poll_once(keeper.as_mut(), noop).is_pending());
+    assert_eq!(
+        s.stats().charged_bytes,
+        300,
+        "the fill's future buffer is reserved"
+    );
+    drop(waiter);
+    assert_eq!(s.stats().charged_bytes, 300);
+    drop(leader);
+    assert_eq!(
+        s.stats().charged_bytes,
+        100,
+        "a dropped leader releases its reservation"
+    );
+    // The keeper takes over the fill and is cancelled too.
+    assert!(poll_once(keeper.as_mut(), noop).is_pending());
+    assert_eq!(s.stats().charged_bytes, 300);
+    drop(keeper);
+    let st = s.stats();
+    assert_eq!((st.charged_bytes, st.fills, st.active_fills), (100, 3, 0));
+    s.inner.gate.open();
+    let fresh = block_on(s.get_bin_range_lease(&d, 100, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (fresh.bytes(), fresh.source()),
+        (want.as_slice(), LeaseSource::Filled)
+    );
+    drop(fresh);
+    let st = s.stats();
+    assert_eq!((st.charged_bytes, st.resident_bytes), (300, 300));
+}
+
+#[test]
+fn cancelling_a_leader_during_a_refill_releases_the_reservation() {
+    let (o, d) = planted();
+    let want = lock(&o.bins)[&d][100..300].to_vec();
+    o.corrupt_next.store(1, Ordering::SeqCst);
+    o.park_refill.store(true, Ordering::SeqCst);
+    let s = ceilinged(o, &[(d, 100, 200)], 1, cfg(ShieldMode::Retain), 400);
+
+    let w = Waker::noop();
+    let mut leader = lease(&s, &d, 100, 200);
+    let mut waiter = lease(&s, &d, 100, 200);
+    assert!(poll_once(leader.as_mut(), w).is_pending());
+    assert!(poll_once(waiter.as_mut(), w).is_pending());
+    assert_eq!(s.stats().active_waiters, 1);
+    s.inner.gate.open();
+    // The origin corrupts the first answer and closes the gate before
+    // the refill can answer. The frame reservation spans both reads.
+    assert!(poll_once(leader.as_mut(), w).is_pending());
+    let parked = s.stats();
+    assert_eq!(
+        (parked.rejected_fills, parked.fills, parked.origin_reads),
+        (1, 1, 2)
+    );
+    assert_eq!(
+        (
+            parked.charged_bytes,
+            parked.active_fills,
+            parked.resident_bytes
+        ),
+        (200, 1, 0)
+    );
+
+    drop(leader);
+    let abandoned = s.stats();
+    assert_eq!(
+        (
+            abandoned.charged_bytes,
+            abandoned.active_fills,
+            abandoned.resident_bytes
+        ),
+        (0, 0, 0)
+    );
+    // `fills` counts starts. The abandoned attempt never shared or
+    // retained any bytes, and no successful verification was recorded.
+    assert_eq!((abandoned.fills, abandoned.active_waiters), (1, 0));
+    assert_eq!((abandoned.verified_fills, abandoned.resident_bytes), (0, 0));
+    assert!(poll_once(waiter.as_mut(), w).is_pending());
+    let takeover = s.stats();
+    assert_eq!(
+        (takeover.fills, takeover.active_fills, takeover.origin_reads),
+        (2, 1, 3)
+    );
+    assert_eq!(takeover.charged_bytes, 200);
+    drop(waiter);
+    assert_eq!(s.stats().charged_bytes, 0);
+
+    s.inner.gate.open();
+    let fresh = block_on(s.get_bin_range_lease(&d, 100, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (fresh.bytes(), fresh.source()),
+        (want.as_slice(), LeaseSource::Filled)
+    );
+    let done = s.stats();
+    assert_eq!(
+        (done.verified_fills, done.origin_reads, done.fills),
+        (1, 4, 3)
+    );
+    assert_eq!((done.charged_bytes, done.resident_bytes), (200, 200));
+    assert_eq!((done.copied_out_bytes, done.native_bytes), (0, 0));
+}
+
+// ------------------------------------------------------- reservations
+
+/// An unverified shield under a ceiling (no decode scratch), gate open.
+fn plain_ceilinged(ceiling: u64) -> (ShieldedStore<Origin>, [u8; DIGEST_LEN]) {
+    let (o, d) = planted();
+    o.gate.open();
+    let s = ShieldedStore::builder(o, cfg(ShieldMode::Retain))
+        .memory_ceiling(ceiling)
+        .build();
+    (s, d)
+}
+
+#[test]
+fn a_reservation_wider_than_the_ceiling_evicts_nothing() {
+    let (s, d) = plain_ceilinged(500);
+    assert!(block_on(s.get_bin_range(&d, 0, 100)).is_ok());
+    assert!(block_on(s.get_bin_range(&d, 100, 100)).is_ok());
+    let st = s.stats();
+    assert_eq!((st.resident_entries, st.charged_bytes), (2, 200));
+    // 600 > 500: no eviction can ever make room for this fill.
+    let wide = block_on(s.get_bin_range_lease(&d, 300, 600)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(wide.source(), LeaseSource::Native);
+    drop(wide);
+    let st = s.stats();
+    assert_eq!(st.bypass_budget_full, 1);
+    assert_eq!(
+        (st.evictions, st.resident_entries, st.charged_bytes),
+        (0, 2, 200),
+        "a reservation that can never fit must not flush the cache"
+    );
+    // The two hot ranges are still hits: no new origin read.
+    let reads = st.origin_reads;
+    for off in [0, 100] {
+        let l = block_on(s.get_bin_range_lease(&d, off, 100)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(l.source(), LeaseSource::Hit);
+    }
+    assert_eq!(s.stats().origin_reads, reads);
+}
+
+#[test]
+fn a_reservation_held_leases_block_evicts_nothing() {
+    let (s, d) = plain_ceilinged(300);
+    // A slow reader holds 150 bytes; 50 more are retained and unheld.
+    let slow = block_on(s.get_bin_range_lease(&d, 0, 150)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(block_on(s.get_bin_range(&d, 150, 50)).is_ok());
+    assert_eq!(s.stats().charged_bytes, 200);
+    // 200 more needs 100 freed; only 50 are evictable. Evicting them
+    // would cost a hot entry and still not admit the fill.
+    let l = block_on(s.get_bin_range_lease(&d, 300, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(l.source(), LeaseSource::Native);
+    drop(l);
+    let st = s.stats();
+    assert_eq!(st.bypass_budget_full, 1);
+    assert_eq!(
+        (st.evictions, st.resident_entries, st.charged_bytes),
+        (0, 2, 200),
+        "eviction that cannot admit the fill must not happen"
+    );
+    let hit = block_on(s.get_bin_range_lease(&d, 150, 50)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(hit.source(), LeaseSource::Hit);
+    // Once the slow reader is gone the same fill is admitted, evicting
+    // only what it needs, least recent first.
+    drop(hit);
+    drop(slow);
+    let l = block_on(s.get_bin_range_lease(&d, 300, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(l.source(), LeaseSource::Filled);
+    let st = s.stats();
+    assert_eq!((st.evictions, st.resident_entries), (1, 2));
+    assert!(st.charged_bytes <= 300 && st.peak_charged_bytes <= 300);
+    let kept = block_on(s.get_bin_range_lease(&d, 150, 50)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        kept.source(),
+        LeaseSource::Hit,
+        "the 150-byte entry was the LRU victim"
+    );
+}
+
+#[test]
+fn retained_leases_pin_a_full_ceiling_until_they_drop() {
+    let (s, d) = plain_ceilinged(400);
+    let first = block_on(s.get_bin_range_lease(&d, 0, 200)).unwrap_or_else(|e| panic!("{e}"));
+    let second = block_on(s.get_bin_range_lease(&d, 200, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (first.source(), second.source()),
+        (LeaseSource::Filled, LeaseSource::Filled)
+    );
+    let full = s.stats();
+    assert_eq!(
+        (
+            full.charged_bytes,
+            full.resident_bytes,
+            s.budget
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing budget"))
+                .ceiling
+        ),
+        (400, 400, 400)
+    );
+
+    let hit = block_on(s.get_bin_range_lease(&d, 0, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (hit.bytes(), hit.source()),
+        (first.bytes(), LeaseSource::Hit)
+    );
+    let st = s.stats();
+    assert_eq!((st.hits, st.origin_reads, st.charged_bytes), (1, 2, 400));
+
+    let native = block_on(s.get_bin_range_lease(&d, 400, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(native.source(), LeaseSource::Native);
+    assert_eq!(native.bytes(), &lock(&s.inner.bins)[&d][400..600]);
+    let bypass = s.stats();
+    assert_eq!(
+        (
+            bypass.bypass_budget_full,
+            bypass.origin_reads,
+            bypass.native_bytes
+        ),
+        (1, 3, 200)
+    );
+    assert_eq!(
+        (bypass.fills, bypass.evictions, bypass.resident_entries),
+        (2, 0, 2)
+    );
+    assert_eq!((bypass.charged_bytes, bypass.resident_bytes), (400, 400));
+
+    drop((hit, first, second));
+    assert_eq!(
+        s.stats().charged_bytes,
+        400,
+        "retention still owns both buffers"
+    );
+    let filled = block_on(s.get_bin_range_lease(&d, 400, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (filled.bytes(), filled.source()),
+        (native.bytes(), LeaseSource::Filled)
+    );
+    let st = s.stats();
+    assert_eq!((st.fills, st.evictions, st.origin_reads), (3, 1, 4));
+    assert_eq!((st.copied_out_bytes, st.native_bytes), (0, 200));
+    assert_eq!(
+        (st.charged_bytes, st.resident_bytes, st.peak_charged_bytes),
+        (400, 400, 400)
+    );
+}
+
+#[test]
+fn a_decode_scratch_that_cannot_fit_evicts_nothing() {
+    let (o, d) = planted();
+    o.gate.open();
+    let extents = [(d, 0, 100), (d, 100, 100), (d, 300, 200)];
+    // 200 (buffer) + 200 (scratch) can never fit under 350.
+    let s = ceilinged(o, &extents, 0, cfg(ShieldMode::Retain), 350);
+    assert!(block_on(s.get_bin_range(&d, 0, 100)).is_ok());
+    assert!(block_on(s.get_bin_range(&d, 100, 100)).is_ok());
+    assert_eq!(s.stats().charged_bytes, 200);
+    let l = block_on(s.get_bin_range_lease(&d, 300, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(l.source(), LeaseSource::Native);
+    drop(l);
+    let st = s.stats();
+    assert_eq!(st.bypass_budget_full, 1);
+    assert_eq!(
+        (st.evictions, st.resident_entries, st.charged_bytes),
+        (0, 2, 200)
+    );
+}
+
+#[test]
+fn decode_scratch_denied_after_admission_sends_the_waiter_to_the_origin() {
+    let (o, d) = planted();
+    let want = lock(&o.bins)[&d][300..500].to_vec();
+    let extents = [(d, 0, 50), (d, 100, 200), (d, 300, 200)];
+    // Leave a real eviction candidate, too small to fund a second decode.
+    o.gate.open();
+    let s = ceilinged(o, &extents, 0, cfg(ShieldMode::Retain), 650);
+    block_on(s.get_bin_range(&d, 0, 50)).unwrap_or_else(|e| panic!("{e}"));
+    s.inner.gate.open.store(false, Ordering::SeqCst);
+
+    let mut first = lease(&s, &d, 100, 200);
+    let mut second = lease(&s, &d, 300, 200);
+    let mut waiter = lease(&s, &d, 300, 200);
+    for read in [&mut first, &mut second, &mut waiter] {
+        assert!(poll_once(read.as_mut(), Waker::noop()).is_pending());
+    }
+    let parked = s.stats();
+    assert_eq!((parked.active_fills, parked.active_waiters), (2, 1));
+    assert_eq!((parked.charged_bytes, parked.bypass_budget_full), (450, 0));
+
+    // lead() never yields between reserving scratch and dropping it. Hold
+    // the first decode's 200 bytes explicitly while polling the second.
+    s.inner.gate.open();
+    let scratch = s
+        .reserve(&mut lock(&s.table), 200, 0)
+        .unwrap_or_else(|()| panic!("scratch reservation failed"));
+    assert_eq!(s.stats().charged_bytes, 650);
+    let denied = block_on(second).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(denied.source(), LeaseSource::Native);
+    assert_eq!(denied.bytes(), want.as_slice());
+    let after = s.stats();
+    assert_eq!((after.bypass_budget_full, after.charged_bytes), (1, 450));
+    let follower = block_on(waiter).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(follower.source(), LeaseSource::Native);
+    assert_eq!(follower.bytes(), want.as_slice());
+    assert_eq!(s.stats().origin_reads, after.origin_reads + 1);
+
+    drop(scratch);
+    let filled = block_on(first).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(filled.source(), LeaseSource::Filled);
+    assert_eq!(filled.bytes(), &lock(&s.inner.bins)[&d][100..300]);
+    drop(filled);
+    let hit = block_on(lease(&s, &d, 100, 200)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(hit.source(), LeaseSource::Hit);
+    drop(hit);
+    let done = s.stats();
+    assert_eq!((done.active_fills, done.active_waiters), (0, 0));
+    assert_eq!((done.bypass_budget_full, done.evictions), (1, 0));
+    assert_eq!((done.verified_fills, done.resident_entries), (2, 2));
+    assert_eq!((done.charged_bytes, done.resident_bytes), (250, 250));
+}
+
+#[test]
+fn a_held_lease_can_prevent_a_verified_fill_without_eviction() {
+    let (o, d) = planted();
+    o.gate.open();
+    let extents = [(d, 0, 150), (d, 150, 100), (d, 300, 200)];
+    let s = ceilinged(o, &extents, 0, cfg(ShieldMode::Retain), 400);
+    let held = block_on(s.get_bin_range_lease(&d, 0, 150));
+    assert!(matches!(held, Ok(Lease::Filled(_))));
+    assert!(block_on(s.get_bin_range(&d, 150, 100)).is_ok());
+    // Only 100 bytes are evictable. The buffer fits after eviction, but
+    // the buffer and scratch together need the entire ceiling.
+    assert!(matches!(
+        block_on(s.get_bin_range_lease(&d, 300, 200)),
+        Ok(Lease::Native(_))
+    ));
+    let st = s.stats();
+    assert_eq!((st.evictions, st.bypass_budget_full, st.fills), (0, 1, 2));
+    drop(held);
+    assert!(matches!(
+        block_on(s.get_bin_range_lease(&d, 300, 200)),
+        Ok(Lease::Filled(_))
+    ));
+}
+
+#[test]
+fn eviction_under_the_ceiling_frees_only_what_the_fill_needs() {
+    let (s, d) = plain_ceilinged(300);
+    for off in [0, 100, 200] {
+        assert!(block_on(s.get_bin_range(&d, off, 100)).is_ok());
+    }
+    assert_eq!(s.stats().charged_bytes, 300);
+    let l = block_on(s.get_bin_range_lease(&d, 400, 150)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(l.source(), LeaseSource::Filled);
+    drop(l);
+    let st = s.stats();
+    assert_eq!(
+        (st.evictions, st.resident_entries, st.charged_bytes),
+        (2, 2, 250)
+    );
+    let newest = block_on(s.get_bin_range_lease(&d, 200, 100)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(newest.source(), LeaseSource::Hit);
+}
+
+/// An unpolled waiter holds the settled fill's checked buffer and its
+/// charge even after the leader drops its lease.
+#[test]
+fn an_unpolled_waiter_keeps_the_fill_buffer_charged_until_it_is_dropped() {
+    let (o, d) = planted();
+    let s = ShieldedStore::builder(o, cfg(ShieldMode::Collapse))
+        .memory_ceiling(1000)
+        .build();
+    let noop = Waker::noop();
+    let mut leader = lease(&s, &d, 100, 200);
+    let mut stalled = lease(&s, &d, 100, 200);
+    assert!(poll_once(leader.as_mut(), noop).is_pending());
+    assert!(poll_once(stalled.as_mut(), noop).is_pending());
+    s.inner.gate.open();
+    let led = block_on(leader).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(led.source(), LeaseSource::Filled);
+    drop(led);
+    // Collapse mode retains nothing, the leader's lease is gone, and the
+    // buffer is still charged: the stalled waiter's fill holds it.
+    let st = s.stats();
+    assert_eq!((st.resident_entries, st.charged_bytes), (0, 200));
+    drop(stalled);
+    assert_eq!(s.stats().charged_bytes, 0);
 }

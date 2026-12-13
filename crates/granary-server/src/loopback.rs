@@ -898,19 +898,30 @@ impl H2 {
     }
 }
 
-async fn collect(response: h2::client::ResponseFuture) -> H2Reply {
-    let response = match timeout(GENEROUS, response).await {
+/// The response head, within [`GENEROUS`].
+async fn await_head(response: h2::client::ResponseFuture) -> hyper::Response<h2::RecvStream> {
+    match timeout(GENEROUS, response).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => panic!("h2 response: {error}"),
         Err(elapsed) => panic!("no h2 response within {GENEROUS:?} ({elapsed})"),
-    };
-    let (parts, mut stream) = response.into_parts();
+    }
+}
+
+/// The rest of a body, releasing flow-control capacity as each piece
+/// lands so the server can keep writing.
+async fn read_body(stream: &mut h2::RecvStream) -> Vec<u8> {
     let mut body = Vec::new();
     while let Some(piece) = stream.data().await {
         let piece = piece.unwrap_or_else(|e| panic!("h2 body: {e}"));
         body.extend_from_slice(&piece);
         let _released = stream.flow_control().release_capacity(piece.len());
     }
+    body
+}
+
+async fn collect(response: h2::client::ResponseFuture) -> H2Reply {
+    let (parts, mut stream) = await_head(response).await.into_parts();
+    let body = read_body(&mut stream).await;
     H2Reply {
         status: parts.status.as_u16(),
         headers: parts.headers,
