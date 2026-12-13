@@ -9,7 +9,9 @@ short form of `--help` is `-h`. To pass a file named `--help` or `-h`
 as an operand, use `./--help` or `./-h`; for a path inside a volume, as with
 `gran cat`, use `/--help` or `/-h`. `gran thresh`, `gran harvest` and
 `gran verify` also accept `--` before their operands (`gran verify -- -dir`).
-`gran` with no command prints a short orientation and exits 2.
+Bare `gran`, or `gran` with only `--quiet`, `--color <value>` or both, prints a short
+orientation and exits 2. `gran --log-format json` alone reports that a command
+is required.
 
 Pass `--quiet` (or `-q`) before the command to hide routine progress from
 text logs on stderr. Use `--color auto|always|never` to style help output and to style
