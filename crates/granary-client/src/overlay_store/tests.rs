@@ -4,6 +4,7 @@
 //! The crash model persists file contents and directory entries independently.
 // @file-disposition: STAYS — the simulator and its transaction tests share the overlay crash-persistence invariant; test-only fixtures and instrumentation remain together.
 use super::*;
+use crate::test_events::Events as LogBytes;
 mod bundle;
 mod carry_forward;
 mod commit;
@@ -2250,23 +2251,6 @@ fn missing_synced_stage_refetches_but_bad_provider_refuses() {
     );
 }
 
-#[derive(Clone, Default)]
-struct LogBytes(Arc<Mutex<Vec<u8>>>);
-impl std::io::Write for LogBytes {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBytes {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
 #[test]
 fn loud_failure_and_fault_events_are_stable_and_path_free() {
     let log = LogBytes::default();

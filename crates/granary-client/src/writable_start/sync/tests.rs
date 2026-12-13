@@ -3,6 +3,7 @@
 // @file-disposition: STAYS — the mount-write-path gate inventories this file as one common mount helper and refuses submodules under it; the sync error tables and boundary rows share its fixtures.
 
 use super::*;
+use crate::test_events::Events;
 use granary_core::rootstore::filter_above;
 use granary_fuse::{MountError as M, MountSyncError as S};
 
@@ -1093,43 +1094,6 @@ impl SyncRuntime for TestRuntime {
     }
 }
 
-#[derive(Clone, Default)]
-struct BoundaryEvents(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for BoundaryEvents {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BoundaryEvents {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
-
-impl BoundaryEvents {
-    fn subscriber(&self) -> Box<dyn tracing::Subscriber + Send + Sync> {
-        crate::subscriber(
-            crate::LogFormat::Json,
-            tracing_subscriber::EnvFilter::new("trace"),
-            self.clone(),
-        )
-    }
-    fn lines(&self) -> Vec<String> {
-        String::from_utf8(self.0.lock().unwrap().clone())
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
-}
-
 /// Wait, in real time, until `predicate` holds while allowing the paused
 /// runtime to advance.
 #[expect(
@@ -1177,8 +1141,8 @@ struct PausedBoundary {
     adopter: Arc<Adopter>,
     clock: Arc<SetClock>,
     metrics: ClientMetrics,
-    events: BoundaryEvents,
-    local_baseline: usize,
+    events: Events,
+    reports: Arc<crate::local_report::Capture>,
     origin: tokio::time::Instant,
     control: Arc<ClockControl>,
     /// How many times a boundary read the adapter's writers.
@@ -1203,7 +1167,6 @@ impl PausedBoundary {
     }
 
     fn build(mode: super::ViewMode, budget: Option<std::time::Duration>) -> Self {
-        let local_baseline = crate::local_report::local_capture().len();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
@@ -1278,13 +1241,14 @@ impl PausedBoundary {
                 MountViewBoundary::new(observer.clone(), mk_rt(true), Some(handle.clone()), mode)
             }
         });
-        let events = BoundaryEvents::default();
-        let driver_events = events.clone();
+        let events = Events::default();
+        let reports = Arc::new(crate::local_report::Capture::default());
+        let (driver_events, driver_reports) = (events.clone(), reports.clone());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let driver = std::thread::spawn(move || {
-            tracing::subscriber::with_default(driver_events.subscriber(), || {
-                let _ = runtime.block_on(stopped);
-            });
+            let _reports = driver_reports.enter();
+            let _events = driver_events.guard();
+            let _ = runtime.block_on(stopped);
         });
         Self {
             boundary,
@@ -1294,7 +1258,7 @@ impl PausedBoundary {
             clock,
             metrics,
             events,
-            local_baseline,
+            reports,
             origin,
             control,
             writer_reads: Arc::default(),
@@ -1322,16 +1286,17 @@ impl PausedBoundary {
             self.events.clone(),
         );
         let (send, receive) = std::sync::mpsc::channel();
+        let reports = self.reports.clone();
         std::thread::spawn(move || {
-            tracing::subscriber::with_default(events.subscriber(), || {
-                let _entered = handle.enter();
-                let start = TokioSyncRuntime.now();
-                let outcome = boundary.wait(granary_fuse::BoundaryKind::Open, &|| {
-                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    writers
-                });
-                let _ = send.send((outcome, TokioSyncRuntime.now() - start));
+            let _reports = reports.enter();
+            let _events = events.guard();
+            let _entered = handle.enter();
+            let start = TokioSyncRuntime.now();
+            let outcome = boundary.wait(granary_fuse::BoundaryKind::Open, &|| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                writers
             });
+            let _ = send.send((outcome, TokioSyncRuntime.now() - start));
         });
         receive
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -1422,9 +1387,8 @@ impl PausedBoundary {
                 .to_owned()
         };
         self.events
-            .lines()
+            .lines_of("mount.view")
             .into_iter()
-            .filter(|line| line.contains("\"event\":\"mount.view\""))
             .map(|line| {
                 (
                     field(&line, "level"),
@@ -1438,18 +1402,16 @@ impl PausedBoundary {
 
     fn view_failures(&self) -> usize {
         self.events
-            .lines()
+            .lines_of("op.failed")
             .into_iter()
             .filter(|line| {
-                line.contains("\"event\":\"op.failed\"")
-                    && line.contains("\"kind\":\"view\"")
-                    && line.contains("\"class\":\"unavailable\"")
+                line.contains("\"kind\":\"view\"") && line.contains("\"class\":\"unavailable\"")
             })
             .count()
     }
 
     fn status_lines(&self) -> Vec<String> {
-        crate::local_report::local_capture().since(self.local_baseline)
+        self.reports.since(0)
     }
 
     fn pin(&self) -> u64 {

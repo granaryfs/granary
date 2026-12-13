@@ -4,6 +4,7 @@
 //! Release retries preserve exact evidence. Grants retire older terminal Releases.
 
 use super::*;
+use crate::test_events::Events as Capture;
 use crate::writable_store::IntentCompletion;
 use granary_core::overlay_ownership::{self as ownership, Carrier, Pending};
 
@@ -356,23 +357,6 @@ fn grant_keeps_same_epoch_terminal_and_older_nonterminal_release_evidence() {
     }
 }
 
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-impl io::Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
 impl Capture {
     fn contains(&self, event: &str, kind: &str, class: &str) -> bool {
         String::from_utf8(self.0.lock().unwrap().clone())
@@ -384,13 +368,6 @@ impl Capture {
                     && line.contains(&format!("\"kind\":\"{kind}\""))
                     && line.contains(&format!("\"class\":\"{class}\""))
             })
-    }
-    fn subscriber(&self) -> Box<dyn tracing::Subscriber + Send + Sync> {
-        crate::observe::subscriber(
-            crate::observe::LogFormat::Json,
-            tracing_subscriber::EnvFilter::new("trace"),
-            self.clone(),
-        )
     }
 }
 

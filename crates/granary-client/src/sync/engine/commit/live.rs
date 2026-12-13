@@ -45,42 +45,7 @@ impl From<LiveEnd> for Option<CommitStopCause> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone, Default)]
-    struct Events(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Events {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Events {
-        type Writer = Self;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-    impl Events {
-        fn subscriber(&self) -> Box<dyn tracing::Subscriber + Send + Sync> {
-            crate::subscriber(
-                crate::LogFormat::Json,
-                tracing_subscriber::EnvFilter::new("trace"),
-                self.clone(),
-            )
-        }
-        fn backoffs(&self) -> Vec<String> {
-            String::from_utf8(self.0.lock().unwrap().clone())
-                .unwrap()
-                .lines()
-                .filter(|line| line.contains("\"event\":\"commit.backoff\""))
-                .map(str::to_owned)
-                .collect()
-        }
-    }
+    use crate::test_events::Events;
 
     #[test]
     fn live_driver_slows_after_eight_refusals_and_keeps_driving() {
@@ -119,7 +84,7 @@ mod tests {
             "an authority answer does not reset a refused streak; a landing does"
         );
         assert_eq!(
-            events.backoffs().len(),
+            events.lines_of("commit.backoff").len(),
             1,
             "one stall transition is emitted for the episode, not one per pass"
         );

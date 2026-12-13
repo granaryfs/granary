@@ -18,6 +18,7 @@
 )]
 
 use super::*;
+use crate::test_events::Events;
 use granary_core::cacheindex::{self, Record};
 use granary_core::hash::DIGEST_LEN;
 use granary_core::identity::WriterIdentity;
@@ -598,35 +599,6 @@ fn root_key_mode_mounts_and_reads_a_file() {
 }
 
 // ------------------------------------------------ startup instrument (#153)
-
-#[derive(Debug, Clone, Default)]
-struct Events(Arc<std::sync::Mutex<Vec<u8>>>);
-impl std::io::Write for Events {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Events {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
-impl Events {
-    fn lines_of(&self, event: &str) -> Vec<String> {
-        let needle = format!("\"event\":\"{event}\"");
-        String::from_utf8(self.0.lock().unwrap().clone())
-            .unwrap()
-            .lines()
-            .filter(|line| line.contains(&needle))
-            .map(str::to_owned)
-            .collect()
-    }
-}
 
 const STARTUP_EVENT: &str = "client.mount.startup.preamble.counters.before.the.read.phase";
 const TEARDOWN_EVENT: &str = "client.mount.teardown.read.path.counters.for.the.read.phase";

@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! A shared writer for inspecting the events rendered by a test subscriber.
+
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Events(pub(crate) Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for Events {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Events {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+impl Events {
+    pub(crate) fn guard(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(self.subscriber())
+    }
+
+    pub(crate) fn subscriber(&self) -> Box<dyn tracing::Subscriber + Send + Sync> {
+        self.formatted(crate::LogFormat::Json)
+    }
+    pub(crate) fn formatted(
+        &self,
+        format: crate::LogFormat,
+    ) -> Box<dyn tracing::Subscriber + Send + Sync> {
+        crate::subscriber(
+            format,
+            tracing_subscriber::EnvFilter::new("trace"),
+            self.clone(),
+        )
+    }
+
+    pub(crate) fn lines_of(&self, event: &str) -> Vec<String> {
+        let needle = format!("\"event\":\"{event}\"");
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(&needle))
+            .map(str::to_owned)
+            .collect()
+    }
+}

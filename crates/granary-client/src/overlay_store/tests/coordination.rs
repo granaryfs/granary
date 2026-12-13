@@ -8,6 +8,7 @@ mod engine;
 
 use super::*;
 use crate::intent_transport::{IntentReply, IntentTransportError};
+use crate::test_events::Events as LogCapture;
 use crate::writable_store::{CoordinationError, PendingIntent, WritableStore};
 use granary_core::clock::Clock;
 use granary_core::intent::{self, Grant, OwnershipMode, Receipt, ReceiptState};
@@ -1299,23 +1300,6 @@ fn coordination_startup_cursor_churn_is_bounded() {
     assert_eq!(client.retained_requests().len(), 1);
 }
 
-#[derive(Clone, Default)]
-struct LogCapture(Arc<Mutex<Vec<u8>>>);
-impl std::io::Write for LogCapture {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-impl<'authority> tracing_subscriber::fmt::MakeWriter<'authority> for LogCapture {
-    type Writer = Self;
-    fn make_writer(&'authority self) -> Self {
-        self.clone()
-    }
-}
 #[test]
 fn coordination_loud_events_and_registration_metrics_are_separate_from_commit_retries() {
     let out = LogCapture::default();

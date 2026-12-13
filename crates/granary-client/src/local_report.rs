@@ -44,14 +44,45 @@ pub fn install_local_reports(
 pub(crate) struct Capture(Mutex<Vec<Vec<u8>>>);
 
 #[cfg(test)]
+std::thread_local! {
+    static SCOPED_REPORTS: std::cell::RefCell<Option<Arc<Capture>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 impl LocalRecordWriter for Capture {
     fn write_local(&self, record: &LocalRecord) {
-        self.0.lock().unwrap().push(record.as_bytes().to_vec());
+        SCOPED_REPORTS.with_borrow(|scoped| {
+            let target = scoped.as_deref().unwrap_or(self);
+            target.0.lock().unwrap().push(record.as_bytes().to_vec());
+        });
+    }
+}
+
+/// Restore the previous recipient on the thread that installed it.
+#[cfg(test)]
+pub(crate) struct CaptureGuard {
+    previous: Option<Arc<Capture>>,
+    thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        SCOPED_REPORTS.set(self.previous.take());
     }
 }
 
 #[cfg(test)]
 impl Capture {
+    /// Bind the same local reports on each thread that drives this fixture.
+    pub(crate) fn enter(self: &Arc<Self>) -> CaptureGuard {
+        local_capture();
+        CaptureGuard {
+            previous: SCOPED_REPORTS.replace(Some(self.clone())),
+            thread_bound: std::marker::PhantomData,
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.0.lock().unwrap().len()
     }
@@ -69,7 +100,7 @@ pub(crate) fn local_capture() -> &'static Arc<Capture> {
     static CAPTURE: OnceLock<Arc<Capture>> = OnceLock::new();
     CAPTURE.get_or_init(|| {
         let capture = Arc::new(Capture::default());
-        let _ = install_local_reports(capture.clone());
+        install_local_reports(capture.clone()).unwrap();
         capture
     })
 }
