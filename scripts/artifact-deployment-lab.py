@@ -256,6 +256,8 @@ def lifecycle(args, work, private, bundle, cert, key, conn, receipts, payloads):
 
 
 def main():
+    # The lab hands files to processes running under other UIDs.
+    os.umask(0o022)
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("bundle", "gran", "granary-server", "minio", "caddy", "results"):
         parser.add_argument(f"--{option}", required=True, type=lambda path: Path(path).resolve())

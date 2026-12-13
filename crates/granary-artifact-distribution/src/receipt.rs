@@ -29,8 +29,9 @@ impl Receipt {
     /// Read a pilot receipt as of the supplied Unix timestamp.
     ///
     /// # Errors
-    /// Returns an error for malformed, expired or unsupported receipts.
+    /// Returns an error for oversized, malformed, expired or unsupported receipts.
     pub fn parse(bytes: &[u8], now: u64) -> io::Result<Self> {
+        crate::catalog::check_data_size(bytes.len())?;
         let receipt: Self = serde_json::from_slice(bytes)?;
         let supported = match (receipt.required.as_slice(), receipt.audience.as_deref()) {
             ([], None) => true,

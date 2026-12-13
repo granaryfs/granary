@@ -503,6 +503,8 @@ def prepare_release(args, private, work, label, sequence, connection, lifetime, 
 
 
 def main():
+    # The lab hands files to processes running under other UIDs.
+    os.umask(0o022)
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("old-bundle", "new-bundle", "gran", "granary-server", "minio", "caddy", "results"):
         parser.add_argument(f"--{option}", type=lambda path: Path(path).resolve(), required=True)

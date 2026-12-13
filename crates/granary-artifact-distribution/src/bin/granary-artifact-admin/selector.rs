@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use granary_artifact_distribution::{Catalog, Receipt, Selector, read_bounded, unix_time};
@@ -76,13 +76,56 @@ pub(super) fn select(
     Ok(selected)
 }
 
+fn open_existing_lock(path: &Path, writable: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .write(writable)
+        .read(!writable)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+}
+
 fn lock(directory: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(directory.join(".write-lock"))?;
+    let path = directory.join(".write-lock");
+    let writable = match open_existing_lock(&path, true) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    open_existing_lock(&path, true)
+                }
+                result => result,
+            }
+        }
+        result => result,
+    };
+    // A creator's umask can leave the lock read-only.
+    let (mut file, read_only) = match writable {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            (open_existing_lock(&path, false)?, true)
+        }
+        result => (result?, false),
+    };
+    let stat = file.metadata()?;
+    if !stat.is_file() || stat.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "catalog lock must be a regular file with exactly one link",
+        ));
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    // Linux NFS requires a writable descriptor for an exclusive flock.
+    if read_only {
+        let reopened = open_existing_lock(&path, true)?;
+        let current = reopened.metadata()?;
+        if (current.dev(), current.ino()) != (stat.dev(), stat.ino()) {
+            return Err(io::Error::other("catalog lock changed while reopening"));
+        }
+        file = reopened;
+    }
     file.lock()?;
     Ok(file)
 }

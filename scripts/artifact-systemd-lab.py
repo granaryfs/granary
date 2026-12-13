@@ -292,6 +292,8 @@ def exercise(args, port, token, cert, payloads):
 
 
 def main():
+    # The lab hands files to processes running under other UIDs.
+    os.umask(0o022)
     parser = argparse.ArgumentParser(description=__doc__)
     for item in ("bundle", "gran", "granary-server", "minio", "caddy", "results"):
         parser.add_argument(f"--{item}", required=True, type=lambda arg: Path(arg).resolve())
