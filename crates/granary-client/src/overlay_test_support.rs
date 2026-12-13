@@ -34,9 +34,9 @@ use granary_store::crypto::SigningKey;
 use object_store::memory::InMemory;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
 #[cfg(any(feature = "overlay-fault-tests", target_os = "linux"))]
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(any(feature = "overlay-fault-tests", target_os = "linux"))]
@@ -70,7 +70,10 @@ impl ScratchDir {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap_or_else(|error| panic!("{error}"));
         Self(path)
     }
 }
