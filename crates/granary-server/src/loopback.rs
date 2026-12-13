@@ -19,8 +19,8 @@
 //! configuration, `granary_net::accept::serve` runs the accept loop, and
 //! [`GrainService`] is the adapter that ships — so a row that passes is
 //! evidence about the server, not about a stack assembled in a test.
-//! The store is [`FakeSeam`], the same second implementation
-//! `seam_drivable` drives with no HTTP at all.
+//! The tests use the same [`FakeSeam`] as `seam_drivable`. The shield
+//! tests wrap it to hold requests at the origin and count reads.
 //!
 //! **The clients are deliberately raw.** hyper's own client normalises
 //! and refuses: it will not build a request target of `*`, will not send
@@ -239,16 +239,16 @@ async fn tls_connect(
 
 /// A running `serve` over a real loopback TCP listener, with the fake
 /// store it answers from.
-struct Loopback {
+struct Loopback<R = FakeSeam> {
     addr: SocketAddr,
     ca: CertificateDer<'static>,
-    store: Arc<FakeSeam>,
+    store: Arc<R>,
     /// A CLONE of the very service the accept loop is running, kept so a
     /// row can read the two process bounds — the write-body budget and the
     /// verify permit — through the same `Arc`s every connection charges.
     /// A per-service field would read full here while every connection
     /// was saturated, which is precisely the defect the rows check for.
-    service: GrainService<FakeSeam>,
+    service: GrainService<R>,
     shutdown: watch::Sender<bool>,
     served: JoinHandle<std::io::Result<ShutdownOutcome>>,
 }
@@ -369,6 +369,15 @@ impl Loopback {
     where
         F: FnOnce(Arc<FakeSeam>) -> GrainService<FakeSeam>,
     {
+        let store = Arc::new(FakeSeam::default());
+        plant(&store).await;
+        let service = build(Arc::clone(&store));
+        Self::serve_store(store, service, config).await
+    }
+}
+
+impl<R: RootStore + BinStore + 'static> Loopback<R> {
+    async fn serve_store(store: Arc<R>, service: GrainService<R>, config: AcceptConfig) -> Self {
         let certs = mint();
         let tls = Arc::new(
             server_tls_config(vec![certs.leaf.clone()], certs.key, ClientAuth::None)
@@ -380,9 +389,6 @@ impl Loopback {
         let addr = listener
             .local_addr()
             .unwrap_or_else(|e| panic!("local addr: {e}"));
-        let store = Arc::new(FakeSeam::default());
-        plant(&store).await;
-        let service = build(Arc::clone(&store));
         let (shutdown, rx) = watch::channel(false);
         let served = spawn(serve(listener, tls, service.clone(), rx, config));
         Self {
@@ -414,7 +420,7 @@ impl Loopback {
     }
 }
 
-impl Drop for Loopback {
+impl<R> Drop for Loopback<R> {
     fn drop(&mut self) {
         let _observed = self.shutdown.send(true);
         self.served.abort();
@@ -423,7 +429,7 @@ impl Drop for Loopback {
 
 /// The 100-byte bin §13.4's extent rows are written against.
 fn bin_body() -> Vec<u8> {
-    vec![0x5a_u8; 100]
+    (0..100).collect()
 }
 
 /// A meta object the fake HOLDS — §13.2 item 11 requires the meta `405`
@@ -1070,20 +1076,23 @@ async fn the_two_legs_agree_on_the_admitted_set() {
 
 // ============================================================ row set 3
 
-/// §13.4's extent rows at the wire, under the SHIPPED declaration.
-///
-/// The bin is 100 bytes and really there, which is what makes the
-/// over-wide rows say something: a server that peeked at the store and
-/// refused only what it could not serve would pass every row that names
-/// an absent digest and fail these.
-#[tokio::test]
-async fn the_section_13_4_extent_rows_hold_at_the_wire() {
-    let server = Loopback::start().await;
-    let target = bin_target();
-    let extent = u64::from(DECLARED_MAX_EXTENT);
+async fn ranged(client: &mut RawH1, value: &str) -> Reply {
+    client
+        .request(
+            &h1(
+                "GET",
+                bin_target().as_bytes(),
+                &[("range", value.as_bytes())],
+                None,
+            ),
+            true,
+        )
+        .await
+}
 
-    let rows: Vec<(String, u16, &str)> = vec![
-        (format!("bytes=0-{}", extent - 1), 206, ""),
+async fn assert_extent_refusals<R: RootStore + BinStore + 'static>(server: &Loopback<R>) {
+    let extent = u64::from(DECLARED_MAX_EXTENT);
+    let rows = [
         (format!("bytes=0-{extent}"), 400, "extent-too-wide"),
         ("bytes=0-".to_owned(), 400, "extent-too-wide"),
         ("bytes=100-".to_owned(), 400, "extent-too-wide"),
@@ -1096,46 +1105,40 @@ async fn the_section_13_4_extent_rows_hold_at_the_wire() {
     ];
     for (value, status, token) in rows {
         let mut client = server.h1().await;
-        let reply = client
-            .request(
-                &h1(
-                    "GET",
-                    target.as_bytes(),
-                    &[("range", value.as_bytes())],
-                    None,
-                ),
-                true,
-            )
-            .await;
+        let reply = ranged(&mut client, &value).await;
         assert_eq!(reply.status, status, "{value}");
-        if token.is_empty() {
-            // The short read: the ask is the widest this server admits
-            // and the answer is the whole 100-byte object (§7.2).
-            assert_eq!(reply.token(), None, "{value}");
-            assert_eq!(
-                reply.field("content-range"),
-                Some("bytes 0-99/*"),
-                "{value}"
-            );
-            assert_eq!(reply.body, bin_body(), "{value}");
-        } else {
-            assert_eq!(reply.token(), Some(token), "{value}");
-            assert!(
-                reply.body.is_empty(),
-                "{value}: §7.1 refuses WHOLE — never a prefix"
-            );
-        }
+        assert_eq!(reply.token(), Some(token), "{value}");
+        assert!(
+            reply.body.is_empty(),
+            "{value}: §7.1 refuses WHOLE — never a prefix"
+        );
     }
+}
+
+/// §13.4's extent rows at the wire, under the SHIPPED declaration.
+///
+/// The bin is 100 bytes and really there, which is what makes the
+/// over-wide rows say something: a server that peeked at the store and
+/// refused only what it could not serve would pass every row that names
+/// an absent digest and fail these.
+#[tokio::test]
+async fn the_section_13_4_extent_rows_hold_at_the_wire() {
+    let server = Loopback::start().await;
+    assert_extent_refusals(&server).await;
+
+    // The widest admitted ask short-reads the whole 100-byte object (§7.2).
+    let value = format!("bytes=0-{}", DECLARED_MAX_EXTENT - 1);
+    let mut client = server.h1().await;
+    let reply = ranged(&mut client, &value).await;
+    assert_eq!(reply.status, 206);
+    assert_eq!(reply.token(), None);
+    assert_eq!(reply.field("content-range"), Some("bytes 0-99/*"));
+    assert_eq!(reply.body, bin_body());
 
     // The ordinary row, byte for byte, with §6's directives and no
     // validator.
     let mut client = server.h1().await;
-    let ranged = client
-        .request(
-            &h1("GET", target.as_bytes(), &[("range", b"bytes=0-99")], None),
-            true,
-        )
-        .await;
+    let ranged = ranged(&mut client, "bytes=0-99").await;
     assert_eq!(ranged.status, 206);
     assert_eq!(ranged.body, bin_body());
     assert_eq!(
@@ -3710,3 +3713,7 @@ async fn a_completed_read_gives_its_charge_back() {
         "and must give its read permit back"
     );
 }
+
+// ==================================================== the exact-range shield
+
+mod shielded;

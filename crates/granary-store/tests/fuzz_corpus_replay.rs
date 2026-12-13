@@ -23,6 +23,9 @@
 
 #![expect(clippy::unwrap_used, reason = "test code (standards rule 3)")]
 
+mod common;
+
+use common::honest_bin;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -32,7 +35,6 @@ use granary_core::binfmt::{
 use granary_core::hash::GrainId;
 use granary_core::manifest::GRAIN_UNPACKED_MAX;
 use granary_core::testkit;
-use granary_store::codec::GrainCodec;
 use granary_store::fuzz_probe::{
     HeaderWalk, PROBE_SUM_MAX, bin_ingest_probe, walk_declared_headers,
 };
@@ -352,26 +354,6 @@ fn seed(name: &str) -> Vec<u8> {
             path.display()
         )
     })
-}
-
-fn codec() -> GrainCodec {
-    GrainCodec::new().unwrap_or_else(|e| panic!("{e}"))
-}
-
-/// A bin a conforming packer emits: every frame addressed by the id its
-/// own bytes hash to.
-fn honest_bin(grains: &[Vec<u8>]) -> Vec<u8> {
-    let mut codec = codec();
-    let frames: Vec<PackedFrame> = grains
-        .iter()
-        .map(|grain| PackedFrame {
-            id: GrainId::of(grain),
-            frame: codec
-                .compress_grain(grain)
-                .unwrap_or_else(|e| panic!("{e}")),
-        })
-        .collect();
-    encode_bin(&frames).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Deterministic, seeded, HIGHLY compressible bytes — a 64-byte pattern

@@ -950,12 +950,41 @@ async fn adapter_satisfies_the_shared_binstore_conformance_suite() {
 /// re-run convergence, concurrent publishers, the ambiguous PUT whose
 /// probe fails — is a `put_root`/`get_root`/`max_seq` property, so a
 /// fake that diverges from this adapter proves things about the fake.
-/// The seq-0 rule is the proof that the class is real: it lived only
-/// here while the in-core fake implemented neither half.
 #[tokio::test]
 async fn adapter_satisfies_the_shared_rootstore_conformance_suite() {
     let (_mem, store) = store();
     granary_core::testkit::rootstore_conformance(&store).await;
+}
+
+/// The exact-range shield is a `BinStore` and `RootStore` decorator, so
+/// it must satisfy the same pinned contract as the adapter it wraps, in
+/// every mode: the range semantic, `NotFound`, per-volume namespacing and
+/// `checked_volume` all pass through the shield's own range path or its
+/// delegation, and a later edit to either cannot diverge from the trait
+/// while the shield's own tests stay green.
+#[tokio::test]
+async fn shielded_adapter_satisfies_the_shared_conformance_suites() {
+    use granary_store::shield::{ShieldConfig, ShieldMode, ShieldedStore};
+    for mode in [
+        ShieldMode::PassThrough,
+        ShieldMode::Collapse,
+        ShieldMode::Retain,
+    ] {
+        let config = ShieldConfig {
+            mode,
+            max_extent: 1 << 20,
+            max_fills: 8,
+            max_waiters_per_fill: 8,
+            retain_max_bytes: 1 << 20,
+            retain_max_entries: 64,
+        };
+        let (_mem, inner) = store();
+        let shielded = ShieldedStore::new(inner, config);
+        granary_core::testkit::binstore_conformance(&shielded).await;
+        let (_mem, inner) = store();
+        let shielded = ShieldedStore::new(inner, config);
+        granary_core::testkit::rootstore_conformance(&shielded).await;
+    }
 }
 
 /// `checked_volume` is the TRAIT's obligation, not the adapter's:

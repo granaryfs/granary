@@ -15,6 +15,9 @@
 //! backend use [`HostileStore`], a configurable wrapper around the same
 //! `InMemory` handle.
 
+#[cfg(feature = "codec")]
+mod common;
+
 use granary_core::binfmt::BIN_MAX_BYTES;
 use granary_core::binmap::{BIN_TABLE_MAX_BINS, SHARD_MAX_BYTES, encode_bin_table};
 use granary_core::hash::{DIGEST_LEN, GRAIN_ID_BINARY_LEN, GrainId};
@@ -1376,4 +1379,165 @@ async fn max_seq_is_the_numeric_maximum_over_many_roots() {
         "the running maximum must be the numeric max, ignoring CURRENT and a planted seq 0"
     );
     assert_eq!(store.max_seq("vol-many-empty").await, Ok(None));
+}
+
+// ------------------------------------------------- exact-range shield
+//
+// Exercise the adapter's extent checks beneath the shield and count
+// actual object-store bytes independently of the shield's counters.
+
+mod shielded {
+    #[cfg(feature = "codec")]
+    use super::Arc;
+    use super::{Hostility, READ_BUFFER, fanout_hex, fresh, hostile, plant, plant_bytes};
+    use granary_core::binstore::BinStore;
+    use granary_core::hash::GrainId;
+    use granary_core::rootstore::{RefusalKind, RootStoreError};
+    use granary_store::shield::{ShieldConfig, ShieldMode, ShieldedStore};
+    #[cfg(feature = "codec")]
+    use std::sync::atomic::Ordering;
+
+    const fn retain() -> ShieldConfig {
+        ShieldConfig {
+            mode: ShieldMode::Retain,
+            max_extent: 1 << 20,
+            max_fills: 8,
+            max_waiters_per_fill: 8,
+            retain_max_bytes: 8 << 20,
+            retain_max_entries: 1024,
+        }
+    }
+
+    /// Repeating a refused read must reach the adapter and fail in the same way.
+    #[tokio::test]
+    async fn wrong_or_incomplete_response_metadata_is_refused_as_without_the_shield() {
+        let digest = *GrainId::of(b"a bin whose shielded response lies").digest();
+        let key = format!("bins/{}", fanout_hex(&digest));
+        let lies = [
+            Hostility {
+                report_range: Some((0, 50)), // wrong start
+                chunk: READ_BUFFER,
+                ..Hostility::default()
+            },
+            Hostility {
+                report_range: Some((10, 61)), // ends past the request
+                chunk: READ_BUFFER,
+                ..Hostility::default()
+            },
+            Hostility {
+                empty_body: true, // honest extent, truncated body
+                chunk: READ_BUFFER,
+                ..Hostility::default()
+            },
+            Hostility {
+                ignore_range: true, // whole object, honest metadata
+                chunk: READ_BUFFER,
+                ..Hostility::default()
+            },
+        ];
+        for how in lies {
+            let plain = hostile(how);
+            plant(&plain.mem, &key, 100).await;
+            let want = plain.store.get_bin_range(&digest, 10, 40).await;
+            assert!(
+                matches!(
+                    want,
+                    Err(RootStoreError::RefusedResponse {
+                        kind: RefusalKind::Extent,
+                        ..
+                    })
+                ),
+                "{how:?}: the unshielded gate must refuse, got {want:?}"
+            );
+
+            let h = hostile(how);
+            plant(&h.mem, &key, 100).await;
+            let s = ShieldedStore::new(h.store, retain());
+            for _ in 0..2 {
+                assert_eq!(s.get_bin_range(&digest, 10, 40).await, want, "{how:?}");
+            }
+            let st = s.stats();
+            assert_eq!(
+                (st.origin_reads(), st.hits(), st.resident_entries()),
+                (2, 0, 0),
+                "{how:?}"
+            );
+        }
+    }
+
+    /// A matching length alone cannot authenticate a range. Plant bytes
+    /// under the wrong digest through the raw backend to make this visible.
+    #[tokio::test]
+    async fn exact_length_can_retain_corrupt_bytes() {
+        let (mem, store) = fresh();
+        let digest = *GrainId::of(b"good").digest();
+        let key = format!("bins/{}", fanout_hex(&digest));
+        plant_bytes(&mem, &key, b"oops".to_vec()).await;
+        let shield = ShieldedStore::new(store, retain());
+        for _ in 0..2 {
+            let got = shield.get_bin_range(&digest, 0, 4).await;
+            assert_eq!(got, Ok(b"oops".to_vec()));
+        }
+        assert_eq!(shield.stats().hits(), 1);
+        assert_eq!(shield.stats().origin_reads(), 1);
+    }
+
+    /// The reader decompresses and hashes every frame, including hits.
+    /// The underlying object store should return each frame only once.
+    #[cfg(feature = "codec")]
+    #[tokio::test]
+    async fn reader_verifies_every_frame_while_the_store_serves_each_once() {
+        use crate::common;
+        use granary_core::binfmt::decode_bin;
+
+        let grains: Vec<Vec<u8>> = (0u8..12)
+            .map(|i| {
+                (0..3000u32)
+                    .map(|j| u8::try_from((j * u32::from(i + 3)) % 241).unwrap_or(0))
+                    .collect()
+            })
+            .collect();
+        let bin = common::honest_bin(&grains);
+        let digest = *GrainId::of(&bin).digest();
+        let entries = decode_bin(&bin).unwrap_or_else(|e| panic!("{e}"));
+
+        let h = hostile(Hostility {
+            chunk: READ_BUFFER,
+            ..Hostility::default()
+        });
+        let store_bytes = Arc::clone(&h.bytes);
+        let s = ShieldedStore::new(h.store, retain());
+        assert_eq!(s.put_bin(&digest, bin).await, Ok(true));
+        assert_eq!(entries.len(), grains.len());
+        let mut codec = common::codec();
+        for _ in 0..3 {
+            for e in &entries {
+                let got = s
+                    .get_bin_range(&digest, e.offset, e.comp_len)
+                    .await
+                    .unwrap_or_else(|err| panic!("{err}"));
+                let grain = codec
+                    .decompress_frame(&got)
+                    .unwrap_or_else(|err| panic!("{err}"));
+                assert_eq!(
+                    GrainId::of(&grain),
+                    e.id,
+                    "a shielded frame failed verification"
+                );
+            }
+        }
+        let frame_bytes: u64 = entries.iter().map(|e| u64::from(e.comp_len)).sum();
+        let st = s.stats();
+        let n = u64::try_from(entries.len()).unwrap_or(0);
+        assert_eq!(
+            (st.requests(), st.origin_reads(), st.hits()),
+            (3 * n, n, 2 * n)
+        );
+        assert_eq!(st.resident_bytes(), frame_bytes);
+        assert_eq!(
+            store_bytes.load(Ordering::SeqCst),
+            frame_bytes,
+            "the object store must hand over each frame once"
+        );
+    }
 }
