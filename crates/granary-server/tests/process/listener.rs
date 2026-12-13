@@ -7,7 +7,15 @@
 /// Whether `pid` holds a descriptor for a listening IPv4 TCP socket on `port`,
 /// or on any port when `port` is `None`.
 pub(super) fn owns_listener(pid: u32, port: Option<u16>) -> std::io::Result<bool> {
-    let sockets = std::fs::read_to_string("/proc/net/tcp")?;
+    owns_listener_in(std::path::Path::new("/proc"), pid, port)
+}
+
+pub(super) fn owns_listener_in(
+    proc: &std::path::Path,
+    pid: u32,
+    port: Option<u16>,
+) -> std::io::Result<bool> {
+    let sockets = std::fs::read_to_string(proc.join("net/tcp"))?;
     let inodes: Vec<_> = sockets
         .lines()
         .filter_map(|line| {
@@ -19,11 +27,16 @@ pub(super) fn owns_listener(pid: u32, port: Option<u16>) -> std::io::Result<bool
             .flatten()
         })
         .collect();
-    for file in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
-        if let Ok(link) = std::fs::read_link(file?.path())
-            && inodes
-                .iter()
-                .any(|inode| link.as_os_str() == std::ffi::OsStr::new(&format!("socket:[{inode}]")))
+    for file in std::fs::read_dir(proc.join(format!("{pid}/fd")))? {
+        let link = match std::fs::read_link(file?.path()) {
+            Ok(link) => link,
+            // A descriptor can close between enumeration and readlink.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if inodes
+            .iter()
+            .any(|inode| link.as_os_str() == std::ffi::OsStr::new(&format!("socket:[{inode}]")))
         {
             return Ok(true);
         }

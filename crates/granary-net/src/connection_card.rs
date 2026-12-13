@@ -13,7 +13,7 @@ use granary_core::root::VolumeName;
 
 use crate::config::SIGNING_KEY_LEN;
 use crate::endpoint::{self, EndpointError};
-use crate::pin::{PIN_LEN, PIN_SET_MAX, SpkiPin};
+use crate::pin::{self, PIN_LEN, SpkiPin};
 
 const HRP: &str = "grancard-v1";
 const VERSION_PREFIX: &str = "grancard-v";
@@ -525,10 +525,10 @@ fn check_endpoint(raw: &[u8]) -> Result<&str, CardError> {
 }
 
 fn check_pin_count(count: usize) -> Result<(), CardError> {
-    if !(1..=PIN_SET_MAX).contains(&count) {
+    if count == 0 {
         return Err(CardError::Malformed("invalid server pin count"));
     }
-    Ok(())
+    pin::check_pin_count(count).map_err(|_| CardError::Malformed("invalid server pin count"))
 }
 
 fn decode_pins(raw: &[u8]) -> Result<Vec<SpkiPin>, CardError> {
@@ -548,9 +548,8 @@ fn decode_pins(raw: &[u8]) -> Result<Vec<SpkiPin>, CardError> {
 }
 
 fn check_pins(pins: &[SpkiPin]) -> Result<(), CardError> {
-    if pins.contains(&[0; PIN_LEN]) {
-        return Err(CardError::Malformed("card contains an all-zero server pin"));
-    }
+    pin::check_pin_digests(pins)
+        .map_err(|_| CardError::Malformed("card contains an all-zero server pin"))?;
     if pins.iter().zip(pins.iter().skip(1)).any(|(a, b)| a >= b) {
         return Err(CardError::Malformed(
             "card server pins must increase strictly",

@@ -62,8 +62,8 @@ impl Drop for ScratchDir {
     }
 }
 
-/// The held directory's descriptor, opened the way the production
-/// callers open one: read-only, `O_DIRECTORY`, `O_CLOEXEC`.
+/// Open a readable directory descriptor with `O_DIRECTORY` and `O_CLOEXEC`.
+/// The fixture trusts its scratch path and follows symlinks.
 fn open_directory(path: &Path) -> io::Result<OwnedFd> {
     Ok(open(
         path,

@@ -104,35 +104,26 @@ where
     B: Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let bounds = Bounds {
-        capture: service.capture.as_ref(),
-        debug_grants: service.debug_grants.as_ref(),
-        authority: service.authority.as_deref(),
-        read_only: false,
-        budget: &service.write_budget,
-        read_budget: &service.read_budget,
-        permits: &service.verify_permits,
-        read_permits: &service.read_permits,
-        permit_wait: service.permit_wait,
-        dispatch_deadline: service.dispatch_deadline,
-        #[cfg(feature = "crash-points")]
-        test_reply_deadline: service.test_reply_deadline,
-        draining: service.draining.subscribe(),
-    };
-    respond(
-        &*service.store,
-        service.range_reader,
-        "",
-        service.policy,
-        service.max_extent,
-        bounds,
-        request,
-    )
-    .await
+    service.request_for_test(request).await
 }
 
 pub(super) fn empty() -> Full<Bytes> {
     Full::new(Bytes::new())
+}
+
+#[tokio::test]
+async fn read_only_admission_precedes_write_controls() {
+    let fx = Fx::new("controls-read-only");
+    let service = fx.service.clone().with_read_only();
+    let put = || request(Method::PUT, ROOT, Some(DA), empty());
+    let response = through(&service, put()).await;
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(field(&response, &ALLOW).as_deref(), Some("GET"));
+    assert_eq!(fx.controls.state_count(), 0);
+    assert_eq!(
+        through(&fx.service, put()).await.status(),
+        StatusCode::CREATED
+    );
 }
 
 #[tokio::test]

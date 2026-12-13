@@ -476,7 +476,7 @@ pub enum Allow {
     GetPost,
     /// A bin, a meta object, a numbered root, and the hint.
     GetPut,
-    /// `max-seq` and the volume status, which are read-only.
+    /// `max-seq`, volume status and store resources on a read-only service.
     Get,
     /// Publish, intent release and intent ownership.
     Post,
@@ -522,6 +522,14 @@ pub enum Resource {
 }
 
 impl Resource {
+    /// Bind the admission decision and its 405 to the same method set.
+    pub(crate) const fn methods(self, read_only: bool) -> MethodPolicy {
+        MethodPolicy {
+            resource: self,
+            allow: if read_only { Allow::Get } else { self.allow() },
+        }
+    }
+
     /// The target's supported methods, advertised on a `405`. For example,
     /// a write to `max-seq` must advertise only `GET`.
     #[must_use]
@@ -546,6 +554,25 @@ impl Resource {
             | Self::Publish
             | Self::VolumeStatus => Some(CacheControl::NoStore),
         }
+    }
+}
+
+/// Only the resource can select the methods its refusal advertises.
+#[derive(Clone, Copy)]
+pub(crate) struct MethodPolicy {
+    resource: Resource,
+    allow: Allow,
+}
+
+impl MethodPolicy {
+    pub(crate) const fn allow(self) -> Allow {
+        self.allow
+    }
+
+    pub(crate) const fn refusal(self) -> Outcome {
+        let mut refusal = Outcome::method_not_allowed(self.resource);
+        refusal.allow = Some(self.allow);
+        refusal
     }
 }
 
@@ -1375,13 +1402,6 @@ impl Outcome {
         let mut refusal = Self::refused(Status::MethodNotAllowed, ErrorToken::MethodNotAllowed);
         refusal.allow = Some(resource.allow());
         refusal.cache_control = resource.refusal_cache_control();
-        refusal
-    }
-
-    /// A read-only service permits only `GET` on its admitted resources.
-    pub(crate) const fn read_only_method_not_allowed(resource: Resource) -> Self {
-        let mut refusal = Self::method_not_allowed(resource);
-        refusal.allow = Some(Allow::Get);
         refusal
     }
 

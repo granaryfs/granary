@@ -80,6 +80,21 @@ impl fmt::Display for PinSetError {
 
 impl std::error::Error for PinSetError {}
 
+/// Check the cap before copying pins or decoding a counted field.
+pub(crate) fn check_pin_count(count: usize) -> Result<(), PinSetError> {
+    if count > PIN_SET_MAX {
+        return Err(PinSetError::TooManyPins { got: count });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_pin_digests(pins: &[SpkiPin]) -> Result<(), PinSetError> {
+    if pins.contains(&[0; PIN_LEN]) {
+        return Err(PinSetError::ZeroPin);
+    }
+    Ok(())
+}
+
 /// SHA-256 over the certificate's DER `SubjectPublicKeyInfo`.
 ///
 /// This is RFC 7469 §2.4's digest domain — "the DER-encoded ASN.1
@@ -129,12 +144,8 @@ impl PinnedServerVerifier {
     /// keeps an over-large set from becoming an untestable surface and a
     /// zeroed default from becoming a fail-open sentinel.
     pub fn new(pins: Vec<SpkiPin>, provider: Arc<CryptoProvider>) -> Result<Self, PinSetError> {
-        if pins.len() > PIN_SET_MAX {
-            return Err(PinSetError::TooManyPins { got: pins.len() });
-        }
-        if pins.contains(&[0u8; PIN_LEN]) {
-            return Err(PinSetError::ZeroPin);
-        }
+        check_pin_count(pins.len())?;
+        check_pin_digests(&pins)?;
         Ok(Self { pins, provider })
     }
 

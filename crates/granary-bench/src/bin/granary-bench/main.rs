@@ -24,7 +24,7 @@ use granary_bench::cost::{
 };
 use granary_bench::covariates::{self, C1, C2, C2_UNIT_NOTE};
 use granary_bench::json::Json;
-use granary_bench::report::{RunMetadata, arm_json, write_record};
+use granary_bench::report::{RunMetadata, arm_json, record_kind, write_record};
 use granary_bench::reproduce;
 use granary_bench::share;
 use granary_bench::sweep::{self, ArmMetrics, ManifestStatus};
@@ -476,13 +476,9 @@ fn metadata(
     deciding: &(PathBuf, PathBuf, String),
     suite: SuiteKind,
 ) -> Result<RunMetadata, String> {
-    let kind = match suite {
-        SuiteKind::AverageSweep => "m3-grain-sweep",
-        SuiteKind::Factorial => "m4-floor-normalization-factorial",
-    };
     let pairs = vec![
         ("record_version".to_owned(), "2".to_owned()),
-        ("kind".to_owned(), kind.to_owned()),
+        ("kind".to_owned(), record_kind(suite).to_owned()),
         ("date".to_owned(), need(flags, "date")?.clone()),
         (
             "granary_git_sha".to_owned(),
