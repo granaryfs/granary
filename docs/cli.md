@@ -61,6 +61,32 @@ For automatic loading, save the Zsh script as `_gran` in an `fpath`
 directory before running `compinit`, or save the Fish script as
 `~/.config/fish/completions/gran.fish`.
 
+## Publisher public keys
+
+Both `--root-key` and `--publisher-key` take one Ed25519 publisher public key
+per occurrence, in the form `ed25519:` followed by 64 lowercase hex digits.
+They use the same parser, [`parse_signing_key`](../crates/granary-net/src/config.rs).
+
+When you supply `--root-key` to `gran cat` with a bare volume, `gran mount`,
+or `gran explore --status`, the command trusts one key for root signatures.
+A later occurrence replaces the earlier value. Malformed key syntax is an error
+even if another occurrence follows. Each parser assigns to one slot
+([`parse_cat`](../crates/granary-cli/src/main.rs),
+[`parse_mount`](../crates/granary-cli/src/attach.rs),
+[`status::parse`](../crates/granary-cli/src/command/explore/status.rs)).
+In Explore, this key applies when you open a published revision from Status.
+
+For `gran publish` on the authority route, `gran recover`, and
+`gran overlay reconcile`, repeat `--publisher-key` to add keys to the trusted
+set. Each occurrence goes through
+[`PublishConfiguration::option`](../crates/granary-cli/src/publish_config.rs)
+and [`PublisherTrust::push`](../crates/granary-client/src/publication_config.rs).
+[`TrustedKeys::new`](../crates/granary-store/src/crypto/root_check.rs)
+counts a repeated copy of the same key once.
+
+For default and required keys, see
+[using publisher keys during rotation](client-publication-configuration.md#using-publisher-keys-during-rotation).
+
 ## Checking which publication supplied a file
 
 `gran cat` writes file bytes to stdout. After checking the publication it

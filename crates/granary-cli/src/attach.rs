@@ -19,7 +19,7 @@
 //! credential field reads are `euid` and `egid`; the pin parser selects
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! `cmd_mount_gran` stays in the crate root because it calls `usage`.
-// @file-disposition-lines: 4525
+// @file-disposition-lines: 4526
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -169,6 +169,7 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint
      unaware\n\
      \x20        where the bytes came from — so it must not pick a trust posture \
      silently.\n\
+     \x20        --root-key trusts one public key. The last occurrence wins.\n\
      \x20        --cache-dir <path> is REQUIRED — the mount's whole read path \
      serves\n\
      \x20        through it for the life of the session; there is no default \
