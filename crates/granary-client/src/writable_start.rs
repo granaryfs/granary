@@ -2177,9 +2177,7 @@ fn scoped_readback<'a>(
     public: &[u8; 32],
 ) -> Result<intent::Readback<'a>, WritableStartError> {
     let observed = judge_readback(reply, volume, public)?;
-    if !reply.matches_scope(scope, volume) {
-        return Err(invalid("WritableIntentDiscoveryInvalid"));
-    }
+    crate::writable_store::check_readback_scope(reply, scope, volume).map_err(readback_error)?;
     Ok(observed)
 }
 
@@ -2386,13 +2384,12 @@ pub(crate) fn drive_inner<R: WritableAuthority, P: OverlayIo>(
         deadline
     };
     let rewait = deadline.is_some();
+    let now_millis = || {
+        crate::writable_store::clock_millis(clock.now())
+            .ok_or_else(|| refusal("IntentClockInvalid"))
+    };
     let replay_deadline = if landed_replay {
-        let started = clock.now();
-        let started = u64::try_from(started.secs)
-            .ok()
-            .and_then(|secs| secs.checked_mul(1000))
-            .and_then(|millis| millis.checked_add(u64::from(started.nanos / 1_000_000)))
-            .ok_or_else(|| refusal("IntentClockInvalid"))?;
+        let started = now_millis()?;
         Some(
             started
                 .checked_add(
@@ -2426,14 +2423,11 @@ pub(crate) fn drive_inner<R: WritableAuthority, P: OverlayIo>(
             pending_expires,
             crate::writable_store::LandedReplay::expires,
         );
-        let time = clock.now();
-        let now = u64::try_from(time.secs)
-            .ok()
-            .and_then(|secs| secs.checked_mul(1000))
-            .and_then(|millis| millis.checked_add(u64::from(time.nanos / 1_000_000)))
-            .ok_or_else(|| refusal("IntentClockInvalid"))?;
+        let now = now_millis()?;
         if landed_replay && now >= expires {
             let reply = readback(remote, runtime, scope, request.volume(), public, deadline)?;
+            crate::writable_store::check_readback_scope(&reply, request.scope(), request.volume())
+                .map_err(readback_error)?;
             let observed = judge_readback(&reply, request.volume(), public)?;
             let row = unique_writer_row(&observed.rows, mediator.writer_uuid())?;
             mediator.settle_expired_landed_replay(

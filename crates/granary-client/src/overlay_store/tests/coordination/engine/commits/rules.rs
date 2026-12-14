@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::{RecoveryRule, RetainedCommit};
+use granary_core::sheaf::NANOS_PER_SEC;
 use std::cell::Cell;
 
 mod release;
@@ -3337,61 +3338,51 @@ async fn directly_built_rule_two_complete_and_unaccounted_states_refuse_by_name(
     );
 }
 
-/// The prologue's landed replay is already past its deadline and readback
-/// reports the exact refresh row. It settles from readback without sending,
-/// advances the carrier to the landed root, and still refuses the open
-/// boundary by rule 1a.
-#[test]
-fn settle_expired_landed_replay_prologue_arm_advances_without_a_send() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let fixture = runtime.block_on(cut_at("landed_refresh", false));
-    let (_scratch, _io, remote, mut local) = fixture.reload_carrier();
+fn retain_lost_landed_refresh(
+    local: &mut WritableStore<SimIo>,
+    remote: &Remote,
+) -> crate::writable_store::LandedReplay {
     let replay = local.landed_replay().unwrap().unwrap();
-    let expires = replay.expires();
-    let sent = intent::decode_register(
-        replay.request().bytes(),
-        replay.request().volume(),
-        |_, _| true,
-    )
-    .unwrap();
-    let landed = sent.root.to_vec();
     local
         .dispatch_landed_replay(replay.request(), &Tick(2_000_000))
         .unwrap();
     // The refresh reached the authority; only its answer was lost. The
     // retry is eligible exactly at expiry, so the next action is readback.
-    remote.authority.lock().unwrap().send(replay.request());
-    local
-        .complete_landed_replay(
-            replay.request(),
-            Err(IntentTransportError::Transport),
-            &Tick(2_000_001),
-            &mut SeededRng::new(1),
-            expires,
-            None,
-        )
-        .unwrap();
-    let eligible = local
-        .snapshot()
-        .pending
-        .iter()
-        .find(|pending| pending.body == replay.request().bytes())
-        .map(|pending| pending.eligible);
+    let answer = remote.authority.lock().unwrap().send(replay.request());
     assert_eq!(
-        eligible,
-        Some(expires),
-        "retry eligibility at expiry: {eligible:?}"
+        answer.status, 200,
+        "the landed refresh was accepted: {answer:?}"
     );
+    assert_lost_landed_replay_reply(local, &replay, "retry eligibility at expiry");
+    replay
+}
+
+/// The prologue succeeds, settling from the exact refresh row without a send
+/// and advancing the carrier to the landed root. Admission of the open
+/// boundary as `LandedUnrefreshed` returns `WritableRecoveryRequired`.
+#[test]
+fn settle_expired_landed_replay_prologue_arm_advances_without_a_send() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fixture = runtime.block_on(cut_at("landed_refresh", false));
+    let (_scratch, _io, remote, mut local) = fixture.reload_carrier();
+    let replay = retain_lost_landed_refresh(&mut local, &remote);
+    let landed = intent::decode_register(
+        replay.request().bytes(),
+        replay.request().volume(),
+        |_, _| true,
+    )
+    .unwrap()
+    .root;
     let sends = remote.authority.lock().unwrap().sends.len();
     let scope = local.snapshot().scope.clone();
-    let key = SigningKey::from_seed(&[39; 32]).unwrap();
+    let key = selected::signer();
     let settled = crate::recovery_prologue(
         &mut local,
         remote.as_ref(),
         &runtime,
         &scope,
         key.public_key(),
-        &Tick(expires),
+        &Tick(replay.expires()),
         &mut SeededRng::new(1),
     )
     .map_err(|error| error.to_string());
@@ -3416,6 +3407,154 @@ fn settle_expired_landed_replay_prologue_arm_advances_without_a_send() {
         ),
         "(prologue result, sends, replay cleared, root advanced, rule, refusal)"
     );
+}
+
+#[test]
+fn expired_landed_replay_refuses_mismatched_readback_scope() {
+    assert_expired_landed_replay_refused(
+        |reply| {
+            reply.scope.as_mut().unwrap().authority_base = b"https://other.invalid".to_vec();
+        },
+        |tick| tick,
+        (
+            "WritableIntentDiscoveryInvalid",
+            crate::FailureClass::Corrupt,
+        ),
+    );
+}
+
+#[test]
+fn expired_landed_replay_refuses_mismatched_readback_volume() {
+    assert_expired_landed_replay_refused(
+        |reply| reply.volume = Some(VolumeName::from_bytes(b"other").unwrap()),
+        |tick| tick,
+        (
+            "WritableIntentDiscoveryInvalid",
+            crate::FailureClass::Corrupt,
+        ),
+    );
+}
+
+#[test]
+fn expired_landed_replay_refuses_misassociated_unknown_volume() {
+    assert_expired_landed_replay_refused(
+        |reply| {
+            reply.scope.as_mut().unwrap().authority_base = b"https://other.invalid".to_vec();
+            reply.status = 404;
+            reply.media_type = Some("text/plain".to_owned());
+            reply.token = Some("unknown-volume".to_owned());
+            reply.body.clear();
+        },
+        |tick| tick,
+        (
+            "WritableIntentDiscoveryInvalid",
+            crate::FailureClass::Corrupt,
+        ),
+    );
+}
+
+#[test]
+fn expired_landed_replay_refuses_invalid_deadline_timestamp() {
+    assert_invalid_replay_timestamp(0);
+}
+
+#[test]
+fn expired_landed_replay_refuses_invalid_retry_timestamp() {
+    assert_invalid_replay_timestamp(1);
+}
+
+#[track_caller]
+fn assert_invalid_replay_timestamp(invalid_read: u64) {
+    for invalid_time in [
+        Timestamp { secs: -1, nanos: 0 },
+        Timestamp {
+            secs: i64::MAX,
+            nanos: 0,
+        },
+        Timestamp {
+            secs: 0,
+            nanos: NANOS_PER_SEC,
+        },
+    ] {
+        assert_expired_landed_replay_refused(
+            |_| {},
+            |tick| ReplayClock {
+                tick,
+                invalid_read,
+                invalid_time,
+                reads: AtomicU64::new(0),
+            },
+            ("IntentClockInvalid", crate::FailureClass::Refused),
+        );
+    }
+}
+
+struct ReplayClock {
+    tick: Tick,
+    invalid_read: u64,
+    invalid_time: Timestamp,
+    reads: AtomicU64,
+}
+
+impl Clock for ReplayClock {
+    fn now(&self) -> Timestamp {
+        if self.reads.fetch_add(1, Ordering::Relaxed) == self.invalid_read {
+            self.invalid_time
+        } else {
+            self.tick.now()
+        }
+    }
+}
+
+#[track_caller]
+fn assert_expired_landed_replay_refused<C: Clock>(
+    change_reply: impl FnOnce(&mut IntentReply),
+    clock: impl FnOnce(Tick) -> C,
+    refusal: (&str, crate::FailureClass),
+) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fixture = runtime.block_on(cut_at("landed_refresh", false));
+    let (scratch, io, remote, mut local) = fixture.reload_carrier();
+    let replay = retain_lost_landed_refresh(&mut local, &remote);
+    let (mut readback, sends) = {
+        let authority = remote.authority.lock().unwrap();
+        (authority.readback(), authority.sends.len())
+    };
+    change_reply(&mut readback);
+    *remote.readback_response.lock().unwrap() = Some(readback);
+    let before = local.snapshot().clone();
+    let key = selected::signer();
+    let request = replay.request();
+    let events = super::selected::Events::default();
+    let result = tracing::subscriber::with_default(events.subscriber(), || {
+        crate::writable_start::drive_inner(
+            &mut local,
+            remote.as_ref(),
+            &runtime,
+            request.scope(),
+            request,
+            key.public_key(),
+            &clock(Tick(replay.expires())),
+            &mut SeededRng::new(1),
+            true,
+            None,
+        )
+    });
+    let failures = events.lines_of("op.failed");
+    assert!(
+        matches!(&result, Err(crate::WritableStartError::Refused(name, class)) if (*name, *class) == refusal)
+            && failures.is_empty(),
+        "expected WritableStartError::Refused{refusal:?} and no failure events, got {result:?} and {failures:?}"
+    );
+    assert_eq!(remote.authority.lock().unwrap().sends.len(), sends);
+    drop(local);
+    io.crash();
+    let mut local = start(&scratch, &io, 140);
+    assert_eq!(local.snapshot().root, before.root);
+    assert_eq!(local.snapshot().current, before.current);
+    let retained = local.landed_replay().unwrap().unwrap();
+    assert_eq!(retained.request().bytes(), request.bytes());
+    assert_eq!(retained.expires(), replay.expires());
 }
 
 /// Arm 1: the prologue answers the retained landed refresh, so the carrier
@@ -3593,8 +3732,8 @@ impl crate::WritableAuthority for Remote {
                 self.recovery_read_delay.load(Ordering::Relaxed),
             ))
             .await;
-        if let Some(error) = *self.readback_failure.lock().unwrap() {
-            return Err(error);
+        if let Some(answer) = self.readback_override() {
+            return answer;
         }
         let mut authority = self.authority.lock().unwrap();
         let response = authority.readback();
