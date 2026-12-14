@@ -5,8 +5,8 @@
 //! scoped threads together.
 
 use super::{
-    Delivery, Key, Lease, ShieldBuilder, ShieldConfig, ShieldMode, ShieldStats, ShieldedStore,
-    Verification, lock,
+    Budget, Delivery, Key, Lease, ShieldBuilder, ShieldConfig, ShieldMode, ShieldStats,
+    ShieldedStore, Verification, lock,
 };
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
@@ -636,10 +636,9 @@ fn recency_rollover_preserves_both_retention_limits() {
     let s = ShieldedStore::new(Origin::new(true), c);
     let d = s.inner.plant(b"a", 1000);
     let get = |offset| {
-        let start = usize::try_from(offset).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             block_on(s.get_bin_range(&d, offset, 64)),
-            Ok(lock(&s.inner.bins)[&d][start..][..64].to_vec())
+            Ok(extent_bytes(&lock(&s.inner.bins)[&d], offset, 64).to_vec())
         );
     };
     get(64);
@@ -664,10 +663,9 @@ fn recency_rollover_keeps_the_order_for_the_next_eviction() {
     let s = ShieldedStore::new(Origin::new(true), c);
     let d = s.inner.plant(b"a", 1000);
     let get = |offset| {
-        let start = usize::try_from(offset).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             block_on(s.get_bin_range(&d, offset, 64)),
-            Ok(lock(&s.inner.bins)[&d][start..][..64].to_vec())
+            Ok(extent_bytes(&lock(&s.inner.bins)[&d], offset, 64).to_vec())
         );
     };
     get(64);
@@ -755,6 +753,12 @@ impl Lease {
     }
 }
 
+fn extent_bytes(bin: &[u8], offset: u64, len: u32) -> &[u8] {
+    let start = usize::try_from(offset).unwrap_or_else(|e| panic!("{e}"));
+    let size = usize::try_from(len).unwrap_or_else(|e| panic!("{e}"));
+    &bin[start..][..size]
+}
+
 // Raw test grains let the accounting rows choose exact fill and scratch sizes.
 fn ceilinged(
     origin: Origin,
@@ -777,9 +781,7 @@ fn ceilinged_with_cap(
     let frames = extents
         .iter()
         .map(|&(digest, offset, len)| {
-            let start = usize::try_from(offset).unwrap_or_else(|e| panic!("{e}"));
-            let size = usize::try_from(len).unwrap_or_else(|e| panic!("{e}"));
-            let id = GrainId::of(&lock(&origin.bins)[&digest][start..][..size]);
+            let id = GrainId::of(extent_bytes(&lock(&origin.bins)[&digest], offset, len));
             (
                 Key {
                     digest,
@@ -1091,15 +1093,19 @@ fn an_evicted_but_leased_buffer_stays_charged_until_the_last_lease_drops() {
     assert_eq!(s.stats().charged_bytes, 300);
 }
 
+#[track_caller]
+pub(super) fn clone_budget(store: &ShieldedStore<Origin>) -> Arc<Budget> {
+    let Some(budget) = &store.budget else {
+        panic!("missing budget");
+    };
+    Arc::clone(budget)
+}
+
 #[test]
 fn a_shared_lease_keeps_its_bytes_and_charge_after_the_store_drops() {
     let (s, d) = plain_ceilinged(200);
     let want = lock(&s.inner.bins)[&d][..200].to_vec();
-    let budget = Arc::clone(
-        s.budget
-            .as_ref()
-            .unwrap_or_else(|| panic!("missing budget")),
-    );
+    let budget = clone_budget(&s);
     let frame = block_on(s.get_bin_range_lease(&d, 0, 200)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(frame.source(), LeaseSource::Filled);
     let st = s.stats();
@@ -1555,6 +1561,8 @@ fn decode_scratch_denied_after_admission_sends_the_waiter_to_the_origin() {
     let done = s.stats();
     assert_eq!((done.active_fills, done.active_waiters), (0, 0));
     assert_eq!((done.bypass_budget_full, done.evictions), (1, 0));
+    assert_eq!(done.fill_reservation_denied(), 0);
+    assert_eq!(done.decode_scratch_denied(), 1);
     assert_eq!((done.verified_fills, done.resident_entries), (2, 2));
     assert_eq!((done.charged_bytes, done.resident_bytes), (250, 250));
 }
@@ -1600,6 +1608,99 @@ fn eviction_under_the_ceiling_frees_only_what_the_fill_needs() {
     );
     let newest = block_on(s.get_bin_range_lease(&d, 200, 100)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(newest.source(), LeaseSource::Hit);
+}
+
+#[track_caller]
+fn read_working_set_twice(ceiling: u64) -> (ShieldStats, ShieldStats) {
+    let (origin, digest) = planted();
+    origin.gate.open();
+    // Each of the first three frames needs 200 bytes at peak and the last
+    // needs 300. Under a 250-byte ceiling the last is refused, which records
+    // pressure as the others churn; a 600-byte ceiling admits all four.
+    let extents = [
+        (digest, 0, 100),
+        (digest, 100, 100),
+        (digest, 200, 100),
+        (digest, 300, 150),
+    ];
+    let expected = {
+        let bins = lock(&origin.bins);
+        extents.map(|(digest, offset, len)| extent_bytes(&bins[&digest], offset, len).to_vec())
+    };
+    let store = ceilinged(origin, &extents, 0, cfg(ShieldMode::Retain), ceiling);
+
+    let read_pass = || {
+        for ((digest, offset, len), want) in extents.iter().zip(&expected) {
+            let body = block_on(store.get_bin_range(digest, *offset, *len))
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(&body, want, "wrong body at offset {offset}");
+            let stats = store.stats();
+            assert!(stats.charged_bytes() <= ceiling, "{stats:?}");
+            assert!(stats.peak_charged_bytes() <= ceiling, "{stats:?}");
+        }
+        let stats = store.stats();
+        assert_eq!(stats.active_fills(), 0);
+        assert_eq!(stats.active_waiters(), 0);
+        assert_eq!(stats.charged_bytes(), stats.resident_bytes());
+        stats
+    };
+    let first = read_pass();
+    let second = read_pass();
+
+    let budget = clone_budget(&store);
+    drop(store);
+    assert_eq!(budget.charged.load(Ordering::Acquire), 0);
+    (first, second)
+}
+
+#[test]
+fn working_set_thrash_can_leave_second_pass_without_hits() {
+    let (first, second) = read_working_set_twice(250);
+    assert_eq!(second.verified_fills() - first.verified_fills(), 3);
+    assert!(second.evictions() > first.evictions());
+    assert_eq!(second.hits() - first.hits(), 0);
+    assert_eq!(second.bypass_budget_full() - first.bypass_budget_full(), 1);
+    assert_eq!(
+        second.fill_reservation_denied() - first.fill_reservation_denied(),
+        1
+    );
+    assert_eq!(second.decode_scratch_denied(), 0);
+}
+
+#[test]
+fn working_set_that_fits_has_second_pass_hits() {
+    let (first, second) = read_working_set_twice(600);
+    assert_eq!(first.verified_fills(), 4);
+    assert_eq!(second.hits() - first.hits(), 4);
+    assert_eq!(second.origin_reads(), first.origin_reads());
+    assert_eq!(second.evictions(), 0);
+    assert_eq!(second.bypass_budget_full(), 0);
+}
+
+#[test]
+fn impossible_frame_reservation_bypasses_without_charging() {
+    let (origin, digest) = planted();
+    let expected = lock(&origin.bins)[&digest][..600].to_vec();
+    let store = ceilinged(origin, &[(digest, 0, 600)], 0, cfg(ShieldMode::Retain), 500);
+    let mut request = lease(&store, &digest, 0, 600);
+    assert!(poll_once(request.as_mut(), Waker::noop()).is_pending());
+    let parked = store.stats();
+    assert_eq!(parked.charged_bytes(), 0);
+    assert_eq!(parked.active_fills(), 0);
+
+    store.inner.gate.open();
+    let body = block_on(request).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(body.source(), LeaseSource::Native);
+    assert_eq!(body.bytes(), expected);
+    let settled = store.stats();
+    assert_eq!(settled.origin_reads(), 1);
+    assert_eq!(settled.fills(), 0);
+    assert_eq!(settled.resident_entries(), 0);
+    assert_eq!(settled.charged_bytes(), 0);
+    assert_eq!(settled.peak_charged_bytes(), 0);
+    assert_eq!(settled.bypass_budget_full(), 1);
+    assert_eq!(settled.fill_reservation_denied(), 1);
+    assert_eq!(settled.decode_scratch_denied(), 0);
 }
 
 /// An unpolled waiter holds the settled fill's checked buffer and its
@@ -1764,10 +1865,9 @@ fn distinct_allocations_race_for_one_delivery_pin_slot() {
     }
     let bodies = race_delivery_bodies(&store, &digest, &offsets);
     for (body, offset) in bodies.iter().zip(offsets) {
-        let start = usize::try_from(offset).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             body.as_ref(),
-            &lock(&store.inner.bins)[&digest][start..][..delivery_len()]
+            extent_bytes(&lock(&store.inner.bins)[&digest], offset, DELIVERY_LEN)
         );
     }
     let (shared, owned): (Vec<_>, Vec<_>) = bodies

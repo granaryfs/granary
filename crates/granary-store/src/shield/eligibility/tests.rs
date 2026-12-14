@@ -6,7 +6,7 @@ use crate::codec::{CodecError, GrainCodec};
 use crate::crypto::{HeadError, SigningKey, TrustedKeys, draft, signed_root};
 use crate::shield::{
     ShieldMode, lock,
-    tests::{Origin, ReadFault, block_on, cfg},
+    tests::{Origin, ReadFault, block_on, cfg, clone_budget},
 };
 use granary_core::binfmt::{
     FRAME_HEADER_LEN, PackedFrame, decode_bin, encode_bin, encode_frame_header,
@@ -291,10 +291,7 @@ fn an_old_release_delivery_owner_outlives_its_store_and_releases_both_charges() 
     let old = body(&one, common)
         .try_into_pin()
         .unwrap_or_else(|_| panic!("expected a delivery pin"));
-    let budget = one
-        .budget
-        .clone()
-        .unwrap_or_else(|| panic!("missing budget"));
+    let budget = clone_budget(&one);
     assert_eq!(one.stats().charged_bytes(), bytes + u64::from(old_only.len));
 
     let two = b

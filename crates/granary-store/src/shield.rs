@@ -73,7 +73,8 @@ pub struct ShieldConfig {
     pub retain_max_entries: usize,
 }
 
-/// Range counters and current occupancy for one shield.
+/// A non-atomic snapshot of one shield's cumulative range counters,
+/// current occupancy and high-water marks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShieldStats {
     requests: u64,
@@ -87,6 +88,8 @@ pub struct ShieldStats {
     charged_bytes: u64,
     peak_charged_bytes: u64,
     bypass_budget_full: u64,
+    fill_reservation_denied: u64,
+    decode_scratch_denied: u64,
     copied_out_bytes: u64,
     delivery_pinned_bytes: u64,
     peak_delivery_pinned_bytes: u64,
@@ -99,7 +102,8 @@ pub struct ShieldStats {
 }
 
 impl ShieldStats {
-    /// Live charges against the memory ceiling, zero without a ceiling.
+    /// Live charges for fill reservations, decode scratch and shared buffers.
+    /// Shared buffers can remain charged after eviction. Zero without a ceiling.
     #[must_use]
     pub const fn charged_bytes(&self) -> u64 {
         self.charged_bytes
@@ -111,13 +115,30 @@ impl ShieldStats {
         self.peak_charged_bytes
     }
 
-    /// Fill or scratch reservations denied by the memory ceiling.
+    /// Sum of the sampled [`Self::fill_reservation_denied`] and
+    /// [`Self::decode_scratch_denied`] counts.
     #[must_use]
     pub const fn bypass_budget_full(&self) -> u64 {
         self.bypass_budget_full
     }
 
-    /// Bytes copied from shared allocations into owned responses.
+    /// Fill reservations refused before an origin call for that fill.
+    /// The reservation checks peak feasibility, including any decode headroom.
+    /// Counts a refusal even if the bypass read is later cancelled.
+    #[must_use]
+    pub const fn fill_reservation_denied(&self) -> u64 {
+        self.fill_reservation_denied
+    }
+
+    /// Decode scratch reservations refused after an admitted fill reads an
+    /// exact-length origin response. Counts the leader's refusal once, even
+    /// when its waiters make their own origin calls.
+    #[must_use]
+    pub const fn decode_scratch_denied(&self) -> u64 {
+        self.decode_scratch_denied
+    }
+
+    /// Bytes copied from shared allocations for vector reads or owned body delivery.
     #[must_use]
     pub const fn copied_out_bytes(&self) -> u64 {
         self.copied_out_bytes
@@ -141,19 +162,21 @@ impl ShieldStats {
         self.delivery_cap_fallback_copies
     }
 
-    /// Bytes returned directly from the origin without sharing.
+    /// Bytes returned as native responses, including bypasses and unshared fills.
     #[must_use]
     pub const fn native_bytes(&self) -> u64 {
         self.native_bytes
     }
 
-    /// Fills accepted by release verification.
+    /// Admitted fills whose response passed release verification.
+    /// Counted when verification succeeds, before the fill settles.
     #[must_use]
     pub const fn verified_fills(&self) -> u64 {
         self.verified_fills
     }
 
-    /// Exact responses rejected by release verification, including retries.
+    /// Exact-length origin responses that release verification rejected as
+    /// invalid, counted per attempt, including retries and fills later cancelled.
     #[must_use]
     pub const fn rejected_fills(&self) -> u64 {
         self.rejected_fills
@@ -165,19 +188,22 @@ impl ShieldStats {
         self.evictions
     }
 
-    /// Fill leaders that obtained a reservation or needed none.
+    /// Admitted fill leaders started, once per leader across origin retries.
+    /// Includes leaders that are cancelled, fail or return a native response.
     #[must_use]
     pub const fn fills(&self) -> u64 {
         self.fills
     }
 
-    /// Range requests started, including cancelled requests.
+    /// Range requests started by polling, including requests later cancelled.
     #[must_use]
     pub const fn requests(&self) -> u64 {
         self.requests
     }
 
-    /// Origin reads started, including bypasses and retries after cancellation.
+    /// Calls to the inner store's range-read method, counted before awaiting
+    /// the response. Includes bypasses, retries, waiter fallbacks and calls
+    /// later cancelled. One such call may involve multiple backend attempts.
     #[must_use]
     pub const fn origin_reads(&self) -> u64 {
         self.origin_reads
@@ -189,7 +215,7 @@ impl ShieldStats {
         self.hits
     }
 
-    /// Waiters answered from another request's fill.
+    /// Waiters answered from another request's completed fill.
     #[must_use]
     pub const fn collapsed(&self) -> u64 {
         self.collapsed
@@ -201,7 +227,7 @@ impl ShieldStats {
         self.active_fills
     }
 
-    /// Requests waiting on registered fills.
+    /// Waiter slots currently registered on active fills.
     #[must_use]
     pub const fn active_waiters(&self) -> usize {
         self.active_waiters
@@ -226,7 +252,8 @@ struct Counters {
     origin_reads: AtomicU64,
     hits: AtomicU64,
     collapsed: AtomicU64,
-    bypass_budget_full: AtomicU64,
+    fill_reservation_denied: AtomicU64,
+    decode_scratch_denied: AtomicU64,
     copied_out_bytes: AtomicU64,
     delivery_cap_fallback_copies: AtomicU64,
     native_bytes: AtomicU64,
@@ -780,12 +807,14 @@ impl<B> ShieldedStore<B> {
         budget.try_reserve(bytes).map(Some).ok_or(())
     }
 
-    /// Sample the shield. Individual counters may advance independently
-    /// during collection and include work by requests later cancelled.
+    /// Sample occupancy under the table lock, taking each fill's lock to count
+    /// its waiter slots. Counters and budget gauges can change during collection.
     #[must_use]
     pub fn stats(&self) -> ShieldStats {
         let table = lock(&self.table);
         let c = &self.counters;
+        let fill_reservation_denied = c.fill_reservation_denied.load(Ordering::Relaxed);
+        let decode_scratch_denied = c.decode_scratch_denied.load(Ordering::Relaxed);
         ShieldStats {
             requests: c.requests.load(Ordering::Relaxed),
             origin_reads: c.origin_reads.load(Ordering::Relaxed),
@@ -806,7 +835,9 @@ impl<B> ShieldedStore<B> {
                 .budget
                 .as_ref()
                 .map_or(0, |b| b.peak.load(Ordering::Relaxed)),
-            bypass_budget_full: c.bypass_budget_full.load(Ordering::Relaxed),
+            bypass_budget_full: fill_reservation_denied.wrapping_add(decode_scratch_denied),
+            fill_reservation_denied,
+            decode_scratch_denied,
             copied_out_bytes: c.copied_out_bytes.load(Ordering::Relaxed),
             delivery_pinned_bytes: self
                 .budget
@@ -858,7 +889,7 @@ impl<B> ShieldedStore<B> {
         let scratch = check.map_or(0, |c| u64::from(c.expected.unpacked_len));
         let Ok(charge) = self.reserve(&mut table, u64::from(key.len), scratch) else {
             self.counters
-                .bypass_budget_full
+                .fill_reservation_denied
                 .fetch_add(1, Ordering::Relaxed);
             return Plan::Bypass;
         };
@@ -1010,7 +1041,7 @@ impl<B: BinStore> ShieldedStore<B> {
                     0,
                 ) else {
                     self.counters
-                        .bypass_budget_full
+                        .decode_scratch_denied
                         .fetch_add(1, Ordering::Relaxed);
                     return Ok(Lease::Native(bytes));
                 };
