@@ -240,6 +240,13 @@ impl Recorder {
             answer: None,
         }
     }
+
+    #[track_caller]
+    fn assert_published_once_and_released_roots(&self) {
+        assert_eq!(self.calls, 1, "publisher calls");
+        let trace = self.trace.borrow();
+        assert!(trace.held.is_empty(), "still held: {:?}", trace.held);
+    }
 }
 
 impl ClosurePublisher for Recorder {
@@ -582,7 +589,7 @@ fn a_clean_closure_is_published_once_then_released() {
         &mut publisher,
     );
     let done = report.outcome.expect("published");
-    assert_eq!(publisher.calls, 1);
+    publisher.assert_published_once_and_released_roots();
     assert_eq!(done.staged.len(), 5);
     assert_eq!(done.receipt.descriptor, done.plan.descriptor_id());
     assert_eq!(done.receipt.seq, 7);
@@ -609,7 +616,6 @@ fn a_clean_closure_is_published_once_then_released() {
         steps.ends_with(&["publish", "remove-root", "remove-root"]),
         "{steps:?}"
     );
-    assert!(host.trace.borrow().held.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -667,8 +673,7 @@ fn a_failed_publication_still_releases_roots() {
         report.outcome.expect_err("refused"),
         PreflightError::Publish("authority refused".to_owned())
     );
-    assert_eq!(publisher.calls, 1);
-    assert!(host.trace.borrow().held.is_empty());
+    publisher.assert_published_once_and_released_roots();
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -698,6 +703,7 @@ fn a_receipt_for_another_descriptor_is_refused() {
         report.outcome,
         Err(PreflightError::ReceiptMismatch { got, .. }) if got == other
     ));
+    publisher.assert_published_once_and_released_roots();
     let _ = fs::remove_dir_all(&dir);
 }
 
