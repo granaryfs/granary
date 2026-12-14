@@ -541,8 +541,8 @@ fn conflicting_lengths_and_extent_claims_are_never_shared() {
         let fixture = release(1, layout);
         let (old, shared) = (fixture.old, fixture.shared);
         let store = fixture.build(1024, 100).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(read(&store, old), read(&store, old));
-        assert_eq!(read(&store, shared), read(&store, shared));
+        assert_origin_reads(&store, old, 2);
+        assert_origin_reads(&store, shared, 1);
         let st = store.stats();
         assert_eq!(
             (st.hits(), st.verified_fills(), st.native_bytes()),
