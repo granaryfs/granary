@@ -697,8 +697,8 @@ Note which modes carry a **freshness floor**, because it is what produces a
 than currency.
 
 **What a mount reports it pinned.** Every successful mount prints, on its error
-stream, one line naming the publication it opened, then the `history: not checked`
-line:
+stream, one line naming the publication it opened (its read receipt), then the
+`history: not checked` line:
 
     gran mount: pinned volume=<volume> seq=<n> root=<root id> manifest-root=<manifest id>
     gran mount: history: not checked
@@ -833,7 +833,7 @@ verify the mount is gone. After starting the unit again, use the
 
 For builds and rollouts, mount the exact root named by the release channel.
 Run your publisher-verified `gran mount` command with `--seq N`, using the
-channel's sequence for `N`. Compare the receipt's `seq=` and `root=` with the
+channel's sequence for `N`. Compare the read receipt's `seq=` and `root=` with the
 channel's sequence and root ID. Hand the mount to the build or rollout only
 when both match and the bounded read succeeds.
 

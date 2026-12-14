@@ -13,7 +13,7 @@ experiments.
 | Stage | Outcome | Tracker |
 | --- | --- | --- |
 | Reproduce the signed read path | Pin fixtures and revisions. Measure mount setup, time to first usable artifact, and full completion. Keep client, Granary, and storage request counts separate. | [#153](https://github.com/granaryfs/granary/issues/153) |
-| Reduce fleet traffic | Compare direct reads, a cache between Granary and object storage, and a cache near workers. Qualify authorization and integrity on cache hits, plus operation during cache failures. | [#153](https://github.com/granaryfs/granary/issues/153) |
+| Reduce fleet traffic | Compare direct reads, an origin shield (a cache between Granary and object storage), and a site cache shared by nearby workers. Qualify authorization and integrity on cache hits, plus operation during cache failures. | [#153](https://github.com/granaryfs/granary/issues/153) |
 | Reduce requests before and during reads | Qualify bounded manifest batching and independently qualify packing newly published frames. Measure exact merges of touching ranges before adding speculative read-ahead. | [#154](https://github.com/granaryfs/granary/issues/154), [#155](https://github.com/granaryfs/granary/issues/155) |
 | Serve immutable artifacts through existing client protocols | Test an HTTP endpoint for a complete, signed dependency closure from a pinned Granary publication. Verify a stock client can consume it and reproduce the expected content and trust decisions. | Proposed under [#153](https://github.com/granaryfs/granary/issues/153) |
 | Evaluate optional HTTP/3 | Compare native QUIC with pooled HTTP/2 on calibrated links. Preserve HTTP/1.1 and HTTP/2, including mixed versions and fallback when UDP is unavailable. | Independent transport experiment |
@@ -70,7 +70,7 @@ the earlier release available through completion. Record the same checks
 when rolling back.
 
 Compare the same stock client and source files through a direct HTTP mirror,
-a cold pinned mount, a warm mount, and a shared worker cache. Use clean
+a cold pinned mount, a warm mount, and a shared site cache. Use clean
 consumer stores and disable alternate sources for cold comparisons. Include
 a first-artifact probe, a fresh closure, and a small update against a
 previously populated consumer store. Count consumer metadata and archive GETs

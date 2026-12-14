@@ -177,9 +177,13 @@ exit 2; operators relying on exit 1 for parse failures must update their scripts
 Authority success prints `published <volume> seq=<seq> id=<root-id>
 publication=<publication-id> route=authority evidence=<receipt|chain>`.
 Direct success retains `published <volume> seq <seq> epoch <root-epoch>` and
-summary lines; server-seam success appends `route=server-seam`. Non-landed
-results and advisories go to stderr. “submission retained” requires known live
-record evidence. Fresh Pending says “no submission started” and recommends
+summary lines; server-seam success appends `route=server-seam`.
+The direct and server-seam summary lines include the ID of the sheaf (the
+commit record), which links to the previous commit if there is one.
+
+Non-landed results and advisories go to stderr.
+“submission retained” requires known live record evidence.
+Fresh Pending says “no submission started” and recommends
 rerunning the invocation, without inventing an ID. Persistence failure reports
 the known locator and uncertain durability. Coordinator uncertainty is preserved;
 it is not inferred again from the latest answer.
@@ -199,14 +203,15 @@ Schema v1 always includes these fields; unavailable values are explicit nulls:
 | `outcome`, `exit_code`, `uncertain`, `retention` | typed outcome; code above; unchanged publication uncertainty; none/live/archive/unknown |
 | `routing_evidence`, `response` | checked `{status,token,kind}` or null; registered tokens only |
 | `diagnostic`, `next_action` | sanitized diagnostic; `{action,publication_id}` remedy or null |
-| `completion` | `{seq,id,manifest_root,root_epoch,evidence,receipt}` or null; receipt is genuine `{epoch,position}` or null |
+| `completion` | `{seq,id,manifest_root,root_epoch,evidence,receipt}` or null; the authority receipt is a genuine `{epoch,position}` or null |
 | `archive`, `pin_difference` | store-provided locator; `{retained,configured}` public pin bytes as hex or null |
 | `cache`, `hint` | `{result,reason}` with written/skipped/failed/not-configured/not-attempted results |
 | `metrics` | invocation response bytes; direct publication counters or null historical publication costs |
 
-Receipt epoch/position belong to the authority log. Root epoch and manifest are
-decoded from the actual winning root and remain null if decoding fails. Exact
-root/answer bytes, private material and raw provider diagnostics are never output.
+The authority receipt's epoch and position identify the log entry.
+Root epoch and manifest are decoded from the actual winning root and remain
+null if decoding fails. Exact root/answer bytes, private material and raw
+provider diagnostics are never output.
 
 ## Completion and advisory repair
 
@@ -224,5 +229,6 @@ Wire snapshots use winner sequence/manifest. Authority publication counters are
 null because retained submissions do not preserve historical costs. Direct
 counters remain numeric. The snapshot now writes an explicit `publish: null`
 where no publish block is available, including non-publish invocations; this is
-a deliberate schema change from omission. Retained-submission v1 bytes, cache
-markers and authority request/answer formats are unchanged.
+a deliberate schema change from omission. Cache markers and authority
+request/answer formats are unchanged. The pre-release retained-submission
+journal writes v2 records and reads both v1 and v2.

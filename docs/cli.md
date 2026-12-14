@@ -64,13 +64,13 @@ directory before running `compinit`, or save the Fish script as
 ## Checking which publication supplied a file
 
 `gran cat` writes file bytes to stdout. After checking the publication it
-sends one receipt to stderr, even for an empty file. When stderr accepts the
+sends one read receipt to stderr, even for an empty file. When stderr accepts the
 receipt within 500 ms, the receipt precedes the first file byte. If stderr
 is closed or stalls, the read continues. At the 500 ms limit, `gran cat`
 withdraws a receipt still in the queue. A write already in progress can
 finish later, so the receipt can appear after file bytes if stderr and
-stdout share a destination. The receipt has the same fields as a mount's
-startup receipt.
+stdout share a destination. The read receipt has the same fields as the
+one `gran mount` prints at startup.
 
 ```text
 gran cat: pinned volume=<volume> seq=<sequence> root=blake3:<64 lowercase hex digits> manifest-root=blake3:<64 lowercase hex digits>
@@ -79,7 +79,8 @@ gran cat: pinned volume=<volume> seq=<sequence> root=blake3:<64 lowercase hex di
 `root` identifies the exact stored root object, including its signatures.
 `manifest-root` identifies the tree. Two publications can share a sequence
 and a tree but have different root IDs. To read from a particular publication,
-copy the `root` value from a trusted receipt and pass it with `--expect-root`.
+copy the `root` value (without the `root=` label) from a trusted read receipt
+and pass it with `--expect-root`.
 For example, if `$root` holds that value and the receipt says `seq=7`, run
 
 ```sh
