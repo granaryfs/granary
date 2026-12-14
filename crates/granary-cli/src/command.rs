@@ -87,7 +87,10 @@ const PUBLISH_HELP: &str = "gran publish <store-dir> <source-dir> <volume> \
          \x20        [--client-cert FILE --client-key FILE] [--credential-context NAME]\n\
          \x20        [--publisher-key ed25519:<64 lowercase hex>] [--json]\n\
          \x20        [--new | --recover ID | --abandon ID --acknowledge-may-land]\n\
-         \x20        --key-seed is required except for local abandonment.";
+         \x20        --key-seed is required except for local abandonment.\n\
+         \x20        Repeat --publisher-key to trust multiple public keys.\n\
+         \x20        This flag requires authority publication, which trusts only the signing\n\
+         \x20        key by default. An explicit set must include the signing key.";
 const UMOUNT_HELP: &str = "gran umount <mountpoint>\n\
          \x20        Detach a granary mount from a DIFFERENT process than the one \
          serving\n\
@@ -669,6 +672,7 @@ pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --p
      \x20        For a bare volume, --root-key adds a root SIGNATURE check to\n\
      \x20        the content and structure checks. Without that key the bytes\n\
      \x20        are what SOME writer published. You cannot tell which writer.\n\
+     \x20        --root-key trusts one public key. The last occurrence wins.\n\
      \x20        Neither form proves the head is the newest one. The store\n\
      \x20        supplies the sequence number.\n\
      \x20        --seq N reads exactly seq N instead of the head — the manual \
@@ -718,7 +722,8 @@ const EXPLORE_HELP: &str = "gran explore [--verify <store-or-cache-root>]\n\
      \x20        Left/Right change pages. Enter opens a folder. Escape returns\n\
      \x20        to the parent folder, or to Status at the root. Add --root-key\n\
      \x20        ed25519:<64 lowercase hex digits> to check its root signature.\n\
-     \x20        Without the key the revision opens in integrity-only mode.";
+     \x20        Without the key the revision opens in integrity-only mode.\n\
+     \x20        --root-key trusts one public key. The last occurrence wins.";
 
 /// `gran verify`'s help, HOISTED OUT the same way [`CAT_HELP`] is.
 /// States the two root-type/mode splits and, in the operator's own

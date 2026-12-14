@@ -19,7 +19,7 @@ preflight followed by bootstrap `unknown-volume` refuses without a root PUT.
 | `--client-cert FILE` | Nonempty native filesystem path; every occurrence is checked; last wins. |
 | `--client-key FILE` | Nonempty native filesystem path; every occurrence is checked; last wins. |
 | `--credential-context NAME` | Exact UTF-8 ASCII `[A-Za-z0-9._-]{1,255}`; every occurrence is checked; last wins. |
-| `--publisher-key KEY` | Exactly `ed25519:` followed by 64 lowercase hex digits; nonzero; occurrences accumulate. |
+| `--publisher-key KEY` | Exactly `ed25519:` followed by 64 lowercase hex digits; nonzero; each occurrence adds a key to the explicit set. |
 
 New options refuse missing and flag-shaped values. Existing options retain their
 value-consumption rules. Unknown publish options use a fixed diagnostic without
@@ -96,6 +96,44 @@ separately. A source containing that parent, including through symlink aliases,
 refuses. Resolution errors refuse. This check repeats at the harvest boundary;
 it protects a replacement key renamed to the configured pathname. Resume and
 abandonment do not inspect the source.
+
+## Using publisher keys during rotation
+
+On the authority route, `gran publish` and `gran recover` trust only the
+current signing key when you omit `--publisher-key`. If you supply the flag,
+they trust the keys you list, which must include the current signing public
+key. See [`PublisherTrust::build`](../crates/granary-client/src/publication_config.rs).
+`gran overlay reconcile` requires at least one `--publisher-key` and trusts
+the listed keys. See [`reconcile::parse`](../crates/granary-cli/src/overlay_discard/reconcile.rs)
+and [`PublisherTrust::read_keys`](../crates/granary-client/src/publication_config.rs).
+
+For an authority publication and a read of its file, use the same public key
+as `--publisher-key` for publishing and `--root-key` for reading. Here
+`$PUBLISHER_KEY` is the public key for `$KEY_SEED`.
+
+```sh
+gran publish "$STORE" "$SOURCE" "$VOLUME" --publish-mode authority \
+  --endpoint "$ENDPOINT" --pin "$TLS_PIN" --credential-context "$CONTEXT" \
+  --client-cert "$CLIENT_CERT" --client-key "$CLIENT_KEY" \
+  --key-seed "$KEY_SEED" --publisher-key "$PUBLISHER_KEY"
+
+gran cat "$VOLUME" "$FILE" --endpoint "$ENDPOINT" --pin "$TLS_PIN" \
+  --root-key "$PUBLISHER_KEY"
+```
+
+After the new publisher is authorized, start a new publication with its
+signing seed. List both public keys so the client can verify roots signed by
+either key during the overlap.
+
+```sh
+gran publish "$STORE" "$SOURCE" "$VOLUME" --new --publish-mode authority \
+  --endpoint "$ENDPOINT" --pin "$TLS_PIN" --credential-context "$CONTEXT" \
+  --client-cert "$CLIENT_CERT" --client-key "$CLIENT_KEY" --key-seed "$NEW_KEY_SEED" \
+  --publisher-key "$PUBLISHER_KEY" --publisher-key "$NEW_PUBLISHER_KEY"
+```
+
+For a read, supply the public key that signed the revision you want.
+If you repeat `--root-key`, only the last key is used.
 
 ## Routing and retained selection
 

@@ -204,6 +204,32 @@ fn help_and_version_succeed_on_stdout() {
     assert_eq!(stdout(run(&["help", "overlay"])), overlay);
 }
 
+#[test]
+fn root_key_help_explains_replacement() {
+    for command in ["cat", "mount", "explore"] {
+        let help = stdout(run(&[command, "--help"]));
+        assert!(
+            help.contains("--root-key trusts one public key. The last occurrence wins."),
+            "{command} --help: {help}"
+        );
+    }
+}
+
+#[test]
+fn publisher_key_help_explains_accumulation() {
+    for args in [
+        &["publish", "--help"][..],
+        &["recover", "--help"],
+        &["overlay", "reconcile", "--help"],
+    ] {
+        let help = stdout(run(args));
+        assert!(
+            help.contains("Repeat --publisher-key to trust multiple public keys."),
+            "{args:?}: {help}"
+        );
+    }
+}
+
 /// A command with several usage forms prints every form as a whole line
 /// starting at column 0, in both spellings of its help; only the
 /// description below the forms is indented.

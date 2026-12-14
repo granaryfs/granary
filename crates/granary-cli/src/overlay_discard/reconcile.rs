@@ -20,7 +20,9 @@ use std::{collections::BTreeSet, ffi::OsString, fmt, io::Write, process::ExitCod
 pub(crate) const HELP: &str = "\
 gran overlay reconcile --store-dir DIR --scope S --volume V --writer W \\
   --journal-incarnation I --endpoint URL --pin sha256/... --credential-context NAME \\
-  --publisher-key ed25519:... [--client-cert FILE --client-key FILE]";
+  --publisher-key ed25519:... [--client-cert FILE --client-key FILE]\n\
+         \x20        Repeat --publisher-key to trust multiple public keys.\n\
+         \x20        At least one publisher key is required.";
 
 struct Args {
     selection: super::Args,

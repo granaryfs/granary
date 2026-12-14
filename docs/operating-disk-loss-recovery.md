@@ -31,8 +31,10 @@ gran --log-format json --log-paths full recover "$STORE" "$VOLUME" \
 `$WRITER` is exactly 32 lowercase hexadecimal digits. The seed must be the
 existing private signing file for the configured publisher key. `--client-cert`
 and `--client-key` are a pair. `--pin` may be repeated; if it is omitted,
-`GRANARY_TLS_PINS` must provide a nonempty valid pin set. `--publisher-key` may
-be repeated to extend publisher trust.
+`GRANARY_TLS_PINS` must provide a nonempty valid pin set. Repeat
+`--publisher-key` to add trusted keys. If you supply the flag, include the
+public key for the seed. If you omit it, recovery trusts that key alone.
+See [using publisher keys during rotation](client-publication-configuration.md#using-publisher-keys-during-rotation).
 
 The optional flags are:
 

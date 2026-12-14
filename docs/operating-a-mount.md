@@ -52,8 +52,9 @@ given; logging options placed before
 best effort.
 
 Reconcile with the same tuple and the authority's retained endpoint,
-TLS pins and credential context. Supply the publisher public keys and the TLS
-client certificate and key when required.
+TLS pins and credential context. Supply at least one publisher public key
+with `--publisher-key`. Repeat the flag to trust multiple keys. Supply the
+TLS client certificate and key when required.
 
 ```sh
 gran overlay reconcile --store-dir "$STORE" --scope "$S" --volume "$V" \
@@ -690,6 +691,9 @@ where the bytes came from, so the posture may not be chosen silently.
 | `--root-key ed25519:<64 hex>` | the publisher's signature over the root, which commits the whole tree by hash; the freshness floor applies | nothing, beyond needing the key distributed |
 | `--manifest-root <algo>:<hex>` | the resolved root's `manifest_root` equals the id you supplied — the caller-pinned-content shape (composefs's `digest=`, dm-verity's root hash) | **freshness**: it pins content, not currency. Needs no key and no trust document |
 | `--trust-server` | that the pinned endpoint is the declared content authority, and nothing more; the freshness floor still applies | **publisher authority**: a TLS pin authenticates a server, not whoever signed the tree |
+
+`--root-key` trusts one publisher public key. If you repeat the flag, the
+last occurrence wins. See [publisher public keys](cli.md#publisher-public-keys).
 
 Note which modes carry a **freshness floor**, because it is what produces a
 `StaleHead` refusal later: `--root-key` and `--trust-server` both do;
