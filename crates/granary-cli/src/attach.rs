@@ -2887,9 +2887,9 @@ pub(crate) fn mount_attempt_with_credentials(
             return Err(MountRefusal::SessionOpen);
         }
     };
-    // Read-only benchmark opt-in. Probe contention can shed exact recovery.
-    // The cooperative network deadline covers the probe, recovery and retries.
-    // Local verification and cache writes can finish later without losing bytes.
+    // Read-only benchmark opt-in. An admitted probe can hold a server read
+    // permit long enough to shed exact recovery. Recovery and retries share the
+    // cooperative pair deadline, and verified pairs must finish before it.
     if std::env::var_os("GRANARY_BENCH_MERGE_EXACT_READS").as_deref()
         == Some(std::ffi::OsStr::new("1"))
     {
