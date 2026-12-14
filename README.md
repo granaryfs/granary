@@ -5,9 +5,9 @@
 
 Granary is a distributed filesystem for software distribution. Its goal is one
 namespace, mounted at the same path on every machine in an organisation, where
-publishing a new version of a large tree is atomic and reuses the chunks the
-volume already has. It takes its inspiration from AFS and shares no code or
-wire protocol with it.
+publishing a new version of a large tree is atomic and reuses the grains
+(content-addressed chunks) the volume already has. It takes its inspiration
+from AFS and shares no code or wire protocol with it.
 
 It is built for teams that ship build outputs, toolchains and other immutable
 software trees to many machines, often with each build output at its own
@@ -95,7 +95,7 @@ acceptance checks for each scheduled outcome.
 ## How it works
 
 ```text
-source tree --gran publish--> chunks (FastCDC, BLAKE3 ids) packed into bins
+source tree --gran publish--> grains (FastCDC, BLAKE3 ids) packed into bins
                               + a signed root for the new version
                                         |
                             granary-server (in-memory or S3 store,
@@ -104,14 +104,15 @@ source tree --gran publish--> chunks (FastCDC, BLAKE3 ids) packed into bins
              gran mount (local cache) / gran cat --> files on read
 ```
 
-`gran` splits each file into content-defined chunks of at most 2 MiB, aiming
-for about 256 KiB on average and at least 128 KiB except for a small file or a
-file's last chunk. Chunks are named by their BLAKE3 hash and stored compressed
-in bins. A publish reuses chunks the volume has already published instead of
+`gran` splits each file at content-defined boundaries. Each piece is
+a grain (a content-addressed chunk) of at most 2 MiB. The target average is
+256 KiB. Only the last grain of a file can be smaller than 128 KiB.
+Grains are named by their BLAKE3 hash and stored compressed in bins.
+A publish reuses grains the volume has already published instead of
 uploading them again. Each publish adds a numbered root for the whole tree,
 signed with the volume's Ed25519 publisher signing key. Publishing is atomic:
 a version becomes visible whole or not at all. A client reads a version's
-manifest, fetches the chunks it needs and checks each against its hash. A
+manifest, fetches the grains it needs and checks each against its hash. A
 mount keeps fetched data in its local cache; `gran cat` uses one when given
 `--cache-dir`.
 
@@ -194,7 +195,7 @@ root. The checkout selects the pinned toolchain. See
 cargo run --locked -p granary-cli -- thresh README.md
 ```
 
-This prints the content identifier and length of each chunk in the file. It
+This prints the content identifier and length of each grain in the file. It
 runs locally without a server. The following command builds the `gran` client
 and the `granary-server` binary.
 
@@ -218,7 +219,7 @@ gran cat software bin/tool --endpoint https://granary.example:8443 \
 
 Here `PIN` holds the server's `sha256/...` TLS key pin and `PUBLISHER_KEY` the
 volume's `ed25519:...` publisher public key, never the private signing key.
-Output is written as each chunk is verified, so check the exit status: after a
+Output is written as each grain is verified, so check the exit status: after a
 failure, `tool` may hold only the start of the file.
 
 `gran profile import --name example card.txt` saves a public connection card,

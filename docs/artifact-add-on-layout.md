@@ -52,7 +52,7 @@ docs/
 ```
 
 The pilot uses the existing publishing CLI and verified read path. The
-shared receipt description lives outside the gateway crate so an
+shared release receipt description lives outside the gateway crate so an
 independent adapter can use it without linking to the gateway. The
 `adapters/nix/` and `adapters/apt/` directories describe the native endpoints
 and credential configuration.
@@ -65,11 +65,11 @@ and credential configuration.
 - `granary-artifact-gateway` is the serving executable. Its project prefix
   follows the convention of `granary-server`.
 - `granary-artifact-admin` runs under the catalog operator's identity.
-  Use `register CATALOG RECEIPT` to add a receipt and
+  Use `register CATALOG RECEIPT` to add a release receipt and
   `status CATALOG SCOPE ADAPTER NAME` to read the current selection.
   Both promotion and rollback use
   `select CATALOG SCOPE ADAPTER NAME EXPECTED_REVISION RECEIPT_ID`.
-  Choose the new receipt for promotion or a previous valid receipt for
+  Choose the new release receipt for promotion or a previous valid one for
   rollback. Use revision zero for the first selection. The
   `credential-digest` command reads from standard input.
   Only this executable includes the selector writer. The core CLI presents it as
@@ -77,13 +77,13 @@ and credential configuration.
   beside `gran`. The top-level CLI lists the generic add-on group. The
   group lists separately installed tools and provides help and completion.
 - `granary-artifact-view` supervises a pinned read-only mount for one
-  receipt under systemd. It verifies the mount and probe before publishing
-  the serving bind and reporting readiness.
+  release receipt under systemd. It verifies the mount and probe before
+  publishing the serving bind and reporting readiness.
 - [`granary-artifact-nix-release`](../addons/artifact-distribution/adapters/nix/README.md)
   runs on the Linux publishing host. The server bundle omits it.
 - Adapter directories use the native ecosystem names `nix` and `apt`.
   Keep those names at the integration layer. The gateway and shared
-  receipt format serve more than one ecosystem.
+  release receipt format serve more than one ecosystem.
 
 The workspace discovers packages under `crates/*`. Declare inherited
 package settings and lints in the new manifest. The member shares the

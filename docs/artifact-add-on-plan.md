@@ -135,7 +135,7 @@ its checks. Every gate below must pass.
   Record the managed route used for metadata and archive requests. Feed
   each client a release signed by an untrusted key in its native signing
   format and verify it refuses the content under its own trust policy.
-  Use an APT index with expired `Valid-Until`, a live Granary receipt and
+  Use an APT index with expired `Valid-Until`, a live Granary release receipt and
   fresh client lists to verify that APT enforces its own expiry.
 - **Demonstrate overlap.** For each format, resolve A from the operator
   selector and give its pinned URL to a stock client. Throttle the A
@@ -173,9 +173,9 @@ its checks. Every gate below must pass.
   revision and verify a new client receives A. Verify B by its pinned
   URL within the recorded retention window, including after a service
   restart that verifies the same signed root. Use a separately expiring
-  receipt to show that both delivery and selection refuse it at expiry.
+  release receipt to show that both delivery and selection refuse it at expiry.
 - **Read retained data and recover the deployment.** Use 0.4 to open a
-  retained receipt and catalog produced with the recorded 0.3 bundle
+  retained release receipt and catalog produced with the recorded 0.3 bundle
   and verify the original release through the managed route. Rerun the
   separate old-reader refusal of an unknown required rule. Induce and
   record a failed deployment state with delivery unavailable. Restore the
@@ -215,8 +215,8 @@ caching, range optimization and HTTP/3 retain their own performance gates.
   stays available for its retention window. Exercise interrupted promotion
   and competing updates to the same selector. Remount the old release
   after a restart within its stated retention window, and test its expiry.
-  Test that a conflicting sequence-to-root receipt or wrong publisher key
-  prevents serving. Verify
+  Test that a release receipt with a conflicting sequence-to-root mapping
+  or a wrong publisher key prevents serving. Verify
   both closures in fresh stores using stock Nix import and recursive
   content and signature verification with alternate sources disabled.
 - [ ] **Qualify data access.** Test cross-namespace denial, revocation
