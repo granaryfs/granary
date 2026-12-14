@@ -4581,12 +4581,12 @@ fn touching_merged_insert_crosses_probe_deadline_without_refetch() {
 }
 
 #[test]
-fn merged_probe_finishing_verification_after_pair_deadline_returns_both_grains() {
+fn merged_probe_finishing_verification_after_pair_deadline_returns_elapsed() {
     assert_cache_insert_crossing_deadline(false, 1, false, PAIR_BUDGET);
 }
 
 #[test]
-fn second_exact_finishing_verification_after_pair_deadline_returns_both_grains() {
+fn second_exact_finishing_verification_after_pair_deadline_returns_elapsed() {
     assert_cache_insert_crossing_deadline(true, 3, false, PAIR_BUDGET);
 }
 
@@ -4659,7 +4659,7 @@ fn assert_cache_insert_crossing_deadline(
         assert_eq!(session.grain(&first.id, first.unpacked_len).unwrap(), left);
     } else {
         let result = session.grain_pair(first, second).unwrap();
-        if expected_calls == 2 {
+        if budget == PAIR_BUDGET {
             assert_eq!(result, Err(pair_elapsed()));
         } else {
             assert_eq!(result.unwrap(), [left.clone(), right.clone()]);

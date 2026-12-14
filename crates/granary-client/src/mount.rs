@@ -555,8 +555,8 @@ impl MountSession<crate::HttpStore> {
     /// charged, the response body holds the byte charge in its place. Contention
     /// can shed the exact fallback. The probe gets a third of the first
     /// demand's network budget. Exact recovery and retries share what remains.
-    /// The timeout is cooperative. No new request starts at or after expiry,
-    /// but verified bytes survive slow local verification and cache writes.
+    /// The timeout is cooperative. Requests start and verified pairs return
+    /// bytes only before the pair deadline.
     #[doc(hidden)]
     pub fn enable_benchmark_touching_pairs(&mut self) {
         self.merge_exact_reads = true;
@@ -605,7 +605,7 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
                     "touching pair network deadline expired after {budget:?}"
                 ))
             };
-            pair_timeout(deadline, async {
+            let grains = pair_timeout(deadline, async {
                 let mut fetcher = Fetcher::new(self.remote.as_ref(), &mut self.fetch_state);
                 // Only admitted pairs consume both misses, even on exact recovery.
                 self.ram.misses += 2;
@@ -651,7 +651,13 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
                 Ok([left, right])
             })
             .await
-            .map_err(|_| elapsed())?
+            .map_err(|_| elapsed())??;
+            // Synchronous verification and cache inserts can cross the deadline
+            // in the same poll that returns either verified pair.
+            if TokioSyncRuntime.now() >= deadline {
+                return Err(elapsed());
+            }
+            Ok(grains)
         }))
     }
 }
