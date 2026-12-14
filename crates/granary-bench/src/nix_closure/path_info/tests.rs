@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use super::super::fixtures::CA;
 use super::*;
 
 /// Observed: `nix path-info --json --json-format 2 --recursive` of hello,
@@ -77,6 +78,35 @@ fn null_record_is_kept_as_invalid() {
         entries,
         vec![Entry::Invalid(StoreBasename::parse(A).expect("a"))]
     );
+}
+
+#[test]
+fn content_address_is_kept_and_may_be_null_or_absent() {
+    let null = body(H, "1", "");
+    let absent = null.replace(r#""ca":null,"#, "");
+    let present = null.replace(r#""ca":null"#, &format!(r#""ca":"{CA}""#));
+    let parse_record = |fields| parse(doc(&rec(A, fields)).as_bytes()).expect("valid record");
+    assert_eq!(parse_record(&null), parse_record(&absent));
+    assert_ne!(parse_record(&present), parse_record(&null));
+}
+
+#[test]
+fn malformed_or_non_string_content_addresses_are_refused() {
+    for ca in [r#""fixed:r:sha256:wrong""#, "42"] {
+        let fields = body(H, "1", "").replace(r#""ca":null"#, &format!(r#""ca":{ca}"#));
+        let text = doc(&rec(A, &fields));
+        assert_eq!(
+            refused(&text),
+            schema(Some(A), "ca is not a Nix content address"),
+            "ca: {ca}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_content_address_key_is_refused() {
+    let text = doc(&rec(A, &format!(r#"{},"ca":null"#, body(H, "1", ""))));
+    assert_eq!(refused(&text), schema(Some(A), r#"key "ca" appears twice"#));
 }
 
 #[test]

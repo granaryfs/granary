@@ -17,8 +17,9 @@ use base64::{
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig, general_purpose::STANDARD},
 };
 
+use super::hash::{ContentAddress, parse_sha256_nix32};
 use super::path_info::NarHash;
-use super::store_path::{NIX32, STORE_DIR, StoreBasename};
+use super::store_path::{STORE_DIR, StoreBasename};
 
 pub(super) const MAX_NARINFO_BYTES: usize = 1 << 20;
 
@@ -50,6 +51,8 @@ pub struct NarInfo {
     pub nar_hash: NarHash,
     /// Uncompressed NAR length in bytes.
     pub nar_size: u64,
+    /// Content address declared in the optional `CA` field.
+    pub content_address: Option<ContentAddress>,
     /// Sorted, unique store basenames.
     pub references: Vec<StoreBasename>,
     /// Uncompressed NAR filename, relative to the cache's nar directory.
@@ -204,11 +207,12 @@ pub fn parse(bytes: &[u8]) -> Result<NarInfo, NarInfoError> {
     let store_path = StoreBasename::from_store_path(required("StorePath")?)
         .map_err(|_| NarInfoError::Field("StorePath"))?;
     let nar_hash_nix32 = required("NarHash")?;
-    let (_, nar_digest) = sha256(nar_hash_nix32).ok_or(NarInfoError::Field("NarHash"))?;
+    let (_, nar_digest) =
+        parse_sha256_nix32(nar_hash_nix32).ok_or(NarInfoError::Field("NarHash"))?;
     let nar_hash = NarHash::parse(&format!("sha256-{}", STANDARD.encode(nar_digest)))
         .ok_or(NarInfoError::Field("NarHash"))?;
     let (hash_part, file_hash) =
-        sha256(required("FileHash")?).ok_or(NarInfoError::Field("FileHash"))?;
+        parse_sha256_nix32(required("FileHash")?).ok_or(NarInfoError::Field("FileHash"))?;
     if required("Compression")? != "none" {
         return Err(NarInfoError::Field("Compression"));
     }
@@ -227,6 +231,10 @@ pub fn parse(bytes: &[u8]) -> Result<NarInfo, NarInfoError> {
     }
 
     check_optional_metadata(&fields)?;
+    let content_address = fields
+        .get("CA")
+        .map(|text| ContentAddress::parse(text).ok_or(NarInfoError::Field("CA")))
+        .transpose()?;
     let signatures = signatures
         .into_iter()
         .map(|value| {
@@ -241,6 +249,7 @@ pub fn parse(bytes: &[u8]) -> Result<NarInfo, NarInfoError> {
         store_path,
         nar_hash,
         nar_size,
+        content_address,
         references: references(required("References")?)?,
         file_name,
         file_hash,
@@ -315,30 +324,6 @@ fn references(text: &str) -> Result<Vec<StoreBasename>, NarInfoError> {
         return Err(NarInfoError::Field("References"));
     }
     Ok(refs)
-}
-
-fn sha256(text: &str) -> Option<(&str, [u8; 32])> {
-    let hash = text.strip_prefix("sha256:")?;
-    Some((hash, decode_nix32(hash)?))
-}
-
-fn decode_nix32<const N: usize>(text: &str) -> Option<[u8; N]> {
-    if text.len() != (N * 8).div_ceil(5) {
-        return None;
-    }
-    let mut bytes = [0; N];
-    // Nix renders the high group first, taking the bits from the digest in
-    // little-endian byte order. Unused bits in the high group must be zero.
-    for (group, digit) in text.bytes().rev().enumerate() {
-        let digit = u16::try_from(NIX32.iter().position(|b| *b == digit)?).ok()?;
-        let bit = group * 5;
-        let [lo, hi] = (digit << (bit % 8)).to_le_bytes();
-        *bytes.get_mut(bit / 8)? |= lo;
-        if hi != 0 {
-            *bytes.get_mut(bit / 8 + 1)? |= hi;
-        }
-    }
-    Some(bytes)
 }
 
 fn valid_key_name(name: &str) -> bool {
@@ -420,32 +405,7 @@ fn check_optional_metadata(fields: &BTreeMap<&str, &str>) -> Result<(), NarInfoE
     {
         return Err(NarInfoError::Field("System"));
     }
-    if let Some(ca) = fields.get("CA")
-        && !valid_content_address(ca)
-    {
-        return Err(NarInfoError::Field("CA"));
-    }
     Ok(())
-}
-
-fn valid_content_address(text: &str) -> bool {
-    if let Some(hash) = text.strip_prefix("text:") {
-        return sha256(hash).is_some();
-    }
-    let Some((algorithm, hash)) = text
-        .strip_prefix("fixed:")
-        .map(|value| value.strip_prefix("r:").unwrap_or(value))
-        .and_then(|value| value.split_once(':'))
-    else {
-        return false;
-    };
-    match algorithm {
-        "md5" => decode_nix32::<16>(hash).is_some(),
-        "sha1" => decode_nix32::<20>(hash).is_some(),
-        "sha256" => decode_nix32::<32>(hash).is_some(),
-        "sha512" => decode_nix32::<64>(hash).is_some(),
-        _ => false,
-    }
 }
 
 #[cfg(test)]

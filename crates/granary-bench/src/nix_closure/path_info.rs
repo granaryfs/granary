@@ -17,13 +17,14 @@
 //! the exit status alone proves nothing.
 //!
 //! Every key is checked against the schema. An unknown key, a missing
-//! required key, a hash that is not a SHA-256 SRI string or a second store
+//! required key, an invalid NAR hash or content address, or a second store
 //! directory is invalid command output. Duplicate records are NOT resolved
 //! here: they are returned in input order and the planner decides whether
 //! they match or conflict.
 
 use core::fmt;
 
+use super::hash::ContentAddress;
 use super::store_path::{STORE_DIR, StoreBasename, StorePathError};
 use crate::json::{Json, ParseError};
 
@@ -37,13 +38,11 @@ pub const MAX_ANSWER_BYTES: usize = 64 << 20;
 /// Largest number of records in one answer.
 pub const MAX_ENTRIES: usize = 100_000;
 
-/// Record keys that are read.
+/// Mandatory record keys.
 const REQUIRED: [&str; 5] = ["narHash", "narSize", "references", "storeDir", "version"];
 
-/// Record keys that are allowed and ignored. Signatures, deriver and
-/// registration time do not change the bytes of the object, which the NAR
-/// hash covers.
-const IGNORED: [&str; 5] = [
+/// Optional record keys. The parser retains `ca` and ignores the other values.
+const OPTIONAL: [&str; 5] = [
     "ca",
     "deriver",
     "registrationTime",
@@ -86,6 +85,8 @@ pub struct ObjectInfo {
     pub nar_hash: NarHash,
     /// Length of that NAR in bytes.
     pub nar_size: u64,
+    /// The content address reported by the store, if present.
+    pub content_address: Option<ContentAddress>,
     /// Referenced objects, sorted and without repeats. A self-reference is
     /// kept: it is part of the recorded metadata.
     pub references: Vec<StoreBasename>,
@@ -218,7 +219,7 @@ fn record(name: StoreBasename, value: &Json) -> Result<ObjectInfo, PathInfoError
     let Json::Obj(fields) = value else {
         return Err(schema(Some(&at), "record is not an object"));
     };
-    check_keys(Some(&at), fields, &REQUIRED, &IGNORED)?;
+    check_keys(Some(&at), fields, &REQUIRED, &OPTIONAL)?;
     check_version_and_store(Some(&at), value)?;
     let nar_hash = match value.get("narHash") {
         Some(Json::Str(s)) => NarHash::parse(s),
@@ -227,6 +228,12 @@ fn record(name: StoreBasename, value: &Json) -> Result<ObjectInfo, PathInfoError
     .ok_or_else(|| schema(Some(&at), "narHash is not a sha256 SRI string"))?;
     let Some(Json::UInt(nar_size)) = value.get("narSize") else {
         return Err(schema(Some(&at), "narSize is not an unsigned integer"));
+    };
+    let invalid_ca = || schema(Some(&at), "ca is not a Nix content address");
+    let content_address = match unique_field(Some(&at), fields, "ca")? {
+        None | Some(Json::Null) => None,
+        Some(Json::Str(text)) => Some(ContentAddress::parse(text).ok_or_else(invalid_ca)?),
+        Some(_) => return Err(invalid_ca()),
     };
     let Some(refs) = value.get("references").and_then(Json::items) else {
         return Err(schema(Some(&at), "references is not an array"));
@@ -248,6 +255,7 @@ fn record(name: StoreBasename, value: &Json) -> Result<ObjectInfo, PathInfoError
         name,
         nar_hash,
         nar_size: *nar_size,
+        content_address,
         references,
     })
 }
@@ -256,23 +264,34 @@ fn check_keys(
     at: Option<&str>,
     fields: &[(String, Json)],
     required: &[&str],
-    ignored: &[&str],
+    optional: &[&str],
 ) -> Result<(), PathInfoError> {
     for (key, _) in fields {
-        if !required.contains(&key.as_str()) && !ignored.contains(&key.as_str()) {
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
             let (prefix, rest) = key.split_at(key.floor_char_boundary(64));
             let suffix = if rest.is_empty() { "" } else { " (truncated)" };
             return Err(schema(at, &format!("unknown key {prefix:?}{suffix}")));
         }
     }
     for want in required {
-        match fields.iter().filter(|(k, _)| k == want).count() {
-            1 => {}
-            0 => return Err(schema(at, &format!("missing key {want:?}"))),
-            _ => return Err(schema(at, &format!("key {want:?} appears twice"))),
+        if unique_field(at, fields, want)?.is_none() {
+            return Err(schema(at, &format!("missing key {want:?}")));
         }
     }
     Ok(())
+}
+
+fn unique_field<'a>(
+    at: Option<&str>,
+    fields: &'a [(String, Json)],
+    want: &str,
+) -> Result<Option<&'a Json>, PathInfoError> {
+    let mut values = fields.iter().filter(|(key, _)| key == want);
+    let found = values.next().map(|(_, value)| value);
+    if values.next().is_some() {
+        return Err(schema(at, &format!("key {want:?} appears twice")));
+    }
+    Ok(found)
 }
 
 fn check_version_and_store(at: Option<&str>, value: &Json) -> Result<(), PathInfoError> {

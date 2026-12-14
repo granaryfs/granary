@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
+use super::hash::ContentAddress;
 use super::narinfo::TrustedPublicKey;
 use super::path_info::{Entry, NarHash, ObjectInfo};
 use super::plan::{ClosurePlan, plan};
@@ -60,11 +61,16 @@ pub(super) fn narinfo() -> String {
 }
 
 pub(super) fn closure() -> ClosurePlan {
+    closure_with_ca(None)
+}
+
+pub(super) fn closure_with_ca(ca: Option<&str>) -> ClosurePlan {
     let name = StoreBasename::parse(NAME).unwrap();
     let entry = Entry::Valid(ObjectInfo {
         name: name.clone(),
         nar_hash: NarHash::parse("sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=").unwrap(),
         nar_size: 3,
+        content_address: ca.map(|text| ContentAddress::parse(text).expect("valid fixture CA")),
         references: vec![name.clone()],
     });
     plan(&[name], vec![entry]).unwrap()
