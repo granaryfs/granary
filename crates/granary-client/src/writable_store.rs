@@ -21,6 +21,7 @@ use granary_core::overlay_ownership::{self as codec, Carrier, Operation, Pending
 use granary_core::rng::Rng;
 use granary_core::root::RootDoc;
 use granary_core::secure_random::SecureRandom;
+use granary_core::sheaf::Timestamp;
 use granary_core::support::{BundleOverlay, BundleRefusal};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -222,6 +223,17 @@ pub(crate) fn readback_transport_error(error: IntentTransportError) -> Coordinat
     }
 }
 
+pub(crate) fn check_readback_scope(
+    reply: &IntentReply,
+    scope: &granary_core::retained_submission::Scope,
+    volume: &granary_core::root::VolumeName,
+) -> Result<(), CoordinationError> {
+    if !reply.matches_scope(scope, volume) {
+        return Err(CoordinationError::Refused("WritableIntentDiscoveryInvalid"));
+    }
+    Ok(())
+}
+
 pub(crate) fn judge_readback<'a>(
     reply: &'a IntentReply,
     volume: &granary_core::root::VolumeName,
@@ -346,16 +358,18 @@ fn retry_eligible(
     time.checked_add(delay.max(retry_after_ms))
 }
 
-pub(crate) fn now(clock: &impl Clock) -> Result<u64, CoordinationError> {
-    let t = clock.now();
-    if !t.is_valid() {
-        return Err(refused("IntentClockInvalid"));
+pub(crate) fn clock_millis(time: Timestamp) -> Option<u64> {
+    if !time.is_valid() {
+        return None;
     }
-    u64::try_from(t.secs)
+    u64::try_from(time.secs)
         .ok()
-        .and_then(|s| s.checked_mul(1000))
-        .and_then(|s| s.checked_add(u64::from(t.nanos / 1_000_000)))
-        .ok_or_else(|| refused("IntentClockInvalid"))
+        .and_then(|secs| secs.checked_mul(1000))
+        .and_then(|millis| millis.checked_add(u64::from(time.nanos / 1_000_000)))
+}
+
+pub(crate) fn now(clock: &impl Clock) -> Result<u64, CoordinationError> {
+    clock_millis(clock.now()).ok_or_else(|| refused("IntentClockInvalid"))
 }
 
 /// Persisted network outcome. Capture acknowledgement additionally requires a

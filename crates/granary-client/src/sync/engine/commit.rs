@@ -1248,9 +1248,11 @@ where
                 .await
                 .map_err(|_| refused("SyncDeadline"))?
                 .map_err(crate::writable_store::readback_transport_error)?;
-            if !response.matches_scope(replay.request().scope(), replay.request().volume()) {
-                return Err(refused("WritableIntentDiscoveryInvalid"));
-            }
+            crate::writable_store::check_readback_scope(
+                &response,
+                replay.request().scope(),
+                replay.request().volume(),
+            )?;
             let observed = crate::writable_store::judge_readback(
                 &response,
                 replay.request().volume(),

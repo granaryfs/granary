@@ -344,6 +344,15 @@ struct Remote {
     post_listing_probe: PostListingProbe,
 }
 
+impl Remote {
+    fn readback_override(&self) -> Option<Result<IntentReply, IntentTransportError>> {
+        if let Some(error) = *self.readback_failure.lock().unwrap() {
+            return Some(Err(error));
+        }
+        self.readback_response.lock().unwrap().take().map(Ok)
+    }
+}
+
 #[derive(Default)]
 struct PostListingProbe {
     armed: AtomicBool,
@@ -439,11 +448,8 @@ impl SyncRemote for Remote {
         _volume: &granary_core::root::VolumeName,
         _trusted: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
-        if let Some(error) = *self.readback_failure.lock().unwrap() {
-            return Err(error);
-        }
-        if let Some(response) = self.readback_response.lock().unwrap().take() {
-            return Ok(response);
+        if let Some(answer) = self.readback_override() {
+            return answer;
         }
         Ok(self.authority.lock().unwrap().readback())
     }

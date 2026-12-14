@@ -1903,6 +1903,33 @@ async fn expired_landed_replay_readback_settles_only_exact_rows() {
     );
 }
 
+#[track_caller]
+fn assert_lost_landed_replay_reply(
+    local: &mut WritableStore<SimIo>,
+    replay: &crate::writable_store::LandedReplay,
+    message: &str,
+) {
+    let expires = replay.expires();
+    let completion = local
+        .complete_landed_replay(
+            replay.request(),
+            Err(IntentTransportError::Transport),
+            &Tick(2_000_001),
+            &mut SeededRng::new(1),
+            expires,
+            None,
+        )
+        .map_err(|error| error.to_string());
+    assert_eq!(completion, Ok(IntentCompletion::Unknown), "{message}");
+    let eligible = local
+        .snapshot()
+        .pending
+        .iter()
+        .find(|pending| pending.body == replay.request().bytes())
+        .map(|pending| pending.eligible);
+    assert_eq!(eligible, Some(expires), "{message}: {eligible:?}");
+}
+
 #[tokio::test]
 async fn landed_replay_retry_reaching_expiry_settles_by_readback() {
     let fixture = landed_refresh_cut().await;
@@ -1918,22 +1945,8 @@ async fn landed_replay_retry_reaching_expiry_settles_by_readback() {
     local
         .dispatch_landed_replay(replay.request(), &Tick(2_000_000))
         .unwrap();
-    let completion = local
-        .complete_landed_replay(
-            replay.request(),
-            Err(IntentTransportError::Transport),
-            &Tick(2_000_001),
-            &mut SeededRng::new(1),
-            replay.expires(),
-            None,
-        )
-        .map_err(|error| error.to_string());
-    let eligible = local
-        .snapshot()
-        .pending
-        .iter()
-        .find(|pending| pending.body == replay.request().bytes())
-        .map(|pending| pending.eligible);
+    let message = "a retry crossing expiry must preserve R for authenticated readback settlement";
+    assert_lost_landed_replay_reply(&mut local, &replay, message);
     drop(local);
     io.crash();
     let mut later = start(&scratch, &io, 121);
@@ -1953,25 +1966,9 @@ async fn landed_replay_retry_reaching_expiry_settles_by_readback() {
         })
         .map_err(|error| error.to_string());
     assert_eq!(
-        (
-            (
-                completion,
-                eligible,
-                settled,
-                later.landed_replay().unwrap().is_none()
-            ),
-            1
-        ),
-        (
-            (
-                Ok(IntentCompletion::Unknown),
-                Some(replay.expires()),
-                Ok(2),
-                true
-            ),
-            1
-        ),
-        "a retry crossing expiry must preserve R for authenticated readback settlement"
+        (settled, later.landed_replay().unwrap().is_none()),
+        (Ok(2), true),
+        "{message}"
     );
 }
 

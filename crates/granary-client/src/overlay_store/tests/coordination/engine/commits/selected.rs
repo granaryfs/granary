@@ -9,7 +9,7 @@ use crate::PublicationJournal as _;
 pub(super) use crate::test_events::Events;
 use granary_core::manifest::{DirEntry, EntryKind, GrainRef, Name};
 
-fn signer() -> SigningKey {
+pub(super) fn signer() -> SigningKey {
     SigningKey::from_seed(&[39; 32]).unwrap()
 }
 
