@@ -6,16 +6,21 @@ use crate::nix_release::path_info::{Entry, NarHash};
 use crate::nix_release::plan::plan;
 use crate::nix_release::store_path::StoreBasename;
 use crate::nix_release::tests::{
-    KEY, NAME, NAR_HASH, NAR_PATH, NARINFO, Scratch, closure, narinfo, populate_cache,
-    signed_narinfo, trusted_public_key,
+    KEY, NAME, NAR_HASH, NAR_PATH, NARINFO, Scratch, closure, closure_with_ca, narinfo,
+    populate_cache, signed_narinfo, trusted_public_key,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 const OTHER_HASH: &str = "1pmlbxx2p9904n5fdpr24iy97xss25fzm58m3nf6wqwq0jc472jc";
+const CA: &str = "fixed:r:sha256:0000000000000000000000000000000000000000000000000000";
 
 fn cache() -> (Scratch, ClosurePlan) {
+    cache_with_planned_ca(None)
+}
+
+fn cache_with_planned_ca(ca: Option<&str>) -> (Scratch, ClosurePlan) {
     let dir = Scratch::new();
-    let plan = closure();
+    let plan = closure_with_ca(ca);
     populate_cache(&dir.0);
     fs::write(dir.0.join(DESCRIPTOR_FILE), plan.descriptor_bytes()).unwrap();
     (dir, plan)
@@ -23,6 +28,45 @@ fn cache() -> (Scratch, ClosurePlan) {
 
 fn run_check(dir: &Path, plan: &ClosurePlan) -> Result<ReleaseReport, ReleaseError> {
     check_release(dir, plan, &[trusted_public_key()])
+}
+
+fn write_narinfo_with_ca(dir: &Path, ca: &str) {
+    fs::write(dir.join(NARINFO), format!("{}CA: {ca}\n", narinfo())).unwrap();
+}
+
+#[track_caller]
+fn assert_ca_refusal(dir: &Path, plan: &ClosurePlan) {
+    let err = run_check(dir, plan).expect_err("CA disagreement must refuse the release");
+    assert_eq!(
+        err.problems,
+        [ReleaseProblem {
+            path: PathBuf::from(NARINFO),
+            reason: "CA differs from plan".into(),
+        }]
+    );
+}
+
+#[test]
+fn accepts_equal_ca_and_refuses_different_ca() {
+    let (dir, plan) = cache_with_planned_ca(Some(CA));
+    write_narinfo_with_ca(&dir.0, CA);
+    run_check(&dir.0, &plan).expect("narinfo CA matches the plan");
+
+    write_narinfo_with_ca(&dir.0, &format!("fixed:r:sha256:{OTHER_HASH}"));
+    assert_ca_refusal(&dir.0, &plan);
+}
+
+#[test]
+fn refuses_missing_ca() {
+    let (dir, plan) = cache_with_planned_ca(Some(CA));
+    assert_ca_refusal(&dir.0, &plan);
+}
+
+#[test]
+fn refuses_extra_ca() {
+    let (dir, plan) = cache();
+    write_narinfo_with_ca(&dir.0, CA);
+    assert_ca_refusal(&dir.0, &plan);
 }
 
 #[test]
@@ -145,6 +189,7 @@ fn refuses_two_nars_swapped_with_matching_file_hashes_and_sizes() {
                 nar_hash: NarHash::parse("sha256-TIpDmASYY26cHRWV+l0RWveTfCQi3+aKJSClK3pftN4=")
                     .unwrap(),
                 nar_size: 4,
+                content_address: None,
                 references: vec![],
             }),
         ],

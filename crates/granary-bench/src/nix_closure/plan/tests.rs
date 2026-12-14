@@ -1,32 +1,27 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::super::fixtures::{LIBIDN2, n};
-use super::super::path_info::{self, NarHash};
+use super::super::fixtures::{CA, LIBIDN2, info, n};
+use super::super::path_info;
 use super::*;
 
 const HELLO_V2: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
 const HELLO: &str = "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3";
+const LIBGCC: &str = "5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc";
 
 /// A synthetic basename: `i` in the hash part, `name` after it.
 fn syn(i: usize, name: &str) -> StoreBasename {
     n(&format!("{i:032}-{name}"))
 }
 
-fn info(name: &StoreBasename, hash_byte: char, size: u64, refs: &[&StoreBasename]) -> Entry {
-    let mut references: Vec<StoreBasename> = refs.iter().map(|r| (*r).clone()).collect();
-    references.sort();
-    Entry::Valid(ObjectInfo {
-        name: name.clone(),
-        nar_hash: NarHash::parse(&format!("sha256-{}A=", hash_byte.to_string().repeat(42)))
-            .expect("hash"),
-        nar_size: size,
-        references,
-    })
-}
-
 fn observed() -> Vec<Entry> {
     path_info::parse(HELLO_V2.as_bytes()).expect("observed fixture")
+}
+
+fn observed_with_ca(ca: &str) -> Vec<Entry> {
+    let field = format!(r#""{LIBGCC}":{{"ca":"#);
+    let text = HELLO_V2.replacen(&format!("{field}null"), &format!(r#"{field}"{ca}""#), 1);
+    path_info::parse(text.as_bytes()).expect("parse with ca")
 }
 
 #[track_caller]
@@ -42,7 +37,7 @@ fn observed_hello_closure_plans() {
     assert_eq!(
         names,
         [
-            "5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc",
+            LIBGCC,
             "754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57",
             LIBIDN2,
             HELLO,
@@ -198,6 +193,14 @@ fn roots_keep_request_order_and_repeat_once() {
     assert_eq!(p.roots(), [n(LIBIDN2), n(HELLO)]);
 }
 
+/// The descriptor object with this basename.
+fn object<'a>(objects: &'a [Json], name: &str) -> &'a Json {
+    objects
+        .iter()
+        .find(|o| o.get("name") == Some(&Json::s(name)))
+        .unwrap_or_else(|| panic!("descriptor object {name}"))
+}
+
 #[test]
 fn descriptor_names_client_schema_roots_and_objects() {
     let p = plan(&[n(HELLO)], observed()).expect("plan");
@@ -209,12 +212,52 @@ fn descriptor_names_client_schema_roots_and_objects() {
     assert_eq!(d.get("roots"), Some(&Json::Arr(vec![Json::s(HELLO)])));
     let objects = d.get("objects").and_then(Json::items).expect("objects");
     assert_eq!(objects.len(), 5);
-    let hello = objects
-        .iter()
-        .find(|o| o.get("name") == Some(&Json::s(HELLO)))
-        .expect("hello");
+    let hello = object(objects, HELLO);
     assert_eq!(hello.get("narSize"), Some(&Json::UInt(279_592)));
     // The descriptor round-trips through the workspace parser unchanged.
     let text = String::from_utf8(p.descriptor_bytes()).expect("utf-8");
     assert_eq!(Json::parse(&text).expect("parse"), d);
+}
+
+#[test]
+fn descriptor_omits_absent_content_addresses() {
+    let p = plan(&[n(HELLO)], observed()).expect("plan");
+    let omitted = HELLO_V2.replace(r#""ca":null,"#, "");
+    let entries = path_info::parse(omitted.as_bytes()).expect("parse without ca");
+    let q = plan(&[n(HELLO)], entries).expect("plan without ca");
+    assert_eq!(p.descriptor_bytes(), q.descriptor_bytes());
+    assert_eq!(
+        p.descriptor_id().to_string(),
+        "blake3:f1624063f4225cb1b15334edcfd723dca30e002865e16820d43872e01f178dba"
+    );
+}
+
+#[test]
+fn descriptor_binds_present_content_address() {
+    const OTHER_CA: &str = "fixed:r:sha256:0000000000000000000000000000000000000000000000000001";
+
+    let p = plan(&[n(HELLO)], observed_with_ca(CA)).expect("plan with ca");
+    let descriptor = p.descriptor();
+    let objects = descriptor
+        .get("objects")
+        .and_then(Json::items)
+        .expect("objects");
+    let libgcc = object(objects, LIBGCC);
+    assert_eq!(libgcc.get("ca"), Some(&Json::s(CA)));
+    assert_eq!(objects.iter().filter(|o| o.get("ca").is_some()).count(), 1);
+
+    let absent = plan(&[n(HELLO)], observed()).expect("plan without ca");
+    let changed = plan(&[n(HELLO)], observed_with_ca(OTHER_CA)).expect("plan with changed ca");
+    assert_ne!(p.descriptor_id(), absent.descriptor_id());
+    assert_ne!(p.descriptor_id(), changed.descriptor_id());
+}
+
+#[test]
+fn conflicting_content_addresses_are_refused() {
+    let mut entries = observed_with_ca(CA);
+    entries.extend(observed());
+    assert_eq!(
+        problems(&[n(HELLO)], entries),
+        [Problem::Conflict(n(LIBGCC))]
+    );
 }

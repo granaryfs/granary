@@ -17,6 +17,7 @@
 //!
 //! The submodules split along one-way seams:
 //! - [`store_path`]: what a store object basename may be.
+//! - [`hash`]: nix32 hashes and Nix content addresses.
 //! - [`path_info`]: parsing one `nix path-info` answer into entries.
 //! - [`plan`]: turning entries into a complete, deduplicated closure.
 //! - [`staging`]: proving a staged copy is representable in a Granary tree.
@@ -24,6 +25,7 @@
 
 use core::fmt;
 
+pub mod hash;
 pub mod path_info;
 pub mod plan;
 pub mod preflight;

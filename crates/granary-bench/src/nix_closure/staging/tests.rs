@@ -3,7 +3,7 @@
 
 use std::os::unix::fs::symlink;
 
-use super::super::path_info::{Entry, NarHash, ObjectInfo};
+use super::super::fixtures::info;
 use super::super::plan::plan;
 use super::*;
 
@@ -25,17 +25,7 @@ fn obj(i: usize, name: &str) -> StoreBasename {
 
 /// A synthetic plan of `names` with no references, every one a root.
 fn plan_of(names: &[&StoreBasename]) -> ClosurePlan {
-    let entries = names
-        .iter()
-        .map(|n| {
-            Entry::Valid(ObjectInfo {
-                name: (*n).clone(),
-                nar_hash: NarHash::parse(&format!("sha256-{}=", "A".repeat(43))).expect("hash"),
-                nar_size: 1,
-                references: Vec::new(),
-            })
-        })
-        .collect();
+    let entries = names.iter().map(|name| info(name, 'A', 1, &[])).collect();
     let roots: Vec<StoreBasename> = names.iter().map(|n| (*n).clone()).collect();
     plan(&roots, entries).expect("plan")
 }

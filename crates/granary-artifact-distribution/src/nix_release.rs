@@ -9,7 +9,7 @@
 //! - [`release`]: checking the generated cache and descriptor against the plan.
 //! - [`gran_publish`]: publishing the cache and verifying the served tree in one pinned mount.
 
-use granary_bench::nix_closure::{MAX_DIAGNOSTICS, path_info, plan, preflight, store_path};
+use granary_bench::nix_closure::{MAX_DIAGNOSTICS, hash, path_info, plan, preflight, store_path};
 
 pub mod gran_publish;
 pub mod narinfo;

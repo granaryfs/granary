@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use granary_core::hash::GrainId;
 
+use super::hash::ContentAddress;
 use super::path_info::{Entry, ObjectInfo, PATH_INFO_FORMAT};
 use super::store_path::{STORE_DIR, StoreBasename};
 use super::{MAX_DIAGNOSTICS, QUALIFIED_NIX_VERSION};
@@ -94,10 +95,15 @@ impl fmt::Display for PlanError {
 
 impl core::error::Error for PlanError {}
 
-fn record_order(entry: &Entry) -> Option<(&str, u64, &[StoreBasename])> {
+fn record_order(entry: &Entry) -> Option<(&str, u64, &[StoreBasename], Option<&ContentAddress>)> {
     match entry {
         Entry::Invalid(_) => None,
-        Entry::Valid(info) => Some((info.nar_hash.as_str(), info.nar_size, &info.references)),
+        Entry::Valid(info) => Some((
+            info.nar_hash.as_str(),
+            info.nar_size,
+            &info.references,
+            info.content_address.as_ref(),
+        )),
     }
 }
 
@@ -218,7 +224,7 @@ impl ClosurePlan {
 
     /// The closure descriptor as JSON: client, schema, store directory,
     /// ordered roots, and per object its staging name, NAR hash and size,
-    /// and references.
+    /// references and content address when present.
     #[must_use]
     pub fn descriptor(&self) -> Json {
         let names =
@@ -227,12 +233,16 @@ impl ClosurePlan {
             .objects
             .iter()
             .map(|o| {
-                Json::Obj(vec![
+                let mut fields = vec![
                     ("name".into(), Json::s(o.name.as_str())),
                     ("narHash".into(), Json::s(o.nar_hash.as_str())),
                     ("narSize".into(), Json::UInt(o.nar_size)),
                     ("references".into(), names(&o.references)),
-                ])
+                ];
+                if let Some(ca) = &o.content_address {
+                    fields.push(("ca".into(), Json::s(ca.as_str())));
+                }
+                Json::Obj(fields)
             })
             .collect();
         Json::Obj(vec![

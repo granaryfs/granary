@@ -152,6 +152,7 @@ fn report_has_receipt_fields_and_cleanup_details() {
             nar_hash: NarHash::parse("sha256-ERERERERERERERERERERERERERERERERERERERERERE=")
                 .unwrap(),
             nar_size: 42,
+            content_address: None,
             references: Vec::new(),
         })],
     )

@@ -322,6 +322,12 @@ impl Check<'_> {
                 info.references == object.references,
                 "References differ from plan",
             ),
+            // Nix writes CA for content-addressed paths and omits it for
+            // input-addressed paths. Its presence and value must agree.
+            (
+                info.content_address == object.content_address,
+                "CA differs from plan",
+            ),
             (
                 info.has_trusted_signature(trusted_public_keys),
                 "no valid trusted signature",
