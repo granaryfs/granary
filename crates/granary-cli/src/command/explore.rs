@@ -26,7 +26,8 @@ use details::{Details, Panel};
 use tty::{Event, Frame, Key, Size};
 
 const QUERY_LIMIT: usize = 256;
-// The longest path the verify views accept or display, in bytes.
+// Byte limit for editor input and for each sampled finding before escaping.
+// Displaying an existing root does not apply this limit.
 const PATH_LIMIT: usize = 4096;
 // The refusal for a run without an interactive terminal.
 const UNAVAILABLE: &str = "gran explore: needs an interactive terminal on stdin and stdout; use --list to list commands or --help for usage";
@@ -189,7 +190,7 @@ pub(super) fn invoke(color: Color, start: Start) -> ExitCode {
     // The root is anchored here, before the console opens, so a path that
     // names no directory is a usage error, reported with the pointer to
     // --help that explore's argument parsing errors carry, and the view
-    // checks only the directory anchored now.
+    // keeps this anchor until the user accepts a different path.
     let verify_root = match &start {
         Opened::Verify(path) => match verify::anchor(path) {
             Ok(root) => Some(root),

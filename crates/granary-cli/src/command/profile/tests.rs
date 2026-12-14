@@ -189,6 +189,10 @@ fn profile_import_quarantine_quotes_only_representable_paths() {
             "gran profile import: profile alias is invalid (bad record); check the selected profile directory or set GRANARY_PROFILE_DIR to an absolute private directory, then run 'gran profile import --help'.",
         ),
         (
+            PathBuf::from("relative/alias.card"),
+            "gran profile import: profile alias is invalid (bad record); check the selected profile directory or set GRANARY_PROFILE_DIR to an absolute private directory, then run 'gran profile import --help'.",
+        ),
+        (
             PathBuf::from(OsString::from_vec(b"/private/\xff/alias.card".to_vec())),
             "gran profile import: profile alias is invalid (bad record); check the selected profile directory or set GRANARY_PROFILE_DIR to an absolute private directory, then run 'gran profile import --help'.",
         ),

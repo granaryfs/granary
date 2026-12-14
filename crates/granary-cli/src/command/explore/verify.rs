@@ -248,10 +248,10 @@ impl VerifyView {
         size: Size,
         start: impl FnOnce(Target) -> io::Result<Receiver<Completion>>,
     ) -> KeyOutcome {
-        if fits(size)
-            && self.editor.is_none()
-            && let State::Finished(result) = &self.state
-        {
+        if !fits(size) || self.editor.is_some() {
+            return self.handle_key(key, start);
+        }
+        if let State::Finished(result) = &self.state {
             let panel = self.details.panel(size);
             match key {
                 Key::Character('I' | 'i') if panel != Panel::Full => {
@@ -262,18 +262,7 @@ impl VerifyView {
                     self.details.back();
                     return KeyOutcome::Redraw;
                 }
-                Key::Up | Key::Down if panel == Panel::Hidden => {
-                    let lines = wrap_help(&result.summary(&self.root), size.cols - 1).len();
-                    let last = lines.saturating_sub(summary_height(size, lines));
-                    let first = self.first.min(last);
-                    self.first = if *key == Key::Up {
-                        first.saturating_sub(1)
-                    } else {
-                        (first + 1).min(last)
-                    };
-                    return KeyOutcome::Redraw;
-                }
-                Key::Up | Key::Down => {
+                Key::Up | Key::Down if panel != Panel::Hidden => {
                     self.details.scroll(
                         key,
                         self.details.viewport(size, 2),
@@ -285,6 +274,18 @@ impl VerifyView {
                 _ => {}
             }
         }
+        if matches!(key, Key::Up | Key::Down) {
+            let summary = match &self.state {
+                State::Ready | State::Running(_) => display_root(&self.root),
+                State::Finished(result) => result.summary(&self.root),
+            };
+            let lines = wrap_help(&summary, size.cols - 1).len();
+            let last = lines.saturating_sub(summary_height(size, lines));
+            if let Some(next) = details::scroll_step(key, self.first.min(last), last) {
+                self.first = next;
+            }
+            return KeyOutcome::Redraw;
+        }
         self.handle_key(key, start)
     }
 
@@ -294,11 +295,10 @@ impl VerifyView {
         start: impl FnOnce(Target) -> io::Result<Receiver<Completion>>,
     ) -> KeyOutcome {
         if let Some(editor) = &mut self.editor {
-            match key {
-                Key::Escape => self.editor = None,
-                Key::Enter if editor.text.is_empty() => editor.error = Some("Enter a path"),
-                Key::Enter => {
-                    let path = PathBuf::from(&editor.text);
+            match editor.handle_key(key) {
+                Edit::Editing => {}
+                Edit::Cancelled => self.editor = None,
+                Edit::Accepted(path) => {
                     if path != self.root {
                         self.anchored = None;
                     }
@@ -308,7 +308,6 @@ impl VerifyView {
                     self.first = 0;
                     self.details.reset_scroll();
                 }
-                _ => editor.handle_key(key),
             }
             return KeyOutcome::Redraw;
         }
@@ -338,14 +337,6 @@ impl VerifyView {
                 };
                 self.first = 0;
                 self.details.reset_scroll();
-                KeyOutcome::Redraw
-            }
-            Key::Up => {
-                self.first = self.first.saturating_sub(1);
-                KeyOutcome::Redraw
-            }
-            Key::Down => {
-                self.first = self.first.saturating_add(1);
                 KeyOutcome::Redraw
             }
             _ => KeyOutcome::Keep,
@@ -410,7 +401,7 @@ impl VerifyView {
         }
     }
 
-    fn frame(&mut self, size: Size, appearance: Appearance) -> Frame {
+    fn frame(&self, size: Size, appearance: Appearance) -> Frame {
         let mut frame = Frame::default();
         let width = size.cols.saturating_sub(1);
         let color = matches!(appearance, Appearance::Color(_));
@@ -462,13 +453,12 @@ impl VerifyView {
         }
         let body = display_root(&self.root);
         let rows = wrap_help(&body, width);
-        let mut height = size.rows - 3;
+        let height = summary_height(size, rows.len());
         if rows.len() > height {
-            height -= 1;
             line(&mut frame, size.rows - 1, width, "Up/Down scroll", false);
         }
-        self.first = self.first.min(rows.len().saturating_sub(height));
-        for (index, (_, text)) in rows.iter().skip(self.first).take(height).enumerate() {
+        let first = self.first.min(rows.len().saturating_sub(height));
+        for (index, (_, text)) in rows.iter().skip(first).take(height).enumerate() {
             line(&mut frame, index + 3, width, text, false);
         }
         line(&mut frame, size.rows, width, keys, false);
@@ -557,10 +547,16 @@ impl VerifyView {
     }
 }
 
+pub(super) enum Edit {
+    Editing,
+    Cancelled,
+    Accepted(PathBuf),
+}
+
 pub(super) struct PathEditor {
-    pub(super) text: String,
+    text: String,
     cursor: usize,
-    pub(super) error: Option<&'static str>,
+    error: Option<&'static str>,
 }
 
 impl PathEditor {
@@ -578,9 +574,12 @@ impl PathEditor {
         }
     }
 
-    pub(super) fn handle_key(&mut self, key: &Key) {
+    pub(super) fn handle_key(&mut self, key: &Key) -> Edit {
         self.error = None;
         match key {
+            Key::Escape => return Edit::Cancelled,
+            Key::Enter if self.text.is_empty() => self.error = Some("Enter a path"),
+            Key::Enter => return Edit::Accepted(PathBuf::from(std::mem::take(&mut self.text))),
             Key::Character(ch) => self.insert(ch.encode_utf8(&mut [0; 4])),
             Key::Paste {
                 path: Some(path), ..
@@ -605,6 +604,7 @@ impl PathEditor {
             }
             _ => {}
         }
+        Edit::Editing
     }
 
     fn before_cursor(&self) -> usize {
@@ -698,6 +698,11 @@ impl Completion {
 
     fn summary(&self, root: &std::path::Path) -> String {
         let mut body = display_root(root);
+        self.append_summary(&mut body);
+        body
+    }
+
+    fn append_summary(&self, body: &mut String) {
         if self.status == 2 {
             if !self.diagnostic.is_empty() {
                 let _ = write!(body, "\n{}", self.diagnostic);
@@ -705,7 +710,6 @@ impl Completion {
         } else {
             let _ = write!(body, "\nFindings: {}", self.finding_count);
         }
-        body
     }
 
     fn details(&self, root: &std::path::Path) -> String {
@@ -728,13 +732,10 @@ impl Completion {
     }
 
     fn append_details(&self, body: &mut String) {
+        self.append_summary(body);
         if self.status == 2 {
-            if !self.diagnostic.is_empty() {
-                let _ = write!(body, "\n{}", self.diagnostic);
-            }
             return;
         }
-        let _ = write!(body, "\nFindings: {}", self.finding_count);
         for finding in &self.sample {
             let _ = write!(body, "\n{finding}");
         }
@@ -748,10 +749,7 @@ impl Completion {
 }
 
 fn display_root(root: &std::path::Path) -> String {
-    format!(
-        "Root: {}",
-        escape_bytes(root.as_os_str().as_encoded_bytes().iter().copied())
-    )
+    format!("Root: {}", escaped_path(root))
 }
 
 fn start_worker(target: Target) -> io::Result<Receiver<Completion>> {
@@ -806,8 +804,8 @@ fn check(root: &VerifyRoot) -> Completion {
 }
 
 /// The finding lines `gran verify` would print on stdout: each is counted,
-/// and the first [`SAMPLE_LIMIT`] are kept, escaped and cut to
-/// [`super::PATH_LIMIT`] bytes.
+/// and the first [`SAMPLE_LIMIT`] are sampled. Keep at most
+/// [`super::PATH_LIMIT`] raw bytes per sample before escaping them.
 #[derive(Default)]
 struct Findings {
     count: usize,

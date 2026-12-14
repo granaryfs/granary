@@ -41,27 +41,7 @@ def exercise(args, home, long_target):
         )
         os._exit(result.returncode if termios.tcgetattr(0) == original else 111)
 
-    data = b""
-    seen = 0
-
-    def expect(*needles):
-        nonlocal data, seen
-        deadline = time.monotonic() + 8
-        while True:
-            frame, _, end = snapshot(data)
-            if end > seen and all(needle in frame for needle in needles):
-                seen = end
-                return frame
-            if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
-                raise AssertionError((needles, data[-1500:]))
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError as error:
-                if error.errno != errno.EIO:
-                    raise
-                raise AssertionError((needles, data[-1500:])) from error
-            assert chunk, (needles, data[-1500:])
-            data += chunk
+    expect = Screen(fd).expect
 
     def send(keys):
         os.write(fd, keys)

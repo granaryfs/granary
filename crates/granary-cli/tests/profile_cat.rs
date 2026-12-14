@@ -18,11 +18,10 @@ use granary_core::{
     identity::WriterIdentity,
     overlay_discard::hex,
     root::{Timestamp, VolumeName, decode_root},
-    rootstore::RootStore as _,
+    rootstore::{RootStore as _, format_hint_body, parse_hint_body},
 };
 use granary_net::{
-    b64::encode_pin,
-    config::{ENV_ROOT_KEYS, ENV_TLS_PINS},
+    config::{ENV_ROOT_KEYS, ENV_TLS_PINS, render_tls_pin},
     connection_card::{ConnectionCard, ProfileName, encode},
     pin::SpkiPin,
 };
@@ -30,15 +29,17 @@ use granary_store::{backend::GranaryStore, crypto::SigningKey};
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::Bytes,
     header::{CONTENT_RANGE, RANGE},
 };
 use object_store::memory::InMemory;
 
+#[expect(
+    dead_code,
+    reason = "profile cat configures its own commands instead of using run and stdout"
+)]
 mod support;
-use support::{
-    Home, LoopbackTls, assert_refusal, card_fixture, hex_bytes, loopback_runtime, serving_key,
-};
+use support::{Home, LoopbackTls, assert_refusal, card_fixture, loopback_runtime, serving_key};
 
 const SAMPLE: &[u8] = b"Hello from Granary\n";
 const SAMPLE_VOLUME: &str = "example";
@@ -74,9 +75,15 @@ fn plant(path: &Path, card: &str) {
 
 type Publication = GranaryStore<InMemory>;
 
-async fn serve_read(
+fn bad_target() -> Result<Response<Full<Bytes>>, hyper::http::Error> {
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .body(Full::new(Bytes::new()))
+}
+
+async fn serve_read<B>(
     store: &Publication,
-    request: Request<Incoming>,
+    request: Request<B>,
 ) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
     assert_eq!(request.method(), Method::GET);
     let path: Vec<_> = request.uri().path().split('/').skip(1).collect();
@@ -93,15 +100,14 @@ async fn serve_read(
                 .await
                 .unwrap_or_else(|error| panic!("read fixture max-seq: {error}"))
                 .unwrap_or(0);
-            (Response::builder(), Bytes::from(format!("{seq:020}")))
+            (Response::builder(), Bytes::from(format_hint_body(seq)))
         }
         ["volume", volume, "root", seq] => {
+            let Ok(seq) = parse_hint_body(seq) else {
+                return bad_target();
+            };
             if let Some(root) = store
-                .get_root(
-                    volume,
-                    seq.parse()
-                        .unwrap_or_else(|error| panic!("invalid requested seq: {error}")),
-                )
+                .get_root(volume, seq)
                 .await
                 .unwrap_or_else(|error| panic!("read fixture root: {error}"))
             {
@@ -129,9 +135,9 @@ async fn serve_read(
             ),
         ),
         ["bin", digest] => {
-            let digest = hex_bytes(digest)
-                .try_into()
-                .unwrap_or_else(|_| panic!("expected 32-byte bin digest"));
+            let Ok(id) = format!("blake3:{digest}").parse::<GrainId>() else {
+                return bad_target();
+            };
             let range = request
                 .headers()
                 .get(RANGE)
@@ -158,7 +164,7 @@ async fn serve_read(
                     .header(CONTENT_RANGE, format!("bytes {start}-{end}/*")),
                 Bytes::from(
                     store
-                        .get_bin_range(&digest, start, len)
+                        .get_bin_range(id.digest(), start, len)
                         .await
                         .unwrap_or_else(|error| panic!("read fixture bin: {error}")),
                 ),
@@ -167,6 +173,28 @@ async fn serve_read(
         _ => panic!("unexpected read request {path:?}"),
     };
     builder.body(Full::new(bytes))
+}
+
+#[test]
+fn fixture_refuses_unpadded_root_sequence() {
+    assert_bad_target("/volume/example/root/1");
+}
+
+#[test]
+fn fixture_refuses_uppercase_bin_digest() {
+    assert_bad_target(&format!("/bin/{}", "AB".repeat(32)));
+}
+
+fn assert_bad_target(path: &str) {
+    let request = Request::get(path)
+        .header(RANGE, "bytes=0-0")
+        .body(())
+        .unwrap_or_else(|error| panic!("build fixture request: {error}"));
+    let store = Publication::new(InMemory::new());
+    let response = loopback_runtime()
+        .block_on(serve_read(&store, request))
+        .unwrap_or_else(|error| panic!("serve fixture request: {error}"));
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 fn publisher(seed_byte: u8) -> SigningKey {
@@ -266,7 +294,7 @@ impl Fixture {
         let key = format!("ed25519:{}", hex(&self.publisher_key));
         command
             .env("GRANARY_ENDPOINT", &self.server.endpoint)
-            .env(ENV_TLS_PINS, format!("sha256/{}", encode_pin(serving_pin)))
+            .env(ENV_TLS_PINS, render_tls_pin(serving_pin))
             .env(ENV_ROOT_KEYS, &key)
             .env("GRANARY_ROOT_KEY", key);
     }
@@ -284,7 +312,7 @@ impl Fixture {
             "--endpoint",
             &self.server.endpoint,
             "--pin",
-            &format!("sha256/{}", encode_pin(&self.server.pin)),
+            &render_tls_pin(&self.server.pin),
         ]);
         if keyed {
             command.args([
@@ -567,13 +595,10 @@ fn assert_preconnect_refusals(card: &ConnectionCard, ambient: impl Fn(&mut Comma
         ("--endpoint", card.endpoint.clone()),
         (
             "--pin",
-            format!(
-                "sha256/{}",
-                encode_pin(
-                    card.pins
-                        .first()
-                        .unwrap_or_else(|| panic!("fixture card has no pin"))
-                )
+            render_tls_pin(
+                card.pins
+                    .first()
+                    .unwrap_or_else(|| panic!("fixture card has no pin")),
             ),
         ),
         (
@@ -805,7 +830,7 @@ fn profile_cat_store_paths() {
                 "--endpoint",
                 &fixture.server.endpoint,
                 "--pin",
-                &format!("sha256/{}", encode_pin(&fixture.server.pin)),
+                &render_tls_pin(&fixture.server.pin),
                 "--root-key",
                 &format!("ed25519:{}", hex(&fixture.publisher_key)),
             ])
@@ -957,18 +982,11 @@ fn assert_bad_locations(command: impl Fn() -> Command) {
     }
 }
 
-// Add an opaque v1 field to the production encoder's output and rebuild both
-// checksums. The encoder itself only emits the six required fields.
-fn with_card_field(card: &str, tag: u8) -> String {
-    const ALPHABET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-    const GENERATORS: [u32; 5] = [
-        0x3b6a_57b2,
-        0x2650_8e6d,
-        0x1ea1_19fa,
-        0x3d42_33dd,
-        0x2a14_62b3,
-    ];
+const ALPHABET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
+// The encoder only emits the six required fields. Keep the fixture's dynamic
+// endpoint and pin while adding an extension and rebuilding both checksums.
+fn with_card_field(card: &str, tag: u8) -> String {
     let (hrp, data) = card
         .rsplit_once('1')
         .unwrap_or_else(|| panic!("missing Bech32m separator"));
@@ -993,58 +1011,57 @@ fn with_card_field(card: &str, tag: u8) -> String {
         .first_mut()
         .unwrap_or_else(|| panic!("missing TLV count")) += 1;
     body.extend_from_slice(&[tag, 0, 1, 0x42]);
-    let digest = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+    let mut domain = b"granary.connection-card\0".to_vec();
+    domain.extend_from_slice(hrp.as_bytes());
+    domain.push(0);
+    domain.extend_from_slice(&body);
+    let sha256 = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()
-        .unwrap_or_else(|| panic!("expected TLS 1.3 SHA-256 suite"))
+        .unwrap_or_else(|| panic!("expected a TLS 1.3 suite"))
         .common
-        .hash_provider
-        .hash(&[b"granary.connection-card\0", hrp.as_bytes(), b"\0", &body].concat());
-    body.extend_from_slice(digest.as_ref());
+        .hash_provider;
+    body.extend_from_slice(sha256.hash(&domain).as_ref());
+    bech32m(hrp, &body)
+}
 
-    let bits: Vec<_> = body
+fn bech32m(hrp: &str, payload: &[u8]) -> String {
+    let bits: Vec<_> = payload
         .iter()
         .flat_map(|byte| (0..8).rev().map(move |shift| (byte >> shift) & 1))
         .collect();
-    let mut symbols: Vec<_> = bits
+    let symbols = bits
         .chunks(5)
-        .map(|bits| {
-            let symbol = bits.iter().fold(0u8, |value, bit| (value << 1) | bit);
-            symbol << (5 - bits.len())
-        })
-        .collect();
-    let residue = hrp
+        .map(|group| group.iter().fold(0u8, |sum, bit| (sum << 1) | bit) << (5 - group.len()));
+    let expanded = hrp
         .bytes()
         .map(|byte| byte >> 5)
         .chain([0])
-        .chain(hrp.bytes().map(|byte| byte & 31))
-        .chain(symbols.iter().copied())
-        .chain([0; 6])
-        .fold(1u32, |state, symbol| {
-            GENERATORS.into_iter().enumerate().fold(
-                ((state & 0x01ff_ffff) << 5) ^ u32::from(symbol),
-                |next, (index, generator)| {
-                    if state & (1 << (25 + index)) == 0 {
-                        next
-                    } else {
-                        next ^ generator
-                    }
-                },
-            )
-        })
-        ^ 0x2bc8_30a3;
-    symbols.extend((0..6).rev().map(|shift| {
-        u8::try_from((residue >> (5 * shift)) & 31)
-            .unwrap_or_else(|_| panic!("invalid check symbol"))
-    }));
-    let encoded: String = symbols
-        .into_iter()
-        .map(|symbol| {
-            char::from(
-                *ALPHABET
-                    .get(usize::from(symbol))
-                    .unwrap_or_else(|| panic!("invalid Bech32m symbol")),
-            )
-        })
-        .collect();
-    format!("{hrp}1{encoded}")
+        .chain(hrp.bytes().map(|byte| byte & 31));
+    let generators = [
+        0x3b6a_57b2,
+        0x2650_8e6d,
+        0x1ea1_19fa,
+        0x3d42_33dd,
+        0x2a14_62b3,
+    ];
+    let mut sum = 1u32;
+    for symbol in expanded.chain(symbols.clone()).chain([0; 6]) {
+        let high = sum >> 25;
+        sum = ((sum & 0x1ff_ffff) << 5) ^ u32::from(symbol);
+        for (bit, generator) in generators.iter().enumerate() {
+            if high & (1 << bit) != 0 {
+                sum ^= generator;
+            }
+        }
+    }
+    sum ^= 0x2bc8_30a3;
+    let check = (0..6).rev().map(|i| ((sum >> (5 * i)) & 31) as u8);
+    let mut text = format!("{hrp}1");
+    for symbol in symbols.chain(check) {
+        let ch = ALPHABET
+            .get(usize::from(symbol))
+            .unwrap_or_else(|| panic!("invalid Bech32m symbol"));
+        text.push(char::from(*ch));
+    }
+    text
 }

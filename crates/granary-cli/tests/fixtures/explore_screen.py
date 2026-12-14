@@ -3,7 +3,11 @@
 
 """Read positioned rows from the console's synchronized terminal updates."""
 
+import errno
+import os
 import re
+import select
+import time
 
 ENTER = b"\x1b[?1049h"
 BEGIN_FRAME = b"\x1b[?2026h"
@@ -12,6 +16,16 @@ UPDATE = re.compile(re.escape(BEGIN_FRAME) + rb"(.*?)" + re.escape(END_FRAME), r
 POSITION = re.compile(rb"\x1b\[(\d+);\d+H")
 ERASE_LINE_TAIL = b"\x1b[K"
 CLEAR = b"\x1b[2J"
+FINDINGS_ROW = re.compile(rb"\x1b\[\d+;1H(Findings: \d+)" + re.escape(ERASE_LINE_TAIL))
+
+
+def verify_contains(frame, needle):
+    if needle.startswith(b"Findings: "):
+        # The count follows the root, which can itself wrap across rows.
+        counts = FINDINGS_ROW.findall(frame)
+        return bool(counts) and counts[-1] == needle
+    # A diagnostic may wrap at any column depending on TMPDIR.
+    return needle in POSITION.sub(b"", frame).replace(ERASE_LINE_TAIL, b"")
 
 
 def snapshot(data):
@@ -41,3 +55,57 @@ def snapshot(data):
         return b"", b"", 0
     visible = b"".join(rows[row] for row in sorted(rows))
     return visible, latest[1], len(data) - len(screen) + latest.end()
+
+
+class Screen:
+    def __init__(self, fd):
+        self.fd = fd
+        self.screen = b""
+        self.seen = 0
+
+    def read_some(self, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
+            return False
+        try:
+            chunk = os.read(self.fd, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            return False
+        self.screen += chunk
+        return bool(chunk) and time.monotonic() < deadline
+
+    def wait(self, matches, expected):
+        deadline = time.monotonic() + 8
+        while True:
+            visible, update, end = snapshot(self.screen)
+            if update:
+                result = matches(visible, update, end)
+                if result is not None:
+                    return result
+            if not self.read_some(deadline):
+                raise AssertionError((expected, self.screen[-1500:]))
+
+    def expect(self, *needles, status=None, absent=(), entered=0, raw_update=False):
+        """Match a fresh frame and return its displayed rows or raw update.
+
+        Direct verify puts its status on row two. After a suspend, require
+        the requested number of alternate screen entries before matching.
+        """
+        def matches(frame, update, end):
+            if end <= self.seen or self.screen.count(ENTER) < entered:
+                return
+            if any(needle in frame for needle in absent):
+                return
+            if status is not None:
+                if b"\x1b[2;1H" + status + ERASE_LINE_TAIL not in frame:
+                    return
+                if not all(verify_contains(frame, needle) for needle in needles):
+                    return
+            elif not all(needle in frame for needle in needles):
+                return
+            self.seen = end
+            return update if raw_update else frame
+
+        return self.wait(matches, (status, needles, absent, entered))

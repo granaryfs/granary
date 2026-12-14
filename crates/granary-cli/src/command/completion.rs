@@ -7,9 +7,10 @@ use std::{
 };
 
 use super::{
-    COMMANDS, Command, REFUSES_LOGGING, cat_trust_flag, find_command, profile, write_information,
+    COMMANDS, Command, REFUSES_LOGGING, cat_trust_flag, find_command, profile,
+    split_attached_long_option, write_information,
 };
-use crate::{logging::split_attached_long_option, terminal};
+use crate::terminal;
 
 #[derive(Clone, Copy)]
 pub(super) enum Value {

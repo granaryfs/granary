@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2415
+// @file-disposition-lines: 2393
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the granary CLI. `gran thresh <file>` prints the grain
@@ -442,9 +442,6 @@ fn early_command(args: &[OsString]) -> Option<ExitCode> {
     // An information request (help, version, completion) is answered here,
     // before logging starts, so its explicit logging values are checked first,
     // as a normal run checks them: a refused value is never silently ignored.
-    // Anything else runs as on main: an ordinary verb checks them when logging
-    // starts (a set-ID run ignores them there), and the offline support bundle
-    // has never read them.
     if let Some(request) = command::request(&args) {
         if let Err(exit) = logging::check_values(&flags) {
             return Some(exit);
@@ -454,8 +451,8 @@ fn early_command(args: &[OsString]) -> Option<ExitCode> {
     let [command, operands @ ..] = args.as_slice() else {
         return None;
     };
-    // The console runs no command, so it is answered before logging starts
-    // and opens no log file, as an information request does.
+    // Keep the read-only console, including user-started verification,
+    // independent of log files while still checking explicit options.
     if command == "explore" {
         if let Err(exit) = logging::check_values(&flags) {
             return Some(exit);
@@ -821,22 +818,10 @@ impl NoPinsRemedy {
 /// literal-pinning test lives in this module's test suite.
 const DEFAULT_CACHE_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
-/// Compose a `CacheOrigin` from THIS invocation's CLI
-/// inputs — never a value read back off disk, never guessed. `endpoint`
-/// is the `--endpoint` value VERBATIM; `pins` goes through
-/// [`CacheOrigin::pin_set_digest`] (sorted, deduplicated — order and
-/// repetition do not move the digest); `root_key` is the reader/writer's
-/// 32 raw public-key bytes when one is in play.
-///
-/// **The keyed/keyless asymmetry lives here, in the CALLER, not in this
-/// function**: `cat` passes `None` when `--root-key` is absent
-/// (composing `root_key_id: None`, the integrity-only mode) and
-/// `Some(&public)` when it is given; `publish` always passes
-/// `Some(&public)` (from `key.public_key()` directly, never
-/// re-read from the `.pub` sidecar `load_or_create_key` just wrote). One
-/// cache dir shared between an integrity-only `cat` and a `publish` is
-/// therefore `CacheError::Incompatible` by construction, which is
-/// correct and stated in the `cat` help.
+/// Bind the cache to the effective endpoint, the digest of its pin set
+/// and the digest of the publisher key, if any. A saved profile supplies
+/// all three inputs. A bare-volume read without `--root-key` omits the
+/// key, so its cache cannot be shared with a keyed reader or publisher.
 fn cache_origin(endpoint: &str, pins: &[SpkiPin], root_key: Option<&[u8; 32]>) -> CacheOrigin {
     CacheOrigin {
         endpoint_url: endpoint.to_owned(),
@@ -1487,7 +1472,7 @@ fn cat_arguments(args: &[OsString]) -> impl Iterator<Item = Result<CatArgument<'
     let mut it = args.iter();
     std::iter::from_fn(move || {
         let arg = it.next()?;
-        let attached = logging::split_attached_long_option(arg);
+        let attached = command::split_attached_long_option(arg);
         let text = arg.to_str().unwrap_or_default();
         let option = match attached {
             Some((name, value)) if command::cat_accepts_attached_value(name) => {
@@ -1536,7 +1521,8 @@ fn cat_profile_selector(arg: &OsStr) -> Result<(VolumeName, ProfileName), String
 /// rather than inherited from the shape of a match arm.
 ///
 /// **`GRANARY_TLS_PINS` is deliberately NOT read here, and the reason is
-/// what the fallback could DO.** Cat's `--pin` is required, so the
+/// what the fallback could DO.** Bare-volume reads require `--pin`.
+/// Profile reads take their pins from the saved card. In either case the
 /// outcome of finding no pins is a refusal. A fallback layered on top
 /// of a refusal is one-directional: it can only ever turn "refused"
 /// into "read", never the reverse — so the whole of what reading the
@@ -2060,9 +2046,8 @@ fn cmd_cat_with_credentials(
     // exit below, success or failure alike.
     let mut cache_guard = CacheOnDrop(None);
     if let Some(dir) = &args.cache_dir {
-        // `root_key_id` is `None` in integrity-only mode
-        // (keyless) and `Some(digest)` when `--root-key` was given — the
-        // SAME asymmetry `reader_verifier` just applied to `verifier`.
+        // Bind the cache to the same key the verifier uses, including
+        // the mandatory key from a saved profile.
         let origin = cache_origin(
             &connection.endpoint,
             &connection.tls_pins,
@@ -2263,19 +2248,12 @@ fn reader_verifier(
     RootVerifier::trusting(public).map_err(|e| format!("--root-key: {e}"))
 }
 
-/// `gran verify`'s set-ID refusal at CLI admission.
-///
-/// **The refusal lives HERE and not in `run_verify`.** That entry point is a
-/// public library API with callers of its own, and a CLI-shaped whole-process
-/// admission policy pushed into it would bind consumers that legitimately run
-/// privileged. Both external families said so independently.
-///
-/// **It refuses with exit 2, not 1.** `run_verify`'s contract is 0 clean, 1
-/// FINDINGS, 2 cannot-open; refusing with 1 would report a corrupt store.
-/// Verify's diagnostics reach stderr through the bounded terminal writer,
-/// line by line, and stop at the first line that does not finish in time: a
-/// stalled stderr can lose them but holds the exit for at most one bound,
-/// including the line that says the findings could not be written.
+/// The CLI refuses set-ID execution at admission. Library callers choose
+/// their own privilege policy. Exit 1 means findings were delivered and
+/// exit 0 means a clean check. Exit 2 covers refusal, failure to open the
+/// root and failure to write or flush findings.
+/// Each diagnostic line has its own timeout. After the first stall the
+/// writer drops subsequent lines, including any output failure diagnostic.
 fn cmd_verify(root: &Path) -> ExitCode {
     let credentials = process_credentials();
     let mut err = terminal::BoundedLines::new(|line: std::fmt::Arguments<'_>| {

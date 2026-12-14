@@ -4,40 +4,34 @@
 //! `gran explore`: the command catalog, the read-only palette on a real
 //! pseudo-terminal, and its refusals without one.
 
-use std::process::{Command, Output};
+use std::process::Command;
 
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gran"))
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("run gran {args:?}: {error}"))
-}
+#[expect(
+    dead_code,
+    reason = "the explore suite uses the command runners from shared test support"
+)]
+mod support;
+use support::{gran_command, run, stdout};
 
-fn stdout(output: Output) -> String {
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap_or_else(|error| panic!("decode stdout: {error}"))
-}
+const PALETTE: &str = include_str!("fixtures/explore_palette_pty.py");
+const VERIFY: &str = include_str!("fixtures/explore_verify_pty.py");
 
-/// One case of `fixtures/explore_palette_pty.py`, which raises on a failed
-/// check.
-fn terminal_case(case: &str) {
+fn terminal_case(fixture: &str, cases: &[&str]) {
+    let screen = include_str!("fixtures/explore_screen.py");
     let output = Command::new("python3")
         .args([
             "-I",
             "-c",
-            concat!(
-                include_str!("fixtures/explore_screen.py"),
-                include_str!("fixtures/explore_palette_pty.py"),
-            ),
+            &format!("{screen}\n{fixture}"),
             env!("CARGO_BIN_EXE_gran"),
-            case,
         ])
+        .args(cases)
+        .env_remove("RUST_LOG")
         .output()
-        .unwrap_or_else(|error| panic!("launch terminal case {case}: {error}"));
+        .unwrap_or_else(|error| panic!("launch terminal case {cases:?}: {error}"));
     assert!(
         output.status.success(),
-        "{case}: {}",
+        "{cases:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -67,7 +61,7 @@ fn explore_lists_nested_commands_without_initializing_logging() {
         stdout(run(&["--color", "always", "explore", "--list"])),
         all
     );
-    let without_logging = Command::new(env!("CARGO_BIN_EXE_gran"))
+    let without_logging = gran_command()
         .args(["explore", "--list", "overlay"])
         .env("GRANARY_LOG_FORMAT", "invalid")
         .env("GRANARY_LOG_CONFIG", "/no-granary-config-at-this-path")
@@ -152,52 +146,52 @@ fn explore_refuses_a_bad_logging_value_before_anything_else() {
 
 #[test]
 fn palette_navigates_shows_help_and_survives_resize_in_plain_output() {
-    terminal_case("palette-plain");
+    terminal_case(PALETTE, &["palette-plain"]);
 }
 
 #[test]
 fn palette_colors_only_by_the_color_policy() {
-    terminal_case("palette-color");
+    terminal_case(PALETTE, &["palette-color"]);
 }
 
 #[test]
 fn palette_restores_the_terminal_after_an_interrupt_termination_or_quit() {
-    terminal_case("palette-interrupt");
+    terminal_case(PALETTE, &["palette-interrupt"]);
 }
 
 #[test]
 fn palette_restores_the_terminal_across_suspend_and_resume() {
-    terminal_case("palette-suspend");
+    terminal_case(PALETTE, &["palette-suspend"]);
 }
 
 #[test]
 fn palette_is_not_stopped_without_a_job_control_shell() {
-    terminal_case("palette-suspend-orphaned");
+    terminal_case(PALETTE, &["palette-suspend-orphaned"]);
 }
 
 #[test]
 fn palette_exits_on_a_signal_while_the_terminal_stopped_reading() {
-    terminal_case("palette-stalled-output");
+    terminal_case(PALETTE, &["palette-stalled-output"]);
 }
 
 #[test]
 fn palette_resumed_in_the_background_ends_instead_of_drawing() {
-    terminal_case("palette-resumed-in-background");
+    terminal_case(PALETTE, &["palette-resumed-in-background"]);
 }
 
 #[test]
 fn palette_ends_when_another_job_takes_the_terminal() {
-    terminal_case("palette-foreground-taken");
+    terminal_case(PALETTE, &["palette-foreground-taken"]);
 }
 
 #[test]
 fn palette_with_one_side_redirected_exits_2_and_creates_no_log_file() {
-    terminal_case("redirected");
+    terminal_case(PALETTE, &["redirected"]);
 }
 
 #[test]
 fn thresh_and_verify_on_a_terminal_match_redirected_runs() {
-    terminal_case("other-commands");
+    terminal_case(PALETTE, &["other-commands"]);
 }
 
 #[test]
@@ -227,67 +221,34 @@ fn explore_verify_needs_one_path_and_a_terminal() {
 
 #[test]
 fn verify_from_the_palette_browses_checks_and_returns_to_the_same_selection() {
-    let output = Command::new("python3")
-        .args([
-            "-I",
-            "-c",
-            concat!(
-                include_str!("fixtures/explore_screen.py"),
-                include_str!("fixtures/verify_picker_pty.py"),
-            ),
-            env!("CARGO_BIN_EXE_gran"),
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("launch the verify terminal test: {error}"));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// One case of `fixtures/explore_verify_pty.py`, which raises on a failed
-/// check.
-fn verify_case(case: &str) {
-    let output = Command::new("python3")
-        .args([
-            "-I",
-            "-c",
-            concat!(
-                include_str!("fixtures/explore_screen.py"),
-                include_str!("fixtures/explore_verify_pty.py"),
-            ),
-            env!("CARGO_BIN_EXE_gran"),
-            case,
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("launch verify case {case}: {error}"));
-    assert!(
-        output.status.success(),
-        "{case}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    terminal_case(include_str!("fixtures/verify_picker_pty.py"), &[]);
 }
 
 #[test]
 fn explore_verify_on_a_terminal_refuses_a_root_it_cannot_anchor_before_drawing() {
-    verify_case("missing");
+    terminal_case(VERIFY, &["missing"]);
     // TERM=dumb does not pre-empt the anchoring refusal: the path is
     // anchored before the terminal type is checked.
-    verify_case("missing-dumb-term");
-    verify_case("non-ascii");
-    verify_case("not-a-directory");
-    verify_case("symlink");
-    verify_case("ends-in-dotdot");
+    terminal_case(VERIFY, &["missing-dumb-term"]);
+    terminal_case(VERIFY, &["non-ascii"]);
+    terminal_case(VERIFY, &["not-a-directory"]);
+    terminal_case(VERIFY, &["symlink"]);
+    terminal_case(VERIFY, &["ends-in-dotdot"]);
 }
 
 #[test]
 fn explore_verify_shows_a_corrupt_object_as_a_finding() {
-    verify_case("corrupt");
+    terminal_case(VERIFY, &["corrupt"]);
 }
 
 #[test]
 fn explore_verify_refuses_both_markers_and_neither_as_gran_verify_does() {
-    verify_case("both-markers");
-    verify_case("neither");
+    terminal_case(VERIFY, &["both-markers"]);
+    terminal_case(VERIFY, &["neither"]);
+}
+
+#[test]
+fn terminal_wait_rejects_expired_reads_stale_frames_and_status_in_a_path() {
+    terminal_case(include_str!("fixtures/explore_screen_checks.py"), &[]);
+    terminal_case(PALETTE, &["palette-freshness"]);
 }

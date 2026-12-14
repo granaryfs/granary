@@ -8,7 +8,6 @@ import fcntl
 import os
 from pathlib import Path
 import pty
-import re
 import select
 import signal
 import struct
@@ -92,35 +91,15 @@ def close_terminal(pid, fd):
         os.close(fd)
 
 
-def expect(fd, data, *needles):
-    deadline = time.monotonic() + 8
-    while True:
-        frame, update, _ = snapshot(data)
-        # The renderer can split a diagnostic at any column, depending on TMPDIR.
-        text = re.sub(rb"\x1b\[(?:\d+;\d+H|K)", b"", frame)
-        if update and all(needle in text for needle in needles):
-            return frame
-        if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
-            raise AssertionError((needles, data[-1500:]))
-        try:
-            chunk = os.read(fd, 65536)
-        except OSError as error:
-            if error.errno != errno.EIO:
-                raise
-            raise AssertionError((needles, data[-1500:])) from error
-        assert chunk, (needles, data[-1500:])
-        data += chunk
-
-
-def check_view(binary, root, *needles):
+def check_view(binary, root, result, *needles):
     """Open the view on root, start the check with Enter, expect needles,
     leave with Esc, and require exit 0 with the terminal restored."""
     pid, fd = spawn([binary, "explore", "--verify", str(root)])
     try:
-        data = bytearray()
-        expect(fd, data, b"Ready")
+        screen = Screen(fd)
+        screen.expect(status=b"Ready")
         os.write(fd, b"\r")
-        expect(fd, data, *needles)
+        screen.expect(*needles, status=result)
         os.write(fd, b"\x1b")
         status, _ = read_until_exit(pid, fd)
         assert status == 0, status

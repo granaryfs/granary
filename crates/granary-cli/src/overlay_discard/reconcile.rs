@@ -60,12 +60,9 @@ fn parse(flags: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Result<Arg
         }
         Ok(())
     })?;
-    if configuration.certificate.is_some() != configuration.key.is_some() {
-        return Err(Problem::CredentialPair);
-    }
     configuration
         .validate(false)
-        .map_err(|_| Problem::Configuration)?;
+        .map_err(|_| Problem::CredentialPair)?;
     let endpoint = endpoint.ok_or_else(|| Problem::Missing(vec!["--endpoint"]))?;
     let context = configuration
         .context

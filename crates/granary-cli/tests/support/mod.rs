@@ -73,6 +73,21 @@ pub(super) fn gran_command() -> Command {
     command
 }
 
+/// Run `gran <args>` without inheriting a logging or color preference, so
+/// the caller's environment cannot change the result.
+pub(super) fn run(args: &[&str]) -> Output {
+    gran_command()
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("run gran {args:?}: {error}"))
+}
+
+pub(super) fn stdout(output: Output) -> String {
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap_or_else(|error| panic!("decode stdout: {error}"))
+}
+
 pub(super) struct Home(pub(super) PathBuf);
 
 impl Home {

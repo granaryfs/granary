@@ -126,7 +126,7 @@ struct HarvestOutput {
 }
 
 fn run_harvest(source: &Path, store: &Path) -> HarvestOutput {
-    let out = Command::new(env!("CARGO_BIN_EXE_gran"))
+    let out = gran_command()
         .arg("harvest")
         .arg(source)
         .arg(store)
@@ -855,7 +855,7 @@ fn verify_refuses_an_empty_root_inside_a_store() {
     write_basic_tree(&source.0);
     run_harvest(&source.0, &store.0);
     let verify = |root: &str| {
-        Command::new(env!("CARGO_BIN_EXE_gran"))
+        gran_command()
             .current_dir(&store.0)
             .args(["verify", root])
             .output()
@@ -944,12 +944,30 @@ fn gran_to_closed_stdout(dir: &Path, args: &[&std::ffi::OsStr]) -> std::process:
     let (closed, writer) =
         UnixStream::pair().unwrap_or_else(|error| panic!("socket pair: {error}"));
     drop(closed);
-    Command::new(env!("CARGO_BIN_EXE_gran"))
+    gran_command()
         .current_dir(dir)
         .args(args)
         .stdout(std::process::Stdio::from(OwnedFd::from(writer)))
         .output()
         .unwrap_or_else(|error| panic!("spawn gran {args:?}: {error}"))
+}
+
+fn corrupt_and_check_findings(store: &Path) {
+    // One corrupt object gives verify a finding to write.
+    let object = walk_files(&store.join("objects"))
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("the harvested store holds an object"));
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o644))
+        .unwrap_or_else(|e| panic!("{e}"));
+    fs::write(&object, b"not the object's bytes").unwrap_or_else(|e| panic!("{e}"));
+    let control = gran_command()
+        .arg("verify")
+        .arg(store)
+        .output()
+        .unwrap_or_else(|error| panic!("spawn gran verify: {error}"));
+    assert_eq!(control.status.code(), Some(1), "{control:?}");
+    assert!(!control.stdout.is_empty(), "{control:?}");
 }
 
 /// A report `gran thresh`, `harvest` or `verify` cannot write to stdout is
@@ -989,20 +1007,7 @@ fn a_report_that_cannot_reach_stdout_is_one_line_not_a_panic() {
     );
     assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
 
-    // One corrupt object gives verify a finding to write.
-    let object = walk_files(&store.join("objects"))
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("the harvested store holds an object"));
-    fs::set_permissions(&object, fs::Permissions::from_mode(0o644))
-        .unwrap_or_else(|e| panic!("{e}"));
-    fs::write(&object, b"not the object's bytes").unwrap_or_else(|e| panic!("{e}"));
-    let control = Command::new(env!("CARGO_BIN_EXE_gran"))
-        .args([os("verify"), store.as_os_str()])
-        .output()
-        .unwrap_or_else(|error| panic!("spawn gran verify: {error}"));
-    assert_eq!(control.status.code(), Some(1), "{control:?}");
-    assert!(!control.stdout.is_empty(), "{control:?}");
+    corrupt_and_check_findings(&store);
     let verify = gran_to_closed_stdout(dir, &[os("verify"), store.as_os_str()]);
     assert_eq!(verify.status.code(), Some(2), "{verify:?}");
     let stderr = String::from_utf8_lossy(&verify.stderr);
@@ -1015,7 +1020,7 @@ fn a_report_that_cannot_reach_stdout_is_one_line_not_a_panic() {
 
 /// A verify whose findings cannot reach stdout still exits 2 promptly when
 /// stderr is full and never drained: its diagnostics go through gran's
-/// bounded writer (Sol r3: the line saying so could block forever).
+/// bounded writer.
 #[test]
 fn verify_exits_when_stdout_is_closed_and_stderr_is_stalled() {
     use std::io::Write as _;
@@ -1025,17 +1030,11 @@ fn verify_exits_when_stdout_is_closed_and_stderr_is_stalled() {
     let store = scratch.path().join("store");
     write_basic_tree(&source);
     assert!(run_harvest(&source, &store).success);
-    let object = walk_files(&store.join("objects"))
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("the harvested store holds an object"));
-    fs::set_permissions(&object, fs::Permissions::from_mode(0o644))
-        .unwrap_or_else(|e| panic!("{e}"));
-    fs::write(&object, b"not the object's bytes").unwrap_or_else(|e| panic!("{e}"));
+    corrupt_and_check_findings(&store);
 
     // The corrupt store (one failure line), and a missing root whose name
     // holds 160 newlines: its refusal is 161 lines, and a stalled stderr must
-    // cost one bound, not one per line (Sol and Neon r4).
+    // stop further attempts after the first timeout.
     let many_lines = scratch.path().join("missing\n".repeat(160));
     for root in [&store, &many_lines] {
         let (closed, stdout) =
@@ -1058,7 +1057,7 @@ fn verify_exits_when_stdout_is_closed_and_stderr_is_stalled() {
                       that must exit promptly; nothing in the product reads it"
         )]
         let started = std::time::Instant::now();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gran"))
+        let mut child = gran_command()
             .arg("verify")
             .arg(root)
             .stdout(std::process::Stdio::from(OwnedFd::from(stdout)))

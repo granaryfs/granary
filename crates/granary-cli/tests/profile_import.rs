@@ -22,22 +22,9 @@ use granary_net::{
     reason = "profile import uses the profile helpers in shared test support"
 )]
 mod support;
-use support::{Home, assert_refusal, card_fixture, gran_command};
+use support::{Home, assert_refusal, card_fixture, gran_command, run, stdout};
 
 const IMPORT: &[&str] = &["profile", "import"];
-
-fn run(args: &[&str]) -> Output {
-    gran_command()
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("run gran {args:?}: {error}"))
-}
-
-fn stdout(output: Output) -> String {
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap_or_else(|error| panic!("decode stdout: {error}"))
-}
 
 fn complete(prefix: &str, previous: &[&str]) -> String {
     let mut args = vec!["completion", "--candidates", prefix];

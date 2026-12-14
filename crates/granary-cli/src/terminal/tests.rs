@@ -253,7 +253,7 @@ fn bounded_lines_reports_each_complete_line() {
 }
 
 /// After one line does not finish in time, later lines are dropped without
-/// waiting again: the writer's total wait is one bound.
+/// another attempt, including a partial line at flush.
 #[test]
 fn bounded_lines_stops_at_the_first_stalled_line() {
     let mut attempts = Vec::new();

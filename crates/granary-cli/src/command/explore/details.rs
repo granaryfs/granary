@@ -24,6 +24,17 @@ pub(super) struct Details {
     anchor: usize,
 }
 
+/// A resize can clamp the visible first row. Keep the saved position
+/// until a key actually moves that row.
+pub(super) fn scroll_step(key: &Key, first: usize, last: usize) -> Option<usize> {
+    let next = match key {
+        Key::Up => first.saturating_sub(1),
+        Key::Down => (first + 1).min(last),
+        _ => return None,
+    };
+    (next != first).then_some(next)
+}
+
 impl Details {
     pub(super) fn wide(size: Size) -> bool {
         // Leave room for both text columns and a usable panel below the badge.
@@ -107,12 +118,7 @@ impl Details {
         let rows = wrap_help(body, viewport.width);
         let last = rows.len().saturating_sub(viewport.height);
         let first = self.first(&rows, last);
-        let next = match key {
-            Key::Up => first.saturating_sub(1),
-            Key::Down => (first + 1).min(last),
-            _ => return,
-        };
-        if next != first
+        if let Some(next) = scroll_step(key, first, last)
             && let Some((offset, _)) = rows.get(next)
         {
             self.anchor = *offset;

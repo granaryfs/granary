@@ -19,7 +19,7 @@
 //! credential field reads are `euid` and `egid`; the pin parser selects
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! `cmd_mount_gran` stays in the crate root because it calls `usage`.
-// @file-disposition-lines: 4532
+// @file-disposition-lines: 4525
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -48,6 +48,7 @@ use granary_net::pin::SpkiPin;
 use granary_vfs::{Snapshot, SnapshotError};
 
 use crate::admission::{ProcessCredentials, process_credentials, set_id_refusal};
+use crate::terminal::shell_word;
 #[cfg(target_os = "linux")]
 use crate::write_wire_snapshot_if_requested;
 use crate::{
@@ -2988,14 +2989,6 @@ pub(crate) fn mount_attempt_with_credentials(
         ));
         Ok(MountOutcome::RuntimeFailure)
     }
-}
-
-/// Quote one POSIX shell word on a single terminal-safe line. Return `None`
-/// when the argument cannot be rendered literally on that line.
-fn shell_word(value: &OsStr) -> Option<String> {
-    let value = value.to_str()?;
-    (crate::terminal::one_line(value) == value)
-        .then(|| format!("'{}'", value.replace('\'', "'\\''")))
 }
 
 fn prepared_read_only_snapshot(

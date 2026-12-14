@@ -3,7 +3,9 @@
 
 #![cfg(test)]
 
+use super::super::tests::list_path;
 use super::*;
+use crate::tests::ScratchDir;
 
 #[test]
 fn sizes_use_the_largest_binary_unit_with_one_truncated_decimal() {
@@ -30,4 +32,18 @@ fn the_check_footer_never_offers_to_leave_a_running_check() {
         check_footer(CheckAction::Back, true, 12, false),
         "Esc Back  Up/Dn"
     );
+}
+
+#[test]
+fn refusal_bytes_are_escaped_and_the_notice_wraps() {
+    let root = ScratchDir::new();
+    let picker = Picker {
+        listing: Some(list_path(&root.0).unwrap()),
+        notice: Some("cannot read \x1b\n0123456789ABCDEFGHIJKLMNO".into()),
+        ..Picker::default()
+    };
+    let frame = picker.frame(Size { cols: 24, rows: 12 }, Appearance::Plain);
+    assert!(frame.contains(r"cannot read \x1B\x0A"));
+    assert!(frame.contains("ABCDEFGHIJKLMNO"));
+    assert!(frame.contains("Use this folder"));
 }

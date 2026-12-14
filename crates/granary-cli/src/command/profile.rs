@@ -19,8 +19,11 @@ use granary_net::{
 use granary_store::crypto::key_id;
 
 use crate::{
-    ProcessCredentials, logging::split_attached_long_option, process_credentials, set_id_refusal,
-    terminal, usage,
+    ProcessCredentials,
+    command::split_attached_long_option,
+    process_credentials, set_id_refusal,
+    terminal::{self, shell_quote},
+    usage,
 };
 
 #[cfg(test)]
@@ -527,20 +530,17 @@ fn store_message(verb: &str, error: &ProfileStoreError, name: &ProfileName) -> S
 /// command when both operands can be represented verbatim in the line sink.
 fn target_message(verb: &str, name: &ProfileName, path: &Path, reason: &str) -> String {
     let message = format!("profile {name} {reason}");
-    let Some(path) = path
-        .to_str()
-        .filter(|text| path.is_absolute() && terminal::one_line(text) == *text)
-    else {
+    let mut destination = path.as_os_str().to_owned();
+    destination.push(".unsafe");
+    let (true, Some(source), Some(destination)) = (
+        path.is_absolute(),
+        terminal::shell_word(path.as_os_str()),
+        terminal::shell_word(&destination),
+    ) else {
         return location_message(verb, &message);
     };
-    let source = shell_quote(path);
-    let destination = shell_quote(&format!("{path}.unsafe"));
     let retry = import_command(false, Some(name));
     format!(
         "gran {verb}: {message}; move it aside with mv -i {source} {destination}, then run '{retry}' with a trusted card."
     )
-}
-
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
