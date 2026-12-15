@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# Builds and runs granary's Linux-only code (crates/granary-fuse, and the
+# Builds and runs GranaryFS's Linux-only code (crates/granary-fuse, and the
 # cfg(target_os = "linux") paths in crates/granary-client) for
 # scripts/linux-container.sh. See that script's header for the loop this closes and
 # docs/dev-environment.md's "The Linux loop" for the operator-facing version.

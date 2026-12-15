@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com> -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Granary documentation
+# GranaryFS documentation
 
 | Task | Guide |
 |---|---|
@@ -56,7 +56,7 @@ gran cat example@demo hello
 ```
 
 The client verifies the TLS pin and publisher signature and prints
-`Hello from Granary`. Press Ctrl-C in the demo terminal to stop it.
+the signed sample. Press Ctrl-C in the demo terminal to stop it.
 
 Each restart prints a fresh card. Run `gran profile import --replace`, paste
 the fresh trusted card, and press Enter and Ctrl-D. Review the new trust

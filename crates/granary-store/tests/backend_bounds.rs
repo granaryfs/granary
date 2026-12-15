@@ -150,7 +150,7 @@ struct Hostility {
 /// cannot see a walk that spun on zero-length chunks.
 ///
 /// Generic in the chunk type so this file never has to name `bytes::Bytes`
-/// — the `bytes` crate is `object_store`'s dependency, not granary's, and
+/// — the `bytes` crate is `object_store`'s dependency, not `GranaryFS`'s, and
 /// inference supplies the type at the one construction site.
 struct CountingChunks<T> {
     chunks: std::vec::IntoIter<T>,
@@ -598,7 +598,7 @@ async fn get_bin_refuses_over_the_cap_and_accepts_exactly_at_it() {
 // `actual == expected` exactly — where `expected` is the requested range
 // with only its END clamped to the size the response itself reported. So
 // against that backend a wrong START, an end PAST the request, and a
-// zero-width answer are all already impossible, and the granary checks
+// zero-width answer are all already impossible, and the GranaryFS checks
 // for them are defence in depth against an in-process `ObjectStore` that
 // does not go through that client — the `InMemory` one, this file's
 // `HostileStore`, or any future implementation.
@@ -697,7 +697,7 @@ async fn a_ranged_response_that_streams_past_its_own_declared_extent_is_extent_n
         .err()
         .unwrap_or_else(|| panic!("a response outrunning its own declared extent must be refused"))
     else {
-        panic!("must be refused by granary's own bound, got {got:?}")
+        panic!("must be refused by GranaryFS's own bound, got {got:?}")
     };
     assert_eq!(
         *kind,
@@ -778,7 +778,7 @@ async fn an_extent_exactly_at_the_bin_ceiling_is_not_refused_by_the_ceiling() {
         .err()
         .unwrap_or_else(|| panic!("a 100-byte body under a 256 MiB extent must be refused"))
     else {
-        panic!("must be refused by granary's own bound, got {got:?}")
+        panic!("must be refused by GranaryFS's own bound, got {got:?}")
     };
     assert!(
         reason.contains(&format!("declared {BIN_MAX_BYTES} bytes and delivered 100")),

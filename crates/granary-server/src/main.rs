@@ -87,7 +87,7 @@ use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 /// the process tests use, with the BOUND address recovered from the
 /// readiness line. A bare `:0` is NOT a supported form: the string goes
 /// to `ToSocketAddrs` as written, and an empty host is the platform
-/// resolver's business rather than a granary contract, so it lands on the
+/// resolver's business rather than a `GranaryFS` contract, so it lands on the
 /// ordinary unparseable-value refusal below.
 const LISTEN: &str = "GRANARY_LISTEN";
 
@@ -840,7 +840,7 @@ fn certificate_chain_for(path: &std::path::Path, variable: &str) -> Vec<Certific
 /// The private key: the FIRST key section in the file.
 ///
 /// Which key encodings are accepted is `PrivateKeyDer::from_pem_file`'s
-/// business, not a granary contract — whatever it reads is what works
+/// business, not a `GranaryFS` contract — whatever it reads is what works
 /// here, and rustls decides usability when the configuration is built.
 fn private_key(path: &str) -> PrivateKeyDer<'static> {
     match PrivateKeyDer::from_pem_file(path) {

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# The server logging floor, in machine form: **every log line the granary
+# The server logging floor, in machine form: **every log line the GranaryFS
 # server writes from a runtime worker goes through `tracing`, and only
 # the two files listed in ALLOWED_STDERR may touch a real
 # standard-stream handle.**

@@ -742,9 +742,8 @@ fn non_utf8_name_harvests_on_linux() {
     );
 }
 
-/// macOS: the filesystem itself rejects invalid-UTF-8 filenames with
-/// EILSEQ — a platform fact, not a granary decision. Documented
-/// behaviour, verified rather than silently skipped.
+/// On macOS, the filesystem rejects invalid UTF-8 filenames with `EILSEQ`
+/// before `GranaryFS` can inspect the name.
 #[cfg(target_os = "macos")]
 #[test]
 fn non_utf8_name_rejected_by_filesystem_on_macos() {
@@ -908,7 +907,7 @@ fn a_leading_double_dash_marks_operands() {
     assert!(named_help.stdout.is_empty(), "{named_help:?}");
     assert_eq!(
         String::from_utf8_lossy(&named_help.stderr),
-        "gran verify: --help is neither a granary store nor a granary cache (no recognizable marker)\n"
+        "gran verify: --help is neither a GranaryFS store nor a GranaryFS cache (no recognizable marker)\n"
     );
     for (args, expected) in [
         (

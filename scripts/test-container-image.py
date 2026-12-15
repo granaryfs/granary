@@ -44,7 +44,7 @@ mounted() {
 attempt=0
 until mounted; do
     if ! kill -0 "$reader" 2>/dev/null || test "$attempt" -ge 50; then
-        echo "Granary FUSE mount did not come up" >&2
+        echo "GranaryFS FUSE mount did not come up" >&2
         exit 1
     fi
     attempt=$((attempt + 1))
@@ -53,19 +53,19 @@ done
 if ! awk -v view="$scratch/view" '$5 == view && $6 ~ /^ro(,|$)/ {
     found=1
 } END {exit !found}' /proc/self/mountinfo; then
-    echo "Granary volume was not mounted read-only" >&2
+    echo "GranaryFS volume was not mounted read-only" >&2
     exit 1
 fi
 cat "$scratch/view/hello"
 if touch "$scratch/view/write-probe" 2>/dev/null; then
-    echo "Read-only Granary volume allowed a write" >&2
+    echo "Read-only GranaryFS volume allowed a write" >&2
     exit 1
 fi
 kill -TERM "$reader"
 wait "$reader"
 trap - EXIT
 if mounted; then
-    echo "Granary volume is still mounted after shutdown" >&2
+    echo "GranaryFS volume is still mounted after shutdown" >&2
     exit 1
 fi
 '''

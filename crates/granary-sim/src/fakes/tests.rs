@@ -83,7 +83,7 @@ fn the_fake_passes_binstore_conformance_with_faults_disabled() {
 /// publishers and the ambiguous PUT whose probe fails are all
 /// `put_root`/`get_root`/`max_seq` properties — so a `RootStore` that
 /// diverges from the production adapter makes those scenarios prove
-/// something about this fake instead of about granary.
+/// something about this fake instead of about `GranaryFS`.
 #[test]
 fn the_fake_passes_rootstore_conformance_with_faults_disabled() {
     let sim = Sim::new();

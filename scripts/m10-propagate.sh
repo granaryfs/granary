@@ -2003,7 +2003,7 @@ CLOCK_NEGATIVE_CAP_SECONDS=8
 # re-poll, which is the premise the reused-cache-dir demonstration rests on —
 # and the demonstration MEASURES that premise instead of assuming it, because a
 # probe taken after the window has reopened would see the new content and the
-# row would report a failure of granary rather than an unmet premise of its own.
+# row would report a failure of GranaryFS rather than an unmet premise of its own.
 HINT_TRUSTED_SECONDS=48
 
 # ---------------------------------------------------------- THE ARTIFACT

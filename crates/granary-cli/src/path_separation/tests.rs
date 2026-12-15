@@ -76,9 +76,9 @@ fn a_store_in_the_source_position_is_refused() {
     );
     // Swapped order refuses, and says which way round the arguments go.
     let err =
-        refuse_store_as_source(&store_dir).expect_err("a granary store is never a source tree");
+        refuse_store_as_source(&store_dir).expect_err("a GranaryFS store is never a source tree");
     assert!(
-        err.contains("is a granary STORE") && err.contains("argument"),
+        err.contains("is a GranaryFS STORE") && err.contains("argument"),
         "the message must name the swap, got: {err}"
     );
 }

@@ -16,7 +16,7 @@ process, and packaging boundaries.
 
 | Component | Responsibility |
 | --- | --- |
-| Granary service and CLI | Publish, retain and verify immutable filesystem snapshots using existing signing, transport and read interfaces. |
+| GranaryFS service and CLI | Publish, retain and verify immutable filesystem snapshots using existing signing, transport and read interfaces. |
 | Format adapter | Stage a release, validate its complete reference graph using the format's own trust rules, and expose its native HTTP semantics. Run out of process with independent configuration and credentials. |
 | Release selection | Bind a name to a particular verified release. Produce a concrete address for the client's whole job. Scope the selector by namespace, project and format, with an adapter-specific platform variant where needed. Start with CI and operator configuration. |
 | Consumer | Use its ordinary client and trust policy to validate and install or use the artifacts. |
@@ -33,7 +33,7 @@ freshness semantics in the adapter's compatibility tests.
 | Adapter | What it adds to the test |
 | --- | --- |
 | Nix binary cache | Native dependency records, signatures and archive retrieval. [HTTP binary-cache store](https://nix.dev/manual/nix/2.35/store/types/http-binary-cache-store) |
-| APT repository | Signed repository indexes, by-hash index retrieval and ordinary package downloads. The adapter must honor repository expiry independently of Granary retention. [APT archive authentication](https://manpages.debian.org/trixie/apt/apt-secure.8.en.html) · [APT source options](https://manpages.debian.org/trixie/apt/sources.list.5.en.html) |
+| APT repository | Signed repository indexes, by-hash index retrieval and ordinary package downloads. The adapter must honor repository expiry independently of GranaryFS retention. [APT archive authentication](https://manpages.debian.org/trixie/apt/apt-secure.8.en.html) · [APT source options](https://manpages.debian.org/trixie/apt/sources.list.5.en.html) |
 | Signed release downloads | A platform-neutral fixture with separate signing keys and unchanged filenames across releases. |
 | Possible OCI pull adapter | Native manifest and blob endpoints, descriptor reachability, media types and repository-scoped grants. Requires its own protocol qualification. [OCI pull specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pull) |
 
@@ -45,7 +45,7 @@ to its receipt ID. The shared fields are as follows.
 - A stable release ID under an authorized namespace and project, plus the
   delivery format, adapter identity and version, and optional
   adapter-specific variant.
-- Verified Granary coordinates, including the origin, volume, sequence,
+- Verified GranaryFS coordinates, including the origin, volume, sequence,
   publisher identity and signed root digest. These are deployment data and
   may stay internal to the add-on.
 - The concrete native delivery reference, such as an immutable cache base
@@ -72,7 +72,7 @@ cross-release reuse only when the adapter establishes the same immutable
 object identity and the current requester can read it through the selected
 release. Check read authorization on every hit, miss and waiter release.
 Reject references outside the pinned release in the pilot. Prove that
-existing Granary retention keeps pinned roots and referenced data reachable
+existing GranaryFS retention keeps pinned roots and referenced data reachable
 through the declared window, including after restart. Treat the receipt
 as working configuration until the second-format test passes.
 
@@ -106,7 +106,7 @@ using the VM's own Linux kernel and systemd as PID 1. Build the bundle with
 the documented package script and install it with the operator guide.
 The 0.3 native-client lab and 0.4 systemd lab on arm64 supply prior evidence.
 A supported pilot row identifies the exact OS, architecture, kernel,
-Granary build, add-on bundle and stock client versions that passed this
+GranaryFS build, add-on bundle and stock client versions that passed this
 combined run. [Installation guide](../addons/artifact-distribution/systemd.md)
 · [Existing systemd evidence](artifact-add-on-layout.md#before-a-supported-release)
 
@@ -135,7 +135,7 @@ its checks. Every gate below must pass.
   Record the managed route used for metadata and archive requests. Feed
   each client a release signed by an untrusted key in its native signing
   format and verify it refuses the content under its own trust policy.
-  Use an APT index with expired `Valid-Until`, a live Granary release receipt and
+  Use an APT index with expired `Valid-Until`, a live GranaryFS release receipt and
   fresh client lists to verify that APT enforces its own expiry.
 - **Demonstrate overlap.** For each format, resolve A from the operator
   selector and give its pinned URL to a stock client. Throttle the A
@@ -225,8 +225,8 @@ caching, range optimization and HTTP/3 retain their own performance gates.
   same path, and read both pinned releases in both cache-fill orders.
   Exercise a missing archive, corrupt response, invalid package signature
   and policy failure. Preserve existing fallbacks and budgets
-  on the Granary read path. Compare direct and shared delivery on a
-  representative object store. Count consumer requests, Granary responses
+  on the GranaryFS read path. Compare direct and shared delivery on a
+  representative object store. Count consumer requests, GranaryFS responses
   and storage attempts independently. Measure cold and warm consumers,
   bytes reused across releases, CPU, memory and time to first usable
   output. [Benchmark #153](https://github.com/granaryfs/granary/issues/153)
@@ -240,8 +240,8 @@ caching, range optimization and HTTP/3 retain their own performance gates.
   Upgrade or stop one adapter while a read is in flight in the other.
   Verify old receipts work with a newer reader and an older reader refuses
   a new required field before returning or caching bytes. Use the same
-  Granary binary digests and ordinary configuration. Before supporting
-  independent upgrades, document the tested Granary versions and the
+  GranaryFS binary digests and ordinary configuration. Before supporting
+  independent upgrades, document the tested GranaryFS versions and the
   machine-readable publication and verified-view inputs and outputs each
   adapter uses, then test version skew in both directions. Resolve naming
   and trust assumptions before stabilizing the receipt schema.
@@ -250,7 +250,7 @@ caching, range optimization and HTTP/3 retain their own performance gates.
   returning the concrete delivery reference and only the metadata the
   caller may see. Test previous and current versions, unsupported formats,
   expired receipts and stale selector caches. Keep package signing and
-  uploads in the existing format-specific and Granary interfaces until an
+  uploads in the existing format-specific and GranaryFS interfaces until an
   operational gap justifies an API of their own.
 
 Use the milestone above to qualify the independently installed pilot for

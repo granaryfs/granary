@@ -1861,7 +1861,7 @@ impl Bounds<'_> {
     }
 }
 
-/// The granary server as a hyper [`Service`].
+/// The `GranaryFS` server as a hyper [`Service`].
 ///
 /// Cheap to clone — the accept loop clones one per connection — and the
 /// clone does NOT require the store to be `Clone`: an `Arc` is what
@@ -2444,7 +2444,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
     type Response = Response<Full<Bytes>>;
     /// **`Infallible`, and that is a property of this layer.** Every
     /// refusal is a response with a status and a token; there is no
-    /// error a granary server reports by failing to answer.
+    /// error a `GranaryFS` server reports by failing to answer.
     type Error = Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 

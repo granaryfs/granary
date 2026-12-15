@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Prove a staged copy of a closure is representable as a Granary tree.
+//! Prove a staged copy of a closure is representable as a `GranaryFS` tree.
 //!
 //! The staging root holds exactly one entry per planned object, named by its
 //! basename. A store object is one of three kinds at the top level: a
@@ -128,7 +128,7 @@ impl core::error::Error for StagingError {}
 ///
 /// # Errors
 /// [`StagingError`] when an object is missing, an extra entry is present,
-/// or any object holds something a Granary tree cannot represent.
+/// or any object holds something a `GranaryFS` tree cannot represent.
 pub fn check(stage_root: &Path, plan: &ClosurePlan) -> Result<Vec<StagedObject>, StagingError> {
     match fs::read_dir(stage_root) {
         Ok(reader) => check_entries(

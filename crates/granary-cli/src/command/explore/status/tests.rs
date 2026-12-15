@@ -178,7 +178,7 @@ fn parse_requires_an_explicit_volume_endpoint_and_pin() {
         (vec!["--status", "v", "stray"], "unexpected operand"),
         (
             vec!["--status", "v", "--pin", ""],
-            "`gran explore --status` reads only through a pinned",
+            "`gran explore --status` reads only through a pinned GranaryFS server:",
         ),
         (vec!["--status", "v", "--endpoint", ""], "non-empty"),
         (

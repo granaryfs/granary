@@ -85,7 +85,7 @@ fn gen_w3_min_grain_matches_granary_core() {
         MIN_GRAIN,
         "scripts/bench/gen-w3.py's MIN_GRAIN has drifted from \
          granary_core::thresh::MIN_GRAIN — W3's file sizes are asserted \
-         against a floor that is no longer granary's"
+         against a floor that differs from GranaryFS's"
     );
 }
 

@@ -34,7 +34,7 @@ fn var(name: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs qualified Nix, a signed realized closure and a Linux legacy Granary venue with FUSE"]
+#[ignore = "needs qualified Nix, a signed realized closure and a Linux legacy GranaryFS venue with FUSE"]
 fn native_release_publishes_and_reads_back() {
     use granary_artifact_distribution::nix_release::release::DESCRIPTOR_FILE;
     use granary_bench::json::Json;

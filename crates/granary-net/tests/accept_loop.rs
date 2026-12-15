@@ -83,7 +83,7 @@ const GENEROUS: Duration = Duration::from_secs(15);
 const BRIEF: Duration = Duration::from_millis(400);
 
 /// The ALPN token this suite appends to the production offer for the
-/// non-member test. It is a real registered token that granary does not
+/// non-member test. It is a real registered token that `GranaryFS` does not
 /// admit, so the refusal cannot be an artefact of a malformed offer.
 const OUTSIDER_ALPN: &[u8] = b"h3";
 
@@ -733,7 +733,7 @@ fn production_config_leaves_early_data_disabled() {
 
     assert_eq!(
         config.max_early_data_size, 0,
-        "granary does not accept TLS early data"
+        "GranaryFS does not accept TLS early data"
     );
 }
 
@@ -2656,13 +2656,13 @@ async fn a_rotated_connection_remains_counted_by_deploy_drain() {
 ///
 /// **This is the row that fails the day the premise moves, and the two-sided
 /// control does not exist without it.** `H2_MAX_CONCURRENT_STREAMS`'s floor
-/// is not a granary number: it is hyper's `DEFAULT_INITIAL_MAX_SEND_STREAMS`
+/// is not a `GranaryFS` number: it is hyper's `DEFAULT_INITIAL_MAX_SEND_STREAMS`
 /// (`hyper-1.11.0/src/proto/h2/client.rs:54-62`), the cap a hyper client
 /// opens streams against BEFORE the server's SETTINGS arrives — RFC 9113
 /// §3.4 authorises the burst and §6.5.2 recommends exactly 100. The shed
 /// controls in `granary-server`'s `stream_floor` prove that going below the
 /// floor loses `min(fan, cap) − limit` requests; they stay green, and stay
-/// true, the day a hyper bump raises `cap` above 100 and granary's 100
+/// true, the day a hyper bump raises `cap` above 100 and `GranaryFS`'s 100
 /// silently stops being enough. Only this row notices that.
 ///
 /// **PRE-SETTINGS is a property of the PEER here, not of when this row
@@ -2695,7 +2695,7 @@ async fn a_rotated_connection_remains_counted_by_deploy_drain() {
 ///
 /// The value is compared against `H2_ADVERTISED_STREAM_FLOOR` and NOT
 /// against `H2_MAX_CONCURRENT_STREAMS`: the floor is the claim about the
-/// client population, the advertised value is granary's response to it, and
+/// client population, the advertised value is `GranaryFS`'s response to it, and
 /// a row that compared the advertised value would go green again the moment
 /// someone raised BOTH — which is the edit this gate exists to make
 /// impossible to do quietly.
@@ -2732,7 +2732,7 @@ async fn hypers_pre_settings_optimistic_cap_is_the_advertised_floor() {
          it is the largest number of streams a hyper client opens before it \
          has seen this server's SETTINGS, and every stream past what \
          `H2_MAX_CONCURRENT_STREAMS` then announces is refused and not \
-         retried. If hyper RAISED it, granary's advertised value has \
+         retried. If hyper RAISED it, GranaryFS's advertised value has \
          silently stopped being enough and the shed controls in \
          granary-server's `stream_floor` will not notice: they measure the \
          rate below the floor, not whether the floor is still where the \

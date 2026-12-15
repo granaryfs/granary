@@ -700,7 +700,7 @@ async fn remote_state<R: RootStore + BinStore>(
     let vol = volume.as_str();
     let Some(head) = remote.max_seq(vol).await? else {
         // Gated on the NEW-VOLUME condition, never on the name alone: a
-        // reserved name must stay mintable by granary and extendable
+        // reserved name must stay mintable by GranaryFS and extendable
         // afterwards, so a refusal at the top of the flow would break
         // the very volumes the registry exists to hold.
         if root::is_reserved_volume_name(volume) {

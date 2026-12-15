@@ -335,7 +335,7 @@ fn errors_display_their_semantics() {
     // The seam is SHARED, so no rendering may name a
     // component only one route has. `object store` was true of
     // granary-store's `object_store` adapter and false of the
-    // through-the-server client, where the peer is a granary server
+    // through-the-server client, where the peer is a GranaryFS server
     // and the caller holds no bucket at all. Yet an observed failure
     // told the operator `object store:` on exactly that route.
     // The noun that IS true on both is the one the trait is named

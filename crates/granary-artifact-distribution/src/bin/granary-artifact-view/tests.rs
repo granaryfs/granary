@@ -49,7 +49,11 @@ fn mount_inspection_refuses_unowned_or_stacked_targets() -> std::io::Result<()> 
     let unprivileged = row.replace("fuse gran", "fuse.gran gran");
     assert_eq!(mount_at(unprivileged.as_bytes(), at)?, Some(expected));
     assert_eq!(mount_at(unrelated.as_bytes(), at)?, None);
-    assert!(mount_at(row.replace("fuse gran", "tmpfs gran").as_bytes(), at).is_err());
+    let error = mount_at(row.replace("fuse gran", "tmpfs gran").as_bytes(), at).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "expected one GranaryFS FUSE mount at the managed path"
+    );
     assert!(mount_at(row.replace("fuse gran", "fuse.gran other").as_bytes(), at).is_err());
     assert!(mount_at(row.replace(" / /run", " /subdir /run").as_bytes(), at).is_err());
     assert!(mount_at(format!("{row}\n{row}").as_bytes(), at).is_err());

@@ -324,7 +324,7 @@ fn findmnt_rows_at_target_matches_the_target_exactly_not_by_prefix() {
 /// That answer is fail-CLOSED for the PRE-FLIGHT (an unauthorized row
 /// is refused either way) but fail-OPEN for the POST-CHECK, where
 /// `umount_postcheck_verdict` maps `Mixed { any_gran: false }` to "the
-/// mount is gone" — reporting a granary-shaped row this parser could
+/// mount is gone" — reporting a FUSE row labelled `gran` that the parser could
 /// not fully read as proof the unmount worked, without ever detaching
 /// anything. The same bytes cannot mean two different things depending
 /// on which call site reads them, so this row is `None` — inconclusive
@@ -344,7 +344,7 @@ fn findmnt_rows_at_target_is_none_for_a_matching_row_with_a_fourth_raw_field() {
 /// that is not the last, whatever the cell holds, so an empty SOURCE
 /// still yields three fields (`"TARGET FSTYPE "`, note the trailing
 /// space) — not two. This must keep parsing, with the empty SOURCE
-/// counting as non-granary.
+/// counting as a foreign mount.
 ///
 /// EXECUTED mutation: deleting the exactly-three check (matching only
 /// the first three `Some`s, keeping `split` rather than `splitn`)
@@ -381,8 +381,8 @@ fn findmnt_rows_at_target_is_all_gran_for_one_gran_row() {
     );
 }
 
-/// The unsafe-detach regression: an over-mounted target where a granary
-/// row AND a non-granary row both name the same TARGET. `umount2`
+/// An over-mounted target where a FUSE row labelled `gran` and a
+/// foreign row both name the same target. `umount2`
 /// detaches only the TOPMOST mount, so the pre-flight must not
 /// authorize this — see `umount_preflight_verdict`. This is the
 /// mixed-row case: every matching row must participate in the verdict.
@@ -454,7 +454,7 @@ fn findmnt_rows_at_target_is_none_for_a_row_with_an_invalid_escape() {
 /// (1) an odd row for a completely UNRELATED target — its SOURCE
 /// uses the octal escape findmnt never emits, so it cannot be
 /// decoded — must not poison the verdict for OUR target when a good
-/// granary row for OUR target is also present.
+/// FUSE row labelled `gran` for our target is also present.
 ///
 /// (2) a row whose OWN target field cannot be decoded must still be
 /// `None` for the whole table — it might BE the sought target, and
@@ -499,7 +499,7 @@ fn findmnt_rows_at_target_skips_an_unrelated_malformed_row_but_still_refuses_an_
 /// judged on every row: see the undecodable-TARGET test below).
 /// If the exactly-three-fields check ran for EVERY row before TARGET
 /// was compared, this unrelated row's stray fourth field would make
-/// the whole table `None` — a healthy granary mount at `/mnt/gran`
+/// the whole table `None` — a healthy `GranaryFS` mount at `/mnt/gran`
 /// would become un-unmountable because of some OTHER path's odd row,
 /// and a successful detach would report "could not verify the
 /// unmount".
@@ -948,12 +948,12 @@ fn control_mount_observation() {
         (
             "fuse.gran",
             "tmpfs",
-            "the target carries a mount that is not granary's",
+            "the target carries a mount that is not GranaryFS's",
         ),
         (
             "gran rw,",
             "other rw,",
-            "the target carries a mount that is not granary's",
+            "the target carries a mount that is not GranaryFS's",
         ),
     ] {
         let malformed = std::str::from_utf8(valid).unwrap().replace(before, after);
@@ -967,7 +967,7 @@ fn control_mount_observation() {
     let mounts = control_mounts_in(&stacked, Path::new("/mnt"), (1, 2)).unwrap();
     assert_eq!(
         super::super::umount_control_target(&mounts, 1000).unwrap_err(),
-        "refusing: owner wait requires exactly one granary mount row"
+        "refusing: owner wait requires exactly one GranaryFS mount row"
     );
     assert_eq!(super::super::umount_control_target(&mounts, 0), Ok(None));
     assert_eq!(cases, 6);

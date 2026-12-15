@@ -3,7 +3,7 @@
 FROM localhost/linux-container:latest
 
 # Build and runtime prerequisites from the two suites' READMEs. The image is
-# a development tool; no installed file enters a granary release artifact.
+# a development tool; no installed file enters a GranaryFS release artifact.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         git autoconf automake libtool make gcc pkg-config python3 openssl \

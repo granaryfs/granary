@@ -52,7 +52,7 @@ pub(super) const CACHE_VERSION: u32 = 1;
 /// identification.
 const CACHE_MARKER_KEY: &str = "granary-cache-version ";
 
-/// Probe an anchored root for a granary CACHE marker, for `gran verify`'s
+/// Probe an anchored root for a `GranaryFS` CACHE marker, for `gran verify`'s
 /// root-type detection. Mirrors `store::probe_store_marker`'s exact
 /// shape and rationale: bounded, first-line-only, and opened with the
 /// hostile-root discipline ([`fsguard::at::regular_read`]) so a FIFO

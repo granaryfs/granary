@@ -9,7 +9,7 @@ rust-version.workspace = true
 license = "AGPL-3.0-or-later"
 repository.workspace = true
 publish.workspace = true
-description = "granary server: verify-ingest, serve, CAS"
+description = "GranaryFS server: verify-ingest, serve, CAS"
 
 # The lib exists so a handler can be CALLED at all: the crate's own tests,
 # the conformance run and the sim edge all need an importable surface, and a
@@ -56,7 +56,7 @@ granary-store = { path = "../granary-store", default-features = false, features 
 # DIRECT, and it has to be: `main` names `object_store::memory::InMemory`
 # to build the one store `GRANARY_STORE=memory:` selects, and granary-store
 # exports no object_store type (only `http_client::NoRedirectConnector`, a
-# granary type implementing object_store's `HttpConnector` trait), so the
+# GranaryFS type implementing object_store's `HttpConnector` trait), so the
 # transitive crate is not nameable.
 # The precedent and the rationale are granary-client's manifest verbatim.
 # `memory` is in object_store's ungated base and the workspace entry is

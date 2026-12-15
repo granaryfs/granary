@@ -1,6 +1,6 @@
 # Licensing
 
-Granary is split-licensed. Which licence applies depends on which component you
+GranaryFS is split-licensed. Which licence applies depends on which component you
 are using.
 
 | Component | Licence | File |
@@ -19,7 +19,7 @@ from the crate directory.
 
 ## What this means in practice
 
-**If you mount a Granary filesystem**, the client components are covered by
+**If you mount a GranaryFS filesystem**, the client components are covered by
 Apache-2.0. For redistribution, see section 4 of [LICENSE-APACHE](LICENSE-APACHE).
 
 **If you build software against `granary-core`**, the library is available
@@ -53,6 +53,7 @@ Contributions are accepted under the Developer Certificate of Origin. See
 
 ## Trademark
 
-"Granary" as a name and mark is reserved separately from the copyright in the
-code, in the same way Rust, Linux and Kubernetes reserve theirs. The licences
-above grant no trademark rights.
+GranaryFS™ is a trademark of Adrian Ana. The licences above grant no trademark
+rights.
+
+Not affiliated with other projects named Granary.

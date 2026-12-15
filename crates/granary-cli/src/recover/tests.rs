@@ -865,7 +865,10 @@ fn recovery_flags_keep_consent_explicit_and_share_credential_validation() {
             vec!["--client-cert", "certificate"],
             "--client-cert and --client-key must be supplied together",
         ),
-        (vec!["--pin", ""], "--pin: names no pins"),
+        (
+            vec!["--pin", ""],
+            "--pin: names no pins. Give at least one sha256/... pin. `gran recover` requires a pinned GranaryFS server",
+        ),
         (vec!["--direct-s3"], "unknown recover option"),
         (
             vec!["--recover", "01010101010101010101010101010101"],

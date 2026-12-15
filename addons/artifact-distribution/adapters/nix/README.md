@@ -7,7 +7,7 @@ Stage a standard signed binary cache with the installer output paths and
 their closures. For example, export signed outputs with
 `nix copy --to file:///path/to/staged-cache STORE_PATH`, then validate
 the staged cache in a fresh root with your trusted cache public key. Publish
-the verified tree to Granary and mount it at its pinned sequence. Register
+the verified tree to GranaryFS and mount it at its pinned sequence. Register
 a receipt with adapter `nix` and a scope reserved for its intended readers.
 
 ## Verify a native release before registering its receipt

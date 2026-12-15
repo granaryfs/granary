@@ -1,9 +1,11 @@
 <!-- SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com> -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Working on Granary
+# Working on GranaryFS
 
-Granary is a distributed filesystem that delivers software trees to many machines. Publishers create signed volume versions atomically, and clients fetch and cache file data on demand.
+GranaryFS is a distributed filesystem that delivers software trees to many machines. Publishers create signed volume versions atomically, and clients fetch and cache file data on demand.
+
+Use GranaryFS as the product name in prose. Keep crate, binary, repository and package names and code identifiers as written.
 
 The repository rules apply to every agent and to the people directing them. Write rules in terms of roles such as implementer, reviewer, cross-checker, and maintainer.
 

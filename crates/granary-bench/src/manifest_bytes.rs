@@ -4,7 +4,7 @@
 //! Manifest bytes, measured EXACTLY — not modelled.
 //!
 //! The objective requires manifest/index bytes in the metric,
-//! and they are the term that penalises small grains. granary already
+//! and they are the term that penalises small grains. `GranaryFS` already
 //! owns the frozen v1 encoder (`granary_core::manifest`), so the sweep
 //! builds the real content tree for each arm and sums the real encoded
 //! node lengths. Manifest nodes are content-addressed, so "novel

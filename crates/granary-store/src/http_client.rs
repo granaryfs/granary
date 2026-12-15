@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The HTTP client for every S3 store granary builds — the client's
+//! The HTTP client for every S3 store `GranaryFS` builds — the client's
 //! `--direct-s3` route and the server's object store: the one `object_store`
 //! would build, except that it never follows a redirect.
 //!

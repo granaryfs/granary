@@ -45,7 +45,7 @@
 //! supports it, with a reseeding fallback otherwise. A *live* snapshot
 //! of a running process or virtual machine restored into several running
 //! copies can repeat their next outputs where the platform offers neither
-//! clone detection nor prediction resistance, so a granary process is
+//! clone detection nor prediction resistance, so a `GranaryFS` process is
 //! never cloned live. Cloning a cold image is fine: each boot seeds from
 //! the operating system.
 //!

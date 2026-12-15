@@ -203,7 +203,7 @@ pub enum SnapshotError {
     /// A directory entry declared `EntryKind::Fifo` or `EntryKind::Socket`.
     /// A reserved entry is a decode-time refusal rather than a
     /// mount-time surprise: a manifest built by something other than
-    /// granary's own harvester could carry one, and the mount does not
+    /// `GranaryFS`'s own harvester could carry one, and the mount does not
     /// attempt to materialise a type it has no working handler for. Refusing
     /// here — rather than at `attr_for` or `list_dir_plus`, both of which
     /// also refuse it — means a snapshot carrying one never mounts at all,

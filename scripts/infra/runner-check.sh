@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# Check that a VM meets what granary's CI jobs assume of a self-hosted runner.
+# Check that a VM meets what GranaryFS's CI jobs assume of a self-hosted runner.
 # Run INSIDE the guest as root, after the runner is registered:
 #   runner-check.sh [RUNNER_USER]      (default: the runner unit's User=)
 #   runner-check.sh --light [RUNNER_USER] (light profile; all other checks kept)

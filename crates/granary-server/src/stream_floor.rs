@@ -16,7 +16,7 @@
 //! **TWO-SIDED ON PURPOSE, and the second side is the point.** A control that
 //! only proves "below the floor sheds" goes green on the exact event that
 //! invalidates the floor: if a hyper bump raises its pre-SETTINGS optimistic
-//! default, "16 sheds" stays true while granary's 100 quietly stops being
+//! default, "16 sheds" stays true while `GranaryFS`'s 100 quietly stops being
 //! enough. The row that notices THAT is the derivation gate, and it lives
 //! beside the constant —
 //! `granary-net/tests/accept_loop.rs::hypers_pre_settings_optimistic_cap_is_the_advertised_floor`,
@@ -786,7 +786,7 @@ async fn below_the_floor_the_shipped_client_sheds_the_optimistic_excess() {
 /// **The client is `h2` directly, pinned to the SAME optimistic cap the floor
 /// claims** (`initial_max_send_streams(H2_ADVERTISED_STREAM_FLOOR)`), so it
 /// bursts exactly as a hyper client does — bare `h2`'s own default is
-/// `usize::MAX`, which would make this row about a client granary does not
+/// `usize::MAX`, which would make this row about a client `GranaryFS` does not
 /// intend to serve. What it adds over the row above is the REASON CODE,
 /// which `HttpStore` cannot supply because it stringifies the chain.
 ///

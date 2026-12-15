@@ -6,7 +6,7 @@
 The Linux 0.4 bundle includes a per-receipt view supervisor, an authorization
 gateway unit, a sysusers file and a Caddy route snippet. Use a trusted
 installation directory controlled by the administrator. The package is
-installed and enabled separately from the core Granary client and server.
+installed and enabled separately from the core GranaryFS client and server.
 
 ## Install the units and identity
 
@@ -57,7 +57,7 @@ the verified release and calculate its BLAKE3 digest with
 
 The per-receipt service resolves the sequence and signed root from the
 receipt. It compares the origin and publisher with the trusted configuration,
-mounts with the trusted publisher key, and checks Granary's reported signed
+mounts with the trusted publisher key, and checks GranaryFS's reported signed
 root and sequence. A bounded worker checks the private tree for regular files
 and directories and reads the probe before the service publishes the
 read-only serving bind. systemd completes startup when the supervisor reports
@@ -124,7 +124,7 @@ mount privileges, `/dev/fuse`, Python 3, OpenSSL, curl
 and the usual Linux mount utilities. Supply a local 0.4 bundle and trusted
 binaries with the container's architecture and userspace compatibility.
 The lab installs the files in the test container, starts local MinIO and
-Granary, and exercises the actual service manager.
+GranaryFS, and exercises the actual service manager.
 
 ```sh
 python3 scripts/artifact-systemd-lab.py \

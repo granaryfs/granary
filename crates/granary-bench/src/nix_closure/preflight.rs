@@ -113,7 +113,7 @@ pub trait NixHost {
 pub struct PublicationReceipt {
     /// [`ClosurePlan::descriptor_id`] of the published plan.
     pub descriptor: GrainId,
-    /// The Granary volume.
+    /// The `GranaryFS` volume.
     pub volume: String,
     /// The signed root's sequence number.
     pub seq: u64,

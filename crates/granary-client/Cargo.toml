@@ -45,7 +45,7 @@ granary-net = { path = "../granary-net" }
 granary-store = { path = "../granary-store" }
 # object_store. `AmazonS3Builder` is not reachable through
 # granary-store, which exports no object_store type (its `http_client`
-# exports `NoRedirectConnector`, a granary type implementing object_store's
+# exports `NoRedirectConnector`, a GranaryFS type implementing object_store's
 # `HttpConnector` trait); `publish` is generic over `R: RootStore + BinStore` and names no
 # backend type at all, which is what lets the sim drive it against fakes.
 # This stays a NORMAL dependency because the lib's own `http_store` and
@@ -154,7 +154,7 @@ rustix = { version = "=1.1.6", features = ["fs"] }
 [dev-dependencies]
 granary-net = { path = "../granary-net", features = ["connection-card-fixtures"] }
 # The stub servers the HttpStore suite drives: a real TLS listener that
-# answers the adversarial rows a conforming granary server never sends.
+# answers the adversarial rows a conforming GranaryFS server never sends.
 # `test-util`: `tokio::time::{pause, advance}` is what
 # makes the per-seam-call deadline rows instant rather than real
 # wall-clock waits of up to the production figure — zero new

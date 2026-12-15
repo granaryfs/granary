@@ -67,7 +67,7 @@ impl Command {
     }
 }
 
-const DESCRIPTION: &str = "Granary distributes versioned filesystem trees.";
+const DESCRIPTION: &str = "GranaryFS distributes versioned filesystem trees.";
 const SYNOPSIS: &str = "gran [options] <command>";
 
 /// Bare `gran`: a short orientation on stderr, plain, exit 2. Its synopsis
@@ -92,7 +92,7 @@ const PUBLISH_HELP: &str = "gran publish <store-dir> <source-dir> <volume> \
          \x20        This flag requires authority publication, which trusts only the signing\n\
          \x20        key by default. An explicit set must include the signing key.";
 const UMOUNT_HELP: &str = "gran umount <mountpoint>\n\
-         \x20        Detach a granary mount from a DIFFERENT process than the one \
+         \x20        Detach a GranaryFS mount from a DIFFERENT process than the one \
          serving\n\
          \x20        it: closes nothing itself, detaches the kernel mount, then \
          verifies\n\
@@ -226,7 +226,7 @@ const COMMANDS: &[Command] = &[
         ..Command::new(
             "addon",
             "gran addon <name> [arguments]\n\n  artifact  Manage artifact distribution releases (optional install)",
-            "Run a separately installed Granary add-on",
+            "Run a separately installed GranaryFS add-on",
             &[],
             &[],
         )

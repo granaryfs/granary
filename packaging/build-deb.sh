@@ -66,7 +66,7 @@ Maintainer: Adrian Ana <adrian@adrianana.com>
 
 Package: granary
 Architecture: any
-Description: Granary filesystem client and server
+Description: GranaryFS filesystem client and server
 CONTROL
 shlibs=$(dpkg-shlibdeps -O -e"$package_dir/usr/bin/gran" -e"$package_dir/usr/bin/granary-server")
 depends=${shlibs#shlibs:Depends=}
@@ -85,8 +85,8 @@ Priority: optional
 Depends: $depends
 Installed-Size: $installed_size
 Homepage: https://github.com/granaryfs/granary
-Description: Granary filesystem client and server
- Command-line client and server for publishing and reading Granary volumes.
+Description: GranaryFS filesystem client and server
+ Command-line client and server for publishing and reading GranaryFS volumes.
 CONTROL
 
 dpkg-deb --root-owner-group --build "$package_dir" "$archive"

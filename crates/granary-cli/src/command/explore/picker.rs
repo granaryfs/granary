@@ -240,7 +240,7 @@ fn perform(request: Request) -> Result<Reply, String> {
                 Action::Choose { browse } => match root.kind()? {
                     Some(kind) => Ok(Reply::Selected(Candidate::new(path, kind, root))),
                     None if browse => listing(root, None),
-                    None => Err("Choose a Granary store or cache folder.".into()),
+                    None => Err("Choose a GranaryFS store or cache folder.".into()),
                 },
             }
         }

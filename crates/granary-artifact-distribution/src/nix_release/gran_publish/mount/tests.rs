@@ -13,6 +13,19 @@ use crate::nix_release::gran_publish::tests::{MANIFEST, PUBLISHER, ROOT, checked
 use crate::nix_release::release::DESCRIPTOR_FILE;
 use crate::nix_release::tests::{NAR_PATH, Scratch, closure};
 
+#[test]
+fn still_mounted_refusal_names_granaryfs() {
+    let mountpoint = Path::new("/verify/mount");
+    let mountinfo = b"48 25 0:31 / /verify/mount ro - fuse.gran gran ro\n";
+    let at_path = require_mount_absent(crate::mount_at(mountinfo, mountpoint), || Ok(false));
+    let by_id = require_mount_absent(crate::mount_at(b"", mountpoint), || Ok(true));
+    for result in [at_path, by_id] {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "GranaryFS FUSE mount is still present");
+    }
+}
+
 struct Script {
     tree: PathBuf,
     reports: VecDeque<String>,

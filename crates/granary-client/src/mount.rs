@@ -41,7 +41,7 @@ mod ram;
 /// (composefs `digest=`, dm-verity, `/ipfs`); wherever the root is
 /// discovered over the network and mutable it is mandatory or
 /// default-on (CernVM-FS, IPNS, `OSTree`, Nix, stargz-snapshotter).
-/// granary's mount discovers its head from the store's hint or
+/// `GranaryFS`'s mount discovers its head from the store's hint or
 /// `max_seq`, so silent omission is the one shape the field never
 /// sanctions.
 #[derive(Debug, Clone)]
@@ -961,7 +961,7 @@ impl<R> MountSession<R> {
     /// record is what forced the cold metadata-acquisition benchmark's
     /// counted and timed repetitions apart; the content read is ~100,000 grains.
     ///
-    /// **What it is FOR.** The cold whole-tree read measured granary
+    /// **What it is FOR.** The cold whole-tree read measured `GranaryFS`
     /// 3.54x slower than CernVM-FS while moving 0.09%
     /// different bytes, and the reading offered for that gap is that
     /// this path is serial. Each callback fetches one grain or an opt-in

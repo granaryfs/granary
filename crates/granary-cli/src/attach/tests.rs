@@ -366,7 +366,7 @@ fn control_mount_capture_keeps_refusal_detail() {
     let mut cases = 0;
     for reason in [
         None,
-        Some("refusing: the target carries a mount that is not granary's"),
+        Some("refusing: the target carries a mount that is not GranaryFS's"),
         Some("refusing: missing, duplicate or malformed FUSE user_id"),
         Some("refusing: mountinfo exceeded its read bound"),
     ] {
@@ -441,11 +441,11 @@ fn control_mount_capture_refuses_ambiguous_rows() {
         (vec![mount], None),
         (
             vec![],
-            Some("expected exactly one granary FUSE row, found 0"),
+            Some("expected exactly one GranaryFS FUSE row, found 0"),
         ),
         (
             vec![mount, mount],
-            Some("expected exactly one granary FUSE row, found 2"),
+            Some("expected exactly one GranaryFS FUSE row, found 2"),
         ),
         (
             vec![mount_table::ControlMount { owner: 6, ..mount }],
@@ -1106,7 +1106,25 @@ fn parse_mount_pin_is_required() {
         .map(|s| osstr(s))
         .collect();
     let err = parse_mount(&args).expect_err("no --pin must be refused");
-    assert!(err.contains("--pin"), "got: {err}");
+    assert!(
+        err.starts_with(
+            "--pin sha256/... is required: gran mount reads through a GranaryFS server"
+        ),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn parse_mount_refuses_explicit_blank_pins_with_mount_advice() {
+    for blank in ["", "   "] {
+        let args = mount_argv(&["--trust-server", "--pin", blank]);
+        let err = parse_mount(&args).expect_err("an explicit blank --pin must be refused");
+        assert!(
+            err.starts_with("--pin: names no pins")
+                && err.contains("`gran mount` reads only through a pinned GranaryFS server"),
+            "the refusal must name the flag and mount's transport, got: {err}"
+        );
+    }
 }
 
 #[test]
@@ -1904,21 +1922,19 @@ fn umount_preflight_verdict_authorizes_all_gran() {
     assert!(umount_preflight_verdict(Ok(TargetRows::AllGran)).is_ok());
 }
 
-/// The pre-check answering "not a granary
-/// mount" is a REFUSAL, not a silent skip that lets `detach_unmount`
-/// run anyway.
+/// The pre-check refuses an absent mount before `detach_unmount` can run.
 #[test]
 fn umount_preflight_verdict_refuses_absent() {
     let err = umount_preflight_verdict(Ok(TargetRows::Absent))
-        .expect_err("a target that is not a granary mount must be refused");
-    assert!(err.contains("not a granary mount"));
+        .expect_err("a target that is not a GranaryFS mount must be refused");
+    assert!(err.contains("not a GranaryFS mount"));
 }
 
 /// BOTH `Mixed` shapes must be refused —
 /// `umount2` detaches the TOPMOST mount regardless of whether a
-/// granary mount is anywhere else in the stack — with the refusal's
+/// `GranaryFS` mount is anywhere else in the stack — with the refusal's
 /// OWN message asserted, not just `is_err()`: it must name that the
-/// target carries a mount that is not granary's and that `umount2`
+/// target carries a mount that is not `GranaryFS`'s and that `umount2`
 /// detaches the topmost one.
 #[test]
 fn umount_preflight_verdict_refuses_mixed_naming_the_condition() {
@@ -1928,13 +1944,11 @@ fn umount_preflight_verdict_refuses_mixed_naming_the_condition() {
     ] {
         let err = umount_preflight_verdict(Ok(mixed))
             .expect_err("an over-mounted target must be refused, regardless of any_gran");
-        assert!(
-            err.contains("not granary's"),
-            "expected the message to name that the target carries a non-granary mount: {err}"
-        );
-        assert!(
-            err.to_lowercase().contains("topmost"),
-            "expected the message to name that umount2 detaches the TOPMOST mount: {err}"
+        assert_eq!(
+            err,
+            "refusing: the target carries a mount that is not GranaryFS's, and umount2 detaches \
+             only the TOPMOST mount at a path — this command will not detach a mount it cannot \
+             attest is GranaryFS's own"
         );
     }
 }
@@ -1946,7 +1960,10 @@ fn umount_preflight_verdict_refuses_mixed_naming_the_condition() {
 fn umount_preflight_verdict_refuses_err() {
     let err = umount_preflight_verdict(Err(std::io::Error::other("boom")))
         .expect_err("an inconclusive pre-check must be refused, never treated as permission");
-    assert!(err.contains("could not verify"));
+    assert_eq!(
+        err,
+        "could not verify it is a GranaryFS mount before detaching (boom) — refusing rather than guessing"
+    );
 }
 
 #[test]
@@ -1961,7 +1978,7 @@ fn umount_postcheck_verdict_maps_every_target_rows_variant() {
         assert_eq!(
             verdict.is_err(),
             still_mounted,
-            "{rows:?} must {} a granary mount still present",
+            "{rows:?} must {} a GranaryFS mount still present",
             if still_mounted {
                 "report"
             } else {
@@ -1978,8 +1995,8 @@ fn umount_postcheck_verdict_maps_every_target_rows_variant() {
 }
 
 /// The pre-flight and the post-check must DISAGREE on `AllGran`: the
-/// pre-flight authorizes it (this is unambiguously granary's mount, so
-/// detach it) and the post-check refuses it (granary's mount is still
+/// pre-flight authorizes it (this is unambiguously `GranaryFS`'s mount, so
+/// detach it) and the post-check refuses it (`GranaryFS`'s mount is still
 /// here after the detach, so the detach failed). A refactor that
 /// unified the two into one predicate would be silent without this.
 #[test]

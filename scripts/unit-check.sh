@@ -1058,7 +1058,7 @@ c9_lint() {
 # it. The [Unit] directives are included
 # alongside the service and install directives.
 REQUIRED_PINS=(
-  'Description=granary read-only mount %i'
+  'Description=GranaryFS read-only mount %i'
   'After=network-online.target'
   'Wants=network-online.target'
   'Type=exec'

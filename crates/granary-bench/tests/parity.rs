@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The parity gate. If the sweep's chunker is not granary's chunker at
-//! granary's tuple, every number in the milestone is about a different
-//! filesystem.
+//! The sweep's CDC arm must reproduce `GranaryFS` chunk boundaries at the
+//! shipped tuple. Different boundaries invalidate the benchmark comparison.
 
 use granary_bench::chunk::Arm;
 use granary_bench::tuple::{GrainTuple, SHIPPED_NORMALIZATION};

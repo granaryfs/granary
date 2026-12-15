@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pure logic for granary: formats, chunking, protocol types.
+//! Pure logic for `GranaryFS`: formats, chunking, protocol types.
 //! No I/O, no tokio, no wall clocks — enforced by `deny.core.toml`,
 //! the isolated `cargo check -p granary-core` CI gate, and clippy seams.
 

@@ -128,7 +128,7 @@ fn seam_read_bound(offset: u64, len: u32) -> u64 {
 /// **`Unavailable` is unreachable from the server's own store too, for
 /// the same reason.** It is produced by `granary-client`'s `HttpStore`
 /// mapping a wire `503` — a CLIENT-side classification of
-/// a response FROM a granary server. `granary-store`'s adapter, which is
+/// a response FROM a `GranaryFS` server. `granary-store`'s adapter, which is
 /// what this server's own seam actually is, never constructs it. Kept
 /// here rather than left out for the same compile-time-exhaustiveness
 /// reason as `InvalidVolume`.
@@ -184,7 +184,7 @@ fn seam_failure(error: &RootStoreError) -> Outcome {
 ///
 /// The most of a seam failure's own text that reaches a log line.
 ///
-/// **A bound, and not tidiness.** The text this clips is not granary's:
+/// The upstream error message can contain externally supplied text.
 /// `granary-store` builds [`RootStoreError::Backend`] from
 /// `object_store::Error`'s `Display`, and `object_store` 0.14.1's
 /// `RequestError::Status` and `RequestError::Response` arms embed the
@@ -324,7 +324,7 @@ fn log_seam_failure(error: &RootStoreError) {
 ///
 /// **A different family from [`seam_kind`]'s, and the difference is the
 /// point.** A `RootStoreError` is the store REPORTING that it failed,
-/// and it arrives with the store's own words. These are granary
+/// and it arrives with the store's own words. These are `GranaryFS`
 /// detecting that the store answered successfully with something its
 /// contract forbids — it did not fail, it LIED — and there are no words
 /// to carry, only the rule. An operator needs to tell those apart
@@ -786,7 +786,7 @@ pub(crate) async fn put_root<R: RootStore + BinStore>(
 /// The body is the stored bytes **byte for byte**: no canonicalising, no
 /// re-encoding, no repair (§2.1.1, §13.2 item 2). Only a non-canonical
 /// stored object can tell a conforming server from one that re-encodes on
-/// read, and only a bucket write outside granary produces one.
+/// read, and only a bucket write outside `GranaryFS` produces one.
 ///
 /// `Ok(None)` is `404` + `not-found` and is **not an error**: it is the
 /// cheap negative a forward probe asks for constantly, and §8.1 maps the

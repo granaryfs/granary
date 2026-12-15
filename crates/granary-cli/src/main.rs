@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2393
+// @file-disposition-lines: 2387
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
-//! `gran` — the granary CLI. `gran thresh <file>` prints the grain
+//! `gran` — the `GranaryFS` CLI. `gran thresh <file>` prints the grain
 //! table (offset, length, grain id) and the pinned chunker algorithm, version and parameters.
 //! `gran harvest <source-dir> <store-dir>` walks a source tree
 //! into a local CAS store and prints its manifest root id + stats.
@@ -41,9 +41,9 @@ use std::process::ExitCode;
 
 use granary_client::{
     AmbientNetwork, Cache, CacheOrigin, ClientTotals, HeadContext, HttpStore, PublishSummary,
-    ResolveError, ResolveOutcome, ResolveTarget, RootVerifier, Store, WireByteHandle, harvest,
-    open_regular_read, resolve_at_verified, resolve_head_verified, resolve_head_verified_live,
-    wire_snapshot_trio_is_valid, write_client_snapshot,
+    ResolveError, ResolveOutcome, ResolveTarget, RootVerifier, RouteError, Store, WireByteHandle,
+    harvest, open_regular_read, resolve_at_verified, resolve_head_verified,
+    resolve_head_verified_live, wire_snapshot_trio_is_valid, write_client_snapshot,
 };
 use granary_core::binstore::BinStore;
 use granary_core::clock::Clock;
@@ -787,24 +787,24 @@ impl NoPinsRemedy {
     fn advice(self) -> &'static str {
         match self {
             Self::RecoverHasNoSecondRoute => {
-                ". `gran recover` requires a pinned granary server; unset an empty GRANARY_TLS_PINS or supply --pin sha256/..."
+                ". `gran recover` requires a pinned GranaryFS server; unset an empty GRANARY_TLS_PINS or supply --pin sha256/..."
             }
             Self::PublishMayOptOutToTheBucket => {
                 " (unset the variable if that is what you meant), or opt out to the \
                  bucket with --direct-s3 --bucket <name>"
             }
             Self::ReadHasNoSecondRoute => {
-                ". `gran cat` reads only through a pinned granary server: there is no \
+                ". `gran cat` reads only through a pinned GranaryFS server: there is no \
                  unpinned route to fall back to, and GRANARY_TLS_PINS is not read on \
                  this path"
             }
             Self::MountHasNoSecondRoute => {
-                ". `gran mount` reads only through a pinned granary server: there is no \
+                ". `gran mount` reads only through a pinned GranaryFS server: there is no \
                  unpinned route to fall back to, and GRANARY_TLS_PINS is not read on \
                  this path"
             }
             Self::ExploreHasNoSecondRoute => {
-                ". `gran explore --status` reads only through a pinned granary server: \
+                ". `gran explore --status` reads only through a pinned GranaryFS server: \
                  there is no unpinned route to fall back to, and GRANARY_TLS_PINS is not \
                  read on this path"
             }
@@ -994,14 +994,8 @@ fn parse_publish_checked(
         )?);
     }
     if pins.is_none() && !direct_s3 {
-        // NAME BOTH OPTIONS, and never fall back to the bucket. An
-        // operator who forgot to set the pins is exactly the person a
-        // silent fallback would publish without them.
-        return Err(format!(
-            "no transport chosen: publish through a granary server with \
-             --pin sha256/... (or {ENV_TLS_PINS}), or opt out to the bucket \
-             with --direct-s3 --bucket <name>"
-        ));
+        // Keep the missing-transport refusal ahead of endpoint validation.
+        return Err(RouteError::NoTransport.to_string());
     }
     if pins.is_some() && direct_s3 {
         return Err(format!(
@@ -1012,7 +1006,7 @@ fn parse_publish_checked(
     // A server route refuses a bucket in both this parser and `open_publish_route`.
     if pins.is_some() && bucket.is_some() {
         return Err(format!(
-            "--pin (or {ENV_TLS_PINS}) publishes THROUGH a granary server, which never \
+            "--pin (or {ENV_TLS_PINS}) publishes THROUGH a GranaryFS server, which never \
              names a bucket, and --bucket names one; choose one — drop --bucket, or opt \
              out to the bucket with --direct-s3 --bucket <name>"
         ));
@@ -1655,7 +1649,7 @@ fn explicit_cat_connection(
         .ok_or_else(|| "volume name is not valid UTF-8".to_owned())?;
     if pins.is_empty() {
         return Err(format!(
-            "--pin sha256/... is required: cat reads through a granary server over pinned \
+            "--pin sha256/... is required: cat reads through a GranaryFS server over pinned \
              TLS, and there is no unpinned route. {ENV_TLS_PINS} is NOT read on this path \
              — an exported value does not supply this, deliberately (see `parse_cat`){PROFILE_HINT}"
         ));

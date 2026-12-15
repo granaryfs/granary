@@ -221,6 +221,6 @@ with tempfile.TemporaryDirectory(prefix="gran-explore-verify-") as scratch:
         (store / "granary-cache").write_text("granary-cache-version 1\n")
         check_view(binary, store, b"Cannot inspect", b"BOTH a store marker and a cache marker")
     elif case == "neither":
-        check_view(binary, source, b"Cannot inspect", b"neither a granary")
+        check_view(binary, source, b"Cannot inspect", b"neither a GranaryFS")
     else:
         raise AssertionError(f"unknown case {case}")

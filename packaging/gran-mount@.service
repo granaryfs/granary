@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# granary read-only mount, one instance per configured mount.
+# GranaryFS read-only mount, one instance per configured mount.
 # Configuration: /etc/granary/mounts/<instance>.env — see docs/operating-a-mount.md.
 #
 # THE INSTANCE NAME IS THE VOLUME NAME. ExecStart passes %i, never
@@ -28,7 +28,7 @@
 # overclaim — systemd fails the unit after TimeoutStartSec (90 s default).
 
 [Unit]
-Description=granary read-only mount %i
+Description=GranaryFS read-only mount %i
 Documentation=file:///usr/share/doc/granary/operating-a-mount.md
 After=network-online.target
 Wants=network-online.target

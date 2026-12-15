@@ -4,7 +4,7 @@
 //! Grain-size benchmark harness (dev-only, never shipped).
 //!
 //! The harness answers ONE question: which `(min, avg, max)` grain
-//! tuple should granary ship, given the measured trade — dedup improves
+//! tuple should `GranaryFS` ship, given the measured trade — dedup improves
 //! at small grains (ceiling 1.688 at 8 KiB vs 1.231 at 1 MiB) while
 //! per-grain compression (+61.4% at 8 KiB vs +4.0% at 1 MiB) and index
 //! bytes get worse. The chunk-size curve is the by-product.

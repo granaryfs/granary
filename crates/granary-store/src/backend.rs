@@ -95,7 +95,7 @@ fn conditional_token(cached: Option<&HintToken>) -> Option<&str> {
     cached.filter(|t| !t.0.is_empty()).map(|t| t.0.as_str())
 }
 
-/// The granary object-store surface over any `object_store` backend.
+/// The `GranaryFS` object-store surface over any `object_store` backend.
 #[derive(Debug)]
 pub struct GranaryStore<S: ObjectStore> {
     inner: S,
@@ -122,10 +122,10 @@ impl<S: ObjectStore> GranaryStore<S> {
     /// read it as covering names completely. The reserved-name registry
     /// (`granary_core::root::is_reserved_volume_name`) makes the
     /// opposite choice at this same boundary for this same caller, and
-    /// deliberately: DNS-1123 must bind EVERY writer including granary,
+    /// deliberately: DNS-1123 must bind EVERY writer including `GranaryFS`,
     /// because an illegal name cannot become a well-formed key for
-    /// anyone, so applying it to every call site costs granary nothing.
-    /// Reservation must NOT bind granary — a reserved name has to stay
+    /// anyone, so applying it to every call site costs `GranaryFS` nothing.
+    /// Reservation must NOT bind `GranaryFS` — a reserved name has to stay
     /// mintable by the project — so it is applied where a volume is
     /// CREATED, not on every key construction. A reserved name reaching
     /// these methods is therefore accepted, and correctly so.
@@ -479,7 +479,7 @@ impl<S: ObjectStore> GranaryStore<S> {
     /// "an object is already at this content-addressed key" — which is
     /// indistinguishable from a genuine dedup hit, because the write
     /// path never reads back what is there. A pre-planted GARBAGE
-    /// object at a key granary later wants is therefore treated as
+    /// object at a key `GranaryFS` later wants is therefore treated as
     /// landed: the publish proceeds, signs a root naming it, and no
     /// write path can ever overwrite or verify it.
     ///
@@ -592,7 +592,7 @@ impl<S: ObjectStore> GranaryStore<S> {
     ///
     /// # Errors
     /// [`RootStoreError::RefusedResponse`] when the advertised size or
-    /// the streamed body exceeds `cap` — granary's own refusal, which is
+    /// the streamed body exceeds `cap` — the adapter's own refusal, which is
     /// why it is not `Backend` (see that variant's docs);
     /// [`RootStoreError::NotFound`] for a missing object;
     /// [`RootStoreError::Backend`] otherwise.

@@ -16,7 +16,7 @@ use tokio::time::timeout;
 
 use super::super::GranProcess;
 use super::linux_tree::LinuxTree;
-use super::{MountHost, MountSession};
+use super::{MountHost, MountSession, require_mount_absent};
 
 const STARTUP: Duration = Duration::from_mins(1);
 const SHUTDOWN: Duration = Duration::from_secs(30);
@@ -91,12 +91,9 @@ impl ProcessMount {
     }
 
     fn confirm_unmounted(mountpoint: &Path, mount_id: Option<u64>) -> io::Result<()> {
-        if mounted(mountpoint)?.is_some()
-            || mount_id.map(mount_id_present).transpose()?.unwrap_or(false)
-        {
-            return Err(io::Error::other("Granary FUSE mount is still present"));
-        }
-        Ok(())
+        require_mount_absent(mounted(mountpoint), || {
+            Ok(mount_id.map(mount_id_present).transpose()?.unwrap_or(false))
+        })
     }
 }
 

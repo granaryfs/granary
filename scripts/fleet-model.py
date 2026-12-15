@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Seeded discrete-event model of a Granary read fleet (#157, #153).
+"""Seeded discrete-event model of a GranaryFS read fleet (#157, #153).
 
 MODELED, NOT MEASURED. Every output row carries `"label": "modeled"`.
 The model replays a fleet's demand against the read path's documented
 limits at the pinned source and reports work at four layers: client,
-site cache, Granary and backend. It answers which limit a fleet meets
+site cache, GranaryFS and backend. It answers which limit a fleet meets
 first under a stated hypothesis; it does not say how fast any real
 deployment is. Check projections against observed runs before quoting a
 number. Load-generator service_s includes connection setup, TLS and
@@ -116,13 +116,13 @@ drain estimate use the configured range size and backend service time.
 `peak_completed_permit_reads_per_s` counts service completions in the
 busiest one-second bucket, before delivery to the client. The backend's
 `peak_started_requests_per_s` counts logical requests in the busiest
-one-second bucket at backend service start, after Granary overhead.
+one-second bucket at backend service start, after GranaryFS overhead.
 Each max-seq counts as one logical LIST at every layer it visits, even
 though the client uses HTTP GET. CSV client_lists and backend_lists
 report those calls separately. LIST costs backend_list_latency_s regardless
 of pagination. Backend response_body_bytes and CSV backend_bytes count
 GET payloads only. Listing traffic is excluded. The backend layer's
-hits and coalesced counters describe work absorbed by the Granary shield.
+hits and coalesced counters describe work absorbed by the GranaryFS shield.
 The nominal installed head-poll rate uses the surviving installed population
 in outage runs, before applying arrival_fraction.
 
@@ -130,7 +130,7 @@ Transport results are conditional if connection or stream demand exceeds
 the documented limits. The model opens a connection when each client arrives
 and a site-cache connection on that site's first client arrival if caching is
 enabled. Clients scheduled beyond the horizon open neither. Connections are
-assigned by index modulo process count. Streams count from arrival at Granary
+assigned by index modulo process count. Streams count from arrival at GranaryFS
 through response delivery. The model applies the read-permit policy
 independently of those transport limits.
 
@@ -146,7 +146,7 @@ fixture. Its retention caps of 64 entries and 1 MiB are excluded.
 The projection assumes ordinary owned delivery. A successful fill is
 published when the origin returns. The leader, each coalesced waiter and
 each retained hit hold their permits through independent copies at
-site_bytes_per_s. Per-request Granary overhead can overlap a wait for
+site_bytes_per_s. Per-request GranaryFS overhead can overlap a wait for
 publication. Only the remaining overhead adds to copy or fallback latency.
 Copies do not contend for bandwidth.
 Optional pinned delivery is outside this projection.
@@ -161,15 +161,15 @@ Trace ranges use phase and index as identity. Missing status means 206.
 Ranges replay 206, 404 and 500. A 404 with error_token unknown-target
 fails at admission before any permit or backend work. A 404 with
 not-found or no token models a store miss. Other 404 tokens are rejected.
-Trace positions cannot link 429 or 503 attempts to retries. Live Granary
+Trace positions cannot link 429 or 503 attempts to retries. Live GranaryFS
 refusals are expected to be empty. Replay accepts recorded error bodies
 (at most 64 KiB), including for unknown-target, and counts those bytes
-only downstream from Granary. Store errors pay origin latency with zero payload.
+only downstream from GranaryFS. Store errors pay origin latency with zero payload.
 Missing requested_bytes means a full range for 206 and the configured
 range_bytes for errors. A request larger than a 206 body models a short read,
 successful at the server but terminal at the fetcher. Only full successful
 ranges incur overfetch. Non-range records default to 200. An explicit
-empty 404 for read_hint, max_seq, get_root or get_meta models Granary absence.
+empty 404 for read_hint, max_seq, get_root or get_meta models GranaryFS absence.
 Origin traces without error_token are assumed to carry not-found for
 these misses. Any other supplied token is refused. A missing hint can
 fall through to discovery. An empty max-seq, required root or metadata
@@ -185,7 +185,7 @@ Backend service has no dispatch timeout, as for the in-memory store.
 The S3 store's 30 s deadline and resulting 503s are outside this model.
 The client seam deadline (45 s plus whole seconds at 64 KiB/s of
 requested extent or operation cap, http_store.rs) is also omitted.
-Both omissions warn when crossed. Modeled dispatch includes Granary
+Both omissions warn when crossed. Modeled dispatch includes GranaryFS
 overhead, shield waits, fallback reads and shield copies. It excludes
 permit queueing and WAN delivery. A slow call can still succeed here.
 
@@ -712,7 +712,7 @@ class Fleet:
 
     def granary_conn_open(self, client):
         # Head, discovery and root reads stay authoritative and go to
-        # Granary directly, so each arriving client opens a connection there.
+        # GranaryFS directly, so each arriving client opens a connection there.
         # A cached site's first client also opens the site's fill connection.
         keys = [("client", client.cid)]
         if self.sites is not None:
@@ -910,7 +910,7 @@ class Fleet:
             s["shed_503"] += 1
         self.at(self.now + delay, self.client_response, op, ok)
 
-    # -- Granary --------------------------------------------------------
+    # -- GranaryFS --------------------------------------------------------
     def granary_arrive(self, op):
         self.count_kind(self.counters["granary"], op)
         self.streams_at_granary += 1

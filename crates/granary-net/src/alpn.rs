@@ -43,7 +43,7 @@ pub const ALPN_H2: &[u8] = b"h2";
 /// The HTTP/1.1 ALPN token (RFC 7301 §6, IANA registry).
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
-/// Every application protocol granary admits, and the only ones.
+/// Every application protocol `GranaryFS` admits, and the only ones.
 pub const GRANARY_ALPN: [&[u8]; 2] = [ALPN_H2, ALPN_HTTP11];
 
 /// The HTTP version an admitted connection is served with.

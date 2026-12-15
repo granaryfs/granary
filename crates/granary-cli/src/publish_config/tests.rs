@@ -397,7 +397,7 @@ fn pin_errors_keep_verifier_details_and_existing_refusal_order() {
         );
         assert_eq!(
             parse(&["--pin", pins, "--bucket", "b"]).unwrap_err(),
-            "--pin (or GRANARY_TLS_PINS) publishes THROUGH a granary server, which never names a bucket, and --bucket names one; choose one — drop --bucket, or opt out to the bucket with --direct-s3 --bucket <name>"
+            "--pin (or GRANARY_TLS_PINS) publishes THROUGH a GranaryFS server, which never names a bucket, and --bucket names one; choose one — drop --bucket, or opt out to the bucket with --direct-s3 --bucket <name>"
         );
     }
     for (fallback, expected) in [

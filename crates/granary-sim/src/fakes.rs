@@ -901,7 +901,7 @@ fn traced(err: &RootStoreError) -> TraceError {
         // which carry no advertised length and no stream, so there is
         // nothing for a bound to catch. `Unavailable` is likewise
         // unproduceable here: it is `granary-client`'s `HttpStore`
-        // classifying a wire `503` from a granary SERVER, and `SimStore`
+        // classifying a wire `503` from a GranaryFS server, and `SimStore`
         // is neither that client nor anything downstream of one.
         // `Elapsed` is the same shape
         // again — `HttpStore`'s own per-seam-call deadline, cutting a

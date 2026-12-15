@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-/// An operator-attested binding between a native release and a verified Granary view.
+/// An operator-attested binding between a native release and a verified `GranaryFS` view.
 #[derive(Debug, Deserialize)]
 pub struct Receipt {
     version: u32,

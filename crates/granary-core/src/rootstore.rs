@@ -196,7 +196,7 @@ const _: () = {
 };
 
 /// An opaque store version token (an `ETag` on S3/`MinIO`). ECHOED
-/// verbatim — granary never derives, parses, or compares it against
+/// verbatim — `GranaryFS` never derives, parses, or compares it against
 /// anything but a token the store gave it (`MinIO` returns
 /// `version: None`, so the `ETag` alone is the token).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,13 +250,13 @@ pub enum RootStoreError {
         /// The rule the name violated, rendered.
         reason: String,
     },
-    /// GRANARY refused the store's response before its bytes were used:
+    /// `GranaryFS` refused the store's response before its bytes were used:
     /// the object is larger than the cap that read path enforces, or the
     /// backend answered an extent the request never asked for.
     ///
     /// Deliberately NOT [`Self::Backend`], which is "anything else the
     /// backend REPORTED". Nothing is reported here — the backend
-    /// answered successfully and granary declined the answer. The
+    /// answered successfully and `GranaryFS` declined the answer. The
     /// distinction is what a relaying caller needs: a transport error
     /// invites a retry, while an object that exceeds a frozen format cap
     /// will exceed it again on every attempt.
@@ -420,7 +420,7 @@ impl std::fmt::Display for RootStoreError {
             // Two routes construct this variant and only one of them has
             // an object store: `granary-store`'s adapter wraps an
             // `object_store::Error`, and `granary-client`'s `HttpStore`
-            // wraps a transport failure against a granary SERVER.
+            // wraps a transport failure against a GranaryFS server.
             //
             // `store` is the noun this trait is named for, the one
             // [`Self::RefusedResponse`] above already renders ("refused

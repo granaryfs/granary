@@ -3,7 +3,7 @@
 
 //! Misreading the kernel's account of what is mounted decides a mount state
 //! the path does not have — a target reported free while a filesystem is
-//! mounted there, and a granary-labelled mount read as gone while it stands.
+//! mounted there, and a FUSE mount labelled `gran` reported as gone while it stands.
 //!
 //! **What this module deliberately does NOT list among those
 //! consequences:** *"detaching a filesystem this process did not attach"*.
@@ -79,7 +79,7 @@ pub(super) fn control_mounts_in(
     let rows = granary_fuse::mountinfo_rows_at(bytes, path)?;
     if rows.iter().any(|row| !row.fuse || row.source != b"gran") {
         return Err(std::io::Error::other(
-            "refusing: the target carries a mount that is not granary's",
+            "refusing: the target carries a mount that is not GranaryFS's",
         ));
     }
     let mut mounts = Vec::new();
@@ -475,29 +475,29 @@ fn is_fuse_family_fstype(fstype: &[u8]) -> bool {
 
 /// What the rows naming one exact target say — which is not the same
 /// question in the two places it is asked. The PRE-FLIGHT must know that
-/// the thing `umount2` will detach is a granary mount; the POST-CHECK
-/// must know whether any granary mount is still there.
+/// the thing `umount2` will detach is a `GranaryFS` mount; the POST-CHECK
+/// must know whether any `GranaryFS` mount is still there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TargetRows {
     /// No row names this target.
     Absent,
-    /// Every row naming this target is a granary mount.
+    /// Every row naming this target is a `GranaryFS` mount.
     AllGran,
-    /// At least one row naming this target is NOT a granary mount, so
+    /// At least one row naming this target is NOT a `GranaryFS` mount, so
     /// the target is over-mounted (or shares its name with something
-    /// else). `any_gran` says whether a granary mount is among them.
+    /// else). `any_gran` says whether a `GranaryFS` mount is among them.
     Mixed { any_gran: bool },
 }
 
 /// What every row in `findmnt -rno TARGET,FSTYPE,SOURCE`'s raw output
 /// (`stdout`) says about `target`: `gran umount`'s verification rule is to
-/// inspect EVERY matching row, not the first. A lower granary row
+/// inspect EVERY matching row, not the first. A lower `GranaryFS` row
 /// cannot establish the type of an over-mounted target. The pre-flight
 /// and post-check ask DIFFERENT questions of the same data (see
 /// [`TargetRows`]'s own doc): the pre-flight must know that the thing
-/// `umount2` will detach really is a granary mount, and only "every row
-/// here is granary's" answers that; the post-check must know whether
-/// ANY granary mount is still there.
+/// `umount2` will detach really is a `GranaryFS` mount, and only "every row
+/// here is `GranaryFS`'s" answers that; the post-check must know whether
+/// ANY `GranaryFS` mount is still there.
 ///
 /// **SOURCE alone is not proof.** `FSName("gran")`
 /// (`granary-fuse`'s `session_config`) sets the mount SOURCE to the
@@ -571,7 +571,7 @@ pub(super) enum TargetRows {
 /// three fields up front would let ONE row anywhere in the WHOLE mount
 /// table whose FSTYPE or SOURCE fails to decode make this return `None`
 /// for every other row too — including rows for completely unrelated
-/// mounts: a healthy granary mount would become un-unmountable because
+/// mounts: a healthy `GranaryFS` mount would become un-unmountable because
 /// of some OTHER filesystem's odd row, and a SUCCESSFUL detach would
 /// report "could not verify the unmount". Deciding TARGET first and
 /// `continue`-ing past a non-matching row WITHOUT decoding its

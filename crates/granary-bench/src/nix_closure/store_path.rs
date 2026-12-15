@@ -3,7 +3,7 @@
 
 //! Store object basenames: `<32-char nix32 hash>-<name>` under one store
 //! directory. The basename is also the object's relative staging name, so it
-//! must pass the Granary name validator unchanged — it is never rewritten.
+//! must pass the `GranaryFS` name validator unchanged — it is never rewritten.
 
 use core::fmt;
 
@@ -24,7 +24,7 @@ pub const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 /// A validated store object basename, e.g.
 /// `dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3`.
 ///
-/// Ordering is memcmp of the bytes, the same order Granary manifests use.
+/// Ordering is memcmp of the bytes, the same order `GranaryFS` manifests use.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StoreBasename(String);
 
@@ -35,7 +35,7 @@ pub enum StorePathError {
     NotInStore,
     /// The basename does not have the `<hash>-<name>` shape.
     Shape(&'static str),
-    /// The basename is a valid Nix name but not a valid Granary entry name.
+    /// The basename is a valid Nix name but not a valid `GranaryFS` entry name.
     Name(NameError),
 }
 
@@ -58,7 +58,7 @@ impl StoreBasename {
     /// [`StorePathError::Shape`] when the hash part is not 32 nix32
     /// characters, the separator is missing, or the name part is empty, too
     /// long or uses a character Nix does not allow;
-    /// [`StorePathError::Name`] when Granary's name rules refuse it.
+    /// [`StorePathError::Name`] when `GranaryFS`'s name rules refuse it.
     pub fn parse(basename: &str) -> Result<Self, StorePathError> {
         let bytes = basename.as_bytes();
         let (hash, rest) = bytes
@@ -89,7 +89,7 @@ impl StoreBasename {
                 "name part has a character Nix refuses",
             ));
         }
-        // The shape rules above already exclude every name Granary refuses
+        // The shape rules above already exclude every name GranaryFS refuses
         // (a basename starts with a nix32 character and is at most 244
         // bytes), so this cannot fail today. It stays so that "the staging
         // name is a valid entry name" is enforced by the validator itself,

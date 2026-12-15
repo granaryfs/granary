@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 name: Bug report
-description: Report a reproducible problem in Granary.
+description: Report a reproducible problem in GranaryFS.
 body:
   - type: markdown
     attributes:

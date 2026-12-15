@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [Unit]
-Description=Verified Granary artifact release %i
+Description=Verified GranaryFS artifact release %i
 Wants=network-online.target
 After=network-online.target
 

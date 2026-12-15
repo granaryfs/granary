@@ -43,7 +43,7 @@
 //!
 //! No zstd checksum flag and content-size default left ON: both match
 //! what granary-bench measured; the inner
-//! content-size field is never read by granary code, and blake3
+//! content-size field is never read by `GranaryFS` code, and blake3
 //! subsumes the checksum.
 
 use granary_core::binfmt::{FRAME_HEADER_LEN, decode_frame_header, encode_frame_header};
@@ -99,7 +99,7 @@ pub enum CodecError {
     /// The payload is not exactly ONE zstd frame (decompress law 2 —
     /// a second frame, a skippable frame, or trailing bytes follow the
     /// first frame). Typed separately from [`CodecError::FrameInvalid`]
-    /// because this is granary's own canonicality law, not a zstd
+    /// because this is `GranaryFS`'s own canonicality law, not a zstd
     /// verdict: a test asserting THIS variant proves the single-frame
     /// check fired, not that zstd happened to choke.
     PayloadNotSingleFrame {

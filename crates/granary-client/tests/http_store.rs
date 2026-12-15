@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `HttpStore` against stub TLS servers that answer the way a conforming
-//! granary server never does.
+//! `GranaryFS` server never does.
 //!
 //! **A conforming peer cannot test this client.** §13.1 item 3 says so
-//! outright: a real granary server sends `Granary-Error: not-found` on
+//! outright: a real `GranaryFS` server sends `Granary-Error: not-found` on
 //! every success-`404`, so a client driven only against one never executes
 //! either refusal — and a client that mapped a bare `404` to `Ok(None)`
 //! would pass every test in the document. The same holds for the over-long
@@ -762,7 +762,7 @@ async fn a_dead_port_does_not_blame_the_pin() {
     );
     // What it must say INSTEAD. Not an exact match: the tail is the
     // platform's own `strerror` (errno 61 on macOS, 111 on Linux), so
-    // the row pins the two clauses granary is responsible for and lets
+    // the row pins the two clauses the client is responsible for and lets
     // the OS spell the last one.
     assert!(
         text.starts_with("transport: client error (Connect): "),
@@ -914,7 +914,7 @@ async fn get_root_refuses_a_404_without_not_found() {
     );
 }
 
-/// §8.1: and a `404` carrying `unknown-target` — the token a REAL granary
+/// §8.1: and a `404` carrying `unknown-target` — the token a `GranaryFS`
 /// server sends when the base URL's path is wrong — is refused too. This
 /// is the live misconfiguration rather than a foreign peer, and a client
 /// that special-cased only the absent field passes the row above and fails
@@ -989,7 +989,7 @@ async fn read_hint_requires_the_not_found_token_on_a_404() {
     );
 
     // The third leg, which this test claimed to have and did not: the
-    // token a REAL granary server sends when the base path is wrong. Absent
+    // token a REAL GranaryFS server sends when the base path is wrong. Absent
     // it, an implementation that accepted ANY token here passed the two
     // legs above — and would report every volume behind a mistyped base as
     // hintless, forever, silently.
@@ -1738,7 +1738,7 @@ async fn put_root_issues_one_put_and_never_retries() {
     assert_eq!(only.body, vec![7; 16]);
 }
 
-/// §5.10: **no granary server generates a `412`**, and the row exists so
+/// §5.10: **no `GranaryFS` server generates a `412`**, and the row exists so
 /// the map is total for one an INTERMEDIARY supplies.
 ///
 /// Without it a `412` falls through to §8.1's totality rule and becomes a
@@ -1978,7 +1978,7 @@ async fn write_hint_takes_the_204() {
 /// is refused rather than buffered. The server is authenticated; the
 /// bucket behind it is not.
 ///
-/// **This stub is not a conforming granary server, and that is what makes
+/// **This stub is not a conforming `GranaryFS` server, and that is what makes
 /// it a distinct reachability row.** A conforming server applies its OWN
 /// `within_cap` check to what its store hands back
 /// (`granary-server`'s `handlers::get_root`) and answers `500` rather
@@ -1988,7 +1988,7 @@ async fn write_hint_takes_the_204() {
 /// answer for this case is a protocol change, not an adapter choice). So
 /// `OverCap` reaching the settling probe over THIS wire needs a peer
 /// that streams the oversized body anyway —
-/// exactly what this stub does — never a real granary server; the other
+/// exactly what this stub does — never a real `GranaryFS` server; the other
 /// route that reaches `OverCap` is the direct store route
 /// (`granary-store`'s own adapter over `object_store`, exercised in that
 /// crate's own suite).
@@ -2020,7 +2020,7 @@ async fn an_over_cap_root_response_is_refused_not_buffered() {
         ),
         "got {got:?}; also REACHABILITY evidence for the ONE-PROBE RULE's settling probe: a \
          peer that streams an oversized root body over a real h2/TLS connection can deliver \
-         OverCap to it (a conforming granary server, unlike this stub, would not)"
+         OverCap to it (a conforming GranaryFS server, unlike this stub, would not)"
     );
 }
 
@@ -2035,12 +2035,12 @@ async fn an_over_cap_root_response_is_refused_not_buffered() {
 /// (256) × 100 = 25,600, and every DATA frame under the 256-byte
 /// threshold consumes `256 - len` of it) resets the connection with
 /// `GOAWAY(ENHANCE_YOUR_CALM, "too_many_data_frames")` after roughly the
-/// **100th** empty frame — an order of magnitude below granary's own
+/// **100th** empty frame — an order of magnitude below the client's own
 /// 1,024-frame `NoProgress` allowance. So `read_capped`'s own zero-progress
 /// counter never gets the chance to run out on a real connection: the
 /// transport layer it rides on refuses first, and the refusal surfaces
 /// here as `RootStoreError::Backend`, not `RefusedResponse`. Measured by
-/// running exactly this row with the granary-side threshold raised past
+/// running exactly this row with the client threshold raised past
 /// what `h2` tolerates and confirming the GOAWAY reason in the error's
 /// source chain — a fact about the pinned `h2` dependency, not a gap in
 /// this stub.
@@ -2062,7 +2062,7 @@ async fn a_no_progress_flood_trips_the_transport_before_granarys_own_limit() {
     let got = stub.store().get_root(VOLUME, 1).await;
     assert!(
         matches!(got, Err(RootStoreError::Backend(_))),
-        "expected the h2 client's OWN flood defence to reset the connection before granary's \
+        "expected the h2 client's OWN flood defence to reset the connection before GranaryFS's \
          1,024-frame NoProgress counter ever runs out — got {got:?}. If this now sees \
          RefusedResponse{{ kind: NoProgress, .. }}, `h2` changed its data-frame budget and this \
          row's REACHABILITY finding (recorded on this test's own doc) needs re-measuring, not \
@@ -2284,6 +2284,12 @@ async fn publish_without_pins_or_the_opt_out_refuses() {
     let err = open_publish_route("https://example.invalid", None, false, Some("b"), &|_| None)
         .expect_err("no transport chosen must not fall back to the bucket");
     assert!(matches!(err, RouteError::NoTransport), "got {err:?}");
+    assert_eq!(
+        err.to_string(),
+        "no transport chosen: publish through a GranaryFS server with \
+         --pin sha256/... (or GRANARY_TLS_PINS), or opt out to the \
+         bucket with --direct-s3 --bucket <name>"
+    );
 }
 
 /// BOTH is a usage error too. `--direct-s3` is an opt-OUT of pinning, so

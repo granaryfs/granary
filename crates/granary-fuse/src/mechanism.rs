@@ -8,7 +8,7 @@
 //! compares a DUMP of the source tree against a DUMP of the mount:
 //! readdir ordering/cookies, forget accounting and inode identity,
 //! kernel attribute caching, and the READDIRPLUS capability itself. This
-//! module mounts a REAL granary filesystem (`fuser::spawn_mount`) and
+//! module mounts a REAL `GranaryFS` filesystem (`fuser::spawn_mount`) and
 //! drives it with ordinary syscalls to test exactly those properties.
 //!
 //! `#[cfg(all(test, target_os = "linux"))]` — compiles (cfg'd out) on
@@ -49,10 +49,10 @@
 //! opcode traffic that proves WHICH layer answered. Five layers produce a
 //! refusal on this mount: the kernel's `ro` check (zero write opcodes reach
 //! the daemon); the kernel's error precedence (`EISDIR`, `ENOTDIR`,
-//! `ELOOP` and `EEXIST` beat `EROFS`, decided from granary's own `LOOKUP`
-//! attrs); granary's daemon handlers (`ENAMETOOLONG`, `ENOENT`, `EIO`,
+//! `ELOOP` and `EEXIST` beat `EROFS`, decided from the daemon's `LOOKUP`
+//! attrs); the `GranaryFS` daemon handlers (`ENAMETOOLONG`, `ENOENT`, `EIO`,
 //! `EACCES`, `ENODATA`); `fuser`'s trait defaults for the write ops
-//! granary does not implement (`ENOSYS`, and `EPERM` for `link` and
+//! the daemon does not implement (`ENOSYS`, and `EPERM` for `link` and
 //! `symlink`); and the kernel's per-connection latches that rewrite a
 //! daemon `ENOSYS` (`setxattr`/`removexattr` to `EOPNOTSUPP`, `renameat2`
 //! with flags to `EINVAL`, `fsync`/`fsyncdir` to success) — for those the
@@ -3573,10 +3573,10 @@ fn config_for(mode: Mode) -> fuser::Config {
 enum Layer {
     /// The kernel's `ro` check; the write opcode never reaches the daemon.
     KernelRo,
-    /// VFS path and kind rules that beat `EROFS`, decided from granary's
-    /// own `LOOKUP` attrs.
+    /// VFS path and kind rules that beat `EROFS`, decided from the daemon's
+    /// `LOOKUP` attrs.
     KernelPrecedence,
-    /// Granary's own handler answered.
+    /// `GranaryFS`'s own handler answered.
     DaemonHandler,
     /// The daemon answered `ENOSYS`; the kernel rewrote it and latched the
     /// rewrite for the connection.
@@ -4406,8 +4406,8 @@ struct Row {
     /// create/unlink/rename/mkdir would change the listing. It is NOT the
     /// witness that the write was refused: that is the asserted opcode
     /// count (`Mkdir == 1` and so on) together with the `ENOSYS`/`EROFS`
-    /// outcome, and for the current granary the immutable snapshot means
-    /// no write can land at all. A landed ATTRIBUTE change (a `setattr`
+    /// outcome. The immutable snapshot prevents writes from landing.
+    /// A landed attribute change (a `setattr`
     /// that truncated `file` and then replied `ENOSYS`, a stored xattr) is
     /// NOT detectable here: the drive's own `LOOKUP` populated the kernel's
     /// entry/attr cache (`ENTRY_TTL`, a minute) and `open` replies

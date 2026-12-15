@@ -28,6 +28,17 @@ const WALK_IDLE: Duration = Duration::from_secs(30);
 /// Maximum elapsed time for the walk, including root open and file hashing.
 const WALK_TOTAL: Duration = Duration::from_mins(15);
 
+#[cfg(any(target_os = "linux", test))]
+fn require_mount_absent(
+    at_path: io::Result<Option<crate::Mount>>,
+    tracked_id_present: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<()> {
+    if at_path?.is_some() || tracked_id_present()? {
+        return Err(io::Error::other("GranaryFS FUSE mount is still present"));
+    }
+    Ok(())
+}
+
 /// Starts a foreground verifier mount.
 pub trait MountHost {
     /// The session returned after a mount process starts.
