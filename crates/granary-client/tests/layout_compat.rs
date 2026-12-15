@@ -31,15 +31,16 @@
 //! fixture directory; separate processes must run one after the other.
 //! Run the export first to populate it. A combined run may read first.
 //! The tests use only public API that is unchanged since
-//! `v0.0.1-trial.1`, so this file can be copied into a checkout of that
-//! tag to run the released reader over bytes this tree's writer and
-//! re-pack produced:
+//! `v0.0.1-trial.1`. Copy this test and its scratch helper into a checkout
+//! of that tag to run the released reader over the fixture produced here:
 //!
 //! ```text
 //! GRANARY_LAYOUT_FIXTURE=/tmp/layout-fixture \
 //!   cargo test -p granary-client --test layout_compat -- --ignored --exact write_packed_fixture
 //! git worktree add /tmp/granary-trial1 v0.0.1-trial.1
 //! cp crates/granary-client/tests/layout_compat.rs /tmp/granary-trial1/crates/granary-client/tests/
+//! mkdir -p /tmp/granary-trial1/crates/granary-client/tests/scratch
+//! cp crates/granary-client/tests/scratch/mod.rs /tmp/granary-trial1/crates/granary-client/tests/scratch/
 //! cd /tmp/granary-trial1 && GRANARY_LAYOUT_FIXTURE=/tmp/layout-fixture \
 //!   cargo test -p granary-client --test layout_compat -- --ignored --exact read_packed_fixture
 //! ```
@@ -52,9 +53,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use granary_core::binfmt::{self, FramePlan, PackedFrame};
@@ -75,6 +75,8 @@ use granary_client::{
     CacheOrigin, ClientMetrics, MountMetrics, MountOptions, MountSession, Policy, ResolveTarget,
     RootVerifier, Store,
 };
+
+mod scratch;
 
 // ------------------------------------------------------------- constants
 
@@ -113,16 +115,11 @@ impl ScratchDir {
         reason = "std::process::id separates scratch directory names across test processes"
     )]
     fn new_in(base: &Path, counter: &AtomicU64) -> Self {
-        let process = std::process::id();
-        loop {
-            let n = counter.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("granary-layout-compat-{process}-{n}"));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Self(dir),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => panic!("create {}: {e}", dir.display()),
-            }
-        }
+        let prefix = format!("granary-layout-compat-{}", std::process::id());
+        Self(
+            scratch::create_private(base, &prefix, counter)
+                .unwrap_or_else(|(dir, e)| panic!("create {}: {e}", dir.display())),
+        )
     }
 
     fn path(&self, rel: &str) -> PathBuf {

@@ -13,6 +13,7 @@ use crate::writable_store::{CoordinationError, IntentCompletion, PendingIntent, 
 use granary_core::clock::Clock;
 use granary_core::intent::{self, Grant, OwnershipMode, Receipt, ReceiptState};
 use granary_core::overlay_ownership::{Operation, Phase, REPLACEMENT_RESERVE};
+use granary_core::retained_submission::Scope;
 use granary_core::rng::SeededRng;
 use granary_core::root::{RootDoc, RootSig, Timestamp};
 
@@ -42,7 +43,7 @@ impl granary_core::secure_random::SecureRandom for Entropy {
 }
 fn reply(status: u16, token: Option<&str>, media: Option<&str>, body: Vec<u8>) -> IntentReply {
     IntentReply {
-        scope: Some(granary_core::retained_submission::Scope {
+        scope: Some(Scope {
             authority_base: b"https://fixture.invalid".to_vec(),
             pins: vec![],
             credential_context: b"test".to_vec(),
@@ -82,6 +83,21 @@ impl Authority {
             None,
             Some(intent::MEDIA_READBACK),
             intent::encode_readback(self.cursor, &rows).unwrap(),
+        )
+    }
+
+    fn select_writer(
+        &self,
+        scope: &Scope,
+        volume: &VolumeName,
+        writer: [u8; 16],
+    ) -> Result<crate::SelectedRecovery, CoordinationError> {
+        crate::SelectedRecovery::from_readback(
+            scope.clone(),
+            volume.clone(),
+            writer,
+            &self.readback(),
+            |_, _| true,
         )
     }
 
@@ -245,36 +261,53 @@ fn root(writer: [u8; 16], seed: u8) -> Vec<u8> {
     })
     .unwrap()
 }
+fn recovery_config(scratch: &Scratch) -> OverlayConfig {
+    let mut client = config(&scratch.0);
+    client.cap = 134_217_728;
+    client.ownership_completion_reserve = REPLACEMENT_RESERVE;
+    client
+}
+
 fn try_start(
     scratch: &Scratch,
     io: &SimIo,
     entropy: u8,
 ) -> Result<WritableStore<SimIo>, CoordinationError> {
-    let mut client = config(&scratch.0);
-    client.cap = 134_217_728;
-    client.ownership_completion_reserve = REPLACEMENT_RESERVE;
     WritableStore::new(
         Store::open(&scratch.0).unwrap(),
-        client,
+        recovery_config(scratch),
         io.clone(),
         &mut Entropy(entropy),
         FaultControl::default(),
         |_, _| true,
     )
 }
-fn selection(
-    scope: &granary_core::retained_submission::Scope,
-    volume: &VolumeName,
+fn selection(scope: &Scope, volume: &VolumeName, authority: &Authority) -> crate::SelectedRecovery {
+    authority
+        .select_writer(scope, volume, authority.row.unwrap().writer)
+        .unwrap()
+}
+
+fn adopt_selected_for_recovery(
     authority: &Authority,
-) -> crate::SelectedRecovery {
-    crate::SelectedRecovery::from_readback(
-        scope.clone(),
-        volume.clone(),
-        authority.row.unwrap().writer,
-        &authority.readback(),
-        |_, _| true,
+    writer: [u8; 16],
+) -> (Scratch, SimIo, WritableStore<SimIo>) {
+    let scratch = Scratch::new();
+    let io = SimIo::default();
+    let config = recovery_config(&scratch);
+    let selected = authority
+        .select_writer(&config.scope, &config.volume, writer)
+        .unwrap();
+    let client = WritableStore::adopt_selected(
+        Store::open(&scratch.0).unwrap(),
+        config,
+        io.clone(),
+        &mut Entropy(30),
+        FaultControl::default(),
+        selected.acknowledge_displacement(),
     )
-    .unwrap()
+    .unwrap();
+    (scratch, io, client)
 }
 
 fn exchange(
@@ -319,20 +352,34 @@ fn open(client: &mut WritableStore<SimIo>, io: &SimIo) {
         .open_overlay(h, vec![], &mut Source::default(), io.clone())
         .unwrap();
 }
+#[track_caller]
 fn register(
     client: &mut WritableStore<SimIo>,
     authority: &mut Authority,
     seed: u8,
 ) -> PendingIntent {
+    register_at(client, authority, seed, 3)
+}
+#[track_caller]
+fn register_at(
+    client: &mut WritableStore<SimIo>,
+    authority: &mut Authority,
+    seed: u8,
+    at: u64,
+) -> PendingIntent {
     let request = client
         .prepare_registration(
             &root(client.writer_uuid(), seed),
             vec![],
-            &Tick(3),
+            &Tick(at),
             |_, _| true,
         )
         .unwrap();
-    exchange(client, authority, &request, 3).unwrap();
+    let completion = exchange(client, authority, &request, at).unwrap();
+    assert_eq!(
+        completion,
+        IntentCompletion::Accepted(authority.row.unwrap())
+    );
     request
 }
 fn serving() -> (Scratch, SimIo, WritableStore<SimIo>, Authority) {
@@ -1406,39 +1453,7 @@ fn coordination_disk_loss_selected_writer_uses_bound_acknowledged_takeover() {
     let (_old_s, _old_io, old, authority) = serving();
     let selected_writer = old.writer_uuid();
     let selected = authority.row.unwrap();
-    let bytes = intent::encode_readback(
-        authority.cursor,
-        &[intent::ReadbackRow {
-            writer: selected_writer,
-            epoch: selected.epoch,
-            generation: selected.generation,
-            root: &authority.root,
-        }],
-    )
-    .unwrap();
-    let readback = reply(200, None, Some(intent::MEDIA_READBACK), bytes);
-    let new_s = Scratch::new();
-    let io = SimIo::default();
-    let mut client = config(&new_s.0);
-    client.cap = 134_217_728;
-    client.ownership_completion_reserve = REPLACEMENT_RESERVE;
-    let selection = crate::SelectedRecovery::from_readback(
-        client.scope.clone(),
-        client.volume.clone(),
-        selected_writer,
-        &readback,
-        |_, _| true,
-    )
-    .unwrap();
-    let mut recovery = WritableStore::adopt_selected(
-        Store::open(&new_s.0).unwrap(),
-        client,
-        io.clone(),
-        &mut Entropy(30),
-        FaultControl::default(),
-        selection.acknowledge_displacement(),
-    )
-    .unwrap();
+    let (_new_s, io, mut recovery) = adopt_selected_for_recovery(&authority, selected_writer);
     assert_eq!(
         (
             recovery.writer_uuid(),

@@ -57,6 +57,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+#[cfg(target_os = "linux")]
+mod scratch;
 mod support;
 use support::base_url;
 
@@ -123,23 +125,17 @@ impl Drop for Scratch {
 fn scratch(name: &str) -> Scratch {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::DirBuilderExt as _;
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::AtomicU64;
 
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir()
             .canonicalize()
             .unwrap_or_else(|error| panic!("canonical temp dir: {error}"));
-        let process = std::process::id();
-        loop {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("granary-client-credential-{name}-{process}-{n}"));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Scratch(dir),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("{}: {error}", dir.display()),
-            }
-        }
+        let prefix = format!("granary-client-credential-{name}-{}", std::process::id());
+        Scratch(
+            scratch::create_private(&base, &prefix, &NEXT)
+                .unwrap_or_else(|(dir, error)| panic!("{}: {error}", dir.display())),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -559,16 +559,24 @@ pub(super) fn parts<'a>(
         delay,
     }
 }
+pub(super) fn resign_candidate(candidate: &mut Candidate, doc: RootDoc, key: &SigningKey) {
+    candidate.seq = doc.seq;
+    candidate.root = sign_doc(doc, key);
+    candidate.id = GrainId::of(&candidate.root);
+}
+
+pub(super) fn reparent_candidate(candidate: &mut Candidate, parent: GrainId, key: &SigningKey) {
+    let mut doc = root::decode_root(&candidate.root).unwrap();
+    doc.parent = Some(parent);
+    resign_candidate(candidate, doc, key);
+}
+
 pub(super) fn at_seq(number: u64, seq: u64) -> Candidate {
-    let mut doc = root::decode_root(&root_bytes(i64::try_from(number).unwrap())).unwrap();
+    let mut c = candidate(number, 1, root_bytes(i64::try_from(number).unwrap()));
+    let mut doc = root::decode_root(&c.root).unwrap();
     doc.seq = seq;
     doc.parent = (seq != 1).then(|| GrainId::of(b"parent"));
-    let mut c = candidate(
-        number,
-        1,
-        sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap()),
-    );
-    c.seq = seq;
+    resign_candidate(&mut c, doc, &SigningKey::from_seed(&[9; 32]).unwrap());
     c
 }
 

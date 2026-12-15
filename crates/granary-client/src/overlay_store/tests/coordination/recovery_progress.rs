@@ -70,10 +70,6 @@ fn completed_publication_can_leave_owned_start_with_fresh_registration() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one selected-takeover schedule checks four refusals, restart and successful fresh acquisition"
-)]
 fn terminal_selected_takeover_refusal_allows_fresh_acquire_after_restart() {
     for (status, token, refusal) in [
         (409, "intent-changed", "IntentSelectionChanged"),
@@ -82,39 +78,8 @@ fn terminal_selected_takeover_refusal_allows_fresh_acquire_after_restart() {
         (403, "no-principal", "IntentTerminalRefusal"),
     ] {
         let (_s, _io, _old, authority) = serving();
-        let scratch = Scratch::new();
-        let io = SimIo::default();
-        let mut config = config(&scratch.0);
-        config.cap = 134_217_728;
-        config.ownership_completion_reserve = REPLACEMENT_RESERVE;
         let row = authority.row.unwrap();
-        let readback = intent::encode_readback(
-            authority.cursor,
-            &[intent::ReadbackRow {
-                writer: row.writer,
-                epoch: row.epoch,
-                generation: row.generation,
-                root: &authority.root,
-            }],
-        )
-        .unwrap();
-        let selected = crate::SelectedRecovery::from_readback(
-            config.scope.clone(),
-            config.volume.clone(),
-            row.writer,
-            &reply(200, None, Some(intent::MEDIA_READBACK), readback),
-            |_, _| true,
-        )
-        .unwrap();
-        let mut client = WritableStore::adopt_selected(
-            Store::open(&scratch.0).unwrap(),
-            config,
-            io.clone(),
-            &mut Entropy(30),
-            FaultControl::default(),
-            selected.acknowledge_displacement(),
-        )
-        .unwrap();
+        let (scratch, io, mut client) = adopt_selected_for_recovery(&authority, row.writer);
         let request = client.begin_selected_attempt(&Tick(10)).unwrap();
         client.dispatch(&request, &Tick(10)).unwrap();
         let answer = if token == "intent-changed" {

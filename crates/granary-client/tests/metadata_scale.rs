@@ -71,6 +71,8 @@ use object_store::memory::InMemory;
 
 use granary_client::{Policy, PublishedRevision, RootVerifier, Store};
 
+mod scratch;
+
 // ------------------------------------------------------------- constants
 
 const KEY_SEED: [u8; 32] = [0xD4; 32];
@@ -84,19 +86,19 @@ struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir()
             .canonicalize()
             .unwrap_or_else(|e| panic!("{e}"));
-        loop {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("granary-metadata-scale-{tag}-{n}"));
-            match std::fs::create_dir(&dir) {
-                Ok(()) => return Self(dir),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => panic!("create {}: {e}", dir.display()),
-            }
-        }
+        Self::new_in(&base, tag)
+    }
+
+    fn new_in(base: &Path, tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let prefix = format!("granary-metadata-scale-{tag}");
+        Self(
+            scratch::create_private(base, &prefix, &COUNTER)
+                .unwrap_or_else(|(dir, e)| panic!("create {}: {e}", dir.display())),
+        )
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -111,6 +113,103 @@ impl Drop for ScratchDir {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+}
+
+const SCALE_SCRATCH_UMASK_CHILD: &str = "GRANARY_SCALE_SCRATCH_UMASK_CHILD";
+const SCALE_SCRATCH_CHILD_ARGS: [&str; 4] = [
+    "--ignored",
+    "--exact",
+    "scale_scratch_permissions_in_child",
+    "--nocapture",
+];
+
+#[track_caller]
+fn run_scale_scratch_child(mask: &str) {
+    let parent = ScratchDir::new_in(&std::env::temp_dir(), "permissions-parent");
+    // A Linux default POSIX ACL can override umask for newly created directories.
+    #[cfg(target_os = "linux")]
+    match rustix::fs::removexattr(&parent.0, "system.posix_acl_default") {
+        Ok(()) | Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => {}
+        Err(error) => panic!("clear default ACL on {}: {error}", parent.0.display()),
+    }
+
+    // The shell sets a known umask in the subprocess before starting libtest.
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", mask])
+        .arg(std::env::current_exe().unwrap_or_else(|e| panic!("locate test executable: {e}")))
+        .args(SCALE_SCRATCH_CHILD_ARGS)
+        .env(SCALE_SCRATCH_UMASK_CHILD, mask)
+        .env("TMPDIR", &parent.0)
+        .output()
+        .unwrap_or_else(|e| panic!("run scratch permission test: {e}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let witness = format!("verified scratch directory mode 700 with umask {mask}");
+    assert!(
+        output.status.success() && stdout.contains(&witness),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn scale_scratch_directory_is_private() {
+    run_scale_scratch_child("000");
+}
+
+#[test]
+fn scale_scratch_child_preserves_umask() {
+    run_scale_scratch_child("022");
+    run_scale_scratch_child("077");
+}
+
+#[test]
+#[ignore = "the scratch tests run this in a child with its own umask"]
+fn scale_scratch_permissions_in_child() {
+    use nix::sys::stat::{Mode, umask};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Ignore bulk runs of ignored tests, even when they inherit the marker.
+    if !std::env::args_os().skip(1).eq(SCALE_SCRATCH_CHILD_ARGS) {
+        return;
+    }
+
+    let expected = match std::env::var(SCALE_SCRATCH_UMASK_CHILD).as_deref() {
+        Ok("000") => Mode::empty(),
+        Ok("022") => Mode::S_IWGRP | Mode::S_IWOTH,
+        Ok("077") => Mode::S_IRWXG | Mode::S_IRWXO,
+        _ => return,
+    };
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    if expected.is_empty() {
+        let plain = std::env::temp_dir().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_ne!(
+            mode(&plain) & 0o077,
+            0,
+            "plain create_dir under umask 000 must grant group or other permissions"
+        );
+    }
+
+    let before = umask(expected).bits();
+    assert_eq!(
+        before,
+        expected.bits(),
+        "scratch child started with umask {before:03o}"
+    );
+    let scratch = ScratchDir::new("permissions");
+    let after = umask(expected).bits();
+    assert_eq!(
+        after, before,
+        "scratch allocation changed umask from {before:03o} to {after:03o}"
+    );
+
+    let directory_mode = mode(&scratch.0);
+    assert_eq!(
+        directory_mode, 0o700,
+        "scratch directory mode was {directory_mode:o}"
+    );
+
+    println!("verified scratch directory mode {directory_mode:o} with umask {after:03o}");
 }
 
 fn make_writable(dir: &Path) {

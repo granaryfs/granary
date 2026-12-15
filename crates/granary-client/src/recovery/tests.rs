@@ -1025,14 +1025,7 @@ async fn empty_retired_slot_blocks_a_different_target() {
     let mut doc = root::decode_root(&retired.root).unwrap();
     doc.seq = 2;
     doc.parent = Some(GrainId::of(b"missing parent"));
-    doc.sigs.clear();
-    doc.sigs.push(RootSig {
-        key_id: key.key_id(),
-        sig: key.sign(&root::signing_prefix_of(&doc).unwrap()),
-    });
-    retired.root = root::encode_root(&doc).unwrap();
-    retired.seq = 2;
-    retired.id = GrainId::of(&retired.root);
+    resign_candidate(&mut retired, doc, &key);
     r.candidates.push(retired);
     *transport.durable.lock().unwrap() = Some(r.clone());
     let out = resume_publication(
@@ -2930,18 +2923,11 @@ async fn generic_recovery_keeps_the_frozen_manifest_before_send() {
         if changed {
             doc.manifest_root = GrainId::of(b"different retained target");
         }
-        doc.sigs.clear();
-        doc.sigs.push(RootSig {
-            key_id: key.key_id(),
-            sig: key.sign(&root::signing_prefix_of(&doc).unwrap()),
-        });
-        let bytes = root::encode_root(&doc).unwrap();
-        granary_store::crypto::check_head(&bytes, retained.volume.as_str(), 2, &keys).unwrap();
         let candidate = retained.candidates.first_mut().unwrap();
         candidate.number = 2;
-        candidate.seq = 2;
-        candidate.id = GrainId::of(&bytes);
-        candidate.root = bytes;
+        resign_candidate(candidate, doc, &key);
+        granary_store::crypto::check_head(&candidate.root, retained.volume.as_str(), 2, &keys)
+            .unwrap();
         candidate.evidence = Evidence::default();
         granary_core::retained_submission::validate(&retained).unwrap();
         *journal.durable.lock().unwrap() = Some(retained.clone());

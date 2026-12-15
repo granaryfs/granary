@@ -98,24 +98,7 @@ fn unanswered_succession_survives_a_fence_from_another_request() {
 
     let row = authority.row.unwrap();
     let writer = reopened.writer_uuid();
-    let readback = intent::encode_readback(
-        authority.cursor,
-        &[intent::ReadbackRow {
-            writer,
-            epoch: row.epoch,
-            generation: row.generation,
-            root: &authority.root,
-        }],
-    )
-    .unwrap();
-    let selection = crate::SelectedRecovery::from_readback(
-        carrier.scope.clone(),
-        carrier.volume.clone(),
-        writer,
-        &reply(200, None, Some(intent::MEDIA_READBACK), readback),
-        |_, _| true,
-    )
-    .unwrap();
+    let selection = selection(&carrier.scope, &carrier.volume, &authority);
     let takeover = reopened
         .reselect(selection.acknowledge_takeover(writer).unwrap(), &Tick(41))
         .unwrap();

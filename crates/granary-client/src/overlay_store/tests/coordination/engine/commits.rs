@@ -323,6 +323,33 @@ impl AuthorityTransport for Remote {
     }
 }
 
+fn with_recovery_command_fixture<T>(
+    scratch: &Scratch,
+    io: Option<SimIo>,
+    remote: &Remote,
+    runtime: &tokio::runtime::Runtime,
+    writer: [u8; 16],
+    faults: FaultControl,
+    run: impl FnOnce(crate::RecoveryCommand<'_, Remote, SimIo>, SigningKey) -> T,
+) -> T {
+    let key = selected::signer();
+    let keys = TrustedKeys::new([*key.public_key()]).unwrap();
+    let command = crate::RecoveryCommand {
+        construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
+        local: io.map(|io| (Store::open(&scratch.0).unwrap(), io)),
+        config: recovery_config(scratch),
+        transport: remote,
+        runtime,
+        signer: &key,
+        publisher_keys: &keys,
+        writer,
+        acknowledge_takeover: None,
+        acknowledge_resend: None,
+        faults,
+    };
+    run(command, selected::signer())
+}
+
 pub(super) struct Delay;
 impl RecoveryDelay for Delay {
     fn jitter(&mut self, _: Duration) -> Duration {

@@ -129,8 +129,7 @@ fn discard_plan_refuses_after_a_remount_cycle() {
     let (scratch, io, client, mut authority) = released_reopened(30);
     let mut client = client;
     start_like(&mut client, &mut authority, 1010).unwrap();
-    open(&mut client, &io);
-    reg(&mut client, &mut authority, 2, 1020);
+    register_after_remount(&mut client, &mut authority, &io);
     release_ok(&mut client, &mut authority, 1030, "second clean unmount");
     drop(client);
     io.crash();
@@ -396,6 +395,6 @@ fn acquire_grant_retires_the_terminal_release() {
     // This process succeeds the crashed process that won the grant.
     start_like(&mut client, &mut authority, 1020).unwrap();
     open(&mut client, &io);
-    reg(&mut client, &mut authority, 2, 1030);
+    register_at(&mut client, &mut authority, 2, 1030);
     release_ok(&mut client, &mut authority, 1040, "release after acquire");
 }
