@@ -832,10 +832,6 @@ async fn candidate_landing_during_probe_is_classified_before_dispatch() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "valid and mismatched Lost/StaleBase cases share one durable classification row"
-)]
 async fn deferred_answers_reclassify_before_phase_rewrite_or_dispatch() {
     for stale in [false, true] {
         let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
@@ -852,7 +848,6 @@ async fn deferred_answers_reclassify_before_phase_rewrite_or_dispatch() {
         {
             let mut remote = transport.remote.lock().unwrap();
             remote.roots_on_send.push((1, foreign));
-            remote.fail_probe_at = Some(2);
             if stale {
                 remote
                     .plans
@@ -866,34 +861,18 @@ async fn deferred_answers_reclassify_before_phase_rewrite_or_dispatch() {
             }
         }
 
-        let first = resume(
-            &transport,
-            &mut journal,
-            &record,
-            RecoveryIntent::Continue,
-            &mut delay,
-        )
-        .await
-        .unwrap();
-        let deferred = transport.durable.lock().unwrap().clone().unwrap();
+        let why =
+            format!("stale={stale}: the unavailable answer read must retain accounting and stop");
+        let deferred =
+            resume_with_deferred_answer(&transport, &mut journal, &mut delay, &record, &why).await;
         assert_eq!(
-            (
-                first.outcome,
-                deferred.phase.clone(),
-                deferred.last_response.is_some(),
-                transport.remote.lock().unwrap().sends.len(),
-            ),
-            (
-                PublicationOutcome::Unresolved,
-                Phase::Unresolved(Probe {
-                    cycle: deferred.generation - 1,
-                    seq: record.candidates[0].seq,
-                    reason: ProbeReason::ContentUnavailable,
-                }),
-                true,
-                1,
-            ),
-            "stale={stale}: the unavailable answer read must retain accounting and stop"
+            deferred.phase,
+            Phase::Unresolved(Probe {
+                cycle: deferred.generation - 1,
+                seq: record.candidates[0].seq,
+                reason: ProbeReason::ContentUnavailable,
+            }),
+            "{why}"
         );
         let continued = resume(
             &transport,
@@ -909,10 +888,6 @@ async fn deferred_answers_reclassify_before_phase_rewrite_or_dispatch() {
             PublicationOutcome::Unresolved,
             "stale={stale}: ordinary continuation must leave explicit recovery owed"
         );
-        {
-            let mut remote = transport.remote.lock().unwrap();
-            remote.fail_probe_at = None;
-        }
         let classified = resume_exact_publication(
             parts(
                 &transport,
@@ -948,9 +923,7 @@ async fn deferred_answers_reclassify_before_phase_rewrite_or_dispatch() {
     }
 }
 
-fn deferred_stale_release_case(
-    decision_seen: bool,
-) -> (Submission, Vec<(u64, Vec<u8>)>, u64, GrainId) {
+fn deferred_stale_release_case(decision_seen: bool) -> (Submission, Vec<(u64, Vec<u8>)>, Head) {
     let foreign_seq = if decision_seen { 2 } else { 1 };
     let ancestor = decision_seen.then(|| linked_root(1, None, 60));
     let ancestor_id = ancestor.as_ref().map(|bytes| GrainId::of(bytes));
@@ -962,10 +935,11 @@ fn deferred_stale_release_case(
     // Without decision evidence the candidate sits on another parent, so it
     // does not extend the foreign head.
     doc.parent = Some(ancestor_id.unwrap_or_else(|| GrainId::of(b"parent")));
-    let candidate = sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap());
-    record.candidates[0].seq = 2;
-    record.candidates[0].id = GrainId::of(&candidate);
-    record.candidates[0].root = candidate;
+    resign_candidate(
+        &mut record.candidates[0],
+        doc,
+        &SigningKey::from_seed(&[9; 32]).unwrap(),
+    );
     record.candidates[0].evidence.decision_seen = decision_seen;
     retained_submission::validate(&record).unwrap();
     let mut roots = Vec::new();
@@ -973,34 +947,78 @@ fn deferred_stale_release_case(
         roots.push((1, ancestor));
     }
     roots.push((foreign_seq, foreign));
-    (record, roots, foreign_seq, foreign_id)
+    (record, roots, Head::new(Some((foreign_seq, foreign_id))))
+}
+
+async fn defer_stale_release_answer(
+    transport: &Transport,
+    journal: &mut Journal,
+    delay: &mut Delay,
+    decision_seen: bool,
+) -> Submission {
+    let (record, roots, head) = deferred_stale_release_case(decision_seen);
+    defer_stale_answer(transport, journal, delay, &record, roots, head).await;
+    record
+}
+
+async fn resume_with_deferred_answer(
+    transport: &Transport,
+    journal: &mut Journal,
+    delay: &mut Delay,
+    record: &Submission,
+    why: &str,
+) -> Submission {
+    transport.remote.lock().unwrap().fail_probe_at = Some(2);
+    let first = resume(transport, journal, record, RecoveryIntent::Continue, delay)
+        .await
+        .unwrap();
+    let deferred = transport.durable.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (
+            first.outcome,
+            deferred_answer_pending(&deferred),
+            transport.remote.lock().unwrap().sends.len(),
+        ),
+        (PublicationOutcome::Unresolved, true, 1),
+        "{why}"
+    );
+    transport.remote.lock().unwrap().fail_probe_at = None;
+    deferred
 }
 
 async fn defer_stale_answer(
     transport: &Transport,
     journal: &mut Journal,
     delay: &mut Delay,
-    decision_seen: bool,
-) -> Submission {
-    let (record, roots, foreign_seq, foreign_id) = deferred_stale_release_case(decision_seen);
+    record: &Submission,
+    roots: Vec<(u64, Vec<u8>)>,
+    head: Head,
+) {
+    let stale = PublishAnswer::StaleBase(head);
     *transport.durable.lock().unwrap() = Some(record.clone());
     {
         let mut remote = transport.remote.lock().unwrap();
         remote.roots_on_send = roots;
-        remote.fail_probe_at = Some(2);
-        remote
-            .plans
-            .push_back(Plan::Wire(PublishAnswer::StaleBase(Head::new(Some((
-                foreign_seq,
-                foreign_id,
-            ))))));
+        remote.plans.push_back(Plan::Wire(stale));
     }
-    let first = resume(transport, journal, &record, RecoveryIntent::Continue, delay)
-        .await
-        .unwrap();
-    assert_eq!(first.outcome, PublicationOutcome::Unresolved);
-    transport.remote.lock().unwrap().fail_probe_at = None;
-    record
+    let deferred = resume_with_deferred_answer(
+        transport,
+        journal,
+        delay,
+        record,
+        "the stale-base answer must be durably deferred after one send",
+    )
+    .await;
+    let candidate = &record.candidates[0];
+    // Pin the wire identification independently of the transport's mapping.
+    let expected = retained_submission::LastResponse {
+        candidate: candidate.number,
+        attempt: candidate.evidence.started + 1,
+        status: 409,
+        token: b"stale-base".to_vec(),
+        answer: authority_answer::encode(stale).unwrap(),
+    };
+    assert_eq!(deferred.last_response.as_ref(), Some(&expected));
 }
 
 #[tokio::test]
@@ -1053,7 +1071,8 @@ async fn stored_stale_answer_does_not_bypass_live_release_rules() {
     let mut cases = 1;
     for decision_seen in [false, true] {
         let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
-        let record = defer_stale_answer(&transport, &mut journal, &mut delay, decision_seen).await;
+        let record =
+            defer_stale_release_answer(&transport, &mut journal, &mut delay, decision_seen).await;
         let second = resume_exact_publication(
             parts(
                 &transport,
@@ -1108,7 +1127,7 @@ async fn stored_stale_answer_does_not_bypass_live_release_rules() {
 #[tokio::test]
 async fn retained_stale_answer_the_candidate_extends_fails_closed_with_its_rule() {
     let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
-    let record = defer_stale_answer(&transport, &mut journal, &mut delay, false).await;
+    let record = defer_stale_release_answer(&transport, &mut journal, &mut delay, false).await;
     // An older client retained a stale answer naming the candidate's own
     // parent as the head, which this client refuses on receipt.
     {
@@ -1165,52 +1184,9 @@ async fn retained_stale_answer_the_candidate_extends_fails_closed_with_its_rule(
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the contradiction row keeps classification and terminal replay in one timeline"
-)]
 async fn deferred_stale_decision_contradiction_ends_once() {
     let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
-    let (record, roots, foreign_seq, foreign_id) = deferred_stale_release_case(true);
-    *transport.durable.lock().unwrap() = Some(record.clone());
-    {
-        let mut remote = transport.remote.lock().unwrap();
-        remote.roots_on_send = roots;
-        remote.fail_probe_at = Some(2);
-        remote
-            .plans
-            .push_back(Plan::Wire(PublishAnswer::StaleBase(Head::new(Some((
-                foreign_seq,
-                foreign_id,
-            ))))));
-    }
-    let first = resume(
-        &transport,
-        &mut journal,
-        &record,
-        RecoveryIntent::Continue,
-        &mut delay,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        (
-            first.outcome,
-            transport
-                .durable
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .last_response
-                .is_some(),
-            transport.remote.lock().unwrap().sends.len(),
-        ),
-        (PublicationOutcome::Unresolved, true, 1),
-        "the decision-bearing answer must first reach the deferred marker"
-    );
-
-    transport.remote.lock().unwrap().fail_probe_at = None;
+    let record = defer_stale_release_answer(&transport, &mut journal, &mut delay, true).await;
     let second = resume_exact_publication(
         parts(
             &transport,
@@ -1365,28 +1341,14 @@ async fn applied_stale_answer_is_not_deferred() {
 async fn deferred_low_head_stale_retry_applies_once() {
     let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
     let record = low_head_stale(&transport, 72, 172);
-    transport.remote.lock().unwrap().fail_probe_at = Some(2);
-    let first = resume(
+    resume_with_deferred_answer(
         &transport,
         &mut journal,
-        &record,
-        RecoveryIntent::Continue,
         &mut delay,
+        &record,
+        "the unavailable low-head answer must become one durable owed classification",
     )
-    .await
-    .unwrap();
-    let deferred = transport.durable.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        (
-            first.outcome,
-            deferred_answer_pending(&deferred),
-            transport.remote.lock().unwrap().sends.len(),
-        ),
-        (PublicationOutcome::Unresolved, true, 1),
-        "the unavailable low-head answer must become one durable owed classification"
-    );
-    transport.remote.lock().unwrap().fail_probe_at = None;
-
+    .await;
     let second = resume_exact_publication(
         parts(
             &transport,
@@ -1430,38 +1392,25 @@ async fn deferred_stale_integrity_does_not_prove_no_write() {
     let (mut record, roots, answer_id) = answer_integrity_case("id-mismatch");
     record.candidates[0].evidence = retained_submission::Evidence::default();
     retained_submission::validate(&record).unwrap();
-    *transport.durable.lock().unwrap() = Some(record.clone());
-    {
-        let mut remote = transport.remote.lock().unwrap();
-        remote.roots_on_send = roots;
-        remote.fail_probe_at = Some(2);
-        remote
-            .plans
-            .push_back(Plan::Wire(PublishAnswer::StaleBase(Head::new(Some((
-                1, answer_id,
-            ))))));
-    }
-
-    let first = resume(
+    defer_stale_answer(
         &transport,
         &mut journal,
-        &record,
-        RecoveryIntent::Continue,
         &mut delay,
+        &record,
+        roots,
+        Head::new(Some((1, answer_id))),
     )
-    .await
-    .unwrap();
-    let deferred = transport.durable.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        (
-            first.outcome,
-            deferred.candidates[0].evidence.proved_no_write,
-            deferred_answer_pending(&deferred),
-        ),
-        (PublicationOutcome::Unresolved, 1, true),
-        "deferral must retain the checked stale-base accounting"
-    );
-    transport.remote.lock().unwrap().fail_probe_at = None;
+    .await;
+    {
+        let durable = transport.durable.lock().unwrap();
+        assert_eq!(
+            durable.as_ref().unwrap().candidates[0]
+                .evidence
+                .proved_no_write,
+            1,
+            "deferral must retain the checked stale-base accounting"
+        );
+    }
 
     let second = resume_exact_publication(
         parts(
@@ -1667,7 +1616,7 @@ async fn live_answer_occupancy_requires_the_exact_verified_chain() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "three integrity endings and a linked control share the same deferred replay setup"
+    reason = "the integrity endings and linked control share the deferred replay schedule"
 )]
 async fn deferred_replay_integrity_errors_end_once() {
     let mut cases = 0;
@@ -1685,33 +1634,13 @@ async fn deferred_replay_integrity_errors_end_once() {
         {
             let mut remote = transport.remote.lock().unwrap();
             remote.roots_on_send = roots;
-            remote.fail_probe_at = Some(2);
             remote
                 .plans
                 .push_back(Plan::Reply(lost_answer(&record, 1, answer_id)));
         }
-        let first = resume(
-            &transport,
-            &mut journal,
-            &record,
-            RecoveryIntent::Continue,
-            &mut delay,
-        )
-        .await
-        .unwrap();
-        let deferred = transport.durable.lock().unwrap().clone().unwrap();
-        assert_eq!(
-            (
-                first.outcome,
-                deferred.last_response.is_some(),
-                transport.remote.lock().unwrap().sends.len(),
-            ),
-            (PublicationOutcome::Unresolved, true, 1),
-            "{name}: checked answer must first reach the durable deferred marker"
-        );
+        resume_with_deferred_answer(&transport, &mut journal, &mut delay, &record, name).await;
         {
             let mut remote = transport.remote.lock().unwrap();
-            remote.fail_probe_at = None;
             if name.starts_with("over-cap") {
                 remote.over_cap_probe_at = Some(remote.probes + 1);
             }
@@ -1877,17 +1806,14 @@ async fn foreign_uncertain_active_retries_exactly_at_capacity_even_from_rebase()
 #[tokio::test]
 async fn retry_checks_later_owned_slots_and_failed_probes_before_sending() {
     for owned in [false, true] {
-        let (t, mut j, _, _, _, mut delay) = setup();
+        let (t, mut j, key, _, _, mut delay) = setup();
         let mut r = record();
         let mut later = at_seq(2, 2);
         later.role = Role::History;
         r.candidates.push(later.clone());
         let foreign = foreign(&t, &r);
         if owned {
-            let mut doc = root::decode_root(&later.root).unwrap();
-            doc.parent = Some(foreign);
-            later.root = sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap());
-            later.id = GrainId::of(&later.root);
+            reparent_candidate(&mut later, foreign, &key);
             r.candidates[1] = later.clone();
             t.remote.lock().unwrap().roots.insert(2, later.root.clone());
         } else {
@@ -2207,16 +2133,13 @@ async fn witnessed_lost_rejects_conflicting_occupants_before_owned_compare() {
 #[tokio::test]
 async fn witnessed_stale_rejects_conflicting_same_slot_heads_before_owned_compare() {
     for case in 0..4 {
-        let (t, mut j, _, _, _, mut delay) = setup();
+        let (t, mut j, key, _, _, mut delay) = setup();
         let mut r = record();
         let mut history = at_seq(2, if case == 3 { 2 } else { 1 });
         history.role = Role::History;
         let foreign = foreign(&t, &r);
         if case == 3 {
-            let mut doc = root::decode_root(&history.root).unwrap();
-            doc.parent = Some(foreign);
-            history.root = sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap());
-            history.id = GrainId::of(&history.root);
+            reparent_candidate(&mut history, foreign, &key);
         }
         let head = match case {
             0 => (1, r.candidates[0].id),
@@ -2384,10 +2307,7 @@ async fn non_retry_stale_rebases_with_decided_candidate_as_uncertain_history() {
     let mut doc = root::decode_root(&r.candidates[0].root).unwrap();
     doc.seq = 2;
     doc.parent = Some(GrainId::of(b"parent"));
-    let root = sign_doc(doc, &key);
-    r.candidates[0].seq = 2;
-    r.candidates[0].id = GrainId::of(&root);
-    r.candidates[0].root = root;
+    resign_candidate(&mut r.candidates[0], doc, &key);
     r.candidates[0].evidence.decision_seen = true;
     retained_submission::validate(&r).unwrap();
     let original = r.candidates[0].clone();

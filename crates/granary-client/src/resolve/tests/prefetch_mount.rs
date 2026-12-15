@@ -63,6 +63,71 @@ fn manifest_prefetch_is_local_to_one_mount_open() {
     }
 }
 
+#[tokio::test]
+async fn recorder_traces_failed_root_and_metadata_reads() {
+    let (remote, log) = Recorder::new(remote_handle(&Arc::default()));
+    let id = GrainId::of(b"missing metadata");
+    assert!(matches!(
+        remote.get_root("", 7).await,
+        Err(RootStoreError::InvalidVolume { .. })
+    ));
+    assert_eq!(
+        remote.get_meta("frontier-mount", &id).await,
+        Err(RootStoreError::NotFound)
+    );
+    assert_eq!(
+        *lock(&log),
+        [
+            Call::GetRoot(String::new(), 7),
+            Call::GetMeta("frontier-mount".to_owned(), id),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn recorder_traces_a_missing_root() {
+    let (remote, log) = Recorder::new(remote_handle(&Arc::default()));
+    assert_eq!(remote.get_root("frontier-mount", 7).await, Ok(None));
+    assert_eq!(*lock(&log), [Call::GetRoot("frontier-mount".to_owned(), 7)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recorder_traces_reads_in_request_order() {
+    use std::future::Future as _;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+
+    use granary_store::backend::GranaryStore;
+    use object_store::memory::InMemory;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    let (remote, log) = Recorder::new(GranaryStore::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_get_per_call: Duration::from_secs(1),
+            ..ThrottleConfig::default()
+        },
+    )));
+    let volume = "frontier-mount";
+    let id = GrainId::of(b"missing metadata");
+    let mut root = pin!(remote.get_root(volume, 7));
+    let mut meta = pin!(remote.get_meta(volume, &id));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(root.as_mut().poll(&mut cx).is_pending());
+    assert!(meta.as_mut().poll(&mut cx).is_pending());
+    let expected = [
+        Call::GetRoot(volume.to_owned(), 7),
+        Call::GetMeta(volume.to_owned(), id),
+    ];
+    assert_eq!(*lock(&log), expected, "both reads are still pending");
+
+    // Complete the second request first while the root future stays unpolled.
+    assert_eq!(meta.await, Err(RootStoreError::NotFound));
+    assert_eq!(root.await, Ok(None));
+    assert_eq!(*lock(&log), expected);
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| panic!("{e}"))
 }
@@ -75,8 +140,8 @@ enum Call {
     ReadHint,
     MaxSeq,
     MaxSeqAbove(u64),
-    GetRoot(u64, Vec<u8>),
-    GetMeta(GrainId, usize),
+    GetRoot(String, u64),
+    GetMeta(String, GrainId),
     GetBinRange {
         digest: [u8; DIGEST_LEN],
         offset: u64,
@@ -88,8 +153,8 @@ enum Call {
     PutBin([u8; DIGEST_LEN], Vec<u8>),
 }
 
-/// A delegating `RootStore + BinStore` that records every call in
-/// order. The log is behind an `Arc` because `MountSession::open` takes
+/// A delegating `RootStore + BinStore` that records each request before
+/// forwarding it. The log is behind an `Arc` because `MountSession::open` takes
 /// the remote by value.
 struct Recorder<R> {
     inner: R,
@@ -120,12 +185,8 @@ impl<R: RootStore> RootStore for Recorder<R> {
     }
 
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
-        let bytes = self.inner.get_root(volume, seq).await?;
-        self.push(Call::GetRoot(
-            seq,
-            bytes.clone().unwrap_or_else(|| panic!("missing root")),
-        ));
-        Ok(bytes)
+        self.push(Call::GetRoot(volume.to_owned(), seq));
+        self.inner.get_root(volume, seq).await
     }
 
     async fn read_hint(
@@ -174,9 +235,8 @@ impl<R: BinStore> BinStore for Recorder<R> {
     }
 
     async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
-        let bytes = self.inner.get_meta(volume, id).await?;
-        self.push(Call::GetMeta(*id, bytes.len()));
-        Ok(bytes)
+        self.push(Call::GetMeta(volume.to_owned(), *id));
+        self.inner.get_meta(volume, id).await
     }
 
     async fn get_bin_range(

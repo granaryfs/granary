@@ -131,6 +131,22 @@ impl Events {
 /// The writer of the lost store whose row the fixtures register.
 pub(super) const WRITER: [u8; 16] = [31; 16];
 
+fn adopt_selection(
+    scratch: &Scratch,
+    selection: crate::SelectedRecovery,
+    io: &SimIo,
+    faults: FaultControl,
+) -> Result<WritableStore<SimIo>, CoordinationError> {
+    WritableStore::adopt_selected(
+        Store::open(&scratch.0).unwrap(),
+        recovery_config(scratch),
+        io.clone(),
+        &mut Entropy(30),
+        faults,
+        selection.acknowledge_takeover(WRITER).unwrap(),
+    )
+}
+
 /// A fresh store that took over `WRITER`'s row registering `prepared`, still
 /// in its handshake, with the takeover it awaits and the authority.
 fn selected(
@@ -144,15 +160,7 @@ fn selected(
 ) {
     let (scratch, selection, authority) = selection(prepared);
     let io = SimIo::default();
-    let mut client = WritableStore::adopt_selected(
-        Store::open(&scratch.0).unwrap(),
-        settings(&scratch),
-        io.clone(),
-        &mut Entropy(30),
-        crate::FaultControl::default(),
-        selection.acknowledge_takeover(WRITER).unwrap(),
-    )
-    .unwrap();
+    let mut client = adopt_selection(&scratch, selection, &io, FaultControl::default()).unwrap();
     let request = client.begin_selected_attempt(&Tick(10)).unwrap();
     (scratch, io, client, request, authority)
 }
@@ -171,34 +179,11 @@ pub(super) fn selection(prepared: &[u8]) -> (Scratch, crate::SelectedRecovery, A
     });
     authority.root = prepared.to_vec();
     let scratch = Scratch::new();
-    let row = authority.row.unwrap();
-    let readback = intent::encode_readback(
-        authority.cursor,
-        &[intent::ReadbackRow {
-            writer,
-            epoch: row.epoch,
-            generation: row.generation,
-            root: prepared,
-        }],
-    )
-    .unwrap();
-    let settings = settings(&scratch);
-    let selection = crate::SelectedRecovery::from_readback(
-        settings.scope.clone(),
-        settings.volume.clone(),
-        writer,
-        &reply(200, None, Some(intent::MEDIA_READBACK), readback),
-        |_, _| true,
-    )
-    .unwrap();
+    let config = recovery_config(&scratch);
+    let selection = authority
+        .select_writer(&config.scope, &config.volume, writer)
+        .unwrap();
     (scratch, selection, authority)
-}
-
-fn settings(scratch: &Scratch) -> OverlayConfig {
-    let mut settings = config(&scratch.0);
-    settings.cap = 134_217_728;
-    settings.ownership_completion_reserve = REPLACEMENT_RESERVE;
-    settings
 }
 
 /// A fresh store that took over `WRITER`'s row registering `prepared`,
@@ -777,27 +762,14 @@ fn recovery_command_without_a_store_reports_the_selection_whatever_is_acknowledg
         let prepared = runtime.block_on(one_file(&fx.remote, b"a", b"recovered a", WRITER));
         let (scratch, _selection, authority) = selection(&prepared);
         *fx.remote.authority.lock().unwrap() = authority;
-        let trusted = TrustedKeys::new([*signer().public_key()]).unwrap();
-        let result = crate::RecoveryCommand {
-            construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
-            acknowledge_resend: None,
-            faults: crate::FaultControl::default(),
-            local: None::<(Store, SimIo)>,
-            config: settings(&scratch),
-            transport: fx.remote.as_ref(),
-            runtime: &runtime,
-            signer: &signer(),
-            publisher_keys: &trusted,
-            writer: WRITER,
+        let result = command_outcome(
+            &scratch,
+            &fx.remote,
+            &runtime,
+            WRITER,
             acknowledge_takeover,
-        }
-        .run(
-            &fx.remote.time,
-            signer(),
-            &mut Entropy(90),
-            SeededRng::new(2),
-        )
-        .map_err(|error| error.to_string());
+            None,
+        );
         assert_eq!(
             (
                 result.as_ref().err().map(|error| error.starts_with(
@@ -839,33 +811,37 @@ fn command_on_with_io(
     acknowledge_takeover: Option<[u8; 16]>,
     io: SimIo,
 ) -> Result<(), String> {
-    command_outcome_with_io(scratch, remote, runtime, writer, acknowledge_takeover, io).map(|_| ())
+    command_outcome(
+        scratch,
+        remote,
+        runtime,
+        writer,
+        acknowledge_takeover,
+        Some(io),
+    )
+    .map(|_| ())
 }
 
-/// `command_on_with_io`, returning the command's outcome.
-fn command_outcome_with_io(
+fn command_outcome(
     scratch: &Scratch,
     remote: &Remote,
     runtime: &tokio::runtime::Runtime,
     writer: [u8; 16],
     acknowledge_takeover: Option<[u8; 16]>,
-    io: SimIo,
+    io: Option<SimIo>,
 ) -> Result<crate::RecoveryOutcome, String> {
-    let trusted = TrustedKeys::new([*signer().public_key()]).unwrap();
-    crate::RecoveryCommand {
-        construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
-        acknowledge_resend: None,
-        faults: crate::FaultControl::default(),
-        local: Some((Store::open(&scratch.0).unwrap(), io)),
-        config: settings(scratch),
-        transport: remote,
+    with_recovery_command_fixture(
+        scratch,
+        io,
+        remote,
         runtime,
-        signer: &signer(),
-        publisher_keys: &trusted,
         writer,
-        acknowledge_takeover,
-    }
-    .run(&remote.time, signer(), &mut Entropy(90), SeededRng::new(2))
+        FaultControl::default(),
+        |mut command, key| {
+            command.acknowledge_takeover = acknowledge_takeover;
+            command.run(&remote.time, key, &mut Entropy(90), SeededRng::new(2))
+        },
+    )
     .map_err(|error| error.to_string())
 }
 
@@ -905,7 +881,7 @@ fn recovery_command_resumes_the_retained_rebase_after_succession() {
     drop(client);
     io.crash();
     *fx.remote.authority.lock().unwrap() = authority;
-    let result = command_outcome_with_io(&scratch, &fx.remote, &runtime, WRITER, None, io);
+    let result = command_outcome(&scratch, &fx.remote, &runtime, WRITER, None, Some(io));
     let root = fx.remote.published.lock().unwrap().get(&3).cloned();
     let names = root
         .as_ref()
@@ -942,15 +918,7 @@ fn recovery_command_restarts_an_adoption_before_or_after_its_attempt_begins() {
         let prepared = runtime.block_on(one_file(&fx.remote, b"a", b"recovered a", WRITER));
         let (scratch, selection, authority) = selection(&prepared);
         let io = SimIo::default();
-        let mut local = WritableStore::adopt_selected(
-            Store::open(&scratch.0).unwrap(),
-            settings(&scratch),
-            io.clone(),
-            &mut Entropy(30),
-            crate::FaultControl::default(),
-            selection.acknowledge_takeover(WRITER).unwrap(),
-        )
-        .unwrap();
+        let mut local = adopt_selection(&scratch, selection, &io, FaultControl::default()).unwrap();
         if started {
             local.begin_selected_attempt(&Tick(10)).unwrap();
         }
@@ -959,28 +927,7 @@ fn recovery_command_restarts_an_adoption_before_or_after_its_attempt_begins() {
         io.crash();
         *fx.remote.authority.lock().unwrap() = authority;
         let before = fx.remote.authority.lock().unwrap().sends.len();
-        let trusted = TrustedKeys::new([*signer().public_key()]).unwrap();
-        let result = crate::RecoveryCommand {
-            construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
-            acknowledge_resend: None,
-            faults: crate::FaultControl::default(),
-            local: Some((Store::open(&scratch.0).unwrap(), io)),
-            config: settings(&scratch),
-            transport: fx.remote.as_ref(),
-            runtime: &runtime,
-            signer: &signer(),
-            publisher_keys: &trusted,
-            writer: WRITER,
-            acknowledge_takeover: None,
-        }
-        .run(
-            &fx.remote.time,
-            signer(),
-            &mut Entropy(90),
-            SeededRng::new(2),
-        )
-        .map(|_| ())
-        .map_err(|error| error.to_string());
+        let result = command_on_with_io(&scratch, &fx.remote, &runtime, WRITER, None, io);
         let authority = fx.remote.authority.lock().unwrap();
         assert_eq!(
             (
@@ -1003,17 +950,7 @@ fn adoption_settles_ownership_from_failed_install_before_refusing() {
     let io = SimIo::default();
     let faults = FaultControl::default();
     faults.arm("intent.pending", "dir_sync", 1, FaultAction::Fail);
-    let adopt = |faults, selection: crate::SelectedRecovery| {
-        WritableStore::adopt_selected(
-            Store::open(&scratch.0).unwrap(),
-            settings(&scratch),
-            io.clone(),
-            &mut Entropy(30),
-            faults,
-            selection.acknowledge_takeover(WRITER).unwrap(),
-        )
-    };
-    let first = adopt(faults.clone(), selection.clone());
+    let first = adopt_selection(&scratch, selection.clone(), &io, faults.clone());
     assert_eq!(
         (
             first.is_err(),
@@ -1024,7 +961,7 @@ fn adoption_settles_ownership_from_failed_install_before_refusing() {
         "ownership install: {first:?}, faults {:?}",
         faults.fired()
     );
-    let second = adopt(FaultControl::default(), selection);
+    let second = adopt_selection(&scratch, selection, &io, FaultControl::default());
     assert_eq!(
         (
             second.err().map(|error| error.to_string()).as_deref(),
@@ -1208,7 +1145,7 @@ fn a_readback_without_the_selected_writer_selects_nothing() {
     let events = Events::default();
     let _events = events.guard();
     let scratch = Scratch::new();
-    let settings = settings(&scratch);
+    let settings = recovery_config(&scratch);
     let readback = intent::encode_readback(1, &[]).unwrap();
     let selected = crate::SelectedRecovery::from_readback(
         settings.scope.clone(),
@@ -2233,13 +2170,13 @@ fn a_published_and_released_takeover_is_not_reported_as_nothing_owed() {
     let (scratch, _selection, authority) = selection(&prepared);
     *fx.remote.authority.lock().unwrap() = authority;
     let io = SimIo::default();
-    let work = command_outcome_with_io(
+    let work = command_outcome(
         &scratch,
         &fx.remote,
         &runtime,
         WRITER,
         Some(WRITER),
-        io.clone(),
+        Some(io.clone()),
     );
     let published = fx.remote.publication_sends.lock().unwrap().len();
     let landed = fx.remote.published.lock().unwrap().get(&2).cloned() == Some(prepared.clone());
@@ -2247,13 +2184,13 @@ fn a_published_and_released_takeover_is_not_reported_as_nothing_owed() {
     let (phase, release) = reopened_carrier(&scratch, &io);
     // Control: a genuine no-op, the same store rerun after it released.
     let sends = fx.remote.recovery_sends.load(Ordering::Relaxed);
-    let noop = command_outcome_with_io(
+    let noop = command_outcome(
         &scratch,
         &fx.remote,
         &runtime,
         WRITER,
         Some(WRITER),
-        io.clone(),
+        Some(io.clone()),
     );
     let noop_published = fx.remote.publication_sends.lock().unwrap().len() - published;
     let noop_sends = fx.remote.recovery_sends.load(Ordering::Relaxed) - sends;
@@ -2295,7 +2232,14 @@ fn a_subsumed_takeover_reports_released_without_a_landing() {
     *fx.remote.authority.lock().unwrap() = authority;
     let io = SimIo::default();
     assert_eq!(
-        command_outcome_with_io(&scratch, &fx.remote, &runtime, WRITER, Some(WRITER), io),
+        command_outcome(
+            &scratch,
+            &fx.remote,
+            &runtime,
+            WRITER,
+            Some(WRITER),
+            Some(io)
+        ),
         Ok(crate::RecoveryOutcome::Released {
             landed_seq: Some(2)
         }),
@@ -2305,13 +2249,13 @@ fn a_subsumed_takeover_reports_released_without_a_landing() {
     let (fresh, _selection, authority) = selection(&prepared);
     *fx.remote.authority.lock().unwrap() = authority;
     let published = fx.remote.publication_sends.lock().unwrap().len();
-    let outcome = command_outcome_with_io(
+    let outcome = command_outcome(
         &fresh,
         &fx.remote,
         &runtime,
         WRITER,
         Some(WRITER),
-        SimIo::default(),
+        Some(SimIo::default()),
     );
     assert_eq!(
         (

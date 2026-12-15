@@ -60,22 +60,6 @@ pub(super) fn start_like(
     Ok(())
 }
 
-fn reg(client: &mut WritableStore<SimIo>, authority: &mut Authority, seed: u8, at: u64) {
-    let request = client
-        .prepare_registration(
-            &root(client.writer_uuid(), seed),
-            vec![],
-            &Tick(at),
-            |_, _| true,
-        )
-        .unwrap();
-    let completion = exchange(client, authority, &request, at).unwrap();
-    assert_eq!(
-        completion,
-        IntentCompletion::Accepted(authority.row.unwrap())
-    );
-}
-
 pub(super) fn release_ok(
     client: &mut WritableStore<SimIo>,
     authority: &mut Authority,
@@ -113,19 +97,7 @@ fn many_remount_cycles_store_level() {
         if cycle % 5 == 4 {
             // A release whose first reply is lost, retried in the same process.
             let request = client.prepare_release(&Tick(at), BOUND, None).unwrap();
-            client.dispatch(&request, &Tick(at)).unwrap();
-            let _landed = authority.send(&request);
-            let unknown = client
-                .complete(
-                    &request,
-                    Err(IntentTransportError::Transport),
-                    &Tick(at + 1),
-                    &mut SeededRng::new(1),
-                    0,
-                    None,
-                )
-                .unwrap();
-            assert_eq!(unknown, IntentCompletion::Unknown, "{why}");
+            lose_release_reply(&mut client, &mut authority, &request, at, &why);
             let eligible = rels(client.snapshot())[0].eligible;
             let completion = exchange(&mut client, &mut authority, &request, eligible).unwrap();
             assert_eq!(
@@ -151,14 +123,14 @@ fn many_remount_cycles_store_level() {
         match cycle % 4 {
             0 => {
                 open(&mut client, &io);
-                reg(&mut client, &mut authority, seed, at);
+                register_at(&mut client, &mut authority, seed, at);
                 seed = seed.wrapping_add(1);
             }
             1 => client.enter_recovery_serving().unwrap(),
             2 => {
                 open(&mut client, &io);
                 for _ in 0..3 {
-                    reg(&mut client, &mut authority, seed, at);
+                    register_at(&mut client, &mut authority, seed, at);
                     seed = seed.wrapping_add(1);
                     at += 5;
                 }
@@ -171,7 +143,7 @@ fn many_remount_cycles_store_level() {
                 start_like(&mut client, &mut authority, at)
                     .unwrap_or_else(|e| panic!("{why}: second succession {e:?}"));
                 open(&mut client, &io);
-                reg(&mut client, &mut authority, seed, at + 5);
+                register_at(&mut client, &mut authority, seed, at + 5);
                 seed = seed.wrapping_add(1);
             }
         }
@@ -266,7 +238,7 @@ fn crash_cuts_at_the_grant_that_retires_the_release() {
         assert_eq!(client.snapshot().phase, Phase::OwnedStart, "{name}/{phase}");
         assert_eq!(rels(client.snapshot()).len(), 0, "{name}/{phase}");
         open(&mut client, &io);
-        reg(&mut client, &mut authority, 2, 2010);
+        register_at(&mut client, &mut authority, 2, 2010);
         release_ok(
             &mut client,
             &mut authority,
@@ -291,8 +263,7 @@ fn crash_cuts_at_the_next_release() {
             let why = format!("step {step} {name}/{phase}");
             let (scratch, io, mut client, mut authority) = released_reopened(30);
             start_like(&mut client, &mut authority, 1010).unwrap();
-            open(&mut client, &io);
-            reg(&mut client, &mut authority, 2, 1020);
+            register_after_remount(&mut client, &mut authority, &io);
             let faults = client.fault_control();
             let mut landed = false;
             let result: Result<(), CoordinationError> = (|| {
@@ -336,7 +307,7 @@ fn crash_cuts_at_the_next_release() {
             assert_eq!(client.snapshot().phase, Phase::OwnedStart, "{why}");
             assert_eq!(rels(client.snapshot()).len(), 0, "{why}");
             open(&mut client, &io);
-            reg(&mut client, &mut authority, 3, 1050);
+            register_at(&mut client, &mut authority, 3, 1050);
             release_ok(&mut client, &mut authority, 1060, &why);
             cases += 1;
         }
@@ -351,13 +322,14 @@ fn lose_release_reply(
     authority: &mut Authority,
     request: &PendingIntent,
     at: u64,
+    why: &str,
 ) {
     client.dispatch(request, &Tick(at)).unwrap();
     let status = authority.send(request).status;
     assert_eq!(
         (status, authority.row.unwrap().state),
         (200, ReceiptState::Released),
-        "Release landed before its reply was lost"
+        "{why}: Release landed before its reply was lost"
     );
     assert_eq!(
         client
@@ -370,7 +342,8 @@ fn lose_release_reply(
                 None,
             )
             .unwrap(),
-        IntentCompletion::Unknown
+        IntentCompletion::Unknown,
+        "{why}"
     );
 }
 
@@ -380,7 +353,7 @@ fn lost_release_reply_then_start_after_the_horizon() {
     let request = client
         .prepare_release(&Tick(100), BOUND, Some(1000))
         .unwrap();
-    lose_release_reply(&mut client, &mut authority, &request, 100);
+    lose_release_reply(&mut client, &mut authority, &request, 100, "after horizon");
     drop(client);
     io.crash();
     for attempt in 0..3u8 {
@@ -410,7 +383,7 @@ fn lost_release_reply_then_start_after_the_horizon() {
         assert_eq!(client.snapshot().phase, Phase::OwnedStart);
         assert!(rels(client.snapshot()).is_empty());
         open(&mut client, &io);
-        reg(&mut client, &mut authority, 20 + attempt, at + 10);
+        register_at(&mut client, &mut authority, 20 + attempt, at + 10);
         release_ok(
             &mut client,
             &mut authority,
@@ -427,14 +400,13 @@ fn lost_release_reply_then_start_after_the_horizon() {
 fn lost_release_reply_then_remount_inside_the_horizon() {
     let (scratch, io, mut client, mut authority) = serving();
     let request = client.prepare_release(&Tick(100), BOUND, None).unwrap();
-    lose_release_reply(&mut client, &mut authority, &request, 100);
+    lose_release_reply(&mut client, &mut authority, &request, 100, "inside horizon");
     drop(client);
     io.crash();
     let mut client = start(&scratch, &io, 30);
     start_like(&mut client, &mut authority, 1000).unwrap();
     assert_eq!(rels(client.snapshot()).len(), 0);
-    open(&mut client, &io);
-    reg(&mut client, &mut authority, 2, 1020);
+    register_after_remount(&mut client, &mut authority, &io);
     release_ok(&mut client, &mut authority, 1030, "after lost reply");
 }
 
@@ -450,7 +422,7 @@ fn refused_retry_of_a_landed_release_then_start() {
             let request = client
                 .prepare_release(&Tick(100), BOUND, Some(1000))
                 .unwrap();
-            lose_release_reply(&mut client, &mut authority, &request, 100);
+            lose_release_reply(&mut client, &mut authority, &request, 100, &why);
             let held = releases(client.snapshot()).next().unwrap().clone();
             drop(client);
             io.crash();
@@ -794,39 +766,14 @@ fn superseded_takeover_keeps_a_decodable_fenced_carrier() {
     assert_eq!(rels(client.snapshot()), prior);
 }
 
-pub(super) fn readback(authority: &Authority, writer: [u8; 16]) -> IntentReply {
-    let row = authority.row.unwrap();
-    let rows = if authority.root.is_empty() {
-        vec![]
-    } else {
-        vec![intent::ReadbackRow {
-            writer,
-            epoch: row.epoch,
-            generation: row.generation,
-            root: &authority.root,
-        }]
-    };
-    reply(
-        200,
-        None,
-        Some(intent::MEDIA_READBACK),
-        intent::encode_readback(authority.cursor, &rows).unwrap(),
-    )
-}
-
 pub(super) fn reselect(
     client: &mut WritableStore<SimIo>,
     authority: &Authority,
     at: u64,
 ) -> Result<PendingIntent, CoordinationError> {
     let writer = client.writer_uuid();
-    let selection = crate::SelectedRecovery::from_readback(
-        client.snapshot().scope.clone(),
-        client.snapshot().volume.clone(),
-        writer,
-        &readback(authority, writer),
-        |_, _| true,
-    )?;
+    let selection =
+        authority.select_writer(&client.snapshot().scope, &client.snapshot().volume, writer)?;
     client.reselect(selection.acknowledge_takeover(writer)?, &Tick(at))
 }
 
@@ -852,6 +799,47 @@ fn fenced_release_then_acknowledged_recovery_release() {
     drop(client);
     io.crash();
     let mut client = start(&scratch, &io, 50);
+
+    let live = authority.row.unwrap();
+    let other_writer = [97; 16];
+    let other_root = root(other_writer, 2);
+    for (why, row, root) in [
+        (
+            "released receipt retaining root bytes",
+            Receipt {
+                state: ReceiptState::Released,
+                ..live
+            },
+            authority.root.clone(),
+        ),
+        (
+            "live receipt belonging to another writer",
+            Receipt {
+                writer: other_writer,
+                state: ReceiptState::Live {
+                    prepared_root_id: GrainId::of(&other_root),
+                },
+                ..live
+            },
+            other_root,
+        ),
+    ] {
+        let unselectable = Authority {
+            row: Some(row),
+            root,
+            cursor: authority.cursor,
+            ..Authority::default()
+        };
+        let result = reselect(&mut client, &unselectable, 200);
+        assert!(
+            matches!(
+                result,
+                Err(CoordinationError::Refused("IntentSelectedWriterMissing"))
+            ),
+            "{why}: {result:?}"
+        );
+    }
+
     let takeover = reselect(&mut client, &authority, 200).unwrap();
     let completion = exchange(&mut client, &mut authority, &takeover, 200).unwrap();
     assert_eq!(
@@ -962,45 +950,43 @@ fn unresolved_release_under_a_fence_then_recovery_release() {
     }
 }
 
-/// Two stores (two hosts) of one writer identity cannot exist; two processes
-/// of one store alternate instead: A serves, B's carrier copy goes stale.
-/// Here one disk, instances alternating, and a stale process finishing late.
+/// Successive instances reopen the same store after a crash, alternating
+/// between leaving a live registration and completing a clean Release.
 #[test]
-fn alternating_instances_and_a_stale_process_release() {
-    let (scratch, io, mut a, mut authority) = serving();
+fn successive_remounts_advance_the_epoch_for_live_and_released_rows() {
+    let (scratch, io, mut client, mut authority) = serving();
     for round in 0u8..6 {
-        // B starts on the same store while A never released (A crashed).
-        let stale_release_epoch = epoch(a.snapshot());
-        drop(a);
+        let previous_epoch = epoch(client.snapshot());
+        drop(client);
         io.crash();
-        let mut b = start(&scratch, &io, 40 + round);
-        start_like(&mut b, &mut authority, 1000 + u64::from(round) * 1000).unwrap();
-        assert!(epoch(b.snapshot()) > stale_release_epoch);
-        open(&mut b, &io);
-        reg(
-            &mut b,
+        client = start(&scratch, &io, 40 + round);
+        start_like(&mut client, &mut authority, 1000 + u64::from(round) * 1000).unwrap();
+        assert!(epoch(client.snapshot()) > previous_epoch);
+        open(&mut client, &io);
+        register_at(
+            &mut client,
             &mut authority,
             10 + round,
             1010 + u64::from(round) * 1000,
         );
         if round % 2 == 0 {
             release_ok(
-                &mut b,
+                &mut client,
                 &mut authority,
                 1020 + u64::from(round) * 1000,
                 "even round",
             );
         }
-        a = b;
     }
-    if a.snapshot().phase == Phase::Serving {
-        release_ok(&mut a, &mut authority, 9000, "last");
+    if client.snapshot().phase == Phase::Serving {
+        release_ok(&mut client, &mut authority, 9000, "last");
     }
 }
 
-/// Registers pending or retained with contexts beside the retained Release.
+/// Start settles retained Ownership and retires the terminal Release before
+/// registrations begin. A later Release is refused until registration drains.
 #[test]
-fn pending_registers_beside_the_retained_release() {
+fn succession_retires_release_before_registration_drain() {
     let (scratch, io, mut client, mut authority) = released_reopened(30);
     let prior = rels(client.snapshot());
     // Succession persists Ownership beside the terminal Release.
@@ -1012,8 +998,8 @@ fn pending_registers_beside_the_retained_release() {
         .map(|p| p.operation)
         .collect();
     assert_eq!(kinds, [Operation::Ownership, Operation::Release]);
-    // Lost grant reply, restart: the retained handshake resolves, then a
-    // fresh succession; the release is retired exactly once.
+    // Restart after the grant reply is lost. Resolve the retained handshake
+    // and retire the terminal Release before opening the overlay.
     client.dispatch(&request, &Tick(1010)).unwrap();
     let _ = authority.send(&request);
     drop(client);
@@ -1023,9 +1009,8 @@ fn pending_registers_beside_the_retained_release() {
     start_like(&mut client, &mut authority, 1020).unwrap();
     assert_eq!(rels(client.snapshot()).len(), 0);
     open(&mut client, &io);
-    // Two registrations, the second unanswered (unknown), then a release
-    // attempt: it must refuse on the drain, not on the codec.
-    reg(&mut client, &mut authority, 2, 1030);
+    // The unanswered second registration blocks Release until it drains.
+    register_at(&mut client, &mut authority, 2, 1030);
     let unanswered = client
         .prepare_registration(
             &root(client.writer_uuid(), 3),
@@ -1117,6 +1102,6 @@ fn fenced_takeover_then_acknowledged_recovery_release_then_cycle() {
     let mut client = start(&scratch, &io, 54);
     start_like(&mut client, &mut authority, 3000).unwrap();
     open(&mut client, &io);
-    reg(&mut client, &mut authority, 11, 3010);
+    register_at(&mut client, &mut authority, 11, 3010);
     release_ok(&mut client, &mut authority, 3020, "cycle after recovery");
 }

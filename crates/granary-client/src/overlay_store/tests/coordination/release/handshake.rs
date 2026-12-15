@@ -3,7 +3,7 @@
 
 //! A lost ownership grant followed by a refused replay can still resume.
 
-use super::lifecycle::{readback, release_ok, reselect, start_like};
+use super::lifecycle::{release_ok, reselect, start_like};
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -397,28 +397,7 @@ fn expired_acquire_settles_at_the_persisted_tick() {
 #[test]
 fn unstarted_consent_survives_and_armed_unsent_consent_expires() {
     let (_old_scratch, _old_io, old, authority) = serving();
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let mut config = config(&scratch.0);
-    config.cap = 134_217_728;
-    config.ownership_completion_reserve = REPLACEMENT_RESERVE;
-    let selected = crate::SelectedRecovery::from_readback(
-        config.scope.clone(),
-        config.volume.clone(),
-        old.writer_uuid(),
-        &readback(&authority, old.writer_uuid()),
-        |_, _| true,
-    )
-    .unwrap();
-    let mut client = WritableStore::adopt_selected(
-        Store::open(&scratch.0).unwrap(),
-        config,
-        io,
-        &mut Entropy(30),
-        FaultControl::default(),
-        selected.acknowledge_displacement(),
-    )
-    .unwrap();
+    let (_scratch, _io, mut client) = adopt_selected_for_recovery(&authority, old.writer_uuid());
     let before = client.snapshot().clone();
     let marker = before.pending.first().unwrap();
     assert_eq!(

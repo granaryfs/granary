@@ -57,17 +57,8 @@ fn register_after_remount(
     io: &SimIo,
 ) {
     open(client, io);
-    let request = client
-        .prepare_registration(
-            &root(client.writer_uuid(), 2),
-            vec![],
-            &Tick(1020),
-            |_, _| true,
-        )
-        .unwrap();
-    let completion = exchange(client, authority, &request, 1020).unwrap();
+    register_at(client, authority, 2, 1020);
     let registered = authority.row.unwrap();
-    assert_eq!(completion, IntentCompletion::Accepted(registered));
     assert!(matches!(registered.state, ReceiptState::Live { .. }));
 }
 

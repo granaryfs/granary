@@ -379,7 +379,10 @@ impl EngineMount {
         self.state.lock().unwrap().publications.len()
     }
     fn registrations(&self) -> usize {
-        self.state.lock().unwrap().sends.len()
+        crate::overlay_test_support::registration_count(
+            &self.state.lock().unwrap().sends,
+            &self.tree.volume,
+        )
     }
     fn records(&self) -> Vec<granary_core::overlay_journal::Record> {
         captured_records(&self.paths, &input(&self.tree, &self.paths)).1
@@ -572,6 +575,71 @@ fn commit_lane_fault_routes_fail_once_then_land_and_close_the_view() {
         cases += 1;
     }
     assert_eq!(cases, 7);
+}
+
+#[test]
+fn engine_mount_counts_only_valid_registrations_for_its_volume() {
+    use granary_core::intent;
+    use granary_fuse::MountBackend as _;
+
+    let mut fixture = EngineMount::new();
+    assert!(
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .sends
+            .iter()
+            .any(|bytes| intent::decode_ownership(bytes).is_ok()),
+        "startup sends an Ownership request"
+    );
+    let object = dirty(&mut fixture);
+    let before = fixture.registrations();
+    fixture.sync_tree().unwrap();
+    fixture
+        .ready
+        .backend_for_test()
+        .overlay_close(object)
+        .unwrap();
+    let valid = fixture.registrations();
+    assert_eq!(valid, before + 1, "the sync sends one registration");
+
+    {
+        let mut state = fixture.state.lock().unwrap();
+        let registered = state
+            .sends
+            .iter()
+            .rev()
+            .find_map(|bytes| {
+                intent::decode_register(bytes, &fixture.tree.volume, |_, _| true).ok()
+            })
+            .expect("the recorded sync registration");
+        let mut root = granary_core::root::decode_root(registered.root).unwrap();
+        root.volume = granary_core::root::VolumeName::from_bytes(b"foreign").unwrap();
+        let foreign = intent::encode_register(
+            &registered.writer,
+            registered.epoch,
+            &registered.instance,
+            registered.generation,
+            &granary_core::root::encode_root(&root).unwrap(),
+        )
+        .unwrap();
+        let release = intent::encode_release(intent::Release {
+            writer: registered.writer,
+            epoch: registered.epoch,
+            instance: registered.instance,
+            generation: registered.generation,
+        })
+        .unwrap();
+        state.sends.push(intent::REGISTER_MAGIC.to_vec());
+        state.sends.push(foreign);
+        state.sends.push(release);
+    }
+    assert_eq!(
+        (before, valid, fixture.registrations()),
+        (1, 2, 2),
+        "registration counts at startup, after sync, and after adding excluded requests"
+    );
 }
 
 #[test]

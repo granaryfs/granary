@@ -9,6 +9,10 @@ use granary_core::manifest::{self, GrainListIndexChild};
 
 use super::Frontier;
 
+// `Frontier::hints` enforces `FRONTIER_MAX`. Pin 256 independently so a
+// change to the implementation's limit cannot also change the expectation.
+const ROUND_ID_LIMIT: usize = 256;
+
 /// A legal grain-list index naming `n` distinct children, with its id.
 fn wide_index(tag: &str, n: usize) -> (GrainId, Vec<u8>, Vec<GrainId>) {
     let ids: Vec<GrainId> = (0..n)
@@ -27,9 +31,17 @@ fn wide_index(tag: &str, n: usize) -> (GrainId, Vec<u8>, Vec<GrainId>) {
     (GrainId::of(&bytes), bytes, ids)
 }
 
-const MAX: usize = 256;
+#[track_caller]
+fn admit_leaf(frontier: &mut Frontier, pool: &mut BTreeMap<GrainId, Vec<u8>>, id: GrainId) {
+    // Pooled opaque bytes: these leaves name nothing.
+    assert!(
+        pool.insert(id, b"leaf".to_vec()).is_none(),
+        "{id} named twice"
+    );
+    frontier.note_resident(id);
+}
 
-/// The declared bound: one call names at most `max` ids, whatever one
+/// The declared bound: one call names at most 256 ids, whatever one
 /// resident node's fan-out is. A legal grain-list index names up to
 /// 131,072 children; 1,000 is enough to show an outer-only check.
 #[test]
@@ -43,21 +55,23 @@ fn frontier_emission_never_exceeds_max_on_a_wide_legal_index() {
     frontier.note_resident(id);
     let out = frontier.hints(&nodes, &pool, &tried);
     assert!(
-        out.len() <= MAX,
-        "one call named {} ids against a declared bound of {MAX}",
+        out.len() <= ROUND_ID_LIMIT,
+        "one call named {} ids against a declared bound of {ROUND_ID_LIMIT}",
         out.len()
     );
     assert!(!out.is_empty(), "the frontier must still name something");
 }
 
-/// Resumable: the children one call could not name are named by later
-/// calls, in ceil(n / max) calls when every named id is admitted.
-#[test]
-fn frontier_resumes_a_wide_node_until_every_child_was_named() {
-    let (id, bytes, children) = wide_index("resume", 1000);
-    let mut nodes = BTreeMap::new();
-    nodes.insert(id, bytes);
-    let mut pool: BTreeMap<GrainId, Vec<u8>> = BTreeMap::new();
+/// Admit at most `capacity` hints per round and return the pool and nonempty
+/// round count.
+#[track_caller]
+fn admit_wide_index(
+    id: GrainId,
+    bytes: Vec<u8>,
+    capacity: usize,
+) -> (BTreeMap<GrainId, Vec<u8>>, usize) {
+    let nodes = BTreeMap::from([(id, bytes)]);
+    let mut pool = BTreeMap::new();
     let tried = BTreeSet::new();
     let mut frontier = Frontier::default();
     frontier.note_resident(id);
@@ -69,18 +83,22 @@ fn frontier_resumes_a_wide_node_until_every_child_was_named() {
         }
         calls += 1;
         assert!(calls <= 1000, "the frontier does not terminate");
-        for c in out {
-            // Admitted: pooled (opaque bytes; these leaves name nothing).
-            assert!(
-                pool.insert(c, b"leaf".to_vec()).is_none(),
-                "{c} named twice"
-            );
-            frontier.note_resident(c);
+        for child in out.into_iter().take(capacity) {
+            admit_leaf(&mut frontier, &mut pool, child);
         }
     }
+    (pool, calls)
+}
+
+/// Resumable: the children one call could not name are named by later
+/// calls, in ceil(n / 256) calls when every named id is admitted.
+#[test]
+fn frontier_resumes_a_wide_node_until_every_child_was_named() {
+    let (id, bytes, children) = wide_index("resume", 1000);
+    let (pool, calls) = admit_wide_index(id, bytes, usize::MAX);
     let named: BTreeSet<GrainId> = pool.keys().copied().collect();
     assert_eq!(named, children.iter().copied().collect::<BTreeSet<_>>());
-    assert!(calls <= 1000_usize.div_ceil(MAX), "took {calls} calls");
+    assert_eq!(calls, children.len().div_ceil(ROUND_ID_LIMIT));
 }
 
 /// A hint the pool deferred for CAPACITY was never attempted and is not
@@ -90,27 +108,8 @@ fn frontier_resumes_a_wide_node_until_every_child_was_named() {
 #[test]
 fn a_capacity_deferred_tail_is_named_again() {
     let (id, bytes, children) = wide_index("defer", 200);
-    let mut nodes = BTreeMap::new();
-    nodes.insert(id, bytes);
-    let mut pool: BTreeMap<GrainId, Vec<u8>> = BTreeMap::new();
-    let tried = BTreeSet::new();
-    let mut frontier = Frontier::default();
-    frontier.note_resident(id);
-    let mut calls = 0;
-    loop {
-        let out = frontier.hints(&nodes, &pool, &tried);
-        if out.is_empty() {
-            break;
-        }
-        calls += 1;
-        assert!(calls <= 1000, "the frontier does not terminate");
-        // The pool has room for 50 per pass; the rest is deferred,
-        // exactly as `prefetch_structure_nodes` breaks at capacity.
-        for c in out.into_iter().take(50) {
-            pool.insert(c, b"leaf".to_vec());
-            frontier.note_resident(c);
-        }
-    }
+    // The pool has room for 50 per pass; `prefetch_structure_nodes` breaks at capacity.
+    let (pool, _) = admit_wide_index(id, bytes, 50);
     let missing = children.iter().filter(|c| !pool.contains_key(c)).count();
     assert_eq!(
         missing, 0,

@@ -468,29 +468,11 @@ fn coordination_round1_unjudged_registration_past_its_horizon_counts_unknown() {
     );
 }
 
-fn recovery_config(scratch: &Scratch) -> OverlayConfig {
-    let mut client = config(&scratch.0);
-    client.cap = 134_217_728;
-    client.ownership_completion_reserve = REPLACEMENT_RESERVE;
-    client
-}
-
 #[test]
 fn coordination_round1_selected_takeover_superseded_fences_after_restart() {
     let (_s, _io, old, mut authority) = serving();
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let config = recovery_config(&scratch);
-    let selected = selection(&config.scope, &config.volume, &authority);
-    let mut client = WritableStore::adopt_selected(
-        Store::open(&scratch.0).unwrap(),
-        config,
-        io.clone(),
-        &mut Entropy(30),
-        FaultControl::default(),
-        selected.acknowledge_displacement(),
-    )
-    .unwrap();
+    let (scratch, io, mut client) =
+        adopt_selected_for_recovery(&authority, authority.row.unwrap().writer);
     assert!(client.snapshot().current.is_empty());
     let request = client.begin_selected_attempt(&Tick(10)).unwrap();
     client.dispatch(&request, &Tick(10)).unwrap();
@@ -546,19 +528,8 @@ fn coordination_round1_recovery_release_serves_then_names_selected_generation() 
         generation: 5,
         ..authority.row.unwrap()
     });
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let config = recovery_config(&scratch);
-    let selected = selection(&config.scope, &config.volume, &authority);
-    let mut client = WritableStore::adopt_selected(
-        Store::open(&scratch.0).unwrap(),
-        config,
-        io.clone(),
-        &mut Entropy(30),
-        FaultControl::default(),
-        selected.acknowledge_displacement(),
-    )
-    .unwrap();
+    let (_scratch, _io, mut client) =
+        adopt_selected_for_recovery(&authority, authority.row.unwrap().writer);
     let request = client.begin_selected_attempt(&Tick(10)).unwrap();
     assert!(
         matches!(
@@ -628,19 +599,8 @@ fn coordination_round1_recovery_owner_requires_this_instances_grant() {
         Err(error) => panic!("unexpected refusal: {error}"),
     };
     let (_s, _io, _old, mut authority) = serving();
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let config = recovery_config(&scratch);
-    let selected = selection(&config.scope, &config.volume, &authority);
-    let mut client = WritableStore::adopt_selected(
-        Store::open(&scratch.0).unwrap(),
-        config,
-        io.clone(),
-        &mut Entropy(30),
-        FaultControl::default(),
-        selected.acknowledge_displacement(),
-    )
-    .unwrap();
+    let (scratch, io, mut client) =
+        adopt_selected_for_recovery(&authority, authority.row.unwrap().writer);
     let request = client.begin_selected_attempt(&Tick(10)).unwrap();
     let pending = name(client.check_recovery_owner());
     client.dispatch(&request, &Tick(10)).unwrap();

@@ -1236,32 +1236,22 @@ fn with_recovery_command<T>(
     faults: FaultControl,
     run: impl FnOnce(crate::RecoveryCommand<'_, Remote, SimIo>, SigningKey, Entropy, SeededRng) -> T,
 ) -> T {
-    let key = SigningKey::from_seed(&[39; 32]).unwrap();
-    let keys = TrustedKeys::new([*key.public_key()]).unwrap();
-    let mut settings = config(&scratch.0);
-    settings.cap = 134_217_728;
-    settings.ownership_completion_reserve = granary_core::overlay_ownership::REPLACEMENT_RESERVE;
-    let command = crate::RecoveryCommand {
-        construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
-        local: Some((Store::open(&scratch.0).unwrap(), io.clone())),
-        config: settings,
-        transport: remote,
+    with_recovery_command_fixture(
+        scratch,
+        Some(io.clone()),
+        remote,
         runtime,
-        signer: &key,
-        publisher_keys: &keys,
         writer,
-        acknowledge_takeover: None,
-        acknowledge_resend: None,
         faults,
-    };
-    run(
-        command,
-        SigningKey::from_seed(&[39; 32]).unwrap(),
-        Entropy(
-            130u8
-                .wrapping_add(u8::try_from(remote.recovery_sends.load(Ordering::Relaxed)).unwrap()),
-        ),
-        SeededRng::new(2),
+        |command, key| {
+            let sends = u8::try_from(remote.recovery_sends.load(Ordering::Relaxed)).unwrap();
+            run(
+                command,
+                key,
+                Entropy(130u8.wrapping_add(sends)),
+                SeededRng::new(2),
+            )
+        },
     )
 }
 
