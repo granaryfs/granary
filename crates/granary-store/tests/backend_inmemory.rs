@@ -20,6 +20,10 @@
 //! `GranaryStore` built from `Arc::clone` of the same handle, per the
 //! task brief (`Arc<T: ObjectStore>` implements `ObjectStore`).
 
+#[path = "common/backend_fixtures.rs"]
+mod backend_fixtures;
+
+use backend_fixtures::{list_prefix, sample_bytes};
 use futures_core::stream::BoxStream;
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
@@ -33,7 +37,7 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -46,15 +50,6 @@ fn store() -> (Arc<InMemory>, GranaryStore<Arc<InMemory>>) {
     let mem = Arc::new(InMemory::new());
     let store = GranaryStore::new(Arc::clone(&mem));
     (mem, store)
-}
-
-/// Deterministic, position-distinguishing bytes (not a constant fill) —
-/// a range read at the wrong offset would return DIFFERENT bytes, not
-/// merely fail to be checked.
-fn sample_bytes(len: u32) -> Vec<u8> {
-    (0..len)
-        .map(|i| u8::try_from(i % 250).unwrap_or_else(|e| panic!("{e}")))
-        .collect()
 }
 
 #[tokio::test]
@@ -368,11 +363,7 @@ async fn max_seq_above_matches_full_max_in_shuffled_listings() {
                 .unwrap();
         }
 
-        let mut entries = Vec::new();
-        let mut listing = mem.list(Some(&prefix));
-        while let Some(entry) = poll_fn(|cx| listing.as_mut().poll_next(cx)).await {
-            entries.push(entry.unwrap());
-        }
+        let mut entries = list_prefix(&mem, &prefix).await;
         for end in (1..entries.len()).rev() {
             let index = usize::try_from(rng.below(u64::try_from(end + 1).unwrap())).unwrap();
             entries.swap(end, index);
@@ -1013,13 +1004,10 @@ async fn bin_store_trait_put_meta_refuses_an_invalid_volume_name() {
     trait_put_meta_refuses_a_bad_volume(&store).await;
 }
 
-/// The trait and the inherent methods must address ONE keyspace. The
-/// round trip above writes and reads through the same seam, so it stays
-/// green if the delegation reached a consistently-wrong key — the seam
-/// would then be self-consistent and disagree with every other caller
-/// (`publish`, the `MinIO` lane, `bucket_layout_paths_are_pinned_exactly`).
-/// Crossing the two is what pins it: written inherently, read through
-/// the bound.
+/// The trait and the inherent methods must address the same keyspace.
+/// The trait-only round trip can pass if both calls use the same wrong
+/// key. Writing through the inherent methods and reading through the
+/// trait checks that both reach the same bin and metadata keys.
 async fn read_back_through_the_trait<B: BinStore>(
     store: &B,
     digest: &[u8; DIGEST_LEN],
@@ -1046,7 +1034,6 @@ async fn the_trait_reads_the_keyspace_the_inherent_methods_write() {
     let meta = b"written through the inherent methods".to_vec();
     let id = GrainId::of(&meta);
 
-    // Written INHERENTLY (the path `publish` and the MinIO lane use)...
     assert_eq!(
         GranaryStore::put_bin(&store, &digest, body.clone()).await,
         Ok(true)
@@ -1055,7 +1042,6 @@ async fn the_trait_reads_the_keyspace_the_inherent_methods_write() {
         GranaryStore::put_meta(&store, "vol-cross", &id, meta.clone()).await,
         Ok(true)
     );
-    // ...and found by the TRAIT at the same keys.
     assert_eq!(
         read_back_through_the_trait(&store, &digest, "vol-cross", &id, 64).await,
         (body, meta)
@@ -1104,16 +1090,13 @@ async fn a_range_read_returns_an_exactly_sized_buffer() {
     // `FRAME_COMP_MAX` is what `range_alloc_hint` clamps the reservation
     // to; naming it through the format crate rather than as a literal
     // keeps this row pinned to the constant that sizes the buffer.
-    let width =
-        usize::try_from(granary_core::binfmt::FRAME_COMP_MAX).unwrap_or_else(|e| panic!("{e}")) + 1;
+    let len = granary_core::binfmt::FRAME_COMP_MAX + 1;
+    let width = usize::try_from(len).unwrap_or_else(|e| panic!("{e}"));
     let (_mem, store) = store();
-    let data: Vec<u8> = (0..width)
-        .map(|i| u8::try_from(i % 250).unwrap_or_else(|e| panic!("{e}")))
-        .collect();
+    let data = sample_bytes(len);
     let digest = *GrainId::of(&data).digest();
     assert_eq!(store.put_bin(&digest, data.clone()).await, Ok(true));
 
-    let len = u32::try_from(width).unwrap_or_else(|e| panic!("{e}"));
     let got = store
         .get_bin_range(&digest, 0, len)
         .await
