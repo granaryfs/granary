@@ -367,17 +367,16 @@ fn every_volume_name_the_repo_already_uses_stays_admissible() {
     let v32 = "v".repeat(32);
     let max_v = "v".repeat(VOLUME_NAME_MAX);
     let max_x = "x".repeat(VOLUME_NAME_MAX);
-    // The lane that needs a live bucket does NOT use its tags as
-    // volume names: it builds `gtest-{tag}-{pid}` at run time, so
-    // the names that reach a bucket are the template below
-    // instantiated. Two pid widths, because the suffix is the only
-    // part that varies and a prefix rule is decided by the front.
+    // The standalone MinIO tests build `gtest-{tag}-{pid}` volume names
+    // at run time. Check two PID widths for each tag. The shared BinStore
+    // and RootStore suites use the fixed volume names in the list below.
     let bucket_lane: Vec<String> = [
         "winner-loser",
         "hint-lifecycle",
         "race",
         "max-seq",
         "max-seq-empty",
+        "list-offset",
         "hint-zero-recovery",
         "hint-garbage-zero-byte",
         "hint-garbage-short",
@@ -415,6 +414,7 @@ fn every_volume_name_the_repo_already_uses_stays_admissible() {
         "root-conf-max",
         "root-conf-ns-a",
         "root-conf-ns-b",
+        "root-conf-top",
         "root-conf-zero",
         // The client: publish, resolve, the seam suite, the CLI.
         "cp3-vol",

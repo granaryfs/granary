@@ -8,39 +8,43 @@
 // compiles fine under every feature selection; only the unconditional
 // test targets did not).
 #![cfg(feature = "backend")]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test scratch naming — per-run volume names and a content salt in a shared \
-              bucket; disallowed_methods has no allow-in-tests knob"
-)]
 
 //! `GranaryStore` tests against a REAL `MinIO` server.
-//! Every test is `#[ignore]`d so `cargo nextest run`
-//! stays hermetic; `scripts/minio-harness.sh test` is how this file
-//! actually runs (it starts a pinned `MinIO`, exports
-//! `GRANARY_MINIO_ENDPOINT`, and runs the ignored lane).
+//! Tests that need a server are `#[ignore]`d.
+//! `scripts/minio-harness.sh test` starts a pinned `MinIO` and runs those tests.
 //!
-//! Each `RootStore` test (root and hint) uses a volume name unique to the
-//! test AND the process (`std::process::id()`), so a rerun against a
-//! leftover data dir stays green instead of colliding with a previous
-//! run's roots. The one bin/CAS test below has no volume of its own — it
-//! keys purely on `bins/{fanout(digest)}` of its sample content — so ITS
-//! rerun-safety instead comes from salting that content by the process
-//! id (see `sample_bytes`), making the digest itself novel per process
-//! rather than the storage key.
+//! The shared conformance suites and standalone bin test use a random nonce
+//! in each key prefix to isolate their fixtures in a persistent bucket.
+//! The standalone root and hint tests use the test tag and process ID in
+//! their volume names, so a reused PID can collide with existing volumes.
 
+#[path = "common/backend_fixtures.rs"]
+mod backend_fixtures;
+
+use backend_fixtures::{list_prefix, sample_bytes};
 use granary_core::hash::GrainId;
+use granary_core::rng::{ProcessRng, Rng as _};
 use granary_core::rootstore::{HintRead, RootStore, RootStoreError};
+use granary_core::testkit::{binstore_conformance, rootstore_conformance};
 use granary_store::backend::GranaryStore;
 use granary_store::http_client::NoRedirectConnector;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
 };
+use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
-use object_store::{ClientOptions, ObjectStoreExt as _};
+use object_store::prefix::PrefixStore;
+use object_store::{ClientOptions, ObjectMeta, ObjectStore, ObjectStoreExt as _};
+use std::any::Any;
 use std::future::Future;
+#[cfg(unix)]
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::pin::Pin;
+#[cfg(unix)]
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
@@ -53,10 +57,8 @@ fn bucket() -> String {
     std::env::var("GRANARY_MINIO_BUCKET").unwrap_or_else(|_| "granary-test".to_owned())
 }
 
-/// Build a fresh, independently-constructed `AmazonS3` client against
-/// the harness endpoint. Called once per `GranaryStore` instance a test
-/// needs — the two-way race test calls it twice to get two separate
-/// clients (own connection pool each) racing the same server.
+/// Build an `AmazonS3` client against the harness endpoint.
+/// Each writer in the two-way race calls this to get its own connection pool.
 fn client() -> AmazonS3 {
     // The HTTP client every production S3 store is built with, so this suite
     // runs the store over the same transport it ships with.
@@ -118,31 +120,288 @@ fn prepare_put_root(
     }
 }
 
-/// A volume name unique to this test and this process — reruns against
-/// a dirty data dir (or a shared bucket across runs) stay green.
+/// A volume name scoped to the test tag and process ID. Reusing both
+/// values reuses the name in a persistent bucket.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the PID scopes standalone test volumes"
+)]
 fn unique_volume(tag: &str) -> String {
-    format!("gtest-{tag}-{}", std::process::id())
+    let pid = std::process::id();
+    format!("gtest-{tag}-{pid}")
 }
 
-/// Deterministic, position-distinguishing bytes — a range read at the
-/// wrong offset returns DIFFERENT bytes, not merely an unchecked one —
-/// AND salted by the process id, so the content (and therefore its
-/// digest) is novel per process. `bin_dedup_and_range_read_exact_bytes_
-/// on_a_one_mib_object` has no `unique_volume` of its own to lean on: it
-/// keys on `bins/{fanout(digest)}` of exactly this buffer, so without the
-/// salt a rerun against a persisted data dir would find the digest
-/// already present and its `Ok(true)` (novel write) assertion would fail
-/// deterministically (`left: Ok(false), right: Ok(true)`) — the original
-/// defect report recorded this on 5 consecutive reruns, and it was
-/// reproduced directly by temporarily reverting this function.
-/// Two invocations of this binary get different OS-assigned pids (the
-/// same assumption `unique_volume` above already makes), so this carries
-/// the same rerun-safety property by the same means.
-fn sample_bytes(len: u32) -> Vec<u8> {
-    let pid = std::process::id();
-    (0..len)
-        .map(|i| u8::try_from(i.wrapping_add(pid) % 250).unwrap_or_else(|e| panic!("{e}")))
-        .collect()
+type PrefixedBackend<S> = GranaryStore<PrefixStore<S>>;
+
+fn fresh_test_prefix(tag: &str) -> String {
+    // Add entropy because persistent buckets can see the same PID across hosts or runs.
+    let nonce = ProcessRng::new().next_u64();
+    format!("{}-{nonce:016x}", unique_volume(tag))
+}
+
+fn prefixed_backend<S: ObjectStore>(store: S, prefix: &str) -> PrefixedBackend<S> {
+    GranaryStore::new(PrefixStore::new(store, prefix))
+}
+
+async fn run_conformance_twice<S: ObjectStore>(
+    tag: &str,
+    make_bucket: impl Fn() -> S,
+    suite: impl AsyncFn(&PrefixedBackend<S>),
+) {
+    // Leave the first pass's objects in the bucket so fixed keys expose prefix reuse.
+    for _ in 0..2 {
+        let prefix = fresh_test_prefix(tag);
+        suite(&prefixed_backend(make_bucket(), &prefix)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a live MinIO — run scripts/minio-harness.sh test"]
+async fn minio_satisfies_the_shared_binstore_conformance_suite() {
+    run_conformance_twice("binstore-conformance", client, binstore_conformance).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live MinIO — run scripts/minio-harness.sh test"]
+async fn minio_satisfies_the_shared_rootstore_conformance_suite() {
+    run_conformance_twice("rootstore-conformance", client, rootstore_conformance).await;
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a joined task captures panics in backend tests outside the simulator"
+)]
+async fn task_panic(run: impl Future<Output = ()> + Send + 'static) -> Option<Box<dyn Any + Send>> {
+    tokio::spawn(run)
+        .await
+        .err()
+        .map(tokio::task::JoinError::into_panic)
+}
+
+// Match the opening assertions in binstore_conformance and put_root_is_create_if_absent
+// using Rust's assert_eq! panic format for the message and actual value.
+const BIN_COLLISION: &str = "a first put_bin must report the bin NOVEL\n  left: Ok(false)";
+const ROOT_COLLISION: &str =
+    "a first put_root at a free seq must succeed\n  left: Err(AlreadyExists)";
+
+#[track_caller]
+fn assert_collision_panic(panic: Option<Box<dyn Any + Send>>, collision: &str, diagnostic: &str) {
+    let message = panic.and_then(|payload| payload.downcast::<String>().ok());
+    assert!(
+        message
+            .as_ref()
+            .is_some_and(|message| message.contains(collision)),
+        "{diagnostic}, got {message:?}"
+    );
+}
+
+async fn assert_prefix_collision<F: Future<Output = ()> + Send + 'static>(
+    run: impl Fn() -> F,
+    collision: &str,
+) {
+    run().await;
+    assert_collision_panic(
+        task_panic(run()).await,
+        collision,
+        "expected a collision on the first write of the second pass",
+    );
+}
+
+async fn assert_binstore_prefix_collision<S: ObjectStore>(
+    backend: impl Fn() -> PrefixedBackend<S>,
+) {
+    assert_prefix_collision(
+        || {
+            let store = backend();
+            async move { binstore_conformance(&store).await }
+        },
+        BIN_COLLISION,
+    )
+    .await;
+}
+
+async fn sorted_prefix_listing(bucket: &impl ObjectStore, prefix: &str) -> Vec<ObjectMeta> {
+    let mut objects = list_prefix(bucket, &StorePath::from(prefix)).await;
+    objects.sort_unstable_by(|left, right| left.location.cmp(&right.location));
+    objects
+}
+
+async fn assert_empty_prefix(bucket: &impl ObjectStore, prefix: &str) {
+    let objects = sorted_prefix_listing(bucket, prefix).await;
+    assert!(
+        objects.is_empty(),
+        "expected an empty namespace under {prefix}, got {objects:?}"
+    );
+}
+
+async fn check_reused_conformance_prefixes<S: ObjectStore + Clone>(bucket: S) {
+    let prefix = fresh_test_prefix("reused-conformance");
+    let bin_prefix = format!("{prefix}/bins");
+    let root_prefix = format!("{prefix}/roots");
+    assert_empty_prefix(&bucket, &bin_prefix).await;
+    assert_empty_prefix(&bucket, &root_prefix).await;
+    assert_binstore_prefix_collision(|| prefixed_backend(bucket.clone(), &bin_prefix)).await;
+    let bin_objects = sorted_prefix_listing(&bucket, &bin_prefix).await;
+    assert!(
+        !bin_objects.is_empty(),
+        "BinStore suite wrote no objects under {bin_prefix}"
+    );
+
+    assert_empty_prefix(&bucket, &root_prefix).await;
+    assert_prefix_collision(
+        || {
+            let store = prefixed_backend(bucket.clone(), &root_prefix);
+            async move { rootstore_conformance(&store).await }
+        },
+        ROOT_COLLISION,
+    )
+    .await;
+    assert!(
+        !sorted_prefix_listing(&bucket, &root_prefix)
+            .await
+            .is_empty(),
+        "RootStore suite wrote no objects under {root_prefix}"
+    );
+    assert_eq!(
+        sorted_prefix_listing(&bucket, &bin_prefix).await,
+        bin_objects,
+        "RootStore suite changed objects under {bin_prefix}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a live MinIO — run scripts/minio-harness.sh test"]
+async fn minio_shared_conformance_suites_reject_a_reused_prefix() {
+    check_reused_conformance_prefixes(client()).await;
+}
+
+#[tokio::test]
+async fn a_collision_on_the_first_pass_fails_the_reuse_check() {
+    let occupied = "occupied";
+    let bucket = Arc::new(InMemory::new());
+    let store = prefixed_backend(Arc::clone(&bucket), occupied);
+    binstore_conformance(&store).await;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let suite_attempts = Arc::clone(&attempts);
+    let panic = task_panic(async move {
+        assert_binstore_prefix_collision(|| {
+            suite_attempts.fetch_add(1, Ordering::Relaxed);
+            prefixed_backend(Arc::clone(&bucket), occupied)
+        })
+        .await;
+    })
+    .await;
+
+    assert_collision_panic(
+        panic,
+        BIN_COLLISION,
+        "the first pass collision must propagate",
+    );
+    assert_eq!(
+        attempts.load(Ordering::Relaxed),
+        1,
+        "the first pass collision must stop the reuse check"
+    );
+}
+
+#[tokio::test]
+async fn each_reuse_check_starts_in_its_own_empty_prefix() {
+    let bucket = Arc::new(InMemory::new());
+    for _ in 0..2 {
+        check_reused_conformance_prefixes(Arc::clone(&bucket)).await;
+    }
+}
+
+#[cfg(unix)]
+const REEXEC_PREFIX_PROBE: &str = "reexec-prefix-probe";
+#[cfg(unix)]
+const BIN_KEY_RECORD: &str = "conformance bin key: ";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn print_conformance_bin_keys_for_same_pid() {
+    let bucket = Arc::new(InMemory::new());
+    run_conformance_twice(
+        "binstore-conformance",
+        || Arc::clone(&bucket),
+        binstore_conformance,
+    )
+    .await;
+    for object in sorted_prefix_listing(&bucket, "").await {
+        // Bin keys end in bins/<fanout>/<digest>. The suite also writes metadata.
+        if object
+            .location
+            .parts()
+            .rev()
+            .nth(2)
+            .is_some_and(|part| part.as_ref() == "bins")
+        {
+            // Start a fresh stdout line even when libtest has printed its test name.
+            println!("\n{BIN_KEY_RECORD}{}", object.location);
+        }
+    }
+    if std::env::args_os().any(|arg| arg == REEXEC_PREFIX_PROBE) {
+        std::io::stdout().flush().unwrap_or_else(|e| panic!("{e}"));
+        // exec preserves the PID and replaces the address space, including the RNG state.
+        let error = prefix_probe_command().exec();
+        panic!("could not re-exec the prefix probe: {error}");
+    }
+}
+
+#[cfg(unix)]
+fn prefix_probe_command() -> Command {
+    let executable = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+    let mut command = Command::new(executable);
+    command.args([
+        "--exact",
+        "print_conformance_bin_keys_for_same_pid",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    command
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "subprocess waits run on the blocking pool outside the simulator"
+)]
+async fn same_pid_gets_fresh_prefixes_across_exec() {
+    let output = tokio::task::spawn_blocking(|| {
+        // The skip filter matches no test. It marks the first executable image for re-exec.
+        prefix_probe_command()
+            .args(["--skip", REEXEC_PREFIX_PROBE])
+            .output()
+    })
+    .await
+    .unwrap_or_else(|e| panic!("could not join the prefix probe: {e}"))
+    .unwrap_or_else(|e| panic!("could not run the prefix probe: {e}"));
+    assert!(
+        output.status.success(),
+        "prefix probe exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap_or_else(|e| panic!("{e}"));
+    let mut keys: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(BIN_KEY_RECORD))
+        .filter(|key| !key.is_empty())
+        .collect();
+    assert_eq!(
+        keys.len(),
+        4,
+        "expected two bin keys from each process image in {stdout:?}"
+    );
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(
+        keys.len(),
+        4,
+        "expected four distinct bin keys, got {keys:?}"
+    );
 }
 
 #[tokio::test]
@@ -315,8 +574,18 @@ async fn max_seq_numeric_max_with_scrambled_insertions_and_current_present() {
 #[tokio::test]
 #[ignore = "needs a live MinIO — run scripts/minio-harness.sh test"]
 async fn bin_dedup_and_range_read_exact_bytes_on_a_one_mib_object() {
-    let store = backend();
-    let data = sample_bytes(1024 * 1024);
+    check_one_mib_bin(client()).await;
+}
+
+async fn check_one_mib_bin(bucket: impl ObjectStore) {
+    let store = prefixed_backend(bucket, &fresh_test_prefix("one-mib-bin"));
+    let offset = 500_000u64;
+    let offset_usize = usize::try_from(offset).unwrap_or_else(|e| panic!("{e}"));
+    let mut data = sample_bytes(1024 * 1024);
+    // Only the requested slice starts with this byte.
+    *data
+        .get_mut(offset_usize)
+        .unwrap_or_else(|| panic!("test buffer too short")) = 0xFF;
     let digest = *GrainId::of(&data).digest();
 
     assert_eq!(store.put_bin(&digest, data.clone()).await, Ok(true));
@@ -324,9 +593,7 @@ async fn bin_dedup_and_range_read_exact_bytes_on_a_one_mib_object() {
     assert_eq!(store.put_bin(&digest, data.clone()).await, Ok(false));
 
     // A range read in the middle of the object.
-    let offset = 500_000u64;
     let len = 4096u32;
-    let offset_usize = usize::try_from(offset).unwrap_or_else(|e| panic!("{e}"));
     let len_usize = usize::try_from(len).unwrap_or_else(|e| panic!("{e}"));
     let expected = data
         .get(offset_usize..offset_usize + len_usize)
@@ -337,6 +604,13 @@ async fn bin_dedup_and_range_read_exact_bytes_on_a_one_mib_object() {
         store.get_bin_range(&digest, offset, len).await,
         Ok(expected)
     );
+}
+
+#[tokio::test]
+async fn the_one_mib_fixture_can_run_twice_in_the_same_bucket() {
+    let bucket = Arc::new(InMemory::new());
+    check_one_mib_bin(Arc::clone(&bucket)).await;
+    check_one_mib_bin(bucket).await;
 }
 
 /// THE ADVERSARIAL HINT CASES, ON A REAL SERVER.
