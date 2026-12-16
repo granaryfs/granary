@@ -16,7 +16,7 @@ use granary_core::binmap::{
 use granary_core::clock::Clock;
 use granary_core::manifest::encode_dir_leaf;
 use granary_core::sheaf::{SheafDoc, SheafOp, Timestamp, encode_sheaf};
-use granary_store::codec::GrainCodec;
+use granary_store::{codec::GrainCodec, testkit::pack_grain as frame};
 
 use super::*;
 use ValidationError::{InvalidReference, MissingReference, Unavailable, WorkLimit};
@@ -159,16 +159,6 @@ impl Fixture {
             self.candidate.manifest,
             binmap,
         )
-    }
-}
-
-fn frame(bytes: &[u8]) -> PackedFrame {
-    PackedFrame {
-        id: GrainId::of(bytes),
-        frame: GrainCodec::new()
-            .expect("codec")
-            .compress_grain(bytes)
-            .expect("frame"),
     }
 }
 

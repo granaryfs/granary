@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shared fixtures for grain frames and signed roots.
+
+#[cfg(feature = "crypto")]
+use granary_core::root::{self, RootDoc, RootSig};
+#[cfg(feature = "codec")]
+use granary_core::{binfmt::PackedFrame, hash::GrainId};
+
+#[cfg(feature = "codec")]
+use crate::codec::GrainCodec;
+#[cfg(feature = "crypto")]
+use crate::crypto::SigningKey;
+
+/// Hash and compress a grain for a test bin.
+///
+/// # Panics
+/// Panics if the codec cannot encode the fixture grain.
+#[cfg(feature = "codec")]
+#[must_use]
+pub fn pack_grain(bytes: &[u8]) -> PackedFrame {
+    PackedFrame {
+        id: GrainId::of(bytes),
+        frame: GrainCodec::new()
+            .and_then(|mut codec| codec.compress_grain(bytes))
+            .unwrap_or_else(|error| panic!("fixture grain: {error}")),
+    }
+}
+
+/// Replace any existing root signatures with one from the fixture key and
+/// encode the root.
+///
+/// # Panics
+/// Panics if the root cannot be encoded.
+#[cfg(feature = "crypto")]
+#[must_use]
+pub fn sign_root(mut doc: RootDoc, key: &SigningKey) -> Vec<u8> {
+    let prefix = root::signing_prefix_of(&doc)
+        .unwrap_or_else(|error| panic!("fixture root prefix: {error}"));
+    doc.sigs = vec![RootSig {
+        key_id: key.key_id(),
+        sig: key.sign(&prefix),
+    }];
+    root::encode_root(&doc).unwrap_or_else(|error| panic!("fixture root: {error}"))
+}
+
+#[cfg(all(test, feature = "crypto"))]
+mod tests;

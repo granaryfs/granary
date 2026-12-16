@@ -40,6 +40,7 @@ mod support;
 use granary_core::runmarker::RunMarker;
 use granary_net::accept::SHUTDOWN_DEADLINE;
 use granary_server::{EXIT_DEADLINE_EXPIRED, EXIT_DRAINED, EXIT_FENCED, EXIT_STARTUP_FAILED};
+use granary_store::testkit::sign_root;
 use output::CommandExt as _;
 use std::time::Duration;
 use support::*;

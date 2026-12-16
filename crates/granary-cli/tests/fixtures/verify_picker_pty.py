@@ -4,14 +4,12 @@
 """Drive the shipping Verify workflow through a real Unix terminal."""
 
 import errno
-import fcntl
 import os
 from pathlib import Path
 import pty
 import re
 import select
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
@@ -24,10 +22,6 @@ BASE_ENV = {
     if not key.startswith(("GRANARY_", "LC_"))
     and key not in ("NO_COLOR", "COLORTERM", "TERM", "LANG")
 }
-
-
-def resize(fd, cols, rows):
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
 def exercise(args, home, long_target):

@@ -42,8 +42,8 @@
 # exact write_line_to call and sink_to's owned destination construction in main.
 # Help, version and completion own one stdout handle in command.rs's
 # write_information, and the explore console owns one in explore.rs's invoke,
-# which it lends to its terminal session; its folder picker and verify view
-# draw only through that session. No output site licenses another
+# which it lends to its terminal session; its picker, verify view and revision
+# preview draw only through that session. No output site licenses another
 # writer, even inside the same item.
 # Imports of standard-stream constructors, renamed I/O modules and constructor
 # calls under any namespace refuse too. Only dot-prefixed methods are exempt:
@@ -85,6 +85,7 @@ PRODUCTION = {
     "attach/metrics_export.rs",
     "command.rs", "command/addon.rs", "command/completion.rs", "command/explore.rs",
     "command/explore/details.rs", "command/explore/revision.rs",
+    "command/explore/revision/preview.rs", "command/explore/revision/reader.rs",
     "command/explore/status.rs", "command/explore/tty.rs",
     "command/explore/picker.rs", "command/explore/picker/presentation.rs",
     "command/explore/verify.rs",
@@ -122,7 +123,9 @@ TESTS = {
     "logging/tests.rs", "sink/tests/fixtures.rs", "tests/observability_scan.rs",
     "command/tests.rs",
     "command/explore/tests.rs", "command/explore/details/tests.rs",
-    "command/explore/revision/tests.rs", "command/explore/status/tests.rs",
+    "command/explore/revision/tests.rs", "command/explore/revision/preview/tests.rs",
+    "command/explore/revision/reader/tests.rs",
+    "command/explore/status/tests.rs",
     "command/explore/tty/tests.rs",
     "command/explore/picker/tests.rs", "command/explore/picker/presentation/tests.rs",
     "command/explore/verify/tests.rs",

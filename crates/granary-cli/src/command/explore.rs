@@ -727,6 +727,24 @@ fn terminal_char(ch: char) -> char {
     }
 }
 
+fn escape_bytes(bytes: impl IntoIterator<Item = u8>) -> String {
+    let mut escaped = String::new();
+    for byte in bytes {
+        push_escaped_byte(&mut escaped, byte);
+    }
+    escaped
+}
+
+fn push_escaped_byte(escaped: &mut String, byte: u8) {
+    match byte {
+        b'\\' => escaped.push_str("\\\\"),
+        b' '..=b'~' => escaped.push(char::from(byte)),
+        _ => {
+            let _ = write!(escaped, "\\x{byte:02X}");
+        }
+    }
+}
+
 fn line(frame: &mut Frame, row: usize, width: usize, text: &str, color: bool) {
     line_at(frame, row, 1, width, text, color);
 }
@@ -770,6 +788,23 @@ fn wrap_help(body: &str, width: usize) -> Vec<(usize, String)> {
         offset += cells.len() + 1;
     }
     rows
+}
+
+fn anchored_row<T>(rows: &[(usize, T)], anchor: usize, last: usize) -> usize {
+    rows.partition_point(|(offset, _)| *offset <= anchor)
+        .saturating_sub(1)
+        .min(last)
+}
+
+/// A resize can clamp the visible first row. Keep the saved position
+/// until a key actually moves that row.
+fn scroll_step(key: &Key, first: usize, last: usize) -> Option<usize> {
+    let next = match key {
+        Key::Up => first.saturating_sub(1),
+        Key::Down => (first + 1).min(last),
+        _ => return None,
+    };
+    (next != first).then_some(next)
 }
 
 #[cfg(test)]

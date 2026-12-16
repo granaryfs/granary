@@ -11,6 +11,7 @@ use granary_core::{
     },
     root,
 };
+use granary_store::testkit::sign_root;
 use std::collections::BTreeSet;
 use std::process::Command;
 use tokio::io::AsyncWriteExt as _;
@@ -175,14 +176,8 @@ fn answer_successor(old: &Submission, case: &str, reply: &Reply, saved: bool) ->
     next
 }
 
-fn signed_root(mut doc: root::RootDoc) -> Vec<u8> {
-    let key = seed_key();
-    doc.sigs.clear();
-    doc.sigs.push(root::RootSig {
-        key_id: key.key_id(),
-        sig: key.sign(&root::signing_prefix_of(&doc).unwrap()),
-    });
-    root::encode_root(&doc).unwrap()
+fn signed_root(doc: root::RootDoc) -> Vec<u8> {
+    sign_root(doc, &seed_key())
 }
 
 fn deferred_record(

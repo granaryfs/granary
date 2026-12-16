@@ -27,7 +27,7 @@ use granary_net::pin::SpkiPin;
 
 use crate::{command::split_attached_long_option, publication_report::hex};
 
-use super::{Appearance, Event, Frame, Key, Size, line, revision, terminal_char, tty};
+use super::{Appearance, Event, Frame, Key, Size, line, revision, scroll_step, terminal_char, tty};
 
 const VALUE_COLUMN: usize = 12;
 pub(in crate::command) const OPTIONS: [&str; 4] = ["--status", "--endpoint", "--pin", "--root-key"];
@@ -496,7 +496,7 @@ impl StatusView {
                 let rows = wrap_rows(&self.body(width), width);
                 let last = rows.len().saturating_sub(body_height(size));
                 let first = self.first(&rows, last);
-                if let Some(next) = super::details::scroll_step(key, first, last) {
+                if let Some(next) = scroll_step(key, first, last) {
                     self.anchor = anchor_of(&rows, next);
                 }
             }

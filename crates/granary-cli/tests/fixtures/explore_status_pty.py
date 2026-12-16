@@ -4,19 +4,13 @@
 """Drive the read-only Status view through a real Unix terminal."""
 
 import errno
-import fcntl
 import os
 import pty
 import select
-import struct
 import subprocess
 import sys
 import termios
 import time
-
-
-def resize(fd, cols, rows):
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
 # A well-formed pin that matches no fixture certificate.
@@ -42,14 +36,17 @@ def main(gran, endpoint, pin, journey, root_key=""):
 
     buffer = [b""]
 
-    def expect(*needles, absent=()):
+    def expect(*needles, absent=(), structure=None):
+        structure_row = None if structure is None else b"\x1b[3;1H" + structure + ERASE_LINE_TAIL
         deadline = time.monotonic() + 20
         while True:
             current, _, _ = snapshot(buffer[0])
-            if all(n in current for n in needles) and not any(a in current for a in absent):
+            if ((structure_row is None or structure_row in current)
+                    and all(n in current for n in needles)
+                    and not any(a in current for a in absent)):
                 return current
             if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
-                raise AssertionError((needles, absent, current[-1500:]))
+                raise AssertionError((needles, absent, structure, current[-1500:]))
             try:
                 chunk = os.read(fd, 65536)
             except OSError as error:
@@ -108,38 +105,55 @@ def main(gran, endpoint, pin, journey, root_key=""):
             send(b"\r")
             if journey == "revision-wrong-key":
                 expect(b"Could not open revision 1", b"Esc Back", absent=(b"Root folder",))
-            elif journey in ("revision-root-only", "revision-folders"):
+            elif journey in ("revision-root-only", "revision-folders", "revision-preview"):
                 trust = (b"Revision 1, opened", b"Root signature checked",
-                         b"History: not checked", b"Structure checked. File contents unread.")
-                expect(*trust, b"Root folder", b"folder/", absent=(b"payload.txt",))
-                if journey == "revision-folders":
+                         b"History: not checked")
+                structure = b"Structure checked. File contents unread."
+                expect(*trust, b"Root folder", b"folder/", absent=(b"payload.txt",),
+                       structure=structure)
+                if journey in ("revision-folders", "revision-preview"):
                     page_root_and_back()
                     send(b"\x1b[B" * 24)
-                    expect(*trust, b"Root folder", b"> zz\\x1Bfolder/", absent=(b"empty.txt",))
+                    expect(*trust, b"Root folder", b"> zz\\x1Bfolder/", absent=(b"empty.txt",),
+                           structure=structure)
                     resize(fd, 100, 12)
                     expect(b"Root folder", b"> zz\\x1Bfolder/", absent=(b"z15",))
                     send(b"\r")
                     expect(*trust, b"Folder  zz\\x1Bfolder/", b"> alias -> inner", b"inner/",
-                           absent=(b"Root folder", b"payload.txt", b"Enter Open"))
+                           absent=(b"Root folder", b"payload.txt", b"Enter Open"),
+                           structure=structure)
                     send(b"\r\x1b[B")
                     expect(b"Folder  zz\\x1Bfolder/", b"> inner/", b"Enter Open",
                            absent=(b"payload.txt",))
                     send(b"\x1b[D\r")
-                    expect(*trust, b"Folder  inner/", b"> empty/", b"payload.txt  5 B")
+                    expect(*trust, b"Folder  inner/", b"> empty/", b"payload.txt  5 B",
+                           structure=structure)
                     send(b"\x1b[B\r")
                     expect(b"Folder  inner/", b"> payload.txt  5 B", absent=(b"hello", b"Enter Open"))
-                    send(b"\x1b[A\r")
-                    expect(*trust, b"Folder  empty/", b"Empty folder", absent=(b"payload.txt",))
+                    if journey == "revision-preview":
+                        send(b"p")
+                        expect(b"Text preview: 5 of 5 B", b"payload.txt", b"hello")
+                        send(b"\x1b")
+                        structure = b"Structure checked."
+                        expect(*trust, b"Folder  inner/", b"> payload.txt  5 B", absent=(b"hello",),
+                               structure=structure)
+                    else:
+                        send(b"\x1b[A\r")
+                        expect(*trust, b"Folder  empty/", b"Empty folder", absent=(b"payload.txt",),
+                               structure=structure)
+                        send(b"\x1b")
+                        expect(*trust, b"Folder  inner/", b"> empty/", b"payload.txt  5 B",
+                               structure=structure)
                     send(b"\x1b")
-                    expect(*trust, b"Folder  inner/", b"> empty/", b"payload.txt  5 B")
-                    send(b"\x1b")
-                    expect(*trust, b"Folder  zz\\x1Bfolder/", b"> inner/", absent=(b"payload.txt",))
+                    expect(*trust, b"Folder  zz\\x1Bfolder/", b"> inner/", absent=(b"payload.txt",),
+                           structure=structure)
                     resize(fd, 34, 7)
                     expect(b"Resize terminal", b"Esc Parent")
                     send(b"\x1b")
                     expect(b"Resize terminal", b"Esc Back", absent=(b"Esc Parent",))
                     resize(fd, 100, 24)
-                    expect(*trust, b"Root folder", b"> zz\\x1Bfolder/", absent=(b"inner/",))
+                    expect(*trust, b"Root folder", b"> zz\\x1Bfolder/", absent=(b"inner/",),
+                           structure=structure)
                     assert b"zz\x1bfolder" not in buffer[0]
             else:
                 mode = (b"Root signature checked" if journey == "revision-signed"

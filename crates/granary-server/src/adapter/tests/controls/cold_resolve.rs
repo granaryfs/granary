@@ -7,7 +7,8 @@ use granary_core::manifest::{
     DirEntry, EntryKind as ManifestEntryKind, FileGrains, GrainRef, Name,
 };
 use granary_core::root::{RootDoc, RootSig, Timestamp, VolumeName};
-use granary_core::{binfmt, binmap, manifest, root, sheaf};
+use granary_core::testkit::SingleBinMap;
+use granary_core::{binfmt, manifest, root, sheaf};
 use granary_store::crypto::SigningKey;
 use tokio::sync::Notify;
 
@@ -146,27 +147,12 @@ async fn defaults_full_window_cold_resolve() {
         });
     }
     let bin = binfmt::encode_bin(&frames).unwrap();
-    let mut entries: Vec<_> = binfmt::decode_bin(&bin)
-        .unwrap()
-        .into_iter()
-        .map(|entry| binmap::ShardEntry {
-            id: entry.id,
-            bin_ordinal: 0,
-            offset: entry.offset,
-            comp_len: entry.comp_len,
-        })
-        .collect();
-    entries.sort_by_key(|entry| entry.id);
-    let digest = *GrainId::of(&bin).digest();
+    let map = SingleBinMap::new(&bin);
     let store = &fx.service.store;
-    store.put_bin(&digest, bin).await.unwrap();
-    let shard = meta(store, binmap::encode_shard(&entries).unwrap()).await;
-    let table = meta(store, binmap::encode_bin_table(&[digest]).unwrap()).await;
-    let index = meta(
-        store,
-        binmap::encode_binmap_index(0, table, &[shard]).unwrap(),
-    )
-    .await;
+    store.put_bin(&map.digest, bin).await.unwrap();
+    for (id, bytes) in map.objects {
+        store.put_meta("v", &id, bytes).await.unwrap();
+    }
     let stamp = Timestamp { secs: 0, nanos: 0 };
     let sheaf = meta(
         store,
@@ -189,7 +175,7 @@ async fn defaults_full_window_cold_resolve() {
         timestamp: stamp,
         chunker_spec: granary_core::thresh::CHUNKER_SPEC.to_string(),
         manifest_root: dir.root,
-        binmap_index: index,
+        binmap_index: map.index,
         sheaf_head: sheaf,
         sigs: vec![RootSig {
             key_id: key.key_id(),

@@ -47,6 +47,8 @@ enum GiveWay {
     /// Like `Screen`, but keep the synchronization end pending if another
     /// job takes the terminal.
     EndFrame,
+    /// Like `EndFrame`, but give queued input priority over settling the footer.
+    InputFirstEndFrame,
 }
 
 enum WritePoll {
@@ -59,7 +61,7 @@ enum WritePoll {
 enum Written {
     Complete,
     Unstarted,
-    Partial,
+    Partial(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,11 +80,58 @@ impl Size {
     }
 }
 
-/// The non-overlapping spans on each row, and the editing cursor if visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EscapeAction {
+    Back,
+    Parent,
+    Cancel,
+    Status,
+}
+
+impl EscapeAction {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Back => "Esc Back",
+            Self::Parent => "Esc Parent",
+            Self::Cancel => "Esc Cancel",
+            Self::Status => "Esc Status",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Escape {
+    Labelled(EscapeAction),
+    Unlabelled,
+    Conflicting {
+        committed: Option<EscapeAction>,
+        delivered: Option<EscapeAction>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Footer {
+    row: usize,
+    column: usize,
+    action: EscapeAction,
+}
+
+impl Footer {
+    fn columns(self) -> std::ops::Range<usize> {
+        self.column..self.column.saturating_add(self.action.label().len())
+    }
+
+    fn fits(self, size: Size) -> bool {
+        self.row <= size.rows && self.columns().end.saturating_sub(1) <= size.cols
+    }
+}
+
+/// The non-overlapping spans on each row, with an optional cursor and Escape label.
 #[derive(Debug, Default)]
 pub(super) struct Frame {
     rows: BTreeMap<usize, Vec<Span>>,
     cursor: Option<(usize, usize)>,
+    footer: Option<Footer>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -110,48 +159,116 @@ impl Frame {
         self.cursor = Some((row, column));
     }
 
-    fn paint(&self) -> String {
-        let mut output = String::from(BEGIN_FRAME);
-        output.push_str("\x1b[H\x1b[2J");
+    /// Record an Escape label at the end of a plain, single-span row.
+    pub(super) fn track_footer(&mut self, row: usize, column: usize, action: EscapeAction) {
+        self.footer = Some(Footer {
+            row,
+            column,
+            action,
+        });
+    }
+
+    fn paint(&self, displayed: Option<Footer>) -> FrameBytes {
+        let mut output = FrameBytes::begin(displayed);
+        output.bytes.push_str("\x1b[H\x1b[2J");
+        output.erased_at = Some(output.bytes.len());
         let mut next_row = 1;
         for (&row, spans) in &self.rows {
             for blank in next_row..row {
-                paint_row(&mut output, blank, &[]);
+                self.paint_row(&mut output, blank, &[]);
             }
-            paint_row(&mut output, row, spans);
+            self.paint_row(&mut output, row, spans);
             next_row = row.saturating_add(1);
         }
-        output.push_str("\x1b[J");
-        self.place_cursor(&mut output, false);
-        output.push_str(END_FRAME);
+        output.bytes.push_str("\x1b[J");
+        self.place_cursor(&mut output.bytes, false);
+        output.bytes.push_str(END_FRAME);
         output
     }
 
-    fn update(&self, previous: &Self) -> String {
-        let mut output = String::new();
+    fn update(&self, previous: &Self, displayed: Option<Footer>) -> FrameBytes {
+        let mut output = FrameBytes::begin(displayed);
+        // A partial update can become visible. Retire Cancel before a result
+        // can paint preview bytes.
+        let retiring_cancel = displayed
+            .filter(|footer| {
+                footer.action == EscapeAction::Cancel
+                    && self
+                        .footer
+                        .is_none_or(|next| next.action != EscapeAction::Cancel)
+            })
+            .map(|footer| footer.row);
+        if let Some(row) = retiring_cancel {
+            self.paint_row(
+                &mut output,
+                row,
+                self.rows.get(&row).map_or(&[], Vec::as_slice),
+            );
+        }
         for (&row, spans) in &self.rows {
-            if previous.rows.get(&row) != Some(spans) {
-                paint_row(&mut output, row, spans);
+            if Some(row) != retiring_cancel && previous.rows.get(&row) != Some(spans) {
+                self.paint_row(&mut output, row, spans);
             }
         }
         for &row in previous.rows.keys() {
-            if !self.rows.contains_key(&row) {
-                paint_row(&mut output, row, &[]);
+            if Some(row) != retiring_cancel && !self.rows.contains_key(&row) {
+                self.paint_row(&mut output, row, &[]);
             }
         }
-        if output.is_empty() {
+        if output.bytes.len() == BEGIN_FRAME.len() {
+            output.bytes.clear();
             if self.cursor != previous.cursor {
-                self.place_cursor(&mut output, previous.cursor.is_some());
+                self.place_cursor(&mut output.bytes, previous.cursor.is_some());
                 if self.cursor.is_none() {
-                    output.push_str("\x1b[?25l");
+                    output.bytes.push_str("\x1b[?25l");
                 }
             }
         } else {
-            output.insert_str(0, BEGIN_FRAME);
-            self.place_cursor(&mut output, false);
-            output.push_str(END_FRAME);
+            self.place_cursor(&mut output.bytes, false);
+            output.bytes.push_str(END_FRAME);
         }
         output
+    }
+
+    fn paint_row(&self, output: &mut FrameBytes, row: usize, spans: &[Span]) {
+        let displayed = output
+            .displayed
+            .filter(|footer| footer.row == row && output.erased_at.is_none());
+        if spans.is_empty() {
+            let _ = write!(output.bytes, "\x1b[{row};1H");
+        }
+        let mut next_column = 1;
+        for Span {
+            column,
+            cells,
+            text,
+        } in spans
+        {
+            // Overwrite gaps before the first span and between panes.
+            if *column > next_column {
+                if next_column == 1 {
+                    let _ = write!(output.bytes, "\x1b[{row};1H");
+                }
+                let gap = column - next_column;
+                output.overwrite(row, next_column, gap, None);
+                let _ = write!(output.bytes, "{:gap$}", "");
+            }
+            let _ = write!(output.bytes, "\x1b[{row};{column}H");
+            output.overwrite(row, *column, *cells, Some(text));
+            output.bytes.push_str(text);
+            next_column = column.saturating_add(*cells);
+        }
+        let text_end = output.bytes.len();
+        output.bytes.push_str("\x1b[K");
+        let erase_end = output.bytes.len();
+        let has_footer_tail = displayed.is_some_and(|footer| next_column < footer.columns().end);
+        if has_footer_tail {
+            output.erased_at.get_or_insert(erase_end);
+        }
+        if let Some(footer) = self.footer.filter(|footer| footer.row == row) {
+            // Residual cells can extend a shorter label until the line is erased.
+            output.replacement = Some((footer, if has_footer_tail { erase_end } else { text_end }));
+        }
     }
 
     fn place_cursor(&self, output: &mut String, visible: bool) {
@@ -164,45 +281,74 @@ impl Frame {
     }
 
     fn fits_rows(&self, size: Size) -> bool {
-        self.rows.iter().all(|(&row, spans)| {
-            row <= size.rows
-                && spans.iter().all(|span| {
-                    // The badge's block glyphs can take two cells on terminals
-                    // that render ambiguous-width characters as wide.
-                    let extra = if span.text.is_ascii() {
-                        0
-                    } else {
-                        span.text.chars().filter(|ch| !ch.is_ascii()).count()
-                    };
-                    span.column.saturating_add(span.cells).saturating_add(extra) <= size.cols
-                })
-        })
+        self.rows
+            .iter()
+            .all(|(&row, spans)| row_fits(row, spans, size))
     }
 }
 
-fn paint_row(output: &mut String, row: usize, spans: &[Span]) {
-    if spans.is_empty() {
-        let _ = write!(output, "\x1b[{row};1H");
-    }
-    let mut next_column = 1;
-    for Span {
-        column,
-        cells,
-        text,
-    } in spans
-    {
-        // Overwrite gaps before the first span and between panes.
-        if *column > next_column {
-            if next_column == 1 {
-                let _ = write!(output, "\x1b[{row};1H");
-            }
-            let gap = column - next_column;
-            let _ = write!(output, "{:gap$}", "");
+fn row_fits(row: usize, spans: &[Span], size: Size) -> bool {
+    row <= size.rows
+        && spans.iter().all(|span| {
+            // The badge's block glyphs can take two cells on terminals
+            // that render ambiguous-width characters as wide.
+            let extra = if span.text.is_ascii() {
+                0
+            } else {
+                span.text.chars().filter(|ch| !ch.is_ascii()).count()
+            };
+            span.column.saturating_add(span.cells).saturating_add(extra) <= size.cols
+        })
+}
+
+struct FrameBytes {
+    bytes: String,
+    displayed: Option<Footer>,
+    // Byte counts at which the old label changes and the new label is whole.
+    erased_at: Option<usize>,
+    replacement: Option<(Footer, usize)>,
+}
+
+impl FrameBytes {
+    fn begin(displayed: Option<Footer>) -> Self {
+        Self {
+            bytes: String::from(BEGIN_FRAME),
+            displayed,
+            erased_at: None,
+            replacement: None,
         }
-        let _ = write!(output, "\x1b[{row};{column}H{text}");
-        next_column = column.saturating_add(*cells);
     }
-    output.push_str("\x1b[K");
+
+    fn overwrite(&mut self, row: usize, column: usize, cells: usize, text: Option<&str>) {
+        let Some(footer) = self.displayed.filter(|footer| footer.row == row) else {
+            return;
+        };
+        if self.erased_at.is_some() {
+            return;
+        }
+        let cols = footer.columns();
+        let overlap = cols.start.max(column)..cols.end.min(column.saturating_add(cells));
+        for cell in overlap {
+            let offset = cell - column;
+            // Revision rows use plain ASCII, so a cell offset is also a byte offset.
+            let byte = text.map_or(Some(&b' '), |text| text.as_bytes().get(offset));
+            if byte != footer.action.label().as_bytes().get(cell - cols.start) {
+                self.erased_at = Some(self.bytes.len().saturating_add(offset).saturating_add(1));
+                break;
+            }
+        }
+    }
+
+    fn delivered_footer(&self, count: usize, size: Size) -> Option<Footer> {
+        if let Some((footer, end)) = self.replacement
+            && end <= count
+            && footer.fits(size)
+        {
+            return Some(footer);
+        }
+        self.displayed
+            .filter(|_| self.erased_at.is_none_or(|end| count < end))
+    }
 }
 
 struct Painted {
@@ -215,20 +361,57 @@ struct Painted {
 #[derive(Default)]
 struct Redraw {
     painted: Option<Painted>,
-    // An interrupted write can leave the terminal in a synchronized update.
-    end_pending: bool,
+    footer: Option<Footer>,
+    pending: Option<PendingFrame>,
+}
+
+/// The footer delivered by a partial update whose synchronization end is pending.
+struct PendingFrame {
+    footer: Option<Footer>,
 }
 
 impl Redraw {
+    fn is_painted(&self) -> bool {
+        self.painted
+            .as_ref()
+            .is_some_and(|painted| painted.fits_rows)
+    }
+
+    fn escape_action(&self) -> Escape {
+        let committed = self.footer.map(|footer| footer.action);
+        // A synchronized terminal can keep showing the committed footer (or
+        // its absence) until the frame ends.
+        if let Some(delivered) = self
+            .pending
+            .as_ref()
+            .map(|pending| pending.footer.map(|footer| footer.action))
+            .filter(|delivered| *delivered != committed)
+        {
+            return Escape::Conflicting {
+                committed,
+                delivered,
+            };
+        }
+        committed.map_or(Escape::Unlabelled, Escape::Labelled)
+    }
+
+    fn clip_footer(&mut self, size: Size) {
+        self.footer = self.footer.filter(|footer| footer.fits(size));
+        if let Some(pending) = &mut self.pending {
+            pending.footer = pending.footer.filter(|footer| footer.fits(size));
+        }
+    }
+
     fn draw(
         &mut self,
         frame: Frame,
         size: Size,
         appearance: Appearance,
         mut write: impl FnMut(&[u8], GiveWay) -> io::Result<Written>,
-    ) -> io::Result<()> {
-        if !self.finish(&mut write)? {
-            return Ok(());
+    ) -> io::Result<Written> {
+        self.clip_footer(size);
+        if !self.finish(|bytes| write(bytes, GiveWay::InputFirstEndFrame))? {
+            return Ok(Written::Unstarted);
         }
         let previous = self.painted.take();
         let fits_rows = frame.fits_rows(size);
@@ -238,16 +421,18 @@ impl Redraw {
                     && previous.appearance == appearance
                     && (fits_rows && previous.fits_rows || frame.rows == previous.frame.rows) =>
             {
-                frame.update(&previous.frame)
+                frame.update(&previous.frame, self.footer)
             }
-            _ => frame.paint(),
+            _ => frame.paint(self.footer),
         };
-        if output.is_empty() {
+        if output.bytes.is_empty() {
             self.painted = previous;
-            return Ok(());
+            return Ok(Written::Complete);
         }
-        match write(output.as_bytes(), GiveWay::Frame) {
+        let written = write(output.bytes.as_bytes(), GiveWay::Frame);
+        match written {
             Ok(Written::Complete) => {
+                self.footer = output.delivered_footer(output.bytes.len(), size);
                 self.painted = Some(Painted {
                     size,
                     appearance,
@@ -257,24 +442,42 @@ impl Redraw {
             }
             Ok(Written::Unstarted) => {}
             incomplete => {
-                self.end_pending = true;
-                let end = self.finish(write);
-                incomplete?;
+                self.pending = Some(PendingFrame {
+                    footer: match incomplete {
+                        Ok(Written::Partial(count)) => output.delivered_footer(count, size),
+                        _ => None,
+                    },
+                });
+                // A newly delivered Status action can leave the revision once
+                // committed. Dispatch queued input while the footer is pending.
+                let give_way = if matches!(
+                    self.escape_action(),
+                    Escape::Conflicting {
+                        delivered: Some(EscapeAction::Status),
+                        ..
+                    }
+                ) {
+                    GiveWay::InputFirstEndFrame
+                } else {
+                    GiveWay::EndFrame
+                };
+                let end = self.finish(|bytes| write(bytes, give_way));
+                let written = incomplete?;
                 end?;
+                return Ok(written);
             }
         }
-        Ok(())
+        written
     }
 
-    fn finish(
-        &mut self,
-        write: impl FnOnce(&[u8], GiveWay) -> io::Result<Written>,
-    ) -> io::Result<bool> {
-        if self.end_pending {
-            self.end_pending =
-                write(END_INTERRUPTED_FRAME, GiveWay::EndFrame)? != Written::Complete;
+    fn finish(&mut self, write: impl FnOnce(&[u8]) -> io::Result<Written>) -> io::Result<bool> {
+        if let Some(pending) = &self.pending
+            && write(END_INTERRUPTED_FRAME)? == Written::Complete
+        {
+            self.footer = pending.footer;
+            self.pending = None;
         }
-        Ok(!self.end_pending)
+        Ok(self.pending.is_none())
     }
 }
 
@@ -306,8 +509,27 @@ pub(super) enum Event {
     Eof,
     Exit(u8),
     /// A poll round produced no decoded event. Input may be incomplete,
-    /// as during a paste. Only callers waiting on other work request this.
+    /// as during a paste.
     Idle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Drawn {
+    /// No bytes of this frame went out.
+    Unstarted,
+    /// The write was interrupted or the completed frame was invalidated.
+    Incomplete,
+    /// The complete frame fits. Handle queued input before enabling actions.
+    InputPending,
+    /// The complete frame fits and no input was observed at the end.
+    Ready,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventWait {
+    Event,
+    Worker,
+    Pending,
 }
 
 pub(super) struct Session<'a> {
@@ -361,7 +583,7 @@ impl<'a> Session<'a> {
 
     fn activate(&mut self) -> io::Result<()> {
         self.check_foreground()?;
-        let finished = self.finish_frame()?;
+        let finished = self.finish_frame(GiveWay::EndFrame)?;
         self.check_foreground()?;
         let original = match self.original {
             Some(original) => original,
@@ -381,9 +603,10 @@ impl<'a> Session<'a> {
     fn enter_screen(&mut self) -> io::Result<()> {
         if !self.entered {
             self.redraw.painted = None;
-            if !self.finish_frame()? {
+            if !self.finish_frame(GiveWay::EndFrame)? {
                 return Ok(());
             }
+            self.redraw.footer = None;
             self.on_screen = true;
             self.entered = self.write(ENTER_SCREEN, GiveWay::Screen)? == Written::Complete;
         }
@@ -394,13 +617,25 @@ impl<'a> Session<'a> {
         window_size(self.output.as_raw_fd())
     }
 
+    pub(super) fn escape_action(&self) -> Escape {
+        self.redraw.escape_action()
+    }
+
+    fn clip_footer(&mut self) -> io::Result<Size> {
+        let size = self.size()?;
+        self.redraw.clip_footer(size);
+        Ok(size)
+    }
+
     /// Write one frame. Its contents give way to any signal or key while a
-    /// terminal stalls. Ending the synchronized update gets the same bounded
-    /// wait as leaving the screen, even with an event pending.
-    pub(super) fn draw(&mut self, frame: Frame, appearance: Appearance) -> io::Result<()> {
+    /// terminal stalls. The first attempt to end an interrupted update uses
+    /// the screen cleanup timeout and gives queued input priority for a new
+    /// Status footer.
+    /// A size change or pending signal invalidates a completed write's frame.
+    pub(super) fn draw(&mut self, frame: Frame, appearance: Appearance) -> io::Result<Drawn> {
         // A pending exit is handled first: nothing more is drawn.
         if Signals::exit_pending() || self.decoder.quits() {
-            return Ok(());
+            return Ok(Drawn::Unstarted);
         }
         // The foreground can pass to another job without a signal to us.
         self.check_foreground()?;
@@ -412,14 +647,26 @@ impl<'a> Session<'a> {
                 self.write(bytes, give_way)
             });
             self.redraw = redraw;
-            result?;
+            if result? == Written::Unstarted {
+                return Ok(Drawn::Unstarted);
+            }
+            // Input and resize can arrive after the last write's poll.
+            let (readable, _) = poll_terminal(Some(self.input), None, 0)?;
+            if self.clip_footer()? == size && !Signals::pending() && self.redraw.is_painted() {
+                return Ok(if readable || self.decoder.input_pending() {
+                    Drawn::InputPending
+                } else {
+                    Drawn::Ready
+                });
+            }
+            return Ok(Drawn::Incomplete);
         }
-        Ok(())
+        Ok(Drawn::Unstarted)
     }
 
-    fn finish_frame(&mut self) -> io::Result<bool> {
+    fn finish_frame(&mut self, give_way: GiveWay) -> io::Result<bool> {
         let mut redraw = std::mem::take(&mut self.redraw);
-        let result = redraw.finish(|bytes, give_way| self.write(bytes, give_way));
+        let result = redraw.finish(|bytes| self.write(bytes, give_way));
         self.redraw = redraw;
         result
     }
@@ -445,9 +692,9 @@ impl<'a> Session<'a> {
             restore_mode(self.input, &original)?;
             self.original = None;
         }
-        let cleaning_screen = self.on_screen || self.redraw.end_pending;
+        let cleaning_screen = self.on_screen || self.redraw.pending.is_some();
         self.entered = false;
-        if self.finish_frame()? && self.on_screen {
+        if self.finish_frame(GiveWay::EndFrame)? && self.on_screen {
             // Still on the alternate screen if the terminal did not take the
             // whole sequence in time: drop tries once more.
             self.on_screen = self.write(LEAVE_SCREEN, GiveWay::Screen)? != Written::Complete;
@@ -470,13 +717,26 @@ impl<'a> Session<'a> {
     /// While the terminal is in raw mode, keys are read meanwhile, since
     /// Ctrl-C is then a byte rather than a signal.
     fn write(&mut self, bytes: &[u8], give_way: GiveWay) -> io::Result<Written> {
+        #[cfg(test)]
+        if let Some(limit) = tests::write_limit(bytes, give_way, self.input) {
+            if limit == 0 {
+                return Ok(Written::Unstarted);
+            }
+            let prefix = bytes.get(..limit).unwrap_or(bytes);
+            return Ok(match self.write(prefix, give_way)? {
+                Written::Complete if limit < bytes.len() => Written::Partial(limit),
+                written => written,
+            });
+        }
         let output = self.output.as_raw_fd();
         let started = self.now();
+        let frame = give_way == GiveWay::Frame;
+        let end_frame = matches!(give_way, GiveWay::EndFrame | GiveWay::InputFirstEndFrame);
         write_polled(output, bytes, || {
             self.decoder.expire(self.now());
             let stop = match give_way {
                 GiveWay::Frame => Signals::pending() || !self.decoder.events.is_empty(),
-                GiveWay::Screen | GiveWay::EndFrame => {
+                GiveWay::Screen | GiveWay::EndFrame | GiveWay::InputFirstEndFrame => {
                     self.now().saturating_sub(started) >= SCREEN_WAIT
                 }
             };
@@ -484,19 +744,25 @@ impl<'a> Session<'a> {
                 return Ok(WritePoll::Stop);
             }
             let keys = self.original.is_some().then_some(self.input);
-            let (readable, writable) = poll_terminal(keys, Some(output))?;
-            if give_way == GiveWay::EndFrame && !self.in_foreground() {
+            // A lone Esc may resolve to an ignored key. Wait for input or
+            // expiry without polling writable output while it is ambiguous.
+            let output = (!frame || !self.decoder.lone_escape()).then_some(output);
+            let (readable, writable) = poll_terminal(keys, output, POLL_MS)?;
+            if end_frame && !self.in_foreground() {
                 return Ok(WritePoll::Stop);
             }
             if readable {
                 self.read_keys()?;
             }
-            if writable {
+            if give_way == GiveWay::InputFirstEndFrame && self.decoder.input_pending() {
+                return Ok(WritePoll::Stop);
+            }
+            if writable && (!frame || !self.decoder.input_pending()) {
                 // Checked right before each write: the foreground can pass
                 // to another job while the terminal is not reading.
                 match self.check_foreground() {
                     Ok(()) => Ok(WritePoll::Ready),
-                    Err(_) if give_way == GiveWay::EndFrame => Ok(WritePoll::Stop),
+                    Err(_) if end_frame => Ok(WritePoll::Stop),
                     Err(error) => Err(error),
                 }
             } else {
@@ -506,6 +772,10 @@ impl<'a> Session<'a> {
     }
 
     fn now(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(now) = tests::terminal_time() {
+            return now;
+        }
         self.clock.elapsed(&self.origin).unwrap_or_default()
     }
 
@@ -573,10 +843,25 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// The next event. With `yield_when_idle`, a poll round that decodes no
-    /// event returns [`Event::Idle`], so a view waiting on a background
-    /// result can check it at least once per poll bound.
+    /// The next event. With `yield_when_idle`, a poll round with no pending
+    /// input event returns [`Event::Idle`], so the view can reconsider a frame
+    /// after ignored input or check for a background result. A lone Esc
+    /// holds off [`Event::Idle`] until it resolves.
     pub(super) fn event(&mut self, yield_when_idle: bool) -> io::Result<Event> {
+        self.read_event(if yield_when_idle {
+            EventWait::Worker
+        } else {
+            EventWait::Event
+        })
+    }
+
+    /// Drain queued events and readable input before a frame can change.
+    /// A lone Esc waits for decoding before the drain can report idle.
+    pub(super) fn pending_event(&mut self) -> io::Result<Event> {
+        self.read_event(EventWait::Pending)
+    }
+
+    fn read_event(&mut self, wait: EventWait) -> io::Result<Event> {
         loop {
             match Signals::take() {
                 Some(libc::SIGINT) => return Ok(Event::Exit(130)),
@@ -585,6 +870,7 @@ impl<'a> Session<'a> {
                 Some(libc::SIGQUIT) => return Ok(Event::Exit(131)),
                 Some(libc::SIGWINCH) => {
                     self.redraw.painted = None;
+                    self.clip_footer()?;
                     return Ok(Event::Resize);
                 }
                 Some(libc::SIGTSTP) => return Ok(Event::Suspend),
@@ -606,25 +892,39 @@ impl<'a> Session<'a> {
                 return Ok(event);
             }
             // Retry screen entry or a synchronized update's end once a
-            // stalled terminal has room again, even without a new key.
-            let waiting = ((!self.entered || self.redraw.end_pending) && self.original.is_some())
-                .then(|| self.output.as_raw_fd());
-            let (readable, writable) = poll_terminal(Some(self.input), waiting)?;
+            // stalled terminal has room again. A lone Esc already being
+            // decoded keeps its footer until the sequence resolves.
+            let waiting = ((!self.entered || self.redraw.pending.is_some())
+                && self.original.is_some()
+                && !self.decoder.lone_escape())
+            .then(|| self.output.as_raw_fd());
+            let draining = wait == EventWait::Pending;
+            let timeout = if draining && !self.decoder.lone_escape() {
+                0
+            } else {
+                POLL_MS
+            };
+            let (readable, writable) = poll_terminal(Some(self.input), waiting, timeout)?;
             if readable {
                 self.read_keys()?;
             }
-            if writable {
-                // Entered here, not by the next frame, which a zero-sized
-                // terminal never draws: no busy loop of redraw requests.
+            // Dispatch input from this poll before committing a new footer.
+            if writable && !self.decoder.input_pending() {
                 self.check_foreground()?;
-                self.enter_screen()?;
-                if self.entered && self.finish_frame()? {
-                    return Ok(Event::Resize);
+                if self.finish_frame(GiveWay::InputFirstEndFrame)? {
+                    // Entered here, not by the next frame, which a zero-sized
+                    // terminal never draws: no busy loop of redraw requests.
+                    self.enter_screen()?;
+                    if self.entered {
+                        self.clip_footer()?;
+                        return Ok(Event::Resize);
+                    }
                 }
             }
-            // Input that decoded to nothing yet (a paste still arriving)
-            // yields too, so a waiting caller is never starved by it.
-            if yield_when_idle && self.decoder.events.is_empty() {
+            // Worker polling yields during an unfinished paste. Pending
+            // input draining keeps polling while the terminal is readable.
+            if wait != EventWait::Event && !self.decoder.input_pending() && !(draining && readable)
+            {
                 return Ok(Event::Idle);
             }
         }
@@ -700,6 +1000,15 @@ impl Paste {
 }
 
 impl Decoder {
+    fn input_pending(&self) -> bool {
+        // A lone Esc can still turn into a cancellation key when it expires.
+        !self.events.is_empty() || self.lone_escape()
+    }
+
+    fn lone_escape(&self) -> bool {
+        self.escape == [27]
+    }
+
     /// An exit or end of input is waiting to be handled.
     fn quits(&self) -> bool {
         self.events
@@ -711,7 +1020,7 @@ impl Decoder {
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             if self.paste.take().is_some() {
                 // A paste that never ended is dropped.
-            } else if self.escape == [27] {
+            } else if self.lone_escape() {
                 self.events.push_back(Event::Key(Key::Escape));
             }
             self.escape.clear();
@@ -748,7 +1057,7 @@ impl Decoder {
         if byte < 0x20 && !self.escape.is_empty() {
             // A new Esc or another control key ends an unfinished sequence;
             // a lone Esc before it was a key of its own.
-            if self.escape == [27] {
+            if self.lone_escape() {
                 self.events.push_back(Event::Key(Key::Escape));
             }
             self.escape.clear();
@@ -1035,24 +1344,36 @@ fn restore_mode(fd: RawFd, original: &libc::termios) -> io::Result<()> {
     retrying(|| cvt(unsafe { libc::tcflush(fd, libc::TCIFLUSH) }))
 }
 
-/// Wait at most `POLL_MS` for input on `input` or room on `output`; each is
-/// optional. A hangup or error is reported as an error once no input is
-/// left to read.
+/// Check for input or room on the optional descriptors, waiting up to
+/// `timeout_ms`. A zero timeout retries on interruption so the readiness
+/// check actually runs. A hangup or error is reported once input is drained.
 #[expect(
     unsafe_code,
     reason = "poll the terminal descriptors through a stack array of pollfd"
 )]
-fn poll_terminal(input: Option<RawFd>, output: Option<RawFd>) -> io::Result<(bool, bool)> {
+fn poll_terminal(
+    input: Option<RawFd>,
+    output: Option<RawFd>,
+    timeout_ms: libc::c_int,
+) -> io::Result<(bool, bool)> {
     let entry = |fd: Option<RawFd>, events| libc::pollfd {
         fd: fd.unwrap_or(-1),
         events,
         revents: 0,
     };
     let mut fds = [entry(input, libc::POLLIN), entry(output, libc::POLLOUT)];
-    // SAFETY: poll receives the array and its exact length. A negative fd
-    // is ignored by poll.
-    if unsafe { libc::poll(fds.as_mut_ptr(), 2, POLL_MS) } == -1 {
-        let error = io::Error::last_os_error();
+    let mut poll = || {
+        // SAFETY: poll receives the array and its exact length. A negative fd
+        // is ignored by poll.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) } == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    if timeout_ms == 0 {
+        retrying(poll)?;
+    } else if let Err(error) = poll() {
         return if error.kind() == io::ErrorKind::Interrupted {
             Ok((false, false))
         } else {
@@ -1135,18 +1456,30 @@ fn capture_handler() -> libc::sighandler_t {
     capture_signal as *const () as libc::sighandler_t
 }
 
-/// Send the default SIGTSTP to this process group, which a job-control
-/// shell sees as its job stopping, then catch SIGTSTP again once resumed.
-/// The console runs one thread, so the stop reaches it before `kill`
-/// returns.
+/// Stop the foreground group, then catch SIGTSTP again once resumed.
 #[expect(
     unsafe_code,
     reason = "stop this process group only after restoring the terminal"
 )]
 fn stop_job() -> io::Result<()> {
-    replace_signal(libc::SIGTSTP, libc::SIG_DFL)?;
-    // SAFETY: kill takes no pointers; pid 0 names this process group.
-    let stopped = cvt(unsafe { libc::kill(0, libc::SIGTSTP) });
+    replace_signal(libc::SIGTSTP, libc::SIG_IGN)?;
+    let stopped = (|| {
+        // Ignore the group send in this process. A process-directed signal
+        // could reach another thread after the capture handler is rearmed.
+        // SAFETY: kill takes no pointers; pid 0 names this process group.
+        cvt(unsafe { libc::kill(0, libc::SIGTSTP) })?;
+        // Linux can queue the group signal if its target thread blocks it.
+        // Setting SIG_IGN discards any such pending stop before the raise.
+        replace_signal(libc::SIGTSTP, libc::SIG_IGN)?;
+        replace_signal(libc::SIGTSTP, libc::SIG_DFL)?;
+        // SIGTSTP is unblocked on this thread. Target it so the default
+        // action is taken before we rearm the handler.
+        // SAFETY: pthread_self identifies the calling thread.
+        match unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGTSTP) } {
+            0 => Ok(()),
+            error => Err(io::Error::from_raw_os_error(error)),
+        }
+    })();
     replace_signal(libc::SIGTSTP, capture_handler())?;
     stopped
 }
@@ -1163,12 +1496,14 @@ fn write_polled(
         match poll()? {
             WritePoll::Ready => {
                 let chunk = bytes.get(..WRITE_CHUNK).unwrap_or(bytes);
+                #[cfg(test)]
+                tests::before_write(chunk);
                 let written = write_some(fd, chunk)?;
                 bytes = bytes.get(written..).unwrap_or_default();
             }
             WritePoll::Wait => {}
             WritePoll::Stop if bytes.len() == length => return Ok(Written::Unstarted),
-            WritePoll::Stop => return Ok(Written::Partial),
+            WritePoll::Stop => return Ok(Written::Partial(length.saturating_sub(bytes.len()))),
         }
     }
     Ok(Written::Complete)
@@ -1222,3 +1557,9 @@ fn cvt(result: libc::c_int) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) use tests::{
+    TestOutput, WriteInterrupt, at_terminal_time, cut_frame_at, interrupt_next_frame_end_poll,
+    set_frame_end_delay, wait_for_resize,
+};

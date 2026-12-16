@@ -14,10 +14,10 @@ use granary_core::{
     retained_submission::{
         Candidate, Evidence, FrozenIntent, Phase, Probe, ProbeReason, RequestIdentity, Role,
     },
-    root::{self, RootDoc, RootSig, Timestamp},
+    root::{RootDoc, Timestamp},
     rootstore::{HintRead, HintToken, RootStoreError},
 };
-use granary_store::backend::GranaryStore;
+use granary_store::{backend::GranaryStore, testkit::sign_root};
 use object_store::memory::InMemory;
 use std::{
     collections::VecDeque,
@@ -336,7 +336,7 @@ async fn run(
     report
 }
 fn signed_root(key: &SigningKey, seq: u64, stamp: i64) -> Vec<u8> {
-    let mut doc = RootDoc {
+    let doc = RootDoc {
         volume: VolumeName::new("vol".into()).unwrap(),
         seq,
         parent: (seq > 1).then(|| GrainId::of(b"fixture parent")),
@@ -352,12 +352,9 @@ fn signed_root(key: &SigningKey, seq: u64, stamp: i64) -> Vec<u8> {
         sheaf_head: GrainId::of(b"sheaf"),
         sigs: Vec::new(),
     };
-    doc.sigs.push(RootSig {
-        key_id: key.key_id(),
-        sig: key.sign(&root::signing_prefix_of(&doc).unwrap()),
-    });
-    root::encode_root(&doc).unwrap()
+    sign_root(doc, key)
 }
+
 fn record(args: &PublishArgs, key: &SigningKey, phase: Option<Phase>) -> Submission {
     let root = signed_root(key, 1, 1);
     let request = RequestIdentity {

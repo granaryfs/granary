@@ -56,6 +56,58 @@ pub fn fill(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
+/// Checked fixture metadata for a volume with one bin and one shard.
+#[derive(Debug)]
+pub struct SingleBinMap {
+    /// Digest of the complete bin.
+    pub digest: [u8; crate::hash::DIGEST_LEN],
+    /// Shard entries in grain ID order, all pointing into the bin.
+    pub entries: Vec<crate::binmap::ShardEntry>,
+    /// Object ID for the binmap index.
+    pub index: GrainId,
+    /// Addressed shard, bin table, and binmap index bytes.
+    pub objects: [(GrainId, Vec<u8>); 3],
+}
+
+impl SingleBinMap {
+    /// Build the shard, bin table, and index for a test bin.
+    ///
+    /// # Panics
+    /// Panics if the test bin is invalid or its metadata cannot be encoded.
+    #[must_use]
+    pub fn new(bin: &[u8]) -> Self {
+        use crate::{binfmt, binmap};
+
+        let digest = *GrainId::of(bin).digest();
+        let mut entries: Vec<_> = binfmt::decode_bin(bin)
+            .unwrap_or_else(|error| panic!("fixture bin: {error}"))
+            .into_iter()
+            .map(|entry| binmap::ShardEntry {
+                id: entry.id,
+                bin_ordinal: 0,
+                offset: entry.offset,
+                comp_len: entry.comp_len,
+            })
+            .collect();
+        entries.sort_unstable_by_key(|entry| entry.id);
+        let shard =
+            binmap::encode_shard(&entries).unwrap_or_else(|error| panic!("fixture shard: {error}"));
+        let table = binmap::encode_bin_table(&[digest])
+            .unwrap_or_else(|error| panic!("fixture bin table: {error}"));
+        let shard_id = GrainId::of(&shard);
+        let table_id = GrainId::of(&table);
+        let index_bytes = binmap::encode_binmap_index(0, table_id, &[shard_id])
+            .unwrap_or_else(|error| panic!("fixture binmap index: {error}"));
+        let index = GrainId::of(&index_bytes);
+        Self {
+            digest,
+            entries,
+            index,
+            objects: [(shard_id, shard), (table_id, table), (index, index_bytes)],
+        }
+    }
+}
+
 /// Chunk `data` and assert every thresh invariant. Panics on violation.
 pub fn chunk_probe(data: &[u8]) {
     let grains: Vec<crate::thresh::Grain> = crate::thresh::grains(data).collect();

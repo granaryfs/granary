@@ -1,19 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Browse the folders of one explicitly selected published revision.
+//! Browse the folders and preview files of one explicitly selected revision.
 
 use std::io;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 
-use granary_client::{AmbientNetwork, BrowseError, HttpStore, Listing, ListingKind, ListingPage};
+use granary_client::{
+    AmbientNetwork, BrowseError, HttpStore, Listing, ListingKind, ListingPage, Preview,
+    PublishedRevision, RevisionInfo,
+};
 use granary_core::manifest::Name;
 use granary_core::rootstore::is_reserved_seq;
 
-use super::{Appearance, Event, Frame, Key, Size, line, status::Target, tty, verify::escape_bytes};
+use super::{Appearance, Event, Frame, Key, Size, escape_bytes, line, status::Target, tty};
+
+mod preview;
+mod reader;
+use reader::{Opened, Work};
+use tty::{Escape, EscapeAction};
 
 const FIRST_ENTRY_ROW: usize = 8;
 const PAGE_MAX_ROWS: usize = 64;
@@ -21,12 +28,6 @@ const MAX_SEQUENCE_DIGITS: usize = 20;
 const MAX_SEQUENCE_INPUT: usize = MAX_SEQUENCE_DIGITS + 1;
 
 type OpenResult = Result<Opened, String>;
-
-struct Opened {
-    revision: Arc<granary_client::PublishedRevision<HttpStore>>,
-    // Dropped after revision so the worker can drop the last reference.
-    _closed: Sender<()>,
-}
 
 /// One worker per Status session, including a read abandoned by the operator.
 #[derive(Default)]
@@ -51,23 +52,15 @@ impl Opener {
                 let result = HttpStore::new(&endpoint, pins, &AmbientNetwork)
                     .map_err(|error| error.to_string())
                     .and_then(|store| {
-                        granary_client::PublishedRevision::open(store, volume, seq, &verifier)
+                        PublishedRevision::open(store, volume, seq, &verifier)
                             .map_err(|error| error.to_string())
                     });
                 match result {
                     Ok(revision) => {
-                        let (closed, finished) = mpsc::channel();
-                        let revision = Arc::new(revision);
-                        let opened = Opened {
-                            revision: Arc::clone(&revision),
-                            _closed: closed,
-                        };
+                        let (opened, requests) = Opened::new(Box::new(revision));
                         if sender.send(Ok(opened)).is_ok() {
-                            // Closing the view releases the runtime on this
-                            // thread, even if it still has blocking work.
-                            let _ = finished.recv();
+                            Work::serve(requests);
                         }
-                        drop(revision);
                     }
                     Err(error) => {
                         let _ = sender.send(Err(error));
@@ -161,6 +154,9 @@ struct Folder {
     path: Vec<Name>,
     selected: usize,
     parent_selections: Vec<usize>,
+    preview: Option<preview::View>,
+    preview_read_started: bool,
+    cancelled: bool,
 }
 
 impl Folder {
@@ -170,18 +166,29 @@ impl Folder {
             path: Vec::new(),
             selected: 0,
             parent_selections: Vec::new(),
+            preview: None,
+            preview_read_started: false,
+            cancelled: false,
         }
     }
 
-    fn page(&self, size: Size) -> Result<(usize, ListingPage), BrowseError> {
+    fn page(&self, size: Size) -> Result<(usize, ListingPage), String> {
         let count = page_rows(size);
         let row = self.selected % count;
         let from = (self.selected - row) as u64 + 2;
-        let page = self.opened.revision.list(&self.path, from, count)?;
+        let reader = self.opened.reader()?;
+        let page = reader
+            .list(&self.path, from, count)
+            .map_err(|error| error.to_string())?;
         Ok((row, page))
     }
 
     fn key(&mut self, key: &Key, size: Size) {
+        if let Some(preview) = &mut self.preview {
+            preview.key(key, size);
+            return;
+        }
+        self.cancelled = false;
         match key {
             Key::Up => self.selected = self.selected.saturating_sub(1),
             Key::Down => {
@@ -205,15 +212,24 @@ impl Folder {
                     self.selected += page.entries.len() - row;
                 }
             }
-            Key::Enter => {
+            Key::Enter | Key::Character('p' | 'P') => {
                 if let Ok((row, page)) = self.page(size)
                     && let Some(entry) = page.entries.into_iter().nth(row)
-                    && matches!(entry.kind, ListingKind::Dir)
                     && let Ok(name) = Name::new(entry.name)
                 {
-                    self.path.push(name);
-                    self.parent_selections.push(self.selected);
-                    self.selected = 0;
+                    match (key, entry.kind) {
+                        (Key::Enter, ListingKind::Dir) => {
+                            self.path.push(name);
+                            self.parent_selections.push(self.selected);
+                            self.selected = 0;
+                        }
+                        (Key::Character(_), ListingKind::File { .. }) => {
+                            let mut path = self.path.clone();
+                            path.push(name);
+                            self.preview = Some(preview::View::new(path, &self.opened));
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -221,12 +237,33 @@ impl Folder {
     }
 
     fn parent(&mut self) -> bool {
+        if let Some(preview) = &self.preview {
+            if preview.waiting() {
+                return preview.cancel();
+            }
+            self.preview = None;
+            return true;
+        }
         let Some(selected) = self.parent_selections.pop() else {
             return false;
         };
         self.path.pop();
         self.selected = selected;
+        self.cancelled = false;
         true
+    }
+
+    fn cancel_preview(&mut self) {
+        self.preview = None;
+        self.cancelled = true;
+    }
+
+    fn apply_preview_reply(&mut self, result: Result<Preview, BrowseError>) {
+        if let Some(preview) = &mut self.preview
+            && !preview.apply_reply(result)
+        {
+            self.cancel_preview();
+        }
     }
 }
 
@@ -239,8 +276,13 @@ fn page_rows(size: Size) -> usize {
 enum View {
     Choose(Sequence),
     Opening(u64),
-    Folder(Folder),
+    Folder(Box<Folder>),
     Failed { seq: u64, error: String },
+}
+
+enum Reply {
+    Open(OpenResult),
+    Preview(Result<Preview, BrowseError>),
 }
 
 impl View {
@@ -275,37 +317,138 @@ impl View {
         false
     }
 
-    fn poll(&mut self, opener: &mut Opener) -> bool {
-        let Self::Opening(seq) = self else {
-            return false;
-        };
-        let Some(result) = opener.poll() else {
-            return false;
-        };
-        *self = match result {
-            Ok(revision) => Self::Folder(Folder::new(revision)),
-            Err(error) => Self::Failed { seq: *seq, error },
-        };
-        true
+    fn take_reply(&mut self, opener: &mut Opener) -> Option<Reply> {
+        match self {
+            Self::Folder(folder) => folder
+                .preview
+                .as_ref()?
+                .take_reply(&mut folder.opened)
+                .map(Reply::Preview),
+            Self::Opening(_) => opener.poll().map(Reply::Open),
+            _ => None,
+        }
+    }
+
+    fn apply_reply(&mut self, reply: Reply) {
+        match reply {
+            Reply::Preview(result) => {
+                if let Self::Folder(folder) = self {
+                    folder.apply_preview_reply(result);
+                }
+            }
+            Reply::Open(result) => {
+                if let Self::Opening(seq) = self {
+                    *self = match result {
+                        Ok(revision) => Self::Folder(Box::new(Folder::new(revision))),
+                        Err(error) => Self::Failed { seq: *seq, error },
+                    };
+                }
+            }
+        }
+    }
+
+    fn escape(&mut self, displayed: Escape) -> bool {
+        match displayed {
+            // A repaint can erase Cancel. Either interpretation cancels the active read.
+            Escape::Conflicting {
+                committed: Some(EscapeAction::Cancel),
+                delivered: None,
+            } if self.preview().is_some_and(preview::View::waiting) => {
+                self.parent();
+                return true;
+            }
+            // Before dispatch, Back, Parent, Cancel and an unlabelled Escape
+            // all dismiss the preview. Status can leave the revision.
+            Escape::Conflicting {
+                committed,
+                delivered,
+            } if [committed, delivered].contains(&Some(EscapeAction::Status))
+                || !self.preview().is_some_and(preview::View::before_dispatch) =>
+            {
+                return true;
+            }
+            Escape::Labelled(EscapeAction::Status) => return false,
+            // A cancelling read keeps the revision open until Esc Status commits.
+            _ if self
+                .preview()
+                .is_some_and(|preview| preview.escape_action() == EscapeAction::Status) =>
+            {
+                return true;
+            }
+            Escape::Labelled(EscapeAction::Cancel) => {
+                if let Self::Folder(folder) = self
+                    && let Some(preview) = &folder.preview
+                {
+                    if preview.waiting() {
+                        preview.cancel();
+                    } else {
+                        folder.cancel_preview();
+                    }
+                }
+                // A queued Escape can arrive before the footer changes.
+                return true;
+            }
+            _ => {}
+        }
+        // Back, Parent and an unlabelled Escape back out of the current view.
+        self.parent()
+    }
+
+    fn preview(&self) -> Option<&preview::View> {
+        if let Self::Folder(folder) = self {
+            return folder.preview.as_ref();
+        }
+        None
+    }
+
+    fn fits(&self, size: Size) -> bool {
+        size.cols >= 42
+            && size.rows > FIRST_ENTRY_ROW
+            && (self.preview().is_none() || preview::View::fits(size))
+    }
+
+    fn waiting(&self) -> bool {
+        matches!(self, Self::Opening(_)) || self.preview().is_some_and(preview::View::waiting)
+    }
+
+    fn clear_preview_plan_visibility(&mut self) {
+        if let Self::Folder(folder) = self
+            && let Some(preview) = &mut folder.preview
+        {
+            preview.hide_plan();
+        }
+    }
+
+    fn preview_frame_drawn(&mut self, drawn: &tty::Drawn) -> bool {
+        if let Self::Folder(folder) = self
+            && let Some(preview) = &mut folder.preview
+        {
+            let redraw = preview.frame_drawn(drawn, &mut folder.opened);
+            folder.preview_read_started |= preview.waiting();
+            return redraw;
+        }
+        false
     }
 
     fn frame(&self, size: Size, target: &Target) -> Frame {
         let mut frame = Frame::default();
         let width = size.cols.saturating_sub(1);
         let in_subfolder = matches!(self, Self::Folder(folder) if !folder.path.is_empty());
-        let back = if in_subfolder {
-            "Esc Parent"
+        let back = if let Some(preview) = self.preview() {
+            preview.escape_action()
+        } else if in_subfolder {
+            EscapeAction::Parent
         } else {
-            "Esc Back"
+            EscapeAction::Back
         };
-        if !fits(size) {
+        if !self.fits(size) {
             line(&mut frame, 1, width, "Resize terminal", false);
             if size.rows >= 2 {
-                line(&mut frame, 2, width, back, false);
+                escape_footer(&mut frame, 2, width, "", back);
             }
             return frame;
         }
-        let footer = match self {
+        let hints = match self {
             Self::Choose(sequence) => {
                 if let Some(seq) = sequence.confirmed_value {
                     line(
@@ -341,9 +484,9 @@ impl View {
                     }
                 }
                 if sequence.confirmed_value.is_some() {
-                    "Enter Open  Esc Back"
+                    "Enter Open  "
                 } else {
-                    "Enter Confirm  Ctrl-U Clear  Esc Back"
+                    "Enter Confirm  Ctrl-U Clear  "
                 }
             }
             Self::Opening(seq) => {
@@ -354,10 +497,14 @@ impl View {
                     &format!("Opening revision {seq}..."),
                     false,
                 );
-                "Esc Back"
+                ""
             }
             Self::Folder(folder) => {
-                render_folder(folder, &mut frame, size, width, back);
+                if let Some(preview) = &folder.preview {
+                    preview.render(&mut frame, size, width, &folder.opened);
+                } else {
+                    render_folder(folder, &mut frame, size, width, back);
+                }
                 return frame;
             }
             Self::Failed { seq, error } => {
@@ -369,40 +516,56 @@ impl View {
                     false,
                 );
                 render_error(&mut frame, size, width, 3, error);
-                "Esc Back"
+                ""
             }
         };
-        line(&mut frame, size.rows, width, footer, false);
+        escape_footer(&mut frame, size.rows, width, hints, back);
         frame
     }
 }
 
-fn render_folder(folder: &Folder, frame: &mut Frame, size: Size, width: usize, back: &str) {
-    let info = folder.opened.revision.info();
+fn escape_footer(frame: &mut Frame, row: usize, width: usize, hints: &str, action: EscapeAction) {
+    let footer = format!("{hints}{}", action.label());
+    line(frame, row, width, &footer, false);
+    if footer.len() <= width {
+        frame.track_footer(row, hints.len() + 1, action);
+    }
+}
+
+fn render_revision(frame: &mut Frame, width: usize, info: &RevisionInfo, structure: &str) {
     let title = format!("Revision {}, opened", info.seq);
     let mode = if info.signature_checked {
         "Root signature checked"
     } else {
         "Integrity only. Signature not checked."
     };
-    let location = folder.path.last().map_or_else(
-        || "Root folder".to_owned(),
-        |name| format!("Folder  {}/", escape_bytes(name.as_bytes().iter().copied())),
-    );
     for (index, text) in [
         &title,
         mode,
-        "Structure checked. File contents unread.",
+        structure,
         "History: not checked",
         "Latest revision: not checked",
         "Earlier root agreement: not checked",
-        &location,
     ]
     .into_iter()
     .enumerate()
     {
         line(frame, index + 1, width, text, false);
     }
+}
+
+fn render_folder(folder: &Folder, frame: &mut Frame, size: Size, width: usize, back: EscapeAction) {
+    let structure = if folder.preview_read_started {
+        "Structure checked."
+    } else {
+        "Structure checked. File contents unread."
+    };
+    render_revision(frame, width, &folder.opened.info, structure);
+    let location = folder.path.last().map_or_else(
+        || "Root folder".to_owned(),
+        |name| format!("Folder  {}/", escape_bytes(name.as_bytes().iter().copied())),
+    );
+    line(frame, 7, width, &location, false);
     let mut footer = String::new();
     match folder.page(size) {
         Ok((selected_row, page)) => {
@@ -422,20 +585,22 @@ fn render_folder(folder: &Folder, frame: &mut Frame, size: Size, width: usize, b
             if page.entries.len() > 1 || folder.selected > 0 || page.next.is_some() {
                 footer.push_str("Arrows Move/Page  ");
             }
-            if page
-                .entries
-                .get(selected_row)
-                .is_some_and(|entry| matches!(entry.kind, ListingKind::Dir))
-            {
-                footer.push_str("Enter Open  ");
+            if let Some(entry) = page.entries.get(selected_row) {
+                match entry.kind {
+                    ListingKind::Dir => footer.push_str("Enter Open  "),
+                    ListingKind::File { .. } => footer.push_str("P Preview  "),
+                    ListingKind::Symlink { .. } => {}
+                }
             }
         }
         Err(error) => {
-            render_error(frame, size, width, FIRST_ENTRY_ROW, &error.to_string());
+            render_error(frame, size, width, FIRST_ENTRY_ROW, &error);
         }
     }
-    footer.push_str(back);
-    line(frame, size.rows, width, &footer, false);
+    if folder.cancelled {
+        "Preview cancelled  ".clone_into(&mut footer);
+    }
+    escape_footer(frame, size.rows, width, &footer, back);
 }
 
 fn render_error(frame: &mut Frame, size: Size, width: usize, first: usize, error: &str) {
@@ -463,10 +628,6 @@ fn entry_text(entry: &Listing) -> String {
     }
 }
 
-fn fits(size: Size) -> bool {
-    size.cols >= 42 && size.rows > FIRST_ENTRY_ROW
-}
-
 pub(super) fn drive(
     session: &mut tty::Session<'_>,
     appearance: Appearance,
@@ -474,32 +635,112 @@ pub(super) fn drive(
     opener: &mut Opener,
     suggestion: Option<u64>,
 ) -> io::Result<Option<ExitCode>> {
+    drive_view(
+        session,
+        appearance,
+        target,
+        opener,
+        &mut View::Choose(Sequence::new(suggestion)),
+    )
+}
+
+trait Terminal {
+    fn size(&self) -> io::Result<Size>;
+    fn escape_action(&self) -> Escape;
+    fn draw(&mut self, frame: Frame, appearance: Appearance) -> io::Result<tty::Drawn>;
+    fn event(&mut self, waiting: bool) -> io::Result<Event>;
+    fn pending_event(&mut self) -> io::Result<Event>;
+    fn suspend(&mut self) -> io::Result<()>;
+}
+
+impl Terminal for tty::Session<'_> {
+    fn size(&self) -> io::Result<Size> {
+        self.size()
+    }
+
+    fn escape_action(&self) -> Escape {
+        self.escape_action()
+    }
+
+    fn draw(&mut self, frame: Frame, appearance: Appearance) -> io::Result<tty::Drawn> {
+        self.draw(frame, appearance)
+    }
+
+    fn event(&mut self, waiting: bool) -> io::Result<Event> {
+        self.event(waiting)
+    }
+
+    fn pending_event(&mut self) -> io::Result<Event> {
+        self.pending_event()
+    }
+
+    fn suspend(&mut self) -> io::Result<()> {
+        self.suspend()
+    }
+}
+
+fn drive_view(
+    session: &mut impl Terminal,
+    appearance: Appearance,
+    target: &Target,
+    opener: &mut Opener,
+    view: &mut View,
+) -> io::Result<Option<ExitCode>> {
     let mut size = session.size()?;
-    let mut view = View::Choose(Sequence::new(suggestion));
     let mut redraw = true;
+    let mut reply = None;
+    let mut input_pending = false;
     loop {
-        redraw |= view.poll(opener);
-        if redraw && !size.is_zero() {
-            session.draw(view.frame(size, target), appearance)?;
+        if reply.is_none() {
+            reply = view.take_reply(opener);
+        }
+        if redraw && reply.is_none() && !input_pending {
+            let drawn = if size.is_zero() {
+                tty::Drawn::Unstarted
+            } else {
+                session.draw(view.frame(size, target), appearance)?
+            };
+            input_pending = drawn == tty::Drawn::InputPending;
+            if view.fits(size) && view.preview_frame_drawn(&drawn) && !input_pending {
+                continue;
+            }
         }
         redraw = true;
-        match session.event(matches!(view, View::Opening(_)))? {
-            Event::Resize => size = session.size()?,
-            Event::Suspend => {
-                session.suspend()?;
+        // A staged reply leaves the preview actionable while queued input
+        // still belongs to the frame the operator was looking at.
+        let event = if input_pending || reply.is_some() {
+            session.pending_event()?
+        } else {
+            session.event(view.waiting())?
+        };
+        match event {
+            event @ (Event::Resize | Event::Suspend) => {
+                // Confirmation requires a fresh fitting frame after a resize or resume.
+                view.clear_preview_plan_visibility();
+                if matches!(event, Event::Suspend) {
+                    session.suspend()?;
+                }
                 size = session.size()?;
             }
             Event::Key(Key::Escape) => {
-                if !view.parent() {
-                    opener.result = None;
-                    return Ok(None);
+                if view.escape(session.escape_action()) {
+                    continue;
                 }
+                opener.result = None;
+                return Ok(None);
             }
             Event::Eof => return Ok(Some(ExitCode::SUCCESS)),
             Event::Exit(code) => return Ok(Some(ExitCode::from(code))),
-            Event::Key(key) if fits(size) => view.key(key, size, target, opener),
+            Event::Key(key) if view.fits(size) => view.key(key, size, target, opener),
             Event::Key(_) => {}
-            Event::Idle => redraw = false,
+            Event::Idle => {
+                redraw = input_pending;
+                input_pending = false;
+                if let Some(reply) = reply.take() {
+                    view.apply_reply(reply);
+                    redraw = true;
+                }
+            }
         }
     }
 }

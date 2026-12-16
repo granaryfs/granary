@@ -201,9 +201,11 @@ pub fn verify(
 }
 
 mod root_check;
-pub use root_check::{HeadError, TrustedKeys, TrustedKeysError, check_head, check_signatures};
+#[cfg(test)]
+pub(crate) use root_check::draft;
 #[cfg(all(test, feature = "codec"))]
-pub(crate) use root_check::{draft, signed_root};
+pub(crate) use root_check::signed_root;
+pub use root_check::{HeadError, TrustedKeys, TrustedKeysError, check_head, check_signatures};
 
 #[cfg(test)]
 mod tests;

@@ -13,7 +13,10 @@ use granary_client::{VerifyRoot, VerifyRootKind};
 
 use super::details::{self, Details, Panel};
 use super::picker::{Candidate, Picker};
-use super::{Appearance, Event, Frame, Key, PATH_LIMIT, Size, line, tty, wrap_help};
+use super::{
+    Appearance, Event, Frame, Key, PATH_LIMIT, Size, escape_bytes, line, scroll_step, tty,
+    wrap_help,
+};
 
 const DIAGNOSTIC_LIMIT: usize = 1024;
 // The finding lines a result keeps to show; the rest are only counted.
@@ -281,7 +284,7 @@ impl VerifyView {
             };
             let lines = wrap_help(&summary, size.cols - 1).len();
             let last = lines.saturating_sub(summary_height(size, lines));
-            if let Some(next) = details::scroll_step(key, self.first.min(last), last) {
+            if let Some(next) = scroll_step(key, self.first.min(last), last) {
                 self.first = next;
             }
             return KeyOutcome::Redraw;
@@ -886,20 +889,6 @@ impl io::Write for Diagnostic {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-pub(super) fn escape_bytes(bytes: impl IntoIterator<Item = u8>) -> String {
-    let mut escaped = String::new();
-    for byte in bytes {
-        match byte {
-            b'\\' => escaped.push_str("\\\\"),
-            b' '..=b'~' => escaped.push(char::from(byte)),
-            _ => {
-                let _ = write!(escaped, "\\x{byte:02X}");
-            }
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]

@@ -378,6 +378,13 @@ fn revision_walks_nested_folders_without_additional_requests() {
     assert_eq!(navigation_requests, root_requests);
 }
 
+#[test]
+fn revision_previews_file_contents_through_the_executable() {
+    let (remote, public) = published_revision_fixture().expect("published revision fixture");
+    let fixture = serve_with_revision(vec![Answer::Observed(status(7, false))], Some(remote));
+    drive_with_key(&fixture, "revision-preview", &public);
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "constructs a source tree inside the test-owned scratch directory"

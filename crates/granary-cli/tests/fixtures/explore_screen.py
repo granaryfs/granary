@@ -4,9 +4,12 @@
 """Read positioned rows from the console's synchronized terminal updates."""
 
 import errno
+import fcntl
 import os
 import re
 import select
+import struct
+import termios
 import time
 
 ENTER = b"\x1b[?1049h"
@@ -17,6 +20,10 @@ POSITION = re.compile(rb"\x1b\[(\d+);\d+H")
 ERASE_LINE_TAIL = b"\x1b[K"
 CLEAR = b"\x1b[2J"
 FINDINGS_ROW = re.compile(rb"\x1b\[\d+;1H(Findings: \d+)" + re.escape(ERASE_LINE_TAIL))
+
+
+def resize(fd, cols, rows):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
 def verify_contains(frame, needle):
@@ -64,17 +71,22 @@ class Screen:
         self.seen = 0
 
     def read_some(self, deadline):
+        """Return True for data, False for EOF, and None for a timeout."""
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
-            return False
+            return None
         try:
             chunk = os.read(self.fd, 65536)
         except OSError as error:
             if error.errno != errno.EIO:
                 raise
+            chunk = b""
+        if not chunk:
             return False
         self.screen += chunk
-        return bool(chunk) and time.monotonic() < deadline
+        if time.monotonic() >= deadline:
+            return None
+        return True
 
     def wait(self, matches, expected):
         deadline = time.monotonic() + 8
