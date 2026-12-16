@@ -87,7 +87,7 @@ fn marker_contents() -> String {
     format!("granary-store-version {STORE_VERSION}\nchunker {CHUNKER_SPEC}\nhash blake3\n")
 }
 
-/// Whether `path` looks like a granary store marker, for the CLI's
+/// Whether `path` looks like a `GranaryFS` store marker, for the CLI's
 /// swapped-argument guard.
 ///
 /// Deliberately NOT byte-equality with the rendered marker body (see
@@ -159,7 +159,7 @@ fn marker_probe(read: io::Result<MarkerRead>) -> MarkerProbe {
 }
 
 /// The marker's first key — the part that identifies the FILE as a
-/// granary store marker regardless of which build wrote it.
+/// `GranaryFS` store marker regardless of which build wrote it.
 const MARKER_KEY: &str = "granary-store-version ";
 
 /// One bounded read attempt of the marker file, keeping every
@@ -424,7 +424,7 @@ impl Store {
                     .is_some()
                 {
                     return Err(StoreError::Incompatible {
-                        detail: "objects present with no marker (not a granary store)".to_owned(),
+                        detail: "objects present with no marker (not a GranaryFS store)".to_owned(),
                     });
                 }
                 true

@@ -36,7 +36,7 @@ pub use mount::{MountHost, MountSession, MountedEntry, MountedTree, verify_mount
 
 const PUBLISH_REPORT_LIMIT: usize = 1 << 20;
 
-/// The command boundary for Granary publication.
+/// The command boundary for `GranaryFS` publication.
 pub trait GranHost {
     /// Run gran with these arguments.
     ///
@@ -143,10 +143,10 @@ impl Connection {
     /// The endpoint or pin set is missing or blank.
     pub fn new(endpoint: String, pins: Vec<String>) -> Result<Self, &'static str> {
         if endpoint.trim().is_empty() {
-            return Err("a Granary endpoint is required");
+            return Err("a GranaryFS endpoint is required");
         }
         if pins.is_empty() || pins.iter().any(|pin| pin.trim().is_empty()) {
-            return Err("at least one nonblank Granary TLS pin is required");
+            return Err("at least one nonblank GranaryFS TLS pin is required");
         }
         Ok(Self { endpoint, pins })
     }
@@ -162,15 +162,15 @@ impl Connection {
 /// Settings for a single publication.
 #[derive(Debug)]
 pub struct PublishConfig {
-    /// Granary's writer directory.
+    /// `GranaryFS`'s writer directory.
     pub writer_dir: PathBuf,
     /// Fresh directory to create for the binary cache.
     pub release_dir: PathBuf,
-    /// Destination Granary volume.
+    /// Destination `GranaryFS` volume.
     pub volume: VolumeName,
     /// Path to the seed file passed directly to gran.
     pub key_seed: PathBuf,
-    /// Expected Granary publisher key for publication and mount verification.
+    /// Expected `GranaryFS` publisher key for publication and mount verification.
     pub publisher_key: String,
     /// Explicit connection used by the publisher.
     pub connection: Connection,

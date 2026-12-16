@@ -6,7 +6,7 @@
 pub use fuser::Config as SessionConfig;
 use fuser::{Config, MountOption, SessionACL};
 
-/// Builds the FUSE session configuration for a granary mount.
+/// Builds the FUSE session configuration for a `GranaryFS` mount.
 ///
 /// `allow_other` is the already-decided boolean the caller supplies;
 /// this function carries no trust mode of its own — `TrustMode` is

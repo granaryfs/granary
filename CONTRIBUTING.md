@@ -1,4 +1,4 @@
-# Contributing to Granary
+# Contributing to GranaryFS
 
 ## Find or propose work
 

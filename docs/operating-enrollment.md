@@ -3,7 +3,7 @@
 
 # Operating client enrollment
 
-A granary server admits an authenticated client only if the digest of its
+A GranaryFS server admits an authenticated client only if the digest of its
 certificate's public key is **enrolled**: recorded in the server's enrollment
 set. Each entry binds the public key digest to a principal and that
 principal's tenant. The set is one file,

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The granary server's policy layer, as a library.
+//! The `GranaryFS` server's policy layer, as a library.
 //!
 //! This crate answers the grain protocol resources represented by [`Resource`].
 //! What lives here is the part of that answer nobody else may make:

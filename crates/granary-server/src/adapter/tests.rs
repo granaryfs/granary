@@ -4783,7 +4783,7 @@ async fn a_seam_failure_puts_the_store_s_own_words_in_the_log() {
 /// **The clip is a BOUND, and this is the row that makes it one.**
 ///
 /// `handlers::STORE_DETAIL_MAX` exists because the text it clips is
-/// not granary's: `object_store` 0.14.1 embeds the endpoint's own
+/// not `GranaryFS`'s: `object_store` 0.14.1 embeds the endpoint's own
 /// response body in two of its error arms, so an unbounded `detail`
 /// is an amplifier reaching a queue bounded in LINES, not bytes.
 /// Every other row here uses a 52-byte fixture, so DELETING the clip

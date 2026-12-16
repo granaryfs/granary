@@ -34,7 +34,7 @@ publication = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publication)
 
 # The selected cases use a pre-mounted TEST_DEV. Defer check's teardown
-# of that mount until Granary can publish and unmount it on SIGTERM.
+# of that mount until GranaryFS can publish and unmount it on SIGTERM.
 XFS_LOCAL_CONFIG = '''\
 gran_posix_umount() {
     if [ "$#" -eq 1 ] && { [ "$1" = "$TEST_DEV" ] || [ "$1" = "$TEST_DIR" ]; }; then

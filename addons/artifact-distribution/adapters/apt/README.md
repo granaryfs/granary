@@ -6,7 +6,7 @@
 Stage a standard APT repository with signed `InRelease` metadata,
 package indexes and the referenced archives. Validate its contents with the
 trusted repository key before publication. Publish the validated tree to
-Granary, verify the pinned mount, and register an `apt` receipt under the
+GranaryFS, verify the pinned mount, and register an `apt` receipt under the
 scope for the intended package readers.
 
 Point a normal deb822 sources file at the immutable HTTPS base. Use the

@@ -92,7 +92,7 @@ threshold would have excluded. Owner records retrieved from
   repo is the reference implementation, so ownership and authorship
   are the same party; the org carries the other three designers. *If
   the named owner stops:* the algorithm is specified and frozen and the
-  C/Rust reference code is Apache/CC0 — granary pins `=1.8.7` and could
+  C/Rust reference code is Apache/CC0 — GranaryFS pins `=1.8.7` and could
   vendor the implementation. **The identity risk is not maintenance,
   it is that a compromise of one account reaches the grain-identity
   hash**, which is why the pin is exact and every upgrade re-opens the
@@ -101,7 +101,7 @@ threshold would have excluded. Owner records retrieved from
 - **`fastcdc`** — sole crates.io owner `nlfiedler` (user; no team).
   Repo `github.com/nlfiedler/fastcdc-rs`, a personal namespace. Latest
   `4.0.1`, 2026-04-26 — inside 4a. No governance document. *If the named
-  owner stops:* the chunker is a **pinned format contract** — granary
+  owner stops:* the chunker is a **pinned format contract** — GranaryFS
   depends on the exact chunking behaviour, not on ongoing development,
   so an unmaintained crate at the pinned version is the *expected*
   steady state rather than a hazard. A fork is viable: the algorithm is
@@ -142,7 +142,7 @@ package, `httpdate`**, with no version bump anywhere else —
 already in the lock transitively via `object_store → reqwest`. `http`
 passes cleanly and needs no finding (`carllerche` + `seanmonstar`); it
 is not a direct dependency in any case, since `hyper` re-exports the
-types granary names.
+types GranaryFS names.
 
 **Dated as of the 2026-08-16 adoption; `hyper` has since moved.** The
 `hyper 1.11.0` named here was that day's pin. The `hyper 1.11.1` entry
@@ -228,7 +228,7 @@ left as adopted.
   4a: released 2026-05-25, MIT OR Apache-2.0, `cargo deny` clean. Already in
   the lock at this version through `object_store`; the edge adds zero packages
   and no build-time code, and names only the features `object_store` enables
-  (`rustls`, `http2`). It exists so every S3 store granary builds, the client's
+  (`rustls`, `http2`). It exists so every S3 store GranaryFS builds, the client's
   `--direct-s3` route and the server's store, uses a client that follows no
   redirects (`granary_store::http_client`). *If the named owner stops:*
   the exposure is `object_store`'s, which this edge does not change; the
@@ -242,7 +242,7 @@ left as adopted.
   and `docs/MAINTAINERS.md` do not extend to these repos, which
   have no `docs/` directory at all**; `MAINTAINERS.md` names
   exactly one person at the admin tier regardless. Both pass 4a.
-  *If the named owner stops:* granary already compiles several
+  *If the named owner stops:* GranaryFS already compiles several
   `seanmonstar`-solo crates today via `reqwest`'s tree, so this
   changes the direct-dependency count, not the exposure. Mitigations
   are the exact pin and the rule-5 annual re-justification. **Rule
@@ -257,7 +257,7 @@ left as adopted.
   the sealed `GracefulConnection` implementations that turn a pinned h1/h2
   connection into the protocol's graceful close, plus `TokioTimer`,
   without which hyper's header-read timeout panics rather than
-  arms. Granary owns the small receiver-counted `watch` drain so it can
+  arms. GranaryFS owns the small receiver-counted `watch` drain so it can
   trigger graceful rotation before the hard connection lifetime; it does not
   reimplement hyper's protocol shutdown state machines.
 
@@ -513,10 +513,10 @@ Checklist run and owners retrieved 2026-08-30.
   `nix::dir::Dir`, and `granary-dir-stream` (`fs`) for `readdir` errno
   access and test fixture opens.
 
-**`log` — NOT a direct edge, and no granary-owned `log::Log` bridge.** Neither a
+**`log` — NOT a direct edge, and no GranaryFS-owned `log::Log` bridge.** Neither a
 direct `log 0.4.33` edge nor a `granary-fuse` module installing a
 `log::Log` that forwards into `tracing` exists. The premise for one —
-"granary is a `tracing` workspace with no bridge, so every fuser
+"GranaryFS is a `tracing` workspace with no bridge, so every fuser
 diagnostic — including 'Reply not sent' — is silently discarded" — is
 **false**, verified link by link in the
 pinned crates: `tracing-subscriber 0.3.23`'s `default` features include
@@ -583,7 +583,7 @@ pin reopens the review.
     - Both arrive only as non-optional dependencies of
       `object_store`, at the pinned `=0.14.1` and at the latest 0.14.2
       (2026-09-15, checked against the crates.io dependency API).
-      Granary calls neither crate directly.
+      GranaryFS calls neither crate directly.
     - Moving the pin does not escape them, and `object_store` is the
       storage seam, pinned on purpose. Replacing it would be a
       superseding decision, not a dependency tweak.
@@ -709,7 +709,7 @@ pin reopens the review.
     already gave it off x86_64 — no code change.
   - **visibility:** `-fvisibility=hidden` stays on unless
     `ZSTD_SYS_NO_HIDE_SYMBOLS` is set (new opt-out, also skipped on an
-    MSVC target); granary sets it nowhere, so libzstd symbols stay hidden
+    MSVC target); GranaryFS sets it nowhere, so libzstd symbols stay hidden
     as before. `XXH_PRIVATE_API` and the empty `*_VISIBILITY` defines are
     unchanged.
   - **DEBUGLEVEL:** set to 5 only under the `debug` feature (off), so
@@ -718,7 +718,7 @@ pin reopens the review.
     nothing in `contrib/seekable_format` is compiled.
   - **wasm shim:** the build-script half applies only to wasm32-unknown /
     wasi targets and `src/wasm_shim.rs` is `cfg(target_arch = "wasm32")`;
-    no granary target reaches either.
+    no GranaryFS target reaches either.
   - **bindgen:** only an added derive callback, behind `bindgen` (off).
   zstd-safe 8.2.0's build.rs is byte-identical to 7.2.4's: it forces the
   `std` cfg on wasm32/hermit and does nothing else.
@@ -740,7 +740,7 @@ Action, does not apply to a tool a pinned action *installs*).
   supported-tools list at the pinned version; installed locally with
   `brew install shellcheck` (dev-environment.md's checklist). It reads
   and reports on shell scripts and is never linked into or distributed
-  with any granary binary.
+  with any GranaryFS binary.
 - **reuse** (`reuse lint`, this repository's own licence-header gate) is
   already in this same class and carries the same GPL-3.0-or-later
   licence as shellcheck — installed via `uv tool install reuse`

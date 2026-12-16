@@ -26,7 +26,7 @@ exceptions = [
     # class as the already-allowed BSD-3-Clause, whose obligations it
     # mirrors (notice + no-endorsement). Scoped to the one crate, never
     # global: this is LLVM's licence arriving with LLVM's code, not a
-    # licence granary is adopting. Reached only from the four nested fuzz
+    # licence GranaryFS adopts. Reached only from the four nested fuzz
     # workspaces, which no shipped graph depends on.
     { name = "libfuzzer-sys", allow = ["NCSA"] },
 ]
@@ -35,7 +35,7 @@ exceptions = [
 yanked = "deny"                 # default is warn — real gate
 # Written exceptions under docs/dependency-policy.md rule 4a ("Applied
 # decisions": chrono/humantime). Both are unmaintained-only advisories on
-# non-optional dependencies of the pinned object_store; granary calls neither.
+# non-optional dependencies of the pinned object_store. GranaryFS calls neither.
 # The dependency policy records when to end or recheck these exceptions.
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; transitive via object_store only; recheck and exit conditions in docs/dependency-policy.md" },
@@ -98,11 +98,11 @@ allow-build-scripts = [
     { name = "thiserror" },           # rustc capability probe; cfg emission only
     { name = "icu_normalizer_data" }, # ICU data blob (url/idna); build.rs only reads ICU4X_DATA_DIR and emits cfgs, no codegen
     { name = "icu_properties_data" }, # ICU data blob (url/idna); build.rs locates packaged data, no codegen
-    { name = "iana-time-zone-haiku" }, # Haiku-target shim; no-op on granary targets
-    { name = "jni" },                  # Android-target tz lookup (iana-time-zone); no-op on granary targets
-    { name = "jni-macros" },           # Android-target tz lookup (iana-time-zone); no-op on granary targets
-    { name = "wasm-bindgen" },         # wasm32 tree under reqwest/chrono; no-op on granary targets
-    { name = "wasm-bindgen-shared" },  # wasm32 tree under reqwest/chrono; no-op on granary targets
+    { name = "iana-time-zone-haiku" }, # Haiku-target shim; no-op on GranaryFS targets
+    { name = "jni" },                  # Android-target tz lookup (iana-time-zone); no-op on GranaryFS targets
+    { name = "jni-macros" },           # Android-target tz lookup (iana-time-zone); no-op on GranaryFS targets
+    { name = "wasm-bindgen" },         # wasm32 tree under reqwest/chrono; no-op on GranaryFS targets
+    { name = "wasm-bindgen-shared" },  # wasm32 tree under reqwest/chrono; no-op on GranaryFS targets
     # --- fuser =0.18.0 closure (granary-fuse — the read-only FUSE mount).
     # Four build scripts. THREE are cfg/probe only; the fourth (ref-cast) also
     # writes one fixed-template file that its lib.rs includes — see its own

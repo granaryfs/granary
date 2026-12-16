@@ -176,7 +176,7 @@ fn typed_folder_label_chooses_the_current_folder_like_dot() {
         listing: Some(listing),
         ..Picker::default()
     };
-    let refusal = "Choose a Granary store or cache folder.";
+    let refusal = "Choose a GranaryFS store or cache folder.";
     picker.choose(false);
     assert_eq!(reply(&mut picker).err().as_deref(), Some(refusal));
     for path in [PathBuf::from("."), scratch.0.clone(), scratch.0.join(".")] {

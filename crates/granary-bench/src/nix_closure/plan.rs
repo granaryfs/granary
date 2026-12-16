@@ -13,7 +13,7 @@
 //!
 //! The plan doubles as the closure descriptor. [`ClosurePlan::descriptor`]
 //! renders what Nix asserted about the closure; it says nothing about any
-//! Granary publication. Binding it to a signed volume, sequence and root is
+//! `GranaryFS` publication. Binding it to a signed volume, sequence and root is
 //! the job of [`super::preflight::PublicationReceipt`], which exists only
 //! after a publication landed.
 

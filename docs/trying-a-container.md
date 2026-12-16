@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com> -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Try Granary in a container
+# Try GranaryFS in a container
 
 The image builds the `gran` client and the `granary-server` binary from the
 checkout. The runtime image contains the binaries, the sample README and
@@ -71,7 +71,9 @@ entry point and provide the TLS files, listener and store configuration.
 [Operating the server](operating-the-server.md) ·
 [Publishing through the client](operating-the-server.md#publishing-through-the-client)
 
-## Demo a Granary filesystem mount
+<a id="demo-a-granary-filesystem-mount"></a>
+
+## Demo a GranaryFS filesystem mount
 
 With Python 3 and OpenSSL installed, run the smoke test with `--fuse`
 against the regular runtime image. The test mounts the published sample as

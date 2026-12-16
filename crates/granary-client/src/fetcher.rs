@@ -810,7 +810,7 @@ where
 /// describes both fetch counters as "(incl. catalogs, chunks)" — so the
 /// only quantity comparable across the two systems is a TOTAL spanning
 /// both classes. These are those totals; the per-resource split is
-/// granary's own attribution surface and has no counterpart to be
+/// `GranaryFS`'s own attribution surface and has no counterpart to be
 /// compared against.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReadPathCounters {
@@ -826,7 +826,7 @@ pub(crate) struct ReadPathCounters {
     /// gates, so a duplicate reference and a refused want are neither of
     /// them a want this fetch went on to do work for.
     ///
-    /// **The split is granary's own attribution surface and has no
+    /// **The split is `GranaryFS`'s own attribution surface and has no
     /// counterpart to compare against**: CernVM-FS does not separate
     /// metadata from content in its own accounting (`cvmfs/fetch.cc`
     /// describes both fetch counters as "incl. catalogs, chunks"), so

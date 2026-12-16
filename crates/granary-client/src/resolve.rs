@@ -1194,7 +1194,7 @@ fn map_fetch_err(what: &'static str, id: GrainId, e: FetchError) -> ResolveError
 /// **`UnexpectedStatus` is an *answered* status, classified generously and
 /// knowingly.** `HttpStore::unmapped` types an unmapped HTTP status (a
 /// proxy's `500`) as its own variant, which by the axis above is the
-/// store answering. No granary server produces those on a read path — the
+/// store answering. No `GranaryFS` server produces those on a read path — the
 /// `unmapped` row exists for a status "an intermediary supplies" — so it
 /// degrades like the no-answer transport failures, exactly as the
 /// free-text `Backend` it replaced did.

@@ -20,7 +20,7 @@
 //! - [`hash`]: nix32 hashes and Nix content addresses.
 //! - [`path_info`]: parsing one `nix path-info` answer into entries.
 //! - [`plan`]: turning entries into a complete, deduplicated closure.
-//! - [`staging`]: proving a staged copy is representable in a Granary tree.
+//! - [`staging`]: proving a staged copy is representable in a `GranaryFS` tree.
 //! - [`preflight`]: the command boundary, GC-root lifetime and call order.
 
 use core::fmt;

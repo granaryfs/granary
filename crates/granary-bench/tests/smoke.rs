@@ -752,7 +752,7 @@ fn a_chunker_that_ignores_the_swept_tuple_is_refused() {
 /// on the CDC-RELEVANT population (files >= `MIN_GRAIN`), because
 /// 99.70% of W1's files by count are below it and become one whole-file
 /// chunk in any implementation. The dedup-bench side of that split is
-/// committed; the granary side existed nowhere in committed artefacts, so
+/// committed; the `GranaryFS` side existed nowhere in committed artefacts, so
 /// the comparison was not computable from committed artefacts alone.
 ///
 /// The fixture separates every quantity that could be conflated:

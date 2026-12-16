@@ -123,7 +123,7 @@ fn zstd_frame_golden_vectors() {
     // The three cases above are all
     // `testkit::fill` (xorshift64) output — incompressible, so zstd
     // emits STORED blocks and the frame bytes are byte-identical at
-    // levels 1, 3, 4 and 19 (measured). They pin the 9-byte granary
+    // levels 1, 3, 4 and 19 (measured). They pin the 9-byte GranaryFS
     // header and the STORED-block framing only; the match finder, the
     // sequence encoder and the FSE/Huffman entropy coders never run —
     // and those are exactly the stages whose output could vary with

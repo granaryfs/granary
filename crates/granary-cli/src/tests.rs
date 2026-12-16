@@ -778,17 +778,17 @@ fn publish_argv(extra: &[&str]) -> Vec<OsString> {
     argv
 }
 
-/// NEITHER pins nor the opt-out is a usage error that NAMES BOTH
-/// options — never a silent fall back to the bucket. The operator who
-/// forgot to set the pins is exactly the person a fallback would
-/// publish without them.
+/// With neither pins nor an explicit opt-out, publication refuses and
+/// explains how to choose a transport.
 #[test]
 fn publish_with_no_transport_names_both_options() {
     let err = parse_publish(&publish_argv(&[]), &|_| None)
         .expect_err("no transport chosen must not default to the bucket");
-    assert!(
-        err.contains("--pin") && err.contains(ENV_TLS_PINS) && err.contains("--direct-s3"),
-        "the refusal must name every way out of it, got: {err}"
+    assert_eq!(
+        err,
+        "no transport chosen: publish through a GranaryFS server with \
+         --pin sha256/... (or GRANARY_TLS_PINS), or opt out to the bucket \
+         with --direct-s3 --bucket <name>"
     );
 }
 
@@ -938,6 +938,10 @@ fn a_pin_value_naming_no_pins_is_refused_from_either_entry_point() {
         assert!(
             read.contains("--pin") && read.contains("names no pins"),
             "the refusal must name the flag it came from, got: {read}"
+        );
+        assert!(
+            read.contains("`gran cat` reads only through a pinned GranaryFS server"),
+            "the refusal must name cat's transport, got: {read}"
         );
         assert!(
             !read.contains("--direct-s3") && !read.contains("--bucket"),

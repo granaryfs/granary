@@ -348,7 +348,7 @@ impl VolumeName {
 ///
 /// The registry holds exactly two prefixes:
 ///
-/// - **`gran-`** — granary's own namespace. The prefix is `gran-` and
+/// - **`gran-`** — `GranaryFS`'s own namespace. The prefix is `gran-` and
 ///   not `gran` because names already in use begin with `gran` and must
 ///   stay constructible.
 /// - **`xn--`** — the IDNA A-label marker. It is DNS-1123-legal ASCII
@@ -362,7 +362,7 @@ impl VolumeName {
 /// name the decoder accepts is exactly a name the writer could have
 /// built; folding a policy list into them would narrow the accept set
 /// of a hashed, signature-covered field and make already-signed bytes
-/// undecodable. A reserved name must also stay MINTABLE by granary and
+/// undecodable. A reserved name must also stay MINTABLE by `GranaryFS` and
 /// READABLE by every reader — a decoder that refused `gran-*` could do
 /// neither.
 ///

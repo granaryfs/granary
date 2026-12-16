@@ -605,6 +605,7 @@ jobs:
       # citation reading the PUBLISHED repository's own CI can perform, and a gate whose only
       # runner is the private exporter cannot protect a public contributor's pull request.
       - run: python3 -I scripts/check-citations.py --output
+      - run: python3 -I packaging/test-descriptions.py -v
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with: { tool: "cargo-deny@0.20.2,cargo-shear@1.13.3" }
       - run: cargo deny check
@@ -981,7 +982,7 @@ jobs:
     # in its transient systemd unit. The reap and final checks still prove
     # that no process or mount survives, including after failed test steps.
     # The mount-table helper refuses unreadable evidence and matches both
-    # the per-run prefix and Granary FUSE sources without touching outsiders.
+    # the per-run prefix and GranaryFS FUSE sources without touching outsiders.
     runs-on: ubuntu-24.04
     # This budget includes runner setup, the build, mounted tests and teardown.
     timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.posix_conformance) && 75 || 55 }}
@@ -1031,10 +1032,11 @@ jobs:
       # _work tree, so a leaked mount cannot break checkout): the only guard
       # that runs regardless of how the previous job on this runner died.
       # Units first (an orphaned daemon or suite scope is stopped, not left to
-      # keep mounting), then every mount under the lane's directory or with
-      # granary's source anywhere, each lazily unmounted with its FUSE
-      # connection aborted, then the directory. The helper refuses (exit 2)
-      # rather than reporting clean when the mount table cannot be read.
+      # keep mounting), then every mount under the lane's directory and any
+      # mount elsewhere with source `gran` and filesystem type `fuse` or
+      # `fuse.*`. The helper attempts to abort FUSE connections before lazy
+      # unmount and exits 2 if it cannot read the table. Directory removal
+      # follows the reap.
       - name: reap any unit or mount a previous job on this runner leaked
         run: |
           set -euo pipefail
@@ -1212,7 +1214,7 @@ jobs:
             sleep 0.5
           done
           if [ "$ready" -ne 1 ]; then
-            echo "no granary mount appeared at $GRAN_CI_MOUNT within 60 s; the daemon's journal:" >&2
+            echo "no GranaryFS mount appeared at $GRAN_CI_MOUNT within 60 s; the daemon's journal:" >&2
             sudo journalctl -u "$unit" --no-pager >&2 || true
             exit 1
           fi
@@ -1764,7 +1766,8 @@ jobs:
       # Teardown, in the order that works: the suite scope (test daemons),
       # the daemon, its journal for the record, the stack (its own verified
       # stop, then the scope that held it), every mount under this run's
-      # directory or with granary's source, then the directory. No `set -e`:
+      # directory and any mount elsewhere with source `gran` and filesystem
+      # type `fuse` or `fuse.*`, then the directory. No `set -e`:
       # every line runs, and the gates below say whether it worked.
       - name: teardown
         if: always()
@@ -1793,10 +1796,10 @@ jobs:
           sudo rm -rf "$GRAN_CI_POSIX" || true
       # THE HARD GATE: `if: always()` and it FAILS THE JOB. A teardown whose
       # failure is invisible is not a teardown. Three properties, each with
-      # a witness line on success: no mount under the lane's directory or with
-      # granary's source anywhere (the helper exits 2 — red, never green — if
-      # the table cannot be read), no gran-ci unit still loaded, and this
-      # run's directory gone.
+      # a witness line on success: no mount under the lane's directory and no
+      # mount elsewhere with source `gran` and filesystem type `fuse` or
+      # `fuse.*`, no gran-ci unit still loaded, and this run's directory gone.
+      # The mount helper exits 2 if it cannot read the table.
       - name: no mount or unit may survive this job
         if: always()
         run: |

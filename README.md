@@ -1,9 +1,9 @@
 <!-- SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com> -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Granary
+# GranaryFS
 
-Granary is a distributed filesystem for software distribution. Its goal is one
+GranaryFS is a distributed filesystem for software distribution. Its goal is one
 namespace, mounted at the same path on every machine in an organisation, where
 publishing a new version of a large tree is atomic and reuses the grains
 (content-addressed chunks) the volume already has. It takes its inspiration
@@ -125,7 +125,9 @@ publisher's private signing key. `gran cat` checks the publisher signature
 only when it has the publisher's public key: from `--root-key`, or from a
 saved profile.
 
-## Try Granary
+<a id="try-granary"></a>
+
+## Try GranaryFS
 
 Run the public demo with Podman. With Docker, use `docker run`.
 
@@ -138,7 +140,7 @@ a signed sample, and reads it back over TLS. It does not mount a filesystem.
 [GitHub package](https://github.com/granaryfs/granary/pkgs/container/granary)
 
 The [container quickstart](docs/trying-a-container.md) shows how to use your
-own files and [demo a Granary filesystem mount](docs/trying-a-container.md#demo-a-granary-filesystem-mount).
+own files and [demo a GranaryFS filesystem mount](docs/trying-a-container.md#demo-a-granary-filesystem-mount).
 
 ### Native Linux trial
 
@@ -171,8 +173,8 @@ against the trusted source. Then read the sample.
 gran cat example@demo hello
 ```
 
-The client verifies the TLS pin and publisher signature and prints
-`Hello from Granary`. Press Ctrl-C in the demo terminal to stop it.
+The client verifies the TLS pin and publisher signature and prints the sample.
+Press Ctrl-C in the demo terminal to stop it.
 
 Each restart prints a fresh card. Run `gran profile import --replace`, paste
 the fresh trusted card, and press Enter and Ctrl-D. Review the new trust

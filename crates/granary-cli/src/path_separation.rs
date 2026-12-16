@@ -184,7 +184,7 @@ fn refuse_if_dangling(candidate: &Path) -> std::io::Result<()> {
 /// the door it does not cover.
 ///
 /// ONE check catches BOTH swaps, because both put the store in the
-/// SOURCE position: harvesting a directory that is already a granary
+/// SOURCE position: harvesting a directory that is already a `GranaryFS`
 /// store is never legitimate — it is the container of CAS internals,
 /// not content. The marker is the signal `Store::open` itself trusts,
 /// so this agrees with the store's own notion of identity rather than
@@ -197,7 +197,7 @@ pub(crate) fn refuse_store_as_source(source: &Path) -> Result<(), String> {
     // this agrees with it rather than with its filename.
     if is_store_marker(&source.join(MARKER_NAME)) {
         return Err(format!(
-            "{} is a granary STORE, not a source tree — check the argument \
+            "{} is a GranaryFS STORE, not a source tree — check the argument \
              order: `gran harvest <source> <store>` but `gran publish \
              <store> <source> <volume>`",
             source.display()

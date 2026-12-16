@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com> -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Operating the granary server
+# Operating the GranaryFS server
 
 Run `granary-server` without arguments to serve. For local administration use
 [`enrollment`](operating-enrollment.md) to manage client credentials,

@@ -1,9 +1,9 @@
 <!-- SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com> -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Operating a granary mount
+# Operating a GranaryFS mount
 
-A granary mount is **Linux-only** and **long-lived**. It defaults to read-only;
+A GranaryFS mount is **Linux-only** and **long-lived**. It defaults to read-only;
 `--writable` opts into authority-backed writable admission. This page is
 for whoever runs one: the trust decision it forces, what `allow_other` actually
 gives away, what "the mount is up" does and does not mean, and how to recover one
@@ -114,9 +114,9 @@ trusted users. For a cache path that is a symlink, protect both the path to the
 link and the path to the target. Check filesystem ACLs as well as Unix mode bits,
 including extended ACLs on macOS.
 
-Granary checks the resolved root's Unix owner and mode bits. The owner must be
+GranaryFS checks the resolved root's Unix owner and mode bits. The owner must be
 the running user or root, and the group and other write bits must be clear. The
-running user also needs access to create and update the cache files. Granary
+running user also needs access to create and update the cache files. GranaryFS
 requests `0700` when creating a cache root and sets `lock` and `guard` to `0600`
 when opened for writing. An existing root keeps its mode. A `0755` cache can
 still expose its contents to other local users. For a private cache, restrict
@@ -625,7 +625,7 @@ succeeds. When the daemon stops waiting, it logs
 or `unknown`). Once the kernel has begun tearing the session down, the daemon
 waits for the cache close however long it takes.
 
-**Unmounting without a signal.** Granary never refuses an unmount. A plain
+**Unmounting without a signal.** GranaryFS never refuses an unmount. A plain
 `umount` or `fusermount -u` of a mount with a file held open is refused by the
 kernel with `EBUSY`, and the mount serves on, writes included. With nothing held,
 the kernel ends the session and the daemon runs the same bounded shutdown and
@@ -869,7 +869,7 @@ for _ in $(seq 1 120); do
   if [ "$row" = "gran fuse" ] || [ "$row" = "gran fuse.gran" ]; then ready=1; break; fi
   sleep 0.5
 done
-[ "$ready" -eq 1 ] || { echo "no granary mount appeared within the poll bound" >&2; exit 1; }
+[ "$ready" -eq 1 ] || { echo "no GranaryFS mount appeared within the poll bound" >&2; exit 1; }
 
 # 2. and something can actually be read through it
 timeout -k 5 30 cat "$mp"/<a-known-file> > /dev/null \
@@ -1049,7 +1049,7 @@ the path: a table read never blocks, and it is also the only probe that can tell
    process from the one serving the mount: for the owner it requests and waits
    for the daemon’s full result. Cross-uid root detaches only. An absent/dead/legacy
    endpoint permits verified detach but returns 1, outcome unavailable. It refuses
-   a path that is not a granary mount.
+   a path that is not a GranaryFS mount.
 4. `umount -l <mountpoint>` is the last resort, and the reason it is last is that
    it attests nothing: it can return success having detached nothing at all.
 5. `systemctl reset-failed gran-mount@<volume>` before starting again.

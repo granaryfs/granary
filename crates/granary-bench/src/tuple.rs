@@ -3,11 +3,11 @@
 
 //! Candidate grain tuples and the pre-registered sweep grid.
 //!
-//! Every point on the grid is a tuple granary COULD ship: legal for
+//! Every point on the grid is a tuple `GranaryFS` COULD ship: legal for
 //! `fastcdc` 4.0.1 and expressible in the frozen v1 manifest. That is
 //! how the metric's "evaluate at the shipped configuration"
 //! rule is discharged for a milestone whose job is to CHOOSE the
-//! shipped configuration — the sweep never proposes a point granary
+//! shipped configuration — the sweep never proposes a point `GranaryFS`
 //! could not adopt.
 //!
 //! # The factorial grid
@@ -129,7 +129,7 @@ pub const BASELINE_LEVEL: NormalizationLevel = NormalizationLevel::L1;
 pub enum NormalizationLevel {
     /// No normalization.
     L0,
-    /// The `fastcdc` crate's default level — what granary ships, and what it
+    /// The `fastcdc` crate's default level — what `GranaryFS` ships, and what it
     /// now threads explicitly through `with_level` rather than inheriting
     /// from `FastCDC::new` — the level is pinned with the frozen chunker tuple.
     L1,
@@ -173,7 +173,7 @@ impl NormalizationLevel {
     }
 }
 
-/// The normalization granary ships. Compile-time tripwire: if
+/// The normalization `GranaryFS` ships. Compile-time tripwire: if
 /// `CHUNKER_SPEC.normalization` ever moves, this crate stops building
 /// rather than silently sweeping a different chunker than core runs.
 pub const SHIPPED_NORMALIZATION: NormalizationLevel = NormalizationLevel::L1;
@@ -272,7 +272,7 @@ impl GrainTuple {
     /// # Errors
     /// [`TupleError`] for any tuple `fastcdc` 4.0.1 would only
     /// `debug_assert!` on (it misbehaves data-dependently in release
-    /// builds), plus granary's own manifest ceiling and
+    /// builds), plus `GranaryFS`'s own manifest ceiling and
     /// power-of-two rule.
     pub const fn new(
         min: usize,
@@ -313,7 +313,7 @@ impl GrainTuple {
 
     /// The grid's tuple policy, applied to one average: `min = avg/2`,
     /// `max = 8*avg` clamped to [`GRAIN_MAX_CEILING`]. The ratios are
-    /// granary's own shipped ratios — `min = avg/2`, `max = 8*avg`, which
+    /// `GranaryFS`'s own shipped ratios — `min = avg/2`, `max = 8*avg`, which
     /// give 128 KiB / 256 KiB / 2 MiB at the shipped average — held
     /// constant across the grid so the sweep varies ONE thing.
     ///
@@ -333,7 +333,7 @@ impl GrainTuple {
         Self::new(min, avg, max, SHIPPED_NORMALIZATION, clamped)
     }
 
-    /// The tuple granary ships today (`CHUNKER_SPEC`, a pinned format contract) — the
+    /// The tuple `GranaryFS` ships today (`CHUNKER_SPEC`, a pinned format contract) — the
     /// reference point every ratio is reported against.
     #[must_use]
     pub const fn shipped() -> Self {

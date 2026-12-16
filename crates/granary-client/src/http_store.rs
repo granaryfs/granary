@@ -30,9 +30,9 @@
 //! The seams return it, the shared conformance bodies assert its variants,
 //! and a parallel enum would split the surface at the one boundary that
 //! must not lose information. TLS and transport failures are
-//! `Backend`; answers granary declines — over a cap, an extent the request
-//! could not have produced — are `RefusedResponse`, because a transport
-//! failure invites a retry while a response that violates its own extent
+//! `Backend`; responses the client refuses, such as a body over its cap or
+//! an extent the request could not have produced, are `RefusedResponse`.
+//! A transport failure invites a retry while a response that violates its own extent
 //! will violate it again. Construction is the exception, and gets
 //! [`HttpStoreError`]: nothing has been asked of a store yet.
 
@@ -172,12 +172,8 @@ fn render_chain_into(text: &mut String, error: &(dyn std::error::Error + 'static
 /// How long the TCP connect to `{base}` may take before this store gives
 /// up on the peer.
 ///
-/// **The bound the through-the-server route did not have.** `--direct-s3`
-/// — the route this one REPLACED as the default — inherits
-/// `object_store`'s clocks, five seconds of connect among them; making
-/// the granary route the default therefore removed a bound that existed
-/// rather than adding an unbounded path nobody had before. This restores
-/// the connect half of it.
+/// The `GranaryFS` server route sets its own connect timeout.
+/// `--direct-s3` uses `object_store`'s five-second connect timeout.
 ///
 /// **What it covers and what it does not.** `HttpConnector`'s clock is
 /// the TCP connect and nothing else: the peer that swallows the SYN, the
@@ -187,8 +183,7 @@ fn render_chain_into(text: &mut String, error: &(dyn std::error::Error + 'static
 /// is [`SEAM_DEADLINE_BASE`]'s, the per-call deadline that covers
 /// everything from here to the end of the call.
 ///
-/// **Ten seconds, twice the five the replaced route inherited.** A
-/// connect to a reachable peer completes in one round trip; the budget
+/// A connect to a reachable peer completes in one round trip. The budget
 /// only has to cover a path bad enough to need SYN retransmits, and it is
 /// spent once per publish here rather than once per request. What it must
 /// never be is anything near the per-call deadline — see the `const _`
@@ -756,7 +751,7 @@ impl HttpStore {
         // `nodelay: false` (hyper-util 0.1.20,
         // `client/legacy/connect/http.rs:235`), so wrapping a connector
         // this code owns — to set the connect timeout above — silently opts every
-        // granary connection INTO Nagle's algorithm. `reqwest`, which
+        // GranaryFS connection INTO Nagle's algorithm. `reqwest`, which
         // builds the same connector, sets `nodelay: true` in its own
         // builder default (`reqwest 0.13.4 async_impl/client.rs:368`);
         // the default is lost precisely because `build()` is not used.
@@ -1008,7 +1003,7 @@ impl HttpStore {
     ///
     /// HTTP/1.1 graceful close has a separate residual: a request written
     /// while the server's FIN is in flight is not proven unsent and remains a
-    /// failure on `Never`. Granary's client offers h2 first; third-party h1
+    /// failure on `Never`. `GranaryFS`'s client offers h2 first; third-party h1
     /// clients receive only the guarantee that the current response may
     /// finish before the connection closes.
     ///
@@ -1382,8 +1377,8 @@ fn error_token(resp: &Response<Incoming>) -> Option<&str> {
 ///
 /// The three endpoints where a `404` means `Ok(None)`/`Ok(Missing)`
 /// require it, accepting NO other token: `unknown-target` is what a real
-/// granary server answers when the base URL's path is wrong, and an absent
-/// field is what everything that is not a granary server answers. Both map
+/// `GranaryFS` server answers when the base URL's path is wrong, and an absent
+/// field is what everything that is not a `GranaryFS` server answers. Both map
 /// to a backend error.
 fn is_not_found(resp: &Response<Incoming>) -> bool {
     error_token(resp) == Some(TOKEN_NOT_FOUND)
@@ -1400,7 +1395,7 @@ fn is_not_found(resp: &Response<Incoming>) -> bool {
 /// content.
 fn unmapped(endpoint: &'static str, status: StatusCode) -> RootStoreError {
     if status == StatusCode::PRECONDITION_FAILED {
-        // §5.10: no granary server generates a 412; the row exists so the
+        // §5.10: no GranaryFS server generates a 412; the row exists so the
         // map is total for one an intermediary supplies.
         return RootStoreError::Precondition;
     }
@@ -1855,7 +1850,7 @@ impl RootStore for HttpStore {
                     .await?,
                 )),
                 // The `404` is the cheap negative a forward probe asks
-                // for — but ONLY when a granary application layer
+                // for — but ONLY when a GranaryFS application layer
                 // generated it.
                 StatusCode::NOT_FOUND if is_not_found(&resp) => Ok(None),
                 other => Err(unmapped("GET root", other)),
@@ -1918,7 +1913,7 @@ impl RootStore for HttpStore {
                         .map(str::to_owned);
                     // The bound is 20 bytes, and the first byte past it
                     // already settles the answer: an over-long body is
-                    // what a bucket write outside granary produces, and
+                    // what a bucket write outside GranaryFS produces, and
                     // an implementation that turned it into a hard error
                     // would wedge every reader on that volume through the
                     // one input §5.8 calls the most hostile.

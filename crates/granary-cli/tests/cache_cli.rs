@@ -21,7 +21,7 @@
 //!
 //! The cache I/O refusal happens before transport setup. The origin and
 //! keyless fixtures use unused loopback ports so they can run without a
-//! granary server.
+//! `GranaryFS` server.
 
 #![cfg(unix)]
 #![expect(

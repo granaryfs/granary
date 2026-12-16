@@ -868,7 +868,7 @@ async fn an_unreadably_large_object_at_our_seq_is_still_a_lost_race() {
     assert_eq!(prepared.seq(), 2);
 
     // Planted through the RAW handle: `put_root` would refuse nothing
-    // here, but no granary write path produces an object this size, which
+    // here, but no GranaryFS write path produces an object this size, which
     // is precisely what makes it recognisably foreign.
     let oversized = usize::try_from(ROOT_MAX_BYTES + 1).unwrap_or_else(|e| panic!("{e}"));
     w.mem
@@ -1724,7 +1724,7 @@ async fn a_reserved_volume_cannot_be_created_through_the_cli_wrapper() {
 
 /// The registry reserves who may CREATE a reserved name, NOT who may
 /// publish to one that exists — a reserved volume must stay mintable by
-/// granary and extendable afterwards.
+/// `GranaryFS` and extendable afterwards.
 ///
 /// The head bytes seeded here are deliberately junk: the assertion is
 /// that the publish gets PAST the reserved-name gate and then fails on
@@ -1773,7 +1773,7 @@ async fn an_existing_reserved_volume_is_not_refused_by_the_registry() {
 /// dies on junk head bytes, which cannot distinguish "extendable" from
 /// "gets one step further before failing".
 ///
-/// Seq 1 is minted the way granary itself would mint it — a REAL root,
+/// Seq 1 is minted the way `GranaryFS` itself would mint it — a REAL root,
 /// re-signed for the reserved name (the bytes carry the volume, so a
 /// verbatim copy would be a cross-volume replay), with the metadata
 /// objects that root names copied into the reserved volume's own

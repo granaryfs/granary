@@ -240,14 +240,14 @@ fn the_generated_set_holds_no_status_this_server_never_sends() {
         assert_ne!(
             status.as_u16(),
             412,
-            "§5.10: a granary server never generates 412 — §5a.6 refuses \
+            "§5.10: a GranaryFS server never generates 412 — §5a.6 refuses \
              conditional request header fields instead of evaluating them, \
              so no precondition is left to fail"
         );
         assert_ne!(
             status.as_u16(),
             425,
-            "§5.10: a granary server never generates 425; it exists in a \
+            "§5.10: a GranaryFS server never generates 425; it exists in a \
              client's map only for one an intermediary supplies"
         );
     }

@@ -98,7 +98,7 @@ a determinism fixture exists for exactly that class).
 ### The Linux loop
 
 `scripts/linux-container.sh` is the scripted form of the loop above: it builds
-granary's Linux-only code (`crates/granary-fuse`, and the
+GranaryFS's Linux-only code (`crates/granary-fuse`, and the
 `cfg(target_os = "linux")` parts of `crates/granary-client` and
 `crates/granary-cli`) in a rootless
 podman container on the machine described above, and runs it either in a
@@ -191,7 +191,7 @@ Run `scripts/linux-container.sh --help` for the full usage.
 - `demo` — runs the mount, read and teardown smoke test and its self-check
   in containers.
 - `unit` — tests the packaged systemd unit on the VM with a container-hosted
-  server. It refuses an existing Granary mount, mount unit or runtime unit template.
+  server. It refuses an existing GranaryFS mount, mount unit or runtime unit template.
 - `publish-restart` — runs the [publication restart checks](#publication-process-restart-checks)
   on the supported Linux filesystem.
 - `clean` — removes the harness's named build artefacts (requires a regular,

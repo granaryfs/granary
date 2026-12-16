@@ -4,7 +4,7 @@
 #
 # The CI FUSE lane's mount-table helper: list, check, or reap the mounts a job
 # owns, keyed on WHERE they are (a directory prefix the job owns) and on WHAT
-# they are (source `gran`, fstype `fuse` or `fuse.*` — a granary mount on
+# they are (source `gran`, fstype `fuse` or `fuse.*` — a GranaryFS mount on
 # either mount route), never on a name alone.
 #
 #   ci-mounts.sh list  (--under DIR | --gran)...   NUL-separated targets,
@@ -31,7 +31,7 @@
 # and a job cancelled mid-suite leaves them behind. Everything that job
 # creates lives under one per-run directory, so "every mount below that
 # directory" is the reap domain, and the source-name selector is the belt
-# over it for a granary mount that ended up anywhere else.
+# over it for a GranaryFS mount that ended up anywhere else.
 #
 # Why findmnt's RAW format and `printf %b`: raw output escapes every byte a
 # path can carry that would break field splitting (space, tab, newline,
@@ -194,7 +194,7 @@ selected_rows() {
       # predicate is exactly gran and subtree renders are not supported.
       # A false match can detach an unrelated filesystem, which is far worse
       # than the case being covered. Nothing in the suite currently binds the
-      # granary mount, only scratch directories. A bind of a granary subtree
+      # GranaryFS mount, only scratch directories. A bind of a GranaryFS subtree
       # UNDER the lane own directory is still caught by the --under domain;
       # one placed elsewhere is a recorded residual, not something this
       # predicate should guess at.
@@ -481,13 +481,9 @@ cmd_self_test() {
     || fail "empty table: rc=$rc out=$out"
 
   # --- POSITIVE controls driven by a findmnt stub -------------------------------
-  # The `--gran` arm had only a negative control (an impostor that must NOT
-  # match), so a selector wired to always-false passed the whole self-test while
-  # a leaked granary mount outside the prefix survived every reap. A stub that
-  # emits one synthetic row is enough to prove the arm SELECTS, with no FUSE
-  # daemon anywhere near it. The same stub proves the malformed-row refusal,
-  # which likewise had no control: breaking it left the suite green while a row
-  # the selector cannot read was silently skipped.
+  # A synthetic mount row exercises the `--gran` selector independently of
+  # the directory prefix and without a FUSE daemon. The same stub exercises
+  # refusal of a malformed row.
   granbin="$SELFTEST_EXEC/granbin"
   mkdir -p "$granbin"
   for tool in bash env awk sort cut sed id umount uname printf cat basename dirname; do

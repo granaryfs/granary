@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [Unit]
-Description=Granary artifact authorization gateway
+Description=GranaryFS artifact authorization gateway
 
 [Service]
 Type=notify

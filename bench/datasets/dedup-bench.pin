@@ -98,7 +98,7 @@ selftest_mean_hi 1452871
 # get a second, `_128k`-suffixed copy.
 #
 # config_sha256_128k is the digest of
-# bench/datasets/dedup-bench-128k.config: granary's current shipped
+# bench/datasets/dedup-bench-128k.config: GranaryFS's current shipped
 # tuple (min 131072 / avg 262144 / max 2097152 / normalization 1),
 # asserted by name at every `128k`-mode use, the
 # same way config_sha256 is for `legacy`.

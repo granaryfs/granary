@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unit tests for `crate::pin` — the pinned SPKI verifier, granary's
+//! Unit tests for `crate::pin` — the pinned SPKI verifier, `GranaryFS`'s
 //! server-authentication anchor: digest membership in a
 //! configured pin set, with no Web PKI chain, no name match, and no
 //! clock read.

@@ -676,12 +676,11 @@ fn every_segment_is_matched_against_its_total_grammar() {
     );
 }
 
-/// §4.4: **the reserved registry is an ADMISSION rule, and every
-/// endpoint serves a reserved volume normally.** "granary itself must
-/// stay able to mint `gran-*` names. A server that applied the
-/// registry at key construction … would refuse granary's own future
-/// volumes and would change a frozen accept set." The registry binds
-/// volume CREATION only, which v1 leaves to the client (§4.4).
+/// §4.4: Server admission accepts reserved names such as `gran-reserved`
+/// on every volume endpoint. At the client, the v1 publisher refuses first
+/// publication under a reserved name and can extend an existing reserved
+/// volume. Applying the registry at key construction would refuse those
+/// volumes and change the frozen accept set.
 ///
 /// Pinned rather than left structural: `is_reserved_volume_name` is a
 /// public function in `granary-core`, one import and one `&&` away

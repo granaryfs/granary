@@ -134,7 +134,7 @@ impl std::fmt::Display for DecodeError {
             Self::TrailingBytes { remaining } => {
                 write!(f, "{remaining} trailing bytes after object body")
             }
-            Self::BadMagic => write!(f, "bad magic (not a granary object)"),
+            Self::BadMagic => write!(f, "bad magic (not a GranaryFS object)"),
             Self::UnknownObjectType { tag } => write!(f, "unknown object type 0x{tag:02x}"),
             Self::UnknownVersion { version } => write!(f, "unknown format version {version}"),
             Self::CapExceeded { what, got, cap } => {

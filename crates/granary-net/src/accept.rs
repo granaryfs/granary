@@ -156,7 +156,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 /// then announces is answered `RST_STREAM(REFUSED_STREAM)` on arrival.
 /// hyper's own optimistic cap is `DEFAULT_INITIAL_MAX_SEND_STREAMS = 100`
 /// (`hyper-1.11.0/src/proto/h2/client.rs:54-62`), and its comment gives that
-/// exact reason; neither `hyper-util` nor granary's own `HttpStore`
+/// exact reason; neither `hyper-util` nor `GranaryFS`'s own `HttpStore`
 /// overrides it.
 ///
 /// **What lowering it costs is MEASURED, not reasoned.** With the
@@ -176,7 +176,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 /// to `usize::MAX` (`h2-0.4.18/src/client.rs:667`), `OkHttp` to
 /// `Int.MAX_VALUE`, Python's `h2` to `2**32 + 1`. 100 refuses those exactly
 /// as 16 would. What it buys is the hyper / Go net-http2 / grpc-go /
-/// Chromium class — the class granary's own client is in.
+/// Chromium class — the class `GranaryFS`'s own client is in.
 ///
 /// **THE RECHECK TRIGGER IS A HYPER BUMP.** This value is a floor only while
 /// hyper's optimistic default is what [`H2_ADVERTISED_STREAM_FLOOR`] claims,
@@ -217,7 +217,7 @@ pub const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
 /// again — and lowering THIS one is a diff that reads as what it is: a claim
 /// about hyper, not a tuning change.
 ///
-/// **The derivation, and none of it is a granary number.** RFC 9113 §6.5.2's
+/// **The derivation, and none of it is a `GranaryFS` number.** RFC 9113 §6.5.2's
 /// recommended minimum, which is also hyper's
 /// `DEFAULT_INITIAL_MAX_SEND_STREAMS`
 /// (`hyper-1.11.0/src/proto/h2/client.rs:54-62`) and Go's `net/http2`
@@ -246,7 +246,7 @@ const H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
 /// The bound on locally-generated HTTP/2 stream resets.
 const H2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
 
-/// The HTTP/2 header list limit. granary's protocol carries tiny headers.
+/// The HTTP/2 header list limit. `GranaryFS`'s protocol carries tiny headers.
 const H2_MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 
 /// The per-stream write buffer hyper may hold ahead of the peer's flow-control
@@ -648,7 +648,7 @@ async fn connection<IO, S, B>(
 
     // The negotiated protocol is readable in exactly one place, and this is
     // it. The refusal is not "nothing was negotiated": a peer that negotiates
-    // a token the server also offers but granary does not admit is refused
+    // a token the server also offers but GranaryFS does not admit is refused
     // too. What is admitted is also what BINDS — the token decides which
     // protocol the connection is served with, so a peer cannot negotiate one
     // and then be handed the other by sending its bytes.

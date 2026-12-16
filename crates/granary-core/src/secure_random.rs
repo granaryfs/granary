@@ -25,7 +25,7 @@
 //!   of a host. A running process or virtual machine that is cloned live
 //!   (a memory snapshot restored into several running copies) can repeat
 //!   its next outputs where the platform cannot detect the clone, so a
-//!   granary process is never cloned live. Cloning a cold image is fine:
+//!   `GranaryFS` process is never cloned live. Cloning a cold image is fine:
 //!   each boot seeds afresh from the operating system.
 //!
 //! **Where each implementation lives.** This crate holds the trait only.

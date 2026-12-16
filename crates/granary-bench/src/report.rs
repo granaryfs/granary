@@ -339,7 +339,7 @@ pub fn arm_json(m: &ArmMetrics) -> Json {
                     .collect(),
             ),
         ),
-        // The granary side of the designated dedup-bench comparison.
+        // The GranaryFS side of the designated dedup-bench comparison.
         // Without it the designated comparison — over the files a
         // cutter can actually cut — is not computable from committed
         // artefacts at all.

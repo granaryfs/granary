@@ -180,7 +180,7 @@ impl MaxPolicy {
 /// floor) — whole-tree agreement measures the
 /// corpus's file-size distribution, not the chunkers. The dedup-bench side
 /// of the split is committed as `cdc_relevant` in the cross-check record;
-/// this is the granary side of the same population.
+/// this is the `GranaryFS` side of the same population.
 ///
 /// The threshold is the SHIPPED [`MIN_GRAIN`], not the arm's own `min`:
 /// a per-arm threshold would make each arm's population a different set
@@ -213,7 +213,7 @@ pub struct CdcRelevant {
     pub raw_chunks: u64,
     /// Distinct grains among those spans.
     pub unique_chunks: u64,
-    /// `bytes / raw_chunks` — the raw-to-raw statistic, and the granary side
+    /// `bytes / raw_chunks` — the raw-to-raw statistic, and the `GranaryFS` side
     /// of the cross-check's raw-to-raw axis. Comparable with a cross-check
     /// result only at a MATCHED floor; the type doc names both floors, and
     /// what the matched-floor re-run found.

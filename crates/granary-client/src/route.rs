@@ -5,7 +5,7 @@
 //!
 //! **THROUGH THE SERVER IS THE DEFAULT.** A publish supplies
 //! TLS pins — `--pin`, or `GRANARY_TLS_PINS` — and writes through a
-//! granary server, which is what makes "the client holds no bucket
+//! `GranaryFS` server, which is what makes "the client holds no bucket
 //! credentials on the normal path" a property of the shipped binary.
 //!
 //! **There is no silent fallback.** A publish with neither pins nor the
@@ -53,7 +53,7 @@ const SCHEME_HTTPS: &str = "https://";
 /// The store a publish writes through.
 #[derive(Debug)]
 pub enum PublishRoute {
-    /// Through a granary server.
+    /// Through a `GranaryFS` server.
     Server(Box<HttpStore>),
     /// Straight at the bucket, every `RootStore`/`BinStore` call bounded
     /// by `DirectStoreDeadline`'s own flat per-call deadline —
@@ -89,7 +89,7 @@ impl std::fmt::Display for RouteError {
         match self {
             Self::NoTransport => write!(
                 f,
-                "no transport chosen: publish through a granary server with \
+                "no transport chosen: publish through a GranaryFS server with \
                  --pin sha256/... (or {ENV_TLS_PINS}), or opt out to the \
                  bucket with --direct-s3 --bucket <name>"
             ),
@@ -119,7 +119,7 @@ impl std::error::Error for RouteError {}
 
 /// Open the store `gran publish` writes through.
 ///
-/// `pins` present and NON-EMPTY routes through a granary server;
+/// `pins` present and NON-EMPTY routes through a `GranaryFS` server;
 /// `direct_s3` without pins routes at the bucket; neither, both, and a
 /// pin set that is present but empty are all usage errors.
 ///

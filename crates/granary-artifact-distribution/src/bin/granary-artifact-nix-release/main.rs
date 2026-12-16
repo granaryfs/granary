@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Publish a realized Nix closure as a signed Granary release.
+//! Publish a realized Nix closure as a signed `GranaryFS` release.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

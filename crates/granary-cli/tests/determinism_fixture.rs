@@ -46,7 +46,7 @@ use granary_core::hash::GrainId;
 /// regenerated (even byte-identically in intent), this must still
 /// match, or the change was NOT byte-identical and needs review.
 ///
-/// Magic-independent: the tar holds source files, not granary objects,
+/// Magic-independent: the tar holds source files, not `GranaryFS` objects,
 /// so the `GRANARY\0` magic rename does not affect this value.
 const FIXTURE_TAR_ID: &str =
     "blake3:1d475457f2b6dafc3e3baeb92f2514fb21967dbbbc41bf5d517ecf13731f42eb";

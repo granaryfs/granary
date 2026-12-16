@@ -20,7 +20,7 @@
 //! ```
 //!
 //! Extent convention (frozen): an index entry's
-//! `offset` points at the first byte of the granary FRAME HEADER and
+//! `offset` points at the first byte of the `GranaryFS` FRAME HEADER and
 //! `comp_len` covers header + zstd payload — a range GET of one entry
 //! yields a complete decodable frame. Offsets are ABSOLUTE within the
 //! bin and strictly contiguous: `entries[0].offset` is the first byte
@@ -163,7 +163,7 @@ const _: () = {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
     /// Declared UNCOMPRESSED length. The decompress allocation bound
-    /// and the only length granary trusts — the inner zstd content
+    /// and the only length `GranaryFS` trusts — the inner zstd content
     /// size is never read; the manifest's `GrainRef`
     /// carries the same value in a different hash domain, and a
     /// mismatch ANYWHERE rejects the grain (no source ever wins).

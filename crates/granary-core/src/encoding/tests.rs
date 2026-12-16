@@ -154,10 +154,9 @@ fn envelope_roundtrip_and_rejects() {
         Err(DecodeError::Truncated)
     );
     // 8 wrong magic bytes + type/version bytes — BadMagic.
-    assert_eq!(
-        open_envelope(b"XXXXXXXX\x01\x01").map(|_| ()),
-        Err(DecodeError::BadMagic)
-    );
+    let error = open_envelope(b"XXXXXXXX\x01\x01").expect_err("invalid magic must be rejected");
+    assert_eq!(error, DecodeError::BadMagic);
+    assert_eq!(error.to_string(), "bad magic (not a GranaryFS object)");
     assert_eq!(
         open_envelope(b"GRANARY\0\x00\x01").map(|_| ()),
         Err(DecodeError::UnknownObjectType { tag: 0x00 })

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Prepare a RHEL 9-class benchmark guest for scripts/m10-propagate.sh.
-# Build Granary on the guest with the pinned Rust toolchain. The standard
+# Build GranaryFS on the guest with the pinned Rust toolchain. The standard
 # Linux container builds against glibc 2.41, and the guest uses glibc 2.34.
 # The guest build links against the glibc version available at runtime.
 #

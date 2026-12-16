@@ -19,7 +19,7 @@
 //! credential field reads are `euid` and `egid`; the pin parser selects
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! `cmd_mount_gran` stays in the crate root because it calls `usage`.
-// @file-disposition-lines: 4526
+// @file-disposition-lines: 4524
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -628,7 +628,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
     let wire = wire_snapshot_args(wire_snapshot, wire_run_id, wire_role)?;
     if pins.is_empty() {
         return Err(format!(
-            "--pin sha256/... is required: gran mount reads through a granary server over \
+            "--pin sha256/... is required: gran mount reads through a GranaryFS server over \
              pinned TLS, and there is no unpinned route. {ENV_TLS_PINS} is NOT read on this \
              path — an exported value does not supply this, deliberately (see `parse_cat`, \
              the same reasoning)"
@@ -1585,7 +1585,7 @@ fn control_mount_key(
                 mount.owner
             ),
             _ => format!(
-                "expected exactly one granary FUSE row, found {}",
+                "expected exactly one GranaryFS FUSE row, found {}",
                 observed.len()
             ),
         },
@@ -3563,11 +3563,10 @@ fn detach_target_for(mountpoint: &Path) -> DetachTarget {
 
 /// Whether `gran umount` may proceed to `detach_unmount` at all, from
 /// the PRE-check's own verdict, before any detach is attempted.
-/// Calling `detach_unmount` FIRST and asking whether a `gran` source was
-/// there only AFTERWARD would let a privileged `gran umount /mnt/other`
-/// lazily detach an unrelated ext4/NFS/FUSE filesystem and then report
-/// success
-/// (no granary source remains at that path afterwards either way).
+/// A successful detach and a target whose mounts never matched can
+/// both leave no FUSE row with source `gran`. Before any detach, the
+/// pre-check requires at least one row at the target and requires
+/// every row there to match.
 ///
 /// A pre-check that could not verify anything is a REFUSAL, not a
 /// silent skip — the same "could not verify" shape `still_mounted_via_
@@ -3580,22 +3579,21 @@ fn detach_target_for(mountpoint: &Path) -> DetachTarget {
 /// target authorize detaching an unrelated upper filesystem.
 /// [`TargetRows::Mixed`] gets its OWN refusal, distinct from
 /// [`TargetRows::Absent`]'s: it names that the target carries a mount
-/// that is not granary's, that `umount2` detaches the TOPMOST one
+/// that is not `GranaryFS`'s, that `umount2` detaches the TOPMOST one
 /// regardless, and that this command will not detach a mount it cannot
-/// attest is granary's own.
+/// attest is `GranaryFS`'s own.
 ///
 /// **This is a POLICY, not an exact attestation.** Refusing `Mixed`
-/// also refuses a legitimate stack with a granary mount ON TOP of
-/// something else at one pathname. granary's own `gran mount`
+/// also refuses a legitimate stack with a `GranaryFS` mount ON TOP of
+/// something else at one pathname. `GranaryFS`'s own `gran mount`
 /// pre-flight never creates that (it refuses an already-mounted or
 /// non-empty target), but `mount --beneath` or a unit file outside this
 /// binary's control can. This is fail-closed on purpose, because
 /// nothing in the row list says which mount is topmost.
 ///
-/// **`SOURCE=gran` is a LABEL, not provenance.** Any FUSE filesystem may
-/// set `fsname=gran` (`mount -t tmpfs gran /mnt/other` does exactly
-/// this) — so this whole check is a sanity check against detaching the
-/// wrong thing, never an authorization proof.
+/// Any FUSE filesystem can report `SOURCE=gran` by setting
+/// `fsname=gran`. This check establishes the filesystem family and
+/// source label. Ownership requires independent evidence.
 ///
 /// Pure — a plain `std::io::Result<TargetRows>` in, a plain `Result` out
 /// — so it is tested directly with synthetic `Ok`/`Err` inputs on every
@@ -3613,18 +3611,18 @@ fn umount_preflight_verdict(pre_check: std::io::Result<TargetRows>) -> Result<()
     match pre_check {
         Ok(TargetRows::AllGran) => Ok(()),
         Ok(TargetRows::Absent) => Err(
-            "refusing: not a granary mount (no `gran` source found there) — detach_unmount is \
+            "refusing: not a GranaryFS mount (no `gran` source found there) — detach_unmount is \
              never called on a target this process never established was its own"
                 .to_owned(),
         ),
         Ok(TargetRows::Mixed { .. }) => Err(
-            "refusing: the target carries a mount that is not granary's, and umount2 detaches \
+            "refusing: the target carries a mount that is not GranaryFS's, and umount2 detaches \
              only the TOPMOST mount at a path — this command will not detach a mount it cannot \
-             attest is granary's own"
+             attest is GranaryFS's own"
                 .to_owned(),
         ),
         Err(e) => Err(format!(
-            "could not verify it is a granary mount before detaching ({e}) — refusing rather \
+            "could not verify it is a GranaryFS mount before detaching ({e}) — refusing rather \
              than guessing"
         )),
     }
@@ -3643,19 +3641,19 @@ fn umount_preflight_verdict(pre_check: std::io::Result<TargetRows>) -> Result<()
 /// so a mutation inside it could not be killed by that suite.
 ///
 /// **"Still mounted" here means [`TargetRows::AllGran`] or
-/// [`TargetRows::Mixed`] with `any_gran: true`** — a granary row is
+/// [`TargetRows::Mixed`] with `any_gran: true`** — a `GranaryFS` row is
 /// still there, alone or mixed in with something else. `Absent` and
-/// `Mixed { any_gran: false }` mean no granary row remains, i.e. the
+/// `Mixed { any_gran: false }` mean no `GranaryFS` row remains, i.e. the
 /// detach worked.
 ///
 /// **The ASYMMETRY with [`umount_preflight_verdict`] is deliberate — the
 /// two ask DIFFERENT questions of the same [`TargetRows`] data** (see
 /// that type's own doc). The pre-flight authorizes ONLY `AllGran`,
 /// because `umount2` detaches the TOPMOST mount at a path and an
-/// over-mounted target must never let a lower granary row authorize
+/// over-mounted target must never let a lower `GranaryFS` row authorize
 /// detaching an unrelated upper filesystem. The post-check instead
 /// treats `Mixed { any_gran: true }` as still-mounted: after the detach,
-/// ANY remaining granary row at the target means granary's mount is
+/// ANY remaining `GranaryFS` row at the target means `GranaryFS`'s mount is
 /// still there, regardless of what else shares the path.
 ///
 /// **Pure, so it is tested directly with synthetic [`TargetRows`]
@@ -3748,7 +3746,7 @@ fn umount_control_target(
         return Ok(None);
     }
     let [mount] = mounts else {
-        return Err("refusing: owner wait requires exactly one granary mount row".into());
+        return Err("refusing: owner wait requires exactly one GranaryFS mount row".into());
     };
     if mount.owner != admitted {
         return Err("refusing: mount belongs to another uid".into());
@@ -3762,7 +3760,7 @@ fn detach_umount_linux(mountpoint: &Path, real: &Path) -> MountOutcome {
     // never after. `still_mounted_via_findmnt` is the SAME helper the
     // post-check uses further down, with the OPPOSITE expectation (here
     // it must answer `AllGran`: this really is, unambiguously, a
-    // granary mount).
+    // GranaryFS mount).
     if let Err(e) = umount_preflight_verdict(still_mounted_via_findmnt(real)) {
         crate::terminal::write_line(format_args!("gran umount: {e}"));
         return MountOutcome::RuntimeFailure;

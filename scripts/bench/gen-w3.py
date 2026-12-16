@@ -39,11 +39,8 @@ import tempfile
 
 FILES = 24
 
-# granary's minimum grain, from crates/granary-core/src/thresh.rs:23. It is
-# the one constant this generator cannot import — this file is Python and the
-# source of truth is Rust — so the duplication is tripwired instead:
-# crates/granary-bench/tests/gen_w3_constants.rs reads THIS literal and fails
-# if it ever disagrees with granary_core::thresh::MIN_GRAIN.
+# The Python generator needs its own literal for granary_core::thresh::MIN_GRAIN.
+# The gen_w3_min_grain_matches_granary_core test checks that the two agree.
 MIN_GRAIN = 128 * 1024
 
 # The coarsest `min` on the pre-registered sweep grid: SWEEP_AVGS tops out at
@@ -51,7 +48,8 @@ MIN_GRAIN = 128 * 1024
 # src/tuple.rs). A file below THIS is single-grain at the top of the grid even
 # though it clears MIN_GRAIN, which is exactly what the shipped late-*.log did
 # — 1.85x MIN_GRAIN but 0.93x this, below the floor at the very grid point the
-# sweep reports. Tripwired by the same test as MIN_GRAIN.
+# sweep reports. The gen_w3_sweep_coarsest_min_matches_the_grid test checks
+# this literal against the sweep grid.
 SWEEP_COARSEST_MIN = 1024 * 1024
 
 # Sizes matter: at 54 bytes/line, 4000 lines is 216,000 B, which is

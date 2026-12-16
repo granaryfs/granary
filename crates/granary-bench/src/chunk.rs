@@ -5,14 +5,14 @@
 //! size-matched fixed-block control, and whole-file dedup.
 //!
 //! Chunking is always PER FILE — never across file boundaries — which
-//! is what granary does and what the pilot measured.
+//! is what `GranaryFS` does and what the pilot measured.
 //!
 //! The CDC arm calls the same `fastcdc` 4.0.1 entry point
 //! `granary_core::thresh` calls, with the tuple as a parameter instead
 //! of a constant. `tests/parity.rs` is the tripwire: at the shipped
 //! tuple this arm must yield byte-identical cut points to
 //! `granary_core::thresh::grains`, or the sweep is measuring a
-//! different chunker than granary ships.
+//! different chunker than `GranaryFS` ships.
 
 use core::fmt;
 

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The pinned SPKI verifier — granary's server-authentication anchor.
+//! The pinned SPKI verifier authenticates `GranaryFS` servers.
 //!
 //! A client trusts a server because the SHA-256 digest of its
 //! certificate's DER `SubjectPublicKeyInfo` is a member of a configured pin
@@ -210,9 +210,9 @@ fn as_rustls<'link>(link: &'link (dyn std::error::Error + 'static)) -> Option<&'
 /// mapping (`AccessDenied`) and one test — so the variant exists for a
 /// custom [`ServerCertVerifier`] to return and for nothing else.
 /// [`PinnedServerVerifier::verify_server_cert`] above returns it on a pin
-/// miss and on no other path, and a granary client installs that verifier
+/// miss and on no other path, and a `GranaryFS` client installs that verifier
 /// and no other ([`crate::tls::client_tls_config`] takes exactly one).
-/// So on a granary client connection the variant means a pin miss, full
+/// So on a `GranaryFS` client connection the variant means a pin miss, full
 /// stop.
 ///
 /// **What it must NOT be used to claim.** A connect failure is

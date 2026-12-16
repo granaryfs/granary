@@ -317,6 +317,7 @@ fn objects_without_marker_are_refused_not_adopted() {
         matches!(err, StoreError::Incompatible { .. }),
         "got {err:?}"
     );
+    assert!(err.to_string().contains("not a GranaryFS store"), "{err}");
     assert!(
         dir.0.join("objects/ab/cafe").exists(),
         "refusal must not delete the pre-existing objects"

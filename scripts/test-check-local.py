@@ -491,7 +491,7 @@ class DriverTests(ProbeCase):
                                      FAIL_STEP='fmt', FAIL_CODE=str(code))
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertIn('cargo fmt --check failed:', result.stderr)
-                self.assertNotIn('not a Granary workspace', result.stderr)
+                self.assertNotIn('not a GranaryFS workspace', result.stderr)
                 self.assert_calls([FMT], ROOT)
 
     def test_missing_nextest(self):
@@ -523,7 +523,7 @@ class DriverTests(ProbeCase):
     def test_non_utf8_lookup_retains_root_and_member_diagnostics(self):
         for control, diagnostic in (
                 ('LOCATE_MODE', 'cargo locate-project returned a non-UTF-8 path'),
-                ('MEMBER_LOCATE_MODE', 'not a Granary workspace')):
+                ('MEMBER_LOCATE_MODE', 'not a GranaryFS workspace')):
             with self.subTest(control=control):
                 result = self.invoke([self.driver, 'check'], ROOT, **{control: 'non-utf8'})
                 self.assertEqual(result.returncode, 1, result.stderr)
@@ -546,7 +546,7 @@ class DriverTests(ProbeCase):
     def test_empty_pkgid_output_stops_before_checks(self):
         result = self.invoke([self.driver, 'check'], ROOT, PKGID_MODE='empty')
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('not a Granary workspace', result.stderr)
+        self.assertIn('not a GranaryFS workspace', result.stderr)
         self.assert_calls([], ROOT)
 
     def test_failed_pkgid_preserves_cargo_diagnostic(self):
@@ -633,7 +633,7 @@ class DriverTests(ProbeCase):
         (other / 'src' / 'main.rs').write_text('fn main() {}\n', encoding='utf-8')
         result = self.invoke([self.driver, 'check-full'], other)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('not a Granary workspace', result.stderr)
+        self.assertIn('not a GranaryFS workspace', result.stderr)
         self.assert_calls([], ROOT)
 
     def test_cargo_selected_root_requires_each_granary_marker(self):
@@ -680,7 +680,7 @@ class DriverTests(ProbeCase):
                     self.assertEqual(probe.returncode, 0, probe.stderr)
                 result = self.invoke([self.driver, 'check-full'], other)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn('not a Granary workspace', result.stderr)
+                self.assertIn('not a GranaryFS workspace', result.stderr)
                 self.assert_calls([], ROOT)
 
     def test_unrelated_workspace_with_all_markers_is_refused(self):
@@ -695,7 +695,7 @@ class DriverTests(ProbeCase):
                             encoding='utf-8')
         result = self.invoke([self.driver, 'check-full'], other)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('not a Granary workspace', result.stderr)
+        self.assertIn('not a GranaryFS workspace', result.stderr)
         self.assert_calls([], ROOT)
 
     def test_named_marker_packages_in_separate_workspaces_are_refused(self):
@@ -727,7 +727,7 @@ class DriverTests(ProbeCase):
             self.assertEqual(pkgid.returncode, 0, pkgid.stderr)
         result = self.invoke([self.driver, 'check'], other)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('not a Granary workspace', result.stderr)
+        self.assertIn('not a GranaryFS workspace', result.stderr)
         self.assert_calls([], ROOT)
 
     def test_swapped_package_names_at_member_paths_are_refused(self):
@@ -791,7 +791,7 @@ class DriverTests(ProbeCase):
                     self.assertEqual(selected.stdout == by_name.stdout, marker != wrong_path)
                 result = self.invoke([self.driver, 'check'], other)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn('not a Granary workspace', result.stderr)
+                self.assertIn('not a GranaryFS workspace', result.stderr)
                 self.assert_calls([], ROOT)
 
     @unittest.skipUnless(os.name == 'posix', 'Unix child termination')

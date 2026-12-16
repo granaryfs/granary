@@ -4,7 +4,7 @@
 use std::io;
 use std::path::Path;
 
-/// Identity of a Granary FUSE mount in Linux mountinfo.
+/// Identity of a `GranaryFS` FUSE mount in Linux mountinfo.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Mount {
     /// Kernel mount ID.
@@ -59,7 +59,7 @@ pub fn check_report(
     Ok(true)
 }
 
-/// Find one Granary FUSE mount at the exact path in a Linux mountinfo table.
+/// Find one `GranaryFS` FUSE mount at the exact path in a Linux mountinfo table.
 ///
 /// # Errors
 /// The path is mounted by another filesystem, has stacked mounts, or has a
@@ -95,7 +95,7 @@ pub fn mount_at(table: &[u8], path: &Path) -> io::Result<Option<Mount>> {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "expected one Granary FUSE mount at the managed path",
+                "expected one GranaryFS FUSE mount at the managed path",
             ));
         }
         let Some((id, device)) = id
@@ -116,7 +116,7 @@ pub fn mount_at(table: &[u8], path: &Path) -> io::Result<Option<Mount>> {
     Ok(mounted)
 }
 
-/// Inspect this process's Linux mountinfo for a Granary FUSE mount.
+/// Inspect this process's Linux mountinfo for a `GranaryFS` FUSE mount.
 ///
 /// # Errors
 /// The mount table cannot be read or the mount at the path is invalid.
@@ -125,7 +125,7 @@ pub fn mounted(path: &Path) -> io::Result<Option<Mount>> {
     mount_at(&std::fs::read("/proc/self/mountinfo")?, path)
 }
 
-/// Lazily detach a Granary FUSE mount if it matches the caller's ownership check.
+/// Lazily detach a `GranaryFS` FUSE mount if it matches the caller's ownership check.
 ///
 /// # Errors
 /// Mount inspection failed, the mount was replaced, or the detach failed.

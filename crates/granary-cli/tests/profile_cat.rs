@@ -547,7 +547,7 @@ fn profile_cat_reads_signed_sample() {
     assert_refusal(
         &output,
         2,
-        "gran cat: --pin sha256/... is required: cat reads through a granary server over pinned TLS, and there is no unpinned route. GRANARY_TLS_PINS is NOT read on this path — an exported value does not supply this, deliberately (see `parse_cat`); select a saved profile as <volume>@<profile> or supply --endpoint and --pin; run 'gran cat --help' for usage.",
+        "gran cat: --pin sha256/... is required: cat reads through a GranaryFS server over pinned TLS, and there is no unpinned route. GRANARY_TLS_PINS is NOT read on this path — an exported value does not supply this, deliberately (see `parse_cat`); select a saved profile as <volume>@<profile> or supply --endpoint and --pin; run 'gran cat --help' for usage.",
     );
     assert_eq!(fixture.traffic(), before);
 }

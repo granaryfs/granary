@@ -192,7 +192,7 @@ fn main() {
         exit(1);
     });
     if !is_granary_workspace(root, manifest, &cargo_executable) {
-        eprintln!("not a Granary workspace: {}", root.display());
+        eprintln!("not a GranaryFS workspace: {}", root.display());
         exit(1);
     }
 

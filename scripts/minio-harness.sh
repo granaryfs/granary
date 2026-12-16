@@ -41,7 +41,7 @@
 # `ensure` below) — it takes the same hash check and no other path.
 #
 # EVIDENCE IS PER CHANNEL, not per release. The conditional-write surface
-# granary needs (If-None-Match:*, If-Match, 304 revalidation,
+# GranaryFS needs (If-None-Match:*, If-Match, 304 revalidation,
 # single-drive) was executed against exactly this release with server-side
 # audit confirmation for darwin-arm64 and linux-amd64. That run is evidence
 # for THOSE TWO BINARIES and not for a third. The linux-arm64 evidence is:

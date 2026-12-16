@@ -14,7 +14,7 @@
 //! `rustls-pki-types`). The key block is then held, here, to one PKCS#8
 //! structure (RFC 5958's `OneAsymmetricKey`) at its top level: version,
 //! algorithm, key, an optional public key, no attributes, nothing else and
-//! nothing after. Granary checks this because the provider's own reader
+//! nothing after. `GranaryFS` checks this because the provider's own reader
 //! does not promise it in every build.
 //!
 //! **What is inside those fields is the provider's to judge, and it does

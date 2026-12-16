@@ -100,6 +100,18 @@ fn connection() -> Connection {
     Connection::new("https://localhost:8443".into(), vec!["sha256/pin".into()]).unwrap()
 }
 
+#[test]
+fn connection_refusals_name_granaryfs() {
+    assert_eq!(
+        Connection::new(String::new(), vec!["sha256/pin".into()]).unwrap_err(),
+        "a GranaryFS endpoint is required"
+    );
+    assert_eq!(
+        Connection::new("https://localhost:8443".into(), vec![]).unwrap_err(),
+        "at least one nonblank GranaryFS TLS pin is required"
+    );
+}
+
 pub(super) fn config(base: &Path) -> PublishConfig {
     let key_seed = base.join("seed");
     fs::File::create_new(&key_seed).unwrap();

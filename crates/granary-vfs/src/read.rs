@@ -29,7 +29,7 @@ pub struct GrainSlice {
 /// That makes "how many grains can one read span" a resource question,
 /// and this is the answer: a hostile manifest of one-byte grains would
 /// otherwise turn a single 1 MiB read into a million fetches. No
-/// manifest granary's own chunker produces comes near it.
+/// manifest `GranaryFS`'s own chunker produces comes near it.
 pub const READ_MAX_GRAINS: usize = 4096;
 
 /// The most bytes one `read` may be asked for.

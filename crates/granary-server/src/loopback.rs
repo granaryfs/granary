@@ -133,8 +133,8 @@ const IMPATIENT: Duration = Duration::from_millis(250);
 /// They reach it by different routes, and one of them is deliberately
 /// not the accept loop. This file, `conformance_http` and the principal
 /// rows drive the shipped accept loop. `stream_floor` drives `h2::server` DIRECTLY,
-/// because its subject is `H2_MAX_CONCURRENT_STREAMS` at values granary
-/// does not ship and that constant is not configurable — a harness that
+/// because it tests values other than the shipped `H2_MAX_CONCURRENT_STREAMS`.
+/// That constant is fixed — a harness that
 /// could set it through `AcceptConfig` would be exercising a knob that
 /// does not exist (`stream_floor.rs:168-174`).
 ///
@@ -2767,7 +2767,7 @@ async fn an_under_delivered_body_is_a_transport_failure_and_not_a_refusal() {
     // sends `400` + `bad-request` and the peer reads it out of its
     // receive buffer before the connection ends. The reason is
     // structural rather than incidental: this `Service`'s error type is
-    // `Infallible` — "there is no error a granary server reports by
+    // `Infallible` — "there is no error a GranaryFS server reports by
     // failing to answer" — so the adapter has no way to decline to
     // answer, and hyper writes whatever it is handed.
     //

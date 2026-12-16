@@ -179,7 +179,7 @@ impl TimeProvider for ClockTime {
     }
 }
 
-/// Build the server-side TLS configuration granary serves with.
+/// Build the server-side TLS configuration `GranaryFS` serves with.
 ///
 /// Two properties are not defaults and must be read as deliberate:
 ///
@@ -334,7 +334,7 @@ pub(crate) fn resumption_is_off(config: &rustls::ServerConfig) -> Result<(), Res
     Ok(())
 }
 
-/// Build the client-side TLS configuration granary connects with:
+/// Build the client-side TLS configuration `GranaryFS` connects with:
 /// the configured pin verifier installed, TLS 1.3 only.
 ///
 /// The mirror of [`server_tls_config`] in purpose — one constructor, every

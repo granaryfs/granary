@@ -72,7 +72,7 @@ PINNED_OVERRIDES=""
 # config paths rather than accepting either one as text: `legacy` (the
 # default, unchanged behaviour — every existing invocation of this script
 # keeps working verbatim) reads the original frozen config, `128k` reads the
-# newer config at granary's current shipped tuple. Consumed here,
+# newer config at GranaryFS's current shipped tuple. Consumed here,
 # before any function below is defined, so it can only ever be a plain
 # `case`/`shift` — no `refuse` call is reachable yet, and none is needed:
 # an unrecognised token here is simply left in place and falls through to
@@ -710,7 +710,7 @@ walk_facts() {
 #
 # The farm is symlinks to the selected files: dedup.exe follows file
 # symlinks, so it chunks exactly the same bytes, and the selection is
-# granary's own file set (regular files only, symlinks excluded), so this
+# GranaryFS's own file set (regular files only, symlinks excluded), so this
 # comparison is symlink-clean on both sides by construction.
 cdc_split() {
   local dir farm counted out
@@ -850,7 +850,7 @@ provenance() {
   rec_put granary.git_sha "$(git rev-parse HEAD)"
   rec_put granary.worktree_dirty "$([ -n "$(git status --porcelain)" ] && echo yes || echo no)"
   # The floor the EXTERNAL tool cuts at comes from the pinned config.
-  # It holds the external tool's floor, and granary never runs inside this
+  # It holds the external tool's floor, and GranaryFS never runs inside this
   # script, so the key is `comparison.floor_bytes`, outside the granary
   # namespace. Comparability requires the matching granary-bench record's
   # `cdc_relevant.min_grain_bytes` to EQUAL this

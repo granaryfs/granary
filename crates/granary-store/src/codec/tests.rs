@@ -302,7 +302,7 @@ fn single_frame_alternatives_are_accepted_and_bounded() {
     assert_eq!(alt.len(), canonical.len() + 4);
     // And the canonical encoder never emits it — the writer's image
     // stays single: this crate's compressor leaves the flag off
-    // (module doc), so the frames granary WRITES are the pinned
+    // (module doc), so the frames GranaryFS writes are the pinned
     // ones the golden vectors carry.
     assert_eq!(
         c.compress_grain(&data).unwrap_or_else(|e| panic!("{e}")),

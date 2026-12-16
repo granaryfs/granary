@@ -5,14 +5,14 @@
 
 A receipt records an operator's verification of a staged release. Its
 publication coordinates and evidence refer to work performed by the adapter
-and Granary before registration. The gateway relies on the local operator
+and GranaryFS before registration. The gateway relies on the local operator
 catalog as a trust input.
 
 | Fields | Value |
 | --- | --- |
 | `version`, `required` | Envelope version `1` and required rule names |
 | `id`, `scope`, `adapter`, `adapter_version` | Immutable receipt ID, authorization scope and adapter identity |
-| `origin`, `volume`, `sequence`, `publisher`, `root` | Pinned Granary publication, with a positive integer sequence and the signed root digest |
+| `origin`, `volume`, `sequence`, `publisher`, `root` | Pinned GranaryFS publication, with a positive integer sequence and the signed root digest |
 | `evidence` | Digest binding the verification evidence to the staged artifact set |
 | `expires_at` | Exclusive expiration in whole Unix seconds |
 | `audience` | Required audience ID when `required` contains the `audience` rule |

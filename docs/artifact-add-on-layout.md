@@ -169,7 +169,7 @@ release and is refused a selector write. Use the operator executable
 under its separate identity to confirm a matching revision can be
 updated and a stale revision is refused.
 
-Test an old and new add-on build against the supported Granary pairs.
+Test an old and new add-on build against the supported GranaryFS pairs.
 Reproduce stock Nix and APT behavior on a representative deployment. Verify
 bounded streaming, valid and unsatisfiable ranges, compatible HEAD
 responses, scope isolation, credential revocation before response
@@ -179,5 +179,5 @@ with work in flight in another adapter.
 
 Document service readiness and shutdown, issuer and consumer trust
 settings, release retention, and upgrade and rollback. Confirm which
-requests reach the gateway, Granary and the object store. Stabilize
+requests reach the gateway, GranaryFS and the object store. Stabilize
 only interfaces needed by independently deployed adapters.

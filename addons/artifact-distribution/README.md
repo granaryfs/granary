@@ -4,14 +4,14 @@
 # Artifact distribution add-on
 
 The local pilot combines an immutable release catalog, a Rust authorization
-gateway and Caddy file delivery over pinned, verified Granary views. An adapter
+gateway and Caddy file delivery over pinned, verified GranaryFS views. An adapter
 stages and verifies its native output, publishes with `gran` and supplies a
 [receipt](contract/receipt-v1.md). The release endpoint preserves the staged file
 bytes. Each adapter retains responsibility for its package or artifact signatures.
 
 ## Core-only installations
 
-Install the regular Granary package for filesystem workloads. It includes
+Install the regular GranaryFS package for filesystem workloads. It includes
 the generic `gran addon` help entry. `gran addon --help` identifies artifact
 distribution as an optional install. The gateway and admin binaries ship in
 the separate add-on bundle.
@@ -155,7 +155,7 @@ destination paths must be under directories controlled by the supervisor.
 python3 scripts/artifact-deployment-lab.py     --bundle /binaries/addon-0.3.0.tar.gz     --gran /binaries/gran --granary-server /binaries/granary-server     --minio /binaries/minio --caddy /binaries/caddy     --results /output/deployment
 ```
 
-The lab covers a wrong signed root, unbound routes, the Granary mount
+The lab covers a wrong signed root, unbound routes, the GranaryFS mount
 ownership lock, reuse of a source path after a crash, the privacy of the
 serving underlay, remount verification and gateway restart. It starts the
 0.3 gateway and Caddy in the test namespace. The [systemd lab](systemd.md#run-the-installation-lab) exercises the installed service on its target manager.

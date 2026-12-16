@@ -1020,9 +1020,9 @@ fn write_findings(out: &mut impl Write, err: &mut impl Write, findings: &[Findin
 /// The marker [`VerifyRoot::kind`] found at a verification root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootKind {
-    /// A granary store: STORE mode.
+    /// A `GranaryFS` store: STORE mode.
     Store,
-    /// A granary cache: CACHE mode.
+    /// A `GranaryFS` cache: CACHE mode.
     Cache,
 }
 
@@ -1276,7 +1276,7 @@ fn unreadable_marker(root: &Path, kind: &str) -> String {
 
 fn neither_marker(root: &Path) -> String {
     format!(
-        "{} is neither a granary store nor a granary cache (no recognizable marker)",
+        "{} is neither a GranaryFS store nor a GranaryFS cache (no recognizable marker)",
         root.display()
     )
 }

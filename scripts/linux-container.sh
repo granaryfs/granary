@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# The Linux repro harness. granary's FUSE client crate
+# The Linux repro harness. GranaryFS's FUSE client crate
 # (crates/granary-fuse) and the cfg(target_os = "linux") parts of
 # crates/granary-client can only be BUILT and RUN on Linux, and this Mac
 # cannot do either directly. The loop this script closes:

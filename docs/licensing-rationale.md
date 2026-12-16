@@ -1,11 +1,11 @@
-# Why Granary is licensed the way it is
+# Why GranaryFS is licensed the way it is
 
 The operational summary is in
 [LICENSING.md](../LICENSING.md); this is the reasoning, so that it survives.
 
 ## The constraint
 
-The goal was never maximum adoption at any cost. It was: **Granary should be open
+The goal was never maximum adoption at any cost. It was: **GranaryFS should be open
 source, and nobody should be able to take it, close it, and sell it.**
 
 That constraint rules out MIT and Apache-2.0 for the whole project immediately.
@@ -15,12 +15,12 @@ copyright notice. That is the entire obligation.
 
 ## Why not GPLv2
 
-No network clause. Someone can run a modified Granary as a managed service and
+No network clause. Someone can run a modified GranaryFS as a managed service and
 share nothing. That is the specific free-ride worth blocking.
 
 OpenAFS is relicensing *to* GPLv2, but their driver is Linux kernel symbol
 visibility — the kernel increasingly restricts symbols to GPLv2 code, making it
-"increasingly impractical for OpenAFS to support modern Linux versions." Granary
+"increasingly impractical for OpenAFS to support modern Linux versions." GranaryFS
 is a FUSE project and never needs those symbols. Different problem, different
 answer.
 

@@ -19,7 +19,7 @@ default = ["codec", "crypto", "backend"]
 codec = ["dep:zstd"]        # grain frames: zstd bulk, level 3
 crypto = ["dep:aws-lc-rs"]  # root signatures: Ed25519
 backend = ["dep:object_store", "dep:reqwest"]  # bins + RootStore CAS on object stores (async; the RUNTIME belongs to callers), and the no-redirect HTTP client (http_client) every S3 store is built with
-# Build-works lane only: granary makes NO FIPS claim about signatures in
+# Build-works lane only: GranaryFS makes no FIPS claim about signatures in
 # Phase 1 (the 1.18.0 fips module is submitted, not certified).
 fips = ["crypto", "aws-lc-rs/fips"]
 

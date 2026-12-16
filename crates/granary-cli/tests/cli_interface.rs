@@ -159,6 +159,8 @@ fn help_reports_another_stdout_write_failure() {
 #[test]
 fn help_and_version_succeed_on_stdout() {
     let help = stdout(run(&["--help"]));
+    assert!(help.contains("GranaryFS distributes versioned filesystem trees."));
+    assert!(help.contains("Run a separately installed GranaryFS add-on"));
     assert!(help.contains("thresh") && help.contains("gran help <command>"));
     for args in [["-h"], ["help"]] {
         assert_eq!(stdout(run(&args)), help);
@@ -202,6 +204,8 @@ fn help_and_version_succeed_on_stdout() {
     );
     assert!(!overlay.contains("--store-dir"), "{overlay}");
     assert_eq!(stdout(run(&["help", "overlay"])), overlay);
+    let umount = stdout(run(&["umount", "--help"]));
+    assert!(umount.contains("Detach a GranaryFS mount"), "{umount}");
 }
 
 #[test]
@@ -470,7 +474,7 @@ fn bare_gran_prints_a_short_orientation() {
         assert!(output.stdout.is_empty(), "{args:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            "Granary distributes versioned filesystem trees.\n\
+            "GranaryFS distributes versioned filesystem trees.\n\
              Usage: gran [options] <command>\n\
              Run 'gran --help' for commands and options.\n",
             "{args:?}"
@@ -553,7 +557,7 @@ fn cat_takes_attached_option_values() {
         (
             &["cat", "--endpoint=https://example.invalid", "v", "p"],
             concat!(
-                "gran cat: --pin sha256/... is required: cat reads through a granary server ",
+                "gran cat: --pin sha256/... is required: cat reads through a GranaryFS server ",
                 "over pinned TLS, and there is no unpinned route. GRANARY_TLS_PINS is NOT ",
                 "read on this path — an exported value does not supply this, deliberately ",
                 "(see `parse_cat`); select a saved profile as <volume>@<profile> or supply ",
