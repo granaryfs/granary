@@ -42,6 +42,9 @@ pub mod shield;
 #[doc(hidden)]
 #[cfg(feature = "codec")]
 pub mod fuzz_probe;
+#[doc(hidden)]
+#[cfg(any(feature = "codec", feature = "crypto"))]
+pub mod testkit;
 // Gated with `codec` and not separately: verification IS decompression
 // plus a hash, so a build without the codec has nothing to verify with.
 #[cfg(feature = "codec")]

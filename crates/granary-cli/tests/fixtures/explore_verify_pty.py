@@ -4,13 +4,11 @@
 """`gran explore --verify <root>` on a real terminal: one case per argv[2]."""
 
 import errno
-import fcntl
 import os
 from pathlib import Path
 import pty
 import select
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
@@ -26,10 +24,6 @@ BASE_ENV = {
 
 # The environment of a `gran` run on the terminal.
 CHILD_ENV = {**BASE_ENV, "TERM": "xterm", "LANG": "C.UTF-8", "NO_COLOR": "1"}
-
-
-def resize(fd, cols, rows):
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
 def spawn(args, cwd=None, stderr=None, term="xterm"):

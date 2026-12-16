@@ -22,7 +22,7 @@ fn details_scroll_tracks_source_text_across_rewrap() {
     let wide_view = details.viewport(wide, 2);
     let narrow_rows = wrap_help(&body, narrow_view.width);
     let wide_rows = wrap_help(&body, wide_view.width);
-    assert_eq!(details.first(&narrow_rows, 30), 12);
-    assert_eq!(details.first(&wide_rows, 11), 4);
-    assert_eq!(details.first(&narrow_rows, 30), 12);
+    assert_eq!(anchored_row(&narrow_rows, details.anchor, 30), 12);
+    assert_eq!(anchored_row(&wide_rows, details.anchor, 11), 4);
+    assert_eq!(anchored_row(&narrow_rows, details.anchor, 30), 12);
 }

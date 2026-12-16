@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Frame, Key, Size, line_at, wrap_help};
+use super::{Frame, Key, Size, anchored_row, line_at, scroll_step, wrap_help};
 
 #[derive(Default)]
 enum Preference {
@@ -22,17 +22,6 @@ pub(super) enum Panel {
 pub(super) struct Details {
     preference: Preference,
     anchor: usize,
-}
-
-/// A resize can clamp the visible first row. Keep the saved position
-/// until a key actually moves that row.
-pub(super) fn scroll_step(key: &Key, first: usize, last: usize) -> Option<usize> {
-    let next = match key {
-        Key::Up => first.saturating_sub(1),
-        Key::Down => (first + 1).min(last),
-        _ => return None,
-    };
-    (next != first).then_some(next)
 }
 
 impl Details {
@@ -117,18 +106,12 @@ impl Details {
     pub(super) fn scroll(&mut self, key: &Key, viewport: Viewport, body: &str) {
         let rows = wrap_help(body, viewport.width);
         let last = rows.len().saturating_sub(viewport.height);
-        let first = self.first(&rows, last);
+        let first = anchored_row(&rows, self.anchor, last);
         if let Some(next) = scroll_step(key, first, last)
             && let Some((offset, _)) = rows.get(next)
         {
             self.anchor = *offset;
         }
-    }
-
-    fn first(&self, rows: &[(usize, String)], last: usize) -> usize {
-        rows.partition_point(|(offset, _)| *offset <= self.anchor)
-            .saturating_sub(1)
-            .min(last)
     }
 
     /// Draw the heading and the visible rows of `body`.
@@ -151,7 +134,7 @@ impl Details {
         let last = rows.len().saturating_sub(height);
         for (index, (_, text)) in rows
             .iter()
-            .skip(self.first(&rows, last))
+            .skip(anchored_row(&rows, self.anchor, last))
             .take(height)
             .enumerate()
         {

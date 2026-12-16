@@ -22,7 +22,7 @@ use granary_core::binmap::{decode_bin_table, decode_binmap_index};
 use granary_core::enrollment::{ClientSpkiDigest, TenantName};
 use granary_core::hash::GrainId;
 use granary_core::identity::WriterIdentity;
-use granary_core::root::{self, RootDoc, RootSig, VolumeName};
+use granary_core::root::{self, RootDoc, VolumeName};
 use granary_core::runmarker::{RunMarker, decode_marker, encode_marker};
 use granary_core::sheaf::Timestamp;
 use granary_net::alpn::ALPN_HTTP11;
@@ -30,6 +30,7 @@ use granary_net::secure_random::OsSecureRandom;
 use granary_server::{VerbOptions, mint};
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::SigningKey;
+use granary_store::testkit::sign_root;
 use object_store::memory::InMemory;
 use rcgen::PublicKeyData as _;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -435,16 +436,6 @@ pub(super) fn root_bytes(
         sigs: vec![],
     };
     sign_root(doc, key)
-}
-
-pub(super) fn sign_root(mut doc: RootDoc, key: &SigningKey) -> Vec<u8> {
-    doc.sigs.clear();
-    let prefix = root::signing_prefix_of(&doc).unwrap();
-    doc.sigs.push(RootSig {
-        key_id: key.key_id(),
-        sig: key.sign(&prefix),
-    });
-    root::encode_root(&doc).unwrap()
 }
 
 pub(super) struct Process {

@@ -7,10 +7,10 @@ use granary_client::{VerifyChild, VerifyChildMetadata};
 
 use super::{Listing, Picker, Row};
 use crate::command::explore::details::{self, Details, Panel, Viewport};
-use crate::command::explore::verify::{self, CheckAction, CheckPanel, escape_bytes};
+use crate::command::explore::verify::{self, CheckAction, CheckPanel};
 use crate::command::explore::{
-    Appearance, Frame, Size, brand_height, draw_brand, line, styled_line_at, visible_first,
-    wrap_help,
+    Appearance, Frame, Size, brand_height, draw_brand, escape_bytes, line, styled_line_at,
+    visible_first, wrap_help,
 };
 
 const MAX_COLUMNS: usize = 120;

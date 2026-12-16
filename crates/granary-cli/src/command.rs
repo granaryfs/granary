@@ -720,8 +720,16 @@ const EXPLORE_HELP: &str = "gran explore [--verify <store-or-cache-root>]\n\
      \x20        or cache is used. Press O to select and confirm a published\n\
      \x20        sequence and browse its folders. Up/Down select an entry and\n\
      \x20        Left/Right change pages. Enter opens a folder. Escape returns\n\
-     \x20        to the parent folder, or to Status at the root. Add --root-key\n\
-     \x20        ed25519:<64 lowercase hex digits> to check its root signature.\n\
+     \x20        to the parent folder, or to Status at the root.\n\
+     \x20        On a file, P shows the download plan for a preview of up to\n\
+     \x20        64 KiB. With up to 4 MiB of planned compressed bytes, the\n\
+     \x20        preview starts automatically. For a larger plan, press\n\
+     \x20        Enter to download. Up/Down scroll and Left/Right page.\n\
+     \x20        Esc cancels a running preview or closes an idle preview.\n\
+     \x20        Once the Esc Status footer has settled, press Escape to\n\
+     \x20        return to Status while cancellation is pending.\n\
+     \x20        Add --root-key ed25519:<64 lowercase hex digits> to check its\n\
+     \x20        root signature.\n\
      \x20        Without the key the revision opens in integrity-only mode.\n\
      \x20        --root-key trusts one public key. The last occurrence wins.";
 

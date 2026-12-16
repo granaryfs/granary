@@ -3,6 +3,7 @@
 
 """Exercise the shared terminal reader with a finite stream of updates."""
 
+import errno
 import os
 import time
 from contextlib import contextmanager
@@ -29,9 +30,17 @@ def expect_refusal(screen, status, *needles):
 
 
 ready = b"\x1b[2;1HReady\x1b[K\x1b[3;1HRoot: Findings: 1\x1b[K"
-with screen_with(ready) as screen:
+
+
+def check_expired_read():
     # A readable descriptor must not extend an expired deadline.
-    assert not screen.read_some(time.monotonic() - 1)
+    with screen_with(ready) as screen:
+        assert screen.read_some(time.monotonic() - 1) is None
+
+
+check_expired_read()
+
+with screen_with(ready) as screen:
     expect_refusal(screen, b"Findings")
     screen.expect(status=b"Ready")
     expect_refusal(screen, b"Ready")
@@ -49,10 +58,34 @@ def check_read_deadline():
 
     with screen_with(ready) as screen, patch.object(time, "monotonic", lambda: now):
         with patch.object(os, "read", late_read):
-            expect_refusal(screen, b"Ready")
+            assert screen.read_some(8.0) is None
 
 
 check_read_deadline()
+
+
+def check_eof_at_deadline(eio):
+    with screen_with(ready) as screen:
+        assert screen.read_some(time.monotonic() + 8) is True
+        read = os.read
+        now = 0.0
+
+        def late_eof(fd, size):
+            nonlocal now
+            now = 8.0
+            if eio:
+                raise OSError(errno.EIO, "closed PTY")
+            return read(fd, size)
+
+        with (
+            patch.object(time, "monotonic", lambda: now),
+            patch.object(os, "read", late_eof),
+        ):
+            assert screen.read_some(8.0) is False, ("late EOF", eio)
+
+
+check_eof_at_deadline(False)
+check_eof_at_deadline(True)
 
 
 def check_count(root, actual):

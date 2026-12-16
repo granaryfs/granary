@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 80
+// @file-disposition-lines: 98
 
 #![cfg(test)]
 
@@ -45,6 +45,24 @@ fn catalog_includes_mount_and_umount_help() {
             .unwrap()
             .contains("gran umount <mountpoint>")
     );
+}
+
+#[test]
+fn explore_help_describes_the_file_preview_controls() {
+    let help = super::help_for(&[OsString::from("explore")]).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for instruction in [
+        "P shows the download plan for a preview of up to 64 KiB.",
+        "With up to 4 MiB of planned compressed bytes, the preview starts automatically.",
+        "For a larger plan, press Enter to download.",
+        "Up/Down scroll",
+        "Left/Right page",
+        "Esc cancels",
+        "Once the Esc Status footer has settled, press Escape to",
+        "return to Status while cancellation is pending",
+    ] {
+        assert!(help.contains(instruction), "missing {instruction:?}");
+    }
 }
 
 /// A help flag consumed as an option value or protected by `--` is an operand.

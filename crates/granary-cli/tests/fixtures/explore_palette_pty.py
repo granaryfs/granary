@@ -8,13 +8,11 @@ Each case raises on a failed check and exits 0 when every check holds.
 """
 
 import errno
-import fcntl
 import os
 from pathlib import Path
 import pty
 import select
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
@@ -31,10 +29,6 @@ BASE_ENV = {
 
 
 LEAVE = b"\x1b[?2004l\x1b[?25h\x1b[?1049l"
-
-
-def resize(fd, cols, rows):
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
 class Terminal(Screen):

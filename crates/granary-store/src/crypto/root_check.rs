@@ -195,5 +195,7 @@ pub fn check_signatures(doc: &RootDoc, bytes: &[u8], keys: &TrustedKeys) -> Resu
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use tests::draft;
 #[cfg(all(test, feature = "codec"))]
-pub(crate) use tests::{draft, signed_root};
+pub(crate) use tests::signed_root;
