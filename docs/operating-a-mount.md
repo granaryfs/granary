@@ -209,7 +209,7 @@ No memory-erasure guarantee is made for signing material.
 | `StaleHead`, `CachedRootEquivocation`, `DegradedCacheRefused` | Follow the existing freshness, equivocation or cache remedy below. |
 | `IntentNotImplemented`, `IntentSelectionChanged`, `IntentRetryDeadline`, `IntentFenced (ESTALE)` | Repair authority support, inspect retained selection/retry evidence or stop the displaced instance; do not automatically take over after fencing. If explicit recovery of a fenced store then reports `IntentSelectedWriterMissing` and the authority holds no row for its writer, follow the [fenced-store exit](operating-disk-loss-recovery.md#fenced-store-with-no-live-row). |
 | `WritableRecoveryRequired` | Preserve the store. For admitted journal work, follow the [disk-loss recovery guide](operating-disk-loss-recovery.md); inspect damaged or missing evidence before retrying. |
-| `JournalFinished` | Journal recovery completed and the writer row was released. Start the writable mount with this store. |
+| `JournalFinished` | Journal recovery completed and the writer row was released. Start the writable mount with this store after `gran recover` exits 0. For pending refusal reports, see [finishing a journal with explicit recovery](#finishing-a-journal-with-explicit-recovery). |
 | `RecoveryLandedUnowned` | The commit landed but ownership was lost before refresh. Stop all displaced/displacing processes; preserve this store and the current selected prepared root. Inspect the selection before renewing `--acknowledge-takeover <writer>`. A fresh grant preserves the selected root; it does not prove its content published. Recovery registers the genuine landing and completes only with verified root-ID ancestry, an equal manifest on the verified chain, or immutable local journal evidence that this store registered the exact selection before the retained whole-tree capture's through-prefix. If otherwise valid evidence cannot prove the selection, it returns `RecoveryJournalBlocked` (`selected-root-not-proved-published`), keeps that exact prepared root live, and neither installs the landing nor releases the row. Corrupt ancestry instead reports `RecoveryRemoteIntegrity`, with a rule such as `root ancestry mismatch` or `prepared root ancestry`. A failed remote bin-range call during proof reports its remote error; successful range reads that remain short after one whole re-read or return more bytes than mapped report `RecoveryRemoteIntegrity`. This preservation lasts until an owner's later register legitimately supersedes the selection or an operator acts. Preserve the authority intent state; recover the selection separately with corrected recovery, or resolve reported conflicts before retrying this store. Missing/released selection, unavailable proof or damaged evidence remains refused. Renewed consent never waives the publication proof. Older `gran recover` binaries still use writer-level subsumption and do not enforce this preservation. A displaced instance can still land a publication. |
 | `RecoveryJournalBlocked` | Preserve this store. Journal recovery is incomplete; inspect the reported reason before retrying. Dirty-journal recovery also refuses with `selected-root-not-proved-published` before registering over or releasing an unproved foreign selection. |
 | `IntentFreshInstanceRequired` | Preserve this store; do not delete its overlay area. An earlier run prepared this writer's release and it is unconfirmed, so recovery cannot own the writer again. No in-place repair is available. |
@@ -264,20 +264,24 @@ reports each colliding path, and keeps the writer live. Resolve the files or
 change the head before retrying.
 
 `recover.fence_settled{how=landed|released|stripped}` reports a settlement/install action.
-It is not an overall success signal. Only `JournalFinished` (exit 0) and
-`recover.journal_finished{base_seq}` confirm a clean journal, settled publication,
-no retained obligations, a detached engine and a durably released writer row.
-An already released clean rerun reports nothing owed. Partial progress can still
-end with exit 1 and `recover.journal_blocked{reason}` alongside a specific refusal
-or `RecoveryJournalBlocked`.
+`JournalFinished` and `recover.journal_finished{base_seq}` record durable journal
+completion and writer release. `gran recover` can print `JournalFinished` and
+exit 1 if local refusal reporting remains pending. Preserve the store and follow
+the [disk-loss recovery guide's remedies](operating-disk-loss-recovery.md#exit-codes-and-completion)
+for the reported reason before retrying. `report evidence unavailable` can persist
+when retained evidence is missing or damaged. The retry can complete reporting
+with `NothingOwed` and no completion line if the journal and release are already
+settled. Partial progress can also end with exit 1 and
+`recover.journal_blocked{reason}` alongside a specific refusal or
+`RecoveryJournalBlocked`.
 
 The closed blocked reasons are `replay`, `publication`, `obligations`, `namespace`,
-`limit` and `release`. Restore authenticated reads or service before retrying
-transient failures; free space outside retained recovery files for capacity
-failures. Missing evidence, namespace mismatch or retained debt without a
-supported repair requires inspection or restoration of matching evidence. Release
-uncertainty requires service restoration and exact retained replay before the
-Release deadline; after expiry, the next `gran recover` refuses
+`limit`, `release` and `selected-root-not-proved-published`. Restore authenticated
+reads or service before retrying transient failures. Free space outside retained
+recovery files for capacity failures. Missing evidence, namespace mismatch or
+retained debt without a supported repair requires inspection or restoration of
+matching evidence. Release uncertainty requires service restoration and exact
+retained replay before the Release deadline. After expiry, `gran recover` refuses
 `IntentFreshInstanceRequired`. Preserve this store; a same-state retry or writable
 mount is not a repair for these conditions.
 The archived-store refusals below retain their separate remedies.
@@ -1069,11 +1073,14 @@ signal after the first stop request, before it finished. Nothing was lost: the o
 the staging files and the writer intent are kept in the store the status line
 names. Preserve that store; do not remove it or switch to another. The next mount
 with this store can finish interrupted non-fenced shutdown before serving; fenced
-or damaged state requires explicit recovery, as in the refusal table above. A
-successful settlement action alone does not complete that recovery; require its
-final exit and `JournalFinished` before starting the writable mount. To make the
-next stop finish, give it more time: a larger
-`--shutdown-bound`, and under systemd a `TimeoutStopSec=` above it.
+or damaged state requires explicit recovery, as in the refusal table above.
+When explicit recovery is required, wait for `gran recover` to exit 0 before
+remounting. The applicable outcome is `JournalFinished` after finishing the
+journal, `Released` after completing a writer release without finishing a
+journal (including a release initiated during recovery), or `NothingOwed` if
+no recovery work remains and any pending reports have been delivered. Give the
+next stop more time with a larger `--shutdown-bound` and, under systemd, a
+`TimeoutStopSec=` above it.
 
 **Exit code 5** means the mount was fenced: the authority refused its ownership
 or its commit. The overlay is kept in the store the status line names; preserve it. Recovery is

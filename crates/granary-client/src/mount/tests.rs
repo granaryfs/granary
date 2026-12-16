@@ -2075,15 +2075,9 @@ fn r3_attack_trust_server_raises_the_private_floor_and_reset_floor_recovers() {
         );
     }
 
-    // 2. The recovery's shape, and it goes through DISCOVERY, which
-    // is the only thing the floor binds. R3's narrative: the
-    // operator deletes the plant, `max_seq` falls back to the real
-    // head, and every later mount from that cache directory fails
-    // `StaleHead`. Deleting the plant is what makes discovery land
-    // on seq 1 — using an explicit `--seq 1` here would test the
-    // opposite of the contract (see the sibling test below).
-    // The plant is gone: a store serving the same volume with only
-    // the honest head, which is what `max_seq` falling back means.
+    // 2. With the planted root removed, `max_seq` discovers the honest
+    // sequence 1. Opening through discovery applies the saved floor and
+    // refuses with `StaleHead`.
     let honest = PublishedTree::publish("planted-head-trust-server");
     let mut sink2 = Vec::new();
     let err = MountSession::open(
@@ -2113,7 +2107,7 @@ fn r3_attack_trust_server_raises_the_private_floor_and_reset_floor_recovers() {
     assert_eq!(
         err.to_string(),
         format!(
-            "Discovery refused sequence 1 in --trust-server mode. It is below the mount’s \
+            "Mount refused sequence 1 in --trust-server mode. It is below the mount’s \
              saved minimum of {PLANTED_SEQ}. There is no shared minimum."
         )
     );
@@ -2255,7 +2249,7 @@ fn when_both_floors_block_the_refusal_names_both_and_carries_the_basis() {
         assert_eq!(
             err.to_string(),
             format!(
-                "Discovery refused sequence 1 in --trust-server mode. It is below both saved \
+                "Mount refused sequence 1 in --trust-server mode. It is below both saved \
                  minimums, {mount_floor} for this mount and {shared_floor} for the shared cache."
             )
         );
@@ -4219,6 +4213,10 @@ fn accept_published_refuses_a_seq_below_the_floor_before_touching_the_cache() {
     sink.clear();
 
     let result = session.accept_published(&lower, &mut sink);
+    let refusal = result.as_ref().expect_err("published root below the floor");
+    let diagnostic = refusal.to_string();
+    assert!(diagnostic.contains("refused sequence 2"), "{diagnostic}");
+    assert!(!diagnostic.contains("Discovery"), "{diagnostic}");
 
     let after = close_and_reopen(session, &cache_dir.0);
     assert_eq!(

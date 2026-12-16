@@ -150,7 +150,7 @@ pub enum FloorKind {
     Shared,
 }
 
-/// Why `MountSession::open` refused, or could not finish.
+/// Why a mount session could not open or complete an operation.
 #[derive(Debug)]
 pub enum MountError {
     /// Zero of `--root-key`/`--manifest-root`/`--trust-server` were
@@ -172,11 +172,11 @@ pub enum MountError {
     /// floor (`--root-key`/`--trust-server`): a mount
     /// that cannot persist its floor must not pretend to have one.
     DegradedCacheRefused,
-    /// The candidate seq (from `max_seq` discovery — never from an
-    /// explicit `--seq`, which is an operator COMMAND rather than a
-    /// claim the store made) sits below the applicable floor.
+    /// A discovered head is below an applicable freshness floor, or the
+    /// session rejected a locally published root below the mount-private floor.
+    /// An explicit `--seq` at open bypasses the check for that selection.
     StaleHead {
-        /// The seq discovery landed on.
+        /// The sequence considered for the mount's view.
         candidate: u64,
         /// The mount-private floor at `anchors/<volume>.mount`.
         mount_floor: u64,
@@ -291,7 +291,7 @@ impl std::fmt::Display for MountError {
                 kind,
                 mode,
             } => {
-                write!(f, "Discovery refused sequence {candidate} in {mode} mode. ")?;
+                write!(f, "Mount refused sequence {candidate} in {mode} mode. ")?;
                 match kind {
                     FloorKind::MountPrivate => {
                         write!(

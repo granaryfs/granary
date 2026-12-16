@@ -5026,7 +5026,7 @@ fn degraded_announcement_keeps_volume_sequence_and_age_on_local_when_logging_is_
 /// Keep the scratch directory alive until its walk cache is dropped.
 pub(super) struct WalkCache {
     pub(super) cache: Cache,
-    _scratch: crate::overlay_test_support::ScratchDir,
+    pub(super) scratch: crate::overlay_test_support::ScratchDir,
 }
 
 impl WalkCache {
@@ -5038,10 +5038,7 @@ impl WalkCache {
             &crate::overlay_test_support::origin(),
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        Self {
-            cache,
-            _scratch: scratch,
-        }
+        Self { cache, scratch }
     }
 }
 

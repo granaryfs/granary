@@ -22,8 +22,7 @@
 //! `MARKER_MAX_BYTES`, which the parent's own layout and bounds tables
 //! carry.
 //!
-//! It uses two siblings, in the order `paths` records: `paths`
-//! and `write`. Nothing here reaches `anchor` or `index-load`.
+//! It uses `paths` to classify entries and `write` to install marker files.
 //!
 //! Out-of-line, and a child one flat
 //! level under `cache/`, beside `paths`,

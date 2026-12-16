@@ -30,10 +30,24 @@ use std::sync::atomic::AtomicUsize;
 
 // ---------------------------------------------------------- fixtures
 
-struct ScratchDir(PathBuf);
+#[derive(Clone, Default)]
+pub(super) struct WarnCounter(pub(super) Arc<AtomicUsize>);
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(super) struct ScratchDir(pub(super) PathBuf);
 
 impl ScratchDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         #[expect(
             clippy::disallowed_methods,
@@ -353,6 +367,95 @@ impl FreeSpace for CountingFreeSpace {
     }
 }
 
+pub(super) fn read_index_fixture(root: &Path, file: &str) -> Vec<u8> {
+    let path = root.join("index").join(file);
+    fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+pub(super) fn corrupt_index_snapshot(root: &Path) {
+    let path = root.join("index").join("snapshot");
+    fs::write(&path, b"not a valid snapshot")
+        .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+}
+
+pub(super) fn tear_insert_record(root: &Path, record_number: usize) {
+    let mut bytes = read_index_fixture(root, "journal");
+    let insert_record_len = cacheindex::encode_record(&Record::Insert {
+        id: GrainId::of(b""),
+        size: 0,
+    })
+    .len();
+    let record_end = cacheindex::ENVELOPE_LEN + insert_record_len * record_number;
+    bytes[record_end - 1] ^= 0xff;
+    let path = root.join("index").join("journal");
+    fs::write(&path, bytes).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+}
+
+pub(super) fn symlink_index_directory(root: &Path, elsewhere: &Path) {
+    let index = root.join("index");
+    let target = elsewhere.join("index");
+    fs::rename(&index, &target).unwrap_or_else(|e| panic!("move {}: {e}", index.display()));
+    std::os::unix::fs::symlink(&target, &index)
+        .unwrap_or_else(|e| panic!("link {}: {e}", index.display()));
+}
+
+pub(super) fn remove_index_directory(index: &Path) {
+    fs::remove_dir_all(index).unwrap_or_else(|e| panic!("remove {}: {e}", index.display()));
+}
+
+fn remove_snapshot(root: &Path) -> PathBuf {
+    let snapshot = root.join("index").join("snapshot");
+    fs::remove_file(&snapshot).unwrap_or_else(|e| panic!("{e}"));
+    snapshot
+}
+
+pub(super) fn symlink_snapshot(root: &Path, target: &Path) -> PathBuf {
+    let snapshot = remove_snapshot(root);
+    plant_file_symlink(
+        &snapshot,
+        target,
+        b"forged content from outside the cache root",
+    );
+    snapshot
+}
+
+pub(super) fn replace_snapshot_with_fifo(root: &Path) -> PathBuf {
+    let snapshot = remove_snapshot(root);
+    crate::fsguard::testutil::mkfifo(&snapshot);
+    snapshot
+}
+
+fn create_object_fanout(root: &Path, id: &GrainId) -> PathBuf {
+    let path = object_path(root, id);
+    let fanout = path
+        .parent()
+        .unwrap_or_else(|| panic!("object path has a fanout"));
+    fs::create_dir_all(fanout).unwrap_or_else(|e| panic!("{e}"));
+    path
+}
+
+/// Plant object bytes without recording an insert in the journal.
+pub(crate) fn plant_unindexed_object(root: &Path, id: &GrainId, bytes: &[u8]) {
+    let path = create_object_fanout(root, id);
+    fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e}"));
+}
+
+pub(super) fn symlink_object_leaf(
+    root: &Path,
+    id: &GrainId,
+    target: &Path,
+    bytes: &[u8],
+) -> PathBuf {
+    let leaf = create_object_fanout(root, id);
+    plant_file_symlink(&leaf, target, bytes);
+    leaf
+}
+
+fn plant_file_symlink(link: &Path, target: &Path, bytes: &[u8]) {
+    fs::write(target, bytes).unwrap_or_else(|e| panic!("{e}"));
+    std::os::unix::fs::symlink(target, link).unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// Comfortably above any watermark this suite exercises — every
 /// test that is not ITSELF testing the free-space gate uses this,
 /// never the real filesystem's free space (which a constrained CI
@@ -365,7 +468,7 @@ pub(crate) fn plenty() -> Box<dyn FreeSpace> {
     })
 }
 
-fn open(dir: &Path, quota: u64) -> Cache {
+pub(super) fn open(dir: &Path, quota: u64) -> Cache {
     Cache::open_with_free_space(dir, quota, &origin(), plenty()).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -373,9 +476,50 @@ fn open_with(dir: &Path, quota: u64, o: &CacheOrigin) -> Result<Cache, CacheErro
     Cache::open_with_free_space(dir, quota, o, plenty())
 }
 
-fn id_of(byte: u8) -> (GrainId, Vec<u8>) {
-    let bytes = vec![byte; 64];
+pub(super) const OBJECT_FIXTURE_BYTES: u32 = 64;
+
+pub(super) fn id_of(byte: u8) -> (GrainId, Vec<u8>) {
+    let bytes = vec![byte; OBJECT_FIXTURE_BYTES as usize];
     (GrainId::of(&bytes), bytes)
+}
+
+fn insert_fixture_objects<const N: usize>(cache: &mut Cache, seeds: [u8; N]) -> [GrainId; N] {
+    seeds.map(|seed| {
+        let (id, bytes) = id_of(seed);
+        cache.insert(&id, &bytes);
+        id
+    })
+}
+
+pub(super) fn flush_and_drop_inserts<const N: usize>(root: &Path, seeds: [u8; N]) -> [GrainId; N] {
+    let mut cache = open(root, 1_000_000);
+    let ids = insert_fixture_objects(&mut cache, seeds);
+    force_flush(&mut cache);
+    drop(cache); // Unclean close leaves the guard present.
+    ids
+}
+
+pub(super) fn close_with_inserts<const N: usize>(root: &Path, seeds: [u8; N]) -> [GrainId; N] {
+    let mut cache = open(root, 1_000_000);
+    let ids = insert_fixture_objects(&mut cache, seeds);
+    cache.close().unwrap_or_else(|e| panic!("{e}"));
+    ids
+}
+
+#[track_caller]
+fn assert_cold_rebuild(root: &Path, [id1, id2]: [GrainId; 2], walk_message: &str) {
+    let reopened = open(root, 1_000_000);
+    let Mode::Writer(w) = &reopened.mode else {
+        panic!("expected writer mode");
+    };
+    assert!(w.walk_reads.load(Ordering::Relaxed) > 0, "{walk_message}");
+    assert!(w.live.contains_key(&id1));
+    assert!(w.live.contains_key(&id2));
+    // Two objects let the test check lexicographic LRU order.
+    let lru = w.entries_lru();
+    let mut sorted = lru.clone();
+    sorted.sort_unstable_by_key(|(e, _)| *e);
+    assert_eq!(lru, sorted);
 }
 
 /// `n` ids whose fanout directories are pairwise DIFFERENT, and the
@@ -685,8 +829,7 @@ fn quota_eviction_evicts_lru_single_objects() {
     }
 
     // The task text's own claim: "journal shows the evict".
-    let journal_bytes =
-        fs::read(dir.0.join("index").join("journal")).unwrap_or_else(|e| panic!("{e}"));
+    let journal_bytes = read_index_fixture(&dir.0, "journal");
     let (records, _tail) =
         cacheindex::decode_journal(&journal_bytes).unwrap_or_else(|e| panic!("{e}"));
     assert!(
@@ -785,13 +928,7 @@ fn the_free_space_gate_refuses_and_the_read_still_succeeds() {
 #[test]
 fn an_unclean_close_replays_the_journal_without_a_rescan() {
     let dir = ScratchDir::new();
-    let mut cache = open(&dir.0, 1_000_000);
-    let (id1, b1) = id_of(10);
-    let (id2, b2) = id_of(11);
-    cache.insert(&id1, &b1);
-    cache.insert(&id2, &b2);
-    force_flush(&mut cache);
-    drop(cache); // kill-style: no close(), guard stays present
+    let [id1, id2] = flush_and_drop_inserts(&dir.0, [10, 11]);
 
     assert!(
         dir.0.join("guard").exists(),
@@ -849,25 +986,12 @@ fn abandon_leaves_the_guard_and_does_not_touch_the_journal() {
 #[test]
 fn a_torn_journal_record_is_a_trusted_prefix_not_a_rebuild() {
     let dir = ScratchDir::new();
-    let mut cache = open(&dir.0, 1_000_000);
-    let (id1, b1) = id_of(20);
-    let (id2, b2) = id_of(21);
-    cache.insert(&id1, &b1);
-    cache.insert(&id2, &b2);
-    force_flush(&mut cache);
-    drop(cache); // leave the guard present
+    let [id1, id2] = flush_and_drop_inserts(&dir.0, [20, 21]);
 
     // Flip the LAST byte of the second record's check — a
     // complete-length record whose integrity still fails must
     // truncate at record 2's own start, leaving record 1 intact.
-    let journal_path = dir.0.join("index").join("journal");
-    let mut bytes = fs::read(&journal_path).unwrap_or_else(|e| panic!("{e}"));
-    let insert_record_len = 1 + DIGEST_LEN + 4 + 4; // tag + digest + size + check
-    let second_record_end = cacheindex::ENVELOPE_LEN + insert_record_len * 2;
-    if let Some(b) = bytes.get_mut(second_record_end - 1) {
-        *b ^= 0xFF;
-    }
-    fs::write(&journal_path, &bytes).unwrap_or_else(|e| panic!("{e}"));
+    tear_insert_record(&dir.0, 2);
 
     let reopened = open(&dir.0, 1_000_000);
     let Mode::Writer(w) = &reopened.mode else {
@@ -888,108 +1012,26 @@ fn a_torn_journal_record_is_a_trusted_prefix_not_a_rebuild() {
 #[test]
 fn a_corrupt_snapshot_falls_back_to_the_cold_rebuild() {
     let dir = ScratchDir::new();
-    let mut cache = open(&dir.0, 1_000_000);
-    let (id1, b1) = id_of(30);
-    let (id2, b2) = id_of(31);
-    cache.insert(&id1, &b1);
-    cache.insert(&id2, &b2);
-    cache.close().unwrap_or_else(|e| panic!("{e}"));
+    let ids = close_with_inserts(&dir.0, [30, 31]);
 
-    let snapshot_path = dir.0.join("index").join("snapshot");
-    fs::write(&snapshot_path, b"not a valid snapshot at all").unwrap_or_else(|e| panic!("{e}"));
+    corrupt_index_snapshot(&dir.0);
 
-    let reopened = open(&dir.0, 1_000_000);
-    let Mode::Writer(w) = &reopened.mode else {
-        panic!("expected writer mode");
-    };
-    assert!(
-        w.walk_reads.load(Ordering::Relaxed) > 0,
-        "a corrupt snapshot must trigger the walk"
-    );
-    assert!(w.live.contains_key(&id1));
-    assert!(w.live.contains_key(&id2));
-    // Cold order is lexicographic-by-id, not insertion order.
-    let lru = w.entries_lru();
-    let mut sorted = lru.clone();
-    sorted.sort_unstable_by_key(|(e, _)| *e);
-    assert_eq!(lru, sorted);
+    assert_cold_rebuild(&dir.0, ids, "a corrupt snapshot must trigger the walk");
 }
 
 #[test]
 fn a_corrupt_journal_envelope_falls_back_to_the_cold_rebuild() {
     let dir = ScratchDir::new();
-    let mut cache = open(&dir.0, 1_000_000);
-    let (id1, b1) = id_of(40);
-    let (id2, b2) = id_of(41);
-    cache.insert(&id1, &b1);
-    cache.insert(&id2, &b2);
-    cache.close().unwrap_or_else(|e| panic!("{e}"));
+    let ids = close_with_inserts(&dir.0, [40, 41]);
 
     let journal_path = dir.0.join("index").join("journal");
     fs::write(&journal_path, b"XXXXnotamagic").unwrap_or_else(|e| panic!("{e}"));
 
-    let reopened = open(&dir.0, 1_000_000);
-    let Mode::Writer(w) = &reopened.mode else {
-        panic!("expected writer mode");
-    };
-    assert!(
-        w.walk_reads.load(Ordering::Relaxed) > 0,
-        "a bad journal envelope must trigger the walk"
-    );
-    assert!(w.live.contains_key(&id1));
-    assert!(w.live.contains_key(&id2));
-    // Cold order is lexicographic-by-id, not insertion order — a
-    // SINGLE object cannot demonstrate an order at all.
-    let lru = w.entries_lru();
-    let mut sorted = lru.clone();
-    sorted.sort_unstable_by_key(|(e, _)| *e);
-    assert_eq!(lru, sorted);
-}
-
-/// `index/snapshot` and `index/journal` must be opened
-/// `O_NOFOLLOW`, the same as `lock`/`guard` — a planted symlink
-/// there must never be read through, regardless of what is on the
-/// other side (an attacker-controlled file outside the cache root
-/// could otherwise be substituted for the trusted index).
-#[test]
-fn read_index_file_bounded_refuses_a_symlinked_snapshot() {
-    let dir = ScratchDir::new();
-    drop(open(&dir.0, 1_000_000)); // establish a real snapshot/journal
-
-    let outside = ScratchDir::new();
-    let outside_file = outside.0.join("forged-snapshot");
-    fs::write(&outside_file, b"forged content from outside the cache root")
-        .unwrap_or_else(|e| panic!("{e}"));
-
-    let snapshot_path = dir.0.join("index").join("snapshot");
-    fs::remove_file(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
-    std::os::unix::fs::symlink(&outside_file, &snapshot_path).unwrap_or_else(|e| panic!("{e}"));
-
-    assert!(
-        matches!(
-            read_index_file_bounded(&snapshot_path, "snapshot"),
-            IndexFileRead::Untrustworthy
-        ),
-        "a symlinked index file must never be read through (O_NOFOLLOW)"
-    );
+    assert_cold_rebuild(&dir.0, ids, "a bad journal envelope must trigger the walk");
 }
 
 #[test]
 fn a_second_writer_degrades_to_read_only() {
-    #[derive(Clone, Default)]
-    struct WarnCounter(Arc<AtomicUsize>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
     use tracing_subscriber::layer::SubscriberExt as _;
 
     let dir = ScratchDir::new();
@@ -1291,11 +1333,7 @@ fn the_walk_skips_a_foreign_name_and_a_mismatched_fanout_and_an_oversized_file()
     let objects = dir.0.join("objects");
     // A legitimate, correctly-placed small object.
     let (good_id, good_bytes) = id_of(80);
-    let good_path = object_path(&dir.0, &good_id);
-    if let Some(parent) = good_path.parent() {
-        fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{e}"));
-    }
-    fs::write(&good_path, &good_bytes).unwrap_or_else(|e| panic!("{e}"));
+    plant_unindexed_object(&dir.0, &good_id, &good_bytes);
 
     // A non-hex file name under a legitimate fanout dir.
     fs::create_dir_all(objects.join("ab")).unwrap_or_else(|e| panic!("{e}"));
@@ -1311,14 +1349,11 @@ fn the_walk_skips_a_foreign_name_and_a_mismatched_fanout_and_an_oversized_file()
 
     // An oversized but otherwise well-formed entry.
     let (big_id, _) = id_of(82);
-    let big_hex = big_id.digest_hex();
-    let big_dir = big_hex.get(..2).unwrap_or("00").to_owned();
-    fs::create_dir_all(objects.join(&big_dir)).unwrap_or_else(|e| panic!("{e}"));
     let oversized = vec![0u8; usize::try_from(META_MAX_BYTES).unwrap_or(usize::MAX) + 1];
-    fs::write(objects.join(&big_dir).join(&big_hex), &oversized).unwrap_or_else(|e| panic!("{e}"));
+    plant_unindexed_object(&dir.0, &big_id, &oversized);
 
     // Force the cold rebuild walk.
-    fs::write(dir.0.join("index").join("snapshot"), b"garbage").unwrap_or_else(|e| panic!("{e}"));
+    corrupt_index_snapshot(&dir.0);
 
     let reopened = open(&dir.0, 1_000_000);
     let Mode::Writer(w) = &reopened.mode else {
@@ -1655,13 +1690,7 @@ fn a_symlinked_object_path_is_a_miss() {
     let (id, bytes) = id_of(90);
 
     let outside_file = outside.0.join("planted");
-    fs::write(&outside_file, &bytes).unwrap_or_else(|e| panic!("{e}"));
-
-    let path = object_path(&dir.0, &id);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{e}"));
-    }
-    std::os::unix::fs::symlink(&outside_file, &path).unwrap_or_else(|e| panic!("{e}"));
+    symlink_object_leaf(&dir.0, &id, &outside_file, &bytes);
 
     assert_eq!(
         cache.get(&id),
@@ -1732,22 +1761,17 @@ fn insert_replaces_a_foreign_object_leaf_through_the_atomic_rename() {
     let (id, bytes) = id_of(214);
     let victim = outside.0.join("victim");
     let victim_bytes = b"outside bytes must remain unchanged".to_vec();
-    fs::write(&victim, &victim_bytes).unwrap_or_else(|e| panic!("{e}"));
-
-    let path = object_path(&dir.0, &id);
+    let path = symlink_object_leaf(&dir.0, &id, &victim, &victim_bytes);
     let parent = path
         .parent()
-        .unwrap_or_else(|| panic!("an object path always has a fanout parent"))
-        .to_path_buf();
-    fs::create_dir_all(&parent).unwrap_or_else(|e| panic!("{e}"));
-    std::os::unix::fs::symlink(&victim, &path).unwrap_or_else(|e| panic!("{e}"));
+        .unwrap_or_else(|| panic!("an object path always has a fanout parent"));
     assert_eq!(
         cache.get(&id),
         None,
         "control: the planted symlink must be a cache miss before insert"
     );
     assert!(
-        fs::symlink_metadata(&parent).is_ok_and(|meta| meta.is_dir()),
+        fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir()),
         "control: the fanout is a real directory, so the leaf is what is under test"
     );
 
@@ -1920,8 +1944,8 @@ fn an_insert_that_cannot_stage_evicts_nothing() {
 /// say so.** The cache creates nothing but a directory at an object
 /// fanout, so a regular file (or a FIFO, or a socket) there belongs
 /// to something else and no object of this cache can exist beneath
-/// it — the same conclusion `store::refuse_foreign_object_fanout`
-/// reaches, now reached here too.
+/// it. `Store::open_fanout` likewise refuses that entry when opening
+/// the store fanout as a directory.
 ///
 /// The failure this closes is SILENCE, not unsafety. A read under
 /// such a fanout fails `ENOTDIR` inside `open_regular_read`; treated
@@ -1931,20 +1955,6 @@ fn an_insert_that_cannot_stage_evicts_nothing() {
 /// never warm. Both the read and the write must NAME it.
 #[test]
 fn a_non_directory_object_fanout_is_foreign_to_both_the_read_and_the_write() {
-    #[derive(Clone, Default)]
-    struct WarnCounter(Arc<AtomicUsize>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
     use tracing_subscriber::layer::SubscriberExt as _;
 
     let dir = ScratchDir::new();
@@ -2481,11 +2491,7 @@ fn ql_free_space_query_error_is_fail_safe() {
 #[test]
 fn ql_a_write_after_a_torn_tail_survives_the_next_reopen() {
     let dir = ScratchDir::new();
-    let mut cache = open(&dir.0, 1_000_000);
-    let (id1, b1) = id_of(92);
-    cache.insert(&id1, &b1);
-    force_flush(&mut cache);
-    drop(cache); // leave the guard present
+    flush_and_drop_inserts(&dir.0, [92]);
 
     // Tear the ONLY record's check byte — the trusted prefix is
     // then empty, so the next writer open must TRUNCATE the
@@ -2493,14 +2499,7 @@ fn ql_a_write_after_a_torn_tail_survives_the_next_reopen() {
     // new (the "ignored TruncateTo" mutant would append after the
     // garbage instead, silently losing every later write on the
     // NEXT reopen).
-    let journal_path = dir.0.join("index").join("journal");
-    let mut bytes = fs::read(&journal_path).unwrap_or_else(|e| panic!("{e}"));
-    let insert_record_len = 1 + DIGEST_LEN + 4 + 4;
-    let record_end = cacheindex::ENVELOPE_LEN + insert_record_len;
-    if let Some(b) = bytes.get_mut(record_end - 1) {
-        *b ^= 0xFF;
-    }
-    fs::write(&journal_path, &bytes).unwrap_or_else(|e| panic!("{e}"));
+    tear_insert_record(&dir.0, 1);
 
     let mut reopened = open(&dir.0, 1_000_000);
     let (id2, b2) = id_of(93);
@@ -2527,10 +2526,7 @@ fn ql_a_write_after_a_torn_tail_survives_the_next_reopen() {
 fn a_failed_journal_write_rolls_back_its_partial_record() {
     let dir = ScratchDir::new();
     let mut cache = open(&dir.0, 1_000_000);
-    let (id1, bytes1) = id_of(212);
-    let (id2, bytes2) = id_of(213);
-    cache.insert(&id1, &bytes1);
-    cache.insert(&id2, &bytes2);
+    let [id1, id2] = insert_fixture_objects(&mut cache, [212, 213]);
 
     let journal_path = dir.0.join("index").join("journal");
     let Mode::Writer(w) = &mut cache.mode else {
@@ -2633,16 +2629,14 @@ fn ql_many_touches_trigger_compaction() {
 
     cache.close().unwrap_or_else(|e| panic!("{e}"));
 
-    let journal_bytes =
-        fs::read(dir.0.join("index").join("journal")).unwrap_or_else(|e| panic!("{e}"));
+    let journal_bytes = read_index_fixture(&dir.0, "journal");
     assert_eq!(
         journal_bytes.len(),
         cacheindex::ENVELOPE_LEN,
         "compaction must reset the journal to envelope-only"
     );
 
-    let snapshot_bytes =
-        fs::read(dir.0.join("index").join("snapshot")).unwrap_or_else(|e| panic!("{e}"));
+    let snapshot_bytes = read_index_fixture(&dir.0, "snapshot");
     let entries = cacheindex::decode_snapshot(&snapshot_bytes).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         entries,
@@ -2776,8 +2770,7 @@ fn maintain_compacts_an_already_over_threshold_journal_and_a_call_free_session_d
 
     with_maintain.maintain();
 
-    let compacted_journal_bytes =
-        fs::read(with_dir.0.join("index").join("journal")).unwrap_or_else(|e| panic!("{e}"));
+    let compacted_journal_bytes = read_index_fixture(&with_dir.0, "journal");
     assert_eq!(
         compacted_journal_bytes.len(),
         cacheindex::ENVELOPE_LEN,
@@ -3283,8 +3276,7 @@ fn close_compacts_an_already_over_threshold_journal_with_no_activity_this_sessio
 
     cache.close().unwrap_or_else(|e| panic!("{e}"));
 
-    let journal_bytes =
-        fs::read(dir.0.join("index").join("journal")).unwrap_or_else(|e| panic!("{e}"));
+    let journal_bytes = read_index_fixture(&dir.0, "journal");
     assert_eq!(
         journal_bytes.len(),
         cacheindex::ENVELOPE_LEN,
@@ -3502,12 +3494,10 @@ fn a_symlinked_root_path_is_a_miss() {
     let v = vol("root-conf-symlink");
 
     let outside_file = outside.0.join("planted-root");
-    fs::write(&outside_file, b"not a real cached root").unwrap_or_else(|e| panic!("{e}"));
-
     let leaf_dir = dir.0.join("roots").join(v.as_str());
     fs::create_dir_all(&leaf_dir).unwrap_or_else(|e| panic!("{e}"));
     let leaf = leaf_dir.join("00000000000000000001");
-    std::os::unix::fs::symlink(&outside_file, &leaf).unwrap_or_else(|e| panic!("{e}"));
+    plant_file_symlink(&leaf, &outside_file, b"not a real cached root");
 
     assert_eq!(
         cache.get_root_bytes(&v, 1),
@@ -3664,9 +3654,8 @@ fn put_root_bytes_replaces_a_foreign_leaf_through_the_atomic_rename() {
         .unwrap_or_else(|| panic!("a root path must have a volume parent"));
     fs::create_dir_all(volume_dir).unwrap_or_else(|e| panic!("{e}"));
     let victim = outside.0.join("someone-elses-file");
-    let victim_bytes = b"outside bytes must remain unchanged".to_vec();
-    fs::write(&victim, &victim_bytes).unwrap_or_else(|e| panic!("{e}"));
-    std::os::unix::fs::symlink(&victim, &path).unwrap_or_else(|e| panic!("{e}"));
+    let victim_bytes = b"outside bytes must remain unchanged";
+    plant_file_symlink(&path, &victim, victim_bytes);
     assert!(
         fs::symlink_metadata(volume_dir).is_ok_and(|meta| meta.is_dir()),
         "control: the volume directory is real, so it is the LEAF decision under test"
@@ -3786,20 +3775,6 @@ fn put_root_bytes_refuses_when_the_leaf_cannot_be_classified_at_all() {
 
 #[test]
 fn ql_the_journal_buffer_is_bounded_under_sustained_refusal() {
-    #[derive(Clone, Default)]
-    struct WarnCounter(Arc<AtomicUsize>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
     use tracing_subscriber::layer::SubscriberExt as _;
 
     let dir = ScratchDir::new();
@@ -3894,11 +3869,9 @@ fn a_symlinked_lock_path_fails_cleanly_without_truncating_the_target() {
 
     let outside = ScratchDir::new();
     let outside_file = outside.0.join("do-not-truncate");
-    fs::write(&outside_file, b"must survive intact").unwrap_or_else(|e| panic!("{e}"));
-
     let lock_path = dir.0.join("lock");
     fs::remove_file(&lock_path).unwrap_or_else(|e| panic!("{e}"));
-    std::os::unix::fs::symlink(&outside_file, &lock_path).unwrap_or_else(|e| panic!("{e}"));
+    plant_file_symlink(&lock_path, &outside_file, b"must survive intact");
 
     let err = open_with(&dir.0, 1_000_000, &origin())
         .expect_err("a symlinked lock path must refuse (O_NOFOLLOW), never follow");
@@ -3910,75 +3883,11 @@ fn a_symlinked_lock_path_fails_cleanly_without_truncating_the_target() {
     );
 }
 
-#[test]
-fn ql_the_walk_adoption_cap_stops_adopting_and_warns() {
-    #[derive(Clone, Default)]
-    struct WarnCounter(Arc<AtomicUsize>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    let dir = ScratchDir::new();
-    drop(open(&dir.0, 1_000_000)); // establish the marker + directory layout
-
-    // Four legitimate, distinct, correctly-fanned-out objects.
-    for byte in 0u8..4 {
-        let (id, bytes) = id_of(120u8.wrapping_add(byte));
-        let path = object_path(&dir.0, &id);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{e}"));
-        }
-        fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{e}"));
-    }
-
-    let walk_reads = AtomicU64::new(0);
-    let txn_counter = AtomicU64::new(0);
-    let free_space = plenty();
-
-    let counter = WarnCounter::default();
-    let subscriber = tracing_subscriber::registry().with(counter.clone());
-    let state = tracing::subscriber::with_default(subscriber, || {
-        cold_rebuild_walk_capped(&dir.0, &walk_reads, &txn_counter, free_space.as_ref(), 2)
-            .unwrap_or_else(|e| panic!("{e}"))
-    });
-
-    assert_eq!(
-        state.entries.len(),
-        2,
-        "adoption must stop at the injected cap, not adopt all four"
-    );
-    assert!(
-        counter.0.load(Ordering::SeqCst) >= 1,
-        "the cap being reached must warn"
-    );
-}
-
-/// A fanout-level `dir_path.is_dir()` (`Path::is_dir`, which
-/// FOLLOWS a symlink whose target is a directory) walks a
-/// pre-planted `objects/<2hex> -> <outside dir>` straight through,
-/// and a validly-named file inside it gets ADOPTED into the writer's
-/// index. `verify.rs::scan_objects` classifies the identical shape
-/// with `dir_entry.file_type()` (never follows); this mirrors it.
-///
-/// End-to-end through the real `Cache` writer path, not just the
-/// walk function: the planted id, if wrongly adopted, is the
-/// OLDEST index entry (seq 0, adopted before any of the inserts
-/// below), so it is the very FIRST candidate a tiny-quota LRU
-/// eviction picks — and eviction unlinks by NAME through
-/// `object_path`, which resolves straight through the symlinked
-/// fanout component. Forcing that eviction and asserting the
-/// outside file survives proves the refusal holds across the whole
-/// chain, not just the walk's own return value.
+/// The cold rebuild skips symlinked fanouts. Verify also rejects them using
+/// entry kinds from the descriptor-relative listing in `scan_objects`.
+/// Check the live index before quota pressure could drop an incorrectly
+/// adopted entry. Eviction independently refuses to unlink through a
+/// symlinked fanout in `unlink_object_leaf`.
 #[test]
 fn cold_rebuild_never_adopts_through_a_symlinked_fanout_directory() {
     let dir = ScratchDir::new();
@@ -3994,14 +3903,22 @@ fn cold_rebuild_never_adopts_through_a_symlinked_fanout_directory() {
     fs::write(&victim_path, &victim_bytes).unwrap_or_else(|e| panic!("{e}"));
     let _ = &bytes; // the planted content need not match the real id; structure alone must not be adopted
 
-    // Force the NEXT open to WALK rather than trust the (valid,
-    // empty) snapshot the first open already wrote: delete the
-    // snapshot, leaving the journal present — load_index's own
-    // (Absent snapshot, Present journal) arm walks unconditionally
-    // (see load_index's match arm just above `IndexFileRead::Absent`).
-    fs::remove_file(dir.0.join("index").join("snapshot")).unwrap_or_else(|e| panic!("{e}"));
+    // A present journal without a snapshot sends `load_index` down the
+    // cold-rebuild path.
+    remove_snapshot(&dir.0);
 
     let mut cache = open(&dir.0, 200); // tiny quota: the inserts below must force LRU eviction
+    let Mode::Writer(w) = &cache.mode else {
+        panic!("expected writer mode");
+    };
+    assert!(
+        w.walk_reads.load(Ordering::Relaxed) > 0,
+        "control: the missing snapshot must trigger the rebuild walk"
+    );
+    assert!(
+        !w.live.contains_key(&id),
+        "a symlinked fanout must contribute no object to the rebuilt index"
+    );
     for byte in 0u8..8 {
         let (oid, obytes) = id_of(30u8.wrapping_add(byte));
         cache.insert(&oid, &obytes);
@@ -4009,136 +3926,12 @@ fn cold_rebuild_never_adopts_through_a_symlinked_fanout_directory() {
 
     assert!(
         victim_path.exists(),
-        "a symlinked fanout directory must never be walked into by cold rebuild — if it \
-         were wrongly adopted, this forced-eviction sequence would have unlinked it \
-         THROUGH the symlink, outside the cache root"
+        "quota pressure must leave the file outside the cache intact"
     );
     assert_eq!(
         fs::read(&victim_path).unwrap_or_else(|e| panic!("{e}")),
         victim_bytes,
-        "even if somehow selected as a candidate, the bytes outside the cache root must \
-         never be modified"
-    );
-}
-
-/// Companion to the fanout-directory case just above: a REAL
-/// (non-symlinked) fanout directory containing a symlinked LEAF must
-/// never be adopted either. `admit_walk_entry` reads the leaf via
-/// `DirEntry::metadata()`, which std implements as `fstatat` with
-/// `AT_SYMLINK_NOFOLLOW` on every platform this crate builds for —
-/// so this is a PIN rather than a red→green regression test: it
-/// fails the moment the site is edited to
-/// `fs::metadata(entry.path())` (the FOLLOWING form, one easy edit
-/// away, on this crate's ban list). Its value is guarding the
-/// non-following property, not proving a past defect fixed.
-#[test]
-fn cold_rebuild_never_adopts_a_symlinked_leaf_inside_a_real_fanout_directory() {
-    let dir = ScratchDir::new();
-    let outside = ScratchDir::new();
-    drop(open(&dir.0, 1_000_000));
-
-    let (id, bytes) = id_of(88);
-    let dir_hex = &id.digest_hex()[..2];
-    let fanout = dir.0.join("objects").join(dir_hex);
-    fs::create_dir_all(&fanout).unwrap_or_else(|e| panic!("{e}")); // a REAL fanout dir, not symlinked
-
-    let victim_path = outside.0.join("victim");
-    fs::write(&victim_path, &bytes).unwrap_or_else(|e| panic!("{e}"));
-    let leaf = fanout.join(id.digest_hex());
-    std::os::unix::fs::symlink(&victim_path, &leaf).unwrap_or_else(|e| panic!("{e}"));
-
-    let walk_reads = AtomicU64::new(0);
-    let txn_counter = AtomicU64::new(0);
-    let free_space = plenty();
-    let state = cold_rebuild_walk_capped(
-        &dir.0,
-        &walk_reads,
-        &txn_counter,
-        free_space.as_ref(),
-        walk_adoption_cap(),
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
-
-    assert!(
-        state.entries.iter().all(|(eid, _)| *eid != id),
-        "a symlinked leaf must never be adopted into the index, real bytes behind it or not"
-    );
-}
-
-/// The two free-space prechecks are ONE against the
-/// COMBINED footprint, and this is the window that made it
-/// necessary. Free space is set ABOVE the ~11-byte journal envelope
-/// and BELOW the snapshot — checked separately, the snapshot
-/// rewrite is skipped while the journal reset still lands, and in
-/// `load_index`'s (snapshot present-and-decodable, journal
-/// untrustworthy) arm that leaves a VALID-but-stale snapshot beside
-/// an empty journal, which the next open decodes as authoritative:
-/// no rebuild, and every object inserted since silently missing
-/// from the index.
-///
-/// Mutation probe for whoever reviews this: split the combined
-/// precheck back into two and this test fails on the journal
-/// byte-identity assertion.
-#[test]
-fn a_refused_snapshot_rewrite_never_empties_the_journal_on_its_own() {
-    let dir = ScratchDir::new();
-    drop(open(&dir.0, 1_000_000));
-
-    // Enough objects that the snapshot is comfortably larger than
-    // the journal envelope the watermark must still admit.
-    for byte in 0u8..8 {
-        let (id, bytes) = id_of(200u8.wrapping_add(byte));
-        let path = object_path(&dir.0, &id);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{e}"));
-        }
-        fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{e}"));
-    }
-
-    let journal_path = dir.0.join("index").join("journal");
-    let snapshot_path = dir.0.join("index").join("snapshot");
-    let journal_before = fs::read(&journal_path).unwrap_or_else(|e| panic!("{e}"));
-    let snapshot_before = fs::read(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
-
-    // The watermark is max(1 GiB, 5% of capacity). Sit just above
-    // it by the journal envelope's size and just below it by the
-    // snapshot's — the exact gap the two-precheck form fell into.
-    let journal_len = empty_journal_bytes().len() as u64;
-    let watermark = 1024 * 1024 * 1024;
-    let free_space: Box<dyn FreeSpace> = Box::new(FixedFreeSpace(FreeSpaceInfo {
-        free_bytes: watermark + journal_len + 8,
-        capacity_bytes: 2 * watermark,
-    }));
-    assert!(
-        free_space_precheck(free_space.as_ref(), journal_len),
-        "fixture precondition: the journal envelope alone must be ADMITTED"
-    );
-    assert!(
-        !free_space_precheck(free_space.as_ref(), snapshot_before.len() as u64 + 512),
-        "fixture precondition: a snapshot-sized write must be REFUSED"
-    );
-
-    let walk_reads = AtomicU64::new(0);
-    let txn_counter = AtomicU64::new(0);
-    cold_rebuild_walk_capped(
-        &dir.0,
-        &walk_reads,
-        &txn_counter,
-        free_space.as_ref(),
-        walk_adoption_cap(),
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
-
-    assert_eq!(
-        fs::read(&journal_path).unwrap_or_else(|e| panic!("{e}")),
-        journal_before,
-        "a refused snapshot rewrite must leave the journal ALONE — emptying it on its own \
-         is the data-loss window the combined precheck closes"
-    );
-    assert_eq!(
-        fs::read(&snapshot_path).unwrap_or_else(|e| panic!("{e}")),
-        snapshot_before,
-        "and the snapshot is untouched too: either both writes land or neither does"
+        "quota pressure must leave the bytes outside the cache intact"
     );
 }
 
@@ -4165,11 +3958,9 @@ fn a_symlinked_journal_is_refused_and_never_appended_through() {
 
     let outside = ScratchDir::new();
     let victim = outside.0.join("someone-elses-file");
-    fs::write(&victim, b"must survive byte for byte").unwrap_or_else(|e| panic!("{e}"));
-
     let journal_path = dir.0.join("index").join("journal");
     fs::remove_file(&journal_path).unwrap_or_else(|e| panic!("{e}"));
-    std::os::unix::fs::symlink(&victim, &journal_path).unwrap_or_else(|e| panic!("{e}"));
+    plant_file_symlink(&journal_path, &victim, b"must survive byte for byte");
 
     // Under the watermark, so the walk's journal reset is refused
     // and the planted link is still there when the append open runs.
@@ -4286,8 +4077,7 @@ fn a_foreign_entry_at_the_snapshot_name_is_refused_before_any_rebuild_write() {
     let dir = ScratchDir::new();
     drop(open(&dir.0, 1_000_000));
 
-    let snapshot_path = dir.0.join("index").join("snapshot");
-    fs::remove_file(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
+    let snapshot_path = remove_snapshot(&dir.0);
     fs::create_dir(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
 
     let counting = CountingFreeSpace::new();
@@ -4314,7 +4104,7 @@ fn a_foreign_entry_at_the_snapshot_name_is_refused_before_any_rebuild_write() {
     // CONTROL: a corrupt-but-REGULAR snapshot is the ordinary
     // rebuild trigger, and it does reach the free-space seam.
     fs::remove_dir(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
-    fs::write(&snapshot_path, b"not a snapshot").unwrap_or_else(|e| panic!("{e}"));
+    corrupt_index_snapshot(&dir.0);
     counting.reset();
     drop(Cache::open_with_free_space(
         &dir.0,
@@ -4327,31 +4117,6 @@ fn a_foreign_entry_at_the_snapshot_name_is_refused_before_any_rebuild_write() {
         "control: an ordinary cold rebuild DOES query the free-space seam, so a zero count \
          above is evidence of ordering rather than of an unused seam"
     );
-}
-
-/// C15/C29: one FIFO test per hardened OPEN, not one per verb.
-/// Root detection refuses first, so an end-to-end FIFO test never
-/// reaches this reader — it needs its own. Behind a bounded join,
-/// because without `O_NONBLOCK` this call never returns.
-#[test]
-fn a_fifo_index_file_is_untrustworthy_promptly_rather_than_blocking() {
-    let dir = ScratchDir::new();
-    drop(open(&dir.0, 1_000_000));
-    let snapshot_path = dir.0.join("index").join("snapshot");
-    fs::remove_file(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
-    crate::fsguard::testutil::mkfifo(&snapshot_path);
-
-    let probe = snapshot_path.clone();
-    let read = crate::fsguard::testutil::within_deadline(
-        "read_index_file_bounded on a FIFO snapshot",
-        move || read_index_file_bounded(&probe, "snapshot"),
-    );
-    assert!(
-        matches!(read, IndexFileRead::Untrustworthy),
-        "a FIFO at an index path is the untrustworthy class, never Absent and never a \
-         blocking open"
-    );
-    let _ = fs::remove_file(&snapshot_path);
 }
 
 // ---------------------------------------------- anchor discipline rows
@@ -4491,19 +4256,6 @@ fn an_unpersistable_replacement_keeps_the_prior_good_hint() {
 /// not warn; a genuinely MALFORMED non-empty token still does.
 #[test]
 fn an_empty_token_omits_the_hint_line_without_warning() {
-    #[derive(Clone, Default)]
-    struct WarnCounter(Arc<AtomicUsize>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
     use tracing_subscriber::layer::SubscriberExt as _;
 
     let dir = ScratchDir::new();
@@ -5279,9 +5031,9 @@ fn open_for_verify_refuses_a_symlinked_lock() {
     drop(open(&dir.0, 1_000_000));
     let outside = ScratchDir::new();
     let outside_file = outside.0.join("do-not-touch");
-    fs::write(&outside_file, b"must survive").unwrap_or_else(|e| panic!("{e}"));
-    fs::remove_file(dir.0.join("lock")).unwrap_or_else(|e| panic!("{e}"));
-    std::os::unix::fs::symlink(&outside_file, dir.0.join("lock")).unwrap_or_else(|e| panic!("{e}"));
+    let lock_path = dir.0.join("lock");
+    fs::remove_file(&lock_path).unwrap_or_else(|e| panic!("{e}"));
+    plant_file_symlink(&lock_path, &outside_file, b"must survive");
 
     let err =
         open_for_verify_path(&dir.0).expect_err("a symlinked lock must be refused (O_NOFOLLOW)");
@@ -5314,9 +5066,8 @@ fn open_for_verify_refuses_a_symlinked_objects_dir() {
 fn open_for_verify_refuses_a_symlinked_index_dir() {
     let dir = ScratchDir::new();
     drop(open(&dir.0, 1_000_000));
-    fs::remove_dir_all(dir.0.join("index")).unwrap_or_else(|e| panic!("{e}"));
     let elsewhere = ScratchDir::new();
-    std::os::unix::fs::symlink(&elsewhere.0, dir.0.join("index")).unwrap_or_else(|e| panic!("{e}"));
+    symlink_index_directory(&dir.0, &elsewhere.0);
 
     let err = open_for_verify_path(&dir.0)
         .expect_err("a symlinked index/ must be refused, not read or written through");
@@ -5346,111 +5097,6 @@ fn open_for_verify_refuses_a_symlinked_txn_dir() {
     assert!(
         victim.exists(),
         "the refusal must happen before anything is staged in the linked-to directory"
-    );
-}
-
-// -------------------------------------------- load_index_read_only
-
-#[test]
-fn load_index_read_only_never_rewrites_a_corrupt_snapshot() {
-    let dir = ScratchDir::new();
-    let mut cache = open(&dir.0, 1_000_000);
-    let (id1, b1) = id_of(70);
-    cache.insert(&id1, &b1);
-    cache.close().unwrap_or_else(|e| panic!("{e}"));
-
-    let snapshot_path = dir.0.join("index").join("snapshot");
-    fs::write(&snapshot_path, b"not a valid snapshot").unwrap_or_else(|e| panic!("{e}"));
-    let before = fs::read(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
-
-    // NOT "folds to empty" any more — that WAS the false-clean.
-    // A snapshot that exists and cannot be decoded is reported.
-    match load_index_read_only_path(&dir.0).unwrap_or_else(|e| panic!("{e}")) {
-        VerifyIndex::Untrusted { rel_path, .. } => assert_eq!(rel_path, "index/snapshot"),
-        VerifyIndex::Trusted(state) => panic!(
-            "a corrupt snapshot must never read as a trustworthy index — folding it to \
-             empty is what let a damaged cache verify clean: {:?}",
-            state.entries
-        ),
-    }
-    let after = fs::read(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(before, after, "load_index_read_only must never write");
-}
-
-/// `index/` swapped for a symlink after `open_for_verify`'s structural
-/// check is the same tamper that check refuses, so the loader refuses it
-/// too (cannot-open), rather than reporting `index/snapshot` as an
-/// untrustworthy finding and exiting 1. An absent `index/` stays the
-/// legitimate empty state.
-#[test]
-fn load_index_read_only_refuses_an_index_symlinked_after_the_structural_check() {
-    let dir = ScratchDir::new();
-    let mut cache = open(&dir.0, 1_000_000);
-    let (id1, b1) = id_of(72);
-    cache.insert(&id1, &b1);
-    cache.close().unwrap_or_else(|e| panic!("{e}"));
-    let elsewhere = ScratchDir::new();
-    fs::rename(dir.0.join("index"), elsewhere.0.join("index")).unwrap_or_else(|e| panic!("{e}"));
-    std::os::unix::fs::symlink(elsewhere.0.join("index"), dir.0.join("index"))
-        .unwrap_or_else(|e| panic!("{e}"));
-    match load_index_read_only_path(&dir.0) {
-        Err(CacheError::Io { context, .. }) => assert_eq!(context, "verify: stat index/"),
-        other => panic!("a symlinked index/ must be refused, got {other:?}"),
-    }
-
-    let absent = ScratchDir::new();
-    drop(open(&absent.0, 1_000_000));
-    fs::remove_dir_all(absent.0.join("index")).unwrap_or_else(|e| panic!("{e}"));
-    match load_index_read_only_path(&absent.0) {
-        Ok(VerifyIndex::Trusted(state)) => assert!(state.entries.is_empty()),
-        other => panic!("an absent index/ is the empty state, got {other:?}"),
-    }
-}
-
-/// A TORN TAIL is not the same as an untrustworthy journal.
-/// `decode_journal` reports exactly how far the clean prefix runs,
-/// and the fold uses only that — so the pair is still TRUSTED and
-/// the trusted prefix is what gets compared. Nothing truncates the
-/// file: the torn tail is the next WRITER's business, and this path
-/// has no writer.
-#[test]
-fn a_torn_journal_tail_is_trusted_up_to_its_clean_prefix() {
-    let dir = ScratchDir::new();
-    let mut cache = open(&dir.0, 1_000_000);
-    let (id1, b1) = id_of(80);
-    let (id2, b2) = id_of(81);
-    cache.insert(&id1, &b1);
-    cache.insert(&id2, &b2);
-    force_flush(&mut cache);
-    drop(cache); // leave the guard present
-
-    let journal_path = dir.0.join("index").join("journal");
-    let mut bytes = fs::read(&journal_path).unwrap_or_else(|e| panic!("{e}"));
-    let insert_record_len = 1 + DIGEST_LEN + 4 + 4; // tag + digest + size + check
-    let second_record_end = cacheindex::ENVELOPE_LEN + insert_record_len * 2;
-    if let Some(b) = bytes.get_mut(second_record_end - 1) {
-        *b ^= 0xFF;
-    }
-    fs::write(&journal_path, &bytes).unwrap_or_else(|e| panic!("{e}"));
-
-    let before = fs::read(&journal_path).unwrap_or_else(|e| panic!("{e}"));
-    let VerifyIndex::Trusted(index) =
-        load_index_read_only_path(&dir.0).unwrap_or_else(|e| panic!("{e}"))
-    else {
-        panic!("a torn TAIL is a decodable prefix, not an untrustworthy journal");
-    };
-    assert!(
-        index.entries.iter().any(|(id, _)| *id == id1),
-        "the trusted prefix must survive"
-    );
-    assert!(
-        !index.entries.iter().any(|(id, _)| *id == id2),
-        "the torn record must not be adopted"
-    );
-    assert_eq!(
-        fs::read(&journal_path).unwrap_or_else(|e| panic!("{e}")),
-        before,
-        "and the tear is left exactly as found — this path never truncates"
     );
 }
 
@@ -5523,25 +5169,9 @@ fn open_for_verify_path(root: &Path) -> Result<VerifyCache, CacheError> {
     Cache::open_for_verify(&anchored, root)
 }
 
-fn load_index_read_only_path(root: &Path) -> Result<VerifyIndex, CacheError> {
-    let anchored = crate::fsguard::at::anchor(root, true).unwrap_or_else(|e| panic!("{e}"));
-    load_index_read_only(&anchored, root)
-}
-
 impl Cache {
     /// Count just this object's pre-open hooks. A third read also trips the
     /// test if an extra deferral occurs before the second completed hit.
-    /// Write a healthy object file without a journal record, as a writer
-    /// that crashed between the object rename and its record leaves it.
-    pub(crate) fn plant_unindexed(&self, id: &GrainId, bytes: &[u8]) {
-        let path = object_path(&self.root, id);
-        let fanout = path
-            .parent()
-            .unwrap_or_else(|| panic!("object path has a fanout"));
-        std::fs::create_dir_all(fanout).unwrap_or_else(|e| panic!("{e}"));
-        std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e}"));
-    }
-
     pub(crate) fn count_walk_reads(&self, id: &GrainId) -> impl FnOnce() -> u64 + use<> {
         let path = object_path(&self.root, id);
         let count = Arc::new(AtomicU64::new(0));

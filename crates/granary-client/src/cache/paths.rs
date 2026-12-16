@@ -28,13 +28,8 @@
 //! any decision about WHEN a path is written: that is the cache's own
 //! state machine.
 //!
-//! It is the layer the other children sit on and reaches none of them
-//! (the sibling order: `paths` first, then `write`, then
-//! `marker`, `anchor` and `index-load`).
-//!
-//! Out-of-line, and a child one flat
-//! level under `cache/`, beside `write`,
-//! `marker`, `anchor` and `index-load`.
+//! Cache callers use these helpers without coupling path classification
+//! to index loading, free-space checks or writes.
 
 use std::fs;
 use std::io;
@@ -156,9 +151,8 @@ pub(super) fn refuse_symlinked_structural_dir_at(
 }
 
 /// The OBJECT-FANOUT classifier: `objects/<2hex>` is a real directory or
-/// it is FOREIGN. Aligned with `store::refuse_foreign_object_fanout`,
-/// deliberately — the two guard the same shape of tree and had no reason
-/// to disagree about what counts as foreign.
+/// it is foreign. `Store::open_fanout` enforces the same directory shape
+/// with a descriptor-relative directory open that refuses symlinks.
 ///
 /// **Stricter than [`refuse_symlinked_structural_dir`], which is why it
 /// exists.** That helper refuses a symlink and passes everything else,

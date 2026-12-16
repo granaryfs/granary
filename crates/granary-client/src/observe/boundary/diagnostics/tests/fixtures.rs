@@ -168,7 +168,7 @@ pub(super) fn diagnostics() -> Vec<OperatorDiagnostic> {
         OperatorDiagnostic::cache_snapshot_present_with_no_journal_a_creation_crash(),
         OperatorDiagnostic::cache_writer_open_an_orphaned_txn_entry_could_not(FailureClass::Io),
         OperatorDiagnostic::cache_writer_open_swept_orphaned_txn_staging_files(7, 7),
-        OperatorDiagnostic::structure_walk(7, WalkOutcome::Need, 7, 7, 7, 7, 7),
+        structure_walk(WalkOutcome::Need),
         OperatorDiagnostic::gran_mount_unmount_failed_falling_back_to_a_lazy(FailureClass::Io),
         OperatorDiagnostic::gran_mount_the_mount_was_lazily_detached_mnt_detach(),
         OperatorDiagnostic::gran_mount_both_the_plain_unmount_and_the_mnt(
@@ -196,6 +196,10 @@ pub(super) fn diagnostics() -> Vec<OperatorDiagnostic> {
         OperatorDiagnostic::gran_mount_the_fuse_session_ended_econnaborted_racing_its_unmount(),
         OperatorDiagnostic::sync_registration_timing_sample_unavailable(),
     ]
+}
+
+pub(super) fn structure_walk(outcome: WalkOutcome) -> OperatorDiagnostic {
+    OperatorDiagnostic::structure_walk(7, outcome, 7, 7, 7, 7, 7)
 }
 
 pub(super) const INVENTORY: &[(&str, &[&str])] = &[

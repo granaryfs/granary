@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2736
-// @file-disposition: SPLIT — DISCHARGED. All five children landed (paths, write,
-// marker, anchor, index_load); cache.rs is under the 3,000-line trigger and
-// owes no directive. Kept to say the split is finished rather than pending.
+// @file-disposition-lines: 2731
+// @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
+// Its children handle paths, free space, writes, markers, anchors and index
+// loading. This file is under the 3,000-line trigger.
 
 //! The client cache: a persistent, crash-safe,
 //! single-writer/lockless-reader disk cache of fetched objects, roots and
@@ -362,11 +362,6 @@ mod index_load;
 use index_load::{
     JournalOpenPlan, empty_journal_bytes, encode_snapshot_err, load_index, load_index_read_only,
 };
-// These three have no production caller left in the parent — their only
-// consumers are its own test rows, reaching them through `use super::*`.
-#[cfg(test)]
-use index_load::{IndexFileRead, cold_rebuild_walk_capped, read_index_file_bounded};
-
 /// Every live id's recency `seq` and size — see [`WriterState::live`].
 type LiveMap = BTreeMap<GrainId, (u64, u32)>;
 /// The inverse of [`LiveMap`]'s recency half — see
@@ -1935,7 +1930,7 @@ pub(crate) enum VerifyCache {
     /// `size-mismatch`) on top of the object-integrity ones. The lock
     /// buys a coherent READ; nothing on this path writes.
     /// `_lock`: held only to keep the flock alive via RAII drop, never
-    /// read as a value (matches `Store`/`WriterState`'s `_lock`
+    /// read as a value (matches `WriterState`'s `_lock`
     /// convention; [`LockedFile`] unlocks explicitly on drop).
     WithIndex {
         _lock: LockedFile,

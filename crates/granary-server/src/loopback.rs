@@ -71,8 +71,11 @@ use granary_core::manifest::GRAIN_UNPACKED_MAX;
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use granary_store::codec::GrainCodec;
 
-/// The certificate DNS name used by clients with Web PKI verification.
-pub(crate) const HOST: &str = "localhost";
+#[path = "../tests/support/tls/ca.rs"]
+mod tls_ca;
+#[path = "../tests/support/tls/leaf.rs"]
+mod tls_leaf;
+pub(crate) use tls_leaf::HOST;
 
 pub(crate) fn base_url(addr: SocketAddr) -> String {
     format!("https://{addr}")
@@ -172,33 +175,8 @@ pub(crate) struct Certs {
 }
 
 pub(crate) fn mint() -> Certs {
-    let ca_key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("ca keypair: {e}"));
-    let mut ca_params =
-        rcgen::CertificateParams::new(Vec::<String>::new()).unwrap_or_else(|e| panic!("ca: {e}"));
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    ca_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, "granary loopback ca");
-    ca_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    ca_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-    let ca = ca_params
-        .self_signed(&ca_key)
-        .unwrap_or_else(|e| panic!("ca self-sign: {e}"));
-
-    let leaf_key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("leaf keypair: {e}"));
-    let mut leaf_params =
-        rcgen::CertificateParams::new(vec![HOST.to_owned(), "127.0.0.1".to_owned()])
-            .unwrap_or_else(|e| panic!("leaf: {e}"));
-    leaf_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, HOST);
-    leaf_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    leaf_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
-    let leaf = leaf_params
-        .signed_by(&leaf_key, &issuer)
-        .unwrap_or_else(|e| panic!("leaf sign: {e}"));
-
+    let tls_ca::CaSignedLeaf { ca, leaf, leaf_key } =
+        tls_ca::mint_ca_signed_leaf("granary loopback ca");
     Certs {
         ca: ca.der().clone(),
         leaf: leaf.der().clone(),

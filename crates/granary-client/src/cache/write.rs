@@ -23,9 +23,7 @@
 //! [`super::paths`]'s, and the decision to write at all is the cache's
 //! own state machine.
 //!
-//! It uses one sibling, in the order `paths` records:
-//! `paths` for [`super::paths::io_err`]. Nothing here reaches `marker`,
-//! `anchor` or `index-load`.
+//! It uses [`super::paths::io_err`] to attach operation context to I/O errors.
 //!
 //! Out-of-line, and a child one flat
 //! level under `cache/`, beside `paths`,

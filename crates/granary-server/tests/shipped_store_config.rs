@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The SHIPPED binary reads the store schema and threads the seam-dispatch
-//! deadline into its service.
+//! deadline into its service, and refuses malformed startup configuration.
 //!
 //! **A unit-tested `store_from_env` that `main.rs` never calls passes
 //! every row in `src/config.rs` and serves nothing.** That is the whole
@@ -81,18 +81,22 @@ mod output;
 mod process;
 #[path = "process/readiness_event.rs"]
 mod readiness_event;
-#[path = "process/ready.rs"]
-mod ready;
 #[path = "fixtures/s3_env.rs"]
 mod s3_env;
+#[path = "support/scratch.rs"]
+mod scratch;
 #[path = "fixtures/server_command.rs"]
 mod server_command;
 #[path = "shipped_store_config/shield.rs"]
 mod shield;
-#[path = "process/shipped_ready.rs"]
-mod shipped_ready;
-#[path = "process/signal.rs"]
+#[path = "process/shipped_readiness.rs"]
+mod shipped_readiness;
+#[path = "process/child_signal.rs"]
 mod signal;
+#[path = "process/stderr.rs"]
+mod stderr;
+#[path = "support/tls.rs"]
+mod tls;
 #[path = "fixtures/wire_snapshot.rs"]
 mod wire_snapshot;
 
@@ -106,7 +110,6 @@ use std::time::Duration;
 
 use granary_core::binfmt::{PackedFrame, encode_bin};
 use granary_core::hash::GrainId;
-use granary_net::alpn::ALPN_HTTP11;
 use granary_server::EXIT_STARTUP_FAILED;
 use granary_server::config::{
     ENV_STORE, ENV_STORE_BUCKET, ENV_STORE_ENDPOINT, STORE_DISPATCH_DEADLINE, STORE_MEMORY,
@@ -115,23 +118,15 @@ use granary_store::codec::GrainCodec;
 use output::CommandExt as _;
 use process::ChildGuard;
 use readiness_event::{READY_KEY, listening_address};
-use ready::{captured, wait_for_exit};
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::pem::PemObject as _;
+use scratch::scratch as scratch_dir;
 use server_command::{memory_server_command, server_command};
-use shipped_ready::{
-    ReadyServer, SIGNAL_SETTLE, require_running_before_signal, require_running_for,
-    spawn_ready_server,
-};
 use signal::send_signal;
+use stderr::captured;
+use tls::{HOST, connector as tls_connector, mint_into};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use wire_snapshot::{assert_drained_server_snapshot, request_server_snapshot};
-
-/// The name the in-test certificate carries.
-const HOST: &str = "localhost";
 
 /// How long start-to-readiness may take.
 const READY_BOUND: Duration = Duration::from_secs(20);
@@ -154,11 +149,11 @@ const PARK_PROOF: Duration = Duration::from_secs(3);
 /// **The shipped binary opens an `s3:` store and bounds its dispatch.**
 #[test]
 fn the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store() {
-    let dir = scratch("shipped-store-config-s3");
-    let (chain, key) = mint_into(&dir);
+    let dir = scratch_dir("shipped-store-config-s3");
+    let (chain, key) = mint_into(dir.path());
     let stall = Stall::listening();
 
-    let ReadyServer { child, addr, log } = spawn_ready_server(
+    let mut child = ChildGuard(
         s3_server_command(&chain, &key, stall.addr)
             // The `PUT meta` arm must reach the stalled store: without an
             // authority the binary refuses every write unless opted in.
@@ -169,10 +164,19 @@ fn the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store() {
             .env(
                 "HTTP_PROXY",
                 format!("http://proxy-user:{PROXY_SECRET}@127.0.0.1:9"),
-            ),
-        READY_BOUND,
-    )
-    .unwrap_or_else(|error| panic!("{error}"));
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
+    );
+
+    let Some(stderr) = child.0.stderr.take() else {
+        panic!("the binary was spawned without a stderr pipe")
+    };
+    let log = Arc::new(Mutex::new(String::new()));
+    // Wait for the bound address before probing the configured S3 store.
+    let (addr, finished) = shipped_readiness::read(stderr, &log, READY_BOUND, None);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -247,10 +251,31 @@ fn the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store() {
          {write_seen:?}"
     );
 
-    let _delivered = send_signal(child.0.id(), "TERM");
-    let _status = wait_for_exit(child, READY_BOUND, &log, None);
+    stop_s3_child(&mut child, "TERM", &log);
+    finished.require_eof(READY_BOUND, &log, "--- binary stderr ---\n");
     drop(runtime);
     drop(stall);
+}
+
+fn stop_s3_child(child: &mut ChildGuard, signal: &str, log: &Arc<Mutex<String>>) {
+    signal::require_delivery(&child.0, signal);
+    let _status = signal::require_exit(child, READY_BOUND, || captured(log));
+}
+
+#[test]
+fn s3_fixture_refuses_failed_signal_delivery() {
+    let mut child = ChildGuard(
+        Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawning the signal fixture: {error}")),
+    );
+    let log = Arc::new(Mutex::new(String::new()));
+    let failure = std::panic::catch_unwind(move || stop_s3_child(&mut child, "NOT-A-SIGNAL", &log))
+        .expect_err("a rejected signal must fail fixture shutdown");
+    let message = failure.downcast_ref::<String>().expect("signal diagnostic");
+    assert!(message.contains("/bin/kill -NOT-A-SIGNAL"), "{message}");
+    assert!(message.contains("failed:"), "{message}");
 }
 
 /// **An unknown discriminant refuses to start, naming the variable.**
@@ -259,8 +284,8 @@ fn the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store() {
 /// the process entry point with `GRANARY_STORE=disk:`.
 #[test]
 fn an_unknown_store_form_refuses_to_start_naming_the_variable() {
-    let dir = scratch("shipped-store-config-unknown");
-    let (chain, key) = mint_into(&dir);
+    let dir = scratch_dir("shipped-store-config-unknown");
+    let (chain, key) = mint_into(dir.path());
 
     // Bound the wait so a binary that accepts the unknown form fails the test promptly.
     let output = output::output_within(
@@ -287,7 +312,8 @@ fn an_unknown_store_form_refuses_to_start_naming_the_variable() {
 
 #[test]
 fn unshielded_startup_checks_the_store_before_wire_settings() -> std::io::Result<()> {
-    let (chain, key) = mint_into(&scratch("shipped-wire-snapshot-store-precedence"));
+    let dir = scratch_dir("shipped-wire-snapshot-store-precedence");
+    let (chain, key) = mint_into(dir.path());
     assert_startup_refusal(
         server_command(&chain, &key).env("GRANARY_WIRE_RUN_ID", "incomplete-wire-trio"),
         "startup failed: GRANARY_STORE is not set; it names the store form, \"memory:\" or \"s3:\"",
@@ -296,7 +322,8 @@ fn unshielded_startup_checks_the_store_before_wire_settings() -> std::io::Result
 
 #[test]
 fn unshielded_startup_checks_the_s3_endpoint_before_wire_settings() -> std::io::Result<()> {
-    let (chain, key) = mint_into(&scratch("shipped-wire-snapshot-endpoint-precedence"));
+    let dir = scratch_dir("shipped-wire-snapshot-endpoint-precedence");
+    let (chain, key) = mint_into(dir.path());
     assert_startup_refusal(
         server_command(&chain, &key)
             .envs(s3_env::settings("file://127.0.0.1:9"))
@@ -308,15 +335,54 @@ fn unshielded_startup_checks_the_s3_endpoint_before_wire_settings() -> std::io::
 #[test]
 fn unshielded_shutdown_at_readiness_writes_wire_snapshot() -> Result<(), Box<dyn std::error::Error>>
 {
-    let dir = scratch("shipped-unshielded-wire-snapshot");
-    let (chain, key) = mint_into(&dir);
-    let snapshot = dir.join("wire-snapshot.json");
+    let dir = scratch_dir("shipped-unshielded-wire-snapshot");
+    let (chain, key) = mint_into(dir.path());
+    let snapshot = dir.path().join("wire-snapshot.json");
     let run_id = "unshielded-readiness-drain";
     let server = spawn_ready_server(
         request_server_snapshot(&mut memory_server_command(&chain, &key), &snapshot, run_id),
         READY_BOUND,
     )?;
     assert_snapshot_after_sigterm(server, &snapshot, run_id, Duration::ZERO, 0)?;
+    Ok(())
+}
+
+struct ReadyServer {
+    child: ChildGuard,
+    addr: SocketAddr,
+    log: Arc<Mutex<String>>,
+}
+
+fn spawn_ready_server(command: &mut Command, bound: Duration) -> std::io::Result<ReadyServer> {
+    let mut child = ChildGuard(
+        command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let stderr = child
+        .0
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("the binary was spawned without a stderr pipe"))?;
+    let log = Arc::new(Mutex::new(String::new()));
+    let (addr, _finished) = shipped_readiness::read(stderr, &log, bound, None);
+    Ok(ReadyServer { child, addr, log })
+}
+
+const SIGNAL_SETTLE: Duration = Duration::from_millis(400);
+
+fn require_running_before_signal(child: &mut ChildGuard) -> std::io::Result<()> {
+    require_running_for(child, SIGNAL_SETTLE)
+}
+
+fn require_running_for(child: &mut ChildGuard, settle: Duration) -> std::io::Result<()> {
+    // Signal delivery can succeed for an exited, unreaped child.
+    if let Some(status) = child.wait_within(settle)? {
+        return Err(std::io::Error::other(format!(
+            "the binary exited {status} before the signal"
+        )));
+    }
     Ok(())
 }
 
@@ -334,13 +400,11 @@ fn assert_sigterm_drained_with(
 ) -> std::io::Result<()> {
     require_running_for(&mut child, settle)?;
     before_signal()?;
-    assert!(
-        send_signal(child.0.id(), "TERM")?.success(),
-        "{}",
-        captured(log)
-    );
+    signal::send(&child.0, "TERM").map_err(|error| {
+        std::io::Error::new(error.kind(), format!("{error}\n{}", captured(log)))
+    })?;
     assert_eq!(
-        wait_for_exit(child, READY_BOUND, log, None).code(),
+        signal::require_exit(&mut child, READY_BOUND, || captured(log)).code(),
         Some(granary_server::EXIT_DRAINED),
         "{}",
         captured(log)
@@ -392,41 +456,107 @@ fn assert_snapshot_after_sigterm(
     Ok(())
 }
 
-/// An out-of-vocabulary `GRANARY_WIRE_ROLE` refuses to
-/// start, naming the trio — and does so BEFORE the listener ever binds,
-/// exactly the process-level shape
-/// `an_unknown_store_form_refuses_to_start_naming_the_variable` above
-/// proves for the store. `wire_snapshot_env`'s own doc claims this is a
-/// startup refusal "like any other misconfigured variable, never a
-/// failure discovered only after a whole run has already been served" —
-/// this row checks the refusal through the process entry point with
-/// a malformed role value.
-///
-/// The store is `memory:` — legal — so a bad role is the ONLY possible
-/// refusal reason a passing row could report.
+#[tokio::test]
+async fn rejects_malformed_rust_log_before_readiness() {
+    let dir = scratch_dir("binary-rust-log");
+    let (chain, key) = mint_into(dir.path());
+    let connector = tls_connector(&chain);
+    let reserved = TcpListener::bind("127.0.0.1:0")
+        .unwrap_or_else(|error| panic!("reserve a loopback address: {error}"));
+    let addr = reserved
+        .local_addr()
+        .unwrap_or_else(|error| panic!("reserved address: {error}"));
+    drop(reserved);
+
+    let stderr = dir.path().join("stderr");
+    for (value, rejects) in [
+        (Some("probe=debug"), false),
+        (Some("probe=debug,other=notalevel"), true),
+        (Some("probe=debug, é=notalevel"), true),
+        (None, false),
+    ] {
+        let mut command = memory_server_command(&chain, &key);
+        command
+            .env("GRANARY_LISTEN", addr.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(
+                std::fs::File::create(&stderr)
+                    .unwrap_or_else(|error| panic!("open fixture stderr: {error}")),
+            );
+        if let Some(value) = value {
+            command.env("RUST_LOG", value);
+        } else {
+            command.env_remove("RUST_LOG");
+        }
+        let mut child = process::ChildGuard(
+            command
+                .spawn()
+                .unwrap_or_else(|error| panic!("spawn server with RUST_LOG={value:?}: {error}")),
+        );
+        let status = tokio::time::timeout(
+            READY_BOUND,
+            wait_for_tls_or_exit(&mut child, addr, &connector),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("RUST_LOG={value:?}: server neither became ready nor exited"));
+        let log = std::fs::read_to_string(&stderr)
+            .unwrap_or_else(|error| panic!("read fixture stderr: {error}"));
+        if rejects {
+            let status = status.unwrap_or_else(|| {
+                panic!("RUST_LOG={value:?} reached readiness\n{log}");
+            });
+            assert_eq!(status.code(), Some(EXIT_STARTUP_FAILED), "{log}");
+            assert!(log.contains("malformed RUST_LOG"), "{log}");
+            assert!(!log.contains(READY_KEY), "{log}");
+        } else {
+            assert!(
+                status.is_none(),
+                "RUST_LOG={value:?} exited: {status:?}\n{log}"
+            );
+        }
+    }
+}
+
+/// `probe=debug` filters out the readiness log. Use the fixture certificate
+/// to authenticate the listener on the released loopback port.
+async fn wait_for_tls_or_exit(
+    child: &mut process::ChildGuard,
+    addr: SocketAddr,
+    connector: &TlsConnector,
+) -> Option<ExitStatus> {
+    let mut poll = tokio::time::interval(Duration::from_millis(10));
+    loop {
+        poll.tick().await;
+        // Bound each handshake so a listener without the fixture certificate
+        // cannot prevent the child exit check.
+        if let Ok(Ok(_stream)) =
+            tokio::time::timeout(Duration::from_millis(100), tls::connect(addr, connector)).await
+        {
+            return None;
+        }
+        if let Some(status) = child
+            .0
+            .try_wait()
+            .unwrap_or_else(|error| panic!("poll server exit: {error}"))
+        {
+            return Some(status);
+        }
+    }
+}
+
+/// An out-of-vocabulary `GRANARY_WIRE_ROLE` must be reported before
+/// listener setup. Both settings are invalid so the diagnostic identifies
+/// which validation ran first.
 #[test]
 fn a_role_outside_the_closed_vocabulary_refuses_to_start_before_serving() {
-    let dir = scratch("shipped-wire-snapshot-bad-role");
-    let (chain, key) = mint_into(&dir);
-    let snapshot_dest = dir.join("wire-snapshot.json");
+    let dir = scratch_dir("shipped-wire-snapshot-bad-role");
+    let (chain, key) = mint_into(dir.path());
+    let snapshot_dest = dir.path().join("wire-snapshot.json");
 
-    let output = output::output_within(
-        memory_server_command(&chain, &key)
-            .env("GRANARY_WIRE_SNAPSHOT", &snapshot_dest)
-            .env("GRANARY_WIRE_RUN_ID", "run-1")
-            .env("GRANARY_WIRE_ROLE", "not-a-real-role"),
-        READY_BOUND,
-    )
-    .unwrap_or_else(|error| panic!("running the binary: {error}"));
-    let status = output.status;
-    assert_eq!(
-        status.code(),
-        Some(EXIT_STARTUP_FAILED),
-        "a malformed GRANARY_WIRE_ROLE is a startup refusal, not {status:?} — \
-         a process that instead bound a listener and served would mean the \
-         VALUE was never checked before the process ran, only its presence"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut command = memory_server_command(&chain, &key);
+    request_server_snapshot(&mut command, &snapshot_dest, "run-1");
+    let stderr = wire_refusal_before_listening(command.env("GRANARY_WIRE_ROLE", "not-a-real-role"));
     assert!(
         stderr.contains("GRANARY_WIRE_RUN_ID") || stderr.contains("GRANARY_WIRE_ROLE"),
         "the refusal must name the trio at fault: {stderr}"
@@ -449,7 +579,8 @@ fn a_role_outside_the_closed_vocabulary_refuses_to_start_before_serving() {
 /// and silently writable would open the store to every TLS peer.
 #[test]
 fn a_malformed_unauthenticated_writes_value_refuses_to_start_before_serving() {
-    let (chain, key) = mint_into(&scratch("shipped-unauthenticated-writes-bad-value"));
+    let dir = scratch_dir("shipped-unauthenticated-writes-bad-value");
+    let (chain, key) = mint_into(dir.path());
     let output = memory_server_command(&chain, &key)
         .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "yes")
         .guarded_output()
@@ -470,7 +601,8 @@ fn a_malformed_unauthenticated_writes_value_refuses_to_start_before_serving() {
 /// The shipped binary enforces the no-authority write policy on the wire.
 #[test]
 fn unauthenticated_storage_writes_require_an_explicit_opt_in() {
-    let (chain, key) = mint_into(&scratch("shipped-unauthenticated-writes-policy"));
+    let dir = scratch_dir("shipped-unauthenticated-writes-policy");
+    let (chain, key) = mint_into(dir.path());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -501,11 +633,18 @@ fn unauthenticated_storage_writes_require_an_explicit_opt_in() {
         if let Some(value) = setting {
             command.env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", value);
         }
-        let ReadyServer {
-            child: _child,
-            addr,
-            log,
-        } = spawn_ready_server(&mut command, READY_BOUND).unwrap_or_else(|error| panic!("{error}"));
+        let mut child = ChildGuard(
+            command
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
+        );
+        let Some(stderr) = child.0.stderr.take() else {
+            panic!("the binary was spawned without a stderr pipe");
+        };
+        let log = Arc::new(Mutex::new(String::new()));
+        let (addr, finished) = shipped_readiness::read(stderr, &log, READY_BOUND, None);
 
         // GET meta must reach the store and find the object only if PUT succeeded.
         for (arm, request, expected_status) in [
@@ -541,6 +680,8 @@ fn unauthenticated_storage_writes_require_an_explicit_opt_in() {
                 );
             }
         }
+        drop(child);
+        finished.require_eof(READY_BOUND, &log, "--- binary stderr ---\n");
     }
 }
 
@@ -571,7 +712,8 @@ fn startup_refusal(command: &mut Command) -> std::io::Result<String> {
 
 #[test]
 fn unshielded_s3_startup_requires_a_bucket_name() -> std::io::Result<()> {
-    let (chain, key) = mint_into(&scratch("shipped-store-config-missing-bucket"));
+    let dir = scratch_dir("shipped-store-config-missing-bucket");
+    let (chain, key) = mint_into(dir.path());
     assert_startup_refusal(
         s3_server_command(&chain, &key, SocketAddr::from(([127, 0, 0, 1], 9)))
             .env_remove(ENV_STORE_BUCKET)
@@ -580,48 +722,55 @@ fn unshielded_s3_startup_requires_a_bucket_name() -> std::io::Result<()> {
     )
 }
 
-/// `GRANARY_WIRE_SNAPSHOT=""` — an unexpanded
-/// shell variable's shape — refuses to start, naming the path, rather
-/// than passing startup and only producing a symptom at shutdown: a stray
-/// `.tmp` in the server's OWN current working directory and a silent
-/// non-write at `EXIT_DRAINED`.
-///
-/// The store is `memory:` and the run id/role are both legal, so an
-/// empty PATH is the only possible refusal reason a passing row could
-/// report.
-#[test]
-fn an_empty_wire_snapshot_path_refuses_to_start_before_serving() {
-    let dir = scratch("shipped-wire-snapshot-empty-path");
-    let (chain, key) = mint_into(&dir);
-
+#[track_caller]
+fn wire_refusal_before_listening(command: &mut Command) -> String {
+    // If listener setup runs first, the invalid port wins. This witnesses the
+    // order even when an immediate process exit could discard a queued log.
     let output = output::output_within(
-        request_server_snapshot(
-            &mut memory_server_command(&chain, &key),
-            Path::new(""),
-            "run-1",
-        ),
+        command.env("GRANARY_LISTEN", "127.0.0.1:invalid-port"),
         READY_BOUND,
     )
     .unwrap_or_else(|error| panic!("running the binary: {error}"));
-    let status = output.status;
-    assert_eq!(
-        status.code(),
-        Some(EXIT_STARTUP_FAILED),
-        "an empty GRANARY_WIRE_SNAPSHOT is a startup refusal, not {status:?} — a \
-         process that instead bound a listener and served would mean the PATH \
-         was never checked, only run_id/role"
+    let stderr = String::from_utf8(output.stderr)
+        .unwrap_or_else(|error| panic!("reading binary stderr: {error}"));
+    assert_eq!(output.status.code(), Some(EXIT_STARTUP_FAILED), "{stderr}");
+    assert!(!stderr.contains(READY_KEY), "announced readiness: {stderr}");
+    assert!(
+        !stderr.contains("startup failed: GRANARY_LISTEN="),
+        "listener setup ran before wire snapshot validation: {stderr}"
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr
+}
+
+/// `GRANARY_WIRE_SNAPSHOT=""` refuses startup before listener setup and
+/// names the invalid setting. `write_server_snapshot` also validates the
+/// destination before accessing the filesystem at shutdown.
+///
+/// The listener address is also invalid. The empty destination must win
+/// so this row observes wire validation before listener setup.
+#[test]
+fn an_empty_wire_snapshot_path_refuses_to_start_before_serving() {
+    let dir = scratch_dir("shipped-wire-snapshot-empty-path");
+    let workdir = dir
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|error| panic!("resolving {}: {error}", dir.path().display()));
+    let (chain, key) = mint_into(&workdir);
+
+    let mut command = memory_server_command(&chain, &key);
+    request_server_snapshot(&mut command, Path::new(""), "run-1");
+    let stderr = wire_refusal_before_listening(command.current_dir(&workdir));
     assert!(
         stderr.contains("GRANARY_WIRE_SNAPSHOT"),
         "the refusal must name the variable at fault: {stderr}"
     );
-    // If startup accepts an empty snapshot path, shutdown creates a
-    // stray `.tmp` in the process's CWD at shutdown. A startup refusal
-    // must not reach far enough to create anything, anywhere, so this
-    // checks the one directory this test owns and controls.
-    let stray: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()))
+    assert!(
+        stderr.contains("the wire-snapshot destination path is empty"),
+        "the refusal must identify the empty destination: {stderr}"
+    );
+    // Check for startup side effects in the child's working directory.
+    let stray: Vec<_> = std::fs::read_dir(&workdir)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", workdir.display()))
         .filter_map(Result::ok)
         .map(|entry| entry.file_name())
         .collect();
@@ -648,8 +797,8 @@ fn an_empty_wire_snapshot_path_refuses_to_start_before_serving() {
 fn a_non_utf8_wire_snapshot_path_refuses_to_start_naming_the_variable() {
     use std::os::unix::ffi::OsStrExt as _;
 
-    let dir = scratch("shipped-wire-snapshot-non-utf8-path");
-    let (chain, key) = mint_into(&dir);
+    let dir = scratch_dir("shipped-wire-snapshot-non-utf8-path");
+    let (chain, key) = mint_into(dir.path());
     // A byte string that is not valid UTF-8 in any encoding: 0xFF and
     // 0xFE are not valid UTF-8 leading or continuation bytes anywhere.
     let bad_path = std::ffi::OsStr::from_bytes(b"/tmp/snapshot-\xff\xfe.json");
@@ -723,8 +872,8 @@ const REFUSAL_FANOUT: usize = 32;
 /// catching it.
 #[test]
 fn every_startup_refusal_carries_its_reason_under_parallel_spawns() {
-    let dir = scratch("shipped-store-config-fanout");
-    let (chain, key) = mint_into(&dir);
+    let dir = scratch_dir("shipped-store-config-fanout");
+    let (chain, key) = mint_into(dir.path());
 
     // SPAWNED FIRST, ALL OF THEM, then collected: the children have to
     // contend with each other, which they cannot do if each is waited
@@ -753,14 +902,9 @@ fn every_startup_refusal_carries_its_reason_under_parallel_spawns() {
     }
     drop(sender);
 
-    // BOUNDED, for the reason the single-spawn row above states: the
-    // regression that makes a child never exit would turn an unbounded
-    // wait into a gate that reports nothing at all. The bound is on the
-    // PIPE, which is the same bound: a child that never exits never
-    // closes its stderr, so it never reaches the reap below. And the
-    // pipe is read to EOF before the reap, so a reason still in flight
-    // when the process exits is still collected — which is what makes a
-    // MISSING reason a real loss rather than a race in this test.
+    // Bound the pipe wait so the test can report when a child never exits
+    // and keeps stderr open. Reading the pipe through EOF before reaping
+    // captures any reason still in flight when the child exits.
     let mut collected: Vec<(Vec<u8>, ExitStatus)> = Vec::with_capacity(REFUSAL_FANOUT);
     for _ in 0..REFUSAL_FANOUT {
         match receiver.recv_timeout(READY_BOUND) {
@@ -933,8 +1077,8 @@ fn kill_unreaped(spawned: &mut [Spawned]) -> Vec<u32> {
 /// signalled the reaped pid and skipped a live one.
 #[test]
 fn the_fanout_cleanup_never_signals_a_pid_it_has_already_reaped() {
-    let dir = scratch("shipped-store-config-cleanup");
-    let (chain, key) = mint_into(&dir);
+    let dir = scratch_dir("shipped-store-config-cleanup");
+    let (chain, key) = mint_into(dir.path());
     let mut spawned: Vec<Spawned> = (0..3).map(|_| Spawned::refusing(&chain, &key)).collect();
 
     let still_held: Vec<u32> = spawned.iter().skip(1).map(|one| one.pid).collect();
@@ -1208,54 +1352,52 @@ async fn response_head_refuses_eof_before_the_header_terminator() {
     );
 }
 
-/// A TLS-1.3 client trusting exactly the anchor `mint_into` wrote, and
-/// offering exactly `http/1.1`.
 async fn tls_connect(addr: SocketAddr, trust: &Path) -> tokio_rustls::client::TlsStream<TcpStream> {
-    let mut roots = RootCertStore::empty();
-    let anchors = CertificateDer::pem_file_iter(trust)
-        .unwrap_or_else(|error| panic!("opening {}: {error}", trust.display()));
-    for anchor in anchors {
-        let anchor = anchor.unwrap_or_else(|error| panic!("reading {}: {error}", trust.display()));
-        roots
-            .add(anchor)
-            .unwrap_or_else(|error| panic!("trusting the anchor: {error}"));
-    }
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
-
-    let name = ServerName::try_from(HOST).unwrap_or_else(|error| panic!("server name: {error}"));
-    let stream = TcpStream::connect(addr)
+    tls::connect(addr, &tls_connector(trust))
         .await
-        .unwrap_or_else(|error| panic!("connect {addr}: {error}"));
-    TlsConnector::from(Arc::new(config))
-        .connect(name, stream)
-        .await
-        .unwrap_or_else(|error| panic!("tls connect: {error}"))
+        .unwrap_or_else(|error| panic!("tls connect to {addr}: {error}"))
 }
 
-/// Mint a self-signed leaf into `dir` as the PEM pair the binary reads.
-fn mint_into(dir: &Path) -> (PathBuf, PathBuf) {
-    let key_pair = rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("keypair: {error}"));
-    let mut params = rcgen::CertificateParams::new(vec![HOST.to_owned(), "127.0.0.1".to_owned()])
-        .unwrap_or_else(|error| panic!("params: {error}"));
-    params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, HOST);
-    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-    let leaf = params
-        .self_signed(&key_pair)
-        .unwrap_or_else(|error| panic!("self-sign: {error}"));
+#[test]
+fn shipped_readiness_waits_for_the_listening_event() {
+    let stderr = &b"{\"message\":\"starting\",\"addr\":\"127.0.0.1:1234\"}\n\
+                     {\"message\":\"listening\",\"addr\":\"127.0.0.1:4321\"}\n"[..];
+    let log = Arc::new(Mutex::new(String::new()));
+    let (addr, finished) = shipped_readiness::read(stderr, &log, READY_BOUND, None);
+    assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], 4321)));
+    finished.require_eof(READY_BOUND, &log, "");
+}
 
-    let chain = dir.join("chain.pem");
-    let key = dir.join("key.pem");
-    std::fs::write(&chain, leaf.pem())
-        .unwrap_or_else(|error| panic!("writing {}: {error}", chain.display()));
-    std::fs::write(&key, key_pair.serialize_pem())
-        .unwrap_or_else(|error| panic!("writing {}: {error}", key.display()));
-    (chain, key)
+#[test]
+fn shipped_readiness_rejects_an_unbound_port() {
+    let readiness = &b"{\"message\":\"listening\",\"addr\":\"127.0.0.1:0\"}\n"[..];
+    let log = Arc::new(Mutex::new(String::new()));
+    let failure =
+        std::panic::catch_unwind(|| shipped_readiness::read(readiness, &log, READY_BOUND, None))
+            .expect_err("readiness must report the resolved port");
+    let message = failure
+        .downcast_ref::<String>()
+        .expect("readiness diagnostic");
+    assert!(
+        message.contains("expected a bound readiness address"),
+        "{message}"
+    );
+}
+
+#[test]
+fn shipped_readiness_reports_a_stderr_read_error() {
+    let invalid_utf8 = &b"\xff\n"[..];
+    let log = Arc::new(Mutex::new(String::new()));
+    let failure =
+        std::panic::catch_unwind(|| shipped_readiness::read(invalid_utf8, &log, READY_BOUND, None))
+            .expect_err("invalid UTF-8 must fail the stderr read");
+    let message = failure
+        .downcast_ref::<String>()
+        .expect("readiness diagnostic");
+    assert!(
+        message.contains("stream did not contain valid UTF-8"),
+        "{message}"
+    );
 }
 
 /// A fresh directory under cargo's per-crate test temporary.

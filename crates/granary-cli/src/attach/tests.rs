@@ -5285,22 +5285,30 @@ fn daemon_backend_forwards_create_write_and_live_lookup() {
     );
 }
 
+fn empty_mount_snapshot(include_root: bool, uid: u32) -> Result<Snapshot, SnapshotError> {
+    let built = granary_core::manifest::build_dir(&[]).unwrap();
+    let nodes = if include_root {
+        built.nodes.into_iter().collect()
+    } else {
+        BTreeMap::new()
+    };
+    Snapshot::new(
+        nodes,
+        built.root,
+        granary_core::sheaf::Timestamp { secs: 1, nanos: 0 },
+        granary_core::manifest::TreeStats::default(),
+        granary_vfs::AttrPolicy { uid, gid: 0 },
+        granary_fuse::FUSE_SERVE_LIMITS,
+    )
+}
+
 /// A view install reaches the session the daemon's wrapper owns, through
 /// the same adapter the kernel is served from, and the wrapper still
 /// records the session's shutdown for `main`.
 #[test]
 fn daemon_view_binding_reaches_the_session_and_keeps_shutdown_reporting() {
     use granary_fuse::MountBackend as _;
-    let built = granary_core::manifest::build_dir(&[]).unwrap();
-    let snapshot = granary_vfs::Snapshot::new(
-        built.nodes.into_iter().collect(),
-        built.root,
-        granary_core::sheaf::Timestamp { secs: 1, nanos: 0 },
-        granary_core::manifest::TreeStats::default(),
-        granary_vfs::AttrPolicy { uid: 0, gid: 0 },
-        granary_fuse::FUSE_SERVE_LIMITS,
-    )
-    .unwrap();
+    let snapshot = empty_mount_snapshot(true, 0).unwrap();
     let cache_close = std::sync::Arc::default();
     let mut backend = DaemonBackend {
         session: LiveBackend::default(),
@@ -5932,16 +5940,7 @@ fn support_cache_observation_maps_only_a_held_gate_to_timed_out() {
 
 #[test]
 fn support_collection_observes_the_backend_without_waiting_for_its_gate() {
-    let built = granary_core::manifest::build_dir(&[]).unwrap();
-    let snapshot = granary_vfs::Snapshot::new(
-        built.nodes.into_iter().collect(),
-        built.root,
-        granary_core::sheaf::Timestamp { secs: 1, nanos: 0 },
-        granary_core::manifest::TreeStats::default(),
-        granary_vfs::AttrPolicy { uid: 0, gid: 0 },
-        granary_fuse::FUSE_SERVE_LIMITS,
-    )
-    .unwrap();
+    let snapshot = empty_mount_snapshot(true, 0).unwrap();
     let fs = granary_fuse::GranaryFs::new(
         snapshot,
         DaemonBackend {
@@ -6115,23 +6114,6 @@ fn bundle_configuration_refuses_each_unencodable_count_without_saturation() {
     assert_eq!(refused, 2);
 }
 
-fn read_only_guidance_snapshot(include_root: bool) -> Result<Snapshot, SnapshotError> {
-    let built = granary_core::manifest::build_dir(&[]).unwrap();
-    let nodes = if include_root {
-        built.nodes.into_iter().collect()
-    } else {
-        BTreeMap::new()
-    };
-    Snapshot::new(
-        nodes,
-        built.root,
-        granary_core::sheaf::Timestamp { secs: 1, nanos: 0 },
-        granary_core::manifest::TreeStats::default(),
-        granary_vfs::AttrPolicy { uid: 0, gid: 0 },
-        granary_fuse::FUSE_SERVE_LIMITS,
-    )
-}
-
 #[test]
 fn mount_receipt_emits_exact_read_only_guidance_after_snapshot_preparation() {
     let manifest = GrainId::of(b"requested manifest");
@@ -6169,7 +6151,7 @@ fn mount_receipt_emits_exact_read_only_guidance_after_snapshot_preparation() {
         output.report(&LocalReport::history());
         assert!(
             prepared_read_only_snapshot(
-                read_only_guidance_snapshot(true),
+                empty_mount_snapshot(true, 0),
                 &args,
                 seq,
                 &mut output,
@@ -6194,7 +6176,7 @@ fn mount_receipt_snapshot_failure_emits_only_the_refusal() {
         &["--trust-server"],
     ))
     .unwrap();
-    let failure = read_only_guidance_snapshot(false).unwrap_err();
+    let failure = empty_mount_snapshot(false, 0).unwrap_err();
     let expected = format!("gran mount: {failure}");
     let messages = std::cell::RefCell::new(Vec::new());
     let mut output = Vec::new();
@@ -6232,7 +6214,7 @@ fn mount_receipt_gives_unmount_guidance_when_mountpoint_cannot_be_safely_rendere
             let mut output = Vec::new();
             assert!(
                 prepared_read_only_snapshot(
-                    read_only_guidance_snapshot(true),
+                    empty_mount_snapshot(true, 0),
                     &args,
                     37,
                     &mut output,
@@ -6346,7 +6328,7 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
             assert_eq!(
                 mount_open_diagnostic(&error, &args),
                 format!(
-                    "gran mount: Discovery refused sequence 17 in {mode} mode. {reason} \
+                    "gran mount: Mount refused sequence 17 in {mode} mode. {reason} \
                      To mount the sequence you selected, replace `<selected-seq>` with that number and run `{command} --seq '<selected-seq>'`. \
                      For a confirmed poisoned floor, have the store operator remove the offending root before clearing any saved minimum. \
                      `--reset-floor` affects only the mount-private minimum. See ‘If a mount refuses to start with StaleHead’ in Operating a mount. \
@@ -6375,7 +6357,7 @@ fn mount_stale_head_falls_back_when_retry_arguments_cannot_be_safely_rendered() 
         };
         assert_eq!(
             mount_open_diagnostic(&error, &args),
-            "gran mount: Discovery refused sequence 17 in --trust-server mode. It is below the shared minimum of 200. There is no mount minimum. \
+            "gran mount: Mount refused sequence 17 in --trust-server mode. It is below the shared minimum of 200. There is no mount minimum. \
              Run `gran help mount`. Repeat your original mount command with `--seq` and the sequence you selected. Omit `--reset-floor` and `--force`. \
              The pinned server supplies the root at that sequence."
         );
