@@ -43,15 +43,13 @@ BODY_BYTES = 128 * 1024
 HTML_BYTES = 2 * 1024 * 1024
 RESPONSE_BYTES = 4 * 1024 * 1024
 LOCAL_HTML_CHARS = 2 * 1024 * 1024
-CLASS = re.compile(r"Class: [EIPSR]")
-TASK = re.compile(r"Task: [A-Za-z0-9#./-][A-Za-z0-9 #./-]*")
+DECLARATIONS = ("class", "assisted-by")
+SPACE = re.compile(r"\s+")
 AUTOLINK = re.compile(
     r"<(?:https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+|"
     r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+)>"
 )
 SOURCE_MARKUP = re.compile(r"[<>\[\]`\\&*~]")
-DECLARATIONS = ("class", "assisted-by")
-SPACE = re.compile(r"\s+")
 SPAN = re.compile(r"([1-9][0-9]{0,8}):([1-9][0-9]{0,8})-([1-9][0-9]{0,8}):([1-9][0-9]{0,8})")
 VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 BLOCK = frozenset(
@@ -63,7 +61,6 @@ BLOCK = frozenset(
 DISALLOWED = frozenset("script style template iframe object svg ruby rp rt".split())
 FINAL_MARKUP = frozenset(("p", "br", "a"))
 SVG_GEOMETRY = frozenset(("path", "g", "circle", "rect", "line", "polyline", "polygon", "ellipse"))
-FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
 BIDI_CONTROLS = frozenset(
     "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 )
@@ -118,19 +115,11 @@ def terminal(body):
     start, end = len(prose), len(prose) + len(block)
     if not block or any(not MESSAGE.TRAILER_LINE.fullmatch(line) for line in block):
         raise Refused("body must end with a standalone trailer block")
-    keys = [MESSAGE.trailer_parts(line)[0] for line in block]
-    if keys.count("class") != 1 or keys.count("assisted-by") != 1:
-        raise Refused("terminal block needs one Class and one Assisted-by")
-    class_at, assisted_at = keys.index("class"), keys.index("assisted-by")
-    if assisted_at != class_at + 1 or not CLASS.fullmatch(block[class_at]):
-        raise Refused("Class E/I/P/S/R must immediately precede Assisted-by")
-    if not block[assisted_at].startswith("Assisted-by: ") or not block[assisted_at][13:].strip():
-        raise Refused("Assisted-by needs a nonempty value")
-    if class_at > 1 or any(
-        not TASK.fullmatch(line) or line != line.rstrip(" \t")
-        for line in block[:class_at]
-    ):
-        raise Refused("at most one literal Task trailer may precede Class")
+    try:
+        trailers = [MESSAGE.trailer_parts(line) for line in block]
+        class_at = MESSAGE.complete_trailer_block(block, trailers, "terminal block")
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
     if any(SOURCE_MARKUP.search(AUTOLINK.sub("", line)) for line in block):
         raise Refused("trailer block contains inline markup that can hide source lines")
     return body, start + 1, end, tuple(block), class_at
@@ -338,11 +327,12 @@ class ViewerHTML(HTMLParser):
     handle_pi = handle_decl
 
 
-def visible_assistance(value):
-    return any(
-        unicodedata.category(char)[0] in "LN"
-        and char not in FILLERS
-        for char in value
+def normalize_declaration_text(text):
+    return "".join(
+        char for char in text.translate(LABEL_INITIALS)
+        if unicodedata.category(char)[0] not in "MC"
+        and char not in MESSAGE.FILLERS
+        and char != "\u2800"
     )
 
 
@@ -353,24 +343,13 @@ def is_declaration(line, label, rtl_paragraph=False):
          if unicodedata.bidirectional(char) in ("L", "R", "AL")), None,
     )
     prefix, colon, _value = line.partition(":")
-    prefix = prefix.translate(LABEL_INITIALS)
-    prefix = "".join(
-        char for char in prefix
-        if unicodedata.category(char)[0] not in "MC"
-        and char not in FILLERS
-        and char != "\u2800"
-    )
+    prefix = normalize_declaration_text(prefix)
     if colon and prefix.strip(" \t").casefold() == label:
         return True
     if first_strong not in ("R", "AL") and not rtl_paragraph:
         return False
     # A dir=auto paragraph can visually move a later Latin label to the edge.
-    visible = "".join(
-        char for char in line.translate(LABEL_INITIALS)
-        if unicodedata.category(char)[0] not in "MC"
-        and char not in FILLERS
-        and char != "\u2800"
-    ).casefold()
+    visible = normalize_declaration_text(line).casefold()
     return re.search(r"(?<![a-z0-9])" + re.escape(label) + r"[ \t]*:", visible) is not None
 
 
@@ -407,7 +386,8 @@ def check_body_html(html, raw_block, class_at):
     if final.lines != expected:
         raise Refused("viewer trailer values differ from literal source")
     assisted = final.lines[class_at + 1]
-    if not assisted.startswith("Assisted-by: ") or not visible_assistance(assisted[13:]):
+    _, assistance = MESSAGE.trailer_parts(assisted)
+    if not assisted.startswith("Assisted-by: ") or not MESSAGE.visible_assistance(assistance):
         raise Refused("viewer Assisted-by value is not visible")
     for label in DECLARATIONS:
         count = sum(

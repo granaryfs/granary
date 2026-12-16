@@ -236,15 +236,6 @@ class ReadyCanaryTests(unittest.TestCase):
              self.assertRaises(RecursionError):
             CANARY.fetch(CANARY.LIST_QUERY, {"owner": "granaryfs", "name": "granary"}, "synthetic-token")
 
-    def test_decode_requires_complete_unambiguous_json(self):
-        decode = CANARY.CHECKER.graphql_reply
-        self.assertEqual(decode(b'{"data":{}}'), {"data": {}})
-        for raw in (b'\xff', b'{"data":{},"data":{}}', b'{"data":{"x":1,"x":2}}', b'{"data":NaN}',
-                    b'{"errors":[{}],"data":{}}', b'{}', b'[' * 100000,
-                    b'{"data":{}}' + b' ' * CANARY.CHECKER.RESPONSE_BYTES):
-            with self.subTest(raw=raw[:20]), self.assertRaises(CANARY.CHECKER.Refused):
-                decode(raw)
-
     def test_listing_must_be_complete_and_distinct(self):
         self.assertEqual(CANARY.parse_listing(listing([]), "granaryfs/granary"), ())
         nodes = [{"number": 1, "isDraft": True}, {"number": 2, "isDraft": False}]

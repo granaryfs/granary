@@ -16,6 +16,7 @@ ALICE = "Signed-off-by: Alice Example <alice@example.invalid>"
 BOB = "Signed-off-by: Bob Example <bob@example.invalid>"
 BODY = "Explain why the runner check needs a timeout."
 METADATA = "Class: I\nAssisted-by: none"
+INVISIBLE_ASSISTANCE = ("\u3164", "&#32;", "&#x3164;")
 
 
 class MessageTests(unittest.TestCase):
@@ -112,8 +113,15 @@ class MessageTests(unittest.TestCase):
     def test_draft_accepts_a_complete_trailer_block(self):
         self.draft("check runner timeout", f"{BODY}\n\nTask: #28\n{METADATA}\n{ALICE}")
 
+    def test_draft_accepts_assistance_source_spellings(self):
+        for value in ("&#x6e;one", "Codex & ChatGPT", "<editor@example.invalid>",
+                      "<https://example.invalid>", "[Codex](x)", "<span>Codex</span>",
+                      r"[](Codex\)", "[](x)", "<span></span>"):
+            with self.subTest(value=value):
+                self.draft("check runner timeout", f"{BODY}\n\nClass: I\nAssisted-by: {value}")
+
     def test_draft_refuses_invisible_assistance(self):
-        for value in ("\u3164", "&#32;", "&#x3164;"):
+        for value in INVISIBLE_ASSISTANCE:
             with self.subTest(value=value):
                 self.draft("check runner timeout", f"{BODY}\n\nClass: I\nAssisted-by: {value}",
                            "Assisted-by needs a visible value")
@@ -193,7 +201,7 @@ class MessageTests(unittest.TestCase):
                             "Class and Assisted-by must use their literal format")
 
     def test_squash_refuses_invisible_assistance(self):
-        for value in ("\u3164", "&#32;", "&#x3164;"):
+        for value in INVISIBLE_ASSISTANCE:
             with self.subTest(value=value):
                 self.squash(f"check runner timeout\n\n{BODY}\n\nClass: I\nAssisted-by: {value}\n{ALICE}\n",
                             f"{ALICE}\n", "Assisted-by needs a visible value")

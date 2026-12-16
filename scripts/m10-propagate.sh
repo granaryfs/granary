@@ -37,8 +37,7 @@
 # publication; this harness consumes that and MODIFIES NONE OF IT. It cannot
 # even SOURCE it — `stack.sh` dispatches on `$1` at load — so the two
 # predicates this file needs from it (`pid_is_alive`'s zombie handling and
-# `classify_owned_pid`'s identity check) are reimplemented here, with the
-# original's line numbers cited at each site.
+# `classify_owned_pid`'s identity check) are implemented here.
 #
 # THE VENUE IS LINUX, and the tool checks say which half needs what: the
 # WALKER needs `sha256sum`, GNU `find`, `xargs`, `sort`, `tr` and `wc`
@@ -53,17 +52,16 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 STACK_SCRIPT="$REPO_ROOT/scripts/stack.sh"
 GEN_TREE="$REPO_ROOT/scripts/gen-tree.py"
 
-# `stack.sh` hardcodes `target/debug/` (`:12-13`) and is not ours to
-# change; the measurement runs RELEASE binaries. Both profiles are built on
-# both venues, so the two coexist rather than one overwriting the other. This
-# selects the profile for the processes THIS script starts.
+# The `GRAN` and `GRANARY_SERVER` assignments in `stack.sh` select
+# `target/debug/`. The guest setup in `m10-venue.sh` builds both profiles.
+# `PROFILE` selects the build profile for the processes this harness starts
+# and defaults to release for measurement.
 PROFILE="${GRANARY_BUILD_PROFILE:-release}"
 
-# `terminate_pid`'s waiter is `wait_for_death "$pid" 100` — 100 x 0.1 s = 10 s
-# (`stack.sh:172`) — and `SHUTDOWN_DEADLINE` is also 10 s
-# (`granary-net/src/accept.rs:87`). A drain that finishes near the deadline
-# would have its snapshot write racing that SIGKILL, and the SIGKILL wins by
-# leaving no file, so the run is refused and cluster time is burnt for nothing.
+# In `stack.sh`, `terminate_pid` waits 10 s before escalating, the same
+# duration as `SHUTDOWN_DEADLINE` in `granary-net/src/accept.rs`. SIGKILL can
+# interrupt the snapshot write when a drain finishes near that deadline,
+# leaving no file and causing the run to be refused.
 # THE MEASURED SERVER IS THEREFORE NEVER STOPPED WITH `terminate_pid`: it is
 # stopped here, with this bound — the deadline, plus the write, plus margin.
 # The minimum wait is 30 s; this is 45.
@@ -169,7 +167,8 @@ require_unprivileged() {
 
 # ---------------------------------------------------------------- liveness
 #
-# A LOCAL COPY of `stack.sh:25-74`.
+# The liveness predicate follows `pid_is_alive` in `stack.sh` through the
+# second signal probe.
 #
 # The liveness check probes the pid with
 # `kill -0` and then reads its process state.
@@ -208,13 +207,13 @@ pid_is_alive() {
   # `ps` FAILED, which does not by itself mean the observer is restricted:
   # `kill -0` above can succeed while the process is mid-exit and `ps` can
   # then fail a moment later simply because it has finished. Re-ask `kill -0`
-  # NOW to tell the two apart — the same race, and the same remedy, as
-  # `stack.sh:43-53`.
+  # after the failed `ps` to tell the two apart, as `pid_is_alive` does in
+  # `stack.sh`.
   kill -0 "$pid" 2>/dev/null || return 1
   return 0
 }
 
-# `stack.sh:124-144`, the `ps` arm only. The lsof fallback there exists for
+# The `ps` arm of `process_identity` in `stack.sh`. Its lsof fallback is for
 # restricted environments; both measurement venues run ordinary procps, and a weaker
 # identity (the executable path, with no start-time discriminator) is worse
 # than a named refusal for a check whose whole job is to refuse.
@@ -511,11 +510,10 @@ assert_exit_code() {
     || die "$label: exited $got, want $want"
 }
 
-# The stale-`GRAN_ENDPOINT` trap. `stack.sh start` prints `GRAN_ENDPOINT=`
-# for the server IT started (`:546`); a harness that `eval`s that output has
-# the UNMEASURED endpoint in its environment. This harness captures it as
-# STACK_ENDPOINT, never exports GRAN_ENDPOINT, passes `--endpoint` explicitly
-# on every measured command line, and asserts here that the two differ.
+# `start_stack` in `stack.sh` prints `GRAN_ENDPOINT=` for its own server.
+# Evaluating that output would put the unmeasured endpoint in the environment.
+# This harness captures it as `STACK_ENDPOINT`, passes `--endpoint` explicitly
+# on every measured command line, and checks that the two endpoints differ.
 assert_distinct_endpoints() {
   local stack="$1" measured="$2"
   [ -n "$stack" ] || die "the stack endpoint is empty"
@@ -550,14 +548,11 @@ run_measured() {
 
 # --------------------------------------------- THE MEASURED SERVER
 #
-# A SECOND process, and this is FORCED rather than chosen. `stack.sh`
-# starts its server with environment only and no argument beyond the binary
-# (`:456-466`); that start path is not parameterised, so the stack's server
-# can never carry a snapshot path, a run id or a role, and a server given none
-# of the three writes nothing. And its lifetime is wrong anyway: `stack.sh
-# start` publishes the whole initial tree through its own server before it
-# returns (`:505-507`), so that server's request-body total already contains
-# the initial upload, and there is no reset API by design.
+# The measurement needs a second server. In `stack.sh`, `start_stack`
+# invokes its server without setting `GRANARY_WIRE_SNAPSHOT`,
+# `GRANARY_WIRE_RUN_ID`, and `GRANARY_WIRE_ROLE`.
+# It also publishes the initial tree through its own server before returning,
+# so that server's request-body total already includes the initial upload.
 MEASURED_PID=""
 MEASURED_LOG=""
 MEASURED_ADDR=""
@@ -601,10 +596,9 @@ start_measured_server() {
 
   # THE HARNESS NEVER WRITES ITS OWN SERVER'S PID INTO
   # `$stack_state/server.pid` OR `server.identity`. `stack.sh stop` refuses
-  # to signal a live pid whose identity does not match the persisted one
-  # (`classify_owned_pid`, `:566-576`) and `die`s inside `stop_stack` when it
-  # does — and MinIO is then never stopped. The measured server's pid file
-  # lives here, in the harness's own state directory.
+  # to signal a live pid whose current identity differs from the persisted
+  # one. `classify_owned_pid` exits before `stop_stack` can stop MinIO. The
+  # measured server's pid file lives in the harness's own state directory.
   GRANARY_STORE="s3:" \
   GRANARY_STORE_BUCKET="granary-test" \
   GRANARY_STORE_ENDPOINT="http://127.0.0.1:${minio_port}" \
@@ -625,9 +619,8 @@ start_measured_server() {
   MEASURED_EXIT=""
   printf '%s\n' "$MEASURED_PID" > "$harness_state/measured-server.pid"
 
-  # The readiness line, read the way `stack.sh:479-497` reads it: a fresh
-  # log and the spawned pid bind the line to THIS invocation, the server picks
-  # its own ephemeral port, and the poll has a hard ceiling.
+  # As in `start_stack` in `stack.sh`, poll a fresh log while the spawned pid
+  # is alive to read this invocation's ephemeral port within a fixed bound.
   addr=""
   for _ in $(seq 1 100); do
     if ! pid_is_alive "$MEASURED_PID"; then
@@ -657,11 +650,9 @@ start_measured_server() {
   printf '%s\n' "$addr" > "$harness_state/measured-server.addr"
 }
 
-# SIGTERM the STACK's server, with the identity check `classify_owned_pid`
-# performs (`stack.sh:555-578`), so the UNMEASURED server cannot receive
-# traffic by accident. A process pointed at the stale endpoint is then refused
-# a connection and exits non-zero, which converts a silent misroute into a
-# hard failure.
+# SIGTERM the stack's server after checking its identity as
+# `classify_owned_pid` does in `stack.sh`. A process pointed at the stale
+# endpoint gets a connection refusal and exits non-zero, exposing a misroute.
 #
 # It is SIGTERM plus this harness's own waiter, and NOT `terminate_pid`:
 # nothing here may write to the stack's state, and `stack.sh stop` must
@@ -1291,9 +1282,9 @@ instrument_self_test() {
   # waiter never has to wait. In the real run three concurrent clients make the
   # drain take real time, and a 0-second waiter would SIGKILL a server that was
   # mid-write. So the bound is asserted as a NUMBER against the two numbers it
-  # has to beat: `terminate_pid`'s 10 s (`stack.sh:172`), which is also
-  # `SHUTDOWN_DEADLINE` (`granary-net/src/accept.rs:87`), and the required
-  # 30 s floor.
+  # has to beat: 10 s for both `terminate_pid` in `stack.sh` and
+  # `SHUTDOWN_DEADLINE` in `granary-net/src/accept.rs`. The bound must also
+  # meet the 30 s floor.
   if [ "$MEASURED_STOP_WAIT_SECONDS" -ge 30 ] && [ "$MEASURED_STOP_WAIT_SECONDS" -gt 10 ]; then
     row_pass N5 "the measured server's own waiter is ${MEASURED_STOP_WAIT_SECONDS}s — at or above the 30 s survival floor and above the 10 s that is both ${UNSAFE_WAITER_TOKEN}'s bound and SHUTDOWN_DEADLINE"
   else
@@ -1572,9 +1563,9 @@ instrument_self_test() {
   row_pass S1 "the measured server is ready at $MEASURED_ENDPOINT (stack was $STACK_ENDPOINT), pid $MEASURED_PID"
 
   # ------- N4: the identity check refuses to signal a pid it cannot vouch for
-  # `classify_owned_pid` (`stack.sh:566-576`) exists so a stale or recycled
-  # pid naming an unrelated same-user process is never signalled. The copy of
-  # that check in this harness has to be shown to refuse, or it is decoration.
+  # `classify_owned_pid` in `stack.sh` refuses a stale or recycled pid whose
+  # identity differs from the recorded one. This row exercises the equivalent
+  # guard in the harness.
   local stack_pid
   stack_pid="$(sed -n '1p' "$STACK_STATE/server.pid")"
   cp "$STACK_STATE/server.identity" "$W/server.identity.bak"
@@ -2412,16 +2403,11 @@ complement_manifest() {
 
 # --------------------------------------------------- WHERE `n` COMES FROM
 #
-# The stack prints `GRAN_ENDPOINT`/`GRAN_PIN`/`GRAN_ROOT_KEY`/`GRAN_VOLUME`
-# on success (`stack.sh:546-549`) and NOT the seq, so the harness reads it
-# from the stack's own publish log by MATCHING `published <volume> seq <n>
-# epoch <e>` (`granary-cli`'s `report_publish`) — BY PATTERN, NEVER BY
-# LINE POSITION. Position is not stable: `gran publish` prints a three-line
-# key block ONLY when the seed is first generated (`stack.sh:527-528`), so
-# a positional parse reads the key line on a first run and the right line on
-# every later one. Measured on a 320 MB tree on the Tier 2 guest on 2026-09-09:
-# `generated publishing key: …` / `  seed  …` / `  pub   …` /
-# `published rate seq 1 epoch 1` — the line wanted is FOUR.
+# `start_stack` in `stack.sh` prints four environment assignments. The
+# harness gets the sequence number from the stack's publish log by matching
+# `published <volume> seq <n> epoch <e>` from `report_publish` in `granary-cli`.
+# The line position varies because `load_or_create_key_with_identity` can
+# print a three-line announcement when it creates a signing key.
 #
 # THE MATCH IS STRUCTURAL, not a regex over the volume name: `awk` compares
 # whole fields, so a volume name carrying a regex metacharacter cannot widen
@@ -5467,8 +5453,8 @@ propagation_run() {
   # independent enforcement of the route assertion, and one this harness's
   # own refusal scan would catch.
   #
-  # HOME is bound to the stack's state directory the way `stack.sh:505`
-  # binds it: the seed validator walks to HOME, and the key seed lives there.
+  # As in `start_stack` in `stack.sh`, bind HOME to the state directory.
+  # The key seed lives there, and the seed validator walks up to HOME.
   local t_publish_started t_publish_ended
   t_publish_started="$(timeline_mark publish_started)"
   run_measured "publisher" "$H/publisher.json" "$OUT/publish.out" "$OUT/publish.err" 0 \
@@ -5897,8 +5883,8 @@ propagation_run() {
 
   # ------ NEG7: A SERVER SIGKILLED BEFORE ITS RENAME LEAVES NO SNAPSHOT
   #
-  # `terminate_pid`'s waiter is 10 s and `SHUTDOWN_DEADLINE` is 10 s
-  # (`stack.sh:172`, `granary-net/src/accept.rs:87`), so a drain finishing
+  # The 10 s wait in `terminate_pid` in `stack.sh` equals
+  # `SHUTDOWN_DEADLINE` in `granary-net/src/accept.rs`, so a drain finishing
   # near the deadline has its snapshot write RACING a SIGKILL that wins by
   # leaving no file. This row proves the DIRECTION of that trap — no file, and
   # a refusal — by CONSTRUCTING it with a SIGKILL rather than by trying to win

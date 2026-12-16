@@ -1,0 +1,547 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the workspace permission steps in ci.yml without checkout files."""
+
+from pathlib import Path
+import runpy
+from shlex import split
+from string import Template
+import subprocess
+from tempfile import TemporaryDirectory
+from textwrap import dedent
+import unittest
+from unittest.mock import patch
+
+
+SCRIPTS = Path(__file__).resolve().parent
+ROOT = SCRIPTS.parent
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+FORK_GUARD = runpy.run_path(str(SCRIPTS / "check-fork-guard.py"))
+GUARD_NAME = "check runner workspace permissions"
+FUSE_MOUNT_TABLE_SELF_TEST = "the mount-table helper proves its own controls on this runner"
+FUSE_WORKLOADS = (FUSE_MOUNT_TABLE_SELF_TEST,
+                  "stand the stack up, mount, read the sentinel, and run the fuse suite as root",
+                  "Pinned POSIX selection and unlink control")
+FUSE_TEARDOWN_CHECK = FORK_GUARD["FUSE_MOUNT_GATE"]
+FUSE_OWNERSHIP_CHECK = FORK_GUARD["FUSE_OWNERSHIP_GATE"]
+FUSE_SERVER_CHECK = FORK_GUARD["FUSE_SERVER_GATE"]
+FUSE_TEARDOWN_ACTIONS = (
+    'sudo systemctl stop "$unit-suite.scope"',
+    'sudo systemctl stop "$unit-convergence.scope"',
+    'sudo systemctl stop "$unit-daemon.scope"',
+    'sudo systemctl stop "$unit-posix-baseline.scope" "$unit-posix-unlink-control.scope" 2>/dev/null',
+    'sudo systemctl stop "$unit.service"',
+    'sudo journalctl -u "$unit" --no-pager',
+    './scripts/stack.sh stop --state-dir "$RUNNER_TEMP/stack"',
+    'sudo systemctl stop "$unit-stack.scope"',
+    'sudo ./scripts/ci-mounts.sh reap --under "$GRAN_CI_RUN" --gran',
+    'sudo ./scripts/ci-mounts.sh reap --under "$GRAN_CI_POSIX"',
+    'sudo rm -rf "$GRAN_CI_RUN"',
+    'sudo rm -rf "$GRAN_CI_POSIX"',
+)
+FUSE_MOUNT_CHECKS = {
+    path: f"sudo ./scripts/ci-mounts.sh check --under {path}{option}"
+    for path, option in (("/run/gran-ci", " --gran"), ("/var/tmp/gran-ci-posix", ""))
+}
+FUSE_OWNERSHIP_REPAIR = 'sudo find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -exec chown -h "$(id -u):$(id -g)" {} +'
+FUSE_UNIT_LOOKUP = '''units="$(systemctl list-units --all --plain --no-legend 'gran-ci-*')"'''
+FUSE_OWNER_LOOKUP = 'owned="$(sudo find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -print)"'
+FUSE_ACTION_PREFIX = "FUSE action: "
+FUSE_FINALIZERS = {
+    "teardown": {'set +e', *FUSE_TEARDOWN_ACTIONS},
+    FUSE_TEARDOWN_CHECK: {
+        'set -euo pipefail',
+        *FUSE_MOUNT_CHECKS.values(),
+        f"{FUSE_UNIT_LOOKUP} || exit $?",
+        'if [ -n "$units" ]; then',
+        'if [ -e "$GRAN_CI_RUN" ] || [ -L "$GRAN_CI_RUN" ]; then',
+        '''if ! sudo bash -c '[[ ! -e "$1" && ! -L "$1" ]]' bash "$GRAN_CI_POSIX"; then''',
+    },
+    FUSE_OWNERSHIP_CHECK: {
+        'set -euo pipefail',
+        f"{FUSE_OWNER_LOOKUP} || exit $?",
+        'if [ -n "$owned" ]; then',
+        FUSE_OWNERSHIP_REPAIR,
+    },
+}
+FUSE_FAILURES = {
+    FUSE_TEARDOWN_CHECK: {
+        "unit": "a gran-ci unit survived teardown",
+        "run": "this run's directory survived teardown",
+        "posix": "could not verify removal of the POSIX work directory",
+    },
+    FUSE_OWNERSHIP_CHECK: {
+        "owner": "entries in the workspace owned by someone other than",
+    },
+}
+FUSE_FIXTURE = r'''
+record_fuse_action() {
+    printf 'FUSE action: %s\n' "$*"
+    if [ "${FUSE_FIXTURE_FAILURE:-}" = "$*" ]; then
+        return 47
+    fi
+}
+function ./scripts/stack.sh {
+    record_fuse_action ./scripts/stack.sh "$@"
+}
+systemctl() {
+    if [ "$FUSE_FIXTURE_FAILURE" = systemctl ]; then
+        return 47
+    fi
+    if [ "$FUSE_FIXTURE_FAILURE" = unit ]; then
+        echo 'gran-ci-fixture.scope'
+    fi
+}
+sudo() {
+    case "$1:$2" in
+        systemctl:stop|journalctl:-u|./scripts/ci-mounts.sh:reap|rm:-rf)
+            record_fuse_action sudo "$@" ;;
+        ./scripts/ci-mounts.sh:check)
+            if [ "$FUSE_FIXTURE_FAILURE" = "$4" ]; then
+                printf 'cannot read mount table under %s\n' "$4" >&2
+                return 2
+            fi ;;
+        bash:-c) command "$@" ;;
+        find:*)
+            case "${6:-}" in
+                -print)
+                    if [ "$FUSE_FIXTURE_FAILURE" = find ]; then
+                        return 47
+                    fi
+                    if [ "$FUSE_FIXTURE_FAILURE" = owner ]; then
+                        printf '%s\n' "$GITHUB_WORKSPACE/foreign-owned"
+                    fi ;;
+                -exec) record_fuse_action "$7" ;;
+                *) return 2 ;;
+            esac ;;
+        *) return 2 ;;
+    esac
+}
+'''
+
+
+class WorkspacePermissions(unittest.TestCase):
+    def ci_steps(self, text):
+        lines = FORK_GUARD["uncommented"](text)
+        jobs = FORK_GUARD["jobs"](lines, WORKFLOW.name)
+        workers = runpy.run_path(str(SCRIPTS / "ci-changes.py"))["worker_ids"]()
+        for job in (*workers, "ci-green"):
+            if job != "candidate-identity":
+                parsed = FORK_GUARD["public_mapping"](jobs[job], 4)
+                if job == "fuse":
+                    header = FORK_GUARD["public_mapping"](FORK_GUARD["workflow_preamble"](lines), 0)
+                    FORK_GUARD["check_fuse_finalizer_working_directory"](header, parsed)
+                yield job, parsed["steps"]
+
+    def edit_named_step(self, text, job, name, edit):
+        start, end = FORK_GUARD["job_span"](text, job)
+        lines = text[start:end].splitlines(keepends=True)
+        indices = [index for index, line in enumerate(lines)
+                   if line.startswith("      - name:") and FORK_GUARD["value"](line) == name]
+        self.assertEqual(len(indices), 1, f"expected one step named {name} in {job}")
+        index, = indices
+        lines[index] = edit(lines[index])
+        return text[:start] + "".join(lines) + text[end:]
+
+    def assert_step_omits_fields(self, step, fields, message):
+        self.assertTrue(fields.isdisjoint(key.casefold() for key in step), message)
+
+    def run_workflow_step(self, step, *, cwd, env, setup=""):
+        command = dedent(step["run"].removeprefix("|\n"))
+        return subprocess.run(
+            ["bash", "-e", "-c", setup + command], cwd=cwd,
+            env={"PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True, timeout=5,
+        )
+
+    def assert_ci_guards_run_immediately_after_checkout(self, text):
+        for job, steps in self.ci_steps(text):
+            self.assertTrue(steps[0].get("uses", "").startswith("actions/checkout@"), job)
+            guard = steps[1]
+            self.assertEqual(guard.get("name"), GUARD_NAME, f"{job}: expected {GUARD_NAME}")
+            self.assert_step_omits_fields(guard, {"if", "continue-on-error", "shell"},
+                                         f"{job}: workspace guard must run and fail closed")
+
+    def test_ci_guards_run_immediately_after_checkout(self):
+        self.assert_ci_guards_run_immediately_after_checkout(WORKFLOW.read_text())
+
+    def test_ci_requires_a_guard_on_new_workers(self):
+        detector = runpy.run_path(str(SCRIPTS / "ci-changes.py"))
+        names = (*detector["SKIPPABLE"], "fixture-worker")
+        workers = detector["worker_ids"](names)
+        workflow = WORKFLOW.read_text() + """\
+  fixture-worker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fixture
+      - run: echo unguarded
+"""
+        with patch.object(runpy, "run_path", return_value={"worker_ids": lambda: workers}):
+            with self.assertRaisesRegex(AssertionError, f"fixture-worker: expected {GUARD_NAME}"):
+                self.assert_ci_guards_run_immediately_after_checkout(workflow)
+
+    def test_ci_rejects_skipped_or_softened_workspace_guards(self):
+        workflow = WORKFLOW.read_text()
+        detector = runpy.run_path(str(SCRIPTS / "ci-changes.py"))
+        names = detector["SKIPPABLE"]
+        for first in ("lint", "test ("):
+            order = tuple(sorted(names, key=lambda name: not name.startswith(first)))
+            workers = detector["worker_ids"](order)
+            with patch.object(runpy, "run_path", return_value={"worker_ids": lambda: workers}):
+                for job in ("lint", "fuse"):
+                    for field in ("if: ${{ false }}", "If: false", "continue-on-error: true"):
+                        with self.subTest(first_worker=workers[0], job=job, field=field):
+                            modified = self.edit_named_step(workflow, job, GUARD_NAME,
+                                                            lambda line: f"{line}        {field}\n")
+                            diagnostic = f"{job}: workspace guard must run and fail closed"
+                            with self.assertRaisesRegex(AssertionError, diagnostic):
+                                self.assert_ci_guards_run_immediately_after_checkout(modified)
+
+    def test_fuse_rejects_a_syntax_only_workspace_guard(self):
+        modified = self.edit_named_step(WORKFLOW.read_text(), "fuse", GUARD_NAME,
+                                        lambda line: line + "        shell: bash -n {0}\n")
+        with self.assertRaisesRegex(AssertionError, "fuse: workspace guard must run and fail closed"):
+            self.assert_ci_guards_run_immediately_after_checkout(modified)
+
+    def fuse_steps(self, text):
+        return dict(self.ci_steps(text))["fuse"]
+
+    def fuse_actions(self, result):
+        return [line.removeprefix(FUSE_ACTION_PREFIX) for line in result.stdout.splitlines()
+                if line.startswith(FUSE_ACTION_PREFIX)]
+
+    def assert_fuse_teardown_actions(self, step):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture_id = "fixture"
+            env = {"GRAN_CI_ID": fixture_id, "GRAN_CI_RUN": str(root / "run"),
+                   "GRAN_CI_POSIX": str(root / "posix"), "RUNNER_TEMP": str(root)}
+            values = dict(env, unit=f"gran-ci-{fixture_id}")
+            expected = [
+                " ".join(Template(arg).substitute(values) for arg in split(action.removesuffix(" 2>/dev/null")))
+                for action in FUSE_TEARDOWN_ACTIONS
+            ]
+            for failure in ("", *expected):
+                result = self.run_workflow_step(
+                    step, cwd=root, env={**env, "FUSE_FIXTURE_FAILURE": failure}, setup=FUSE_FIXTURE,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.fuse_actions(result), expected,
+                                 f"FUSE teardown actions (injected failure: {failure or 'none'})")
+
+    def run_fuse_finalizer(self, step, failure):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            run, posix = root / "run", root / "posix"
+            if failure in ("run", "posix"):
+                (root / failure).mkdir()
+            return self.run_workflow_step(
+                step, cwd=root, setup=FUSE_FIXTURE,
+                env={"GITHUB_WORKSPACE": str(root), "GRAN_CI_RUN": str(run),
+                     "GRAN_CI_POSIX": str(posix), "FUSE_FIXTURE_FAILURE": failure},
+            )
+
+    def assert_fuse_finalizer_statuses(self, step):
+        name = step["name"]
+        failures = FUSE_FAILURES[name]
+        if name == FUSE_TEARDOWN_CHECK:
+            failures = {**failures, **{path: f"cannot read mount table under {path}" for path in FUSE_MOUNT_CHECKS}}
+        for failure, diagnostic in (("", ""), *failures.items()):
+            result = self.run_fuse_finalizer(step, failure)
+            if diagnostic:
+                self.assertIn(diagnostic, result.stderr, name)
+                self.assertNotEqual(result.returncode, 0, f"FUSE finalizer must fail: {name} ({failure})")
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+            if name == FUSE_OWNERSHIP_CHECK:
+                self.assertEqual(self.fuse_actions(result), ["chown"] if failure else [], "FUSE ownership repair")
+
+    def assert_fuse_teardown_requires_a_trusted_workspace(self, steps):
+        # The workflow reader preserves scalar spelling, so compare names only in plain form.
+        names = [step.get("name", "") for step in steps]
+        for name in names:
+            self.assertTrue(isinstance(name, str) and not name.startswith(("'", '"', "|", ">")),
+                            "FUSE step names must be plain YAML scalars")
+        for name, required_commands in FUSE_FINALIZERS.items():
+            finalizers = [step for step in steps if step.get("name") == name]
+            self.assertEqual(len(finalizers), 1, f"expected one FUSE finalizer named {name}")
+            step, = finalizers
+            self.assertEqual(step.get("if"),
+                             "${{ always() && steps.workspace-guard.outcome == 'success' }}", name)
+            self.assert_step_omits_fields(step, {"shell"}, f"FUSE finalizer must use the default shell: {name}")
+            self.assert_step_omits_fields(step, {"env"}, f"FUSE finalizer must inherit the job environment: {name}")
+            if name in FUSE_FAILURES:
+                self.assert_step_omits_fields(step, {"continue-on-error"}, f"FUSE finalizer must fail closed: {name}")
+            lines = step.get("run", "").splitlines()
+            if name == "teardown":
+                # Teardown attempts every action. The later checks enforce success.
+                lines = [line.partition(" || ")[0] for line in lines]
+            missing = sorted(required_commands.difference(line.strip() for line in lines))
+            self.assertEqual(missing, [], f"FUSE finalizer is missing commands: {name}")
+            if name == "teardown":
+                self.assert_fuse_teardown_actions(step)
+            else:
+                self.assert_fuse_finalizer_statuses(step)
+        self.assertEqual(steps[1].get("id"), "workspace-guard")
+        for name in FUSE_WORKLOADS:
+            self.assertEqual(names.count(name), 1, f"expected one FUSE workload named {name}")
+        FORK_GUARD["check_fuse_finalizer_order"](steps)
+
+    def test_fuse_teardown_requires_a_trusted_workspace(self):
+        self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(WORKFLOW.read_text()))
+
+    def test_fuse_rejects_disabled_finalizer_bodies(self):
+        steps = self.fuse_steps(WORKFLOW.read_text())
+        for name in FUSE_FINALIZERS:
+            with self.subTest(step=name):
+                modified = [dict(step, run="true") if step.get("name") == name else step for step in steps]
+                with self.assertRaisesRegex(AssertionError, f"FUSE finalizer is missing commands: {name}"):
+                    self.assert_fuse_teardown_requires_a_trusted_workspace(modified)
+
+    def assert_fuse_rejects_run_edit(self, name, original, replacement, diagnostic):
+        steps = self.fuse_steps(WORKFLOW.read_text())
+        step, = [item for item in steps if item.get("name") == name]
+        body = step["run"]
+        self.assertEqual(body.count(original), 1, name)
+        step["run"] = body.replace(original, replacement)
+        with self.assertRaisesRegex(AssertionError, diagnostic):
+            self.assert_fuse_teardown_requires_a_trusted_workspace(steps)
+
+    def test_fuse_rejects_skipped_teardown(self):
+        command = '          unit="gran-ci-$GRAN_CI_ID"'
+        self.assert_fuse_rejects_run_edit(
+            "teardown", command, "          exit 0\n" + command, "FUSE teardown actions",
+        )
+
+    def test_fuse_rejects_teardown_that_exits_after_a_failed_action(self):
+        command = f"          {FUSE_TEARDOWN_ACTIONS[0]} || "
+        self.assert_fuse_rejects_run_edit(
+            "teardown", command + "true", command + "exit 0", "FUSE teardown actions",
+        )
+
+    def test_fuse_rejects_exit_before_ownership_repair(self):
+        repair = f"            {FUSE_OWNERSHIP_REPAIR}"
+        self.assert_fuse_rejects_run_edit(
+            FUSE_OWNERSHIP_CHECK, repair + "\n            exit 1",
+            "            exit 1\n" + repair, "FUSE ownership repair",
+        )
+
+    def test_fuse_rejects_ignored_mount_check_failures(self):
+        for path, check in FUSE_MOUNT_CHECKS.items():
+            with self.subTest(path=path):
+                command = f"          {check}"
+                self.assert_fuse_rejects_run_edit(
+                    FUSE_TEARDOWN_CHECK, command, "          set +e\n" + command,
+                    f"FUSE finalizer must fail: .+ \\({path}\\)",
+                )
+
+    def test_fuse_lookup_failures_are_fatal_without_errexit(self):
+        steps = self.fuse_steps(WORKFLOW.read_text())
+        for name, lookup, failure in (
+                (FUSE_TEARDOWN_CHECK, FUSE_UNIT_LOOKUP, "systemctl"),
+                (FUSE_OWNERSHIP_CHECK, FUSE_OWNER_LOOKUP, "find")):
+            with self.subTest(lookup=failure):
+                step, = [item for item in steps if item.get("name") == name]
+                command = f"          {lookup}"
+                body = step["run"]
+                self.assertEqual(body.count(command), 1, name)
+                modified = dict(step, run=body.replace(command, "          set +e\n" + command))
+                result = self.run_fuse_finalizer(modified, failure)
+                self.assertEqual(result.returncode, 47, f"{name}: {result.stdout}{result.stderr}")
+
+    def test_fuse_rejects_success_exits_on_finalizer_failure(self):
+        steps = self.fuse_steps(WORKFLOW.read_text())
+        for name, failures in FUSE_FAILURES.items():
+            step, = [step for step in steps if step.get("name") == name]
+            lines = step["run"].splitlines(keepends=True)
+            exits = [index for index, line in enumerate(lines) if line.strip() == "exit 1"]
+            self.assertEqual(len(exits), len(failures), name)
+            for index in exits:
+                with self.subTest(step=name, line=index + 1):
+                    mutated = lines.copy()
+                    mutated[index] = mutated[index].replace("exit 1", "exit 0")
+                    modified = [dict(item, run="".join(mutated)) if item is step else item for item in steps]
+                    with self.assertRaisesRegex(AssertionError, "FUSE finalizer must fail"):
+                        self.assert_fuse_teardown_requires_a_trusted_workspace(modified)
+
+    def test_fuse_rejects_premature_or_reordered_finalizers(self):
+        steps = self.fuse_steps(WORKFLOW.read_text())
+        finalizers = [step for step in steps if step.get("name") in FUSE_FINALIZERS]
+        other_steps = [step for step in steps if step.get("name") not in FUSE_FINALIZERS]
+        for workload in FUSE_WORKLOADS:
+            with self.subTest(workload=workload):
+                index = next(i for i, step in enumerate(other_steps) if step.get("name") == workload)
+                modified = other_steps[:index] + finalizers + other_steps[index:]
+                with self.assertRaisesRegex(ValueError, "FUSE finalizers must follow all workloads in order"):
+                    self.assert_fuse_teardown_requires_a_trusted_workspace(modified)
+
+        first, _, last = (steps.index(step) for step in finalizers)
+        steps[first], steps[last] = steps[last], steps[first]
+        with self.assertRaisesRegex(ValueError, "FUSE finalizers must follow all workloads in order"):
+            self.assert_fuse_teardown_requires_a_trusted_workspace(steps)
+
+    def test_fuse_rejects_mount_table_self_test_after_mount_scan(self):
+        steps = self.fuse_steps(WORKFLOW.read_text())
+        workload, = [step for step in steps if step.get("name") == FUSE_MOUNT_TABLE_SELF_TEST]
+        scan, = [step for step in steps if step.get("name") == FUSE_TEARDOWN_CHECK]
+        steps.remove(workload)
+        steps.insert(steps.index(scan) + 1, workload)
+        with self.assertRaisesRegex(ValueError, "FUSE finalizers must follow all workloads in order"):
+            self.assert_fuse_teardown_requires_a_trusted_workspace(steps)
+
+    def test_fuse_rejects_duplicate_finalizer_names(self):
+        workflow = WORKFLOW.read_text()
+        for name in FUSE_FINALIZERS:
+            for quote in ("", "'", '"'):
+                for comment in ("", " # repeated finalizer"):
+                    with self.subTest(step=name, quote=quote, comment=comment):
+                        duplicate = (f"      - name: {quote}{name}{quote}{comment}\n"
+                                     "        if: always()\n        run: echo duplicate\n")
+                        modified = self.edit_named_step(workflow, "fuse", name, lambda line: duplicate + line)
+                        message = ("FUSE step names must be plain YAML scalars" if quote
+                                   else f"expected one FUSE finalizer named {name}")
+                        with self.assertRaisesRegex(AssertionError, message):
+                            self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(modified))
+
+    def test_fuse_rejects_syntax_only_finalizers(self):
+        workflow = WORKFLOW.read_text()
+        for name in FUSE_FINALIZERS:
+            for field in ("shell", "Shell"):
+                with self.subTest(step=name, field=field):
+                    modified = self.edit_named_step(workflow, "fuse", name,
+                                                    lambda line: f"{line}        {field}: bash -n {{0}}\n")
+                    with self.assertRaisesRegex(AssertionError, "FUSE finalizer must use the default shell"):
+                        self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(modified))
+
+    def assert_fuse_workflow_checks(self, variants):
+        process = runpy.run_path(str(SCRIPTS / "check-server-processes.py"))
+        freshness = runpy.run_path(str(SCRIPTS / "check-ci-freshness.py"))
+        workers = freshness["_declared_workers"](freshness["DETECTOR"])
+        with TemporaryDirectory() as directory:
+            fixture = Path(directory) / WORKFLOW.name
+            for label, modified, diagnostic in variants:
+                fixture.write_text(modified)
+                for gate, check in (
+                        ("workspace", lambda: self.assert_fuse_teardown_requires_a_trusted_workspace(
+                            self.fuse_steps(modified))),
+                        ("process", lambda: process["workflow_wiring"](modified, public=True)),
+                        ("freshness", lambda: freshness["inventory"](fixture, workers, public=True)),
+                        ("fork", lambda: FORK_GUARD["check_workflow"](WORKFLOW.name, modified, public=True))):
+                    with self.subTest(variant=label, gate=gate):
+                        if diagnostic is None:
+                            check()
+                        else:
+                            with self.assertRaisesRegex(ValueError, diagnostic):
+                                check()
+
+    def test_fuse_rejects_posix_workload_inside_finalizer_sequence(self):
+        workflow = WORKFLOW.read_text()
+        posix = "      - name: Additional POSIX workload\n        run: bash scripts/ci-posix.sh\n"
+        variants = []
+        for name in ("teardown", FUSE_TEARDOWN_CHECK, FUSE_OWNERSHIP_CHECK, FUSE_SERVER_CHECK):
+            modified = self.edit_named_step(workflow, "fuse", name, lambda line: posix + line)
+            diagnostic = None if name == "teardown" else "FUSE finalizers must follow all workloads in order"
+            variants.append((name, modified, diagnostic))
+        self.assert_fuse_workflow_checks(variants)
+
+    def test_fuse_rejects_finalizer_working_directory_overrides(self):
+        workflow = WORKFLOW.read_text()
+        overrides = {
+            "workflow defaults": workflow.replace(
+                "\njobs:\n", "\nDefaults:\n  run:\n    working-directory: .github\njobs:\n", 1,
+            ),
+            "job defaults": workflow.replace(
+                "\n  fuse:\n", "\n  fuse:\n    Defaults:\n      run:\n        working-directory: .github\n", 1,
+            ),
+        }
+        for name in ("teardown", FUSE_TEARDOWN_CHECK, FUSE_SERVER_CHECK):
+            for field in ("working-directory", "Working-Directory"):
+                overrides[f"{name} {field}"] = self.edit_named_step(
+                    workflow, "fuse", name, lambda line: f"{line}        {field}: .github\n",
+                )
+        diagnostic = "FUSE finalizers must run from the checkout root"
+        for label, modified in overrides.items():
+            self.assertNotEqual(modified, workflow, label)
+        self.assert_fuse_workflow_checks((label, modified, diagnostic) for label, modified in overrides.items())
+
+    def test_fuse_rejects_finalizer_environment_overrides(self):
+        workflow = WORKFLOW.read_text()
+        for name in FUSE_FINALIZERS:
+            for field in ("env", "Env"):
+                with self.subTest(step=name, field=field):
+                    modified = self.edit_named_step(
+                        workflow, "fuse", name,
+                        lambda line: f"{line}        {field}: {{ GRAN_CI_POSIX: /var/tmp/other }}\n",
+                    )
+                    with self.assertRaisesRegex(AssertionError, "FUSE finalizer must inherit the job environment"):
+                        self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(modified))
+
+    def test_fuse_rejects_softened_hard_finalizers(self):
+        workflow = WORKFLOW.read_text()
+        for name in (FUSE_TEARDOWN_CHECK, FUSE_OWNERSHIP_CHECK):
+            for field in ("continue-on-error", "Continue-on-error"):
+                with self.subTest(step=name, field=field):
+                    modified = self.edit_named_step(workflow, "fuse", name,
+                                                    lambda line: f"{line}        {field}: true\n")
+                    with self.assertRaisesRegex(AssertionError, "FUSE finalizer must fail closed"):
+                        self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(modified))
+
+    def test_ci_guards_refuse_malformed_permission_readings(self):
+        setup = """\
+uname() { printf '%s\\n' "$FIXTURE_SYSTEM"; }
+stat() { printf '%s\\n' "$FIXTURE_MODE"; }
+"""
+        for job, steps in self.ci_steps(WORKFLOW.read_text()):
+            guard = steps[1]
+            for system in ("Darwin", "Linux"):
+                for mode in ("", "999", "0000755"):
+                    with self.subTest(job=job, system=system, mode=mode):
+                        result = self.run_workflow_step(
+                            guard, cwd=ROOT, setup=setup,
+                            env={"GITHUB_WORKSPACE": str(ROOT), "RUNNER_NAME": "fixture",
+                                 "FIXTURE_SYSTEM": system, "FIXTURE_MODE": mode},
+                        )
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn(
+                            f"runner fixture: invalid directory permissions: {ROOT}", result.stderr,
+                        )
+
+    def test_ci_guards_check_permissions_without_checkout_files(self):
+        # Guard probes need the validated checkout's ancestors even when the
+        # default temporary directory has an unsafe mode.
+        with (
+            TemporaryDirectory(dir=ROOT) as untrusted,
+            patch("tempfile.tempdir", untrusted),
+            TemporaryDirectory(dir=ROOT) as directory,
+        ):
+            Path(untrusted).chmod(0o775)
+            grandparent = Path(directory).resolve() / "grandparent"
+            parent = grandparent / "parent"
+            checkout = parent / "checkout"
+            checkout.mkdir(parents=True)
+            paths = (checkout, parent, grandparent)
+            for path in paths:
+                path.chmod(0o755)
+            for job, steps in self.ci_steps(WORKFLOW.read_text()):
+                guard, = [step for step in steps if step.get("name") == GUARD_NAME]
+                for path in paths:
+                    for mode, status in ((0o755, 0), (0o1777, 0), (0o775, 1), (0o707, 1)):
+                        with self.subTest(job=job, path=path.name, mode=oct(mode)):
+                            path.chmod(mode)
+                            try:
+                                result = self.run_workflow_step(
+                                    guard, cwd=checkout,
+                                    env={"CDPATH": str(parent), "GITHUB_WORKSPACE": str(checkout),
+                                         "RUNNER_NAME": "fixture"},
+                                )
+                            finally:
+                                path.chmod(0o755)
+                            self.assertEqual(result.returncode, status, result.stderr)
+                            if status:
+                                self.assertIn(
+                                    f"runner fixture: group/other-writable directory without sticky bit: {path}",
+                                    result.stderr,
+                                )
+
+
+if __name__ == "__main__":
+    unittest.main()

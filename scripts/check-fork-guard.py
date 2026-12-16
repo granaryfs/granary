@@ -93,6 +93,10 @@ def uncommented(text):
     return [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
 
+def workflow_preamble(lines):
+    return lines[:lines.index("jobs:")] if "jobs:" in lines else lines
+
+
 def value(line):
     """The scalar after `key:`, without a trailing comment or `${{ }}` wrapper."""
     text = re.sub(r"\s+#.*$", "", line.split(":", 1)[1]).strip()
@@ -145,6 +149,19 @@ def jobs(lines, name):
     if not blocks:
         raise ValueError(f"{name}: no jobs")
     return blocks
+
+
+def job_span(text, job):
+    """Locate a canonical job's source, including comments, for workflow controls."""
+    _, section = text.split("\njobs:\n", 1)
+    offset = len(text) - len(section)
+    headers = list(re.finditer(r"(?m)^  ([A-Za-z0-9_-]+):[^\n]*\n", section))
+    matches = [index for index, header in enumerate(headers) if header[1] == job]
+    if len(matches) != 1:
+        raise ValueError(f"expected one workflow job named {job}")
+    index, = matches
+    end = headers[index + 1].start() if index + 1 < len(headers) else len(section)
+    return offset + headers[index].start(), offset + end
 
 
 def runs_on(body):
@@ -241,7 +258,7 @@ def check_workflow(name, text, public=False, path=None, raw=None):
     if (any(HEAD_REF.search(line.replace(GUARD, "").replace(FORK, "")) for line in lines)
             and any(SECRET.search(line) for line in lines)):
         raise ValueError(f"{name}: checks out a pull request head with secrets")
-    preamble = lines[:lines.index("jobs:")] if "jobs:" in lines else lines
+    preamble = workflow_preamble(lines)
     on = triggers(preamble, name)
     blocks = jobs(lines, name)
     if "ci-green" in blocks and any(re.match(r"defaults:", line) for line in lines):
@@ -467,6 +484,32 @@ def public_bare_if(raw):
     public_expression(raw)
 
 
+FUSE_TEARDOWN = "teardown"
+FUSE_MOUNT_GATE = "no mount or unit may survive this job"
+FUSE_OWNERSHIP_GATE = "nothing root-owned may survive in the workspace"
+FUSE_SERVER_GATE = "no server may survive this job"
+
+
+def check_fuse_finalizer_order(steps):
+    # A later workload could create resources after their teardown or check.
+    finalizers = (FUSE_TEARDOWN, FUSE_MOUNT_GATE, FUSE_OWNERSHIP_GATE, FUSE_SERVER_GATE)
+    if tuple(step.get("name") for step in steps[-len(finalizers):]) != finalizers:
+        raise ValueError("FUSE finalizers must follow all workloads in order")
+
+
+def check_fuse_finalizer_working_directory(header, job):
+    # These finalizers invoke scripts relative to the checkout root.
+    checkout_steps = (FUSE_TEARDOWN, FUSE_MOUNT_GATE, FUSE_SERVER_GATE)
+    run_settings = [step for step in job["steps"] if step.get("name") in checkout_steps]
+    for scope in (header, job):
+        for key, defaults in scope.items():
+            if key.casefold() == "defaults" and isinstance(defaults, dict):
+                run_settings.extend(run for key, run in defaults.items()
+                                    if key.casefold() == "run" and isinstance(run, dict))
+    if any(key.casefold() == "working-directory" for settings in run_settings for key in settings):
+        raise ValueError("FUSE finalizers must run from the checkout root")
+
+
 def check_public(name, preamble, on, blocks, lines, canary=False):
     header = public_mapping(preamble, 0)
     sensitive = bool(on & {"pull_request", "workflow_call"})
@@ -507,6 +550,9 @@ def check_public(name, preamble, on, blocks, lines, canary=False):
         steps = parsed.get("steps")
         if not isinstance(steps, list) or not steps or any(not isinstance(step, dict) for step in steps):
             raise ValueError("public jobs require a nonempty canonical steps sequence")
+        if name == "ci.yml" and job == "fuse":
+            check_fuse_finalizer_working_directory(header, parsed)
+            check_fuse_finalizer_order(steps)
         if "uses" in parsed:
             raise ValueError("only candidate-identity may call a reusable workflow")
         for step in steps:
@@ -602,6 +648,11 @@ jobs:
     case("witness conditional", relative.replace("  candidate-identity:\n", "  candidate-identity:\n    if: false\n"), "exact relative witness")
     checkout = ("      - uses: actions/checkout@" + "0" * 40 + "\n"
                 "        with: { persist-credentials: false }\n")
+    unrelated_fuse = fixture.replace("  build:\n", "  fuse:\n").replace("needs: [build]", "needs: [fuse]")
+    case("independent hosted FUSE job without CI finalizers", unrelated_fuse, name="independent.yml")
+    case("independent hosted FUSE job with a teardown directory",
+         unrelated_fuse.replace(checkout, "      - name: teardown\n        working-directory: output\n        run: true\n"),
+         name="independent.yml")
     case("flow action tag and default credentials", fixture.replace(checkout,
          "      - { uses: actions/checkout@v7 }\n"), "canonical mapping sequence")
     case("flow pinned checkout default credentials", fixture.replace(checkout,
@@ -692,7 +743,7 @@ jobs:
     freshness = (Path(__file__).resolve().parent.parent / ".github/workflows/ci-freshness.yml").read_text()
     case("scheduled scoped read token", freshness, name="ci-freshness.yml")
     case("quoted context names are data", context_env("${{ format('github.token', 'github') }}"))
-    if cases != 107:
+    if cases != 109:
         raise RuntimeError(f"public guard controls missing: {cases}")
     print(f"public fork guard self-test: {cases}/{cases} fixture controls passed")
     witness_self_test()

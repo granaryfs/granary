@@ -1,26 +1,49 @@
-#!/bin/sh
+#!/bin/bash
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 
+# Shutdown relies on Bash's job table. Dash's jobs -p can return an empty
+# listing in a command substitution while the server is still running.
 set -eu
 umask 077
 work=$(mktemp -d)
 server_pid=
 
-stop_server() {
-    kill -TERM "$server_pid" 2>/dev/null || :
-    shutdown_attempt=0
-    while kill -0 "$server_pid" 2>/dev/null; do
-        if [ "$shutdown_attempt" -ge 100 ]; then
-            echo 'The demo server did not shut down cleanly.' >&2
-            kill -KILL "$server_pid" 2>/dev/null || :
-            wait "$server_pid" || :
-            server_pid=
-            return 1
-        fi
+wait_for_server_exit() {
+    local max_sleeps=$1 shutdown_attempt=0 remaining_jobs
+    while :; do
+        # The server is this Bash instance's only background job. Its job
+        # table tracks child exit independently of permission to signal it.
+        # Listing jobs clears completed entries while preserving wait status.
+        jobs >/dev/null || return 1
+        # Capture the listing through a pipe. The jobs builtin can report
+        # success after a failed write to a file.
+        remaining_jobs=$(jobs -p) || return 1
+        [ -z "$remaining_jobs" ] && return 0
+        [ "$shutdown_attempt" -lt "$max_sleeps" ] || return 1
         shutdown_attempt=$((shutdown_attempt + 1))
         sleep 0.1
     done
+}
+
+stop_server() {
+    local shutdown_sleeps=100 kill_sleeps
+    kill -TERM "$server_pid" 2>/dev/null || :
+    if ! wait_for_server_exit "$shutdown_sleeps"; then
+        echo 'The demo server did not shut down cleanly.' >&2
+        # A child can exit between the final TERM poll and the KILL attempt.
+        kill_sleeps=$shutdown_sleeps
+        kill -KILL "$server_pid" 2>/dev/null || kill_sleeps=0
+        if wait_for_server_exit "$kill_sleeps"; then
+            wait "$server_pid" || :
+        elif [ "$kill_sleeps" -eq 0 ]; then
+            echo "Could not send SIGKILL to the demo server (pid $server_pid)." >&2
+        else
+            echo "Could not verify that the demo server (pid $server_pid) exited after SIGKILL." >&2
+        fi
+        server_pid=
+        return 1
+    fi
     server_status=0
     wait "$server_pid" || server_status=$?
     server_pid=

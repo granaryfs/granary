@@ -99,6 +99,15 @@ class RecorderIsolationTests(unittest.TestCase):
 RECORDER = '''import json, os, signal, subprocess, sys
 e = os.environ
 args = sys.argv[1:]
+
+def locate_response(mode, manifest_key):
+    if mode == 'non-utf8':
+        sys.stdout.buffer.write(bytes([255]))
+        sys.exit(0)
+    if mode == 'padded':
+        print('  ' + e[manifest_key] + '  ')
+        sys.exit(0)
+
 if args[:1] in (['locate-project'], ['pkgid']):
     with open(e['CHECK_PROBE_LOG'], 'a', encoding='utf-8') as log:
         print(json.dumps(args), file=log)
@@ -107,21 +116,11 @@ if args[:1] == ['locate-project'] and '--manifest-path' in args and e.get('MEMBE
     print('member locate-project: deliberately invalid workspace', file=sys.stderr)
     sys.exit(42)
 if args[:1] == ['locate-project'] and '--manifest-path' in args:
-    if e.get('MEMBER_LOCATE_MODE') == 'non-utf8':
-        sys.stdout.buffer.write(bytes([255]))
-        sys.exit(0)
-    if e.get('MEMBER_LOCATE_MODE') == 'padded':
-        print('  ' + e['MEMBER_LOCATE_OUTPUT'] + '  ')
-        sys.exit(0)
+    locate_response(e.get('MEMBER_LOCATE_MODE'), 'MEMBER_LOCATE_OUTPUT')
 if args == ['locate-project', '--workspace', '--message-format', 'plain']:
     if e.get('LOCATE_MODE') == 'empty':
         sys.exit(0)
-    if e.get('LOCATE_MODE') == 'non-utf8':
-        sys.stdout.buffer.write(bytes([255]))
-        sys.exit(0)
-    if e.get('LOCATE_MODE') == 'padded':
-        print('  ' + e['LOCATE_MANIFEST'] + '  ')
-        sys.exit(0)
+    locate_response(e.get('LOCATE_MODE'), 'LOCATE_MANIFEST')
     if e.get('LOCATE_MODE') == 'nonzero':
         print(e['LOCATE_MANIFEST'])
         print('lookup refused', file=sys.stderr)

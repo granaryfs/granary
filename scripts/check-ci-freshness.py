@@ -241,6 +241,7 @@ def inventory(workflow, workers, detector=None, public=False):
             '          PARTITION: ${{ matrix.partition }}',
             LINUX_DOCTEST]:
         raise ValueError("Linux partition test steps differ from ci.yml")
+    process_check = runpy.run_path(str(Path(__file__).with_name("check-server-processes.py")))
     # Each leg's other gates: a changed condition could drop a gate from both legs.
     if step_conditions(linux) != [
             ("name: verify local xtask runner contract", "matrix.partition == 1"),
@@ -248,7 +249,7 @@ def inventory(workflow, workers, detector=None, public=False):
             ("name: Self-test the resolved licence gate", "matrix.partition == 2"),
             ("run: python3 -I scripts/check-licence-resolved.py", "matrix.partition == 2"),
             (DOCTEST, "matrix.partition == 2"),
-            ("name: no server may survive this job", "always()")]:
+            ("name: no server may survive this job", process_check["AFTER_BASELINE"])]:
         raise ValueError("Linux leg assignment differs from ci.yml")
     if LINUX_METRICS not in steps(linux):
         raise ValueError("Linux metrics step differs from ci.yml")
@@ -265,6 +266,8 @@ def inventory(workflow, workers, detector=None, public=False):
             '          PARTITION: ${{ matrix.partition }}',
             MAC_DOCTEST]:
         raise ValueError("macOS partition test steps differ from ci.yml")
+    if public:
+        process_check["workflow_wiring"](text, public=True)
 
 
 def steps(job):
@@ -720,6 +723,17 @@ def public_self_test(workers):
         fixture.write_text(text)
         inventory(fixture, workers, public=True)
         cases = 1
+        checker_path = Path(__file__).with_name("check-server-processes.py")
+        checker = runpy.run_path(str(checker_path))["workflow_wiring"].__globals__
+        expression = checker["AFTER_BASELINE"]
+        changed = expression.replace("always()", "!cancelled()")
+        fixture.write_text(text.replace(expression, changed))
+        with patch.dict(checker, AFTER_BASELINE=changed), patch(__name__ + ".runpy") as loader:
+            loader.run_path.return_value = checker
+            inventory(fixture, workers, public=True)
+        loader.run_path.assert_called_once_with(str(checker_path))
+        cases += 1
+        print("public freshness self-test: process condition follows the process checker PASS")
         for label, altered, diagnostic in (
                 ("conditional worker", text.replace("  lint:\n", "  lint:\n    if: false\n"), "conditional worker"),
                 ("private runner", text.replace("    runs-on: ubuntu-24.04", "    runs-on: [self-hosted, linux]", 1), "runner differs"),
@@ -828,6 +842,49 @@ def public_self_test(workers):
                 raise RuntimeError(f"{label}: public inventory accepted invalid workflow")
             cases += 1
             print(f"public freshness self-test: {label} refused PASS")
+        fork_guard = runpy.run_path(str(Path(__file__).with_name("check-fork-guard.py")))
+        job_span = fork_guard["job_span"]
+        test_jobs = ("test", "test-macos")
+        (first, first_end), (second, second_end) = sorted(job_span(text, job) for job in test_jobs)
+        reordered = (text[:first] + text[second:second_end] + text[first_end:second]
+                     + text[first:first_end] + text[second_end:])
+        fixture.write_text(reordered)
+        inventory(fixture, workers, public=True)
+        cases += 1
+        print("public freshness self-test: swapping test jobs preserves inventory PASS")
+        baseline = checker["BASELINE_HEADER"]
+        for order, workflow in (("as written", text), ("swapped", reordered)):
+            for job in test_jobs:
+                start, end = job_span(workflow, job)
+                body = workflow[start:end]
+                if body.count(baseline) != 1:
+                    raise RuntimeError(f"expected one baseline step in {job} ({order})")
+                commented = body.replace(baseline, "      # Record the baseline after the workspace guard.\n" + baseline)
+                fixture.write_text(workflow[:start] + commented + workflow[end:])
+                inventory(fixture, workers, public=True)
+                cases += 1
+                print(f"public freshness self-test: YAML comment after workspace guard in {job} ({order}) accepted PASS")
+                for control, altered, diagnostic in (
+                        ("late process baseline",
+                         body.replace(baseline, "      - run: cargo test --locked\n" + baseline),
+                         f"server process baseline must precede job steps: {job}"),
+                        ("checkout command appended to workspace guard",
+                         checker["append_workspace_guard_command"](body),
+                         f"unfamiliar workspace guard before server process baseline: {job}"),
+                        ("literal space appended to workspace guard",
+                         body.replace(baseline, " " * 11 + "\n" + baseline),
+                         f"unfamiliar workspace guard before server process baseline: {job}")):
+                    label = f"{control} in {job} ({order})"
+                    fixture.write_text(workflow[:start] + altered + workflow[end:])
+                    try:
+                        inventory(fixture, workers, public=True)
+                    except ValueError as exc:
+                        if str(exc) != diagnostic:
+                            raise RuntimeError(f"{label}: got {str(exc)!r}, expected {diagnostic!r}") from exc
+                    else:
+                        raise RuntimeError(f"{label}: public inventory accepted invalid workflow")
+                    cases += 1
+                    print(f"public freshness self-test: {label} refused PASS")
     inventory(".github/workflows/ci.yml", workers, public=True)
     print(f"public freshness self-test: {cases}/{cases} controls passed; worker inventory matches")
 

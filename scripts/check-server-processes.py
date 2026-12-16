@@ -5,10 +5,11 @@
 
 The baseline excludes processes predating the job. Runner workspaces and
 RUNNER_TEMP must belong to one job at a time. No arguments or environment bytes
-from inspected processes are read. SIGKILL bypasses fixture cleanup; this check
-is a final backstop, provided the runner can still execute an always() step.
+from inspected processes are read. SIGKILL bypasses fixture cleanup;
+the finalizer checks for survivors against the recorded baseline.
 """
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -396,73 +397,183 @@ def self_test():
     print(f"SERVER-PROCESSES fixture self-test: PASS cases={cases}")
 
 
-def partitioned(block):
-    """Whether a job block runs as a partition matrix (one leg per partition)."""
-    import re
-    return re.search(r"""(?m)^        (?:partition|'partition'|"partition")[ \t]*:""", block) is not None
+BASELINE_ID = "server-process-baseline"
+AFTER_BASELINE = "${{ always() && steps." + BASELINE_ID + ".outcome == 'success' }}"
+BASELINE_HEADER = "      - name: record server process baseline\n"
+WORKSPACE_GUARD_NAME = "check runner workspace permissions"
+# Pin ci.yml's literal guard body, including YAML indentation and its final LF,
+# so it can only check permissions before the process baseline.
+WORKSPACE_GUARD_SHA256 = "533eb2e7a5a4cf3f7dd4a7fa3ff9961d7d05301c5aae2bc97ac75a812bae7d7c"
 
 
-def workflow_wiring(text, expected, reap, portable=()):
-    text = text.replace("python3 -I ", "python3 ")
-    import re
-    jobs = list(re.finditer(r"^  ([a-z][a-z0-9-]*):[^\n]*\n", text, re.M))
-    blocks = {match[1]: text[match.end():jobs[i + 1].start() if i + 1 < len(jobs) else len(text)]
-              for i, match in enumerate(jobs)}
-    for job in expected | set(portable):
-        block = blocks.get(job, "")
+def check_workspace_guard(block, job):
+    _, _, tail = block.partition(f"\n      - name: {WORKSPACE_GUARD_NAME}\n")
+    guard, baseline, _ = tail.partition(BASELINE_HEADER)
+    fields, run, body = guard.partition("        run: |\n")
+    # The literal scalar clips trailing blank lines. Dedented YAML comments
+    # after it are outside the scalar, while indented shell comments are data.
+    lines = body.splitlines(keepends=True)
+    while lines:
+        content = lines[-1].lstrip(" ")
+        indent = len(lines[-1]) - len(content)
+        if not (content == "\n" and indent <= 10 or content.startswith("#") and indent < 10):
+            break
+        lines.pop()
+    expected = "        id: workspace-guard\n" if job in {"test-macos", "fuse"} else ""
+    if job == "test-macos":
+        expected += "        timeout-minutes: 5\n"
+    if (not baseline or not run or fields != expected
+            or sha256("".join(lines).encode("utf-8")).hexdigest() != WORKSPACE_GUARD_SHA256):
+        raise ValueError(f"unfamiliar workspace guard before server process baseline: {job}")
+
+
+def workflow_wiring(text, *, weekly=False, public=False):
+    import runpy
+
+    fork_guard = runpy.run_path(str(Path(__file__).with_name("check-fork-guard.py")))
+    lines = fork_guard["uncommented"](text.replace("python3 -I ", "python3 "))
+    blocks = fork_guard["jobs"](lines, "server process workflow")
+    portable = {"test-macos"} if public and not weekly else set()
+    jobs = {"test"} if weekly else {"test", "breakage", "crash-points", "publish-restart", "fuse"} | portable
+    for job in jobs:
+        parsed = fork_guard["public_mapping"](blocks.get(job, []), 4)
+        steps = parsed.get("steps")
+        if not isinstance(steps, list) or any(not isinstance(step, dict) for step in steps):
+            raise ValueError(f"server process steps must be a list of mappings: {job}")
+        if job == "fuse":
+            header = fork_guard["public_mapping"](fork_guard["workflow_preamble"](lines), 0)
+            fork_guard["check_fuse_finalizer_working_directory"](header, parsed)
         before = 'python3 scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"'
-        after = '        if: always()\n        run: python3 scripts/check-server-processes.py check '
-        after += '--cleanup ' if reap and job not in portable else ''
+        condition = "always()" if weekly else AFTER_BASELINE
+        after = 'python3 scripts/check-server-processes.py check '
+        after += '--cleanup ' if not weekly and job not in portable else ''
         after += '--state "$RUNNER_TEMP/server-processes.json"'
-        if block.count(before) != 1 or block.count(after) != 1 or block.index(before) > block.index(after):
+        begins = [step for step in steps if before in step.get("run", "")]
+        finishes = [step for step in steps if after in step.get("run", "")]
+        if len(begins) != 1 or len(finishes) != 1 or steps.index(begins[0]) >= steps.index(finishes[0]):
             raise ValueError(f"missing server process lifecycle steps: {job}")
-        if job in portable or partitioned(block):
-            # A command can still be present but skipped in one matrix leg.
-            # Match the whole step, including any fields following its run line.
-            steps = [step.rstrip() for step in block.split("\n      - ")[1:]]
-            if (f"name: record server process baseline\n        run: {before}" not in steps
-                    or f"name: no server may survive this job\n{after}" not in steps):
-                raise ValueError(f"conditional or unfamiliar server process steps: {job}")
-    if any('scripts/check-server-processes.py check ' in block for job, block in blocks.items() if job not in expected | set(portable)):
+        # Match the whole step so a condition cannot skip the baseline.
+        baseline = {"name": "record server process baseline", "run": before}
+        if not weekly:
+            baseline["id"] = BASELINE_ID
+        if begins[0] != baseline or finishes[0] != {
+            "name": "no server may survive this job", "if": condition, "run": after,
+        }:
+            raise ValueError(f"conditional or unfamiliar server process steps: {job}")
+        prefix = steps[:steps.index(baseline)]
+        checkout = prefix[0].get("uses") if prefix else None
+        guards = [] if weekly else [WORKSPACE_GUARD_NAME]
+        if (not isinstance(checkout, str) or not checkout.startswith("actions/checkout@")
+                or [step.get("name") for step in prefix[1:]] != guards):
+            raise ValueError(f"server process baseline must precede job steps: {job}")
+        if not weekly:
+            # The YAML reader drops comments even inside literal shell bodies.
+            start, end = fork_guard["job_span"](text, job)
+            check_workspace_guard(text[start:end], job)
+        # Only the macOS disk report can follow the check. Match the whole
+        # step so later workloads cannot run under the report's name.
+        suffix = steps[steps.index(finishes[0]) + 1:]
+        if suffix and (job not in portable or suffix != [{
+            "name": "record remaining workspace disk",
+            "if": "always()",
+            "run": 'df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"',
+        }]):
+            raise ValueError(f"server process check must follow job workloads: {job}")
+        if job == "fuse":
+            fork_guard["check_fuse_finalizer_order"](steps)
+    if any('scripts/check-server-processes.py check ' in line
+           for job, block in blocks.items() if job not in jobs for line in block):
         raise ValueError("server process post-step has no baseline job")
+    return jobs
+
+
+def move_finalizer_before_workload(block, finalizer_step, workload, job):
+    if workload not in block:
+        raise ValueError(f"could not move server process check before workload: {job}")
+    return block.replace(finalizer_step, "", 1).replace(workload, finalizer_step + workload, 1)
+
+
+def append_workspace_guard_command(block):
+    if block.count(BASELINE_HEADER) != 1:
+        raise ValueError("expected one baseline immediately after the workspace guard")
+    return block.replace(BASELINE_HEADER, "          ./scripts/stack.sh start\n" + BASELINE_HEADER)
 
 
 def workflow_self_test(public=False):
+    import re
+    import runpy
+
     root = Path(__file__).resolve().parent.parent
+    fork_guard = runpy.run_path(str(Path(__file__).with_name("check-fork-guard.py")))
     cases = 0
-    for path, expected, reap in [
-        (root / ".github/workflows/ci.yml", {"test", "breakage", "crash-points", "publish-restart", "fuse"}, True),
-        (root / ".github/workflows/macos-weekly.yml", {"test"}, False),
-    ]:
-        text = path.read_text().replace("python3 -I ", "python3 ")
-        portable = {"test-macos"} if public and path.name == "ci.yml" else set()
-        workflow_wiring(text, expected, reap, portable)
+    accepted = []
+    for path in (root / ".github/workflows/ci.yml", root / ".github/workflows/macos-weekly.yml"):
+        text = path.read_text()
+        weekly = path.name == "macos-weekly.yml"
+        condition = "always()" if weekly else AFTER_BASELINE
+        jobs = workflow_wiring(text, weekly=weekly, public=public)
         cases += 1
-        for job in sorted(expected | portable):
-            # A missing always() at each independently wired job must refuse.
-            import re
-            match = re.search(r"^  " + re.escape(job) + r":[^\n]*\n", text, re.M)
-            end = re.search(r"^  [a-z][a-z0-9-]*:", text[match.end():], re.M)
-            limit = match.end() + end.start() if end else len(text)
-            block = text[match.start():limit]
-            post = '        if: always()\n        run: python3 scripts/check-server-processes.py'
-            controls = [(block.replace(post, post.replace("always()", "success()")),
-                         f"missing server process lifecycle steps: {job}")]
-            if job in portable or partitioned(block):
-                baseline = "      - name: record server process baseline\n"
-                controls.append((block.replace(baseline, baseline + "        if: matrix.partition != 2\n"),
-                                 f"conditional or unfamiliar server process steps: {job}"))
-            for altered, diagnostic in controls:
-                bad = text[:match.start()] + altered + text[limit:]
+        for job in sorted(jobs):
+            start, end = fork_guard["job_span"](text, job)
+            block = text[start:end]
+            post = f'        if: {condition}\n        run: python3 -I scripts/check-server-processes.py'
+            diagnostic = f"conditional or unfamiliar server process steps: {job}"
+            baseline = BASELINE_HEADER
+            controls = [
+                (block.replace(post, post.replace("always()", "success()")), diagnostic),
+                (block.replace(baseline, baseline + "        if: false\n"), diagnostic),
+            ]
+            if job == "breakage":
+                prefix, _, _ = block.partition("    steps:\n")
+                for malformed in ("[noop]", "noop"):
+                    controls.append((prefix + f"    steps: {malformed}\n",
+                                     f"server process steps must be a list of mappings: {job}"))
+                malformed_checkout = re.sub(r"(?m)^      - uses: actions/checkout@[^\n]+",
+                                            "      - uses: [noop]", block, count=1)
+                controls.append((malformed_checkout, f"server process baseline must precede job steps: {job}"))
+            if job == "fuse":
+                prefix, steps_header, _ = block.partition("    steps:\n")
+                if not steps_header:
+                    raise ValueError("expected the FUSE steps block for the missing steps control")
+                controls.append((prefix, "server process steps must be a list of mappings: fuse"))
+            if not weekly:
+                controls.append((block.replace(post, post.replace(condition, "always()")), diagnostic))
+                controls.append((append_workspace_guard_command(block),
+                                 f"unfamiliar workspace guard before server process baseline: {job}"))
+            baseline_step = re.search(r"(?m)^" + baseline + r"(?:        .*\n)+", block)[0]
+            finalizer = "      - name: no server may survive this job\n"
+            late = block.replace(baseline_step, "", 1).replace(finalizer, baseline_step + finalizer, 1)
+            controls.append((late, f"server process baseline must precede job steps: {job}"))
+            workload = {
+                "test-macos": "      - run: cargo nextest run --profile ci --locked",
+                "fuse": "      - name: stand the stack up, mount, read the sentinel, and run the fuse suite as root\n",
+            }.get(job)
+            if workload is not None:
+                finalizer_step = re.search(r"(?m)^" + finalizer + r"(?:        .*\n)+", block)[0]
+                early = move_finalizer_before_workload(block, finalizer_step, workload, job)
+                controls.append((early, f"server process check must follow job workloads: {job}"))
                 try:
-                    workflow_wiring(bad, expected, reap, portable)
+                    move_finalizer_before_workload(block.replace(workload, ""), finalizer_step, workload, job)
+                except ValueError as error:
+                    if str(error) != f"could not move server process check before workload: {job}":
+                        raise
+                    print(f"CONTROL workflow workload anchor: REFUSED {error}")
+                    cases += 1
+                else:
+                    raise ValueError(f"workflow control accepted a missing workload anchor: {job}")
+            for altered, diagnostic in controls:
+                bad = text[:start] + altered + text[end:]
+                try:
+                    workflow_wiring(bad, weekly=weekly, public=public)
                 except ValueError as error:
                     if str(error) != diagnostic:
                         raise
                     print(f"CONTROL workflow: REFUSED {error}")
                     cases += 1
                 else:
-                    raise ValueError(f"accepted invalid workflow: {diagnostic}")
+                    accepted.append(diagnostic)
+    if accepted:
+        raise ValueError("accepted invalid workflow: " + ", ".join(accepted))
     print(f"SERVER-PROCESSES workflow self-test: PASS cases={cases}")
 
 

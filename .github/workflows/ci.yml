@@ -69,6 +69,7 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
@@ -245,12 +246,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: record server process baseline
-        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
-      - name: process cleanup controls
-        run: |
-          python3 -I scripts/check-server-processes.py self-test --public
-          python3 -I scripts/check-server-processes.py live-self-test
       - name: check runner workspace permissions
         run: |
           set -euo pipefail
@@ -261,11 +256,19 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
             dir=${dir:-/}
           done
+      - name: record server process baseline
+        id: server-process-baseline
+        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
+      - name: process cleanup controls
+        run: |
+          python3 -I scripts/check-server-processes.py self-test --public
+          python3 -I scripts/check-server-processes.py live-self-test
       # cache-bin: false is LOAD-BEARING on a persistent self-hosted runner.
       # The post step otherwise prunes ${CARGO_HOME}/bin and deletes rustup
       # itself, leaving cargo/rustc/rustfmt as dangling symlinks — measured
@@ -327,7 +330,7 @@ jobs:
       - run: cargo test --doc --locked --features granary-artifact-distribution/nix-release
         if: matrix.partition == 2
       - name: no server may survive this job
-        if: always()
+        if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   test-macos:
     strategy:
@@ -341,14 +344,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: record hosted capacity and storage
-        run: |
-          sw_vers
-          uname -m
-          sysctl hw.ncpu hw.memsize
-          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-      - name: record server process baseline
-        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
       - name: check runner workspace permissions
         id: workspace-guard
         timeout-minutes: 5
@@ -361,11 +356,23 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
             dir=${dir:-/}
           done
+      - name: record server process baseline
+        id: server-process-baseline
+        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
+      - name: record hosted capacity and storage
+        run: |
+          sw_vers
+          uname -m
+          sysctl hw.ncpu hw.memsize
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+      - run: python3 -I scripts/test-workspace-permissions.py
+        if: matrix.partition == 1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-macos
@@ -392,7 +399,7 @@ jobs:
       - run: cargo test --doc --locked --features granary-artifact-distribution/nix-release
         if: matrix.partition == 1
       - name: no server may survive this job
-        if: always()
+        if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --state "$RUNNER_TEMP/server-processes.json"
       - name: record remaining workspace disk
         if: always()
@@ -417,6 +424,7 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
@@ -499,6 +507,7 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
@@ -527,6 +536,9 @@ jobs:
       # The freshness checker's own controls run on every PR. Its scheduled
       # alarm is advisory and runs hours late.
       - run: python3 -I scripts/check-ci-freshness.py --public --self-test
+      - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-workspace-permissions.py"
+      - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-granary-demo.py"
+      - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-m10-venue.py"
       # ShellCheck over every tracked shell script (scripts/check-shellcheck.sh's
       # own header has the discovery rule and the severity choice). Installed
       # from `taiki-e/install-action`'s own supported-tools list (TOOLS.md),
@@ -637,8 +649,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: record server process baseline
-        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
       - name: check runner workspace permissions
         run: |
           set -euo pipefail
@@ -649,11 +659,15 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
             dir=${dir:-/}
           done
+      - name: record server process baseline
+        id: server-process-baseline
+        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
       # cache-bin: false is LOAD-BEARING on a persistent self-hosted runner.
       # The post step otherwise prunes ${CARGO_HOME}/bin and deletes rustup
       # itself, leaving cargo/rustc/rustfmt as dangling symlinks — measured
@@ -728,7 +742,7 @@ jobs:
               ;;
           esac
       - name: no server may survive this job
-        if: always()
+        if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   publish-restart:
     # The executable is built separately; server dev edges never arm the client.
@@ -738,8 +752,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: record server process baseline
-        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
       - name: check runner workspace permissions
         run: |
           set -euo pipefail
@@ -750,11 +762,15 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
             dir=${dir:-/}
           done
+      - name: record server process baseline
+        id: server-process-baseline
+        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
       # cache-bin: false is load-bearing on a persistent self-hosted runner
       # (the `breakage` job's comment says why).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -796,7 +812,7 @@ jobs:
           df -h "$mount"
           TMPDIR="$mount" scripts/publish-restart.sh
       - name: no server may survive this job
-        if: always()
+        if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   overlay-faults:
     # The overlay lane's client part: client lints, armed matrices, Linux
@@ -819,6 +835,7 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
@@ -860,6 +877,7 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
@@ -890,8 +908,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - name: record server process baseline
-        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
       - name: check runner workspace permissions
         run: |
           set -euo pipefail
@@ -902,11 +918,15 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}
             dir=${dir:-/}
           done
+      - name: record server process baseline
+        id: server-process-baseline
+        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
       # cache-bin: false is load-bearing on a persistent self-hosted runner
       # (the `breakage` job's comment says why).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -974,7 +994,7 @@ jobs:
               ;;
           esac
       - name: no server may survive this job
-        if: always()
+        if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   fuse:
     # Run the mounted suites as root on a disposable Linux VM. Keep every
@@ -995,6 +1015,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: check runner workspace permissions
+        id: workspace-guard
+        run: |
+          set -euo pipefail
+          dir="$GITHUB_WORKSPACE"
+          while :; do
+            case "$(uname -s)" in
+              Darwin) mode=$(stat -f '%Op' "$dir") ;;
+              Linux) mode=$(stat -c '%a' "$dir") ;;
+              *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
+            esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
+            if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
+            [ "$dir" != / ] || break
+            dir=${dir%/*}
+            dir=${dir:-/}
+          done
+      - name: record server process baseline
+        id: server-process-baseline
+        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
       - name: record hosted venue and require the FUSE device
         run: |
           set -euo pipefail
@@ -1010,27 +1050,8 @@ jobs:
           test -c /dev/fuse
           stat -c 'FUSE device: %F %a %U:%G' /dev/fuse
           type -a fusermount3 || true
-      - name: record server process baseline
-        run: python3 -I scripts/check-server-processes.py begin --state "$RUNNER_TEMP/server-processes.json" --root "$GITHUB_WORKSPACE" --root "$RUNNER_TEMP"
-      - name: check runner workspace permissions
-        run: |
-          set -euo pipefail
-          dir="$GITHUB_WORKSPACE"
-          while :; do
-            case "$(uname -s)" in
-              Darwin) mode=$(stat -f '%Op' "$dir") ;;
-              Linux) mode=$(stat -c '%a' "$dir") ;;
-              *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
-            esac
-            if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
-            [ "$dir" != / ] || break
-            dir=${dir%/*}
-            dir=${dir:-/}
-          done
-      # LOAD-BEARING, and the FIRST thing this job does after checkout (it
-      # needs the helper script; the lane's root is outside the runner's
-      # _work tree, so a leaked mount cannot break checkout): the only guard
-      # that runs regardless of how the previous job on this runner died.
+      # Clear leftovers before starting this job's FUSE work. The lane's
+      # root is outside the checkout, so a leaked mount cannot break checkout.
       # Units first (an orphaned daemon or suite scope is stopped, not left to
       # keep mounting), then every mount under the lane's directory and any
       # mount elsewhere with source `gran` and filesystem type `fuse` or
@@ -1770,7 +1791,7 @@ jobs:
       # type `fuse` or `fuse.*`, then the directory. No `set -e`:
       # every line runs, and the gates below say whether it worked.
       - name: teardown
-        if: always()
+        if: ${{ always() && steps.workspace-guard.outcome == 'success' }}
         run: |
           # `set +e` EXPLICITLY: GitHub runs a `run:` body as `bash -e {0}`, so
           # errexit is already on and `set -uo pipefail` alone would not clear
@@ -1794,19 +1815,20 @@ jobs:
           sudo ./scripts/ci-mounts.sh reap --under "$GRAN_CI_POSIX" || echo "the POSIX backing directory reap reported failure; the gate below decides" >&2
           sudo rm -rf "$GRAN_CI_RUN" || true
           sudo rm -rf "$GRAN_CI_POSIX" || true
-      # THE HARD GATE: `if: always()` and it FAILS THE JOB. A teardown whose
-      # failure is invisible is not a teardown. Three properties, each with
-      # a witness line on success: no mount under the lane's directory and no
+      # After the workspace guard passes, this gate checks teardown even
+      # if an earlier step failed. It reports three properties: no mount
+      # under the lane's directory or the POSIX backing directory and no
       # mount elsewhere with source `gran` and filesystem type `fuse` or
-      # `fuse.*`, no gran-ci unit still loaded, and this run's directory gone.
-      # The mount helper exits 2 if it cannot read the table.
+      # `fuse.*`; no gran-ci unit still loaded; and both of this run's
+      # directories gone. The mount helper exits 2 if it cannot read the
+      # table.
       - name: no mount or unit may survive this job
-        if: always()
+        if: ${{ always() && steps.workspace-guard.outcome == 'success' }}
         run: |
           set -euo pipefail
           sudo ./scripts/ci-mounts.sh check --under /run/gran-ci --gran
           sudo ./scripts/ci-mounts.sh check --under /var/tmp/gran-ci-posix
-          units="$(systemctl list-units --all --plain --no-legend 'gran-ci-*')"
+          units="$(systemctl list-units --all --plain --no-legend 'gran-ci-*')" || exit $?
           if [ -n "$units" ]; then
             echo "a gran-ci unit survived teardown:" >&2
             printf '%s\n' "$units" >&2
@@ -1829,14 +1851,14 @@ jobs:
       # be a teardown whose failure is invisible, and a failure that left the
       # runner unusable would be worse.
       - name: nothing root-owned may survive in the workspace
-        if: always()
+        if: ${{ always() && steps.workspace-guard.outcome == 'success' }}
         run: |
           set -euo pipefail
           # NOT `-user root`: the property is "the next job's `git clean`, which
           # runs as this unprivileged user, can delete it". Two of the suite's
           # fusermount-fallback rows drop to a NOBODY uid before creating their
           # scratch, so a foreign owner here need not be root at all.
-          owned="$(sudo find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -print)"
+          owned="$(sudo find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -print)" || exit $?
           if [ -n "$owned" ]; then
             echo "entries in the workspace owned by someone other than $(id -un) (repaired for the next job, and a defect in this one):" >&2
             printf '%s\n' "$owned" >&2
@@ -1845,7 +1867,7 @@ jobs:
           fi
           echo "every entry in the workspace is owned by $(id -un)"
       - name: no server may survive this job
-        if: always()
+        if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   candidate-identity: # zizmor: ignore[self-repository] same-commit workflow, pending actionlint support for $/
     permissions: {}
@@ -1869,6 +1891,7 @@ jobs:
               Linux) mode=$(stat -c '%a' "$dir") ;;
               *) echo 'unsupported workspace permission venue' >&2; exit 1 ;;
             esac
+            [[ "$mode" =~ ^[0-7]{1,6}$ ]] || { echo "runner $RUNNER_NAME: invalid directory permissions: $dir" >&2; exit 1; }
             if (( (8#$mode & 0022) != 0 && (8#$mode & 01000) == 0 )); then echo "runner $RUNNER_NAME: group/other-writable directory without sticky bit: $dir" >&2; exit 1; fi
             [ "$dir" != / ] || break
             dir=${dir%/*}

@@ -53,7 +53,7 @@
 #     message, which is the better diagnostic anyway). Treat this refusal as
 #     unproven until something has run it.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+CDPATH='' cd -- "$(dirname "$0")/.."
 
 # Install strace for manual FUSE diagnostics. The harness measures file
 # availability and leaves strace to the operator. Counting FUSE operations
@@ -89,6 +89,10 @@ CHANNEL="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
 
 on_venue() { ssh -o BatchMode=yes -o ConnectTimeout=20 "${SSH_ARGS[@]}" "$@"; }
 
+# Relative archive destinations resolve from the remote login directory.
+# tar -C also accepts an absolute --remote-dir.
+remote_cd="unset CDPATH && cd '$REMOTE_DIR'"
+
 banner() { echo "== m10-venue: $*"; }
 
 banner "target $(printf '%s ' "${SSH_ARGS[@]}")-- channel $CHANNEL"
@@ -118,7 +122,7 @@ if [ "$MODE" = "check" ]; then
     *m10-venue-reachable*) ;;
     *) echo "m10-venue: refused -- could not reach the venue over ssh. ssh said: $PROBE" >&2; exit 1 ;;
   esac
-  on_venue "cd '$REMOTE_DIR' 2>/dev/null || { echo 'm10-venue: no source at ~/$REMOTE_DIR'; exit 1; }
+  on_venue "$remote_cd 2>/dev/null || { echo 'm10-venue: no source at ~/$REMOTE_DIR'; exit 1; }
     echo \"arch \$(uname -m)  \$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)\"
     echo \"glibc \$(ldd --version | sed -n '1s/.*) //p')\"
     for b in target/release/gran target/release/granary-server target/debug/gran target/debug/granary-server; do
@@ -151,7 +155,7 @@ case "$GOT" in
 esac
 
 banner "source"
-TARBALL="$(mktemp -t m10-venue-src)"
+TARBALL="$(mktemp "${TMPDIR:-/tmp}/m10-venue-src.XXXXXX")"
 trap 'rm -f "$TARBALL"' EXIT
 if [ "$FROM_HEAD" -eq 1 ]; then
   SOURCE_LABEL="HEAD $(git rev-parse HEAD)"
@@ -178,14 +182,14 @@ banner "build (release and debug are SEPARATE invocations)"
 # `cargo build -p a --bin x -p b` applies --bin to the whole invocation and
 # silently builds only x: a provisioning run built that way produced `gran`
 # and no `granary-server`, with rc=0.
-on_venue "cd '$REMOTE_DIR' && export PATH=\"\$HOME/.cargo/bin:\$PATH\" &&
+on_venue "$remote_cd && export PATH=\"\$HOME/.cargo/bin:\$PATH\" &&
   cargo build --release -p granary-cli --bin gran >/dev/null 2>&1 &&
   cargo build --release -p granary-server --bin granary-server >/dev/null 2>&1 &&
   cargo build -p granary-cli --bin gran >/dev/null 2>&1 &&
   cargo build -p granary-server --bin granary-server >/dev/null 2>&1"
 
 banner "execution probes"
-on_venue "cd '$REMOTE_DIR'
+on_venue "$remote_cd || exit 1
   num='(0|[1-9][0-9]*)'
   pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
   build='[0-9A-Za-z-]+'
@@ -214,6 +218,6 @@ on_venue "cd '$REMOTE_DIR'
   done"
 
 banner "minio"
-on_venue "cd '$REMOTE_DIR' && ./scripts/minio-harness.sh ensure 2>&1 | tail -1"
+on_venue "$remote_cd && bash -o pipefail -c './scripts/minio-harness.sh ensure 2>&1 | tail -1'"
 
 banner "PROVISIONED  source=$SOURCE_LABEL  sha256=$DIGEST"

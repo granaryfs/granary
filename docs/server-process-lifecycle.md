@@ -22,7 +22,7 @@ execute after SIGKILL.
 | `scripts/stack.sh` | Execution probe refuses startup without a listen address. `start` deliberately transfers running server/MinIO ownership to its caller via state files; `stop` checks identities, sends TERM, waits, escalates to KILL and verifies death. | Partial-start EXIT cleanup is armed before MinIO/server startup; Bash TERM termination also reaches it. | SIGKILL bypasses partial cleanup. A successful start requires caller cleanup or external containment; standalone start intentionally leaves services running. |
 | `scripts/conformance.sh`, `scripts/demo.sh` | Their EXIT teardown calls `stack.sh stop`. | The same EXIT teardown runs on failure and on TERM. | SIGKILL bypasses it. Neither runs in `ci.yml`; `linux-container.sh` runs them in a container, whose PID namespace contains every descendant. |
 | `scripts/publish-restart.sh` | Runs only cargo; the Rust fixture guards reap servers. | Same guards. | nextest runs each test in its own process group, so a shell-level group kill cannot reach a test's server; the CI final process check applies. |
-| `.github/workflows/ci.yml` FUSE stack | Runs `stack.sh start` inside a transient systemd stack scope. Always-teardown stops stack and scopes; existing hard gate checks units/mounts. | The same always-teardown handles failed steps. | Scope teardown covers descendants of killed tests while the runner can execute cleanup. The final process check additionally observes server binaries. |
+| `.github/workflows/ci.yml` FUSE stack | Runs `stack.sh start` inside a transient systemd stack scope. Teardown stops the stack and scopes. One hard gate checks for surviving units and mounts. The ownership gate fails the job when it finds foreign ownership and attempts to repair every workspace entry owned by a UID other than the runner's, including non-root owners. | Teardown and both hard gates run after later failures only if `workspace-guard` succeeded. | Scope teardown covers descendants of killed tests while the runner can execute cleanup. The final process check additionally observes server binaries. |
 | `scripts/linux-container.sh` | Conformance/demo delegate to the scripts above; publish-restart delegates through `authority-venue.sh`. The unit stack deliberately remains in its container until container teardown. | Container teardown removes its PID namespace and all contained server processes. | A killed container main process destroys the namespace. Killing only the host launcher can leave a container until its owner removes it; this script is a local Linux venue, not invoked by `ci.yml`. |
 
 `deadline_exit.rs` launches its own integration-test executable, not the
@@ -36,11 +36,15 @@ fixtures) are not invoked by CI and do not provide CI process containment.
 
 ## Final job check
 
-The `test`, `breakage`, `crash-points`, `publish-restart` and `fuse` jobs record a
-process baseline before running server-capable steps and execute
-`check-server-processes.py check` with `if: always()` at their end. The weekly
-macOS test job does the same. A missing baseline or failed/malformed process
-inventory refuses the check; a clean result includes a nonzero observation count.
+The `test`, `test-macos`, `breakage`, `crash-points`, `publish-restart` and
+`fuse` jobs in `ci.yml` record a process baseline immediately after the workspace
+permission guard. Their final `check-server-processes.py check` step uses
+`always()` and requires a successful `server-process-baseline` outcome. A failed
+or skipped baseline skips that finalizer. The weekly macOS test job uses
+`if: always()` and runs the finalizer even if the baseline step failed or was
+skipped.
+The check refuses a missing baseline or a failed or malformed process
+inventory. A clean result includes a nonzero observation count.
 A new server identity in the job's checkout or runner temporary tree fails the
 job. Linux checks additionally signal survivors through pidfds, after rechecking
 the identity, and still fail the job. Already-present processes and processes in
@@ -57,7 +61,7 @@ changes its executable name also escapes this inventory; the fixtures execute
 known server binaries without doing so. No supplied orphan PID alone identifies
 which fixture originally launched it.
 
-`check-server-processes.py self-test` exercises scanner/refusal
+`check-server-processes.py self-test --public` exercises scanner/refusal
 fixtures and workflow wiring; `live-self-test` separately plants an orphan and
 checks real CLI failure, cleanup and clean success. Live observation requires a
 host that permits `ps` and, on Linux, `/proc` inspection and pidfds.

@@ -504,6 +504,15 @@ class ReadyMetadataTests(unittest.TestCase):
         self.ready('Class: E\nAssisted-by: none\u2028Class: S', 'ready PR')
         self.ready('Class: E\nAssisted-by: 🤖', 'visible')
 
+    def test_decode_requires_complete_unambiguous_json(self):
+        decode = CHECKER.graphql_reply
+        self.assertEqual(decode(b'{"data":{}}'), {"data": {}})
+        for raw in (b'\xff', b'{"data":{},"data":{}}', b'{"data":{"x":1,"x":2}}', b'{"data":NaN}',
+                    b'{"errors":[{}],"data":{}}', b'{}', b'[' * 100000,
+                    b'{"data":{}}' + b' ' * CHECKER.RESPONSE_BYTES):
+            with self.subTest(raw=raw[:20]), self.assertRaises(CHECKER.Refused):
+                decode(raw)
+
     def test_graphql_response_boundary(self):
         body = f'{BODY}\n\n{FIELDS}'
         event = self.with_identity({'pull_request': {'draft': False, 'body': body}})
@@ -763,11 +772,9 @@ class ReadyMetadataTests(unittest.TestCase):
         self.assertNotIn('Traceback', api_unavailable.stderr)
 
     def test_missing_message_checker_is_unavailable(self):
-        self.event.write_text(json.dumps(self.with_identity({'pull_request': {
-            'draft': False, 'body': f'{BODY}\n\n{FIELDS}',
-        }})), encoding='utf-8')
         with patch.object(CHECKER, 'MESSAGE', None):
-            self.run_check('check-pr-message.py helpers', CHECKER.Unavailable)
+            self.check({'pull_request': {'draft': False, 'body': f'{BODY}\n\n{FIELDS}'}},
+                       'check-pr-message.py helpers', CHECKER.Unavailable)
         alone = self.event.with_name('check-ready-pr-metadata.py')
         alone.write_bytes(CHECK.read_bytes())
         result = subprocess.run([sys.executable, '-I', str(alone), str(self.event)],
