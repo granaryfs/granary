@@ -5,9 +5,11 @@
 
 #![cfg(unix)]
 
+use granary_client::mount_test_fixture::serve_read as serve_mount_read;
 use granary_core::{
     binfmt::BIN_MAX_BYTES, hash::GrainId, root::ROOT_MAX_BYTES, rootstore::RootStore as _,
 };
+use granary_net::http_fixture::loopback_runtime;
 use http_body_util::{BodyExt as _, Full};
 use hyper::{
     Request, Response, StatusCode,
@@ -16,12 +18,8 @@ use hyper::{
 };
 use object_store::memory::InMemory;
 
-#[expect(
-    dead_code,
-    reason = "the route tests use only publication and runtime support"
-)]
+#[expect(dead_code, reason = "the route tests use only publication support")]
 mod support;
-use support::loopback_runtime;
 use support::publication::{
     Publication, ReadRoutes, assert_error_response, assert_partial_bin_response, populated_bin,
     serve_read,
@@ -29,7 +27,7 @@ use support::publication::{
 
 #[test]
 fn fixture_refuses_unpadded_root_sequence() {
-    assert_malformed_profile_target("/volume/example/root/1");
+    assert_bad_target("/volume/example/root/1");
 }
 
 #[test]
@@ -66,7 +64,7 @@ fn assert_missing_hint(path: &str) {
 
 #[test]
 fn fixture_refuses_uppercase_bin_digest() {
-    assert_malformed_profile_target(&format!("/bin/{}", "AB".repeat(32)));
+    assert_bad_target(&format!("/bin/{}", "AB".repeat(32)));
 }
 
 #[test]
@@ -171,10 +169,20 @@ fn fixture_reads_root_and_metadata_for_the_requested_volume() {
 }
 
 #[track_caller]
-fn assert_malformed_profile_target(path: &str) {
+fn assert_bad_target(path: &str) {
     let store = Publication::new(InMemory::new());
-    let response = loopback_runtime().block_on(get(&store, path, &["bytes=0-0"]));
-    assert_error_response(&response, StatusCode::NOT_FOUND, "unknown-target");
+    let runtime = loopback_runtime();
+    let ranges = &["bytes=0-0"];
+    let profile_response = runtime.block_on(get(&store, path, ranges));
+    assert_error_response(&profile_response, StatusCode::NOT_FOUND, "unknown-target");
+    let mount_response = runtime
+        .block_on(serve_mount_read(
+            &store,
+            "example",
+            get_request(path, ranges),
+        ))
+        .unwrap_or_else(|error| panic!("serve fixture request: {error}"));
+    assert_eq!(mount_response.status(), StatusCode::BAD_REQUEST);
 }
 
 async fn get(store: &Publication, path: &str, ranges: &[&str]) -> Response<Full<Bytes>> {

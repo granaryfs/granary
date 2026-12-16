@@ -471,8 +471,14 @@ fn start_finishes_a_dirty_journal_on_its_base() {
             crate::FaultAction::Fail,
         );
         start_faults_for_test(faults.clone());
-        let mut result = restart(&stopped, &events);
+        let (mut result, walk) =
+            crate::resolve::observe_manifest_walk(|| restart(&stopped, &events));
         start_faults_for_test(crate::FaultControl::default());
+        assert_eq!(
+            (walk.walks, walk.frontier_walks),
+            (3, 0),
+            "writable head open, journal base open, and post-recovery head open"
+        );
         assert!(faults.fired().is_empty());
         let (landed, seq) = head(&stopped, &rt);
         let base_id = root_doc(&stopped.tree, &rt, base).0;

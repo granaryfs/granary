@@ -790,13 +790,10 @@ dependencies = [
  "granary-vfs",
  "http-body-util",
  "hyper",
- "hyper-util",
  "libc",
  "object_store",
- "rcgen",
  "rustls",
  "tokio",
- "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]

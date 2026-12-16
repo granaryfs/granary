@@ -43,23 +43,15 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-granary-net = { path = "../granary-net", features = ["connection-card-fixtures"] }
-# `object_store` is a DEV-dependency here, not a normal one, and that
-# corrects a false claim the incumbent's manifest carried: it justified
-# object_store by "main names `AmazonS3Builder` directly", and that name
-# appears ZERO times in this file's source. Its only use is
-# `object_store::memory::InMemory` inside `mod tests`, so this dependency
-# belongs in `[dev-dependencies]`.
+granary-client = { path = "../granary-client", features = ["mount-test-fixtures"] }
+granary-net = { path = "../granary-net", features = ["connection-card-fixtures", "http-test-fixtures"] }
+# Publication and writable-store fixtures use the in-memory backend.
 object_store = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "test-util"] }
-# The explore Status terminal test serves the authority status wire over
-# pinned TLS from an in-test certificate, as granary-client's HTTP harness
-# does. Every crate is already in Cargo.lock: zero new packages.
-rcgen = { workspace = true, features = ["pem"] }
+# SHA-256 checksum for connection-card extension fixtures.
 rustls = { workspace = true }
-tokio-rustls = { workspace = true }
+# HTTP response builders for the loopback fixtures.
 hyper = { workspace = true, features = ["server"] }
-hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 http-body-util = { workspace = true }
 
 # Forwards granary-fuse's feature exactly as the incumbent did: this crate

@@ -10,6 +10,7 @@
 | Set up a development environment | [Development setup](dev-environment.md) |
 | Use the `gran` command line | [Using the gran command line](cli.md) |
 | Run a client mount | [Operating a mount](operating-a-mount.md) |
+| Review changes for the next release | [Release notes](release-notes.md) |
 | Follow read performance and artifact distribution work | [Read performance roadmap](read-performance-roadmap.md) |
 | Configure and run the server | [Operating the server](operating-the-server.md) |
 | Choose how `gran publish` reaches the server | [Client publication configuration](client-publication-configuration.md) |

@@ -84,6 +84,7 @@ gran mount <volume> <mountpoint>
   (--root-key ed25519:<64 hex> | --manifest-root <algo>:<hex> | --trust-server)
   --cache-dir <path> --foreground
   [--seq N] [--uid N] [--gid N] [--allow-other] [--reset-floor] [--force]
+  [--no-manifest-prefetch]
 
 # Writable admission (native invocation only):
 gran mount <volume> <mountpoint> --writable
@@ -99,7 +100,7 @@ unmounted, but the cache could not be closed cleanly · **4** a writable mount's
 shutdown stopped at its bound or by a signal after the first stop request, everything kept · **5**
 fenced. "Stopping a writable mount" below has the full table.
 
-The three optional flags the synopsis does not otherwise explain: `--uid`/`--gid`
+The ownership and sequence options work as follows. `--uid`/`--gid`
 set the owner every synthesised attribute reports, defaulting to the mounting
 process — root, under the systemd unit. **On read-only mounts, `--seq N` pins a specific root sequence
 and is deliberately EXEMPT from the freshness floor** — the floor answers a STORE
@@ -557,8 +558,8 @@ the shared floor, reset writer identity, discard the overlay or settle publicati
 Remove the planted root first; use this option only after investigating the floor.
 See [StaleHead recovery](#if-a-mount-refuses-to-start-with-stalehead).
 
-`mount.gran` and fstab remain read-only: `-o writable` and `-o key_seed=...` are
-unknown options. The systemd unit forwards native flags through `GRAN_MOUNT_EXTRA`.
+`mount.gran` accepts only read-only mounts. See the [fstab limitation](#what-a-mount-does-not-do).
+The systemd unit forwards native flags through `GRAN_MOUNT_EXTRA`.
 For opt-in, put only file paths and the context in its private environment file:
 
 ```text
@@ -727,7 +728,7 @@ cached and wire views of a root disagree — grep for `EQUIVOCATION`, not for
 "warning".
 
 **Any machine-wide entry point requires `--root-key`** — the systemd unit,
-`/sbin/mount.gran`, an fstab line, or any mount carrying `--allow-other`.
+the `/sbin/mount.gran` foreground helper, or any mount carrying `--allow-other`.
 Delegating content authority for a whole machine is a decision only a publisher
 signature can carry. What you will actually see, so you can grep for it:
 
@@ -769,32 +770,51 @@ the disk cache and then the store as usual. Staging can still consume temporary
 disk space before the watermark check. RAM retention never authorizes a disk
 write. It ends with the session and cannot support offline startup.
 
-## Experimental manifest prefetch
+## Manifest prefetch
 
-Frontier prefetch is **off by default**. To try it on a read-only mount,
-prefix your usual `gran mount` command with
-`GRANARY_BENCH_MANIFEST_PREFETCH=1`. The CLI checks for exactly `1` when
-it opens the mount. Omit it on the next mount to return to the default. Writable
-mounts ignore it.
+Read-only mounts prefetch manifest nodes during startup by default. For the
+next mount open, use any of these temporary opt-outs.
+
+- `gran mount --no-manifest-prefetch` ([#246]).
+- For a direct `mount.gran` invocation, include `no_manifest_prefetch` alongside
+  the required `foreground` in the `-o` list ([#246]).
+- `GRANARY_NO_MANIFEST_PREFETCH=1` ([#246]). The value must be exactly `1`.
+
+The opt-outs expire when the warm-cache issue ([#247]) closes or at the first
+tagged release, whichever comes first. Writable mounts use the ordinary manifest
+walk and refuse both the native switch and `GRANARY_NO_MANIFEST_PREFETCH=1`.
+Library callers can temporarily set `MountOpenOptions::manifest_prefetch` to
+`false` ([#246]).
+
+The same cache can be used when remounting with the opt-out or when rolling back
+to an earlier client. Before running the earlier client, remove
+`--no-manifest-prefetch` from the command line. Remove both `ro` and
+`no_manifest_prefetch` from the `-o` list of any direct `mount.gran` invocation.
+Exact touching reads still require `GRANARY_BENCH_MERGE_EXACT_READS=1` on a
+read-only CLI mount. Clear that setting too when measuring the baseline.
 
 During setup the reader can request up to 256 additional child nodes per
-walk round from manifest nodes it already holds. Each speculative request
-reserves 64 KiB, or the node's compressed size if that is larger, against
-the same 64 MiB limit that bounds speculation without the option. A larger
-verified node within the manifest size limit is kept in the disk cache for
-the walk instead. Nodes already in the cache are left to the walk,
-and prefetch stays off when the cache is opened read-only because another
-process holds it. If the cache cannot keep a node, for example when it is
-full, the reader may fetch it again when needed. A walk that fails
-validation can also fetch nodes it never uses.
+walk round from manifest nodes it already holds. With prefetch enabled, each
+speculative request reserves 64 KiB, or the node's compressed size if that is
+larger, against the manifest walk's 64 MiB speculation limit. A verified node
+whose decoded size exceeds its reservation can still be stored in the disk
+cache for the walk. Nodes already in the cache are left to the walk, and
+frontier prefetch stays off when the cache is opened read-only because another
+process holds it. If the cache cannot keep a node, for example when it is full,
+the reader may fetch it again when needed. A walk that fails validation can also
+fetch nodes it never uses.
 
-A prototype of this option was measured on one VM with a mixed GCC 14.3
-and zlib 1.3.2 fixture and injected delay giving about 20.8 ms round-trip
-time. Four interleaved cold trials per configuration took 533 structure
-rounds at baseline and 12 with prefetch. Median time to first listing was 15.67 s at baseline, 15.74 s with the
-option off and 1.73 s with it on. GET counts and body bytes were the same
-in those trials. Other tree shapes, cache states and network conditions
-can give different results.
+A cold-start benchmark used a mixed GCC 14.3 and zlib 1.3.2 fixture on one VM
+with an injected round-trip time of about 20.8 ms. Four interleaved trials per
+configuration took 533 structure rounds in the baseline reader and 12 with
+prefetch enabled. Median time to first listing was 15.67 s for the baseline
+reader, 15.74 s for the benchmark reader with prefetch disabled, and 1.73 s
+with prefetch enabled. GET counts and body bytes were the same in those trials.
+Other tree shapes, cache states and network conditions can give different
+results. Two warm-cache sparse-read slowdowns are tracked in [#247].
+
+[#246]: https://github.com/granaryfs/granary/issues/246
+[#247]: https://github.com/granaryfs/granary/issues/247
 
 ## One request at a time
 
@@ -960,6 +980,8 @@ Install:
    in this file is secret — an endpoint, a public SPKI pin, a public signing key and
    a volume name — so 0644 root-owned is fine, and it is worth saying so rather than
    leaving someone to guess that the "key" is private.
+   To opt out of manifest prefetch, add `GRANARY_NO_MANIFEST_PREFETCH=1`
+   ([#246]) to this file and restart the mount unit.
 3. **Install the unit itself** — the step it is easiest to skip, and `enable`
    fails with `Unit gran-mount@.service not found` if you do:
    `install -m 0644 packaging/gran-mount@.service /etc/systemd/system/` then
@@ -1126,16 +1148,18 @@ signature and complete structure can be checked before it serves requests.
 
 - **No backgrounding.** `--foreground` is required; there is no pidfile and no
   log-redirection contract, so a supervisor holds the mount or nothing does.
-- **`mount.gran` exists but fstab cannot use it yet**, and it is not
-  installed: `/sbin/mount.gran` is a symlink to `gran` that you create.
+- **`mount.gran` runs in the foreground.** To install it, create
+  `/sbin/mount.gran` as a symlink to `gran`.
   It translates `-o` options into the same daemon — `endpoint=`, `pin=`,
   `root_key=`, `manifest_root=`, `cache_dir=`, `seq=`, `uid=`, `gid=`,
-  and the valueless `allow_other`, `foreground`, `reset_floor`, `force`.
+  and the valueless `allow_other`, `foreground`, `reset_floor`, `force`, and
+  `no_manifest_prefetch` ([#246]). It also accepts `ro`, which is already the
+  helper's mount mode.
   **`trust_server` and `manifest_root` are REFUSED on this entry point**
   (it is machine-wide, so publisher authentication with `--root-key`
-  is required), and `foreground` is REQUIRED rather than optional. Both
-  halves matter for fstab: the daemon refuses without `foreground`, and
-  with it `mount -t gran` blocks.
+  is required). The helper refuses startup without `-o foreground`. With
+  `foreground`, `mount -t gran` blocks until unmount, including when it
+  reads an fstab entry. A startup handoff for fstab is follow-up work.
 - **No passthrough.** Registering a backing file descriptor needs `CAP_SYS_ADMIN`,
   which is exactly what an unprivileged mount does not have, so `gran mount`
   implements none: every read is served through the ordinary userspace path.

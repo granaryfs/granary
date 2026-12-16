@@ -36,8 +36,14 @@ authenticated HTTP responses private unless the applicable cache policy
 permits shared reuse. [HTTP caching](https://www.rfc-editor.org/rfc/rfc9111.html#section-3.5)
 
 Manifest batching must preserve historical read compatibility, complete tree
-validation, and exact-range recovery inside the original deadline. Evaluate
-writer packing on incremental publications, mixed layouts, and retained
+validation, and exact-range recovery inside the original deadline.
+[Read-only mount startup uses bounded manifest prefetch](operating-a-mount.md#manifest-prefetch).
+Warm-cache qualification requires no correctness regression. In every warm
+cache/workload cell, the upper paired 95% bound on warm mean
+release-to-completion slowdown relative to the opt-out must be at most one
+measured network round trip for that profile. See the
+[warm-cache slowdown investigation (#247)](https://github.com/granaryfs/granary/issues/247).
+Evaluate writer packing on incremental publications, mixed layouts, and retained
 publication replay. Include temporary allocations and retained generations in
 memory accounting. Use the [versioned mount pilot](https://github.com/granaryfs/granary/issues/132)
 to check old-generation read latency during preparation.

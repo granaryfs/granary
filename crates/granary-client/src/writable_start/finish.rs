@@ -5,8 +5,8 @@
 //! on the journal's own base, in one commit, before the mount serves.
 
 use super::{
-    WritableAuthority, WritableStart, WritableStartError, invalid, overlay_base, pinned_files,
-    unavailable,
+    WritableAuthority, WritableStart, WritableStartError, invalid, open_base_session, overlay_base,
+    pinned_files, unavailable,
 };
 use crate::observe::{self, FailureClass, OperationKind};
 use crate::sync::{Cause, Outcome};
@@ -84,27 +84,15 @@ where
         clock,
     } = inputs;
     // Step 1: the session at the journal's base, which neither floor binds.
-    let opened = MountSession::open(
-        remote.read_facade(),
-        input.volume.clone(),
-        Some(Box::new(public)),
-        None,
-        false,
-        Some(base.1),
-        cache_path,
-        input.cache_quota,
-        &input.cache_origin,
-        input.options,
-        sink,
-    )
-    .map_err(WritableStartError::ReadView)
-    .and_then(|session| {
-        if GrainId::of(&session.pre.root_bytes) == base.0 {
-            Ok(session)
-        } else {
-            Err(invalid("WritableDiscoveryInvalid"))
-        }
-    });
+    let opened = open_base_session(remote, input, public, Some(base.1), cache_path, sink).and_then(
+        |session| {
+            if GrainId::of(&session.pre.root_bytes) == base.0 {
+                Ok(session)
+            } else {
+                Err(invalid("WritableDiscoveryInvalid"))
+            }
+        },
+    );
     #[cfg(test)]
     if let Some(delay) = HOOKS.with_borrow(|hooks| hooks.after_open_delay) {
         crate::overlay_test_support::block_for_test(delay);

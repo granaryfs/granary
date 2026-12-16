@@ -6,13 +6,24 @@ use std::os::{
     unix::{net::UnixStream, process::CommandExt as _},
 };
 use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[expect(
     dead_code,
     reason = "the interface suite uses the command runners from shared test support"
 )]
 mod support;
-use support::{gran_command, run, stdout};
+use support::{Home, gran_command, run, stdout};
+
+#[cfg(not(feature = "conformance-breakage"))]
+use granary_client::mount_test_fixture::mount_gran_argv;
+use granary_client::mount_test_fixture::{
+    MAX_SEQ_PATH, ORDINARY_WALK, PREFETCH_WALK, assert_completed_walk, native_mount_argv,
+    serve_mount_publication,
+};
 
 #[test]
 fn attached_global_values_match_space_values() {
@@ -66,6 +77,182 @@ fn attached_global_values_keep_completion_in_scope() {
     assert_eq!(
         stdout(run(&["completion", "--candidates", "ne", "--color"])),
         "never\n"
+    );
+}
+
+#[test]
+fn mount_help_explains_the_helper_foreground_requirement() {
+    let help = stdout(run(&["mount", "--help"]));
+    assert!(help.contains("mount.gran requires -o foreground"), "{help}");
+    assert!(
+        help.contains("mount -t gran blocks until unmount"),
+        "{help}"
+    );
+    assert!(
+        help.contains("including when it reads an fstab entry"),
+        "{help}"
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "mount preflight requires Linux")]
+fn gran_mount_prefetches_the_discovered_head_by_default() {
+    assert_mount_walk(MountEntry::Native(&[]), PREFETCH_WALK);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "mount preflight requires Linux")]
+fn gran_mount_honors_no_manifest_prefetch() {
+    assert_mount_walk(
+        MountEntry::Native(&["--no-manifest-prefetch"]),
+        ORDINARY_WALK,
+    );
+}
+
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn mount_gran_argv0_dispatches_by_default() {
+    assert_mount_gran_reaches_preflight(&[]);
+}
+
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn mount_gran_argv0_dispatches_with_prefetch_opt_out() {
+    assert_mount_gran_reaches_preflight(&["no_manifest_prefetch"]);
+}
+
+#[cfg(not(feature = "conformance-breakage"))]
+#[track_caller]
+fn assert_mount_gran_reaches_preflight(options: &[&str]) {
+    let home = Home::new();
+    let mountpoint = home.0.join("missing-mountpoint");
+    let pin = granary_net::config::render_tls_pin(&[7; 32]);
+    let root_key = format!("ed25519:{}", "ab".repeat(32));
+    let args = mount_gran_argv(&mountpoint, "https://127.0.0.1:1", &pin, &root_key, options);
+    let output = home
+        .command()
+        .arg0("mount.gran")
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("run mount.gran: {error}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "gran mount: {}: no such directory",
+            mountpoint.display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "mount preflight requires Linux")]
+fn mount_gran_prefetches_the_discovered_head_by_default() {
+    assert_mount_walk(MountEntry::Helper(&[]), PREFETCH_WALK);
+}
+
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "mount preflight requires Linux")]
+fn mount_gran_honors_no_manifest_prefetch() {
+    assert_mount_walk(MountEntry::Helper(&["no_manifest_prefetch"]), ORDINARY_WALK);
+}
+
+#[derive(Clone, Copy)]
+enum MountEntry<'a> {
+    Native(&'a [&'a str]),
+    #[cfg(not(feature = "conformance-breakage"))]
+    Helper(&'a [&'a str]),
+}
+
+#[track_caller]
+fn assert_mount_walk(entry: MountEntry<'_>, expected_walk: &str) {
+    let runtime = granary_net::http_fixture::loopback_runtime();
+    let discovered_head = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&discovered_head);
+    let (server, root_key, _) = serve_mount_publication(&runtime, move |path| {
+        if path == MAX_SEQ_PATH {
+            observed.store(true, Ordering::Relaxed);
+        }
+    });
+    let pin = granary_net::config::render_tls_pin(&server.pin);
+    let home = Home::new();
+    let mountpoint = Home::new();
+    let mut command = home.command();
+    command
+        .env_remove("GRANARY_NO_MANIFEST_PREFETCH")
+        .env_remove("GRANARY_BENCH_MANIFEST_PREFETCH");
+    let cache = home.0.join("cache");
+    match entry {
+        MountEntry::Native(options) => {
+            command
+                .args([
+                    "--color=never",
+                    "--log-format=text",
+                    "--log-filter=info",
+                    "mount",
+                ])
+                .args(native_mount_argv(
+                    &mountpoint.0,
+                    &server.endpoint,
+                    &pin,
+                    &root_key,
+                    &cache,
+                    options.iter().copied(),
+                    cfg!(feature = "conformance-breakage"),
+                ));
+        }
+        #[cfg(not(feature = "conformance-breakage"))]
+        MountEntry::Helper(options) => {
+            let cache_option = format!("cache_dir={}", cache.display());
+            let mut helper_options = vec![cache_option.as_str()];
+            helper_options.extend_from_slice(options);
+            command
+                .env("GRANARY_LOG_FORMAT", "text")
+                .env("GRANARY_LOG_FILTER", "info")
+                .arg0("mount.gran")
+                .args(mount_gran_argv(
+                    &mountpoint.0,
+                    &server.endpoint,
+                    &pin,
+                    &root_key,
+                    &helper_options,
+                ));
+        }
+    }
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("run gran mount: {error}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    // Snapshot construction must refuse the reserved FIFO before FUSE starts.
+    assert!(stderr.contains("contains reserved fifo entry"), "{stderr}");
+    assert!(discovered_head.load(Ordering::Relaxed), "{stderr}");
+    assert_completed_walk(&stderr, expected_walk);
+}
+
+#[test]
+fn mount_completion_offers_and_walks_past_manifest_prefetch_opt_out() {
+    assert_eq!(
+        stdout(run(&[
+            "completion",
+            "--candidates",
+            "--no-manifest",
+            "mount"
+        ])),
+        "--no-manifest-prefetch\n"
+    );
+    assert_eq!(
+        stdout(run(&[
+            "completion",
+            "--candidates",
+            "--end",
+            "mount",
+            "--no-manifest-prefetch"
+        ])),
+        "--endpoint\n"
     );
 }
 

@@ -23,6 +23,7 @@ use granary_core::{
 use granary_net::{
     config::{ENV_ROOT_KEYS, ENV_TLS_PINS, render_tls_pin},
     connection_card::{ConnectionCard, ProfileName, encode},
+    http_fixture::{LoopbackTls, loopback_runtime, serving_key},
     pin::SpkiPin,
 };
 use granary_store::crypto::SigningKey;
@@ -34,7 +35,7 @@ use object_store::memory::InMemory;
 )]
 mod support;
 use support::publication::{Publication, ReadRoutes, serve_read};
-use support::{Home, LoopbackTls, assert_refusal, card_fixture, loopback_runtime, serving_key};
+use support::{Home, assert_refusal, card_fixture};
 
 const SAMPLE: &[u8] = b"Hello from Granary\n";
 const SAMPLE_VOLUME: &str = "example";

@@ -25,6 +25,9 @@ pub mod config;
 pub mod connection_card;
 pub mod credential;
 pub mod endpoint;
+#[cfg(feature = "http-test-fixtures")]
+#[doc(hidden)]
+pub mod http_fixture;
 pub mod identity;
 pub mod metrics_listener;
 pub mod pin;

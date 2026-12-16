@@ -24,6 +24,7 @@ use granary_core::identity::WriterIdentity;
 use granary_core::overlay_discard::hex;
 use granary_core::root::{Timestamp, VolumeName};
 use granary_core::rootstore::RootStore as _;
+use granary_net::http_fixture::{LoopbackTls, loopback_runtime};
 use granary_store::crypto::SigningKey;
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -32,13 +33,13 @@ use object_store::memory::InMemory;
 
 #[expect(
     dead_code,
-    reason = "explore status uses the command and loopback helpers in shared test support"
+    reason = "explore status uses the command and home helpers in shared test support"
 )]
 mod support;
 use support::publication::{
     Publication, ReadRoutes, assert_partial_bin_response, populated_bin, serve_read,
 };
-use support::{Home, LoopbackTls, gran_command, loopback_runtime};
+use support::{Home, gran_command};
 
 const STATUS_MEDIA: &str = "application/vnd.granary.volume-status.v1";
 

@@ -6,11 +6,12 @@
 //!
 //! Inbound names: `MOUNT_HELP`, `invoked_as_mount_gran`, `parse_mount`,
 //! `parse_umount`, `parse_mount_gran`, `parse_construction_workspace`,
-//! `cmd_mount`, `cmd_umount`, and the
-//! inferred `MountArgs` return type. The remaining dispatch tests also read
-//! `MountOutcome` and `mount_exit_code`, and on feature builds
-//! `MountRefusal` and `mount_attempt_with_credentials`; the refusal payload
-//! also exposes the `MountPreflightError` type.
+//! `cmd_mount`, `cmd_umount`, `MOUNT_ATTACHED_VALUE_REFUSED`,
+//! `PREFETCH_OPT_OUT_READ_ONLY`, `PREFETCH_OPT_OUT_TAKES_NO_VALUE`,
+//! `writable_flag_given`, and the inferred `MountArgs` return type.
+//! Dispatch tests also read `MountOutcome` and `mount_exit_code`. On feature
+//! builds they also read `MountRefusal` and `mount_attempt_with_credentials`.
+//! The refusal payload also exposes the `MountPreflightError` type.
 //!
 //! Reach into the residue: `ProcessCredentials`, `process_credentials`,
 //! `set_id_refusal`, `NoPinsRemedy`, `pins_from`, `cache_origin`,
@@ -18,8 +19,9 @@
 //! `parse_cat_seq`, `DEFAULT_CACHE_QUOTA_BYTES`, and `WallClock`. Direct
 //! credential field reads are `euid` and `egid`; the pin parser selects
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
-//! `cmd_mount_gran` stays in the crate root because it calls `usage`.
-// @file-disposition-lines: 4524
+//! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
+//! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
+// @file-disposition-lines: 4558
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -132,25 +134,17 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::MountScratchDir;
 
-/// `gran mount`'s help, HOISTED OUT the same way [`crate::command::CAT_HELP`] is,
-/// so a row can assert over the text rather than trust that prose
-/// written once stays true.
-///
-/// **Four things this text is REQUIRED to say, and each has its own
-/// test:** a trust mode is mandatory and why (a mount is
-/// long-lived and ambient, so it must not pick a trust posture
-/// silently); `--reset-floor` is DISCOURAGED and why (clearing the
-/// mount-private floor before the planted root that raised it is
-/// gone just re-poisons it); what `--allow-other` actually exposes
-/// (every local user who can reach the mountpoint, reading the
-/// whole snapshot and executing signed-exec entries under their own
-/// credentials); and the exit codes.
+/// Mount admission, operator controls, and exit codes.
 pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint <url> --pin \
      sha256/... \
      (--root-key ed25519:<64 hex> | --manifest-root <algo>:<hex> | --trust-server) \
      --cache-dir <path> --foreground \
      [--seq N] [--uid N] [--gid N] [--allow-other] [--support-bundle] \
-     [--reset-floor] [--force]\n\
+     [--reset-floor] [--force] [--no-manifest-prefetch]\n\
+     \x20        Read-only mounts prefetch manifest nodes at startup. Temporary opt-out (#246):\n\
+     \x20        --no-manifest-prefetch, mount.gran -o foreground,no_manifest_prefetch,\n\
+     \x20        or GRANARY_NO_MANIFEST_PREFETCH=1.\n\
+     \x20        The opt-out expires when the warm-cache issue (#247) closes or at the first tagged release, whichever comes first.\n\
      \x20        Metrics opt-in (all four required): --metrics-listen <127.0.0.1:port|[::1]:port>\n\
      \x20        --metrics-token-file <private-file> --metrics-tls-cert <file> --metrics-tls-key <private-file>.\n\
      \x20        Writable opt-in: --writable [--commit-on-sync] [--view strict] [--contention-rate <rate>] [--construction-workspace-mib N] [--overlay-cap-bytes N] [--shutdown-bound <seconds>] --key-seed <existing-private-file> --store-dir <path>\n\
@@ -183,6 +177,8 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint
      \x20        contract exists yet. The systemd unit and the CI lane both \
      already\n\
      \x20        pass it.\n\
+     \x20        mount.gran requires -o foreground. mount -t gran blocks until unmount,\n\
+     \x20        including when it reads an fstab entry.\n\
      \x20        --reset-floor is DISCOURAGED. It clears the mount-private \
      freshness\n\
      \x20        floor at anchors/<volume>.mount and nothing else. Clearing it \
@@ -245,10 +241,7 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint
 #[derive(Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "eight independent CLI flags (trust_server, allow_other, foreground, reset_floor, \
-              force, writable, commit_on_sync, support_bundle), each named 1:1 by an operand `parse_mount` \
-              accepts — not encoded state, so a state machine would not reduce the count, only \
-              rename it"
+    reason = "each bool corresponds to an independent valueless flag accepted by parse_mount"
 )]
 pub(crate) struct MountArgs {
     volume: VolumeName,
@@ -275,10 +268,10 @@ pub(crate) struct MountArgs {
     support_bundle: bool,
     support_context: Option<SupportContext>,
     /// The pre-flight refuses a non-empty mount point unless `--force`
-    /// is given (see `mount_preflight`). Valueless, so it is special-cased
-    /// in `parse_mount` with the other seven valueless flags: falling
-    /// through to the value-taking branch would eat the next argument.
+    /// is given (see `mount_preflight`). Valueless.
     force: bool,
+    /// Temporary read-only opt-out (`#246`).
+    no_manifest_prefetch: bool,
     writable: bool,
     /// Each sync answers on its own publication rather than on its
     /// durable registration. Valueless, and only with `--writable`.
@@ -326,27 +319,64 @@ pub(crate) struct MountArgs {
     retry_flags: Vec<(String, Option<OsString>)>,
 }
 
+fn attached_mount_flag(arg: &OsStr) -> Option<&str> {
+    crate::command::split_attached_long_option(arg)
+        .map(|(flag, _)| flag)
+        .or_else(|| arg.as_encoded_bytes().starts_with(b"--=").then_some("--"))
+}
+
+#[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each field records whether an independent mount switch is present"
+)]
+struct MountSwitches {
+    writable: bool,
+    commit_on_sync: bool,
+    trust_server: bool,
+    allow_other: bool,
+    foreground: bool,
+    reset_floor: bool,
+    support_bundle: bool,
+    force: bool,
+    no_manifest_prefetch: bool,
+}
+
+impl MountSwitches {
+    fn consume(&mut self, flag: &str) -> bool {
+        let toggle = match flag {
+            "--writable" => &mut self.writable,
+            "--commit-on-sync" => &mut self.commit_on_sync,
+            "--trust-server" => &mut self.trust_server,
+            "--allow-other" => &mut self.allow_other,
+            "--foreground" => &mut self.foreground,
+            "--reset-floor" => &mut self.reset_floor,
+            "--support-bundle" => &mut self.support_bundle,
+            "--force" => &mut self.force,
+            "--no-manifest-prefetch" => &mut self.no_manifest_prefetch,
+            _ => return false,
+        };
+        *toggle = true;
+        true
+    }
+}
+
 pub(crate) fn writable_flag_given(args: &[OsString]) -> bool {
+    let mut switches = MountSwitches::default();
     let mut value = false;
     for arg in args {
         if value {
             value = false;
             continue;
         }
+        if attached_mount_flag(arg).is_some() {
+            continue;
+        }
         let flag = arg.to_str().unwrap_or_default();
-        if flag == "--writable" {
+        value = flag.starts_with("--") && !switches.consume(flag);
+        if switches.writable {
             return true;
         }
-        value = flag.starts_with("--")
-            && !matches!(
-                flag,
-                "--trust-server"
-                    | "--allow-other"
-                    | "--foreground"
-                    | "--reset-floor"
-                    | "--force"
-                    | "--commit-on-sync"
-            );
     }
     false
 }
@@ -412,29 +442,25 @@ fn emit_breakage_banner(name: &str, log: &mut dyn Write) {
     let _ = writeln!(log, "{}", breakage_banner(name));
 }
 
+pub(crate) const PREFETCH_OPT_OUT_READ_ONLY: &str =
+    "--no-manifest-prefetch is only for read-only mounts";
+pub(crate) const PREFETCH_OPT_OUT_TAKES_NO_VALUE: &str = "--no-manifest-prefetch takes no value";
+pub(crate) const MOUNT_ATTACHED_VALUE_REFUSED: &str = "mount flags do not accept attached values";
+
 /// Parse `gran mount`'s operands.
 ///
-/// **The quirk [`crate::parse_cat`] has and this must not inherit.** In
-/// `parse_cat` EVERY `--`-prefixed token consumes the next argument —
-/// there is no valueless flag there to expose it. This verb has seven
-/// (`--writable`, `--commit-on-sync`, `--trust-server`, `--allow-other`,
-/// `--foreground`, `--reset-floor`, `--force`), so each is special-cased
-/// BEFORE the value-taking branch, and [`writable_flag_given`] skips none of
-/// them as a value,
-/// on [`crate::parse_publish_checked`]'s own `--direct-s3` precedent: falling through
-/// would eat the next argument, so `--trust-server --endpoint x` would
-/// silently swallow `--endpoint` as `--trust-server`'s "value" and then
-/// fail on `x` as an unexpected positional — or worse, succeed with the
-/// wrong field populated, if `x` were itself shaped like a flag.
+/// Valueless flags are handled before the value-taking branch so they
+/// cannot consume the next argument. The [`writable_flag_given`] pre-scan
+/// uses the same switches and skips no operand after an attached
+/// value, so it can classify a refusal before the parser rejects the token.
 ///
-/// `--seq` goes through [`parse_cat_seq`] — the SAME parser `gran cat`
-/// uses, not a second one — so the two reserved seqs it refuses by name
-/// stay refused here too; the mount session's own head-selection guard
-/// depends on that door staying shut for every caller.
+/// Read-only `--seq` uses [`parse_cat_seq`], which refuses both reserved
+/// sequences by name. Writable `--seq` parses a `u64` and leaves reserved
+/// selector refusal to writable admission.
 #[expect(
     clippy::too_many_lines,
     reason = "one flag-by-flag parse table (endpoint, pin, three trust-mode flags, cache-dir, \
-              seq, uid, gid, seven more valueless flags, positionals) plus its cross-flag \
+              seq, uid, gid, other valueless flags, positionals) plus its cross-flag \
               refusals is one linear surface, on `crate::parse_publish`'s own \
               too_many_lines precedent — splitting the table across helpers hides which \
               flags are mutually exclusive, the property the refusals check"
@@ -445,18 +471,14 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
     let mut pins: Vec<SpkiPin> = Vec::new();
     let mut root_key: Option<[u8; SIGNING_KEY_LEN]> = None;
     let mut manifest_root: Option<GrainId> = None;
-    let mut trust_server = false;
     let mut cache_dir: Option<PathBuf> = None;
     let mut seq: Option<u64> = None;
     let mut uid: Option<u32> = None;
     let mut gid: Option<u32> = None;
-    let mut allow_other = false;
-    let mut foreground = false;
-    let mut reset_floor = false;
-    let mut support_bundle = false;
-    let mut force = false;
-    let mut writable = writable_flag_given(args);
-    let mut commit_on_sync = false;
+    let mut switches = MountSwitches {
+        writable: writable_flag_given(args),
+        ..MountSwitches::default()
+    };
     let mut shutdown_bound = None;
     let mut key_seed = None;
     let mut store_dir = None;
@@ -474,30 +496,28 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
     let mut retry_flags = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        // Native mountpoints can contain `=` in a non-UTF-8 operand. Only
+        // UTF-8 operands enter the flag parser.
         let text = arg.to_str().unwrap_or_default();
-        let keep_retry_flag = !writable
+        let keep_retry_flag = !switches.writable
             && text.starts_with("--")
             && !matches!(text, "--endpoint" | "--seq" | "--reset-floor" | "--force");
         // A valueless flag never consumes the next operand.
-        let toggle = match text {
-            "--writable" => Some(&mut writable),
-            "--commit-on-sync" => Some(&mut commit_on_sync),
-            "--trust-server" => Some(&mut trust_server),
-            "--allow-other" => Some(&mut allow_other),
-            "--foreground" => Some(&mut foreground),
-            "--reset-floor" => Some(&mut reset_floor),
-            "--support-bundle" => Some(&mut support_bundle),
-            "--force" => Some(&mut force),
-            _ => None,
-        };
-        if let Some(toggle) = toggle {
-            *toggle = true;
+        if switches.consume(text) {
             if keep_retry_flag {
                 retry_flags.push((text.to_owned(), None));
             }
             continue;
         }
         if text.starts_with("--") {
+            if let Some(flag) = attached_mount_flag(arg) {
+                let error = if flag == "--no-manifest-prefetch" {
+                    PREFETCH_OPT_OUT_TAKES_NO_VALUE
+                } else {
+                    MOUNT_ATTACHED_VALUE_REFUSED
+                };
+                return Err(error.to_owned());
+            }
             let value = it
                 .next()
                 .ok_or_else(|| format!("{text} needs a value"))?
@@ -564,7 +584,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
                 "--cache-dir" => cache_dir = Some(PathBuf::from(value)),
                 "--seq" => {
                     let value = as_string()?;
-                    seq = Some(if writable {
+                    seq = Some(if switches.writable {
                         value
                             .parse::<u64>()
                             .map_err(|_| "--seq needs an unsigned integer".to_owned())?
@@ -616,6 +636,17 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
             positional.push(arg);
         }
     }
+    let MountSwitches {
+        writable,
+        commit_on_sync,
+        trust_server,
+        allow_other,
+        foreground,
+        reset_floor,
+        support_bundle,
+        force,
+        no_manifest_prefetch,
+    } = switches;
     let [volume, mountpoint] = positional.as_slice() else {
         return Err(format!(
             "expected 2 positional arguments (volume, mountpoint), got {}",
@@ -638,6 +669,9 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         .into_iter()
         .filter(|given| *given)
         .count();
+    if writable && no_manifest_prefetch {
+        return Err(PREFETCH_OPT_OUT_READ_ONLY.to_owned());
+    }
     if !writable
         && (commit_on_sync
             || shutdown_bound.is_some()
@@ -701,6 +735,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         support_bundle,
         support_context: None,
         force,
+        no_manifest_prefetch,
         writable,
         commit_on_sync,
         shutdown_bound: shutdown_bound.unwrap_or(DEFAULT_SHUTDOWN_BOUND_SECS),
@@ -1000,30 +1035,27 @@ fn parse_mount_gran_argv(args: &[OsString]) -> Result<MountGranInvocation, Strin
 /// Whatever [`parse_mount_gran_argv`] or [`parse_mount`] reports, an
 /// unrecognised or malformed `-o` option, or a trust mode other than `--root-key`.
 pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
-    // THE `-o` KEY VOCABULARY IS A RULE, NOT A LIST, and the rule is the
-    // whole reason it can be documented in an fstab line or a systemd unit
-    // without anyone memorising a table: **an `-o` key is the native long
-    // flag with its leading `--` removed and every `-` replaced by `_`.**
+    // Granary `-o` keys use the native long flag with its leading `--`
+    // removed and every `-` replaced by `_`.
     // `--trust-server` is `trust_server`, `--root-key` is `root_key`,
     // `--cache-dir` is `cache_dir`. `allow_other` additionally matches
     // libfuse's own spelling, which is what an operator coming from any
     // other FUSE filesystem will already type.
     //
-    // Stated here because the invocation
-    // shape (`device dir -o opt1,opt2`) does not determine
-    // the key names — and an
-    // invented list is a thing later documentation contradicts, while a
-    // derivable rule is not. The arms below are exhaustive over the native
-    // flags precisely so this rule has no exceptions to remember.
+    // The standard `ro` option needs no native flag because this entry
+    // point only accepts read-only mounts.
     let invocation = parse_mount_gran_argv(args)?;
     let mut native: Vec<OsString> = vec![invocation.device, invocation.dir];
     for (key, value) in invocation.options {
         match (key.as_str(), value) {
+            ("ro", None) => {}
             ("trust_server", None) => native.push(OsString::from("--trust-server")),
             ("allow_other", None) => native.push(OsString::from("--allow-other")),
             ("foreground", None) => native.push(OsString::from("--foreground")),
             ("reset_floor", None) => native.push(OsString::from("--reset-floor")),
             ("force", None) => native.push(OsString::from("--force")),
+            // Temporary read-only helper opt-out, tracked for removal in #246.
+            ("no_manifest_prefetch", None) => native.push(OsString::from("--no-manifest-prefetch")),
             ("endpoint", Some(v)) => {
                 native.push(OsString::from("--endpoint"));
                 native.push(OsString::from(v));
@@ -1056,7 +1088,16 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
                 native.push(OsString::from("--gid"));
                 native.push(OsString::from(v));
             }
-            ("trust_server" | "allow_other" | "foreground" | "reset_floor" | "force", Some(_)) => {
+            (
+                "ro"
+                | "trust_server"
+                | "allow_other"
+                | "foreground"
+                | "reset_floor"
+                | "force"
+                | "no_manifest_prefetch",
+                Some(_),
+            ) => {
                 return Err(format!("mount.gran: -o {key} takes no value"));
             }
             (
@@ -1204,7 +1245,10 @@ fn mount_preflight(mountpoint: &Path, force: bool) -> Result<(), MountPreflightE
     if !meta.is_dir() {
         return Err(MountPreflightError::NotADirectory(mountpoint.to_owned()));
     }
-    refuse_if_already_mounted(mountpoint)?;
+    let mount_table_check = refuse_if_already_mounted(mountpoint);
+    #[cfg(all(test, not(target_os = "linux")))]
+    let mount_table_check = tests::fixture_mount_table(mountpoint, mount_table_check);
+    mount_table_check?;
     if !force {
         refuse_if_nonempty(mountpoint)?;
     }
@@ -2593,22 +2637,10 @@ fn mount_requires_foreground(foreground: bool) -> Option<&'static str> {
     }
 }
 
-/// Why [`mount_attempt_with_credentials`] refused, before ever reaching
-/// the platform-gated daemon tail.
-/// Folding all TEN of these into `MountOutcome::RuntimeFailure`'s one
-/// exit code left no way for a test calling `cmd_mount` itself to tell
-/// "pre-flight refused" from an unrelated early failure — exactly the
-/// vacuous-test shape
-/// `cmd_mount_refuses_backgrounding_before_touching_anything_else`'s own
-/// doc already named for the foreground gate alone.
-///
-/// **This is only the `ExitCode` translation, not the sequence.**
-/// `mount_attempt_with_credentials` below is ONE single, linear, ordered
-/// function, for the reason its own `too_many_lines` expectation gives —
-/// nothing here extracts a DECISION into a helper; this enum is only what
-/// the thin wrapper below matches on. Every variant maps to
-/// `MountOutcome::RuntimeFailure` there, so every refusal exits with the
-/// runtime-failure code `MOUNT_HELP` states.
+/// Why [`mount_attempt_with_credentials`] refused before reaching the
+/// platform-gated daemon tail. Writable startup failures can share a
+/// variant even when their diagnostics differ. `cmd_mount` maps
+/// every variant to the runtime-failure exit code described in `MOUNT_HELP`.
 #[derive(Debug)]
 pub(crate) enum MountRefusal {
     Writable,
@@ -2659,53 +2691,31 @@ pub(crate) enum MountRefusal {
     Snapshot,
 }
 
-// The manifest walk runs during open. Only the read-only branch consults
-// this option, once per attempt, before handing the store to the session.
+fn manifest_prefetch_env_opt_out(lookup: impl FnOnce(&'static str) -> Option<OsString>) -> bool {
+    // Temporary environment opt-out (#246).
+    lookup("GRANARY_NO_MANIFEST_PREFETCH").as_deref() == Some(OsStr::new("1"))
+}
+
 fn read_only_mount_options(
-    allow_other: bool,
+    args: &MountArgs,
     lookup: impl FnOnce(&'static str) -> Option<OsString>,
 ) -> MountOpenOptions {
     MountOpenOptions {
         sharing: MountOptions {
-            allow_other,
+            allow_other: args.allow_other,
             allow_root: false,
         },
-        manifest_prefetch: lookup("GRANARY_BENCH_MANIFEST_PREFETCH").as_deref()
-            == Some(OsStr::new("1")),
+        manifest_prefetch: !args.no_manifest_prefetch && !manifest_prefetch_env_opt_out(lookup),
     }
 }
 
-/// `gran mount`'s real body: pre-flight, open the session,
-/// build its [`granary_vfs::Snapshot`], then hand both to the
-/// platform-gated daemon body. Returns a typed [`MountRefusal`] on every
-/// early exit rather than printing-and-exiting directly, so a test can
-/// match on WHICH decision fired — every diagnostic below is still
-/// printed at its own call site, in order, exactly as before; only the
-/// exit-code CHOICE moved to [`cmd_mount`], the thin wrapper below this
-/// function.
+/// Check mount admission and preflight before starting the read-only or
+/// writable lifecycle. Each startup gate reports its own diagnostic and
+/// returns a typed [`MountRefusal`] to [`cmd_mount`].
 ///
 /// `report` is the bounded direct terminal writer in production. It is separate
 /// from the queued `log`, so a refusal attempts delivery within a bound;
 /// tests can inject a blocked destination without touching process stderr.
-///
-/// Everything above the platform split is real, cross-platform logic —
-/// `MountSession::open` needs no `fuser` dependency at all, so it and
-/// everything before it run for real (and are compile-checked) on this
-/// dev machine; only the last step, actually constructing a
-/// `fuser::Session`, is Linux-only. The
-/// platform-gated tail's own outcome (Linux: whatever
-/// `run_fuse_daemon` reports; elsewhere: always `RuntimeFailure`) is
-/// the final platform-specific decision, and is a [`MountOutcome`]
-/// already — it needs no [`MountRefusal`] variant of its own.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one linear mount sequence — foreground gate, pre-flight, reset-floor, the store, \
-              the session, the snapshot, then the platform-gated daemon body — on parse_mount's \
-              own too_many_lines precedent in this file: splitting an ordered sequence of \
-              early returns across helpers hides the order, which is the property worth \
-              keeping visible here. The ExitCode translation lives in cmd_mount below; the \
-              ordered sequence lives in exactly one function"
-)]
 pub(crate) fn mount_attempt_with_credentials(
     margs: &MountArgs,
     credentials: &ProcessCredentials,
@@ -2771,6 +2781,17 @@ pub(crate) fn mount_attempt_with_credentials(
         return Err(MountRefusal::Foreground);
     }
 
+    if margs.writable && manifest_prefetch_env_opt_out(std::env::var_os) {
+        granary_client::op_failed(
+            granary_client::OperationKind::Session,
+            granary_client::FailureClass::Refused,
+        );
+        report(format_args!(
+            "gran mount: GRANARY_NO_MANIFEST_PREFETCH=1 is only for read-only mounts"
+        ));
+        return Err(MountRefusal::Writable);
+    }
+
     let metrics_config = margs.metrics.prepare(credentials.euid).map_err(|error| {
         report(format_args!("gran mount: {error}"));
         MountRefusal::MetricsConfiguration
@@ -2784,7 +2805,22 @@ pub(crate) fn mount_attempt_with_credentials(
     if margs.writable {
         return writable_mount_attempt(margs, credentials, metrics_config, log, report);
     }
+    read_only_mount_attempt(margs, credentials, metrics_config, log, report)
+}
 
+/// Open the read-only HTTP session, build its snapshot, and hand it to the
+/// Linux daemon.
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered startup keeps the floor reset, session open, snapshot and kernel handoff visible"
+)]
+fn read_only_mount_attempt(
+    margs: &MountArgs,
+    credentials: &ProcessCredentials,
+    metrics_config: Option<granary_net::metrics_listener::Configuration>,
+    log: &mut dyn granary_client::LocalReporter,
+    report: &dyn Fn(std::fmt::Arguments<'_>),
+) -> Result<MountOutcome, MountRefusal> {
     // A mount's cache is not optional the way `gran cat`'s is:
     // `MountSession::open` takes `cache_dir: &Path`, not an `Option`,
     // because the session's whole `GrainFetch` path reads through it
@@ -2851,9 +2887,8 @@ pub(crate) fn mount_attempt_with_credentials(
     // The uid/gid every synthesised attribute reports (MOUNT_HELP: "The
     // invented uid and gid are PRESENTATION, not confidentiality") —
     // `--uid`/`--gid` when given, else this process's own effective
-    // ids. This is the SAME `credentials` this function's first
-    // check already consulted, snapshotted once per invocation by the
-    // caller — not a second, independent `process_credentials()` read.
+    // ids. `cmd_mount` snapshots them once. `mount_attempt_with_credentials`
+    // uses that snapshot for the set-ID check before dispatching here.
     let policy = granary_vfs::AttrPolicy {
         uid: margs.uid.unwrap_or(credentials.euid),
         gid: margs.gid.unwrap_or(credentials.egid),
@@ -2867,6 +2902,7 @@ pub(crate) fn mount_attempt_with_credentials(
     // the mount. What the caller passes is threaded in, so a test
     // can supply a destination that never drains and watch this call return
     // anyway.
+    let options = read_only_mount_options(margs, std::env::var_os);
     let session = MountSession::open(
         store,
         margs.volume.clone(),
@@ -2877,13 +2913,13 @@ pub(crate) fn mount_attempt_with_credentials(
         cache_dir,
         DEFAULT_CACHE_QUOTA_BYTES,
         &origin,
-        read_only_mount_options(margs.allow_other, std::env::var_os),
+        options,
         log,
     );
     let mut session = match session {
         Ok(s) => s,
         Err(e) => {
-            report_read_only_mount_open_error(&e, margs, report);
+            report_read_only_mount_open_error(&e, margs, options.manifest_prefetch, report);
             return Err(MountRefusal::SessionOpen);
         }
     };
@@ -2895,6 +2931,8 @@ pub(crate) fn mount_attempt_with_credentials(
     {
         session.enable_benchmark_touching_pairs();
     }
+    #[cfg(test)]
+    tests::probe_mount_reads(&margs.mountpoint, &mut session);
     // MountSession's retained record means a cached root and the
     // wire root disagreed at open, and the mount proceeded on the WIRE
     // bytes. `open`'s own one-shot sink write already told an operator
@@ -3036,7 +3074,7 @@ fn prepared_read_only_snapshot(
     Ok(snapshot)
 }
 
-fn discovery_command(args: &MountArgs) -> Option<String> {
+fn discovery_command(args: &MountArgs, manifest_prefetch: bool) -> Option<String> {
     let mut command = format!(
         "gran mount {} {} --endpoint {}",
         shell_word(OsStr::new(args.volume.as_str()))?,
@@ -3051,12 +3089,16 @@ fn discovery_command(args: &MountArgs) -> Option<String> {
             command.push_str(&shell_word(value)?);
         }
     }
+    if !manifest_prefetch && !args.no_manifest_prefetch {
+        command.push_str(" --no-manifest-prefetch");
+    }
     Some(command)
 }
 
 fn report_read_only_mount_open_error(
     error: &MountError,
     args: &MountArgs,
+    manifest_prefetch: bool,
     report: &dyn Fn(std::fmt::Arguments<'_>),
 ) {
     let MountError::StaleHead { .. } = error else {
@@ -3068,7 +3110,7 @@ fn report_read_only_mount_open_error(
     } else {
         "The root must pass publisher signature verification."
     };
-    if let Some(command) = discovery_command(args) {
+    if let Some(command) = discovery_command(args, manifest_prefetch) {
         report(format_args!(
             "gran mount: {error} To mount the sequence you selected, replace `<selected-seq>` \
              with that number and run `{command} --seq '<selected-seq>'`. For a confirmed poisoned \
@@ -3085,16 +3127,6 @@ fn report_read_only_mount_open_error(
     }
 }
 
-/// `gran mount`: the thin wrapper over
-/// [`mount_attempt_with_credentials`] — every diagnostic line is already
-/// printed at its own call site inside that function, so this only
-/// builds the process's credential snapshot (ONCE per
-/// invocation) and maps the typed result to the [`ExitCode`] that
-/// `MOUNT_HELP` states and the tests pin. For testing:
-/// `mount_attempt_with_credentials` is
-/// what a test should call to tell WHICH refusal fired; this wrapper is
-/// what a test should call to prove `cmd_mount` itself still wires it
-/// in.
 /// `--commit-on-sync` selects the published profile; without it a writable
 /// mount keeps the durable-prepared default.
 fn sync_profile(args: &MountArgs) -> granary_client::SyncProfile {
@@ -3304,6 +3336,8 @@ fn writable_mount_attempt(
     }
 }
 
+/// Snapshot process credentials once, run mount startup, and map its result to
+/// the exit code specified by `MOUNT_HELP`.
 pub(crate) fn cmd_mount(
     margs: &MountArgs,
     log: &mut dyn granary_client::LocalReporter,

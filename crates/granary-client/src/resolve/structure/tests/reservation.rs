@@ -170,6 +170,8 @@ const MODES: [(&str, bool); 2] = [("off", false), ("frontier", true)];
 pub(in crate::resolve) struct Peaks {
     pub(in crate::resolve) meta: u64,
     pub(in crate::resolve) retained: u64,
+    pub(in crate::resolve) walks: u64,
+    pub(in crate::resolve) frontier_walks: u64,
     pub(in crate::resolve) round: u64,
     pub(in crate::resolve) pool: u64,
     pub(in crate::resolve) reserved: u64,
@@ -185,6 +187,30 @@ pub(in crate::resolve) struct Peaks {
 
 tokio::task_local! {
     pub(in crate::resolve) static PEAKS: RefCell<Peaks>;
+}
+
+#[derive(Debug)]
+pub(crate) struct ManifestWalkStats {
+    pub(crate) last_rounds: u64,
+    pub(crate) peak_reserved: u64,
+    pub(crate) walks: u64,
+    pub(crate) frontier_walks: u64,
+}
+
+pub(crate) fn observe_manifest_walk<T>(f: impl FnOnce() -> T) -> (T, ManifestWalkStats) {
+    PEAKS.sync_scope(RefCell::default(), || {
+        let result = f();
+        let peaks = PEAKS.with(RefCell::take);
+        (
+            result,
+            ManifestWalkStats {
+                last_rounds: peaks.round,
+                peak_reserved: peaks.reserved,
+                walks: peaks.walks,
+                frontier_walks: peaks.frontier_walks,
+            },
+        )
+    })
 }
 
 struct Fixture {
@@ -420,12 +446,20 @@ async fn a4_validation_stops_before_oversized_sibling() {
     }
 }
 
-impl Peaks {
-    pub(in crate::resolve::structure) fn observe_round(&mut self, round: u64, pool_used: u64) {
-        self.round = round;
-        self.pool = self.pool.max(pool_used);
-    }
+pub(in crate::resolve::structure) fn observe_round(round: u64, pool_used: u64, frontier: bool) {
+    let _ = PEAKS.try_with(|peaks| {
+        let mut peaks = peaks.borrow_mut();
+        if round == 1 {
+            peaks.walks += 1;
+            peaks.frontier_walks += u64::from(frontier);
+            peaks.decoded.clear();
+        }
+        peaks.round = round;
+        peaks.pool = peaks.pool.max(pool_used);
+    });
+}
 
+impl Peaks {
     pub(in crate::resolve::structure) fn observe_hints(&mut self, wants: &[Want], reserved: u64) {
         self.reserved = self.reserved.max(reserved);
         self.groups += 1;
@@ -751,10 +785,10 @@ async fn a6_warm_oversized_child() {
     }
 }
 
-// On a single edge the cursor has no hint until it has entered the
-// parent. The default walk must demand both extents at full charge.
+// With frontier prefetch disabled and no cache, the ordinary cursor walk
+// demands the parent and child extents at full charge.
 #[tokio::test]
-async fn default_walk_demands_parent_then_child_without_frontier_requests() {
+async fn ordinary_walk_demands_parent_then_child_without_frontier_requests() {
     let f = Fixture::siblings(COMPRESSIBLE, 1);
     let (p, result, hits) = walk(&f, false, None, &mut MetadataBudget::default()).await;
     result.unwrap_or_else(|e| panic!("{e}"));

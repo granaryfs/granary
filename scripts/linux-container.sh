@@ -1970,7 +1970,7 @@ vm_run_unit_check() {
   podman machine ssh -- "REPO='$repo' ENVF='$env_file' GRANBIN='$gran_bin' SENT='$sentinel' bash -s" <<'EOF'
 set -uo pipefail
 cd "$REPO"
-sudo "$REPO/scripts/unit-check.sh" "$ENVF" "$GRANBIN" "$SENT"
+sudo "$REPO/scripts/unit-check.sh" "$ENVF" "$GRANBIN" "$SENT" --fixed-fixture
 EOF
 }
 
@@ -2337,24 +2337,26 @@ cmd_demo() {
 # the final gate line is required, AND (separately,
 # below) each namespace negative's own literal FAIL line.
 # ---------------------------------------------------------------------------
+REQUIRED_UNIT_SENTINELS=(
+  'UNIT-CHECK: PASS'
+  'UNIT: visible-outside PASS'
+  'UNIT: manifest-walk-default PASS'
+  'UNIT: manifest-walk-opted-out PASS'
+  'UNIT: stop PASS'
+  'UNIT: allow-other PASS'
+  'UNIT: namespace-negative-privatemounts PASS'
+  'UNIT: namespace-negative-protectsystem PASS'
+  'UNIT: capability-negative PASS'
+  'UNIT: trust-downgrade-negative PASS'
+  'UNIT: missing-env-negative PASS'
+  'UNIT: hostile-instance-negative PASS'
+  'UNIT: forbidden-directive-lint PASS'
+  'UNIT: static-pins PASS'
+  'UNIT: hostname-endpoint PASS'
+)
 check_unit_log_witnesses() {
   local log="$1" sentinel fail_line_count
-  local -a required_unit_sentinels=(
-    'UNIT-CHECK: PASS'
-    'UNIT: visible-outside PASS'
-    'UNIT: stop PASS'
-    'UNIT: allow-other PASS'
-    'UNIT: namespace-negative-privatemounts PASS'
-    'UNIT: namespace-negative-protectsystem PASS'
-    'UNIT: capability-negative PASS'
-    'UNIT: trust-downgrade-negative PASS'
-    'UNIT: missing-env-negative PASS'
-    'UNIT: hostile-instance-negative PASS'
-    'UNIT: forbidden-directive-lint PASS'
-    'UNIT: static-pins PASS'
-    'UNIT: hostname-endpoint PASS'
-  )
-  for sentinel in "${required_unit_sentinels[@]}"; do
+  for sentinel in "${REQUIRED_UNIT_SENTINELS[@]}"; do
     if ! grep -qxF -- "$sentinel" "$log"; then
       echo "unit: refused -- '$log' lacks the required witness: $sentinel" >&2
       return 1
@@ -2897,6 +2899,25 @@ expect_pass() {
     SELFTEST_FAIL=1
   fi
   rm -f "$SC_LOG"
+}
+
+selftest_unit_manifest_walk_witnesses() {
+  local log="$CLEANUP_DIR/unit-witnesses.log" mutant="$CLEANUP_DIR/unit-witnesses-mutant.log"
+  local label witness
+  # Supply both walk witnesses independently of the gate's required list.
+  printf '%s\n' "${REQUIRED_UNIT_SENTINELS[@]}" \
+    'UNIT: manifest-walk-default PASS' 'UNIT: manifest-walk-opted-out PASS' \
+    'UNIT: selinux-label SKIPPED (synthetic log)' | awk '!seen[$0]++' >"$log"
+  printf '%s\n' 'UNIT: FAIL mount invisible outside the unit' \
+    'UNIT: FAIL mount invisible outside the unit' >>"$log"
+  expect_pass S-UNIT-WITNESSES "the unit log has both manifest-walk witnesses" \
+    check_unit_log_witnesses "$log"
+  for label in default opted-out; do
+    witness="UNIT: manifest-walk-$label PASS"
+    grep -vxF -- "$witness" "$log" >"$mutant"
+    expect_refusal "S-UNIT-WITNESSES-$label" "the unit log is missing the $label manifest-walk witness" \
+      "lacks the required witness: $witness" check_unit_log_witnesses "$mutant"
+  done
 }
 
 # Compare output as well as status: success alone cannot prove a pure filter
@@ -4100,6 +4121,8 @@ cmd_self_test() {
     SELFTEST_FAIL=1
     record_case S18-selfcheck-witness "FAILED" "the real demo-self-check log was missing or empty; the perturbation case could not run"
   fi
+
+  selftest_unit_manifest_walk_witnesses
 
   # ---- S-UNIT-LEAK-FN -- the --self-test requirement that a
   # planted loaded gran-mount@* unit must make the leak gate go red.
