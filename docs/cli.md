@@ -13,6 +13,9 @@ Bare `gran`, or `gran` with only `--quiet`, `--color <value>` or both, prints a 
 orientation and exits 2. `gran --log-format json` alone reports that a command
 is required.
 
+See [Operating a mount](operating-a-mount.md#manifest-prefetch) for read-only
+manifest prefetch and its temporary opt-outs.
+
 Pass `--quiet` (or `-q`) before the command to hide routine progress from
 text logs on stderr. Use `--color auto|always|never` to style help output and to style
 text logs sent to stderr. Auto uses color on a terminal unless `NO_COLOR` is

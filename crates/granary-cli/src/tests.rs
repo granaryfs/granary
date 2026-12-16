@@ -2272,20 +2272,19 @@ async fn read_live_cat_files<R: RootStore + BinStore>(
     (receipt, expected)
 }
 
-// The installed local writer belongs to the process for its entire lifetime.
-fn in_local_report_child(identity: &str) -> bool {
-    if std::env::var("GRANARY_LOCAL_REPORT_TEST_CHILD")
-        .ok()
-        .as_deref()
-        == Some(identity)
-    {
+pub(crate) fn in_test_child(
+    identity: &str,
+    configure: impl FnOnce(&mut std::process::Command),
+) -> bool {
+    if std::env::var("GRANARY_TEST_CHILD").ok().as_deref() == Some(identity) {
         return true;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
         .args(["--exact", identity, "--nocapture"])
-        .env("GRANARY_LOCAL_REPORT_TEST_CHILD", identity)
-        .output()
-        .unwrap();
+        .env("GRANARY_TEST_CHILD", identity);
+    configure(&mut child);
+    let output = child.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     // A stale identity runs zero tests and still exits 0: require this one ran.
     assert!(
@@ -2315,8 +2314,11 @@ fn in_local_report_child(identity: &str) -> bool {
 /// in the way of the thing under test.
 #[tokio::test]
 async fn seq_reads_the_honest_head_of_a_volume_a_planted_root_denied() {
-    if !in_local_report_child("tests::seq_reads_the_honest_head_of_a_volume_a_planted_root_denied")
-    {
+    // The installed local writer belongs to the process for its entire lifetime.
+    if !in_test_child(
+        "tests::seq_reads_the_honest_head_of_a_volume_a_planted_root_denied",
+        |_| {},
+    ) {
         return;
     }
     let dir = ScratchDir::new();
@@ -3245,8 +3247,77 @@ fn writable_argument_diagnostic_excludes_untrusted_operand_text() {
 }
 
 #[test]
+fn writable_prefetch_opt_out_keeps_actionable_refusal_in_both_orders() {
+    let key = root_key_str();
+    let pin = a_pin();
+    for switches in [
+        ["--no-manifest-prefetch", "--writable"],
+        ["--writable", "--no-manifest-prefetch"],
+    ] {
+        let mut args = vec![
+            "v",
+            "mountpoint",
+            "--endpoint",
+            "https://fixture.invalid",
+            "--pin",
+            &pin,
+            "--root-key",
+            &key,
+            "--foreground",
+        ];
+        args.extend(switches);
+        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+        assert!(attach::writable_flag_given(&args), "{switches:?}");
+        let (error, output) = mount_argument_refusal(&args);
+        assert_eq!(error, "--no-manifest-prefetch is only for read-only mounts");
+        assert_eq!(
+            output, "gran mount: --no-manifest-prefetch is only for read-only mounts",
+            "{switches:?}"
+        );
+    }
+}
+
+#[test]
+fn mount_refusal_omits_attached_flag_values() {
+    let valueless = "gran mount: --no-manifest-prefetch takes no value";
+    let attached = "gran mount: mount flags do not accept attached values";
+    for (switches, writable, expected) in [
+        (
+            &["--no-manifest-prefetch=private-value", "--writable"][..],
+            true,
+            valueless,
+        ),
+        (
+            &["--writable", "--no-manifest-prefetch=private-value"],
+            true,
+            valueless,
+        ),
+        (&["--no-manifest-prefetch=private-value"], false, valueless),
+        (&["--no-manifest-prefetch=", "--writable"], true, valueless),
+        (&["--endpoint=private-value", "--writable"], true, attached),
+        (&["--=private-value", "--writable"], true, attached),
+    ] {
+        let args: Vec<_> = switches.iter().map(OsString::from).collect();
+        let (_, output) = mount_argument_refusal(&args);
+        assert!(
+            !output.contains("private-value"),
+            "attached value in diagnostic"
+        );
+        assert_eq!(output, expected, "{switches:?}");
+        assert_eq!(attach::writable_flag_given(&args), writable, "{switches:?}");
+    }
+}
+
+#[test]
+fn writable_refusal_stays_redacted_after_support_bundle() {
+    let args = ["--support-bundle", "--writable", "--uid", "private-value"].map(OsString::from);
+    let (error, output) = mount_argument_refusal(&args);
+    assert!(error.contains("private-value"), "{error}");
+    assert_eq!(output, "gran mount: WritableArgumentsRefused");
+}
+
+#[test]
 fn writable_missing_pin_keeps_actionable_diagnostic() {
-    use std::cell::RefCell;
     let args = [
         "v",
         "mountpoint",
@@ -3256,15 +3327,21 @@ fn writable_missing_pin_keeps_actionable_diagnostic() {
         "https://fixture.invalid",
     ]
     .map(OsString::from);
-    let error = parse_mount(&args).unwrap_err();
-    let output = RefCell::new(String::new());
-    report_mount_argument_refusal(&args, &error, &|message| {
-        output.borrow_mut().push_str(&message.to_string());
-    });
+    let (_, output) = mount_argument_refusal(&args);
     assert!(
-        output.borrow().contains("--pin sha256/... is required"),
+        output.contains("--pin sha256/... is required"),
         "missing pin must keep its non-secret diagnostic"
     );
+}
+
+#[track_caller]
+fn mount_argument_refusal(args: &[OsString]) -> (String, String) {
+    let error = parse_mount(args).unwrap_err();
+    let output = std::cell::RefCell::new(String::new());
+    report_mount_argument_refusal(args, &error, &|message| {
+        output.borrow_mut().push_str(&message.to_string());
+    });
+    (error, output.into_inner())
 }
 
 /// Only the parent runs this arm: nextest's ordinary invocation is inert.

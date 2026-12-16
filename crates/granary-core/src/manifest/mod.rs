@@ -73,11 +73,11 @@ pub const GRAIN_UNPACKED_MAX: u32 = 8 * 1024 * 1024;
 /// (no manifest field declares one, unlike a content grain's own
 /// `GrainRef.unpacked_len`) charges and declares its demand fetch at
 /// this ceiling — `fetch_tree_structure` in `granary-client` is the one
-/// caller; its opt-in speculative prefetch declares a smaller estimate
-/// and leaves a node that exceeds it to demand. No legal encoder output
-/// is ever wider than this ceiling, so a fetch that decodes wider is
-/// refused as over-declared: the bytes are corrupt or hostile, never a
-/// legitimate manifest node.
+/// caller. Ordinary cursor hints also declare this ceiling. Frontier prefetch
+/// declares a smaller estimate and leaves a node that exceeds it to demand.
+/// No legal encoder output is wider than this ceiling, so a fetch that
+/// decodes wider is refused as over-declared: the bytes are corrupt or
+/// hostile, never a legitimate manifest node.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the const block asserts the u64 value fits before the cast"

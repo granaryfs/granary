@@ -8,6 +8,7 @@ use super::{CoordinationError, OverlayError, OverlayIo, Store, WritableStore, re
 use crate::overlay_store::{
     ContentSource as _, local_content::LocalContent, verified_range::VerifiedRangeCache,
 };
+use crate::verified_grains::VerifiedGrains;
 use granary_core::{
     binmap::ShardEntry,
     grainsource::{GrainSource, GrainSourceError},
@@ -128,27 +129,13 @@ impl ViewContext {
         manifest_root: GrainId,
     ) -> Result<Vec<crate::OverlayEntry>, CoordinationError> {
         super::capture::overlay_base_entries(
-            &PinNodes(&self.pin_nodes),
+            &VerifiedGrains::new(&self.pin_nodes),
             manifest_root,
             &|_, _| 0,
             &mut |_, _| Ok(()),
             &|| crate::sync::refused("SyncBase"),
         )
         .map_err(|_| crate::sync::refused("SyncBase"))
-    }
-}
-
-/// A view's structure nodes as a source: an id it does not hold is missing.
-struct PinNodes<'a>(&'a BTreeMap<GrainId, Vec<u8>>);
-impl GrainSource for PinNodes<'_> {
-    fn has(&self, id: &GrainId) -> bool {
-        self.0.contains_key(id)
-    }
-    fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
-        self.0
-            .get(id)
-            .cloned()
-            .ok_or(GrainSourceError::Missing(*id))
     }
 }
 

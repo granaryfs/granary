@@ -3,9 +3,8 @@
 
 //! The manifest prefetch option at a real read-only mount open: every
 //! request is recorded, and the walk's rounds and peak speculative
-//! reservation are observed, with the option off, on, and off again.
+//! reservation are observed across default and opt-out opens.
 
-use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use granary_core::binstore::BinStore;
@@ -13,7 +12,7 @@ use granary_core::hash::{DIGEST_LEN, GrainId};
 use granary_core::rootstore::{HintRead, HintToken, RootStore, RootStoreError};
 
 use crate::overlay_test_support::{PublishedTree, ScratchDir, remote_handle};
-use crate::resolve::structure::PEAKS;
+use crate::resolve::observe_manifest_walk;
 use crate::{ClientMetrics, MountMetrics, MountOpenOptions, MountOptions, MountSession};
 
 /// The read-only session consumes the option during open. Reopen the
@@ -22,14 +21,18 @@ use crate::{ClientMetrics, MountMetrics, MountOpenOptions, MountOptions, MountSe
 fn manifest_prefetch_is_local_to_one_mount_open() {
     let tree = PublishedTree::publish_nested("frontier-mount");
     let mut baseline = None;
-    for prefetch in [false, true, false] {
+    let mut observations = Vec::new();
+    for options in [
+        MountOpenOptions::default(),
+        MountOpenOptions {
+            sharing: MountOptions::default(),
+            manifest_prefetch: false,
+        },
+        MountOptions::default().into(),
+    ] {
         let cache = ScratchDir::new();
         let (remote, log) = Recorder::new(remote_handle(&tree.mem));
-        let mut options = MountOpenOptions::from(MountOptions::default());
-        if prefetch {
-            options.manifest_prefetch = true;
-        }
-        let peak = PEAKS.sync_scope(RefCell::default(), || {
+        let ((), walk) = observe_manifest_walk(|| {
             let session = MountSession::open(
                 remote,
                 tree.volume.clone(),
@@ -44,8 +47,9 @@ fn manifest_prefetch_is_local_to_one_mount_open() {
                 &mut std::io::sink(),
             )
             .unwrap_or_else(|e| panic!("cold mount: {e}"));
-            drop(session);
-            PEAKS.with(RefCell::take)
+            assert_eq!(session.startup_sequence(), tree.seq);
+            assert!(session.structure_node(&tree.manifest_root).is_some());
+            assert_eq!(session.structure_node_count(), 2);
         });
         let calls = lock(&log).clone();
         assert_eq!(
@@ -56,11 +60,9 @@ fn manifest_prefetch_is_local_to_one_mount_open() {
             2
         );
         assert_eq!(baseline.get_or_insert_with(|| calls.clone()), &calls);
-        assert_eq!(
-            (peak.round, peak.reserved),
-            if prefetch { (2, 65_536) } else { (3, 0) }
-        );
+        observations.push((walk.last_rounds, walk.peak_reserved));
     }
+    assert_eq!(observations, [(2, 65_536), (3, 0), (2, 65_536)]);
 }
 
 #[tokio::test]

@@ -8,9 +8,9 @@
 //! `attach/tests.rs`: the parent keeps its path
 //! and declares `#[cfg(test)] mod tests;`.
 //!
-//! The two `cmd_mount_gran` rows and the catalog help check stay with their
-//! subjects in the crate root. `MountScratchDir` has no production dependency;
-//! it lives with the attachment rows and is re-exported for the dispatch row.
+//! The missing-mountpoint dispatch and catalog help checks stay with their
+//! subjects in the crate root. `MountScratchDir` lives with the attachment rows
+//! and is re-exported for the crate-root dispatch checks.
 #![cfg(test)]
 #![expect(
     clippy::disallowed_methods,
@@ -19,30 +19,420 @@
 
 use super::*;
 
-use granary_client::{FloorKind, LocalReport, LocalReporter as _};
-
 use crate::tests::{a_pin, osstr, pause, root_key_str, vol};
 use crate::usage;
+use granary_client::{FloorKind, LocalReport, LocalReporter as _};
+use granary_net::http_fixture;
+use granary_vfs::{GrainFetch as _, GrainSlice};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use granary_client::mount_test_fixture::{
+    MAX_SEQ_PATH, ORDINARY_WALK, PAIR_BYTES, PREFETCH_WALK, assert_completed_walk, mount_gran_argv,
+    native_mount_argv, serve_mount_publication,
+};
 
 #[test]
-fn manifest_prefetch_requires_an_exact_read_only_opt_in() {
-    for (value, enabled) in [
-        (None, false),
-        (Some(""), false),
-        (Some("0"), false),
-        (Some("true"), false),
-        (Some("1 "), false),
-        (Some("1"), true),
+fn writable_mount_refuses_exact_manifest_prefetch_env_opt_out() {
+    run_mount_cases(
+        "attach::tests::writable_mount_refuses_exact_manifest_prefetch_env_opt_out",
+        &[("1", true), ("1 ", false)],
+        |child, &(value, _)| {
+            child.env("GRANARY_NO_MANIFEST_PREFETCH", value);
+        },
+        |&(value, refuses)| {
+            assert_eq!(
+                std::env::var_os("GRANARY_NO_MANIFEST_PREFETCH").as_deref(),
+                Some(OsStr::new(value)),
+            );
+            let dir = MountScratchDir::new();
+            let argv = mount_argv_at(
+                &dir.0.join("missing-mountpoint"),
+                &[
+                    "--writable",
+                    "--foreground",
+                    #[cfg(feature = "conformance-breakage")]
+                    "--breakage",
+                    #[cfg(feature = "conformance-breakage")]
+                    "truncate-read",
+                ],
+            );
+            let mount = parse_mount(&argv).unwrap();
+            let diagnostic = RefCell::new(String::new());
+            let (outcome, records) = emitted_records(|| {
+                mount_attempt_with_credentials(
+                    &mount,
+                    &process_credentials(),
+                    &mut std::io::sink(),
+                    &|message| *diagnostic.borrow_mut() = message.to_string(),
+                )
+            });
+            let diagnostic = diagnostic.into_inner();
+            if refuses {
+                assert!(
+                    matches!(outcome, Err(MountRefusal::Writable)),
+                    "{outcome:?}: {diagnostic}"
+                );
+                assert_eq!(
+                    diagnostic,
+                    "gran mount: GRANARY_NO_MANIFEST_PREFETCH=1 is only for read-only mounts"
+                );
+                assert!(
+                    records.iter().any(|record| {
+                        record.contains(r#""event":"op.failed""#)
+                            && record.contains(r#""kind":"session""#)
+                            && record.contains(r#""class":"refused""#)
+                    }),
+                    "expected an op.failed session refusal, got {records:?}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, Err(MountRefusal::Preflight(_))),
+                    "{outcome:?}: {diagnostic}"
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn read_only_mount_walk_honors_the_environment_opt_out() {
+    run_read_only_mount_cases(
+        "attach::tests::read_only_mount_walk_honors_the_environment_opt_out",
+        &[
+            ReadOnlyMountCase::new(None, None, PREFETCH_WALK, false),
+            ReadOnlyMountCase::new(Some("1"), None, ORDINARY_WALK, false),
+            ReadOnlyMountCase::new(Some("1 "), None, PREFETCH_WALK, false),
+            ReadOnlyMountCase {
+                retired_prefetch: Some("1"),
+                ..ReadOnlyMountCase::new(Some("1"), None, ORDINARY_WALK, false)
+            },
+        ],
+    );
+}
+
+// Feature-built mount.gran refuses startup because fstab cannot arm --breakage.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn mount_gran_dispatch_walk_honors_the_helper_opt_out() {
+    run_read_only_mount_cases(
+        "attach::tests::mount_gran_dispatch_walk_honors_the_helper_opt_out",
+        &[
+            ReadOnlyMountCase {
+                entry: ReadOnlyMountEntry::MountGran { opt_out: false },
+                seq: None,
+                ..ReadOnlyMountCase::new(None, None, PREFETCH_WALK, false)
+            },
+            ReadOnlyMountCase {
+                entry: ReadOnlyMountEntry::MountGran { opt_out: true },
+                seq: None,
+                ..ReadOnlyMountCase::new(None, None, ORDINARY_WALK, false)
+            },
+        ],
+    );
+}
+
+#[test]
+fn read_only_mount_enables_touching_only_for_exactly_one() {
+    run_read_only_mount_cases(
+        "attach::tests::read_only_mount_enables_touching_only_for_exactly_one",
+        &[
+            ReadOnlyMountCase::new(None, None, PREFETCH_WALK, false),
+            ReadOnlyMountCase::new(None, Some("1"), PREFETCH_WALK, true),
+            ReadOnlyMountCase::new(None, Some("1 "), PREFETCH_WALK, false),
+            ReadOnlyMountCase::new(Some("1"), None, ORDINARY_WALK, false),
+            ReadOnlyMountCase::new(Some("1"), Some("1"), ORDINARY_WALK, true),
+            ReadOnlyMountCase::new(Some("1"), Some("1 "), ORDINARY_WALK, false),
+        ],
+    );
+}
+
+enum ReadOnlyMountEntry {
+    Native,
+    #[cfg(not(feature = "conformance-breakage"))]
+    MountGran {
+        opt_out: bool,
+    },
+}
+
+struct ReadOnlyMountCase {
+    entry: ReadOnlyMountEntry,
+    prefetch_opt_out: Option<&'static str>,
+    retired_prefetch: Option<&'static str>,
+    seq: Option<&'static str>,
+    touching_opt_in: Option<&'static str>,
+    walk: &'static str,
+    touching: bool,
+}
+
+impl ReadOnlyMountCase {
+    fn new(
+        prefetch_opt_out: Option<&'static str>,
+        touching_opt_in: Option<&'static str>,
+        walk: &'static str,
+        touching: bool,
+    ) -> Self {
+        Self {
+            entry: ReadOnlyMountEntry::Native,
+            prefetch_opt_out,
+            retired_prefetch: Some("0"),
+            seq: Some("1"),
+            touching_opt_in,
+            walk,
+            touching,
+        }
+    }
+}
+
+fn run_read_only_mount_cases(identity: &str, cases: &[ReadOnlyMountCase]) {
+    run_mount_cases(
+        identity,
+        cases,
+        |child, case| {
+            for (name, value) in [
+                ("GRANARY_NO_MANIFEST_PREFETCH", case.prefetch_opt_out),
+                ("GRANARY_BENCH_MANIFEST_PREFETCH", case.retired_prefetch),
+                ("GRANARY_BENCH_MERGE_EXACT_READS", case.touching_opt_in),
+            ] {
+                if let Some(value) = value {
+                    child.env(name, value);
+                } else {
+                    child.env_remove(name);
+                }
+            }
+        },
+        assert_read_only_mount,
+    );
+}
+
+fn run_mount_cases<Case>(
+    identity: &str,
+    cases: &[Case],
+    configure: impl Fn(&mut std::process::Command, &Case),
+    check: impl FnOnce(&Case),
+) {
+    for (index, case) in cases.iter().enumerate() {
+        if crate::tests::in_test_child(identity, |child| {
+            child.env("GRANARY_TEST_MOUNT_CASE", index.to_string());
+            configure(child, case);
+        }) {
+            let case_index = std::env::var("GRANARY_TEST_MOUNT_CASE")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            check(cases.get(case_index).unwrap());
+            return;
+        }
+    }
+}
+
+struct MountReadProbe {
+    mountpoint: PathBuf,
+    pair: [GrainSlice; 2],
+    bin_reads: Arc<AtomicUsize>,
+    expected_touching: bool,
+}
+
+thread_local! {
+    static MOUNT_READ_PROBE: RefCell<Option<MountReadProbe>> = const { RefCell::new(None) };
+}
+
+fn probe_applies_to(mountpoint: &Path) -> bool {
+    MOUNT_READ_PROBE.with_borrow(|probe| probe.as_ref().is_some_and(|p| p.mountpoint == mountpoint))
+}
+
+pub(super) fn probe_mount_reads(mountpoint: &Path, session: &mut MountSession<HttpStore>) {
+    if probe_applies_to(mountpoint)
+        && let Some(probe) = MOUNT_READ_PROBE.take()
+    {
+        let [first, second] = probe.pair;
+        let before = probe.bin_reads.load(Ordering::SeqCst);
+        let pair = session.grain_pair(first, second);
+        let expected = probe
+            .expected_touching
+            .then(|| Ok(PAIR_BYTES.map(<[u8]>::to_vec)));
+        assert_eq!(pair, expected, "touching pair result");
+        assert_eq!(
+            probe.bin_reads.load(Ordering::SeqCst) - before,
+            usize::from(probe.expected_touching),
+            "bin range requests during the touching probe"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn fixture_mount_table(
+    mountpoint: &Path,
+    result: Result<(), MountPreflightError>,
+) -> Result<(), MountPreflightError> {
+    match result {
+        Err(MountPreflightError::MountCheckUnsupported { .. }) if probe_applies_to(mountpoint) => {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+#[track_caller]
+fn assert_read_only_mount(case: &ReadOnlyMountCase) {
+    use granary_net::config::render_tls_pin;
+
+    let dir = MountScratchDir::new();
+    let scratch = std::fs::canonicalize(&dir.0).unwrap();
+    let mountpoint = scratch.join("mount");
+    std::fs::create_dir(&mountpoint).unwrap();
+    let runtime = http_fixture::loopback_runtime();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let bin_reads = Arc::clone(&requests);
+    let max_seq_requests = Arc::new(AtomicUsize::new(0));
+    let count_max_seq = Arc::clone(&max_seq_requests);
+    let (server, root_key, pair) = serve_mount_publication(&runtime, move |path| {
+        if path == MAX_SEQ_PATH {
+            count_max_seq.fetch_add(1, Ordering::SeqCst);
+        } else if path.starts_with("/bin/") {
+            bin_reads.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let pin = render_tls_pin(&server.pin);
+    let cache = scratch.join("cache");
+    let trace = scratch.join("mount.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Mutex::new(std::fs::File::create(&trace).unwrap()))
+        .finish();
+    MOUNT_READ_PROBE.set(Some(MountReadProbe {
+        mountpoint: mountpoint.clone(),
+        pair,
+        bin_reads: requests,
+        expected_touching: case.touching,
+    }));
+    tracing::subscriber::with_default(subscriber, || match case.entry {
+        ReadOnlyMountEntry::Native => {
+            let argv = native_mount_argv(
+                &mountpoint,
+                &server.endpoint,
+                &pin,
+                &root_key,
+                &cache,
+                case.seq.map(|seq| ["--seq", seq]).into_iter().flatten(),
+                cfg!(feature = "conformance-breakage"),
+            );
+            assert_native_mount_reaches_snapshot_refusal(&argv);
+        }
+        #[cfg(not(feature = "conformance-breakage"))]
+        ReadOnlyMountEntry::MountGran { opt_out } => {
+            let cache = format!("cache_dir={}", cache.to_str().unwrap());
+            let mut options = vec![cache.as_str()];
+            if opt_out {
+                options.push("no_manifest_prefetch");
+            }
+            let argv = mount_gran_argv(&mountpoint, &server.endpoint, &pin, &root_key, &options);
+            assert_eq!(
+                crate::cmd_mount_gran(&argv, &mut Vec::new()),
+                mount_exit_code(MountOutcome::RuntimeFailure)
+            );
+        }
+    });
+    assert_eq!(
+        max_seq_requests.load(Ordering::SeqCst) > 0,
+        case.seq.is_none(),
+        "head discovery requests for --seq {:?}",
+        case.seq
+    );
+    assert!(
+        MOUNT_READ_PROBE.take().is_none(),
+        "read-only session did not reach the probe"
+    );
+    let trace = std::fs::read_to_string(trace).unwrap();
+    assert_completed_walk(&trace, case.walk);
+}
+
+#[track_caller]
+fn assert_native_mount_reaches_snapshot_refusal(argv: &[OsString]) {
+    let mount = parse_mount(argv).unwrap();
+    let diagnostic = RefCell::new(String::new());
+    let outcome = mount_attempt_with_credentials(
+        &mount,
+        &process_credentials(),
+        &mut std::io::sink(),
+        &|message| *diagnostic.borrow_mut() = message.to_string(),
+    );
+    let diagnostic = diagnostic.into_inner();
+    assert!(
+        matches!(outcome, Err(MountRefusal::Snapshot)),
+        "{outcome:?}: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("contains reserved fifo entry"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn manifest_prefetch_defaults_on_with_exact_read_only_opt_outs() {
+    for (flags, value, enabled) in [
+        (&[][..], None, true),
+        (&[], Some(""), true),
+        (&[], Some("0"), true),
+        (&[], Some("true"), true),
+        (&[], Some("1 "), true),
+        (&[], Some("1"), false),
+        (&["--no-manifest-prefetch"], None, false),
+        (&["--no-manifest-prefetch"], Some("1"), false),
     ] {
-        let options = read_only_mount_options(true, |key| {
-            assert_eq!(key, "GRANARY_BENCH_MANIFEST_PREFETCH");
+        let args = parse_mount(&mount_argv(
+            &[&["--trust-server", "--allow-other"], flags].concat(),
+        ))
+        .unwrap();
+        let options = read_only_mount_options(&args, |key| {
+            assert_eq!(key, "GRANARY_NO_MANIFEST_PREFETCH");
             value.map(OsString::from)
         });
-        assert_eq!(options.manifest_prefetch, enabled, "{value:?}");
+        assert_eq!(options.manifest_prefetch, enabled, "{flags:?}, {value:?}");
         assert!(options.sharing.allow_other);
         assert!(!options.sharing.allow_root);
+    }
+}
+
+#[test]
+fn mount_gran_translates_manifest_prefetch_opt_out_and_refuses_a_value() {
+    let key = root_key_str();
+    let pin = a_pin();
+    let argv =
+        |options: &[&str]| mount_gran_argv(Path::new("/mnt"), "https://h", &pin, &key, options);
+    for mode in [&[][..], &["ro"]] {
+        let default = parse_mount_gran(&argv(mode)).unwrap();
+        assert!(read_only_mount_options(&default, |_| None).manifest_prefetch);
+
+        let options = [mode, &["no_manifest_prefetch"]].concat();
+        let parsed = parse_mount_gran(&argv(&options)).unwrap();
+        let prefetch = read_only_mount_options(&parsed, |_| None).manifest_prefetch;
+        assert!(!prefetch);
+        assert!(
+            discovery_command(&parsed, prefetch)
+                .unwrap()
+                .ends_with(" --no-manifest-prefetch")
+        );
+    }
+    assert_eq!(
+        parse_mount_gran(&argv(&["no_manifest_prefetch=1"])).unwrap_err(),
+        "mount.gran: -o no_manifest_prefetch takes no value"
+    );
+}
+
+#[test]
+fn mount_help_describes_manifest_prefetch_opt_out_and_expiry() {
+    for text in [
+        "--no-manifest-prefetch",
+        "no_manifest_prefetch",
+        "GRANARY_NO_MANIFEST_PREFETCH=1",
+        "#246",
+        "when the warm-cache issue (#247) closes or at the first tagged release, whichever comes first",
+    ] {
+        assert!(MOUNT_HELP.contains(text), "help must mention {text}");
     }
 }
 
@@ -732,14 +1122,18 @@ fn control_fallback_never_retargets_after_stop() {
 #[test]
 fn mount_helper_keeps_writable_operands_unknown() {
     let key = root_key_str();
-    let common = format!(
-        "endpoint=https://h,pin={},root_key={key},foreground",
-        a_pin()
-    );
+    let pin = a_pin();
+    let argv =
+        |options: &[&str]| mount_gran_argv(Path::new("/mnt"), "https://h", &pin, &key, options);
     let mut cases = 0;
-    for unsupported in ["writable", "key_seed=synthetic-seed", "view=strict"] {
-        let accepted =
-            parse_mount_gran(&[osstr("vol"), osstr("/mnt"), osstr("-o"), osstr(&common)]).unwrap();
+    for (unsupported, option) in [
+        ("writable", "writable"),
+        ("key_seed=synthetic-seed", "key_seed"),
+        ("view=strict", "view"),
+        ("writable,no_manifest_prefetch", "writable"),
+        ("no_manifest_prefetch,writable", "writable"),
+    ] {
+        let accepted = parse_mount_gran(&argv(&[])).unwrap();
         assert_eq!(
             (
                 accepted.trust_server,
@@ -749,21 +1143,15 @@ fn mount_helper_keeps_writable_operands_unknown() {
             ),
             (false, None, false, None)
         );
-        let refused = parse_mount_gran(&[
-            osstr("vol"),
-            osstr("/mnt"),
-            osstr("-o"),
-            osstr(&format!("{common},{unsupported}")),
-        ])
-        .unwrap_err();
-        assert!(
-            refused.contains("unknown"),
-            "unknown helper operand: {refused}"
+        let refused = parse_mount_gran(&argv(&[unsupported])).unwrap_err();
+        assert_eq!(
+            refused,
+            format!("mount.gran: unknown -o option {option}"),
+            "{unsupported}"
         );
-        assert!(refused.contains(unsupported.split('=').next().unwrap()));
         cases += 1;
     }
-    assert_eq!(cases, 3);
+    assert_eq!(cases, 5);
 }
 
 #[test]
@@ -970,6 +1358,23 @@ fn parse_mount_happy_path_with_root_key() {
     assert!(!parsed.foreground);
     assert!(!parsed.reset_floor);
     assert!(!parsed.force);
+}
+
+#[test]
+fn parse_mount_preserves_non_utf8_relative_mountpoints_with_equals() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    for bytes in [
+        b"--build=\xff".as_slice(),
+        b"--cache-dir=\xff",
+        b"--no-manifest-prefetch=\xff",
+    ] {
+        let mountpoint = Path::new(OsStr::from_bytes(bytes));
+        let args = mount_argv_at(mountpoint, &["--trust-server"]);
+        let parsed = parse_mount(&args).unwrap();
+        assert_eq!(parsed.mountpoint, mountpoint);
+        assert!(!parsed.no_manifest_prefetch);
+    }
 }
 
 #[test]
@@ -1402,6 +1807,7 @@ fn parse_mount_gran_translates_the_o_list_to_native_flags() {
     assert_eq!(translated.root_key, native.root_key);
     assert_eq!(translated.seq, native.seq);
     assert_eq!(translated.uid, native.uid);
+    assert_eq!(translated.no_manifest_prefetch, native.no_manifest_prefetch);
     // Neither invocation here arms `breakage`: the native one omits
     // `--breakage`, and the `-o breakage=` vocabulary was
     // REVERTED — see `parse_mount_gran`'s own doc. The
@@ -1557,6 +1963,18 @@ fn parse_mount_gran_never_accepts_a_breakage_o_key() {
          contain the word \"breakage\" somewhere (which a re-added vocabulary that \
          translates to --breakage would ALSO produce, via parse_mount's \"unknown flag\" \
          message, on a feature-off build) — got: {err}"
+    );
+}
+
+#[test]
+fn parse_mount_gran_ro_with_value_reports_that_ro_takes_no_value() {
+    let args: Vec<OsString> = ["vol", "/mnt", "-o", "ro=1"]
+        .iter()
+        .map(|s| osstr(s))
+        .collect();
+    assert_eq!(
+        parse_mount_gran(&args).expect_err("ro takes no value"),
+        "mount.gran: -o ro takes no value"
     );
 }
 
@@ -6227,9 +6645,14 @@ fn mount_receipt_gives_unmount_guidance_when_mountpoint_cannot_be_safely_rendere
     }
 }
 
-fn mount_open_diagnostic(error: &MountError, args: &MountArgs) -> String {
+fn mount_open_diagnostic(
+    error: &MountError,
+    args: &MountArgs,
+    lookup: impl FnOnce(&'static str) -> Option<OsString>,
+) -> String {
     let messages = std::cell::RefCell::new(Vec::new());
-    report_read_only_mount_open_error(error, args, &|message| {
+    let options = read_only_mount_options(args, lookup);
+    report_read_only_mount_open_error(error, args, options.manifest_prefetch, &|message| {
         messages.borrow_mut().push(message.to_string());
     });
     let [message] = messages.into_inner().try_into().unwrap();
@@ -6261,6 +6684,7 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
             "--cache-dir",
             "/tmp/cache; literal $HOME",
             "--foreground",
+            "--no-manifest-prefetch",
             "--uid",
             "42",
             "--gid",
@@ -6282,7 +6706,7 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
         let command = format!(
             "gran mount 'vol' '/mnt/release'\\''s tree' --endpoint 'https://h' \
              --pin '{pin}' {trust_command} --pin '{backup_pin}' --cache-dir '/tmp/cache; literal $HOME' \
-             --foreground --uid '42' --gid '43' --support-bundle --metrics-listen '[::1]:8443' \
+             --foreground --no-manifest-prefetch --uid '42' --gid '43' --support-bundle --metrics-listen '[::1]:8443' \
              --metrics-token-file '/tmp/metrics token' --metrics-tls-cert '/tmp/metrics cert' \
              --metrics-tls-key '/tmp/metrics key'"
         );
@@ -6326,7 +6750,7 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
                 mode,
             };
             assert_eq!(
-                mount_open_diagnostic(&error, &args),
+                mount_open_diagnostic(&error, &args, |_| None),
                 format!(
                     "gran mount: Mount refused sequence 17 in {mode} mode. {reason} \
                      To mount the sequence you selected, replace `<selected-seq>` with that number and run `{command} --seq '<selected-seq>'`. \
@@ -6337,6 +6761,33 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
             );
         }
     }
+}
+
+#[test]
+fn mount_stale_head_retry_preserves_the_environment_prefetch_opt_out() {
+    if !crate::tests::in_test_child(
+        "attach::tests::mount_stale_head_retry_preserves_the_environment_prefetch_opt_out",
+        |child| {
+            child.env("GRANARY_NO_MANIFEST_PREFETCH", "1");
+        },
+    ) {
+        return;
+    }
+
+    let args = parse_mount(&mount_argv(&["--trust-server", "--foreground"])).unwrap();
+    let error = MountError::StaleHead {
+        candidate: 1,
+        mount_floor: 2,
+        shared_floor: 0,
+        kind: FloorKind::MountPrivate,
+        mode: "--trust-server",
+    };
+    let diagnostic = mount_open_diagnostic(&error, &args, std::env::var_os);
+    assert!(
+        diagnostic.contains(" --no-manifest-prefetch --seq '<selected-seq>'`")
+            && diagnostic.contains(" --no-manifest-prefetch`."),
+        "{diagnostic}"
+    );
 }
 
 #[test]
@@ -6356,7 +6807,7 @@ fn mount_stale_head_falls_back_when_retry_arguments_cannot_be_safely_rendered() 
             mode: "--trust-server",
         };
         assert_eq!(
-            mount_open_diagnostic(&error, &args),
+            mount_open_diagnostic(&error, &args, |_| None),
             "gran mount: Mount refused sequence 17 in --trust-server mode. It is below the shared minimum of 200. There is no mount minimum. \
              Run `gran help mount`. Repeat your original mount command with `--seq` and the sequence you selected. Omit `--reset-floor` and `--force`. \
              The pinned server supplies the root at that sequence."

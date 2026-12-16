@@ -136,7 +136,7 @@ pub(crate) const FETCH_WINDOW: usize = 32;
 /// The most bytes that may be reserved across every in-flight want at
 /// once, charged at each want's DECLARED UNPACKED size (not the
 /// compressed figure on the wire — a want's charge is what will be
-/// resident once it completes; an opt-in frontier-prefetch structure
+/// resident once it completes; a frontier-prefetch structure
 /// hint declares at least its `comp_len`, so its charge also covers the
 /// buffered response). At
 /// [`FETCH_WINDOW`] wants of [`granary_core::thresh::MAX_GRAIN`] apiece

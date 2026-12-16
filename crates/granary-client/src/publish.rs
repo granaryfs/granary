@@ -158,6 +158,8 @@ use granary_store::crypto::{self, HeadError, SigningKey, TrustedKeys};
 use crate::harvest::{self, FileIdentity, HarvestError, HarvestStats};
 use crate::store::Store;
 
+#[cfg(feature = "mount-test-fixtures")]
+pub(crate) mod fixtures;
 pub(crate) mod shards;
 pub use shards::Work as BinmapWork;
 

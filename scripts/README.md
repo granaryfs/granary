@@ -107,10 +107,14 @@ if invoked directly.
 
 | prefix | who sets it |
 |---|---|
-| `GRAN_*` | an operator, in `/etc/granary/mounts/<volume>.env`. A file format the shipped `gran-mount@.service` reads — **closed**, nothing new joins it |
-| `GRANARY_<domain>_*` | a person, in a shell. Read with a default |
+| `GRAN_*` | an operator, in `/etc/granary/mounts/<volume>.env`. The shipped `gran-mount@.service` uses these for mount configuration |
+| `GRANARY_<domain>_*` | a person, in a shell or in the service environment file where documented. Read with a default |
 | `GRANARY_SELFTEST_*` | a self-test, to make something fail, lie, race or drop a grant so a refusal can be proven |
 | `LANE_*` | nothing. The host half of `linux-container.sh` passes these to its own container half with `-e`; a host shell cannot reach them, which is why they are **not** in the `GRANARY_` namespace |
+
+`GRANARY_NO_MANIFEST_PREFETCH=1` (#246) is a temporary supported setting in the
+service environment file. It opts a read-only mount out of manifest prefetch on
+restart. See [the mount guide](../docs/operating-a-mount.md#the-systemd-unit).
 
 A name that is not read from the environment takes an ordinary descriptive
 name and no prefix at all.

@@ -221,7 +221,7 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
     loop {
         log.round = log.round.saturating_add(1);
         #[cfg(test)]
-        let _ = PEAKS.try_with(|p| p.borrow_mut().observe_round(log.round, pool_used));
+        tests::reservation::observe_round(log.round, pool_used, frontier.is_some());
         // 1. Resume — NOT `?`: promotion runs before the outcome is
         //    dispatched, on every arm.
         let outcome = cursor.resume(&|id| {
@@ -878,6 +878,9 @@ mod frontier;
 
 #[cfg(test)]
 pub(super) use tests::reservation::PEAKS;
+
+#[cfg(test)]
+pub(crate) use tests::reservation::observe_manifest_walk;
 
 #[cfg(test)]
 mod tests;

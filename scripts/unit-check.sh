@@ -7,7 +7,7 @@
 # preflight enforces only root and Linux. `scripts/linux-container.sh` runs it
 # in the podman VM under sudo via `vm_run_unit_check`.
 #
-#   usage: unit-check.sh <stack-env-file> <gran-binary> <expected-sentinel>
+#   usage: unit-check.sh <stack-env-file> <gran-binary> <expected-sentinel> [--fixed-fixture]
 #
 # <stack-env-file>: the four lines from `stack.sh start` (GRAN_
 # ENDPOINT/PIN/ROOT_KEY/VOLUME), reachable from THIS host. GRAN_VOLUME is
@@ -26,6 +26,8 @@
 # bytes must come from outside the
 # mount being checked, so the comparison
 # has an independent expectation.
+# --fixed-fixture: require exact walk counts for linux-container.sh's
+# two-node manifest fixture.
 #
 # Twelve cases, each printing its own `UNIT: <case> PASS`. Final line
 # `UNIT-CHECK: PASS`. Every negative proves the perturbation LANDED
@@ -42,9 +44,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 UNIT_FILE="$REPO_ROOT/packaging/gran-mount@.service"
 
 # ---------------------------------------------------------------------------
-# Argument parsing -- fixed arity, no trailing argv.
+# Argument parsing.
 # ---------------------------------------------------------------------------
-[ "$#" -eq 3 ] || die "usage: $0 <stack-env-file> <gran-binary> <expected-sentinel> (got $# args)"
+FIXED_FIXTURE=0
+if [ "$#" -eq 4 ] && [ "$4" = --fixed-fixture ]; then
+  FIXED_FIXTURE=1
+elif [ "$#" -ne 3 ]; then
+  die "usage: $0 <stack-env-file> <gran-binary> <expected-sentinel> [--fixed-fixture] (got $# args)"
+fi
 STACK_ENV_FILE="$1"
 GRAN_BIN="$2"
 EXPECTED_SENTINEL="$3"
@@ -169,6 +176,7 @@ echo "unit-check: instance=$INSTANCE endpoint=$STACK_ENDPOINT localhost-endpoint
 declare -a INSTANCES_STARTED=()
 declare -a ENV_FILES_WRITTEN=()
 declare -a DROPIN_DIRS=()
+INSTANCE_DROPIN_DIR="/run/systemd/system/gran-mount@${INSTANCE}.service.d"
 UNIT_INSTALLED=0
 BIN_INSTALLED_FRESH=0
 BIN_STAMP=/usr/local/bin/.unit-check.stamp
@@ -362,6 +370,7 @@ mount_is_ready() {
 # Writes /etc/granary/mounts/<instance>.env: the four lines
 # verbatim, plus GRAN_MOUNTPOINT, plus optional GRAN_MOUNT_EXTRA.
 # $4 overrides GRAN_ENDPOINT (case 11's hostname negative).
+# $5 can request the manifest prefetch opt-out.
 write_env() {
   local instance="$1" mountpoint="$2" extra="${3:-}" endpoint="${4:-$STACK_ENDPOINT}"
   local path="/etc/granary/mounts/${instance}.env"
@@ -374,6 +383,9 @@ write_env() {
     printf 'GRAN_MOUNTPOINT=%s\n' "$mountpoint"
     if [ -n "$extra" ]; then
       printf 'GRAN_MOUNT_EXTRA=%s\n' "$extra"
+    fi
+    if [ "${5:-}" = no_manifest_prefetch ]; then
+      printf '%s\n' 'GRANARY_NO_MANIFEST_PREFETCH=1'
     fi
   } >"$path"
   chmod 0644 "$path"
@@ -412,6 +424,63 @@ wait_for_row() {
 
 mainpid_of() {
   systemctl show -p MainPID --value "$1"
+}
+
+install_instance_dropin() {
+  mkdir -- "$INSTANCE_DROPIN_DIR" \
+    || die "refused -- could not create fixture drop-in directory $INSTANCE_DROPIN_DIR"
+  DROPIN_DIRS+=("$INSTANCE_DROPIN_DIR")
+  cat >"$INSTANCE_DROPIN_DIR/override.conf"
+  systemctl daemon-reload
+}
+
+remove_instance_dropin() {
+  rm -rf -- "$INSTANCE_DROPIN_DIR"
+  DROPIN_DIRS=("${DROPIN_DIRS[@]/$INSTANCE_DROPIN_DIR}")
+  systemctl daemon-reload
+}
+
+install_manifest_walk_dropin() {
+  # The walk witnesses need text INFO records on stderr. Plant conflicting
+  # settings for this instance; systemd applies UnsetEnvironment last, after
+  # combining the manager, unit and environment-file settings.
+  # An empty opt-out masks the manager default. EnvironmentFile takes
+  # precedence for the case that explicitly opts out.
+  install_instance_dropin <<'EOF'
+[Service]
+Environment=GRANARY_LOG_FORMAT=json GRANARY_LOG_FILTER=off GRANARY_LOG_FILE= GRANARY_LOG_CONFIG= RUST_LOG=off
+Environment=GRANARY_NO_MANIFEST_PREFETCH=
+UnsetEnvironment=GRANARY_LOG_FORMAT GRANARY_LOG_FILTER GRANARY_LOG_FILE GRANARY_LOG_CONFIG RUST_LOG
+EOF
+}
+
+# The container fixture pins the manifest topology (root and bin/), so
+# the completed walk's counts distinguish the two modes.
+expect_manifest_walk() {
+  [ "$FIXED_FIXTURE" -eq 1 ] || return 0
+  local unit="$1" label="$2" invocation walk i expected
+  case "$label" in
+    default) expected='round=2 outcome=done needs=1 hints=1 admits=1' ;;
+    opted-out) expected='round=3 outcome=done needs=2 hints=0 admits=0' ;;
+    *) die "manifest walk: unknown witness ($label)" ;;
+  esac
+  invocation="$(systemctl show -p InvocationID --value "$unit")" \
+    || die "manifest walk ($label): could not read InvocationID"
+  [[ "$invocation" =~ ^[[:xdigit:]]{32}$ ]] \
+    || die "manifest walk ($label): missing InvocationID"
+  for i in $(seq 1 100); do
+    walk="$(journalctl -u "$unit" "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat |
+      sed -n 's/^.*granary_client::resolve: structure walk \(round=[0-9]* outcome=done needs=[0-9]* hints=[0-9]* admits=[0-9]*\) pool_len=.*$/\1/p')" \
+      || die "manifest walk ($label): journal query failed"
+    if [ -n "$walk" ]; then
+      [[ "$walk" == "$expected" ]] \
+        || die "manifest walk ($label): got '$walk', expected '$expected'"
+      echo "UNIT: manifest-walk-$label PASS"
+      return 0
+    fi
+    sleep 0.1
+  done
+  die "manifest walk ($label): no completed walk in the journal for this start"
 }
 
 # python3 errno probe: prints "errno=<n>" on stdout ("errno=0" on success).
@@ -560,6 +629,7 @@ c1_visible_outside() {
   fi
   rm -f "$expect_file" "$cmp_out"
   echo "UNIT: sentinel-cmp PASS"
+  expect_manifest_walk "gran-mount@${INSTANCE}.service" default
 
   local exec_out exec_rc
   exec_out="$(mktemp)"
@@ -611,14 +681,16 @@ c2_allow_other() {
   fi
   echo "UNIT: allow-other errno-oracle-self-check PASS"
 
-  # Sub-run 1: no allow-other. Unprivileged read must get EACCES.
-  write_env "$INSTANCE" "$MOUNT_DIR"
+  # Sub-run 1: no allow-other, and opt out of frontier prefetch through
+  # the environment file. Unprivileged read must get EACCES.
+  write_env "$INSTANCE" "$MOUNT_DIR" '' "$STACK_ENDPOINT" no_manifest_prefetch
   INSTANCES_STARTED+=("$INSTANCE")
   clear_cache_dir "$INSTANCE"
   systemctl start "gran-mount@${INSTANCE}.service" \
     || die "case2: refused -- systemctl start (no allow-other) failed (rc=$?)"
   wait_for_row "$MOUNT_DIR" \
     || { journalctl -u "gran-mount@${INSTANCE}.service" --no-pager -n 200 >&2; die "case2: refused -- mount (no allow-other) did not become ready"; }
+  expect_manifest_walk "gran-mount@${INSTANCE}.service" opted-out
   local noao_probe
   noao_probe="$(runuser -u nobody -- python3 -c "
 import os
@@ -678,11 +750,7 @@ except OSError as e:
 # ===========================================================================
 c4_one_namespace_negative() {
   local label="$1" dropin_body="$2"
-  local dropin_dir="/run/systemd/system/gran-mount@${INSTANCE}.service.d"
-  mkdir -p "$dropin_dir"
-  DROPIN_DIRS+=("$dropin_dir")
-  printf '%s\n' "$dropin_body" >"$dropin_dir/override.conf"
-  systemctl daemon-reload
+  install_instance_dropin <<<"$dropin_body"
 
   write_env "$INSTANCE" "$MOUNT_DIR"
   INSTANCES_STARTED+=("$INSTANCE")
@@ -748,9 +816,7 @@ c4_one_namespace_negative() {
   esac
   systemctl reset-failed "gran-mount@${INSTANCE}.service" >/dev/null 2>&1 || true
   remove_env "$INSTANCE"
-  rm -rf -- "$dropin_dir"
-  DROPIN_DIRS=("${DROPIN_DIRS[@]/$dropin_dir}")
-  systemctl daemon-reload
+  remove_instance_dropin
 
   echo "UNIT: namespace-negative-$label PASS"
 }
@@ -764,11 +830,7 @@ c4_namespace_negatives() {
 # Case 5 -- NEGATIVE, capability.
 # ===========================================================================
 c5_capability_negative() {
-  local dropin_dir="/run/systemd/system/gran-mount@${INSTANCE}.service.d"
-  mkdir -p "$dropin_dir"
-  DROPIN_DIRS+=("$dropin_dir")
-  printf '[Service]\nCapabilityBoundingSet=\n' >"$dropin_dir/override.conf"
-  systemctl daemon-reload
+  install_instance_dropin <<<$'[Service]\nCapabilityBoundingSet='
 
   write_env "$INSTANCE" "$MOUNT_DIR"
   INSTANCES_STARTED+=("$INSTANCE")
@@ -791,9 +853,7 @@ c5_capability_negative() {
 
   systemctl reset-failed "gran-mount@${INSTANCE}.service" >/dev/null 2>&1 || true
   remove_env "$INSTANCE"
-  rm -rf -- "$dropin_dir"
-  DROPIN_DIRS=("${DROPIN_DIRS[@]/$dropin_dir}")
-  systemctl daemon-reload
+  remove_instance_dropin
 
   echo "UNIT: capability-negative PASS"
 }
@@ -947,9 +1007,8 @@ c8_hostile_instance() {
 }
 
 # ===========================================================================
-# Case 9 -- the forbidden-directive lint, on the FILE. Active assignments
-# only, on non-comment lines -- the unit's forbidden-directive comment necessarily
-# contains every string this hunts.
+# Case 9 -- lint active unit assignments. Reject forbidden namespace directives
+# and check [Service] environment assignments that override the prefetch opt-out.
 # ===========================================================================
 FORBIDDEN_DIRECTIVES=(
   'PrivateMounts=' 'ProtectSystem=' 'ProtectHome=' 'PrivateTmp='
@@ -978,18 +1037,103 @@ lint_forbidden() {
   done
   dirs="$(printf '%s|' "${names[@]}")"
   dirs="${dirs%|}"
-  awk -v dirs="$dirs" '
-    {
-      line = $0
-      stripped = line
-      sub(/^[ \t]+/, "", stripped)
-      if (stripped ~ /^#/) next
-      if (match(line, "^[ \t]*(" dirs ")[ \t]*=")) {
-        print NR ": " line
+  awk -v dirs="$dirs" -v name="GRANARY_NO_MANIFEST_PREFETCH" '
+    BEGIN {
+      hex_width["x"] = 2
+      hex_width["u"] = 4
+      hex_width["U"] = 8
+    }
+
+    # Only printable ASCII escapes can contribute to an opt-out word.
+    function escaped_ascii(digits, width, base,    i, digit, code) {
+      if (!width || length(digits) != width) return ""
+      for (i = 1; i <= width; i++) {
+        digit = index("0123456789abcdef", tolower(substr(digits, i, 1))) - 1
+        if (digit < 0 || digit >= base) return ""
+        code = code * base + digit
+      }
+      return code >= 32 && code <= 126 ? sprintf("%c", code) : ""
+    }
+
+    function changes_prefetch(value, unset,    i, c, quote, word, kind, start, width, base, decoded) {
+      for (i = 1; i <= length(value) + 1; i++) {
+        c = substr(value, i, 1)
+        if (c == "\\" && i < length(value)) {
+          kind = substr(value, ++i, 1)
+          start = i + 1
+          width = hex_width[kind]
+          base = 16
+          if (kind ~ /^[0-7]$/) {
+            start = i
+            width = 3
+            base = 8
+          }
+          decoded = escaped_ascii(substr(value, start, width), width, base)
+          if (decoded != "") {
+            word = word decoded
+            i = start + width - 1
+          } else {
+            # Preserve token boundaries for escapes that cannot match.
+            word = word c kind
+          }
+        } else if (quote != "") {
+          if (c == quote) quote = ""
+          else word = word c
+        } else if (c == "\042" || c == "\047") {
+          quote = c
+        } else if (c == "" || c ~ /[ \t]/) {
+          if (word == name "=1" || (unset && word == name))
+            return 1
+          word = ""
+        } else {
+          word = word c
+        }
+      }
+      return 0
+    }
+
+    function check_line(text, nr,    value, directive) {
+      sub(/[ \t]+$/, "", text)
+      if (text ~ /^[ \t]*\[[^]]+\]$/) {
+        sub(/^[ \t]+/, "", text)
+        section = text
+        return
+      }
+      value = text
+      # The environment file supplies the service manifest prefetch opt-out.
+      # Compare whole words so an unrelated assignment can mention its name.
+      if (section == "[Service]") {
+        if (sub(/^[ \t]*UnsetEnvironment[ \t]*=/, "", value))
+          directive = "UnsetEnvironment"
+        else if (sub(/^[ \t]*Environment[ \t]*=/, "", value))
+          directive = "Environment"
+      }
+      # Assignment values can contain private data, including continued paths.
+      if (directive != "" && changes_prefetch(value, directive == "UnsetEnvironment")) {
+        print nr ": " directive "=" name
+        found = 1
+      } else if (match(text, "^[ \t]*(" dirs ")[ \t]*=")) {
+        directive = substr(text, RSTART, RLENGTH)
+        gsub(/[ \t=]/, "", directive)
+        print nr ": " directive
         found = 1
       }
     }
-    END { exit(found ? 1 : 0) }
+
+    /^[ \t\r]*([#;]|$)/ { next }
+    {
+      if (line == "") first = NR
+      sub(/[ \t\r]+$/, "")
+      line = line $0
+      # systemd replaces a trailing backslash with a space and joins the next line.
+      if (sub(/\\$/, " ", line)) next
+      check_line(line, first)
+      line = ""
+    }
+    END {
+      if (line != "") check_line(line, first)
+      exit(found ? 1 : 0)
+    }
   ' "$file"
 }
 
@@ -1017,7 +1161,7 @@ c9_lint() {
   if lint_forbidden "$mutant1" >"$out" 2>&1; then
     die "case9: DID NOT LAND -- a bare 'ProtectHome=yes' appended to a copy was not flagged"
   fi
-  grep -qF 'ProtectHome=yes' "$out" || die "case9: refused -- lint refusal did not NAME the offending bare line: $(cat "$out")"
+  grep -qxE '[0-9]+: ProtectHome' "$out" || die "case9: refused -- lint refusal did not NAME the offending bare directive: $(cat "$out")"
   echo "UNIT: lint-negative-bare PASS"
 
   local mutant2
@@ -1026,7 +1170,7 @@ c9_lint() {
   if lint_forbidden "$mutant2" >"$out" 2>&1; then
     die "case9: DID NOT LAND -- an INDENTED '  ProtectSystem=strict' appended to a copy was not flagged (leading whitespace must not bypass the lint)"
   fi
-  grep -qF 'ProtectSystem=strict' "$out" || die "case9: refused -- lint refusal did not NAME the offending indented line: $(cat "$out")"
+  grep -qxE '[0-9]+: ProtectSystem' "$out" || die "case9: refused -- lint refusal did not NAME the offending indented directive: $(cat "$out")"
   echo "UNIT: lint-negative-indented PASS"
 
   # an INDENTED *and* SPACED-around-'=' variant -- 'PrivateMounts =
@@ -1039,10 +1183,114 @@ c9_lint() {
   if lint_forbidden "$mutant3" >"$out" 2>&1; then
     die "case9: DID NOT LAND -- an INDENTED-AND-SPACED '  PrivateMounts = yes' appended to a copy was not flagged (whitespace before '=' must not bypass the lint)"
   fi
-  grep -qF 'PrivateMounts = yes' "$out" || die "case9: refused -- lint refusal did not NAME the offending indented-and-spaced line: $(cat "$out")"
+  grep -qxE '[0-9]+: PrivateMounts' "$out" || die "case9: refused -- lint refusal did not NAME the offending indented-and-spaced directive: $(cat "$out")"
   echo "UNIT: lint-negative-indented-and-spaced PASS"
 
-  rm -f -- "$out" "$mutant1" "$mutant2" "$mutant3"
+  local mutant_prefetch spelling expected_line assignment='UnsetEnvironment=GRANARY_NO_MANIFEST_PREFETCH'
+  mutant_prefetch="$(mktemp)"
+  for spelling in unset unset-continued; do
+    expected_line="$assignment"
+    if [ "$spelling" = unset-continued ]; then
+      expected_line="  ${assignment#*=}"
+    fi
+    awk -v assignment="$assignment" -v spelling="$spelling" '
+      { print }
+      /^\[Service\]$/ {
+        if (spelling == "unset-continued") {
+          split(assignment, parts, "=")
+          printf "%s=%s\n  %s\n", parts[1], "\\", parts[2]
+        } else {
+          print assignment
+        }
+      }
+    ' "$UNIT_FILE" >"$mutant_prefetch"
+    line_in_section "$mutant_prefetch" "$expected_line" '[Service]' \
+      || die "case9: did not insert '$assignment' ($spelling) in [Service]"
+    if lint_forbidden "$mutant_prefetch" >"$out" 2>&1; then
+      die "case9: DID NOT REFUSE -- '$assignment' ($spelling) would strip the service prefetch opt-out"
+    fi
+    grep -qE '^[0-9]+: UnsetEnvironment=GRANARY_NO_MANIFEST_PREFETCH$' "$out" \
+      || die "case9: refusal did not NAME '$assignment' ($spelling): $(cat "$out")"
+    echo "UNIT: lint-negative-prefetch-$spelling PASS"
+  done
+
+  local body expected label lint_rc line_number section
+  for label in environment-default environment-hex environment-octal environment-unicode environment-literal-backslash \
+    unset-unrelated unset-other-value unset-exact unset-escaped unset-eof privatemounts-eof \
+    environment-private unset-private readwritepaths-continued environment-inert unset-inert; do
+    section='[Service]'
+    case "$label" in
+      environment-default | environment-private | environment-inert)
+        body='Environment=GRANARY_NO_MANIFEST_PREFETCH=1'
+        expected="${body%=1}"
+        ;;
+      environment-hex | environment-octal | environment-unicode)
+        case "$label" in
+          environment-hex) body='Environment="GRANARY_NO_MANIFEST_PREFETCH=\x31"' ;;
+          environment-octal) body='Environment=GRANARY_NO_MANIFEST_PREFETCH=\061' ;;
+          environment-unicode) body='Environment="\u0047RANARY_NO_MANIFEST_PREFETCH=\U00000031"' ;;
+        esac
+        expected='Environment=GRANARY_NO_MANIFEST_PREFETCH'
+        ;;
+      environment-literal-backslash)
+        body='Environment="GRANARY_NO_MANIFEST_PREFETCH=\\x31"'
+        expected=''
+        ;;
+      unset-unrelated)
+        body='UnsetEnvironment="OTHER=contains GRANARY_NO_MANIFEST_PREFETCH"'
+        expected=''
+        ;;
+      unset-other-value)
+        body="$assignment=0"
+        expected=''
+        ;;
+      unset-exact | unset-escaped)
+        case "$label" in
+          unset-exact) body="$assignment=1" ;;
+          unset-escaped) body='UnsetEnvironment="\x47RANARY_NO_MANIFEST_PREFETCH=\x31"' ;;
+        esac
+        expected="$assignment"
+        ;;
+      unset-eof | unset-private | unset-inert)
+        body="$assignment"
+        expected="$assignment"
+        ;;
+      privatemounts-eof)
+        body='PrivateMounts=yes'
+        expected='PrivateMounts'
+        ;;
+      readwritepaths-continued)
+        body=$'  ReadWritePaths =\\\n  /private/example-path'
+        expected='ReadWritePaths'
+        ;;
+    esac
+    case "$label" in
+      *-eof) body+=$' \\\n' ;;
+      *-private) body+=' "OTHER=/private/example path"' ;;
+      *-inert)
+        section='[X-Notes]'
+        expected=''
+        ;;
+    esac
+    # Append the selected section so continuation controls end at EOF.
+    { cat "$UNIT_FILE"; printf '\n%s\n%s\n' "$section" "$body"; } >"$mutant_prefetch"
+    if [ -z "$expected" ]; then
+      lint_forbidden "$mutant_prefetch" >"$out" 2>&1 \
+        || die "case9: lint refused a harmless assignment ($label): $(cat "$out")"
+    else
+      lint_rc=0
+      lint_forbidden "$mutant_prefetch" >"$out" 2>&1 || lint_rc=$?
+      if [ "$lint_rc" -ne 1 ]; then
+        die "case9: lint did not refuse and name '$expected' ($label): $(cat "$out")"
+      fi
+      line_number="$(awk '/^\[Service\]$/ { section = NR } END { print section + 1 }' "$mutant_prefetch")"
+      [ "$(cat "$out")" = "$line_number: $expected" ] \
+        || die "case9: lint did not redact the directive values ($label): $(cat "$out")"
+    fi
+    echo "UNIT: lint-$label PASS"
+  done
+
+  rm -f -- "$out" "$mutant1" "$mutant2" "$mutant3" "$mutant_prefetch"
   echo "UNIT: forbidden-directive-lint PASS"
 }
 
@@ -1328,9 +1576,11 @@ c12_selinux_label() {
 # ===========================================================================
 c9_lint
 c10_static_pins
+install_manifest_walk_dropin
 c1_visible_outside
 c3_stop
 c2_allow_other
+remove_instance_dropin
 c4_namespace_negatives
 c5_capability_negative
 c6_trust_downgrade

@@ -271,6 +271,7 @@ const COMMANDS: &[Command] = &[
             ("--support-bundle", Switch),
             ("--reset-floor", Switch),
             ("--force", Switch),
+            ("--no-manifest-prefetch", Switch),
             ("--metrics-listen", Word),
             ("--metrics-token-file", Path),
             ("--metrics-tls-cert", Path),

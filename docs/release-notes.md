@@ -1,0 +1,28 @@
+<!-- SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com> -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Release notes
+
+## Unreleased
+
+Read-only mounts prefetch manifest nodes during startup by default. This
+applies to `gran mount`, direct foreground invocations of `mount.gran`, the
+systemd mount unit, and `MountSession::open`. The temporary opt-outs are
+`--no-manifest-prefetch` ([#246]),
+`no_manifest_prefetch` alongside the required `foreground` in the helper's
+`-o` list ([#246]), and
+`GRANARY_NO_MANIFEST_PREFETCH=1` ([#246]). Library callers can temporarily
+set `MountOpenOptions::manifest_prefetch` to `false` ([#246]).
+These controls expire when the warm-cache issue ([#247]) closes or at the first
+tagged release, whichever comes first. At that event,
+`MountOpenOptions::manifest_prefetch` will be removed.
+Callers using an explicit `MountOpenOptions` initializer must omit the
+field then or pass `MountOptions` to `MountSession::open`. See
+[Operating a mount](operating-a-mount.md#manifest-prefetch) for remount
+and rollback instructions.
+
+The CLI no longer reads `GRANARY_BENCH_MANIFEST_PREFETCH`. Use the
+explicit opt-out to measure a prefetch-off baseline.
+
+[#246]: https://github.com/granaryfs/granary/issues/246
+[#247]: https://github.com/granaryfs/granary/issues/247

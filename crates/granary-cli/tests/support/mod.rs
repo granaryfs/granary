@@ -4,33 +4,15 @@
 pub(super) mod publication;
 
 use std::fs;
-use std::net::SocketAddr;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use granary_core::{overlay_discard::hex, secure_random::SecureRandom as _};
 use granary_net::{
     config::{ENV_ROOT_KEYS, ENV_TLS_PINS},
-    pin::{SpkiPin, spki_digest},
     secure_random::OsSecureRandom,
-    tls::{ClientAuth, server_tls_config},
 };
-use http_body_util::Full;
-use hyper::{
-    Request, Response,
-    body::{Bytes, Incoming},
-    service::service_fn,
-};
-use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
-    server::conn::auto,
-};
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::{net::TcpListener, runtime::Runtime};
-use tokio_rustls::TlsAcceptor;
 
 pub(super) fn assert_refusal(output: &Output, code: i32, line: &str) {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
@@ -165,104 +147,5 @@ impl Drop for Home {
     )]
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-pub(super) fn loopback_runtime() -> Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap_or_else(|error| panic!("build fixture runtime: {error}"))
-}
-
-pub(super) fn serving_key() -> (TlsAcceptor, SpkiPin) {
-    let key = rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("keypair: {error}"));
-    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
-        .unwrap_or_else(|error| panic!("certificate: {error}"));
-    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-    let cert = params
-        .self_signed(&key)
-        .unwrap_or_else(|error| panic!("self-sign: {error}"))
-        .der()
-        .clone();
-    let pin = spki_digest(&cert).unwrap_or_else(|error| panic!("pin: {error}"));
-    let tls = server_tls_config(
-        vec![cert],
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-        ClientAuth::None,
-    )
-    .unwrap_or_else(|error| panic!("server tls: {error}"));
-    (TlsAcceptor::from(Arc::new(tls)), pin)
-}
-
-pub(super) struct LoopbackTls {
-    pub(super) endpoint: String,
-    pub(super) pin: SpkiPin,
-    acceptor: Arc<Mutex<TlsAcceptor>>,
-    accepts: Arc<AtomicUsize>,
-}
-
-impl LoopbackTls {
-    /// Build a handler for each accepted connection, before starting its TLS handshake.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the fixture server's accept loop is test harness concurrency the sim never drives"
-    )]
-    pub(super) fn start<H, F, E>(
-        runtime: &Runtime,
-        make_handler: impl Fn() -> H + Send + 'static,
-    ) -> Self
-    where
-        H: Fn(Request<Incoming>) -> F + Send + 'static,
-        F: Future<Output = Result<Response<Full<Bytes>>, E>> + Send + 'static,
-        E: Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
-    {
-        let (acceptor, pin) = serving_key();
-        let acceptor = Arc::new(Mutex::new(acceptor));
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let listener = runtime
-            .block_on(TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))))
-            .unwrap_or_else(|error| panic!("bind: {error}"));
-        let addr = listener
-            .local_addr()
-            .unwrap_or_else(|error| panic!("address: {error}"));
-        let (serving_tls, observed) = (Arc::clone(&acceptor), Arc::clone(&accepts));
-        runtime.spawn(async move {
-            while let Ok((tcp, _)) = listener.accept().await {
-                let acceptor = serving_tls
-                    .lock()
-                    .unwrap_or_else(|error| panic!("lock fixture TLS: {error}"))
-                    .clone();
-                observed.fetch_add(1, Ordering::SeqCst);
-                let handler = make_handler();
-                tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else {
-                        return;
-                    };
-                    let _ = auto::Builder::new(TokioExecutor::new())
-                        .serve_connection(TokioIo::new(tls), service_fn(handler))
-                        .await;
-                });
-            }
-        });
-        Self {
-            endpoint: format!("https://{addr}"),
-            pin,
-            acceptor,
-            accepts,
-        }
-    }
-
-    pub(super) fn replace_acceptor(&self, acceptor: TlsAcceptor) {
-        *self
-            .acceptor
-            .lock()
-            .unwrap_or_else(|error| panic!("lock fixture TLS: {error}")) = acceptor;
-    }
-
-    pub(super) fn accepts(&self) -> usize {
-        self.accepts.load(Ordering::SeqCst)
     }
 }

@@ -1711,7 +1711,7 @@ where
     }
     // The head and the cache are checked before the authority sees an
     // ownership change.
-    let mut session = head_session(&remote, input, public, cache_path, sink)?;
+    let mut session = open_base_session(&remote, input, public, None, cache_path, sink)?;
     let store = Store::open(store_path).map_err(|_| refusal("WritableStoreInputRefused"))?;
     let io = io(&store);
     let mut mediator = WritableStore::new(
@@ -1902,7 +1902,7 @@ where
         )?;
         // Interrupted finishing can record a refusal before the new handoff.
         mediator.check_refusal_report_custody()?;
-        session = head_session(&remote, input, public, cache_path, sink)?;
+        session = open_base_session(&remote, input, public, None, cache_path, sink)?;
     }
     mediator.clear_selected_ordinary_recovery_evidence()?;
     let base_id = GrainId::of(&session.pre.root_bytes);
@@ -2048,11 +2048,13 @@ where
     })
 }
 
-/// A session on the head discovery finds, verified under `public`.
-fn head_session<R: WritableAuthority>(
+/// Open the verified base for writable startup or recovery. Startup discovers
+/// the head, and recovery selects the journal's sequence.
+fn open_base_session<R: WritableAuthority>(
     remote: &R,
     input: &WritableStart<'_>,
     public: [u8; 32],
+    seq: Option<u64>,
     cache_path: &Path,
     sink: &mut dyn crate::LocalReporter,
 ) -> Result<MountSession<R>, WritableStartError> {
@@ -2062,11 +2064,14 @@ fn head_session<R: WritableAuthority>(
         Some(Box::new(public)),
         None,
         false,
-        None,
+        seq,
         cache_path,
         input.cache_quota,
         &input.cache_origin,
-        input.options,
+        crate::MountOpenOptions {
+            sharing: input.options,
+            manifest_prefetch: false,
+        },
         sink,
     )
     .map_err(WritableStartError::ReadView)

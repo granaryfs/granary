@@ -162,6 +162,7 @@ pub(crate) mod resolve;
 pub(crate) mod retry;
 pub(crate) mod route;
 pub(crate) mod store;
+mod verified_grains;
 pub(crate) mod verify;
 pub(crate) mod wire_snapshot;
 
@@ -206,6 +207,8 @@ pub use metrics::{
     METRICS_MAX_SERIES, METRICS_SCHEMA_VERSION, MetricSpec, MetricsError, MetricsGroup,
     MetricsSnapshot, RegistrationResult, ScrapeResult, UploadObject,
 };
+#[cfg(feature = "mount-test-fixtures")]
+pub use mount::fixtures as mount_test_fixture;
 pub use netid::AmbientNetwork;
 pub use observe::{
     Age, BackoffCause, BackoffOutcome, BundleHistory, BundleRecord, BundleSnapshot,

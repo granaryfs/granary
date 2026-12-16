@@ -33,6 +33,8 @@ use crate::resolve::{
 };
 use crate::sync::TokioSyncRuntime;
 
+#[cfg(feature = "mount-test-fixtures")]
+pub mod fixtures;
 mod ram;
 
 /// How a mount decides what content to trust. Three modes, no
@@ -93,21 +95,29 @@ pub struct MountOptions {
     pub allow_root: bool,
 }
 
-/// Options consumed at mount open. Existing sharing options alone select
-/// the ordinary cursor walk, including on writable mounts.
-#[derive(Debug, Clone, Copy, Default)]
+/// Options for [`MountSession::open`]. Read-only opens prefetch by default,
+/// including when callers pass [`MountOptions`] alone.
+#[derive(Debug, Clone, Copy)]
 pub struct MountOpenOptions {
     /// Local access policy checked against the selected trust mode.
     pub sharing: MountOptions,
-    /// Experimental frontier prefetch during the initial manifest walk.
+    /// Prefetch manifest children during the initial walk when the cache
+    /// is writable. Set this to `false` to opt out temporarily
+    /// ([#246](https://github.com/granaryfs/granary/issues/246)).
     pub manifest_prefetch: bool,
+}
+
+impl Default for MountOpenOptions {
+    fn default() -> Self {
+        MountOptions::default().into()
+    }
 }
 
 impl From<MountOptions> for MountOpenOptions {
     fn from(sharing: MountOptions) -> Self {
         Self {
             sharing,
-            manifest_prefetch: false,
+            manifest_prefetch: true,
         }
     }
 }

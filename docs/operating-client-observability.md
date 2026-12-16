@@ -34,6 +34,10 @@ options before printing help. For example, `gran --log-format=json help profile`
 prints help and exits 0. A mount started through `mount.gran` uses the
 environment or the file.
 
+`mount.gran` requires `-o foreground`, so `mount -t gran` blocks until unmount
+when reading an fstab entry. See
+[Operating a mount](operating-a-mount.md#what-a-mount-does-not-do).
+
 `gran overlay discard` and `gran overlay reconcile` use a fixed, redacted JSON
 event stream on stderr. They dispatch before logging configuration, and their
 terminal diagnostics and stdout TSV keep their existing format.

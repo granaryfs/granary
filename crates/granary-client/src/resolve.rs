@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2491
+// @file-disposition-lines: 2493
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -135,7 +135,7 @@
 //!    paces those independently, uncharged
 //!    against this budget — the true worst-case peak the two pools
 //!    together can hold is their SUM, never either alone. One
-//!    exception: an opt-in frontier-prefetch structure hint declares at
+//!    exception: a frontier-prefetch structure hint declares at
 //!    least its frame's `comp_len` (`structure::hint_declaration`), so
 //!    its buffered compressed response is charged here too. These are
 //!    payload lengths: a response buffer grown in pieces can hold more
@@ -183,7 +183,7 @@
 //! `prefetch_hints` call to `into_inner` and bounded by
 //! `HINT_WORK_MAX` ids rather than by the pool; `hint_tried` is a
 //! further uncharged term, bounded by the distinct child ids named by
-//! resident nodes. The optional frontier queues one ID per admission,
+//! resident nodes. When enabled, the frontier queues one ID per admission,
 //! one parent's pending children and up to 256 previous offers) + `2 *
 //! GRAIN_UNPACKED_MAX` + O(unique grains + stored-edge spine) +
 //! **O(expanded paths × that file's inline refs), for the `WholeTree`
@@ -2199,6 +2199,8 @@ mod structure;
 // `fetch_tree_structure` was private and becomes `pub(super)` — never
 // wider, and it is the ONE inbound name the seam measurement found.
 use structure::fetch_tree_structure;
+#[cfg(test)]
+pub(crate) use structure::observe_manifest_walk;
 
 /// Walk the chain from `seq` down to 1: each root's `parent` against the
 /// bytes actually stored one seq below it, each sheaf's `parent` against
