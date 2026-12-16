@@ -18,20 +18,14 @@ use granary_core::{
     identity::WriterIdentity,
     overlay_discard::hex,
     root::{Timestamp, VolumeName, decode_root},
-    rootstore::{RootStore as _, format_hint_body, parse_hint_body},
+    rootstore::RootStore as _,
 };
 use granary_net::{
     config::{ENV_ROOT_KEYS, ENV_TLS_PINS, render_tls_pin},
     connection_card::{ConnectionCard, ProfileName, encode},
     pin::SpkiPin,
 };
-use granary_store::{backend::GranaryStore, crypto::SigningKey};
-use http_body_util::Full;
-use hyper::{
-    Method, Request, Response, StatusCode,
-    body::Bytes,
-    header::{CONTENT_RANGE, RANGE},
-};
+use granary_store::crypto::SigningKey;
 use object_store::memory::InMemory;
 
 #[expect(
@@ -39,6 +33,7 @@ use object_store::memory::InMemory;
     reason = "profile cat configures its own commands instead of using run and stdout"
 )]
 mod support;
+use support::publication::{Publication, ReadRoutes, serve_read};
 use support::{Home, LoopbackTls, assert_refusal, card_fixture, loopback_runtime, serving_key};
 
 const SAMPLE: &[u8] = b"Hello from Granary\n";
@@ -71,130 +66,6 @@ fn plant(path: &Path, card: &str) {
         .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
     writeln!(file, "granary-profile-v1\n{card}")
         .unwrap_or_else(|error| panic!("plant record: {error}"));
-}
-
-type Publication = GranaryStore<InMemory>;
-
-fn bad_target() -> Result<Response<Full<Bytes>>, hyper::http::Error> {
-    Response::builder()
-        .status(StatusCode::BAD_REQUEST)
-        .body(Full::new(Bytes::new()))
-}
-
-async fn serve_read<B>(
-    store: &Publication,
-    request: Request<B>,
-) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
-    assert_eq!(request.method(), Method::GET);
-    let path: Vec<_> = request.uri().path().split('/').skip(1).collect();
-    let (builder, bytes) = match path.as_slice() {
-        ["volume", SAMPLE_VOLUME, "hint"] => (
-            Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header("granary-error", "not-found"),
-            Bytes::new(),
-        ),
-        ["volume", volume, "max-seq"] => {
-            let seq = store
-                .max_seq(volume)
-                .await
-                .unwrap_or_else(|error| panic!("read fixture max-seq: {error}"))
-                .unwrap_or(0);
-            (Response::builder(), Bytes::from(format_hint_body(seq)))
-        }
-        ["volume", volume, "root", seq] => {
-            let Ok(seq) = parse_hint_body(seq) else {
-                return bad_target();
-            };
-            if let Some(root) = store
-                .get_root(volume, seq)
-                .await
-                .unwrap_or_else(|error| panic!("read fixture root: {error}"))
-            {
-                (Response::builder(), Bytes::from(root))
-            } else {
-                (
-                    Response::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .header("granary-error", "not-found"),
-                    Bytes::new(),
-                )
-            }
-        }
-        ["volume", volume, "meta", id] => (
-            Response::builder(),
-            Bytes::from(
-                store
-                    .get_meta(
-                        volume,
-                        &id.parse::<GrainId>()
-                            .unwrap_or_else(|error| panic!("invalid requested grain ID: {error}")),
-                    )
-                    .await
-                    .unwrap_or_else(|error| panic!("read fixture meta: {error}")),
-            ),
-        ),
-        ["bin", digest] => {
-            let Ok(id) = format!("blake3:{digest}").parse::<GrainId>() else {
-                return bad_target();
-            };
-            let range = request
-                .headers()
-                .get(RANGE)
-                .unwrap_or_else(|| panic!("missing Range header"))
-                .to_str()
-                .unwrap_or_else(|error| panic!("invalid Range header: {error}"));
-            let (start, end) = range
-                .strip_prefix("bytes=")
-                .unwrap_or_else(|| panic!("invalid range unit"))
-                .split_once('-')
-                .unwrap_or_else(|| panic!("missing range bounds"));
-            let (start, end): (u64, u64) = (
-                start
-                    .parse()
-                    .unwrap_or_else(|error| panic!("invalid range start: {error}")),
-                end.parse()
-                    .unwrap_or_else(|error| panic!("invalid range end: {error}")),
-            );
-            let len = u32::try_from(end - start + 1)
-                .unwrap_or_else(|error| panic!("invalid range length: {error}"));
-            (
-                Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(CONTENT_RANGE, format!("bytes {start}-{end}/*")),
-                Bytes::from(
-                    store
-                        .get_bin_range(id.digest(), start, len)
-                        .await
-                        .unwrap_or_else(|error| panic!("read fixture bin: {error}")),
-                ),
-            )
-        }
-        _ => panic!("unexpected read request {path:?}"),
-    };
-    builder.body(Full::new(bytes))
-}
-
-#[test]
-fn fixture_refuses_unpadded_root_sequence() {
-    assert_bad_target("/volume/example/root/1");
-}
-
-#[test]
-fn fixture_refuses_uppercase_bin_digest() {
-    assert_bad_target(&format!("/bin/{}", "AB".repeat(32)));
-}
-
-fn assert_bad_target(path: &str) {
-    let request = Request::get(path)
-        .header(RANGE, "bytes=0-0")
-        .body(())
-        .unwrap_or_else(|error| panic!("build fixture request: {error}"));
-    let store = Publication::new(InMemory::new());
-    let response = loopback_runtime()
-        .block_on(serve_read(&store, request))
-        .unwrap_or_else(|error| panic!("serve fixture request: {error}"));
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 fn publisher(seed_byte: u8) -> SigningKey {
@@ -265,7 +136,7 @@ impl Fixture {
             move |request| {
                 observed.fetch_add(1, Ordering::SeqCst);
                 let remote = Arc::clone(&remote);
-                async move { serve_read(&remote, request).await }
+                async move { serve_read(&remote, SAMPLE_VOLUME, ReadRoutes::All, &request).await }
             }
         });
         Self {

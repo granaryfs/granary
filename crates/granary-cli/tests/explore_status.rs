@@ -23,11 +23,11 @@ use granary_core::hash::GrainId;
 use granary_core::identity::WriterIdentity;
 use granary_core::overlay_discard::hex;
 use granary_core::root::{Timestamp, VolumeName};
-use granary_core::rootstore::RootStore;
-use granary_store::{backend::GranaryStore, crypto::SigningKey};
+use granary_core::rootstore::RootStore as _;
+use granary_store::crypto::SigningKey;
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
-use hyper::{Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use object_store::memory::InMemory;
 
 #[expect(
@@ -35,11 +35,14 @@ use object_store::memory::InMemory;
     reason = "explore status uses the command and loopback helpers in shared test support"
 )]
 mod support;
+use support::publication::{
+    Publication, ReadRoutes, assert_partial_bin_response, populated_bin, serve_read,
+};
 use support::{Home, LoopbackTls, gran_command, loopback_runtime};
 
 const STATUS_MEDIA: &str = "application/vnd.granary.volume-status.v1";
 
-type PublishedStore = Arc<GranaryStore<InMemory>>;
+type PublishedStore = Arc<Publication>;
 
 #[derive(Clone, Copy)]
 enum Answer {
@@ -131,14 +134,9 @@ fn serve_with_revision(script: Vec<Answer>, revision: Option<PublishedStore>) ->
         move |request: Request<Incoming>| {
             let path = request.uri().path().to_owned();
             request_count.fetch_add(1, Ordering::SeqCst);
-            let range = request
-                .headers()
-                .get(hyper::header::RANGE)
-                .and_then(|header| header.to_str().ok())
-                .map(str::to_owned);
             if let Ok(mut paths) = request_paths.lock() {
                 let mut request_line = format!("{} {path}", request.method());
-                if let Some(range) = &range {
+                if let Some(range) = request_range(&request) {
                     request_line.push(' ');
                     request_line.push_str(range);
                 }
@@ -150,7 +148,7 @@ fn serve_with_revision(script: Vec<Answer>, revision: Option<PublishedStore>) ->
                 if let Some(revision) = revision
                     && path != "/volume/photos/status"
                 {
-                    return revision_reply(&revision, &path, range.as_deref()).await;
+                    return revision_reply(&revision, &request).await;
                 }
                 let answer = script
                     .lock()
@@ -179,51 +177,63 @@ fn serve_with_revision(script: Vec<Answer>, revision: Option<PublishedStore>) ->
     }
 }
 
-async fn revision_reply(
-    remote: &GranaryStore<InMemory>,
-    path: &str,
-    range: Option<&str>,
+fn request_range<B>(request: &Request<B>) -> Option<&str> {
+    request
+        .headers()
+        .get(hyper::header::RANGE)
+        .and_then(|header| header.to_str().ok())
+}
+
+async fn revision_reply<B>(
+    remote: &Publication,
+    request: &Request<B>,
 ) -> Result<Response<Full<Bytes>>, std::io::Error> {
-    let invalid = || std::io::Error::other(format!("unexpected fixture request {path} {range:?}"));
-    let mut response = Response::builder();
-    let bytes = if let Some(seq) = path.strip_prefix("/volume/photos/root/") {
-        remote
-            .get_root("photos", seq.parse().map_err(|_| invalid())?)
-            .await
-            .map_err(std::io::Error::other)?
-            .ok_or_else(invalid)?
-    } else if let Some(id) = path.strip_prefix("/volume/photos/meta/") {
-        remote
-            .get_meta("photos", &id.parse().map_err(|_| invalid())?)
-            .await
-            .map_err(std::io::Error::other)?
-    } else if let Some(digest) = path.strip_prefix("/bin/") {
-        let id: GrainId = format!("blake3:{digest}").parse().map_err(|_| invalid())?;
-        let (start, end) = range
-            .and_then(|range| range.strip_prefix("bytes="))
-            .and_then(|extent| extent.split_once('-'))
-            .ok_or_else(invalid)?;
-        let start: u64 = start.parse().map_err(|_| invalid())?;
-        let end: u64 = end.parse().map_err(|_| invalid())?;
-        let len = end
-            .checked_sub(start)
-            .and_then(|width| width.checked_add(1))
-            .and_then(|width| u32::try_from(width).ok())
-            .ok_or_else(invalid)?;
-        response = response.status(StatusCode::PARTIAL_CONTENT).header(
-            hyper::header::CONTENT_RANGE,
-            format!("bytes {start}-{end}/*"),
-        );
-        remote
-            .get_bin_range(id.digest(), start, len)
-            .await
-            .map_err(std::io::Error::other)?
-    } else {
-        return Err(invalid());
-    };
-    response
-        .body(Full::new(Bytes::from(bytes)))
-        .map_err(std::io::Error::other)
+    let path = request.uri().path();
+    let range = request_range(request);
+    let unexpected =
+        || std::io::Error::other(format!("unexpected fixture request {path} {range:?}"));
+    if request.method() != Method::GET {
+        return Err(unexpected());
+    }
+    let response = serve_read(remote, "photos", ReadRoutes::Content, request).await?;
+    if !response.status().is_success() {
+        return Err(unexpected());
+    }
+    Ok(response)
+}
+
+#[test]
+fn revision_fixture_refuses_a_non_get_read() {
+    let store = Publication::new(InMemory::new());
+    let path = "/volume/photos/root/00000000000000000001";
+    loopback_runtime().block_on(async {
+        store.put_root("photos", 1, b"root".to_vec()).await.unwrap();
+        for (range, displayed) in [(None, "None"), (Some("bytes=2-9"), "Some(\"bytes=2-9\")")] {
+            let mut request = Request::post(path);
+            if let Some(range) = range {
+                request = request.header(hyper::header::RANGE, range);
+            }
+            let request = request.body(()).unwrap();
+            let error = revision_reply(&store, &request).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("unexpected fixture request {path} {displayed}")
+            );
+        }
+    });
+}
+
+#[test]
+fn revision_fixture_reports_the_last_returned_bin_byte() {
+    loopback_runtime().block_on(async {
+        let (store, path) = populated_bin().await;
+        let request = Request::get(path)
+            .header(hyper::header::RANGE, "bytes=2-9")
+            .body(())
+            .unwrap();
+        let response = revision_reply(&store, &request).await.unwrap();
+        assert_partial_bin_response(response, "bytes 2-4/*", "llo").await;
+    });
 }
 
 fn drive(fixture: &Fixture, journey: &str) {
@@ -413,7 +423,7 @@ fn published_revision_fixture() -> Result<(PublishedStore, String), Box<dyn std:
     std::fs::write(inner.join("payload.txt"), b"hello")?;
     std::os::unix::fs::symlink("inner", outer.join("alias"))?;
     let runtime = loopback_runtime();
-    let remote = Arc::new(GranaryStore::new(InMemory::new()));
+    let remote = Arc::new(Publication::new(InMemory::new()));
     let store = granary_client::Store::open(&store_path)?;
     let (key, _) = SigningKey::generate()?;
     let volume = VolumeName::new("photos".to_owned())?;

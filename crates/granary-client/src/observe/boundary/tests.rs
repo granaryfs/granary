@@ -6,6 +6,56 @@ use crate::observe::tests::{Capture, Fixed, top_level_keys};
 use granary_core::secure_random::EntropyUnavailable;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Records which events the encoder marks as routine progress, the class
+/// `--quiet` hides on a terminal.
+#[derive(Clone, Default)]
+struct RoutineCapture(std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>);
+
+impl RecordWriter for RoutineCapture {
+    fn write_record(&self, _record: &LogRecord) {}
+
+    fn write_event(&self, record: &LogRecord, _level: tracing::Level, routine_progress: bool) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((
+                String::from_utf8_lossy(record.as_bytes()).into_owned(),
+                routine_progress,
+            ));
+    }
+}
+
+pub(super) fn capture_routine(emit: impl FnOnce()) -> Vec<(String, bool)> {
+    let output = RoutineCapture::default();
+    let subscriber = closed_subscriber(LogFormat::Text, EnvFilter::new("trace"), output.clone());
+    tracing::subscriber::with_default(subscriber, emit);
+    std::mem::take(
+        &mut *output
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// The overlay sweep reports a completed cleanup (files and bytes removed),
+/// a result, so `--quiet` keeps it; the startup `log.config` restatement is
+/// routine progress.
+#[test]
+fn the_overlay_sweep_is_a_result_and_log_config_is_progress() {
+    let captured = capture_routine(|| {
+        crate::observe::overlay_sweep(3, 4096);
+        crate::observe::log_config(LogFormat::Text, crate::observe::LogDestination::Stderr);
+    });
+    let routine = |needle: &str| {
+        captured
+            .iter()
+            .find(|(line, _)| line.contains(needle))
+            .map(|(_, routine)| *routine)
+    };
+    assert_eq!(routine("overlay"), Some(false), "{captured:?}");
+    assert_eq!(routine("log"), Some(true), "{captured:?}");
+}
+
 #[test]
 fn recovery_cli_and_event_contract_match_observed_completion() {
     use crate::observe::RecoverEvent;

@@ -245,16 +245,7 @@ fn daemon_linux_support_bundle_requester_does_not_enter_an_unserved_mount() {
     let (covered, _) = granary_client::prove_mountpoint(&mountpoint).unwrap();
     let (cache_identity, _) = granary_client::prove_mountpoint(&cache).unwrap();
     let prepared = control::Support::prepare(owner, &mountpoint).unwrap();
-    let built = granary_core::manifest::build_dir(&[]).unwrap();
-    let snapshot = granary_vfs::Snapshot::new(
-        built.nodes.into_iter().collect(),
-        built.root,
-        granary_core::sheaf::Timestamp { secs: 1, nanos: 0 },
-        granary_core::manifest::TreeStats::default(),
-        granary_vfs::AttrPolicy { uid: 12345, gid: 0 },
-        granary_fuse::FUSE_SERVE_LIMITS,
-    )
-    .unwrap();
+    let snapshot = empty_mount_snapshot(true, 12345).unwrap();
     let (exit, _exits) = std::sync::mpsc::channel();
     let backend = DaemonBackend {
         session: LiveBackend::default(),
@@ -927,16 +918,7 @@ impl Daemon {
             false,
             support,
             move |serving| {
-                let built = granary_core::manifest::build_dir(&[]).unwrap();
-                let snapshot = granary_vfs::Snapshot::new(
-                    built.nodes.into_iter().collect(),
-                    built.root,
-                    granary_core::sheaf::Timestamp { secs: 1, nanos: 0 },
-                    granary_core::manifest::TreeStats::default(),
-                    granary_vfs::AttrPolicy { uid: 12345, gid: 0 },
-                    granary_fuse::FUSE_SERVE_LIMITS,
-                )
-                .unwrap();
+                let snapshot = empty_mount_snapshot(true, 12345).unwrap();
                 let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
                 let store =
                     HttpStore::new(&args.endpoint, args.tls_pins.clone(), &AmbientNetwork).unwrap();

@@ -36,10 +36,11 @@ pub mod tuple;
 pub mod wallclock;
 
 /// Divide two benchmark counts, returning zero for an empty denominator.
+/// Counts above `2^53` can round when converted to `f64`.
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
-    reason = "benchmark byte and object counts are below 2^53 and the ratio is reported as f64"
+    reason = "benchmark counts are expected to fit within 2^53; larger counts can round in this f64 ratio"
 )]
 pub fn share(part: u64, whole: u64) -> f64 {
     if whole == 0 {

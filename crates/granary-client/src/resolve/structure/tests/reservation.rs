@@ -679,7 +679,7 @@ async fn frontier_leaves_an_unindexed_cached_node_to_demand() {
     let f = Fixture::siblings(COMPRESSIBLE, 1);
     let child = f.children[0];
     let mut scratch = WalkCache::new();
-    scratch.cache.plant_unindexed(&child, &f.objects[&child]);
+    crate::cache::tests::plant_unindexed_object(&scratch.scratch.0, &child, &f.objects[&child]);
     let reads = scratch.cache.count_walk_reads(&child);
     let (p, result, hits) = walk(
         &f,

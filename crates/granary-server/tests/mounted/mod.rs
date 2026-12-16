@@ -10,14 +10,14 @@
 )]
 
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::{pipe::fill_nonblocking_pipe, signal::send_signal};
+use super::{signal, stderr_pipe};
 
 const START_BOUND: Duration = Duration::from_secs(20);
 const EXIT_BOUND: Duration = Duration::from_secs(3);
@@ -139,7 +139,10 @@ fn sigterm_unmounts_with_local_stderr_backpressured_and_file_logging() {
                     .open(&fifo)
                     .unwrap();
                 let filled = if blocked {
-                    fill_nonblocking_pipe(&mut holder)
+                    let filled = stderr_pipe::fill(&mut holder);
+                    assert!(filled >= 4096, "nonempty kernel pipe capacity premise");
+                    stderr_pipe::assert_full(&mut holder);
+                    filled
                 } else {
                     0
                 };
@@ -243,18 +246,12 @@ fn sigterm_unmounts_with_local_stderr_backpressured_and_file_logging() {
                         );
                         pause();
                     }
-                    assert!(
-                        holder
-                            .write(&[0])
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
-                        "stderr must remain full at SIGTERM"
-                    );
+                    stderr_pipe::assert_full(&mut holder);
                 }
                 let signalled = Instant::now();
-                assert!(
-                    send_signal(pid, "TERM").unwrap().success(),
-                    "SIGTERM delivered only to owned child"
-                );
+                signal::send(child, "TERM").unwrap_or_else(|error| {
+                    panic!("SIGTERM delivered only to owned child: {error}")
+                });
                 let status = loop {
                     if let Some(status) = fixture.child.as_mut().unwrap().try_wait().unwrap() {
                         break status;

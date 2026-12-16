@@ -25,10 +25,14 @@ file:
 | filter | `--log-filter` | `GRANARY_LOG_FILTER` | `filter` | tracing filter directives | `RUST_LOG`, else `info` |
 
 The configuration file itself is named by `--log-config` or
-`GRANARY_LOG_CONFIG`. The flags are the leading arguments of any command
-(`gran --log-format json mount ...`); they are not available to `mount.gran`,
-whose operands are the kernel's, so a mount started from `fstab` is configured
-by the environment or the file.
+`GRANARY_LOG_CONFIG`. Logging flags go before the command
+(`gran --log-format json mount ...`). When the first command word is
+`addon`, `overlay` or `profile`, explicit `--log-*` options are refused,
+including for `--help`. For example, `gran --log-format=json profile --help`
+exits 2. When the first command word is `help`, `gran` validates the logging
+options before printing help. For example, `gran --log-format=json help profile`
+prints help and exits 0. A mount started through `mount.gran` uses the
+environment or the file.
 
 `gran overlay discard` and `gran overlay reconcile` use a fixed, redacted JSON
 event stream on stderr. They dispatch before logging configuration, and their
@@ -39,28 +43,42 @@ then the default. Foreign/dependency filter targets are inert under callsite adm
 For the filter, `RUST_LOG` sits below the configuration
 file.
 
-**A value that is not understood is refused, not rounded.** `gran` exits with
-status 2 before it does anything else and names the source and the key:
+When `gran` prepares logging, an invalid value causes exit 2 with a
+diagnostic naming the source and key.
 
     gran: --log-format: expected one of text, json; got "xml"
     gran: GRANARY_LOG_FILE: needs a nonempty file path
     gran: /etc/gran/log.conf: format: expected one of text, json; got "xml"
 
-Every source is checked even when a higher one overrides it. An unreadable
-`RUST_LOG` is the older exception: it runs the default filter and reports a
-`log.filter_rejected` event.
+Logging setup validates the four settings from flags, environment variables,
+and the selected configuration file, including overridden values. When
+`--log-config` is supplied, logging setup uses that path without consulting
+`GRANARY_LOG_CONFIG`. It parses `RUST_LOG` only when no filter is supplied by
+a flag, `GRANARY_LOG_FILTER`, or the configuration file. In that case, an
+unreadable `RUST_LOG` selects the default filter and reports a
+`log.filter_rejected` event. An ordinary `support-bundle` invocation skips
+logging setup and value validation. For example,
+`gran --log-format=xml support-bundle` exits 2 with `--output is required`.
+`support-bundle --help` validates explicit logging values before printing help.
 
 The configuration file is `key = value` lines; blank lines and lines starting
 with `#` are ignored; the keys are `format`, `file`, `filter` and `paths`; an unknown or
 repeated key is refused. It must be a regular file owned by the user running
 `gran`, not writable by group or other, no larger than 16 KiB, and not reached
-through a final symbolic link. A process that entered through set-ID handling
-reads no logging flag, environment variable (`RUST_LOG` included) or file,
-and runs at the default filter; its leading `--log-*` arguments are removed
-unread, so the command it names prints its own set-ID refusal. A help,
-version or completion request is the exception: a malformed leading logging
-option before it is refused with the logging diagnostic (exit 2). The file is
-opened without waiting, so a named pipe at its path is refused at once.
+through a final symbolic link. `gran` opens the file without waiting and
+refuses a named pipe at once.
+
+In ordinary set-ID dispatch, `gran` strips
+leading `--log-*` arguments and uses the default filter without reading the
+logging environment or opening any logging file. The command can then report
+its own set-ID refusal. Help, version, completion and `explore` validate
+explicit logging values in both cases. In a set-ID run, those commands check
+that the path is nonempty and skip opening it.
+The `addon`, `overlay` and `profile` refusal of explicit logging flags
+also applies under set-ID. A malformed leading
+option that prevents early dispatch still produces the logging diagnostic
+(exit 2) for those verbs, for help, version, completion and `explore`, and
+for `support-bundle`.
 
 ### Destinations
 
@@ -136,21 +154,23 @@ own schema). A refused namespace recovery writes its complete B5 stage inventory
 as plain text directly to standard output. That inventory is never telemetry or
 bundle input. These reports appear before the queue exists or outside it.
 
-Logging starts before a command's arguments are checked, as it always has.
-So with a filter that admits debug events (`--log-filter debug`), log lines
-such as `log.config` can accompany a usage error's line. A `gran mount` whose
+Ordinary dispatch prepares logging before checking command operands. With a
+filter that admits debug events (`--log-filter debug`), log lines such as
+`log.config` can accompany a usage error's line. A `gran mount` whose
 `--writable` or `--metrics-*` arguments are refused also records its
 `op.failed` event (`kind=session`, `class=refused`) at the default filter,
 so its usage error is accompanied by that ERROR line on text stderr, in
 either order (the event is queued, the usage line is written directly): the
 refusal of a writable or metrics session is a loud failure, recorded as one,
-as before. A log file that cannot be opened is reported, exit 1, before any
-usage error in the arguments after it. A `RUST_LOG` value inherited from the
+as before. If logging setup tries to open a log file and fails, `gran` exits 1
+before checking the command's operands. A `RUST_LOG` value inherited from the
 environment that the filter refuses is reported as a `log.filter_rejected`
 line at the default filter, so it too can accompany a usage error's line
 (the queued warning may print just after it).
-Help, version and completion requests are answered before logging starts and
-write no log lines.
+Help, version and completion requests write no log lines. They run before
+logging setup, as do `addon`, `overlay`, `profile`, `support-bundle` and
+`explore`. For example, a `support-bundle` usage error can exit 2 even if
+the inherited `GRANARY_LOG_FILE` points to an unusable path.
 
 Counters and other metrics do not read the log filter: turning verbosity up or
 down changes which lines are written and never what is counted.
@@ -425,7 +445,7 @@ event also carries `event`.
 | `recover.selection_changed` | WARN | `token` | takeover refusal (`intent-changed`, `intent-superseded`, `intent-absent`), or `none` when ownership was already lost; only a renewed acknowledgement continues |
 | `recover.landed_unowned` | WARN |  | the store's ownership was lost after its commit landed and before the landing was refreshed; the evidence is kept |
 | `recover.journal_finished` | INFO | `base_seq` | Journal completion and durable writer release. |
-| `recover.journal_blocked` | WARN | `reason` | Incomplete admitted journal work: replay, publication, obligations, namespace, limit or release. |
+| `recover.journal_blocked` | WARN | `reason` | Incomplete admitted journal work. The `reason` is a [journal recovery label](#closed-label-domains). |
 | `recover.fence_settled` | INFO | `how` | a settlement/install action; `how` is `landed`, `released` or `stripped` (a proved conflicting boundary was archived and stripped with dirty work preserved); overall journal completion requires `recover.journal_finished` |
 | `recover.unresolved` | WARN | `seq` | publication classification remains unresolved; the boundary and its evidence remain, and an archived deferred tuple's sequence is not claimed published |
 | `recover.resent` | WARN | `seq` | one explicitly acknowledged exact resend completed its transport call; its saved answer determines the ending and the fence remains until settled |

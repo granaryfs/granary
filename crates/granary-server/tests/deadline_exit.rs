@@ -15,14 +15,9 @@
 //! no statement before the exit — is not observable from out here and is
 //! not claimed to be: it is a reading gate on the source.
 //!
-//! **A SINGLE `#[test]`, and the file is arranged around that.** The test
-//! re-executes its own binary as the server child, and the three
-//! libtest arguments it passes are all load-bearing: `--nocapture`
-//! because the harness otherwise swallows the child's readiness line into
-//! a capture buffer the parent can never read, and `--exact` with the
-//! test's name because a multi-test binary would otherwise run every test
-//! in the child. The name is spelled once, in [`TEST_NAME`], and the
-//! `#[test]` fn below must keep it.
+//! The deadline test re-executes its binary as the server child. It passes
+//! `--exact` with [`TEST_NAME`] to select just the deadline test and
+//! `--nocapture` to let the parent read the child's readiness line.
 //!
 //! **The two properties are carried by two different residents, and that
 //! split is a MEASUREMENT rather than a preference.** One
@@ -60,19 +55,26 @@
 #![cfg(unix)]
 
 mod process;
-#[path = "process/ready.rs"]
-mod ready;
+#[path = "support/scratch.rs"]
+mod scratch;
+#[path = "process/stderr.rs"]
+mod stderr;
+#[path = "support/tls/ca.rs"]
+mod tls_ca;
+#[path = "support/tls/client.rs"]
+mod tls_client;
+#[path = "support/tls/leaf.rs"]
+mod tls_leaf;
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use granary_net::accept::AcceptConfig;
-use granary_net::alpn::ALPN_HTTP11;
 use granary_net::tls::{ClientAuth, server_tls_config};
 use granary_server::{EXIT_DEADLINE_EXPIRED, serve_and_exit};
 use http_body_util::Full;
@@ -80,13 +82,14 @@ use hyper::body::{Bytes, Incoming};
 use hyper::service::Service;
 use hyper::{Request, Response};
 use process::ChildGuard;
-use ready::{captured, read_readiness, wait_for_exit};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::pem::PemObject as _;
+use rustls::ClientConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use scratch::scratch;
+use stderr::{captured, read_stderr};
+use tls_client::{connect_tls, http11_connector, load_roots};
+use tls_leaf::HOST;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsConnector;
 
 /// The `#[test]` fn's name, passed to the child so `--exact` has
 /// something to be exact about.
@@ -101,9 +104,6 @@ const CHILD_TRUST: &str = "GRANARY_DEADLINE_EXIT_TRUST";
 /// The child's readiness line, which the shipped binary's JSON line
 /// deliberately does not resemble — this one is the test's own.
 const READY: &str = "granary-deadline-exit listening on ";
-
-/// The name the certificate carries and the client asks for.
-const HOST: &str = "localhost";
 
 /// The drain deadline under test. Short, because the property is that the
 /// process dies AFTER it and not that it is long.
@@ -262,7 +262,7 @@ impl Service<Request<Incoming>> for HoldingService {
 fn parent() {
     let exe = std::env::current_exe().unwrap_or_else(|error| panic!("current exe: {error}"));
     let dir = scratch("deadline-exit");
-    let trust = dir.join("trust.pem");
+    let trust = dir.path().join("trust.pem");
 
     let mut child = ChildGuard(
         Command::new(exe)
@@ -287,10 +287,19 @@ fn parent() {
     };
 
     let log = Arc::new(Mutex::new(String::new()));
-    let line = read_readiness(stderr, &log, WALL_BOUND, |line| line.strip_prefix(READY));
-    let addr = line
-        .parse()
-        .unwrap_or_else(|error| panic!("readiness address {line:?}: {error}"));
+    let (addr, finished) = read_stderr(
+        stderr,
+        &log,
+        |line| line.strip_prefix(READY),
+        WALL_BOUND,
+        None,
+    );
+    let addr = addr.unwrap_or_else(|error| {
+        panic!(
+            "reading readiness: {error}\n--- child stderr ---\n{}",
+            captured(&log)
+        )
+    });
 
     // The runtime and the connection outlive the shutdown deliberately:
     // the wedged connection must still be resident when the deadline
@@ -328,15 +337,7 @@ fn parent() {
     });
 
     drop(stdin);
-    let status = wait_for_exit(
-        child,
-        WALL_BOUND,
-        &log,
-        Some(format_args!(
-            "the child was still alive {WALL_BOUND:?} after shutdown — a `serve_and_exit` that \
-             returns from `main` or drops the runtime hangs exactly here"
-        )),
-    );
+    let status = wait_within(&mut child, WALL_BOUND, &log);
 
     assert_eq!(
         status.code(),
@@ -345,6 +346,7 @@ fn parent() {
         captured(&log)
     );
 
+    finished.require_eof(WALL_BOUND, &log, "--- child stderr ---\n");
     drop(held);
     drop(runtime);
 }
@@ -352,31 +354,36 @@ fn parent() {
 /// A TLS-1.3 client trusting exactly the anchor the child wrote, offering
 /// exactly `http/1.1`.
 async fn tls_connect(addr: SocketAddr, trust: &Path) -> tokio_rustls::client::TlsStream<TcpStream> {
-    let mut roots = RootCertStore::empty();
-    let anchors = CertificateDer::pem_file_iter(trust)
-        .unwrap_or_else(|error| panic!("opening {}: {error}", trust.display()));
-    for anchor in anchors {
-        let anchor = anchor.unwrap_or_else(|error| panic!("reading {}: {error}", trust.display()));
-        roots
-            .add(anchor)
-            .unwrap_or_else(|error| panic!("trust anchor: {error}"));
-    }
-
-    let mut config = ClientConfig::builder_with_provider(Arc::new(granary_net::crypto_provider()))
+    let roots = load_roots(trust, "trust anchor");
+    let config = ClientConfig::builder_with_provider(Arc::new(granary_net::crypto_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap_or_else(|error| panic!("client versions: {error}"))
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
 
+    let connector = http11_connector(config);
     let tcp = TcpStream::connect(addr)
         .await
         .unwrap_or_else(|error| panic!("tcp: {error}"));
-    let name = ServerName::try_from(HOST).unwrap_or_else(|error| panic!("server name: {error}"));
-    TlsConnector::from(Arc::new(config))
-        .connect(name, tcp)
+    connect_tls(&connector, tcp)
         .await
         .unwrap_or_else(|error| panic!("tls: {error}"))
+}
+
+/// Wait for exit. The caller's guard kills and reaps a timed-out wedge on unwind.
+fn wait_within(child: &mut ChildGuard, bound: Duration, log: &Arc<Mutex<String>>) -> ExitStatus {
+    match child.wait_within(bound) {
+        Ok(Some(status)) => status,
+        Err(error) => panic!("waiting for the child: {error}"),
+        Ok(None) => {
+            panic!(
+                "the child was still alive {bound:?} after shutdown — a `serve_and_exit` that \
+                 returns from `main` or drops the runtime hangs exactly here\n\
+                 --- child stderr ---\n{}",
+                captured(log)
+            );
+        }
+    }
 }
 
 // ------------------------------------------------------------- fixtures
@@ -389,49 +396,11 @@ struct Certs {
 }
 
 fn mint() -> Certs {
-    let ca_key = rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("ca keypair: {error}"));
-    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new())
-        .unwrap_or_else(|error| panic!("ca: {error}"));
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    ca_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, "granary deadline-exit ca");
-    ca_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    ca_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-    let ca = ca_params
-        .self_signed(&ca_key)
-        .unwrap_or_else(|error| panic!("ca self-sign: {error}"));
-
-    let leaf_key =
-        rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("leaf keypair: {error}"));
-    let mut leaf_params =
-        rcgen::CertificateParams::new(vec![HOST.to_owned(), "127.0.0.1".to_owned()])
-            .unwrap_or_else(|error| panic!("leaf: {error}"));
-    leaf_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, HOST);
-    leaf_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    leaf_params.not_after = rcgen::date_time_ymd(2099, 1, 1);
-    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
-    let leaf = leaf_params
-        .signed_by(&leaf_key, &issuer)
-        .unwrap_or_else(|error| panic!("leaf sign: {error}"));
-
+    let tls_ca::CaSignedLeaf { ca, leaf, leaf_key } =
+        tls_ca::mint_ca_signed_leaf("granary deadline-exit ca");
     Certs {
         ca_pem: ca.pem(),
         leaf: leaf.der().clone(),
         key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
     }
-}
-
-/// A fresh directory under cargo's per-crate test temporary, which is what
-/// keeps a machine-local path out of this source file.
-fn scratch(name: &str) -> PathBuf {
-    let base = std::env::var_os("CARGO_TARGET_TMPDIR")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join(name);
-    let _previous = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base)
-        .unwrap_or_else(|error| panic!("scratch {}: {error}", base.display()));
-    base
 }

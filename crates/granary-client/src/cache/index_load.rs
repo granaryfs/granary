@@ -18,16 +18,10 @@
 //! that is `granary_core::cacheindex` — nor the quota and eviction the
 //! index feeds, which are the cache's own state machine.
 //!
-//! It uses THREE siblings, in the order `paths` records:
-//! `space` (`free_space_precheck`), `paths` (`io_err`, `is_lower_hex`,
-//! `decode_hex_digest`) and `write` (`atomic_write`). Nothing here reaches
-//! `marker` or `anchor`. It also names [`super::FreeSpace`], which is the
-//! CRATE's public vocabulary — `pub` in `space`, re-exported by `cache` and
-//! again by `lib.rs` — and so is a parent reach, not a sibling-private one.
-//!
-//! Out-of-line, and a child one flat
-//! level under `cache/`, beside `paths`,
-//! `write`, `marker` and `anchor`.
+//! It uses the `paths` helpers for names, structural symlink checks and
+//! I/O errors, the `space` precheck to admit writes, and `write::atomic_write`
+//! to install rebuilt files. The caller supplies the [`super::FreeSpace`]
+//! reading seam.
 
 use std::fs;
 use std::io::{self, Read};
@@ -66,16 +60,6 @@ pub(super) fn encode_snapshot_err(context: &str, e: &cacheindex::CacheIndexError
     }
 }
 
-/// On corrupt-index fallback, the cold rebuild walk adopts every self-identifying
-/// leaf under `objects/` whose name parses as 64-hex AND matches its
-/// containing 2-hex fanout directory, bounded by [`META_MAX_BYTES`] —
-/// anything else is foreign, warned and skipped, never
-/// adopted. Rewrites the snapshot (cold, id-ascending order — real LRU
-/// order is not recoverable from the filesystem on either target
-/// platform) and empties the journal, in that order (the same
-/// compaction order `compact` uses). Bumps `walk_reads` once per
-/// directory actually read, so a caller that must NOT have walked can
-/// assert the counter stayed zero.
 /// Admit (or refuse) one `objects/<dir_hex>/<name>` entry into the walk's
 /// result: `None` on anything foreign (each case warned at
 /// its own call site inside), `Some` only for a properly-fanned-out,
@@ -182,6 +166,13 @@ fn admit_walk_entry(dir_hex: &str, file_entry: &fs::DirEntry) -> Option<(GrainId
     Some((GrainId::from_parts(HashAlgorithm::Blake3, digest), size))
 }
 
+/// Rebuild a cold index from regular leaves under `objects/`, up to
+/// [`walk_adoption_cap`]. An eligible leaf has a lowercase hex digest matching
+/// its fanout directory and a length within [`META_MAX_BYTES`].
+///
+/// When the combined free-space precheck admits both writes, install the
+/// ID-sorted snapshot and then reset the journal. The walk cannot recover the
+/// original LRU order. `walk_reads` counts attempted directory reads.
 fn cold_rebuild_walk(
     root: &Path,
     walk_reads: &AtomicU64,
@@ -223,7 +214,7 @@ fn cold_rebuild_walk(
               the fanout between this classification and the inner read_dir's open remains \
               outside this protection; this classification does not close that race"
 )]
-pub(super) fn cold_rebuild_walk_capped(
+fn cold_rebuild_walk_capped(
     root: &Path,
     walk_reads: &AtomicU64,
     txn_counter: &AtomicU64,
@@ -254,14 +245,8 @@ pub(super) fn cold_rebuild_walk_capped(
             continue;
         };
         let dir_path = dir_entry.path();
-        // `DirEntry::file_type()`, never `Path::is_dir()`: the latter
-        // FOLLOWS a symlink whose target is a directory, so a
-        // pre-planted `objects/<2hex> -> <outside dir>` was walked
-        // straight through and everything inside it adopted.
-        // `verify.rs::scan_objects` classifies the identical shape via
-        // `file_type()` for exactly this reason. A symlink-to-directory
-        // here reports `is_symlink()`, not `is_dir()`, and is skipped
-        // like any other non-directory entry.
+        // Reject fanout symlinks observed by `file_type`. The later
+        // path-based open can race with replacement of the fanout.
         let Ok(dir_file_type) = dir_entry.file_type() else {
             crate::observe::OperatorDiagnostic::cold_rebuild_walk_skipping_a_fanout_entry_whose_type(crate::FailureClass::Io).emit_paths(&[crate::observe::PathSlot::Path("path", crate::LogPath::file(&dir_path))]);
             continue;
@@ -302,28 +287,15 @@ pub(super) fn cold_rebuild_walk_capped(
         .emit();
     }
 
-    entries.sort_unstable_by_key(|(id, _)| *id);
-
-    let snapshot_bytes = cacheindex::encode_snapshot(&entries)
-        .map_err(|e| encode_snapshot_err("encode snapshot during cold rebuild walk", &e))?;
+    let snapshot_bytes = encode_rebuilt_snapshot(&mut entries)?;
     let snapshot_path = root.join("index").join("snapshot");
     let journal_path = root.join("index").join("journal");
     let empty_journal = empty_journal_bytes();
-    // ONE precheck against the COMBINED footprint, gating both writes
-    // together — never two independent, size-dependent prechecks.
-    // Checked separately, free space could sit above the (tiny) journal
-    // envelope's requirement and below the (much larger) snapshot's:
-    // the snapshot rewrite would be skipped while the journal was still
-    // reset EMPTY. In `load_index`'s (snapshot present-and-decodable,
-    // journal untrustworthy) arm that leaves a VALID-but-stale snapshot
-    // beside an empty journal, which the next open decodes as
-    // authoritative — so no rebuild is triggered and every object
-    // inserted since that snapshot is silently missing from the index.
-    // Checked together, either both land or neither is touched and the
-    // on-disk pair stays exactly the self-consistent state it already
-    // was, deferred to the next open (which simply walks again).
-    // `WriterState::compact` is the same shape by a different route: it
-    // returns early on the first refusal.
+    // A refusal of the combined size skips both writes, preserving the
+    // journal when there is only room for its empty envelope. An empty
+    // journal beside a stale, decodable snapshot could otherwise make
+    // `load_index` accept the stale index on the next open. Each file
+    // is installed by its own fallible `atomic_write`.
     let combined_len = (snapshot_bytes.len() as u64).saturating_add(empty_journal.len() as u64);
     if free_space_precheck(free_space, combined_len) {
         atomic_write(root, &snapshot_path, &snapshot_bytes, txn_counter, 0o644)?;
@@ -333,6 +305,12 @@ pub(super) fn cold_rebuild_walk_capped(
     }
 
     Ok(cacheindex::fold(entries, &[]))
+}
+
+fn encode_rebuilt_snapshot(entries: &mut [(GrainId, u32)]) -> Result<Vec<u8>, CacheError> {
+    entries.sort_unstable_by_key(|(id, _)| *id);
+    cacheindex::encode_snapshot(entries)
+        .map_err(|e| encode_snapshot_err("encode snapshot during cold rebuild walk", &e))
 }
 
 /// How to (re)open the on-disk journal file after [`load_index`] has
@@ -353,7 +331,7 @@ pub(super) enum JournalOpenPlan {
 /// both files (the bomb-gate rule is identical for either): a bare
 /// `fs::read` reserved for reads already known to fit
 /// [`INDEX_FILE_MAX_BYTES`].
-pub(super) enum IndexFileRead {
+enum IndexFileRead {
     Absent,
     /// Present but either unreadable, or over [`INDEX_FILE_MAX_BYTES`]
     /// — both fold into "cannot be trusted", the SAME class a failed
@@ -377,7 +355,7 @@ pub(super) enum IndexFileRead {
 /// DESCRIPTOR's own metadata (fstat, matching `classify_object_file`'s
 /// identical discipline) — still refusing an over-cap file before any
 /// content read.
-pub(super) fn read_index_file_bounded(path: &Path, what: &'static str) -> IndexFileRead {
+fn read_index_file_bounded(path: &Path, what: &'static str) -> IndexFileRead {
     read_opened_index_file(fsguard::open_regular_read(path), path, what)
 }
 
@@ -615,13 +593,7 @@ pub(super) fn load_index(
 /// verified snapshot is authoritative on its own during the read-only
 /// audit.
 ///
-/// `pub(super)`: the parent's verify-open path is the only production
-/// caller, and the only test rows are the parent's own. `mod index_load`
-/// is private inside `cache`, so neither spelling lets a path outside
-/// `cache` name this item DIRECTLY; what `pub(crate)` would buy is the
-/// option of a `pub(crate) use` re-export from the parent, which compiles
-/// against a `pub(crate)` item and is refused against a `pub(super)` one
-/// (`E0364`). Nothing outside `cache` calls this function.
+/// The parent's verify-open path is the only production caller.
 ///
 /// Both files are read relative to `root`, the verify run's anchored root
 /// descriptor, through one held `index/` descriptor without following a

@@ -15,6 +15,10 @@ use std::process::Command;
 fn offline_support_usage_errors_exit_two_with_closed_reasons() {
     let cases = [
         (
+            vec!["--log-format=xml", "support-bundle"],
+            "--output is required",
+        ),
+        (
             vec!["support-bundle", "/mnt", "--output", "/unused", "--offline"],
             "live target cannot be combined with --offline",
         ),
@@ -82,7 +86,7 @@ fn offline_support_usage_errors_exit_two_with_closed_reasons() {
         );
         count += 1;
     }
-    assert_eq!(count, 4);
+    assert_eq!(count, 5);
 }
 
 #[test]
