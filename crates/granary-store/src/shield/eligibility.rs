@@ -14,7 +14,7 @@ use granary_core::binmap::{
 };
 use granary_core::binstore::BinStore;
 use granary_core::encoding::DecodeError;
-use granary_core::hash::{DIGEST_LEN, GRAIN_ID_BINARY_LEN, GrainId};
+use granary_core::hash::{DIGEST_LEN, GRAIN_ID_BINARY_LEN, GrainId, HashAlgorithm};
 use granary_core::manifest::{
     GrainRef, MANIFEST_NODE_MAX_BYTES, Step, TreeCursor, TreeSource, ValidateError,
 };
@@ -24,6 +24,24 @@ use super::{Key, ShieldBuilder, ShieldedStore, Verification};
 use crate::codec::{CodecError, GrainCodec};
 use crate::crypto::{HeadError, TrustedKeys, check_head};
 
+/// An artifact read during shield release verification.
+#[derive(Debug)]
+pub enum VerificationArtifact {
+    /// A binmap index, bin table, or shard.
+    BinmapMetadata(GrainId),
+    /// A bin containing a manifest node.
+    ManifestBin(GrainId),
+}
+
+impl fmt::Display for VerificationArtifact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BinmapMetadata(id) => write!(f, "binmap metadata {id}"),
+            Self::ManifestBin(id) => write!(f, "manifest bin {id}"),
+        }
+    }
+}
+
 /// A release could not be authenticated or traversed within the supplied limit.
 #[derive(Debug)]
 pub enum VerificationError {
@@ -31,8 +49,18 @@ pub enum VerificationError {
     MissingRoot,
     /// The root failed its identity or signature check.
     Root(HeadError),
-    /// A root, metadata or bin read failed.
+    /// The authenticated root bytes did not match the caller's pin.
+    RootHashMismatch {
+        expected: GrainId,
+        verified: GrainId,
+    },
+    /// A root read failed, or an unpinned verification could not read metadata or a manifest bin.
     Store(RootStoreError),
+    /// A metadata or manifest bin read failed during pinned verification.
+    ArtifactRead {
+        artifact: VerificationArtifact,
+        source: RootStoreError,
+    },
     /// A binmap object or its references are invalid.
     Metadata(DecodeError),
     /// A binmap object does not hash to the requested id.
@@ -50,7 +78,11 @@ impl fmt::Display for VerificationError {
         match self {
             Self::MissingRoot => f.write_str("missing release root"),
             Self::Root(e) => write!(f, "release root: {e}"),
+            Self::RootHashMismatch { expected, verified } => {
+                write!(f, "expected {expected}, verified {verified}")
+            }
             Self::Store(e) => write!(f, "store: {e}"),
+            Self::ArtifactRead { artifact, source } => write!(f, "{artifact}: store: {source}"),
             Self::Metadata(e) => write!(f, "binmap: {e}"),
             Self::MetadataHashMismatch { id } => write!(f, "metadata hash mismatch for {id}"),
             Self::Walk(e) => write!(f, "manifest: {e}"),
@@ -93,8 +125,8 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
     /// # Errors
     /// Returns [`VerificationError`] on a missing or invalid signed root,
     /// unreadable or inconsistent metadata, an incomplete or inconsistent
-    /// manifest walk, an unavailable codec, or exhausted work. Store failures
-    /// on any root, metadata or manifest-node read also return this error.
+    /// manifest walk, an unavailable codec, or exhausted work. Root, metadata,
+    /// and manifest-bin read failures return [`VerificationError::Store`].
     ///
     /// # Cancellation safety
     /// Dropping the future discards the partial walk and the builder.
@@ -106,6 +138,56 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
         max_work: u64,
         refill_attempts: u8,
     ) -> Result<ShieldedStore<B>, VerificationError> {
+        self.verify_release(volume, seq, keys, None, max_work, refill_attempts)
+            .await
+            .map_err(|error| match error {
+                VerificationError::ArtifactRead { source, .. } => VerificationError::Store(source),
+                other => other,
+            })
+    }
+
+    /// Like [`Self::build_verified`], with a required hash of the signed root
+    /// as received. The pin is checked after authentication and before reading
+    /// release metadata.
+    ///
+    /// # Errors
+    /// Returns [`VerificationError::RootHashMismatch`] for an authenticated
+    /// root that differs from the pin, [`VerificationError::ArtifactRead`] for
+    /// failed metadata or manifest-bin reads, or another verification error.
+    ///
+    /// # Cancellation safety
+    /// Dropping the future discards the partial walk and the builder.
+    pub async fn build_verified_pinned(
+        self,
+        volume: &str,
+        seq: u64,
+        keys: &TrustedKeys,
+        expected_root: GrainId,
+        max_work: u64,
+        refill_attempts: u8,
+    ) -> Result<ShieldedStore<B>, VerificationError> {
+        self.verify_release(
+            volume,
+            seq,
+            keys,
+            Some(expected_root),
+            max_work,
+            refill_attempts,
+        )
+        .await
+    }
+
+    /// # Cancellation safety
+    /// Dropping the future discards the partial walk and the builder.
+    async fn verify_release(
+        self,
+        volume: &str,
+        seq: u64,
+        keys: &TrustedKeys,
+        expected_root: Option<GrainId>,
+        max_work: u64,
+        refill_attempts: u8,
+    ) -> Result<ShieldedStore<B>, VerificationError> {
         let bytes = self
             .inner
             .get_root(volume, seq)
@@ -113,6 +195,12 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
             .map_err(VerificationError::Store)?
             .ok_or(VerificationError::MissingRoot)?;
         let doc = check_head(&bytes, volume, seq, keys).map_err(VerificationError::Root)?;
+        let verified = GrainId::of(&bytes);
+        if let Some(expected) = expected_root
+            && expected != verified
+        {
+            return Err(VerificationError::RootHashMismatch { expected, verified });
+        }
         let mut source = Source {
             store: &self.inner,
             extents: BTreeMap::new(),
@@ -132,7 +220,7 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
         let frames = source.into_frames();
         Ok(self.finish(Some(Verification {
             frames,
-            release: (volume.to_owned(), seq, GrainId::of(&bytes)),
+            release: (volume.to_owned(), seq, verified),
             refill_attempts,
             #[cfg(test)]
             raw: false,
@@ -196,11 +284,12 @@ impl<B: BinStore> Source<'_, B> {
         row: usize,
     ) -> Result<Vec<u8>, VerificationError> {
         self.spend(1)?;
-        let bytes = self
-            .store
-            .get_meta(volume, &id)
-            .await
-            .map_err(VerificationError::Store)?;
+        let bytes = self.store.get_meta(volume, &id).await.map_err(|source| {
+            VerificationError::ArtifactRead {
+                artifact: VerificationArtifact::BinmapMetadata(id),
+                source,
+            }
+        })?;
         self.spend(row_steps(&bytes, header, row))?;
         if GrainId::of(&bytes) != id {
             return Err(VerificationError::MetadataHashMismatch { id });
@@ -309,7 +398,15 @@ impl<B: BinStore> TreeSource for Source<'_, B> {
             .store
             .get_bin_range(&key.digest, key.offset, key.len)
             .await
-            .map_err(|e| self.interrupt(VerificationError::Store(e)))?;
+            .map_err(|source| {
+                self.interrupt(VerificationError::ArtifactRead {
+                    artifact: VerificationArtifact::ManifestBin(GrainId::from_parts(
+                        HashAlgorithm::Blake3,
+                        key.digest,
+                    )),
+                    source,
+                })
+            })?;
         let corrupt = ValidateError::CorruptObject { id };
         if u32::try_from(frame.len()) != Ok(key.len) {
             return Err(corrupt);

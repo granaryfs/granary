@@ -248,7 +248,7 @@ use hyper::header::{
 use hyper::service::Service;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tracing::Instrument as _;
 
 use crate::admission::{
@@ -3560,6 +3560,10 @@ pub(crate) async fn publication_reply(
 /// keeps the contract. The CALLER decides the tear-down signal, and
 /// neither caller reaches this with content unread — so a shed here is
 /// `Drain::Drained` and the connection stays usable.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "dispatch expiry uses the same monotonic clock as the runtime timer"
+)]
 async fn dispatch_within<R: RootStore + BinStore>(
     store: &R,
     range_reader: Option<RangeReader<R>>,
@@ -3579,11 +3583,29 @@ async fn dispatch_within<R: RootStore + BinStore>(
     let Some(deadline) = deadline else {
         return raced.await.unwrap_or_else(Outcome::unavailable);
     };
-    match timeout(deadline, raced).await {
-        Ok(Some(outcome)) => outcome,
-        // The deadline expired, or the process is going away. Both are
-        // load and both are §5.10's answer.
-        Ok(None) | Err(_) => Outcome::unavailable(),
+    let cutoff = Instant::now().checked_add(deadline);
+    let result = if let Some(cutoff) = cutoff {
+        let mut raced = std::pin::pin!(raced);
+        timeout_at(
+            cutoff,
+            std::future::poll_fn(|context| {
+                // The timer polls its inner future first. Check the cutoff
+                // before the dispatch can resume synchronous frame verification.
+                if Instant::now() >= cutoff {
+                    return Poll::Ready(None);
+                }
+                raced.as_mut().poll(context)
+            }),
+        )
+        .await
+    } else {
+        timeout(deadline, raced).await
+    };
+    match result {
+        // Tokio can return a ready result before checking the timer. A
+        // single poll can cross the deadline while verifying a frame.
+        Ok(Some(outcome)) if cutoff.is_none_or(|cutoff| Instant::now() < cutoff) => outcome,
+        _ => Outcome::unavailable(),
     }
 }
 

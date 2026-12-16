@@ -34,27 +34,53 @@
 
 mod mounted;
 
+#[path = "process/output.rs"]
+mod output;
+#[path = "process/pipe.rs"]
+mod pipe;
 mod process;
+#[path = "process/readiness_event.rs"]
+mod readiness_event;
+#[path = "process/ready.rs"]
+mod ready;
+#[path = "fixtures/server_command.rs"]
+mod server_command;
+#[path = "process/shipped_ready.rs"]
+mod shipped_ready;
+#[path = "process/signal.rs"]
+mod signal;
+#[path = "fixtures/wire_snapshot.rs"]
+#[expect(
+    dead_code,
+    reason = "this target plants a refused snapshot and never reads one"
+)]
+mod wire_snapshot;
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, PipeReader, PipeWriter, Read as _};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use granary_net::alpn::ALPN_HTTP11;
 use granary_server::{EXIT_DRAINED, EXIT_STARTUP_FAILED};
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use output::CommandExt as _;
+use process::ChildGuard;
+use readiness_event::{READY_KEY, listening_address};
+use ready::{captured, wait_for_exit};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject as _;
+use server_command::memory_server_command;
+use shipped_ready::{ReadyServer, require_running_before_signal, spawn_ready_server};
+use signal::send_signal;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-
-/// The JSON key `main`'s readiness line carries the bound address under.
-const READY_KEY: &str = "\"addr\":\"";
+use wire_snapshot::request_server_snapshot;
 
 /// The name the certificate carries. Nothing connects in these two arms —
 /// the drain under test is the one with no connections open — but the
@@ -64,12 +90,6 @@ const HOST: &str = "localhost";
 /// The wall bound on start-to-death.
 const WALL_BOUND: Duration = Duration::from_secs(10);
 
-/// How long the binary must demonstrably sit PARKED after readiness before
-/// the signal goes out. A trigger that fired spuriously at startup drains
-/// an empty server and exits 0 well inside this window, so the park proof
-/// below goes red instead of the kill landing on a corpse and passing.
-const SETTLE: Duration = Duration::from_millis(400);
-
 #[test]
 fn sigterm_drains_the_shipped_binary() {
     drains_on("TERM");
@@ -78,6 +98,23 @@ fn sigterm_drains_the_shipped_binary() {
 #[test]
 fn sigint_drains_the_shipped_binary() {
     drains_on("INT");
+}
+
+#[test]
+fn memory_fixture_reaches_log_validation() -> std::io::Result<()> {
+    let (chain, key) = mint_into(&scratch("binary-memory-log-validation"));
+    let output = memory_server_command(&chain, &key)
+        .env("RUST_LOG", "probe=debug,other=notalevel")
+        .guarded_output()?;
+    assert_malformed_rust_log(output.status, &String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+#[track_caller]
+fn assert_malformed_rust_log(status: ExitStatus, log: &str) {
+    assert_eq!(status.code(), Some(EXIT_STARTUP_FAILED), "{log}");
+    assert!(log.contains("malformed RUST_LOG"), "{log}");
+    assert!(!log.contains(READY_KEY), "{log}");
 }
 
 #[tokio::test]
@@ -99,13 +136,9 @@ async fn rejects_malformed_rust_log_before_readiness() {
         (Some("probe=debug, é=notalevel"), true),
         (None, false),
     ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_granary-server"));
+        let mut command = memory_server_command(&chain, &key);
         command
-            .env("GRANARY_STORE", "memory:")
-            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
             .env("GRANARY_LISTEN", addr.to_string())
-            .env("GRANARY_TLS_CERT", &chain)
-            .env("GRANARY_TLS_KEY", &key)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(
@@ -134,9 +167,7 @@ async fn rejects_malformed_rust_log_before_readiness() {
             let status = status.unwrap_or_else(|| {
                 panic!("RUST_LOG={value:?} reached readiness\n{log}");
             });
-            assert_eq!(status.code(), Some(EXIT_STARTUP_FAILED), "{log}");
-            assert!(log.contains("malformed RUST_LOG"), "{log}");
-            assert!(!log.contains(READY_KEY), "{log}");
+            assert_malformed_rust_log(status, &log);
         } else {
             assert!(
                 status.is_none(),
@@ -173,217 +204,195 @@ async fn wait_for_tls_or_exit(
     }
 }
 
-/// SIGTERM still drains when stderr is BACKPRESSURED — the pipe held
-/// open and deliberately unread while warn-level traffic fills it.
-///
-/// This is the end-to-end discriminator for the lossy log sink: with a
-/// bare synchronous stderr writer, the workers block inside `write(2)`
-/// once the pipe fills, the drain deadline's timer is starved, and the
-/// process survives its own SIGTERM until the wall bound kills it. With
-/// the lossy sink the workers never block, lines are dropped instead,
-/// and the drain completes on time. The warn traffic is attacker-shaped
-/// on purpose: a failed TLS handshake is a few packets from an
-/// unauthenticated peer, and each one buys log lines.
+/// SIGTERM still drains after runtime logging faces a full stderr pipe.
 #[test]
 fn sigterm_drains_with_stderr_backpressured() {
     let dir = scratch("binary-signals-backpressure");
     let (chain, key) = mint_into(&dir);
 
-    let mut child = Reaped(Some(
-        Command::new(env!("CARGO_BIN_EXE_granary-server"))
-            .env("GRANARY_STORE", "memory:")
-            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
-            .env("GRANARY_LISTEN", "127.0.0.1:0")
-            .env("GRANARY_TLS_CERT", &chain)
-            .env("GRANARY_TLS_KEY", &key)
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
-    ));
-
-    let Some(stderr) = child.get().stderr.take() else {
-        panic!("the binary was spawned without a stderr pipe")
-    };
-
-    // Read ONLY up to the readiness line, in this thread, then STOP
-    // reading while KEEPING the reader alive: dropping it would close
-    // the pipe and turn every later write into an instant EPIPE, which
-    // is not backpressure — an open, unread pipe is.
-    let mut reader = BufReader::new(stderr);
-    let addr = loop {
-        let mut line = String::new();
-        match std::io::BufRead::read_line(&mut reader, &mut line) {
-            Ok(0) => panic!("stderr ended before the readiness line"),
-            Ok(_bytes) => {
-                if let Some((_before, after)) = line.split_once(READY_KEY)
-                    && let Some((addr, _rest)) = after.split_once('"')
-                {
-                    break addr.to_owned();
-                }
-            }
-            Err(error) => panic!("reading readiness: {error}"),
-        }
-    };
-    let addr: std::net::SocketAddr = addr
-        .parse()
-        .unwrap_or_else(|error| panic!("the readiness address {addr:?}: {error}"));
-
-    // Fill the pipe with warn-level lines: each garbage connection fails
-    // its TLS handshake and buys log output the test never reads.
-    for _peer in 0..4000_u32 {
-        if let Ok(mut stream) = std::net::TcpStream::connect(addr) {
-            use std::io::Write as _;
-            let _sent = stream.write_all(b"this is not a client hello");
-        }
-    }
-
-    // A beat, so the writes have flowed into the (now full) pipe.
-    let (_hold, settle) = mpsc::channel::<()>();
-    let _elapsed = settle.recv_timeout(SETTLE);
-
-    let pid = child.get().id();
-    let delivered = Command::new("/bin/kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .unwrap_or_else(|error| panic!("/bin/kill -TERM: {error}"));
-    assert!(delivered.success(), "/bin/kill -TERM {pid} failed");
-
-    let empty = Arc::new(Mutex::new(String::new()));
-    let status = wait_within(child.take(), WALL_BOUND, &empty);
-    assert_eq!(
-        status.code(),
-        Some(EXIT_DRAINED),
-        "SIGTERM must drain even with stderr backpressured, not {status:?}"
-    );
-
-    // Vacuity guard: prove the pipe really was under pressure — the
-    // residue drained after exit must be at least a pipe buffer's
-    // worth, or the warn traffic never filled anything and this test
-    // discriminated nothing.
-    let mut residue = Vec::new();
-    let _rest = std::io::Read::read_to_end(&mut reader, &mut residue);
-    assert!(
-        residue.len() >= 32 * 1024,
-        "only {} bytes of stderr residue — the pipe never filled and the \
-         backpressure this test exists to exercise never happened",
-        residue.len()
-    );
+    assert_backpressured_sigterm_drains(&mut memory_server_command(&chain, &key), &chain);
 }
 
-/// SIGTERM still drains, within the SAME wall
-/// bound, when stderr is backpressured AND the shutdown-time wire-snapshot
-/// write is refused — the ONE combination that reaches
-/// `write_wire_snapshot`'s own direct `io::stderr().lock().write_all`,
-/// which (unlike ordinary request logging) does not go through the lossy
-/// sink's queue at all.
-///
-/// **Why `sigterm_drains_with_stderr_backpressured` above does not cover
-/// this.** That row proves the LOSSY SINK never blocks a worker — it is
-/// silent about the ONE write in this binary that bypasses the sink on
-/// purpose (`write_wire_snapshot`'s own doc explains why: it runs after
-/// every worker is idle, so the sink's backpressure argument does not
-/// apply to IT). With no bound, that write is synchronous and
-/// unbounded: on a wedged pipe it would block the very thread that is
-/// about to call `std::process::exit`, so a drain that earned
-/// `EXIT_DRAINED` would instead hang past this test's own [`WALL_BOUND`]
-/// — the SAME failure shape a reverted lossy sink produces, on a
-/// DIFFERENT write this file's other row cannot see.
-///
-/// **A pre-existing snapshot destination is enough to reach the direct
-/// stderr write:** the destination is planted before
-/// the server ever starts, so `write_server_snapshot` refuses
-/// `AlreadyExists` at shutdown and `write_wire_snapshot` takes the error
-/// arm — the ONLY arm that touches stderr directly.
+/// Exercise the shipped SIGTERM drain with a full stderr pipe and a
+/// snapshot destination that already exists. The snapshot reporter's
+/// subprocess test separately fills stderr to a kernel-confirmed bound.
 #[test]
 fn sigterm_drains_with_stderr_backpressured_and_a_refused_wire_snapshot() {
-    let dir = scratch("binary-signals-backpressure-wire-snapshot");
+    let (mut command, chain) =
+        refused_snapshot_command("binary-signals-backpressure-wire-snapshot");
+    assert_backpressured_sigterm_drains(&mut command, &chain);
+}
+
+/// With stderr drained, observe the refusal that the backpressure row
+/// cannot require the process to report.
+#[test]
+fn sigterm_reports_a_refused_wire_snapshot_with_stderr_drained() -> std::io::Result<()> {
+    let (mut command, _) = refused_snapshot_command("binary-signals-readable-wire-snapshot");
+    let (child, mut reader, writer, _) = spawn_with_stderr(&mut command);
+    drop(writer);
+    let drain = std::thread::spawn(move || {
+        let mut stderr = String::new();
+        reader.read_to_string(&mut stderr)?;
+        Ok::<_, std::io::Error>(stderr)
+    });
+    assert_signal_drained(child, "TERM", &Mutex::default());
+    let stderr = drain
+        .join()
+        .unwrap_or_else(|_| panic!("reading server stderr panicked"))?;
+    assert!(
+        stderr.lines().any(|line| {
+            line == "wire-snapshot not written: the wire-snapshot destination already exists"
+        }),
+        "missing snapshot refusal diagnostic:\n{stderr}"
+    );
+    Ok(())
+}
+
+fn refused_snapshot_command(name: &str) -> (Command, PathBuf) {
+    let dir = scratch(name);
     let (chain, key) = mint_into(&dir);
     let snapshot_dest = dir.join("wire-snapshot.json");
     std::fs::write(&snapshot_dest, b"planted before the server ever starts")
         .unwrap_or_else(|error| panic!("planting {}: {error}", snapshot_dest.display()));
 
-    let mut child = Reaped(Some(
-        Command::new(env!("CARGO_BIN_EXE_granary-server"))
-            .env("GRANARY_STORE", "memory:")
-            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
-            .env("GRANARY_LISTEN", "127.0.0.1:0")
-            .env("GRANARY_TLS_CERT", &chain)
-            .env("GRANARY_TLS_KEY", &key)
-            .env("GRANARY_WIRE_SNAPSHOT", &snapshot_dest)
-            .env("GRANARY_WIRE_RUN_ID", "run-1")
-            .env("GRANARY_WIRE_ROLE", "server")
-            .env("RUST_LOG", "info")
+    let mut command = memory_server_command(&chain, &key);
+    request_server_snapshot(&mut command, &snapshot_dest, "run-1");
+    (command, chain)
+}
+
+fn spawn_with_stderr(
+    command: &mut Command,
+) -> (ChildGuard, BufReader<PipeReader>, PipeWriter, SocketAddr) {
+    let (stderr, writer) =
+        std::io::pipe().unwrap_or_else(|error| panic!("creating stderr pipe: {error}"));
+    let mut child = ChildGuard(
+        command
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(writer.try_clone().unwrap_or_else(|error| {
+                panic!("cloning stderr pipe writer: {error}")
+            })))
             .spawn()
             .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
-    ));
+    );
+    // Command retains the configured writer after spawn; close that copy so
+    // the reader can observe EOF once the child and our writer are gone.
+    command.stderr(Stdio::null());
 
-    let Some(stderr) = child.get().stderr.take() else {
-        panic!("the binary was spawned without a stderr pipe")
-    };
-
-    // The SAME technique as `sigterm_drains_with_stderr_backpressured`:
-    // read only up to readiness, then stop reading while KEEPING the pipe
-    // open — an unread, open pipe is backpressure; a dropped reader is
-    // just EPIPE.
-    let mut reader = BufReader::new(stderr);
-    let addr = loop {
-        let mut line = String::new();
-        match std::io::BufRead::read_line(&mut reader, &mut line) {
-            Ok(0) => panic!("stderr ended before the readiness line"),
-            Ok(_bytes) => {
-                if let Some((_before, after)) = line.split_once(READY_KEY)
-                    && let Some((addr, _rest)) = after.split_once('"')
-                {
-                    break addr.to_owned();
+    // Return the open pipe at readiness so the caller can keep reading
+    // or leave it unread to apply backpressure.
+    let (ready, wait) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut log = String::new();
+        loop {
+            let start = log.len();
+            match reader.read_line(&mut log) {
+                Ok(0) => {
+                    let _ = ready.send(Err(log));
+                    return;
+                }
+                Ok(_) => {
+                    if let Some(addr) = log.get(start..).and_then(listening_address) {
+                        let _ = ready.send(Ok((reader, addr.to_owned())));
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(format!("reading server stderr: {error}\n{log}")));
+                    return;
                 }
             }
-            Err(error) => panic!("reading readiness: {error}"),
         }
-    };
+    });
+    let (reader, addr) = match wait.recv_timeout(WALL_BOUND) {
+        Ok(ready) => ready,
+        Err(error) => {
+            drop(writer);
+            panic!(
+                "waiting for readiness: {error}; child status: {:?}; output: {:?}",
+                child.0.try_wait(),
+                wait.recv_timeout(Duration::from_secs(1))
+            )
+        }
+    }
+    .unwrap_or_else(|log| panic!("stderr ended before the readiness line:\n{log}"));
     let addr: SocketAddr = addr
         .parse()
         .unwrap_or_else(|error| panic!("the readiness address {addr:?}: {error}"));
+    (child, reader, writer, addr)
+}
 
-    // Fill the pipe with warn-level lines, exactly as the row above does.
-    for _peer in 0..4000_u32 {
-        if let Ok(mut stream) = std::net::TcpStream::connect(addr) {
-            use std::io::Write as _;
-            let _sent = stream.write_all(b"this is not a client hello");
-        }
-    }
+/// Establish backpressure, then restore the writer's blocking mode.
+fn fill_pipe(writer: &mut PipeWriter) -> std::io::Result<usize> {
+    let flags = OFlag::from_bits_retain(fcntl(&*writer, FcntlArg::F_GETFL)?);
+    fcntl(&*writer, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    let bytes = pipe::fill_nonblocking_pipe(writer);
+    fcntl(&*writer, FcntlArg::F_SETFL(flags))?;
+    Ok(bytes)
+}
 
-    let (_hold, settle) = mpsc::channel::<()>();
-    let _elapsed = settle.recv_timeout(SETTLE);
+#[test]
+fn stderr_pipe_fill_reaches_kernel_backpressure() -> std::io::Result<()> {
+    let (_reader, mut writer) = std::io::pipe()?;
+    let filled = fill_pipe(&mut writer)?;
+    assert!(filled >= 4096);
 
-    let pid = child.get().id();
-    let delivered = Command::new("/bin/kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .unwrap_or_else(|error| panic!("/bin/kill -TERM: {error}"));
-    assert!(delivered.success(), "/bin/kill -TERM {pid} failed");
-
-    let empty = Arc::new(Mutex::new(String::new()));
-    let status = wait_within(child.take(), WALL_BOUND, &empty);
-    assert_eq!(
-        status.code(),
-        Some(EXIT_DRAINED),
-        "SIGTERM must drain even with stderr backpressured AND a refused \
-         wire-snapshot write, not {status:?} — a hang here means \
-         write_wire_snapshot's own stderr write blocked the exit"
-    );
-
-    // The SAME vacuity guard: prove the pipe really was under pressure.
-    let mut residue = Vec::new();
-    let _rest = std::io::Read::read_to_end(&mut reader, &mut residue);
+    let flags = OFlag::from_bits_retain(fcntl(&writer, FcntlArg::F_GETFL)?);
+    fcntl(&writer, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    let result = std::io::Write::write(&mut writer, &[0]);
     assert!(
-        residue.len() >= 32 * 1024,
-        "only {} bytes of stderr residue — the pipe never filled and the \
-         backpressure this test exists to exercise never happened",
-        residue.len()
+        matches!(result, Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "a one-byte write after the fill must be refused: {result:?}"
+    );
+    Ok(())
+}
+
+fn assert_backpressured_sigterm_drains(command: &mut Command, chain: &Path) {
+    let (child, mut reader, mut writer, addr) = spawn_with_stderr(command);
+    let filled = fill_pipe(&mut writer)
+        .unwrap_or_else(|error| panic!("filling the child's stderr pipe: {error}"));
+    drop(writer);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| panic!("building parent runtime: {error}"));
+    let probe = runtime.block_on(async {
+        tokio::time::timeout(WALL_BOUND, async {
+            for _ in 0..32 {
+                let mut stream = TcpStream::connect(addr).await?;
+                stream.write_all(b"this is not a client hello").await?;
+                stream.shutdown().await?;
+            }
+
+            // The handler emits its served event before writing this
+            // response. Keep stderr unread through the probe and drain.
+            let mut stream = tls_connect(addr, &tls_connector(chain)).await?;
+            stream
+                .write_all(b"GET /volume/v1/max-seq HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut status = [0; b"HTTP/1.1 404 ".len()];
+            stream.read_exact(&mut status).await?;
+            Ok::<_, std::io::Error>(status)
+        })
+        .await
+    });
+
+    assert_signal_drained(child, "TERM", &Mutex::default());
+    let status = probe
+        .unwrap_or_else(|_| panic!("runtime request timed out with a full stderr pipe"))
+        .unwrap_or_else(|error| panic!("runtime request with a full stderr pipe: {error}"));
+    assert_eq!(&status, b"HTTP/1.1 404 ");
+
+    let mut residue = Vec::new();
+    reader
+        .read_to_end(&mut residue)
+        .unwrap_or_else(|error| panic!("reading stderr residue: {error}"));
+    assert!(
+        residue.len() >= filled,
+        "only {} bytes remained from a {}-byte pipe fill",
+        residue.len(),
+        filled
     );
 }
 
@@ -428,29 +437,13 @@ fn sigterm_drains_during_an_in_flight_upload() {
     let dir = scratch("binary-signals-upload");
     let (chain, key) = mint_into(&dir);
 
-    let mut child = Reaped(Some(
-        Command::new(env!("CARGO_BIN_EXE_granary-server"))
-            .env("GRANARY_STORE", "memory:")
+    let ReadyServer { child, addr, log } = spawn_ready_server(
+        memory_server_command(&chain, &key)
             // The open upload must reach write admission before shutdown.
-            .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "true")
-            .env("GRANARY_LISTEN", "127.0.0.1:0")
-            .env("GRANARY_TLS_CERT", &chain)
-            .env("GRANARY_TLS_KEY", &key)
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
-    ));
-
-    let Some(stderr) = child.get().stderr.take() else {
-        panic!("the binary was spawned without a stderr pipe")
-    };
-    let log = Arc::new(Mutex::new(String::new()));
-    let addr = read_readiness(stderr, &log);
-    let addr: SocketAddr = addr
-        .parse()
-        .unwrap_or_else(|error| panic!("the readiness address {addr:?}: {error}"));
+            .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "true"),
+        WALL_BOUND,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -493,14 +486,12 @@ fn sigterm_drains_during_an_in_flight_upload() {
         stream
     });
 
-    let pid = child.get().id();
-    let delivered = Command::new("/bin/kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .unwrap_or_else(|error| panic!("/bin/kill -TERM: {error}"));
+    let pid = child.0.id();
+    let delivered =
+        send_signal(pid, "TERM").unwrap_or_else(|error| panic!("/bin/kill -TERM: {error}"));
     assert!(delivered.success(), "/bin/kill -TERM {pid} failed");
 
-    let status = wait_within(child.take(), UPLOAD_WALL_BOUND, &log);
+    let status = wait_for_exit(child, UPLOAD_WALL_BOUND, &log, None);
     assert_eq!(
         status.code(),
         Some(EXIT_DRAINED),
@@ -562,167 +553,37 @@ async fn tls_connect(
 
 /// Start the shipped binary, wait for it to say it is listening, deliver
 /// `signal`, and require a clean drained exit.
-/// SIGKILLs the child if the test unwinds before `take()` — a panic in
-/// any assertion between spawn and wait would otherwise leave a live
-/// server (bound port, reader thread and all) running until the CI
-/// runner reaps orphans. `Child`'s own drop neither signals nor waits.
-struct Reaped(Option<std::process::Child>);
-
-impl Reaped {
-    fn get(&mut self) -> &mut std::process::Child {
-        self.0
-            .as_mut()
-            .unwrap_or_else(|| panic!("the child was already taken"))
-    }
-    fn take(mut self) -> std::process::Child {
-        self.0
-            .take()
-            .unwrap_or_else(|| panic!("the child was already taken"))
-    }
-}
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 fn drains_on(signal: &str) {
     let dir = scratch(&format!("binary-signals-{signal}"));
     let (chain, key) = mint_into(&dir);
 
-    let mut child = Reaped(Some(
-        Command::new(env!("CARGO_BIN_EXE_granary-server"))
-            .env("GRANARY_STORE", "memory:")
-            .env_remove("GRANARY_ALLOW_UNAUTHENTICATED_WRITES")
-            .env("GRANARY_LISTEN", "127.0.0.1:0")
-            .env("GRANARY_TLS_CERT", &chain)
-            .env("GRANARY_TLS_KEY", &key)
-            // Pinned rather than inherited: the readiness line is an INFO
-            // record, and a `RUST_LOG` in the ambient environment would
-            // otherwise decide whether this test can see it.
-            .env("RUST_LOG", "info")
-            // Nothing reads stdout, so nothing may buffer into it: a piped
-            // fd nobody drains deadlocks the child once the pipe fills.
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
-    ));
+    let ReadyServer { child, log, .. } =
+        spawn_ready_server(&mut memory_server_command(&chain, &key), WALL_BOUND)
+            .unwrap_or_else(|error| panic!("{error}"));
+    assert_signal_drained(child, signal, &log);
+}
 
-    let Some(stderr) = child.get().stderr.take() else {
-        panic!("the binary was spawned without a stderr pipe")
-    };
+#[track_caller]
+fn assert_signal_drained(mut child: ChildGuard, signal: &str, log: &Mutex<String>) {
+    require_running_before_signal(&mut child)
+        .unwrap_or_else(|error| panic!("{error}\n--- binary stderr ---\n{}", captured(log)));
 
-    let log = Arc::new(Mutex::new(String::new()));
-    let addr = read_readiness(stderr, &log);
-    assert!(
-        addr.parse::<std::net::SocketAddr>().is_ok(),
-        "the readiness line must carry the BOUND address, not {addr:?} — port 0 is what \
-         was asked for and the resolved port is the only thing that proves a bind happened"
-    );
-
-    // Park proof: the exit below must be CAUSED by the signal, and the only
-    // cheap evidence is that the process is still alive a beat after
-    // readiness. Without this, a shutdown trigger that fires spuriously at
-    // startup drains the empty server and exits 0 before the kill — which
-    // then lands on the zombie, succeeds, and both arms stay green with the
-    // signal path never exercised. (`recv_timeout` on a channel nobody
-    // sends on is the bounded pause; `std::thread::sleep` is banned.)
-    let (_hold, settle) = mpsc::channel::<()>();
-    let _elapsed = settle.recv_timeout(SETTLE);
-    let early = child
-        .get()
-        .try_wait()
-        .unwrap_or_else(|error| panic!("try_wait: {error}"));
-    assert!(
-        early.is_none(),
-        "the binary exited {early:?} within {SETTLE:?} of readiness, BEFORE any signal was \
-         sent — a spurious shutdown trigger, and the SIG{signal} below would prove nothing\n\
-         --- binary stderr ---\n{}",
-        captured(&log)
-    );
-
-    let pid = child.get().id();
-    let delivered = Command::new("/bin/kill")
-        .args([&format!("-{signal}"), &pid.to_string()])
-        .status()
-        .unwrap_or_else(|error| panic!("/bin/kill -{signal}: {error}"));
+    let pid = child.0.id();
+    let delivered =
+        send_signal(pid, signal).unwrap_or_else(|error| panic!("/bin/kill -{signal}: {error}"));
     assert!(
         delivered.success(),
         "/bin/kill -{signal} {pid} failed: {delivered:?}"
     );
 
-    let status = wait_within(child.take(), WALL_BOUND, &log);
+    let status = wait_for_exit(child, WALL_BOUND, log, None);
     assert_eq!(
         status.code(),
         Some(EXIT_DRAINED),
         "SIG{signal} must drain the binary clean, not {status:?}\n\
          --- binary stderr ---\n{}",
-        captured(&log)
+        captured(log)
     );
-}
-
-/// Read the bound address out of `main`'s JSON readiness line, draining
-/// the rest of stderr into `log` so a failure can print it.
-fn read_readiness(stderr: std::process::ChildStderr, log: &Arc<Mutex<String>>) -> String {
-    let (sender, receiver) = mpsc::channel();
-    let drained = Arc::clone(log);
-    let _reader = std::thread::spawn(move || {
-        let mut announced = false;
-        for line in BufReader::new(stderr).lines() {
-            let Ok(line) = line else { return };
-            // A poisoned lock still appends — `captured` recovers the
-            // same way, and a diagnostics log that silently truncates at
-            // a poisoning point hides exactly the line someone needs.
-            let mut held = match drained.lock() {
-                Ok(held) => held,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            held.push_str(&line);
-            held.push('\n');
-            drop(held);
-            if !announced
-                && let Some((_before, after)) = line.split_once(READY_KEY)
-                && let Some((addr, _rest)) = after.split_once('"')
-            {
-                announced = sender.send(addr.to_owned()).is_ok();
-            }
-        }
-    });
-
-    match receiver.recv_timeout(WALL_BOUND) {
-        Ok(addr) => addr,
-        Err(error) => panic!(
-            "no readiness line within {WALL_BOUND:?}: {error}\n--- binary stderr ---\n{}",
-            captured(log)
-        ),
-    }
-}
-
-/// Wait for `child` within `bound`, killing it if the bound expires.
-fn wait_within(child: Child, bound: Duration, log: &Arc<Mutex<String>>) -> ExitStatus {
-    let mut child = process::ChildGuard(child);
-    match child.wait_within(bound) {
-        Ok(Some(status)) => status,
-        Err(error) => panic!("waiting for the child: {error}"),
-        Ok(None) => {
-            panic!(
-                "the binary ignored the signal for {bound:?}\n--- binary stderr ---\n{}",
-                captured(log)
-            );
-        }
-    }
-}
-
-fn captured(log: &Arc<Mutex<String>>) -> String {
-    match log.lock() {
-        Ok(held) => held.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
 }
 
 /// Mint a self-signed leaf into `dir` as the PEM pair the binary reads,

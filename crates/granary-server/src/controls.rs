@@ -14,6 +14,7 @@ use granary_core::enrollment::PrincipalId;
 use granary_core::sheaf::Timestamp;
 
 use crate::adapter::{WRITE_BODY_BUDGET_BYTES, WRITE_BUDGET_GRANULE_BYTES};
+use crate::config::positive_decimal;
 use crate::wire::Outcome;
 
 const SECOND: u128 = 1_000_000_000;
@@ -61,14 +62,7 @@ impl ControlsConfig {
         let mut values = value.split(',');
         let mut next = || {
             let field = values.next().ok_or("expected five integers")?;
-            if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("expected unsigned decimal integers");
-            }
-            let value = field.parse::<u64>().map_err(|_| "integer overflow")?;
-            if value == 0 {
-                return Err("values must be positive");
-            }
-            Ok(value)
+            positive_decimal(field)
         };
         let submission_rate = next()?;
         let submission_burst = next()?;

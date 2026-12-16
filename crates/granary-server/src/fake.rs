@@ -64,6 +64,7 @@ pub(crate) struct FakeSeam {
     meta: Mutex<BTreeMap<(String, GrainId), Vec<u8>>>,
     roots: Mutex<BTreeMap<(String, u64), Vec<u8>>>,
     hints: Mutex<BTreeMap<String, Hint>>,
+    root_read_error: Option<RootStoreError>,
 }
 
 /// The stem every entity-tag this fake mints carries: the token is
@@ -95,6 +96,14 @@ pub(crate) struct FakeSeam {
 pub(crate) const HINT_TOKEN_STEM: &str = "seam-fake-hint-";
 
 impl FakeSeam {
+    /// Return a backend error on reads of valid root keys.
+    pub(crate) fn with_root_read_error(error: RootStoreError) -> Self {
+        Self {
+            root_read_error: Some(error),
+            ..Self::default()
+        }
+    }
+
     /// How many objects the fake holds, across every map it has.
     ///
     /// `0` is the whole of the claim "nothing was written"; reading one
@@ -278,6 +287,9 @@ impl RootStore for FakeSeam {
 
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
         checked(volume)?;
+        if let Some(error) = &self.root_read_error {
+            return Err(error.clone());
+        }
         Ok(self
             .roots
             .lock()

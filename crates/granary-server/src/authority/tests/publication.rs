@@ -9,7 +9,8 @@
 
 use std::pin::pin;
 
-use super::super::join::{Raced, race};
+use crate::race::{Raced, race};
+
 use super::*;
 
 /// An open entry for operation 1 deciding `candidate`, attested: the log

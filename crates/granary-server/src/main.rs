@@ -12,17 +12,19 @@
 //! here: write drain begins before transport shutdown is forwarded, and
 //! the accept loop's deadline equals the host budget.
 //!
-//! **Without an authority, storage is read-only by default.** Only
+//! **Without an authority, storage is read-only by default.**
 //! `GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true` admits writes from every
-//! TLS peer. An unset variable or `false` keeps the service read-only.
-//! Any other value refuses startup. In authority mode enrollment governs
-//! writes, so setting the variable at all refuses startup.
+//! TLS peer in unshielded standalone serving. An unset variable or `false`
+//! keeps the service read-only. Shielded startup refuses `true`, and all
+//! modes refuse values other than `true` and `false`. In authority mode
+//! enrollment governs writes, so setting the variable at all refuses startup.
 //!
 //! **The STORE schema lives in [`granary_server::config`], not here.**
 //! This file reads `GRANARY_LISTEN` and the two TLS paths — the boot
-//! minimum a composition root cannot delegate — and hands the rest to
-//! `store_from_env`, which decides the discriminant, builds the store
-//! and carries back the dispatch deadline that store runs under.
+//! minimum a composition root cannot delegate. It calls `config::store_from_env`
+//! for ordinary startup or `config::shield::store_from_env` for shielded startup,
+//! which installs the bounded S3 error-body connector. Both constructors build
+//! the selected store and return its dispatch deadline.
 //! Two forms exist: `memory:` (no deadline — an in-process map cannot
 //! stop answering) and `s3:` (thirty seconds). Any other value is a
 //! startup refusal naming the variable.
@@ -54,6 +56,13 @@
 #![deny(clippy::disallowed_types)]
 
 mod demo;
+mod shield_stats;
+#[cfg(test)]
+#[path = "../tests/fixtures/shield_release.rs"]
+mod shield_test_release;
+#[cfg(test)]
+#[path = "main/tests.rs"]
+mod tests;
 
 use std::ffi::OsStr;
 use std::future::Future as _;
@@ -61,14 +70,19 @@ use std::io::Write as _;
 use std::net::ToSocketAddrs as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
+use granary_core::binstore::BinStore;
 use granary_core::clock::Clock;
 use granary_core::rng::ProcessRng;
+use granary_core::rootstore::RootStore;
 use granary_core::sheaf::Timestamp;
 use granary_net::accept::{AcceptConfig, SHUTDOWN_DEADLINE, serve};
 use granary_net::secure_random::OsSecureRandom;
 use granary_net::tls::{ClientAuth, TlsConfigError, server_tls_config};
+use granary_server::config::ENV_ALLOW_UNAUTHENTICATED_WRITES;
+use granary_server::config::shield::{Shield, ShieldOrigin};
 use granary_server::{
     AuthorityParts, EXIT_STARTUP_FAILED, EnrollmentReader, FileLog, GrainService, Pause,
     PrincipalControls, VolumeConfig, WireSnapshotRequest, config, host_boot_id, run_authority_host,
@@ -77,6 +91,7 @@ use granary_server::{
 };
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::TrustedKeys;
+use granary_store::shield::ShieldedStore;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
@@ -113,7 +128,7 @@ const WIRE_RUN_ID: &str = "GRANARY_WIRE_RUN_ID";
 /// The role stamped into the snapshot, verbatim.
 const WIRE_ROLE: &str = "GRANARY_WIRE_ROLE";
 
-/// Whether a server WITHOUT an authority admits storage writes.
+/// Apply [`ENV_ALLOW_UNAUTHENTICATED_WRITES`] to the selected serving mode.
 ///
 /// Outside authority mode nothing authenticates a writer: TLS asks for no
 /// client certificate, so every peer that completes a handshake could `PUT`
@@ -121,13 +136,11 @@ const WIRE_ROLE: &str = "GRANARY_WIRE_ROLE";
 /// and the head is the root at the highest usable seq (`1..=u64::MAX - 1`), so a
 /// junk root becomes the head and blocks ordinary publishing until a root at a
 /// higher seq replaces it; at `u64::MAX - 1` no later publish can. Writes are
-/// therefore OFF unless the operator opts in: `true` admits them, `false` or
-/// absent serves read-only, any other value refuses startup. In
-/// authority mode the enrollment set decides who writes, so setting the
-/// variable at all refuses startup rather than suggesting it does something.
-const ALLOW_UNAUTHENTICATED_WRITES: &str = "GRANARY_ALLOW_UNAUTHENTICATED_WRITES";
-
-/// The decision [`ALLOW_UNAUTHENTICATED_WRITES`] states, or the refusal.
+/// therefore off by default. Unshielded standalone serving admits them with
+/// `true` and stays read-only with `false` or an unset variable. Shield
+/// configuration rejects `true`, and this parser rejects values other than
+/// `true` and `false`. In authority mode enrollment decides who writes, so
+/// setting the variable at all refuses startup.
 fn unauthenticated_writes(
     value: Option<&std::ffi::OsStr>,
     authority: bool,
@@ -137,7 +150,7 @@ fn unauthenticated_writes(
     };
     if authority {
         return Err(format!(
-            "{ALLOW_UNAUTHENTICATED_WRITES}: not available in authority mode, where enrolled \
+            "{ENV_ALLOW_UNAUTHENTICATED_WRITES}: not available in authority mode, where enrolled \
              client certificates decide who writes"
         ));
     }
@@ -145,7 +158,7 @@ fn unauthenticated_writes(
         Some("true") => Ok(true),
         Some("false") => Ok(false),
         _ => Err(format!(
-            "{ALLOW_UNAUTHENTICATED_WRITES}: expected `true` or `false`"
+            "{ENV_ALLOW_UNAUTHENTICATED_WRITES}: expected `true` or `false`"
         )),
     }
 }
@@ -306,10 +319,13 @@ fn main() {
         }
     }
     let allow_unauthenticated_writes = unauthenticated_writes(
-        std::env::var_os(ALLOW_UNAUTHENTICATED_WRITES).as_deref(),
+        std::env::var_os(ENV_ALLOW_UNAUTHENTICATED_WRITES).as_deref(),
         authority.is_some(),
     )
     .unwrap_or_else(|reason| startup_failure(&reason));
+    let shield = config::shield::from_env(authority.is_some(), allow_unauthenticated_writes)
+        .unwrap_or_else(|reason| startup_failure(&reason));
+    let shield_wire_env = shield.as_ref().and_then(|_| wire_snapshot_env());
     let authority = authority.map(|config| {
         let boot = host_boot_id().unwrap_or_else(|reason| startup_failure(&reason.to_string()));
         (config, boot)
@@ -348,13 +364,10 @@ fn main() {
     };
     let filter = startup_log_filter(std::env::var_os(RUST_LOG).as_deref())
         .unwrap_or_else(|reason| startup_failure(reason));
-    // The LOSSY stderr sink, not a bare `std::io::stderr`: every log
-    // line here is written from a runtime worker, and a synchronous
-    // write to a backpressured stderr blocks that worker — enough of
-    // them and the time driver is stranded, the drain deadline never
-    // fires, and the process is unkillable short of SIGKILL. Dropped
-    // lines are counted and reported in-stream. Logs still land on
-    // stderr (the process tests read the readiness line there).
+    // Startup and runtime events share the lossy stderr sink. A synchronous
+    // write to a backpressured stderr can block a runtime worker. If enough
+    // workers block, the time driver cannot enforce the drain deadline.
+    // Dropped lines are counted and reported in-stream.
     let sink = granary_server::lossy_stderr();
     let (capture, subscriber) = grant_host.subscriber(filter, sink, authority.is_some());
     tracing_subscriber::util::SubscriberInitExt::init(subscriber);
@@ -412,17 +425,17 @@ fn main() {
         },
     );
 
-    // Read and BUILT inside the runtime context, for a milder version of
-    // the trigger's reason above: the `s3:` form constructs an HTTP
-    // client whose connection pool and credential refresher are reactor
-    // objects, and building one with no runtime entered is a class of
-    // failure that would surface as a panic in a composition root rather
-    // than as this file's ordinary naming refusal. `memory:` needs none
-    // of it; doing both under the guard keeps the discriminant the only
-    // difference between the two paths.
+    // Both store constructors run under the runtime guard because either
+    // can select `s3:`, whose HTTP client depends on the reactor. Shielded
+    // startup installs the bounded S3 error-body connector.
     let store_config = {
         let _entered = runtime.enter();
-        config::store_from_env().unwrap_or_else(|reason| startup_failure(&reason))
+        let store = if shield.is_some() {
+            config::shield::store_from_env()
+        } else {
+            config::store_from_env()
+        };
+        store.unwrap_or_else(|reason| startup_failure(&reason))
     };
     for variable in &store_config.ignored_proxy_variables {
         tracing::warn!(
@@ -620,89 +633,160 @@ fn main() {
         std::process::exit(exit.code);
     }
 
-    // **The DEADLINE travels with the store it bounds.** A service built
-    // with `new` takes `None`, which is right for a store that cannot
-    // stop answering and wrong for one that can — so the two arrive
-    // together, out of the one call that knows which store this is.
-    let service = GrainService::with_deadline(
-        Arc::new(GranaryStore::new(store_config.store)),
-        BASE,
-        workers,
+    Standalone {
+        runtime,
+        tls,
+        listen,
+        grant_host,
+        capture,
+        allow_unauthenticated_writes,
+        shield_wire_env,
+    }
+    .run(
+        shield,
+        GranaryStore::new(store_config.store),
         store_config.dispatch_deadline,
-    )
-    .with_capture(capture);
-    // No authority reaches this point, so nothing authenticates a writer:
-    // serve read-only unless the operator opted in.
-    let service = if allow_unauthenticated_writes {
+        workers,
+        signalled,
+        bind_standalone,
+    );
+}
+
+/// The plain and shielded stores share the standalone serve path.
+struct Standalone {
+    runtime: tokio::runtime::Runtime,
+    tls: Arc<rustls::ServerConfig>,
+    listen: String,
+    grant_host: granary_server::DebugGrantHost,
+    capture: granary_server::CaptureHandle,
+    allow_unauthenticated_writes: bool,
+    shield_wire_env: Option<(String, String, String)>,
+}
+
+fn bind_standalone(
+    runtime: &tokio::runtime::Runtime,
+    listen: &str,
+) -> (tokio::net::TcpListener, std::net::SocketAddr) {
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind(listen))
+        .unwrap_or_else(|error| startup_failure(&format!("{LISTEN}={listen:?}: {error}")));
+    let addr = listener.local_addr().unwrap_or_else(|error| {
+        startup_failure(&format!("the bound address of {listen:?}: {error}"))
+    });
+    (listener, addr)
+}
+
+fn standalone_write_policy<R>(
+    service: GrainService<R>,
+    allow_unauthenticated_writes: bool,
+) -> GrainService<R> {
+    if allow_unauthenticated_writes {
         tracing::warn!(
-            variable = ALLOW_UNAUTHENTICATED_WRITES,
+            variable = ENV_ALLOW_UNAUTHENTICATED_WRITES,
             "storage writes are admitted from every TLS peer without authentication"
         );
         service
     } else {
         tracing::info!(
-            variable = ALLOW_UNAUTHENTICATED_WRITES,
-            "serving read-only: storage writes are refused without an authority"
+            variable = ENV_ALLOW_UNAUTHENTICATED_WRITES,
+            "standalone read-only policy refuses storage writes without an authority"
         );
         service.with_read_only()
-    };
+    }
+}
 
-    // Taken from `service` BEFORE it moves into `serve_and_exit`
-    // below — the same `Arc` every serving clone charges, so the totals
-    // read at shutdown are the process's real ones.
-    let wire_handle = service.wire_bytes();
-    // Read here, once, before the listener binds: a malformed trio is a
-    // startup refusal like any other misconfigured variable, not a
-    // failure discovered only at shutdown after the process already
-    // served.
-    let wire_env = wire_snapshot_env();
+impl Standalone {
+    fn run<L: granary_net::accept::Listener>(
+        self,
+        shield: Option<Shield>,
+        origin: ShieldOrigin,
+        deadline: Option<Duration>,
+        workers: usize,
+        signalled: impl std::future::Future<Output = ()> + Send,
+        bind: impl FnOnce(&tokio::runtime::Runtime, &str) -> (L, std::net::SocketAddr),
+    ) -> ! {
+        if let Some(shield) = shield {
+            let mut signalled = std::pin::pin!(signalled);
+            let Some(store) = shield
+                .build(&self.runtime, origin, signalled.as_mut())
+                .unwrap_or_else(|reason| startup_failure(&reason))
+            else {
+                // Verification was canceled before serving, so there is no drain
+                // or wire snapshot.
+                std::process::exit(granary_server::EXIT_DRAINED);
+            };
+            let store = Arc::new(store);
+            let service = GrainService::with_deadline(store.clone(), BASE, workers, deadline)
+                .with_shielded_delivery();
+            self.serve(service, signalled, Some(store), bind);
+        }
+        let service = GrainService::with_deadline(Arc::new(origin), BASE, workers, deadline);
+        self.serve(service, signalled, None, bind);
+    }
 
-    // **The trigger tells the WRITES before it tells the accept loop**,
-    // and the order is the whole content of the wiring: `serve_and_exit`
-    // raises the shutdown level the instant this future resolves, so
-    // beginning the drain inside it — after the signal, before the
-    // return — leaves no window in which the loop is draining and an
-    // in-flight upload is still running a clock longer than the drain
-    // deadline. A composition root that skipped this line would get a
-    // server whose every SIGTERM during a publish takes the forced-exit
-    // path instead of draining.
-    let draining = service.draining();
-    let trigger = async move {
-        signalled.await;
-        draining.begin();
-    };
+    fn serve<R: RootStore + BinStore + 'static, L: granary_net::accept::Listener>(
+        self,
+        service: GrainService<R>,
+        signalled: impl std::future::Future<Output = ()> + Send,
+        shield: Option<Arc<ShieldedStore<ShieldOrigin>>>,
+        bind: impl FnOnce(&tokio::runtime::Runtime, &str) -> (L, std::net::SocketAddr),
+    ) -> ! {
+        let service = standalone_write_policy(service, self.allow_unauthenticated_writes);
+        let shielded = shield.is_some();
+        let wire_env = if shielded {
+            self.shield_wire_env
+        } else {
+            wire_snapshot_env()
+        };
+        let (listener, addr) = bind(&self.runtime, &self.listen);
+        let service = service.with_capture(self.capture);
+        let wire_handle = service.wire_bytes();
+        let mut signalled = std::pin::pin!(signalled);
+        // If the shielded post-bind readiness check observes shutdown, exit
+        // before drain and snapshot. Plain serving hands shutdown to the
+        // accept loop.
+        if shielded && self.runtime.block_on(shutdown_is_ready(signalled.as_mut())) {
+            std::process::exit(granary_server::EXIT_DRAINED);
+        }
+        self.grant_host.ready(addr);
 
-    let listener = match runtime.block_on(tokio::net::TcpListener::bind(&listen)) {
-        Ok(listener) => listener,
-        Err(error) => startup_failure(&format!("{LISTEN}={listen:?}: {error}")),
-    };
-    let addr = match listener.local_addr() {
-        Ok(addr) => addr,
-        Err(error) => startup_failure(&format!("the bound address of {listen:?}: {error}")),
-    };
+        // Stop writes before the trigger resolves and the accept loop
+        // begins its bounded drain.
+        let draining = service.draining();
+        let trigger = async move {
+            if let Some(store) = shield {
+                shield_stats::until_shutdown(signalled, store).await;
+            } else {
+                signalled.await;
+            }
+            draining.begin();
+        };
 
-    // The readiness line. The BOUND address, not the requested one — with
-    // a `0` port they differ, and the resolved port is the only thing
-    // that proves a listener exists.
-    grant_host.ready(addr);
+        let wire_snapshot = wire_env.map(|(path, run_id, role)| WireSnapshotRequest {
+            path: PathBuf::from(path),
+            run_id,
+            role,
+            listen_addr: addr.to_string(),
+            handle: wire_handle,
+        });
 
-    let wire_snapshot = wire_env.map(|(path, run_id, role)| WireSnapshotRequest {
-        path: PathBuf::from(path),
-        run_id,
-        role,
-        listen_addr: addr.to_string(),
-        handle: wire_handle,
-    });
+        serve_and_exit(
+            self.runtime,
+            listener,
+            self.tls,
+            service,
+            AcceptConfig::default(),
+            trigger,
+            wire_snapshot,
+        )
+    }
+}
 
-    serve_and_exit(
-        runtime,
-        listener,
-        tls,
-        service,
-        AcceptConfig::default(),
-        trigger,
-        wire_snapshot,
-    );
+/// Check for shutdown after shield verification and binding. A pending trigger stays armed.
+async fn shutdown_is_ready(
+    mut signalled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) -> bool {
+    std::future::poll_fn(|cx| Poll::Ready(signalled.as_mut().poll(cx).is_ready())).await
 }
 
 /// Run enrollment and retention maintenance at startup and every minute.

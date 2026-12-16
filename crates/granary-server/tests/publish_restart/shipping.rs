@@ -16,6 +16,8 @@ use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
 use super::*;
+use crate::readiness_event::listening_address;
+use crate::signal::send_signal;
 
 fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
     OpenOptions::new()
@@ -114,12 +116,9 @@ fn ready_listener(
     owns: impl FnOnce(u32, u16) -> std::io::Result<bool>,
 ) -> std::io::Result<Option<std::net::SocketAddr>> {
     let Some(address) = lines.lines().find_map(|line| {
-        if !line.contains(r#""message":"listening""#) {
-            return None;
-        }
-        let (_, fields) = line.split_once(r#""addr":""#)?;
-        let (reported, _) = fields.split_once('"')?;
-        let address = reported.parse::<std::net::SocketAddr>().ok()?;
+        let address = listening_address(line)?
+            .parse::<std::net::SocketAddr>()
+            .ok()?;
         (address.ip() == std::net::Ipv4Addr::LOCALHOST && address.port() != 0).then_some(address)
     }) else {
         return Ok(None);
@@ -438,13 +437,7 @@ pub(super) async fn run() {
         "completed human invocation only repairs its hint\n{}",
         diagnostics(&human)
     );
-    assert!(
-        Command::new("/bin/kill")
-            .args(["-TERM", &server.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(send_signal(server.id(), "TERM").unwrap().success());
     assert_exit(&server.host_output().await, 0);
     assert_eq!(
         (

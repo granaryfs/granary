@@ -11,9 +11,12 @@ use object_store::client::{HttpError, HttpErrorKind, HttpRequest, HttpResponse, 
 
 use crate::authority::content::intake::{Outcome, run};
 use crate::authority::content::store::tests::s3_fixture;
-use crate::authority::join::{Raced, race};
+use crate::race::{Raced, race};
 
 use super::*;
+
+#[path = "../../../../../../tests/fixtures/s3.rs"]
+mod s3;
 
 #[derive(Debug, Clone)]
 struct Wire {
@@ -35,6 +38,26 @@ impl Wire {
             backend,
             pages,
             state: Arc::default(),
+        }
+    }
+
+    async fn record_call(&self, route: String) -> Result<(), HttpError> {
+        let fault = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(route.clone());
+            if state.faults.front().is_some_and(|(at, _)| &route == at) {
+                state.faults.pop_front()
+            } else {
+                None
+            }
+        };
+        match fault {
+            None => Ok(()),
+            Some((_, true)) => pending().await,
+            Some((_, false)) => Err(HttpError::new(
+                HttpErrorKind::Connect,
+                std::io::Error::other("fixture transport failure"),
+            )),
         }
     }
 }
@@ -67,24 +90,7 @@ impl HttpService for Wire {
             } else {
                 key.to_owned()
             };
-            let fault = {
-                let mut state = self.state.lock().unwrap();
-                state.calls.push(route.clone());
-                if state.faults.front().is_some_and(|(at, _)| &route == at) {
-                    state.faults.pop_front()
-                } else {
-                    None
-                }
-            };
-            if let Some((_, stall)) = fault {
-                if stall {
-                    return pending().await;
-                }
-                return Err(HttpError::new(
-                    HttpErrorKind::Connect,
-                    std::io::Error::other("fixture transport failure"),
-                ));
-            }
+            self.record_call(route).await?;
             if list {
                 let next = if page < self.pages {
                     "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>"
@@ -101,32 +107,22 @@ impl HttpService for Wire {
                     .into(),
                 ));
             }
-            let Ok(body) = self.backend.get(&Path::from(key)).await else {
+            let Some(bytes) = s3::get_object(&self.backend, key).await.unwrap() else {
                 return Ok(Response::builder()
                     .status(404)
                     .body(Bytes::new().into())
                     .unwrap());
             };
-            let bytes = body.bytes().await.unwrap();
-            let mut response = Response::builder()
+            let response = Response::builder()
                 .header("etag", "fixture")
                 .header("last-modified", "Thu, 01 Jan 2026 00:00:00 GMT");
-            let bytes = if let Some(range) = request.headers().get("range") {
-                let range = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
-                let (start, end) = range.split_once('-').unwrap();
-                let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
-                response = response.status(206).header(
-                    "content-range",
-                    format!("bytes {start}-{end}/{}", bytes.len()),
-                );
-                bytes.slice(start..=end)
-            } else {
-                bytes
-            };
-            Ok(response
-                .header("content-length", bytes.len())
-                .body(bytes.into())
-                .unwrap())
+            let range = request
+                .headers()
+                .get("range")
+                .map(|value| s3::parse_range(value).expect("invalid fixture byte range"));
+            Ok(s3::object_response(response, bytes, range)
+                .expect("fixture byte range exceeds the object")
+                .map(Into::into))
         })
     }
 }
@@ -285,24 +281,7 @@ impl HttpService for Moving {
             if !list {
                 return self.wire.call(request).await;
             }
-            let fault = {
-                let mut state = self.wire.state.lock().unwrap();
-                state.calls.push(route.clone());
-                if state.faults.front().is_some_and(|(at, _)| &route == at) {
-                    state.faults.pop_front()
-                } else {
-                    None
-                }
-            };
-            if let Some((_, stall)) = fault {
-                if stall {
-                    return pending().await;
-                }
-                return Err(HttpError::new(
-                    HttpErrorKind::Connect,
-                    std::io::Error::other("fixture transport failure"),
-                ));
-            }
+            self.wire.record_call(route).await?;
             let mut body = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
             for seq in 1..=self.head.load(Ordering::Relaxed) {
                 write!(

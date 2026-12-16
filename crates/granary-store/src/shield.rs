@@ -1238,7 +1238,7 @@ impl<B: RootStore> RootStore for ShieldedStore<B> {
 #[cfg(all(feature = "codec", feature = "crypto"))]
 mod eligibility;
 #[cfg(all(feature = "codec", feature = "crypto"))]
-pub use eligibility::VerificationError;
+pub use eligibility::{VerificationArtifact, VerificationError};
 
 #[cfg(test)]
 mod tests;

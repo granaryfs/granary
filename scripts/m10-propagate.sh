@@ -709,10 +709,8 @@ terminate_stack_server() {
 # and completes at once; this then SIGTERMs and waits
 # MEASURED_STOP_WAIT_SECONDS before any SIGKILL.
 #
-# Exit 0 is `EXIT_DRAINED` (`granary-server/src/serve.rs:45`). Exit 3 is
-# `EXIT_DEADLINE_EXPIRED` (`:61`) and means a connection was still resident —
-# a resident connection is a measured process that did not exit, so the run is
-# refused with the log saying which.
+# `EXIT_DRAINED` (0) confirms the drain. `EXIT_DEADLINE_EXPIRED` (3) means
+# a connection was still resident, so refuse the run and log the exit code.
 stop_measured_server() {
   local pid="$MEASURED_PID" ticks rc
   [ -n "$pid" ] || die "stop_measured_server was called with no measured server running"
@@ -6132,14 +6130,9 @@ propagation_run() {
   # measurement processes have already completed.
   c1_bytes="$(snapshot_u64 "$H/client-1.json" "response_bytes" "client-1")"
   local drain
-  # TAUTOLOGICAL TODAY, AND KEPT ANYWAY -- said plainly because reporting it as
-  # discriminating evidence would be false. `drain_outcome` is a hardcoded
-  # literal (`granary-server/src/wire_snapshot.rs:219`) and the snapshot is
-  # written only on the `Drained` arm (`serve.rs:228-231`), so a server that
-  # wrote a snapshot at all wrote this value. The EXIT CODE beside it is what
-  # actually discriminates. This stays because it costs one line and it is the
-  # only thing that would notice a future writer emitting the field on another
-  # arm -- but it is not evidence that the drain completed.
+  # Check the snapshot field. `serve_and_exit` writes the snapshot from its
+  # `ShutdownOutcome::Drained` arm. `stop_measured_server` verifies the exit
+  # code for the drain itself.
   drain="$(snapshot_field "$H/server.json" "drain_outcome" "server")"
   [ "$drain" = "drained" ] || die "the server's snapshot says drain_outcome=[$drain], want drained"
 

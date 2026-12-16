@@ -56,6 +56,8 @@ use granary_core::secure_random::SecureRandom;
 use granary_store::crypto::TrustedKeys;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::race::{Raced, race};
+
 use super::Pause;
 use super::chain::{
     ChainMemo, Classification, HeadRef, Unverified, VerifiedHead, resolve_head,
@@ -66,7 +68,6 @@ use super::content::ValidationError::Unavailable;
 use super::content::store::Admission;
 use super::content::{PendingProof, ValidationCandidate, ValidationError, intake};
 use super::gate::{Fence, FenceCause, LogCall, LogGate, RecordRefusal};
-use super::join::{Raced, race};
 use super::observation::VolumeSlot;
 use super::publication::{Publishing, Step, reissue_delay, step};
 use super::ready::Readiness;

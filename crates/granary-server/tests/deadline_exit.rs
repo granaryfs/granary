@@ -60,14 +60,14 @@
 #![cfg(unix)]
 
 mod process;
+#[path = "process/ready.rs"]
+mod ready;
 
 use std::future::Future;
-use std::io::{BufRead as _, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -79,6 +79,8 @@ use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::service::Service;
 use hyper::{Request, Response};
+use process::ChildGuard;
+use ready::{captured, read_readiness, wait_for_exit};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject as _;
@@ -257,41 +259,12 @@ impl Service<Request<Incoming>> for HoldingService {
 
 // ----------------------------------------------------------- the parent
 
-/// SIGKILLs the child if the test unwinds before `take()` — a panic in
-/// any assertion between spawn and wait would otherwise leave the child
-/// running until the runner reaps orphans, and THIS child is the worst
-/// orphan available: its spin task burns a full core forever. `Child`'s
-/// own drop neither signals nor waits.
-struct Reaped(Option<std::process::Child>);
-
-impl Reaped {
-    fn get(&mut self) -> &mut std::process::Child {
-        self.0
-            .as_mut()
-            .unwrap_or_else(|| panic!("the child was already taken"))
-    }
-    fn take(mut self) -> std::process::Child {
-        self.0
-            .take()
-            .unwrap_or_else(|| panic!("the child was already taken"))
-    }
-}
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 fn parent() {
     let exe = std::env::current_exe().unwrap_or_else(|error| panic!("current exe: {error}"));
     let dir = scratch("deadline-exit");
     let trust = dir.join("trust.pem");
 
-    let mut child = Reaped(Some(
+    let mut child = ChildGuard(
         Command::new(exe)
             .args([TEST_NAME, "--exact", "--nocapture"])
             .env(CHILD_MARKER, "1")
@@ -304,17 +277,20 @@ fn parent() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap_or_else(|error| panic!("spawning the child: {error}")),
-    ));
+    );
 
-    let Some(stdin) = child.get().stdin.take() else {
+    let Some(stdin) = child.0.stdin.take() else {
         panic!("the child was spawned without a stdin pipe")
     };
-    let Some(stderr) = child.get().stderr.take() else {
+    let Some(stderr) = child.0.stderr.take() else {
         panic!("the child was spawned without a stderr pipe")
     };
 
     let log = Arc::new(Mutex::new(String::new()));
-    let addr = read_readiness(stderr, Arc::clone(&log));
+    let line = read_readiness(stderr, &log, WALL_BOUND, |line| line.strip_prefix(READY));
+    let addr = line
+        .parse()
+        .unwrap_or_else(|error| panic!("readiness address {line:?}: {error}"));
 
     // The runtime and the connection outlive the shutdown deliberately:
     // the wedged connection must still be resident when the deadline
@@ -352,7 +328,15 @@ fn parent() {
     });
 
     drop(stdin);
-    let status = wait_within(child.take(), WALL_BOUND, &log);
+    let status = wait_for_exit(
+        child,
+        WALL_BOUND,
+        &log,
+        Some(format_args!(
+            "the child was still alive {WALL_BOUND:?} after shutdown — a `serve_and_exit` that \
+             returns from `main` or drops the runtime hangs exactly here"
+        )),
+    );
 
     assert_eq!(
         status.code(),
@@ -363,38 +347,6 @@ fn parent() {
 
     drop(held);
     drop(runtime);
-}
-
-/// Read the child's readiness line off stderr within [`WALL_BOUND`],
-/// draining the rest into `log` so a failure can print it.
-fn read_readiness(stderr: std::process::ChildStderr, log: Arc<Mutex<String>>) -> SocketAddr {
-    let (sender, receiver) = mpsc::channel();
-    let _reader = std::thread::spawn(move || {
-        let mut announced = false;
-        for line in BufReader::new(stderr).lines() {
-            let Ok(line) = line else { return };
-            // A poisoned lock still appends — `captured` recovers the
-            // same way, and a diagnostics log that silently truncates at
-            // a poisoning point hides exactly the line someone needs.
-            let mut held = match log.lock() {
-                Ok(held) => held,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            held.push_str(&line);
-            held.push('\n');
-            drop(held);
-            if !announced && let Some(addr) = line.strip_prefix(READY) {
-                announced = sender.send(addr.to_owned()).is_ok();
-            }
-        }
-    });
-
-    let line = match receiver.recv_timeout(WALL_BOUND) {
-        Ok(line) => line,
-        Err(error) => panic!("no readiness line within {WALL_BOUND:?}: {error}"),
-    };
-    line.parse()
-        .unwrap_or_else(|error| panic!("readiness address {line:?}: {error}"))
 }
 
 /// A TLS-1.3 client trusting exactly the anchor the child wrote, offering
@@ -425,33 +377,6 @@ async fn tls_connect(addr: SocketAddr, trust: &Path) -> tokio_rustls::client::Tl
         .connect(name, tcp)
         .await
         .unwrap_or_else(|error| panic!("tls: {error}"))
-}
-
-/// Wait for `child` within `bound`, killing it if the bound expires.
-///
-/// Ownership stays in this thread until exit or guard teardown. A timed-out
-/// wedge is killed and reaped before the failure leaves this function.
-fn wait_within(child: Child, bound: Duration, log: &Arc<Mutex<String>>) -> ExitStatus {
-    let mut child = process::ChildGuard(child);
-    match child.wait_within(bound) {
-        Ok(Some(status)) => status,
-        Err(error) => panic!("waiting for the child: {error}"),
-        Ok(None) => {
-            panic!(
-                "the child was still alive {bound:?} after shutdown — a `serve_and_exit` that \
-                 returns from `main` or drops the runtime hangs exactly here\n\
-                 --- child stderr ---\n{}",
-                captured(log)
-            );
-        }
-    }
-}
-
-fn captured(log: &Arc<Mutex<String>>) -> String {
-    match log.lock() {
-        Ok(held) => held.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
 }
 
 // ------------------------------------------------------------- fixtures
