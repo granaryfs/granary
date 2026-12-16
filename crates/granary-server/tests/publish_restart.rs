@@ -35,8 +35,14 @@ mod listener;
 #[path = "publish_restart/oracle.rs"]
 mod oracle;
 #[cfg(feature = "crash-points")]
+#[path = "process/readiness_event.rs"]
+mod readiness_event;
+#[cfg(feature = "crash-points")]
 #[path = "publish_restart/retained.rs"]
 mod retained;
+#[cfg(feature = "crash-points")]
+#[path = "process/signal.rs"]
+mod signal;
 #[path = "publish_restart/support.rs"]
 mod support;
 #[cfg(feature = "crash-points")]

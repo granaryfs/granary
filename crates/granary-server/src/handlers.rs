@@ -32,12 +32,8 @@
 //! `RootStoreError::Backend(String)` both carry text that names the store
 //! key that was read, and §8.4 forbids relaying it — "a server maps such
 //! a refusal to a status and a fixed token, and keeps the text for its
-//! own logs". [`seam_failure`] is where that happens, once — and where
-//! the second half of that sentence is now discharged: it emits the
-//! `internal failure` event that keeps the text FOR the process's own logs.
-//! Until that landed the text was dropped on the floor, so an
-//! operator whose bucket did not exist saw `500`/`internal` for the life
-//! of the process with the reason recorded nowhere.
+//! own logs". [`seam_failure`] emits an `internal failure` event with
+//! bounded detail and returns the fixed wire outcome.
 
 use crate::admission::{Admitted, INGEST_UNPACKED_SUM_MAX, Operation};
 use crate::policy::VerifyPolicy;
@@ -169,29 +165,26 @@ fn seam_failure(error: &RootStoreError) -> Outcome {
 /// `error=internal` on `served` and this event read as the pair they
 /// are, joined by the span's `request_id`.
 ///
-/// It is NOT `store failure`, which the initial store-error logging used.
-/// Two of the three families are about the store; the third — a codec
-/// that would not build — is this process's own environment, and telling
-/// an operator their store failed when their zstd context did not build
-/// sends them to the wrong system.
+/// The event covers store errors, store contract violations, and failure
+/// to construct a codec in this process.
 ///
 /// The literal is repeated at each emitting site because `tracing`'s
 /// macros take the message as a format LITERAL — a `const` in that
-/// position silently becomes a FIELD named after the constant, which is
-/// how the first attempt at this emitted three events with no message at
-/// all and every row above stayed on `others`. `the_internal_failure_*`
-/// rows pin the count so the three cannot drift apart.
+/// position becomes a field named after the constant. The adapter tests
+/// `a_seam_failure_puts_the_store_s_own_words_in_the_log` and
+/// `a_store_that_breaks_its_contract_is_logged_with_the_rule_it_broke`
+/// check the events for store errors and contract violations.
 ///
 /// The most of a seam failure's own text that reaches a log line.
 ///
 /// The upstream error message can contain externally supplied text.
 /// `granary-store` builds [`RootStoreError::Backend`] from
 /// `object_store::Error`'s `Display`, and `object_store` 0.14.1's
-/// `RequestError::Status` and `RequestError::Response` arms embed the
-/// ENDPOINT'S RESPONSE BODY verbatim (`client/retry.rs:116,122`) — a
-/// string this process neither authored nor bounds. Rendered whole into
+/// `client::retry::RequestError::Status` and
+/// `client::retry::RequestError::Response` variants embed the endpoint's
+/// response body verbatim. Rendering that unbounded body whole into
 /// a line whose queue is bounded in LINES and not in bytes
-/// (`sink::QUEUE_LINES`), that is precisely the amplifier
+/// (`sink::QUEUE_LINES`) would create the same amplifier
 /// `adapter::method_label` exists to close, arriving through the store
 /// instead of through the request head.
 ///
@@ -246,7 +239,7 @@ fn seam_detail(error: &RootStoreError) -> Option<&str> {
 /// panicking if it somehow is not. `&str[..n]` would panic mid-character
 /// on the first non-ASCII byte a store put in a message, on a path that
 /// only runs when something has already gone wrong.
-fn clipped(text: &str, max: usize) -> &str {
+pub(crate) fn clipped(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }
@@ -259,15 +252,17 @@ fn clipped(text: &str, max: usize) -> &str {
     text.get(..end).unwrap_or("")
 }
 
+pub(crate) fn bounded_store_detail(error: &RootStoreError) -> Option<&str> {
+    seam_detail(error).map(|text| clipped(text, STORE_DETAIL_MAX))
+}
+
 /// **The store's own words go in the LOG, because §8.4 forbids
 /// them on the wire.**
 ///
-/// An operator whose `GRANARY_STORE_BUCKET` does not exist — this server
-/// never creates one, see `config::ENV_STORE_BUCKET` — gets
-/// `status=500 error=internal` from the `served` event on every request
-/// for as long as the process runs, and until this event the cause was
-/// recorded nowhere at all. That is what makes "serve, and fail per
-/// request" defensible instead of merely quiet.
+/// Unshielded S3 serving requires `GRANARY_STORE_BUCKET` and can start even
+/// if the named bucket does not exist. Store failures that produce
+/// `status=500 error=internal` in the `served` event carry the store's
+/// diagnosis here. Shielded startup verifies the release before binding.
 ///
 /// **Why a SEPARATE event rather than a field on `served`.** A field
 /// would cost no extra line, which is a real advantage; it was weighed
@@ -315,7 +310,7 @@ fn clipped(text: &str, max: usize) -> &str {
 fn log_seam_failure(error: &RootStoreError) {
     tracing::warn!(
         kind = seam_kind(error),
-        detail = seam_detail(error).map(|text| clipped(text, STORE_DETAIL_MAX)),
+        detail = bounded_store_detail(error),
         "internal failure"
     );
 }

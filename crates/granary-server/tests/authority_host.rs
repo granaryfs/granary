@@ -31,6 +31,10 @@ mod listener;
 #[path = "process/output.rs"]
 mod output;
 mod process;
+#[path = "process/readiness_event.rs"]
+mod readiness_event;
+#[path = "process/signal.rs"]
+mod signal;
 #[path = "authority_host/support.rs"]
 mod support;
 use granary_core::runmarker::RunMarker;

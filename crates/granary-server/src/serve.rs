@@ -37,7 +37,12 @@ use hyper::{Request, Response};
 use crate::adapter::WireByteHandle;
 use crate::wire_snapshot::write_server_snapshot;
 
-/// The drain completed: every connection finished before the deadline.
+#[cfg(all(test, unix))]
+mod tests;
+
+/// The drain completed, or shielded startup was canceled before readiness.
+///
+/// A completed drain means every connection finished before the deadline.
 ///
 /// The exit CODE is the outcome record — deploy tooling reads it, not the
 /// logs, which is why each one is named here rather than spelled as a
@@ -155,14 +160,10 @@ pub struct WireSnapshotRequest {
 ///
 /// # The runtime is the caller's, and it must be built with the drivers
 ///
-/// `runtime` MUST have both the time and I/O drivers enabled —
-/// `tokio::runtime::Builder::new_multi_thread().enable_all()` is the
-/// spelling every caller here uses. This is a constraint the signature
-/// cannot express and the code cannot show: the accept loop's drain calls
-/// `tokio::time::timeout`, which PANICS on a runtime with no time driver,
-/// and the loop cannot accept a connection without the I/O driver. A
-/// runtime built with `enable_io()` alone compiles and then panics on the
-/// first shutdown.
+/// Enable both the time and I/O drivers on `runtime`. The production
+/// server uses `tokio::runtime::Builder::new_multi_thread().enable_all()`.
+/// The accept loop uses the I/O driver for connections, and its drain
+/// calls `tokio::time::timeout`, which panics without the time driver.
 ///
 /// # What the outcome means
 ///

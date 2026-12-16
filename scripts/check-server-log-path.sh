@@ -495,10 +495,7 @@ stderr_hits="$HITS"
 # "scanned nothing" and "found nothing wrong" print the same line, which is
 # how a source scan in this repo has failed open twice.
 #
-# It runs on the COMMENT-FILTERED hits, and that is not tidiness:
-# `main.rs:61` names `std::io::stderr` in a comment about the sink, so an
-# unfiltered control is satisfied by prose the moment `startup_failure`'s
-# real handle is refactored away — the same fail-open check 3 shipped.
+# Filter comments so the control requires a stream handle in code.
 #
 # If a permitted write is legitimately REMOVED, this fails and the removal
 # updates ALLOWED_STDERR in the same commit. That is the intended cost: the

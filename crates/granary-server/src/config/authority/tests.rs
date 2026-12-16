@@ -14,11 +14,15 @@ use std::path::PathBuf;
 
 use granary_core::root::{VolumeName, is_reserved_volume_name};
 
+use super::super::tests::repeated_publisher_key as key;
 use super::{
-    AUTHORITY_SINGLE_PROCESS, AuthorityConfig, ENV_ACCEPT_UNSUPPORTED_FILESYSTEM, ENV_AUTHORITY,
-    ENV_CLIENT_CA, ENV_ENROLLMENT_DIR, ENV_STATE_DIR, ENV_VOLUMES, MAX_PUBLISHER_KEYS,
-    MAX_VALUE_BYTES, MAX_VOLUMES, authority_from, publisher_keys_variable,
+    AuthorityConfig, ENV_ACCEPT_UNSUPPORTED_FILESYSTEM, ENV_AUTHORITY, ENV_CLIENT_CA,
+    ENV_ENROLLMENT_DIR, ENV_STATE_DIR, ENV_VOLUMES, MAX_PUBLISHER_KEYS, MAX_VALUE_BYTES,
+    MAX_VOLUMES, authority_from, publisher_keys_variable,
 };
+
+#[path = "../../../tests/fixtures/authority_config.rs"]
+mod fixture;
 
 /// The four names the predicate requires.
 const REQUIRED: [&str; 4] = [
@@ -39,11 +43,6 @@ const FIXED: [&str; 5] = [
 
 /// The derived name for the volume `alpha`.
 const ALPHA_KEYS: &str = "GRANARY_AUTHORITY_VOLUME_ALPHA_PUBLISHER_KEYS";
-
-/// A well-formed key whose 32 bytes are all `byte`.
-fn key(byte: u8) -> String {
-    format!("ed25519:{}", format!("{byte:02x}").repeat(32))
-}
 
 /// A lookup over a fixed table of raw values.
 fn lookup(pairs: Vec<(String, OsString)>) -> impl Fn(&str) -> Option<OsString> {
@@ -67,26 +66,10 @@ fn from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
 
 /// A complete, valid configuration with the one volume `alpha`.
 fn valid() -> Vec<(String, String)> {
-    vec![
-        (
-            ENV_AUTHORITY.to_owned(),
-            AUTHORITY_SINGLE_PROCESS.to_owned(),
-        ),
-        (
-            ENV_STATE_DIR.to_owned(),
-            "/var/lib/granary/authority".to_owned(),
-        ),
-        (
-            ENV_ENROLLMENT_DIR.to_owned(),
-            "/etc/granary/enrollment".to_owned(),
-        ),
-        (
-            ENV_CLIENT_CA.to_owned(),
-            "/etc/granary/client-ca.pem".to_owned(),
-        ),
-        (ENV_VOLUMES.to_owned(), "alpha".to_owned()),
-        (ALPHA_KEYS.to_owned(), key(1)),
-    ]
+    fixture::SETTINGS
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
 }
 
 /// [`valid`] with `name` replaced by `value`, or removed when `None`.
@@ -134,25 +117,8 @@ fn nothing_set_is_the_authority_free_server() {
 
 #[test]
 fn the_full_configuration_is_read() {
-    let config = accepted(run(vec![
-        (
-            ENV_AUTHORITY.to_owned(),
-            AUTHORITY_SINGLE_PROCESS.to_owned(),
-        ),
-        (
-            ENV_STATE_DIR.to_owned(),
-            "/var/lib/granary/authority".to_owned(),
-        ),
-        (
-            ENV_ENROLLMENT_DIR.to_owned(),
-            "/etc/granary/enrollment".to_owned(),
-        ),
-        (
-            ENV_CLIENT_CA.to_owned(),
-            "/etc/granary/client-ca.pem".to_owned(),
-        ),
-        (ENV_VOLUMES.to_owned(), " alpha , my-vol-2 ".to_owned()),
-        (ALPHA_KEYS.to_owned(), key(1)),
+    let mut settings = with(ENV_VOLUMES, Some(" alpha , my-vol-2 "));
+    settings.extend([
         (
             "GRANARY_AUTHORITY_VOLUME_MY_VOL_2_PUBLISHER_KEYS".to_owned(),
             format!("{} , {}", key(2), key(3)),
@@ -161,7 +127,8 @@ fn the_full_configuration_is_read() {
             ENV_ACCEPT_UNSUPPORTED_FILESYSTEM.to_owned(),
             "true".to_owned(),
         ),
-    ]));
+    ]);
+    let config = accepted(run(settings));
     assert_eq!(
         config.authority_profile,
         super::AuthorityProfile::SingleProcess

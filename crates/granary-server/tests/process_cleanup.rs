@@ -6,8 +6,11 @@
 #[path = "process/output.rs"]
 mod output;
 mod process;
+#[path = "process/signal.rs"]
+mod signal;
 use output::CommandExt as _;
 use process::ChildGuard;
+use signal::send_signal;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -35,9 +38,7 @@ fn assert_gone(pid: u32) {
     let survived = alive(pid);
     if survived {
         // The negative control still owns this planted process.
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
+        let _ = send_signal(pid, "KILL");
     }
     assert!(!survived, "owned child survived guard teardown");
 }
@@ -128,9 +129,7 @@ fn capture_timeout_refuses_and_reaps_child() {
     let _ = std::fs::remove_file(&path);
     let gone = !alive(pid);
     if !gone {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
+        let _ = send_signal(pid, "KILL");
     }
     let refused = result.as_ref().err().map(|e| (e.kind(), e.to_string()));
     assert_eq!(

@@ -458,7 +458,7 @@ async fn intake_discards_proof_when_head_moves_during_the_walk() {
     use std::pin::pin;
 
     use crate::authority::content::intake::{Gate, Outcome, run};
-    use crate::authority::join::{Raced, race};
+    use crate::race::{Raced, race};
     let backend = Arc::new(InMemory::new());
     let store = granary_store::backend::GranaryStore::new(backend.clone());
     let mut objects = Objects::default();

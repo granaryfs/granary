@@ -1,9 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Polling futures together inside the one `run()` future: the join of
-//! the volumes' workers, and the race a worker runs between its
-//! publication step and its answers.
+//! Joining a publication authority's volume workers in one `run()` future.
 //!
 //! Workers are joined, never spawned: every worker is polled from the
 //! same task, in an order fixed by the poll count, so the engine's
@@ -13,11 +11,7 @@
 //! before any of them takes another step (the fence is a plain flag read
 //! in the same task).
 //!
-//! `tokio::join!` and `tokio::select!` are banned in this workspace
-//! (`clippy.toml`): the first takes a fixed number of futures, and the
-//! second picks its branch order from entropy the simulator cannot seed.
-//! These are the dynamic-length join and the fixed-order race the engine
-//! needs, and nothing more.
+//! The worker count is dynamic. `tokio::join!` takes a fixed number of futures.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -101,55 +95,6 @@ impl Future for JoinAll<'_> {
                 return Poll::Pending;
             }
         }
-    }
-}
-
-/// Which of a [`race`]'s two futures finished first.
-#[derive(Debug)]
-pub(crate) enum Raced<A, B> {
-    /// The first.
-    First(A),
-    /// The second.
-    Second(B),
-}
-
-/// Polls `first`, then `second`, on each poll, and finishes with the
-/// first one to finish. Neither is dropped: both are borrowed, so the one
-/// that did not finish stays where its owner pinned it, to be polled
-/// again or driven to its end. The fixed order makes a run a function of
-/// the schedule alone.
-pub(crate) struct Race<'a, A: Future, B: Future> {
-    first: Pin<&'a mut A>,
-    second: Pin<&'a mut B>,
-}
-
-impl<A: Future, B: Future> std::fmt::Debug for Race<'_, A, B> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Race").finish_non_exhaustive()
-    }
-}
-
-/// Race `first` against `second` (see [`Race`]). Neither may have
-/// finished already.
-pub(crate) const fn race<'a, A: Future, B: Future>(
-    first: Pin<&'a mut A>,
-    second: Pin<&'a mut B>,
-) -> Race<'a, A, B> {
-    Race { first, second }
-}
-
-impl<A: Future, B: Future> Future for Race<'_, A, B> {
-    type Output = Raced<A::Output, B::Output>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Poll::Ready(out) = this.first.as_mut().poll(cx) {
-            return Poll::Ready(Raced::First(out));
-        }
-        if let Poll::Ready(out) = this.second.as_mut().poll(cx) {
-            return Poll::Ready(Raced::Second(out));
-        }
-        Poll::Pending
     }
 }
 

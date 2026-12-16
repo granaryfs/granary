@@ -430,10 +430,8 @@ async fn cold_intake_detects_corruption_in_an_inherited_bin() {
     reason = "the test owns the driver and gated submitters in one JoinSet"
 )]
 async fn the_next_validation_slot_goes_to_the_waiting_volume() {
-    use crate::authority::{
-        content::store::BinGate,
-        join::{Raced, race},
-    };
+    use crate::authority::content::store::BinGate;
+    use crate::race::{Raced, race};
     use std::future::{Future, poll_fn};
     use std::pin::pin;
     use std::task::Poll;

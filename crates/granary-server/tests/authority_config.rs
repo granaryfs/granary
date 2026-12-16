@@ -12,6 +12,8 @@
 
 #![cfg(unix)]
 
+#[path = "fixtures/authority_config.rs"]
+mod fixture;
 mod process;
 
 use std::io::Read as _;
@@ -114,31 +116,13 @@ fn assert_authority_startup_refusal(vars: &[(&str, &str)]) {
 
 #[test]
 fn a_complete_authority_configuration_reaches_boot_identity() {
-    assert_authority_startup_refusal(&[
-        (ENV_AUTHORITY, AUTHORITY_SINGLE_PROCESS),
-        (ENV_STATE_DIR, "/var/lib/granary/authority"),
-        (ENV_ENROLLMENT_DIR, "/etc/granary/enrollment"),
-        (ENV_CLIENT_CA, "/"),
-        (ENV_VOLUMES, "alpha"),
-        (
-            "GRANARY_AUTHORITY_VOLUME_ALPHA_PUBLISHER_KEYS",
-            "ed25519:0101010101010101010101010101010101010101010101010101010101010101",
-        ),
-    ]);
+    let vars = fixture::SETTINGS
+        .map(|(name, value)| (name, if name == ENV_CLIENT_CA { "/" } else { value }));
+    assert_authority_startup_refusal(&vars);
 }
 
 fn authority_mode_refusal(settings: &[(&str, &str)], reason: &str) {
-    let mut vars = vec![
-        (ENV_AUTHORITY, AUTHORITY_SINGLE_PROCESS),
-        (ENV_STATE_DIR, "/var/lib/granary/authority"),
-        (ENV_ENROLLMENT_DIR, "/etc/granary/enrollment"),
-        (ENV_CLIENT_CA, "/etc/granary/client-ca.pem"),
-        (ENV_VOLUMES, "alpha"),
-        (
-            "GRANARY_AUTHORITY_VOLUME_ALPHA_PUBLISHER_KEYS",
-            "ed25519:0101010101010101010101010101010101010101010101010101010101010101",
-        ),
-    ];
+    let mut vars = fixture::SETTINGS.to_vec();
     vars.extend_from_slice(settings);
     let (code, stderr) = refusal(&vars);
     assert_eq!(code, Some(EXIT_STARTUP_FAILED), "{stderr}");
@@ -199,17 +183,14 @@ fn authority_configuration_preserves_existing_state_bytes() {
     let log = dir.join("alpha.log");
     std::fs::write(&log, b"unchanged log sentinel").unwrap_or_else(|e| panic!("write: {e}"));
     let path = dir.to_str().unwrap_or_else(|| panic!("test path"));
-    let vars = [
-        (ENV_AUTHORITY, AUTHORITY_SINGLE_PROCESS),
-        (ENV_STATE_DIR, path),
-        (ENV_ENROLLMENT_DIR, path),
-        (ENV_CLIENT_CA, "/"),
-        (ENV_VOLUMES, "alpha"),
-        (
-            "GRANARY_AUTHORITY_VOLUME_ALPHA_PUBLISHER_KEYS",
-            "ed25519:0101010101010101010101010101010101010101010101010101010101010101",
-        ),
-    ];
+    let vars = fixture::SETTINGS.map(|(name, value)| {
+        let value = match name {
+            ENV_STATE_DIR | ENV_ENROLLMENT_DIR => path,
+            ENV_CLIENT_CA => "/",
+            _ => value,
+        };
+        (name, value)
+    });
     assert_authority_startup_refusal(&vars);
     assert_eq!(
         std::fs::read(&marker).unwrap_or_else(|e| panic!("read: {e}")),

@@ -14,16 +14,24 @@
 use super::{
     ENV_AWS_ACCESS_KEY_ID, ENV_AWS_SECRET_ACCESS_KEY, ENV_AWS_SESSION_TOKEN, ENV_STORE,
     ENV_STORE_BUCKET, ENV_STORE_ENDPOINT, ENV_STORE_REGION, STORE_CLIENT_TIMEOUT,
-    STORE_DISPATCH_DEADLINE, STORE_MEMORY, STORE_S3, s3_builder, store_from,
+    STORE_DISPATCH_DEADLINE, STORE_MEMORY, s3_builder, store_from,
 };
 use object_store::aws::AmazonS3ConfigKey;
 use object_store::{ClientConfigKey, ClientOptions};
 use std::time::Duration;
 
+#[path = "../../tests/fixtures/publisher_key.rs"]
+mod publisher_key;
+#[path = "../../tests/fixtures/s3_env.rs"]
+mod s3_env;
+
+pub(super) use publisher_key::repeated_publisher_key;
+use s3_env::settings as s3_env;
+
 /// A lookup over a fixed table. `std::env::set_var` is `unsafe`
 /// under edition 2024 and `unsafe_code` is forbidden workspace-wide,
 /// test targets included — so the environment is never written.
-fn from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+fn from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
     let owned: Vec<(String, String)> = pairs
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -69,15 +77,8 @@ fn memory_store_has_no_deadline() {
 
 #[test]
 fn s3_store_builds_explicitly_and_has_a_deadline() {
-    let config = store_from(&from(&[
-        (ENV_STORE, STORE_S3),
-        (ENV_STORE_BUCKET, "granary"),
-        (ENV_STORE_ENDPOINT, "https://s3.example.invalid"),
-        (ENV_STORE_REGION, "us-east-1"),
-        (ENV_AWS_ACCESS_KEY_ID, "an-id"),
-        (ENV_AWS_SECRET_ACCESS_KEY, "a-secret"),
-    ]))
-    .unwrap_or_else(|reason| panic!("{reason}"));
+    let config = store_from(&from(&s3_env("https://s3.example.invalid")))
+        .unwrap_or_else(|reason| panic!("{reason}"));
     assert_eq!(
         config.dispatch_deadline,
         Some(STORE_DISPATCH_DEADLINE),
@@ -88,33 +89,15 @@ fn s3_store_builds_explicitly_and_has_a_deadline() {
     // Each required variable, missing one at a time: the refusal
     // names it rather than inventing a default.
     for missing in [ENV_STORE_BUCKET, ENV_STORE_ENDPOINT, ENV_STORE_REGION] {
-        let pairs: Vec<(&str, &str)> = [
-            (ENV_STORE, STORE_S3),
-            (ENV_STORE_BUCKET, "granary"),
-            (ENV_STORE_ENDPOINT, "https://s3.example.invalid"),
-            (ENV_STORE_REGION, "us-east-1"),
-        ]
-        .into_iter()
-        .filter(|(k, _)| *k != missing)
-        .collect();
+        let pairs: Vec<_> = s3_env::store_settings("https://s3.example.invalid")
+            .into_iter()
+            .filter(|(k, _)| *k != missing)
+            .collect();
         let reason = store_from(&from(&pairs))
             .err()
             .unwrap_or_else(|| panic!("{missing} has no default"));
         assert!(reason.contains(missing), "{reason}");
     }
-}
-
-/// The `s3:` environment every row below starts from, so a row that
-/// varies one variable is visibly varying one variable.
-fn s3_env(endpoint: &'static str) -> Vec<(&'static str, &'static str)> {
-    vec![
-        (ENV_STORE, STORE_S3),
-        (ENV_STORE_BUCKET, "granary"),
-        (ENV_STORE_ENDPOINT, endpoint),
-        (ENV_STORE_REGION, "us-east-1"),
-        (ENV_AWS_ACCESS_KEY_ID, "an-id"),
-        (ENV_AWS_SECRET_ACCESS_KEY, "a-secret"),
-    ]
 }
 
 /// What the builder ended up holding for one client option.
@@ -131,21 +114,17 @@ fn client_option(builder: &object_store::aws::AmazonS3Builder, key: ClientConfig
 /// change what the store does:
 ///
 /// - ordering `.with_allow_http(..)` BEFORE `.with_client_options(..)`
-///   — the latter REPLACES the builder's options wholesale
-///   (`aws/builder.rs:1050`), so the flag is silently discarded and
+///   — `AmazonS3Builder::with_client_options` replaces the builder's
+///   options wholesale, so the flag is discarded and
 ///   an `http://` endpoint is then refused by the store's own scheme
 ///   check;
 /// - rebinding `.with_timeout(..)` onto a `ClientOptions` value that
 ///   is subsequently dropped, leaving the INHERITED thirty-second
 ///   default — tying the store-client timeout to the dispatch deadline.
 ///
-/// Both survived every unit row here and were caught only by the
-/// thirty-second process test. They are catchable in-crate after all:
-/// `AmazonS3Builder::get_config_value` reads client options back
-/// through `AmazonS3ConfigKey::Client` (`aws/builder.rs:750`), which
-/// is why `s3_builder` is split out of `s3_from` — `build()` erases
-/// the settings into an `Arc<dyn ObjectStore>` and nothing can read
-/// them after that.
+/// `AmazonS3Builder::get_config_value` reads client options through
+/// `AmazonS3ConfigKey::Client`. Check `s3_builder` before `s3_from`
+/// calls `build()` and wraps the store in `Arc<dyn ObjectStore>`.
 ///
 /// **The timeout arm compares against BOTH references.** Equal to a
 /// `ClientOptions` this row builds with [`STORE_CLIENT_TIMEOUT`], and
@@ -379,20 +358,12 @@ fn credentials_are_read_by_name_and_an_empty_value_is_absent() {
 /// behavioural row can catch a regression here — the source is the
 /// only place the difference is visible.
 ///
-/// **What a text scan is NOT, and where that job now lives.** This
-/// row reads presence, never semantics: it can see that
-/// `.with_client_options(` appears once and cannot see the ORDER of
-/// the calls around it, nor which value a `let` bound. Two mutations
-/// that survived every unit row here belong to that blind spot —
-/// `.with_allow_http(..)` ordered AHEAD of the replacement (which
-/// discards it), and `.with_timeout(..)` rebound onto a
-/// `ClientOptions` value that is then dropped. They are now
-/// `the_endpoint_scheme_decides_allow_http_and_the_client_clock_is_set`'s
-/// job, which reads both settings back off the builder through
-/// `AmazonS3ConfigKey::Client` (`aws/builder.rs:750`) in
-/// milliseconds; until it existed they were reachable only through
-/// the thirty-second process test, and the ordering one only
-/// INCIDENTALLY, via a park proof that named the wrong cause. The
+/// The text scan counts `.with_client_options(` calls. It cannot detect
+/// `.with_allow_http(..)` ordered before the replacement (which
+/// discards it) or `.with_timeout(..)` set on a
+/// `ClientOptions` value that is then dropped. The test
+/// `the_endpoint_scheme_decides_allow_http_and_the_client_clock_is_set`
+/// checks both effective settings through `AmazonS3ConfigKey::Client`. The
 /// sweep table below stays a text scan because a swept builder and
 /// an explicit one genuinely do read back identically.
 #[test]
@@ -483,9 +454,8 @@ fn the_s3_builder_is_explicit_and_never_sweeps_the_environment() {
     assert_eq!(
         production.matches(".with_client_options(").count(),
         1,
-        "`with_client_options` REPLACES the builder's options wholesale \
-         (aws/builder.rs:1050), so a second site would silently discard \
-         the first — `allow_http` included"
+        "`AmazonS3Builder::with_client_options` replaces the builder's options wholesale, \
+         so a second call would also replace `allow_http`"
     );
 }
 
@@ -602,29 +572,47 @@ enum Redirected {
 
 /// The server's `s3:` environment against a local endpoint, signed with a
 /// session token: what the deployed path holds.
-fn signed_env(endpoint: &str) -> impl Fn(&str) -> Option<String> {
-    let endpoint = endpoint.to_owned();
-    move |name| {
-        match name {
-            ENV_STORE => Some(STORE_S3),
-            ENV_STORE_BUCKET => Some("granary"),
-            ENV_STORE_ENDPOINT => Some(endpoint.as_str()),
-            ENV_STORE_REGION => Some("us-east-1"),
-            ENV_AWS_ACCESS_KEY_ID => Some("AKIDEXAMPLE"),
-            ENV_AWS_SECRET_ACCESS_KEY => Some("secret"),
-            ENV_AWS_SESSION_TOKEN => Some("session-token"),
-            _ => None,
+fn signed_env(endpoint: &str) -> impl Fn(&str) -> Option<String> + use<> {
+    let pairs: Vec<_> = s3_env::store_settings(endpoint)
+        .into_iter()
+        .chain([
+            (ENV_AWS_ACCESS_KEY_ID, "AKIDEXAMPLE"),
+            (ENV_AWS_SECRET_ACCESS_KEY, "secret"),
+            (ENV_AWS_SESSION_TOKEN, "session-token"),
+        ])
+        .collect();
+    from(&pairs)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StoreMode {
+    Plain,
+    Shielded,
+}
+
+impl StoreMode {
+    const BOTH: [Self; 2] = [Self::Plain, Self::Shielded];
+
+    fn signed_store(
+        self,
+        addr: std::net::SocketAddr,
+    ) -> std::sync::Arc<dyn object_store::ObjectStore> {
+        let get = signed_env(&format!("http://{addr}"));
+        match self {
+            Self::Plain => store_from(&get),
+            Self::Shielded => super::shield::store_from(&get),
         }
-        .map(str::to_owned)
+        .unwrap_or_else(|reason| panic!("{self:?}: {reason}"))
+        .store
     }
 }
 
-/// One GET through the server's own `store_from`, against stub A answering
+/// One GET through the selected server store constructor, against stub A answering
 /// `status` with a `Location` naming stub B, or A itself for a same-origin
 /// redirect. Returns A's view of the request and what the store did. A follow
 /// is checked FIRST each poll, so a follow that then fails still reads as a
 /// follow; and B's backlog is checked after, whatever that race saw.
-async fn get_redirected(status: u16, same_origin: bool) -> (String, Redirected) {
+async fn get_redirected(mode: StoreMode, status: u16, same_origin: bool) -> (String, Redirected) {
     use tokio::io::AsyncWriteExt;
     let a = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -638,9 +626,7 @@ async fn get_redirected(status: u16, same_origin: bool) -> (String, Redirected) 
     } else {
         b.local_addr().expect("b addr")
     };
-    let store = store_from(&signed_env(&format!("http://{a_addr}")))
-        .unwrap_or_else(|reason| panic!("{reason}"))
-        .store;
+    let store = mode.signed_store(a_addr);
     // A same-origin follow arrives as a SECOND connection to A; A reports it
     // here so the store side ends instead of waiting on an answer.
     let (followed_tx, followed_rx) = tokio::sync::oneshot::channel::<()>();
@@ -681,7 +667,9 @@ async fn get_redirected(status: u16, same_origin: bool) -> (String, Redirected) 
     };
     let (head, outcome) = tokio::time::timeout(WITNESS_BOUND, both(serve_a, get))
         .await
-        .unwrap_or_else(|_| panic!("{status}: the exchange did not finish in {WITNESS_BOUND:?}"));
+        .unwrap_or_else(|_| {
+            panic!("{mode:?} {status}: the exchange did not finish in {WITNESS_BOUND:?}")
+        });
     // A connection already in B's backlog is only seen once the reactor has
     // delivered B's readiness, which a zero wait does not give it time to do.
     let b_touched = tokio::time::timeout(Duration::from_millis(100), b.accept())
@@ -700,25 +688,33 @@ async fn get_redirected(status: u16, same_origin: bool) -> (String, Redirected) 
 /// operator configured.
 #[tokio::test]
 async fn the_store_never_follows_a_redirect_and_never_contacts_the_target() {
-    for status in [301_u16, 302, 303, 307, 308] {
-        let (head, outcome) = get_redirected(status, false).await;
-        assert!(
-            head.starts_with("get /granary/x"),
-            "{status}: not the GET: {head}"
-        );
-        assert!(
-            head.contains("x-amz-security-token: session-token"),
-            "{status}: the request was not signed with the session token: {head}"
-        );
-        assert_eq!(outcome, Redirected::Returned { failed: true }, "{status}");
+    for mode in StoreMode::BOTH {
+        for status in [301_u16, 302, 303, 307, 308] {
+            let (head, outcome) = get_redirected(mode, status, false).await;
+            assert!(
+                head.starts_with("get /granary/x"),
+                "{mode:?} {status}: not the GET: {head}"
+            );
+            assert!(
+                head.contains("x-amz-security-token: session-token"),
+                "{mode:?} {status}: the request was not signed with the session token: {head}"
+            );
+            assert_eq!(
+                outcome,
+                Redirected::Returned { failed: true },
+                "{mode:?} {status}"
+            );
+        }
     }
 }
 
 /// The policy is "never", not "never across origins".
 #[tokio::test]
 async fn the_store_does_not_follow_a_same_origin_redirect_either() {
-    let (_, outcome) = get_redirected(307, true).await;
-    assert_eq!(outcome, Redirected::Returned { failed: true });
+    for mode in StoreMode::BOTH {
+        let (_, outcome) = get_redirected(mode, 307, true).await;
+        assert_eq!(outcome, Redirected::Returned { failed: true }, "{mode:?}");
+    }
 }
 
 /// The control for the two rows above: an ordinary signed GET through the same
@@ -726,14 +722,18 @@ async fn the_store_does_not_follow_a_same_origin_redirect_either() {
 /// request cannot pass them.
 #[tokio::test]
 async fn an_ordinary_store_get_still_succeeds() {
+    for mode in StoreMode::BOTH {
+        assert_ordinary_store_get(mode).await;
+    }
+}
+
+async fn assert_ordinary_store_get(mode: StoreMode) {
     use tokio::io::AsyncWriteExt;
     let a = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = a.local_addr().expect("addr");
-    let store = store_from(&signed_env(&format!("http://{addr}")))
-        .unwrap_or_else(|reason| panic!("{reason}"))
-        .store;
+    let store = mode.signed_store(addr);
     let serve = async {
         let (mut stream, _) = a.accept().await.expect("accept");
         let head = request_head(&mut stream).await;
@@ -759,11 +759,11 @@ async fn an_ordinary_store_get_still_succeeds() {
     };
     let (head, body) = tokio::time::timeout(WITNESS_BOUND, both(serve, get))
         .await
-        .unwrap_or_else(|_| panic!("the exchange did not finish in {WITNESS_BOUND:?}"));
-    assert_eq!(body.as_deref(), Ok(&b"hello"[..]), "{head}");
+        .unwrap_or_else(|_| panic!("{mode:?}: the exchange did not finish in {WITNESS_BOUND:?}"));
+    assert_eq!(body.as_deref(), Ok(&b"hello"[..]), "{mode:?}: {head}");
     assert!(
         head.contains("x-amz-security-token: session-token"),
-        "{head}"
+        "{mode:?}: {head}"
     );
 }
 

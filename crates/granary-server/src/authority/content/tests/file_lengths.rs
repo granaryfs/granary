@@ -800,7 +800,7 @@ async fn pool_full_of_landed_proofs_does_not_starve_staged_attempts() {
 
 #[tokio::test]
 async fn two_staged_attempts_and_one_landed_proof_under_pressure() {
-    use crate::authority::join::{Raced, race};
+    use crate::race::{Raced, race};
 
     let (store_a, head_a, _) = volume(400);
     let (store_b, head_b, _) = volume(400);
@@ -881,7 +881,7 @@ async fn rotating_an_intake_slice_keeps_partially_verified_lengths_and_the_ticke
 
 #[tokio::test]
 async fn cancelled_validation_holds_its_slot_until_detached_lengths_are_dropped() {
-    use crate::authority::join::{Raced, race};
+    use crate::race::{Raced, race};
     use tokio::sync::oneshot;
 
     struct DiscardedProof {

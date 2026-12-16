@@ -1,0 +1,286 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use std::future::{pending, poll_fn};
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::Poll;
+
+use granary_core::hash::GrainId;
+use granary_net::accept::Listener;
+use granary_server::config::shield::{
+    self, ENV_SHIELD, ENV_SHIELD_CEILING_BYTES, ENV_SHIELD_EXPECT_ROOT, ENV_SHIELD_MAX_WORK,
+    ENV_SHIELD_PUBLISHER_KEYS, ENV_SHIELD_SEQ, ENV_SHIELD_VOLUME,
+};
+use granary_store::shield::{ShieldConfig, ShieldMode, ShieldedStore};
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::{Method, Request, StatusCode, header};
+use hyper_util::rt::TokioIo;
+use object_store::memory::InMemory;
+
+use super::{
+    BASE, GrainService, GranaryStore, OsSecureRandom, Standalone, standalone_write_policy,
+    wire_snapshot_env,
+};
+use crate::shield_test_release as release;
+use output::CommandExt as _;
+use wire_snapshot::{assert_drained_server_snapshot, request_server_snapshot};
+
+#[path = "../../tests/process/output.rs"]
+mod output;
+#[path = "../../tests/process/mod.rs"]
+mod process;
+#[path = "../../tests/fixtures/shield_config.rs"]
+#[expect(dead_code, reason = "the readiness tests use a complete configuration")]
+mod shield_config;
+#[path = "../../tests/fixtures/wire_snapshot.rs"]
+mod wire_snapshot;
+
+const READINESS: &str = "\"message\":\"listening\"";
+const BOUND_ADDR: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 9000);
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the HTTP connection tasks drive both sides of the in-memory transport"
+)]
+async fn standalone_write_policy_refuses_put_on_shielded_delivery()
+-> Result<(), Box<dyn std::error::Error>> {
+    let origin = Arc::new(InMemory::new());
+    let store = Arc::new(ShieldedStore::new(
+        GranaryStore::new(origin.clone()),
+        ShieldConfig {
+            mode: ShieldMode::Collapse,
+            max_extent: 1024,
+            max_fills: 1,
+            max_waiters_per_fill: 1,
+            retain_max_bytes: 0,
+            retain_max_entries: 0,
+        },
+    ));
+    let service = GrainService::with_deadline(store, BASE, 2, None).with_shielded_delivery();
+    let service = standalone_write_policy(service, false);
+    let (client, server) = tokio::io::duplex(4096);
+    let bytes = Bytes::from_static(b"metadata to write");
+    let id = GrainId::of(&bytes);
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/volume/shield-test/meta/{id}"))
+        .header(header::HOST, "localhost")
+        .body(Full::new(bytes))?;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(server), service),
+        );
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(client)).await?;
+        tasks.spawn(connection);
+        let response = sender.send_request(request).await?;
+        while let Some(result) = tasks.join_next().await {
+            result??;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(response)
+    })
+    .await??;
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::ALLOW)
+            .and_then(|allow| allow.to_str().ok()),
+        Some("GET")
+    );
+    assert!(matches!(
+        GranaryStore::new(origin).get_meta("shield-test", &id).await,
+        Err(granary_core::rootstore::RootStoreError::NotFound)
+    ));
+    Ok(())
+}
+
+#[test]
+fn shielded_readiness_observes_shutdown_after_verification()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_shutdown_at_readiness(
+        "shielded_readiness_observes_shutdown_after_verification",
+        Readiness::CancelShielded,
+    )
+}
+
+#[test]
+fn unshielded_readiness_drains_with_shutdown_already_pending()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_shutdown_at_readiness(
+        "unshielded_readiness_drains_with_shutdown_already_pending",
+        Readiness::DrainPlain,
+    )
+}
+
+#[test]
+fn shielded_readiness_probes_shutdown_before_starting_stats()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_shutdown_at_readiness(
+        "shielded_readiness_probes_shutdown_before_starting_stats",
+        Readiness::DrainShielded,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Readiness {
+    CancelShielded,
+    DrainPlain,
+    DrainShielded,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the process ID isolates the wire snapshot fixture directory"
+)]
+fn check_shutdown_at_readiness(
+    test: &str,
+    case: Readiness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const SHUTDOWN: &str = "GRANARY_TEST_SHIELDED_READINESS_SHUTDOWN";
+    if std::env::var_os(SHUTDOWN).is_some() {
+        return serve_at_readiness(case);
+    }
+
+    let dir = std::env::temp_dir().join(format!("granary-{test}-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let snapshot = dir.join("wire-snapshot.json");
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", &format!("tests::{test}")])
+        .env_clear()
+        .env(SHUTDOWN, "1");
+    if !matches!(case, Readiness::DrainPlain) {
+        let origin = Arc::new(InMemory::new());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (root, _) = runtime.block_on(release::seed(origin, &dir))?;
+        command.envs(shield_config::shield_env("collapse", root, 1_048_576));
+        command.env(granary_server::config::ENV_STORE, "s3:");
+    }
+    let output = request_server_snapshot(&mut command, &snapshot, test).guarded_output()?;
+    let snapshot_exists = snapshot.try_exists()?;
+    let wire = std::fs::read_to_string(&snapshot);
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(
+        output.status.code(),
+        Some(granary_server::EXIT_DRAINED),
+        "{output:?}"
+    );
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        log.lines().any(|line| line == "running 1 test"),
+        "expected exactly one matching child test: {log}"
+    );
+    if !matches!(case, Readiness::DrainPlain) {
+        assert!(log.contains("origin shield enabled"), "{log}");
+    }
+    if matches!(case, Readiness::CancelShielded) {
+        assert!(!snapshot_exists, "canceled startup wrote a wire snapshot");
+        assert!(
+            !log.contains(READINESS),
+            "shutdown announced readiness: {log}"
+        );
+        assert!(
+            log.contains(
+                "\"message\":\"standalone read-only policy refuses storage writes without an authority\""
+            ),
+            "missing configured write policy: {log}"
+        );
+    } else {
+        let wire = wire.unwrap_or_else(|error| {
+            panic!("clean drain did not write the wire snapshot: {error}\n{log}")
+        });
+        assert_drained_server_snapshot(&wire, test, BOUND_ADDR.into(), 0);
+        assert!(
+            log.contains(READINESS),
+            "startup did not announce readiness: {log}"
+        );
+    }
+    Ok(())
+}
+
+fn serve_at_readiness(case: Readiness) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let grant_host = granary_server::DebugGrantHost::new(&mut OsSecureRandom::new())
+        .unwrap_or_else(|error| panic!("incarnation: {error}"));
+    let (capture, _) = grant_host.subscriber(
+        tracing_subscriber::EnvFilter::new("info"),
+        granary_server::lossy_stderr(),
+        false,
+    );
+    // Write events synchronously so an immediate exit cannot drop readiness.
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::fmt().json().finish());
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+    let wire_env = wire_snapshot_env()
+        .ok_or_else(|| std::io::Error::other("missing wire snapshot settings"))?;
+    let origin = Arc::new(InMemory::new());
+    let shield = shield::from_env(false, false)?;
+    if shield.is_some() {
+        let child_dir = Path::new(&wire_env.0).with_file_name("child-release");
+        std::fs::create_dir(&child_dir)?;
+        runtime.block_on(release::seed(origin.clone(), &child_dir))?;
+    }
+    let metrics = runtime.metrics();
+    let before = metrics.num_alive_tasks();
+    let bound = OnceLock::new();
+    let probed = AtomicBool::new(false);
+    let signalled = poll_fn(|_| {
+        if bound.get().is_none() {
+            return Poll::Pending;
+        }
+        if matches!(case, Readiness::DrainShielded) && !probed.swap(true, Ordering::Relaxed) {
+            assert_eq!(
+                metrics.num_alive_tasks(),
+                before,
+                "stats started before readiness"
+            );
+            return Poll::Pending;
+        }
+        Poll::Ready(())
+    });
+    Standalone {
+        runtime,
+        tls: Arc::new(tls),
+        listen: "127.0.0.1:0".to_owned(),
+        grant_host,
+        capture,
+        allow_unauthenticated_writes: false,
+        shield_wire_env: Some(wire_env),
+    }
+    .run(
+        shield,
+        GranaryStore::new(origin),
+        None,
+        2,
+        signalled,
+        |_runtime, _listen| {
+            assert!(bound.set(()).is_ok());
+            (IdleListener, BOUND_ADDR.into())
+        },
+    );
+}
+
+struct IdleListener;
+
+impl Listener for IdleListener {
+    type Io = tokio::io::DuplexStream;
+
+    async fn accept(&mut self) -> std::io::Result<Self::Io> {
+        pending().await
+    }
+}

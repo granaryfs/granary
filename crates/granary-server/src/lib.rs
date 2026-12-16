@@ -150,6 +150,7 @@ pub(crate) mod policy;
 pub(crate) mod principal;
 pub(crate) mod protected_dir;
 pub(crate) mod protected_replace;
+mod race;
 pub(crate) mod serve;
 pub(crate) mod sink;
 pub(crate) mod support;

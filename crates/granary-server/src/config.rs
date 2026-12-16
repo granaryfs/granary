@@ -43,14 +43,20 @@
 //! **The publication authority's configuration is [`authority`]'s**, read
 //! by the same convention: named variables, a lookup seam, a refusal that
 //! names the variable.
+//! The standalone origin shield's configuration is in [`shield`].
 
 pub mod authority;
+pub mod shield;
 
+use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
 use std::time::Duration;
 
+use granary_net::config::{SIGNING_KEY_LEN, parse_key_set};
+use granary_store::http_client::NoRedirectConnector;
 use object_store::ClientOptions;
 use object_store::aws::AmazonS3Builder;
+use object_store::client::HttpConnector;
 use object_store::memory::InMemory;
 use object_store::{ObjectStore, RetryConfig};
 
@@ -65,49 +71,23 @@ pub const STORE_MEMORY: &str = "memory:";
 /// variables below and credentialed by name.
 pub const STORE_S3: &str = "s3:";
 
+/// Whether standalone serving admits storage writes from unauthenticated peers.
+pub const ENV_ALLOW_UNAUTHENTICATED_WRITES: &str = "GRANARY_ALLOW_UNAUTHENTICATED_WRITES";
+
 /// The S3 bucket. Required by [`STORE_S3`].
 ///
-/// **THE BUCKET MUST ALREADY EXIST. This server never creates it.**
-/// Nothing in the startup path or in any handler issues a
-/// `CreateBucket`, and the store client cannot: `AmazonS3Builder` builds
-/// an object client, not an admin client. A server pointed at a bucket
-/// that is not there starts, binds, logs its readiness line and then
-/// fails every store call for as long as it runs. Before this documentation, that fact
-/// lived in ONE place — a comment in `scripts/minio-harness.sh`, which
-/// pre-creates `granary-test` and is the only reason the first real
-/// run worked — so an operator reading this variable's documentation had
-/// no way to learn it.
+/// The bucket must already exist. The server uses an S3 object client and
+/// never issues `CreateBucket`.
 ///
-/// **A startup PROBE was considered and REFUSED**, and the refusal is
-/// recorded here because the next person to meet a `500` from a missing
-/// bucket will propose it again. Three reasons, each sufficient:
+/// Unshielded S3 serving starts without probing the bucket. A probe cannot
+/// reliably distinguish a missing bucket from a temporary outage, so the
+/// server handles store failures per request. The shipped-binary test
+/// `the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store`
+/// checks that an unresponsive endpoint allows startup and that the dispatch
+/// deadline returns `503`/`unavailable` on stalled requests.
 ///
-/// 1. **It reverses a tested, settled property.**
-///    `tests/shipped_store_config.rs` drives the shipped binary at an
-///    endpoint that accepts and never answers and asserts that it
-///    STARTS and then answers `503`/`unavailable` per request; its own
-///    header states the design — "the store constructs lazily, so
-///    pointing it at an endpoint that never answers changes nothing
-///    about startup and everything about the first request". A probe
-///    makes that row's premise false.
-/// 2. **The dispatch-deadline rationale here says the same thing about the
-///    bucket specifically**: [`STORE_CLIENT_TIMEOUT`]'s note ends "a
-///    quiet bucket is not a defect in this server". Refusing to boot
-///    over one contradicts it.
-/// 3. **A probe cannot tell "missing" from "transiently
-///    unreachable".** Both answer the same way from here, so a probe
-///    that fails closed converts every dependency blip into a boot
-///    crash-loop — strictly worse availability than serving and
-///    refusing per request, and another instance of a control added for one
-///    failure creating another, here in availability. A probe that
-///    fails OPEN on the ambiguity diagnoses nothing and is the current
-///    behaviour with a delay.
-///
-/// The per-request failure is what has to be DIAGNOSABLE, and that half
-/// is `handlers.rs`'s: see the `internal failure` event its three
-/// funnels emit, which carry the store's own text — or, when the store
-/// answered `Ok` with something its contract forbids, the rule it broke
-/// — where the wire may not.
+/// With the origin shield enabled, [`shield::Shield::build`] verifies the
+/// configured release against the bucket before the server binds.
 pub const ENV_STORE_BUCKET: &str = "GRANARY_STORE_BUCKET";
 
 /// The S3 endpoint URL, scheme included. Required by [`STORE_S3`]; its
@@ -135,49 +115,24 @@ const SCHEME_HTTP: &str = "http://";
 /// The TLS endpoint scheme, lowercase. As [`SCHEME_HTTP`].
 const SCHEME_HTTPS: &str = "https://";
 
-/// The longest one seam dispatch against a NETWORK store may take
-/// before the request is answered `503`/`unavailable` (§5.10, "refusing
-/// load").
+/// The deadline for a seam dispatch against a network store. At the
+/// cutoff the adapter stops polling the dispatch and answers
+/// `503`/`unavailable` (§5.10, "refusing load").
 ///
-/// **A bound on the AWAIT, not a retry budget.** The store below it has
-/// its own retries and its own per-request clocks; what this covers is
-/// the whole of them, so a request cannot outlive it however many
-/// attempts happen underneath. Thirty seconds is generous for a bucket
-/// that is answering and short enough that a bucket that is not stops
-/// holding a connection, a write charge and a verify permit.
+/// The deadline covers the store's entire await, including retries. A
+/// synchronous poll already in progress runs to its next yield or
+/// completion. The adapter checks the cutoff before using its result.
 pub const STORE_DISPATCH_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The store client's OWN per-request clock — set HERE
-/// rather than inherited from `object_store`'s default.
+/// The store client's deadline for a single HTTP request.
 ///
-/// **This is a DIFFERENT clock from [`STORE_DISPATCH_DEADLINE`], and the
-/// gap between them is the point.** The dispatch deadline bounds the await
-/// this server performs; the value below bounds the single HTTP request
-/// the store performs underneath it. Both are tokio timers on the same
-/// runtime, and `tokio::time::timeout` polls its inner future BEFORE its
-/// own delay — so whichever clock is shorter decides what the peer is
-/// told, and at equal values the inner one wins the tie.
-///
-/// **MEASURED, 2026-08-19.** `object_store` 0.14.1's
-/// `ClientOptions::default()` sets `timeout` to thirty seconds, the same
-/// figure as [`STORE_DISPATCH_DEADLINE`]. Against a stalled endpoint the
-/// two expired in the same timer tick, and the answer then depended on
-/// whether the store's retry loop swallowed its own expiry: a listing is
-/// a safe method and is retried, so the dispatch deadline fired and the peer saw
-/// `503`/`unavailable`; a conditional `PUT` is marked non-idempotent by
-/// `aws/mod.rs`, so its single attempt ERRORED and the peer saw
-/// `HTTP/1.1 500 Internal Server Error` with `granary-error: internal`
-/// after 30.66 s. §5.10 wants the first: `unavailable` says "refusing
-/// load, retry later", `internal` says "this server has a defect", and a
-/// quiet bucket is not a defect in this server.
-///
-/// **Sixty seconds, so the DISPATCH DEADLINE OWNS THE REFUSAL TOKEN.** Doubling the
-/// store's clock does not lengthen any request — the dispatch deadline still answers at
-/// thirty — it removes the tie, so every seam stall renders §5.10's
-/// status whatever the operation's idempotency. What the value must
-/// never be is *below* the deadline: there the store's clock decides the
-/// status instead of ours, and the write paths silently go back to
-/// `500`.
+/// Tokio's timeout polls its inner future before its timer. The adapter
+/// checks [`STORE_DISPATCH_DEADLINE`]'s cutoff before each dispatch poll
+/// and returns `503`/`unavailable` for results observed at or after it.
+/// A store timeout observed earlier can still determine the response,
+/// including `500`/`internal` for a conditional write the store does not
+/// retry. The compile-time comparison keeps the HTTP clock longer than
+/// the dispatch clock so a stalled request reaches the adapter cutoff.
 ///
 /// Seconds and not `from_mins(1)`: the figure only means anything beside
 /// [`STORE_DISPATCH_DEADLINE`]'s thirty, and two units make the
@@ -239,6 +194,13 @@ pub fn store_from_env() -> Result<StoreConfig, String> {
 /// `unsafe_code`, so a row cannot plant a variable — which is the reason
 /// the lookup is a parameter at all.
 fn store_from(get: &dyn Fn(&str) -> Option<String>) -> Result<StoreConfig, String> {
+    store_from_with(get, NoRedirectConnector)
+}
+
+fn store_from_with(
+    get: &dyn Fn(&str) -> Option<String>,
+    connector: impl HttpConnector,
+) -> Result<StoreConfig, String> {
     let discriminant = get(ENV_STORE).ok_or_else(|| {
         format!("{ENV_STORE} is not set; it names the store form, {STORE_MEMORY:?} or {STORE_S3:?}")
     })?;
@@ -252,7 +214,7 @@ fn store_from(get: &dyn Fn(&str) -> Option<String>) -> Result<StoreConfig, Strin
                 ignored_proxy_variables: Vec::new(),
             })
         }
-        STORE_S3 => s3_from(get),
+        STORE_S3 => s3_from(get, connector),
         other => Err(format!(
             "{ENV_STORE}={other:?} is not a store form this build can open; \
              the forms are {STORE_MEMORY:?} and {STORE_S3:?}"
@@ -268,10 +230,19 @@ pub(crate) fn store_from_lookup(
 }
 
 /// The S3 form: every parameter named, nothing swept.
-fn s3_from(get: &dyn Fn(&str) -> Option<String>) -> Result<StoreConfig, String> {
+fn s3_from(
+    get: &dyn Fn(&str) -> Option<String>,
+    connector: impl HttpConnector,
+) -> Result<StoreConfig, String> {
     let builder = s3_builder(get)?;
     let build_error = |error| format!("{ENV_STORE}={STORE_S3:?}: {error}");
-    let store = builder.clone().build().map_err(build_error)?;
+    // Both data connectors reuse NoRedirectConnector. A cross-origin
+    // redirect could otherwise forward the signed request's session token.
+    let store = builder
+        .clone()
+        .with_http_connector(connector)
+        .build()
+        .map_err(build_error)?;
     let single_attempt = builder
         .with_http_connector(crate::authority::BoundedListingConnector)
         .with_retry(RetryConfig {
@@ -307,21 +278,15 @@ fn s3_builder(get: &dyn Fn(&str) -> Option<String>) -> Result<AmazonS3Builder, S
     // up and then answers `500` to everything.
     let allow_http = scheme_allows_http(&endpoint)?;
 
-    // THE CLIENT'S OWN OPTIONS, CONSTRUCTED HERE AND IN ONE VALUE.
-    // `AmazonS3Builder::with_client_options` REPLACES whatever the
-    // builder held (`aws/builder.rs:1050`), and the builder's own
-    // `with_allow_http` is nothing but a setter on that same value
-    // (`aws/builder.rs:944`) — so two call sites would mean the later
-    // one silently discarded the earlier, with the endpoint's scheme as
-    // the thing quietly dropped. One value, both settings, no ordering
-    // to get wrong.
+    // `AmazonS3Builder::with_client_options` replaces the entire
+    // `ClientOptions` value, including the flag set by the builder's
+    // `with_allow_http`. Set the timeout and scheme policy on that value
+    // before passing it to the builder.
     //
-    // `ClientOptions::default()` is not a sweep: its `Default` impl
-    // (`client/mod.rs:368-406`) assigns literals and reads no
-    // environment variable. It is the base rather than
-    // `ClientOptions::new()` for the connect timeout and the HTTP/1
-    // pin that come with it; what this file overrides is the one figure
-    // that decides a wire status.
+    // The `Default` implementation for `ClientOptions` supplies the
+    // connection timeout and HTTP/1 default without reading environment
+    // variables. Override the request timeout to keep the dispatch
+    // deadline in charge of stalled requests.
     let client_options = ClientOptions::default()
         .with_timeout(STORE_CLIENT_TIMEOUT)
         // THE ONLY `allow_http` SITE, and its input is the endpoint the
@@ -332,15 +297,6 @@ fn s3_builder(get: &dyn Fn(&str) -> Option<String>) -> Result<AmazonS3Builder, S
         .with_allow_http(allow_http);
 
     let mut builder = AmazonS3Builder::new()
-        // Never follows a redirect. This path holds the real bucket
-        // credentials, and a signed request would otherwise carry its session
-        // token to whatever origin a 3xx names; reqwest strips only
-        // `Authorization`. A setting the connector cannot honour refuses at
-        // `build()`, which startup runs, so it is a startup failure. It also
-        // ignores ambient proxy variables (reported in `StoreConfig`), and it
-        // does not shuffle resolved addresses, so pooled connections are not
-        // spread across the endpoint's IPs.
-        .with_http_connector(granary_store::http_client::NoRedirectConnector)
         .with_bucket_name(bucket)
         .with_endpoint(&endpoint)
         .with_region(region)
@@ -416,6 +372,52 @@ fn required(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<String, 
             "{name} is not set; {ENV_STORE}={STORE_S3:?} needs it"
         )),
     }
+}
+
+fn env_text(
+    name: &str,
+    value: OsString,
+    invalid_utf8: impl FnOnce(&str, &OsStr) -> String,
+) -> Result<String, String> {
+    value.into_string().map_err(|raw| invalid_utf8(name, &raw))
+}
+
+const MAX_CONFIG_VALUE_BYTES: usize = 8 * 1024;
+
+fn bounded_env_value(
+    value: OsString,
+    too_long: impl FnOnce(usize) -> String,
+) -> Result<OsString, String> {
+    if value.len() > MAX_CONFIG_VALUE_BYTES {
+        return Err(too_long(value.len()));
+    }
+    Ok(value)
+}
+
+/// The most publisher keys that can be configured for a volume.
+pub const MAX_PUBLISHER_KEYS: usize = 8;
+
+fn parse_publisher_keys(
+    name: &str,
+    value: &str,
+    too_many: impl FnOnce(usize) -> String,
+) -> Result<Vec<[u8; SIGNING_KEY_LEN]>, String> {
+    let keys = parse_key_set(value).map_err(|error| format!("{name}: {error}"))?;
+    if keys.len() > MAX_PUBLISHER_KEYS {
+        return Err(too_many(keys.len()));
+    }
+    Ok(keys)
+}
+
+pub(crate) fn positive_decimal(value: &str) -> Result<u64, &'static str> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("expected unsigned decimal integers");
+    }
+    let number = value.parse::<u64>().map_err(|_| "integer overflow")?;
+    if number == 0 {
+        return Err("values must be positive");
+    }
+    Ok(number)
 }
 
 #[cfg(test)]

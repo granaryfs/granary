@@ -62,7 +62,10 @@ use std::path::PathBuf;
 
 use crate::controls::ControlsConfig;
 use granary_core::root::VolumeName;
-use granary_net::config::{SIGNING_KEY_LEN, parse_key_set};
+use granary_net::config::SIGNING_KEY_LEN;
+
+pub use super::MAX_PUBLISHER_KEYS;
+use super::{MAX_CONFIG_VALUE_BYTES, bounded_env_value, env_text, parse_publisher_keys};
 
 /// The predicate: set to [`AUTHORITY_SINGLE_PROCESS`] to host an
 /// authority in this process.
@@ -105,13 +108,10 @@ pub const PUBLISHER_KEYS_SUFFIX: &str = "_PUBLISHER_KEYS";
 /// The most volumes one authority serves.
 pub const MAX_VOLUMES: usize = 64;
 
-/// The most publisher keys one volume carries.
-pub const MAX_PUBLISHER_KEYS: usize = 8;
-
 /// The longest value any authority variable may hold, in bytes. A full
 /// key list is under 700 bytes and a full volume list under 4 KiB, so
 /// the bound refuses nothing legitimate.
-pub const MAX_VALUE_BYTES: usize = 8 * 1024;
+pub const MAX_VALUE_BYTES: usize = MAX_CONFIG_VALUE_BYTES;
 
 const _: () = assert!(
     MAX_VOLUMES * (granary_core::root::VOLUME_NAME_MAX + 1) <= MAX_VALUE_BYTES,
@@ -287,18 +287,18 @@ pub fn authority_from(
 
 /// `name`'s raw value, or a refusal when it exceeds [`MAX_VALUE_BYTES`].
 fn bounded(get: &dyn Fn(&str) -> Option<OsString>, name: &str) -> Result<Option<OsString>, String> {
-    match get(name) {
-        Some(value) if value.len() > MAX_VALUE_BYTES => Err(format!(
-            "{name} is {} bytes; no authority variable may exceed {MAX_VALUE_BYTES}",
-            value.len()
-        )),
-        other => Ok(other),
-    }
+    get(name)
+        .map(|value| {
+            bounded_env_value(value, |len| {
+                format!("{name} is {len} bytes; no authority variable may exceed {MAX_VALUE_BYTES}")
+            })
+        })
+        .transpose()
 }
 
 /// `value` as text, or a refusal naming `name` when it is not UTF-8.
 fn text(name: &str, value: OsString) -> Result<String, String> {
-    value.into_string().map_err(|raw| {
+    env_text(name, value, |name, raw| {
         format!(
             "{name} is set but is not valid UTF-8 ({}); it must be legible text",
             raw.display()
@@ -349,8 +349,7 @@ fn volume_list(list: &str) -> Result<Vec<VolumeName>, String> {
 }
 
 /// `volume`'s publisher keys from its derived variable: required,
-/// 1..=[`MAX_PUBLISHER_KEYS`] keys, no duplicates. `parse_key_set` checks
-/// the syntax of each key; the count and the duplicates are checked here.
+/// 1..=[`MAX_PUBLISHER_KEYS`] distinct keys.
 fn publisher_keys(
     get: &dyn Fn(&str) -> Option<OsString>,
     volume: &VolumeName,
@@ -370,13 +369,9 @@ fn publisher_keys(
             volume.as_str()
         ));
     }
-    let keys = parse_key_set(&list).map_err(|error| format!("{name}: {error}"))?;
-    if keys.len() > MAX_PUBLISHER_KEYS {
-        return Err(format!(
-            "{name} holds {} keys; a volume carries at most {MAX_PUBLISHER_KEYS}",
-            keys.len()
-        ));
-    }
+    let keys = parse_publisher_keys(&name, &list, |count| {
+        format!("{name} holds {count} keys; a volume carries at most {MAX_PUBLISHER_KEYS}")
+    })?;
     for (index, key) in keys.iter().enumerate() {
         if keys.iter().take(index).any(|earlier| earlier == key) {
             return Err(format!("{name} lists the same key more than once"));

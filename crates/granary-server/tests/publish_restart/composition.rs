@@ -41,6 +41,7 @@ use tokio_rustls::TlsConnector;
 
 use super::backend::Proxy;
 use super::listener::owns_listener;
+use super::signal::send_signal;
 use super::support::HOST_DRAIN;
 use super::support::{
     Fixture, Process, Rendezvous, SEED, Scratch, WAIT, base_url, hex, seed_public, wait_report,
@@ -573,23 +574,15 @@ impl Composition {
     }
     pub(super) fn signal_stop(&self) {
         assert!(
-            Command::new("/bin/kill")
-                .args(["-TERM", &self.host.as_ref().unwrap().id().to_string()])
-                .status()
+            send_signal(self.host.as_ref().unwrap().id(), "TERM")
                 .unwrap()
                 .success()
         );
     }
     pub(super) async fn stop(&mut self) {
-        let host = self.host.take().unwrap();
         // The test child uses the production signal trigger and host clean stop.
-        assert!(
-            Command::new("/bin/kill")
-                .args(["-TERM", &host.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        self.signal_stop();
+        let host = self.host.take().unwrap();
         let out = host.host_output().await;
         super::support::assert_exit(&out, 0);
     }

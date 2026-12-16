@@ -17,6 +17,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use super::{pipe::fill_nonblocking_pipe, signal::send_signal};
+
 const START_BOUND: Duration = Duration::from_secs(20);
 const EXIT_BOUND: Duration = Duration::from_secs(3);
 const SENTINEL: &[u8] = b"local-signal-sentinel";
@@ -94,26 +96,6 @@ fn loopback_environment() -> (PathBuf, String, String, String) {
     (binary, endpoint, pin, root_key)
 }
 
-fn fill(holder: &mut File) -> usize {
-    let mut bytes = 0;
-    loop {
-        match holder.write(&[0; 4096]) {
-            Ok(0) => panic!("pipe fill made no progress"),
-            Ok(size) => bytes += size,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(error) => panic!("pipe fill failed before backpressure: {:?}", error.kind()),
-        }
-    }
-    assert!(bytes >= 4096, "nonempty kernel pipe capacity premise");
-    assert!(
-        holder
-            .write(&[0])
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
-        "one-byte fullness probe must refuse"
-    );
-    bytes
-}
-
 fn blocked_writer(pid: u32) -> bool {
     let tasks = fs::read_dir(format!("/proc/{pid}/task"))
         .unwrap_or_else(|_| panic!("owned live child tasks available"));
@@ -156,7 +138,11 @@ fn sigterm_unmounts_with_local_stderr_backpressured_and_file_logging() {
                     .custom_flags(libc::O_NONBLOCK)
                     .open(&fifo)
                     .unwrap();
-                let filled = if blocked { fill(&mut holder) } else { 0 };
+                let filled = if blocked {
+                    fill_nonblocking_pipe(&mut holder)
+                } else {
+                    0
+                };
                 let stderr = File::options().write(true).open(&fifo).unwrap();
                 let mut command = Command::new(&binary);
                 command
@@ -266,11 +252,7 @@ fn sigterm_unmounts_with_local_stderr_backpressured_and_file_logging() {
                 }
                 let signalled = Instant::now();
                 assert!(
-                    Command::new("/bin/kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .status()
-                        .unwrap()
-                        .success(),
+                    send_signal(pid, "TERM").unwrap().success(),
                     "SIGTERM delivered only to owned child"
                 );
                 let status = loop {

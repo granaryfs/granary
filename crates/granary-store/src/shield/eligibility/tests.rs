@@ -113,12 +113,22 @@ enum Layout {
 // Both releases use the same bin. Only the signed manifest selects
 // which of the two file versions the shield may share.
 fn release(seq: u64, layout: Layout) -> Release {
-    let first = node(OLD, layout == Layout::Conflict);
-    let second = node(NEW, false);
-    release_with_nodes(seq, layout, &first, &second)
+    release_with_parent(seq, layout, (seq > 1).then(|| GrainId::of(b"parent")))
 }
 
-fn release_with_nodes(seq: u64, layout: Layout, first: &[u8], second: &[u8]) -> Release {
+fn release_with_parent(seq: u64, layout: Layout, parent: Option<GrainId>) -> Release {
+    let first = node(OLD, layout == Layout::Conflict);
+    let second = node(NEW, false);
+    release_with_nodes(seq, layout, parent, &first, &second)
+}
+
+fn release_with_nodes(
+    seq: u64,
+    layout: Layout,
+    parent: Option<GrainId>,
+    first: &[u8],
+    second: &[u8],
+) -> Release {
     let mut origin = Origin::new(true);
     let manifest_root = GrainId::of(if seq == 1 { first } else { second });
     let mut codec = GrainCodec::new().unwrap_or_else(|e| panic!("{e}"));
@@ -183,7 +193,7 @@ fn release_with_nodes(seq: u64, layout: Layout, first: &[u8], second: &[u8]) -> 
     } else {
         encode_binmap_index(0, table, &[shard])
     };
-    let mut doc = draft(VOLUME, seq, (seq > 1).then(|| GrainId::of(b"parent")));
+    let mut doc = draft(VOLUME, seq, parent);
     doc.manifest_root = manifest_root;
     doc.binmap_index = meta(index.unwrap_or_else(|e| panic!("{e}")));
     let signer = SigningKey::from_seed(&[3; 32]).unwrap_or_else(|e| panic!("{e}"));
@@ -255,6 +265,90 @@ fn a_store_is_pinned_to_one_release_and_a_new_release_needs_a_new_store() {
         ShieldedStore::new(Origin::new(true), cfg(ShieldMode::Retain)).release(),
         None
     );
+}
+
+#[cfg(feature = "backend")]
+#[tokio::test]
+async fn pinned_shield_discovers_the_new_origin_head_without_repinning()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::backend::GranaryStore;
+    use granary_core::rootstore::{HintRead, RootStore};
+    use object_store::memory::InMemory;
+
+    let Release {
+        origin: fixture,
+        keys,
+        root: first,
+        old,
+        new,
+        ..
+    } = release(1, Layout::Normal);
+    let origin = Arc::new(InMemory::new());
+    let publisher = GranaryStore::new(origin.clone());
+    for (digest, bytes) in fixture.bins.into_inner()? {
+        publisher.put_bin(&digest, bytes).await?;
+    }
+    for (id, bytes) in fixture.meta {
+        publisher.put_meta(VOLUME, &id, bytes).await?;
+    }
+    publisher
+        .put_root(VOLUME, 1, fixture.root.ok_or("missing first fixture root")?)
+        .await?;
+    publisher.write_hint(VOLUME, 1).await?;
+    let build = |pin| {
+        ShieldedStore::builder(GranaryStore::new(origin.clone()), cfg(ShieldMode::Retain))
+            .memory_ceiling(4096)
+            .build_verified_pinned(VOLUME, 1, &keys, pin, 100, 0)
+    };
+    let wrong_pin = GrainId::of(b"a different signed root");
+    assert!(matches!(
+        build(wrong_pin).await,
+        Err(VerificationError::RootHashMismatch { expected, verified })
+            if expected == wrong_pin && verified == first
+    ));
+    let shield = build(first).await?;
+    assert_eq!(shield.get_root(VOLUME, 2).await?, None);
+    assert_eq!(shield.max_seq(VOLUME).await?, Some(1));
+    assert_eq!(shield.max_seq_above(VOLUME, 1).await?, None);
+    let HintRead::Current { seq: 1, token } = shield.read_hint(VOLUME, None).await? else {
+        panic!("expected the first release hint");
+    };
+    let retained = shield
+        .get_bin_range(&old.digest, old.offset, old.len)
+        .await?;
+
+    let second = release_with_parent(2, Layout::Normal, Some(first));
+    let signed_root = second.origin.root.ok_or("missing second fixture root")?;
+    publisher.put_root(VOLUME, 2, signed_root.clone()).await?;
+    publisher.write_hint(VOLUME, 2).await?;
+
+    assert_eq!(shield.get_root(VOLUME, 2).await?, Some(signed_root));
+    assert!(matches!(
+        shield.read_hint(VOLUME, Some(&token)).await?,
+        HintRead::Current { seq: 2, token: updated } if updated != token
+    ));
+    assert_eq!(shield.max_seq(VOLUME).await?, Some(2));
+    assert_eq!(shield.max_seq_above(VOLUME, 1).await?, Some(2));
+    assert_eq!(shield.release(), Some((VOLUME, 1, first)));
+    assert_eq!(
+        shield
+            .get_bin_range(&old.digest, old.offset, old.len)
+            .await?,
+        retained
+    );
+    let mut codec = GrainCodec::new()?;
+    for _ in 0..2 {
+        let frame = shield
+            .get_bin_range(&new.digest, new.offset, new.len)
+            .await?;
+        assert_eq!(codec.decompress_frame(&frame)?, NEW);
+    }
+    let stats = shield.stats();
+    assert_eq!(
+        (stats.hits(), stats.verified_fills(), stats.origin_reads()),
+        (1, 1, 3)
+    );
+    Ok(())
 }
 
 #[test]
@@ -401,10 +495,15 @@ fn root_and_metadata_store_failures_are_reported_by_build_verified() {
     ] {
         let mut fixture = release(1, Layout::Normal);
         fixture.origin.fault = Some(fault);
-        assert!(matches!(
-            fixture.build(1024, 100),
-            Err(VerificationError::Store(RootStoreError::Backend(message))) if message == expected
-        ));
+        let error = fixture.build(1024, 100).err();
+        assert!(
+            matches!(
+                &error,
+                Some(VerificationError::Store(RootStoreError::Backend(message)))
+                    if message == expected
+            ),
+            "expected Store({expected}), got {error:?}"
+        );
     }
 }
 
@@ -412,10 +511,15 @@ fn root_and_metadata_store_failures_are_reported_by_build_verified() {
 fn manifest_store_failure_is_reported_by_build_verified() {
     let fixture = release(1, Layout::Normal);
     fixture.origin.fail_next.store(1, Ordering::SeqCst);
-    assert!(matches!(
-        fixture.build(1024, 100),
-        Err(VerificationError::Store(RootStoreError::Backend(message))) if message == "injected origin failure"
-    ));
+    let error = fixture.build(1024, 100).err();
+    assert!(
+        matches!(
+            &error,
+            Some(VerificationError::Store(RootStoreError::Backend(message)))
+                if message == "injected origin failure"
+        ),
+        "expected Store(injected origin failure), got {error:?}"
+    );
 }
 
 #[test]
@@ -432,6 +536,25 @@ fn zero_work_refuses_before_any_binmap_read() {
     let fixture = release(1, Layout::Normal);
     let reads = Arc::clone(&fixture.origin.meta_reads);
     assert!(fixture.build(1024, 0).is_err());
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn mismatched_root_pin_refuses_before_any_binmap_read() {
+    let mut fixture = release(1, Layout::Normal);
+    fixture.origin.fault = Some(ReadFault::MetaError);
+    let reads = Arc::clone(&fixture.origin.meta_reads);
+    let expected = GrainId::of(b"a different signed root");
+    let result = block_on(
+        ShieldedStore::builder(fixture.origin, cfg(ShieldMode::Retain))
+            .memory_ceiling(1024)
+            .build_verified_pinned(VOLUME, fixture.seq, &fixture.keys, expected, 100, 0),
+    );
+    assert!(matches!(
+        result,
+        Err(VerificationError::RootHashMismatch { expected: pin, verified })
+            if pin == expected && verified == fixture.root
+    ));
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
 
@@ -468,7 +591,7 @@ fn repeated_grain_list_references_each_cost_work() -> Result<(), Box<dyn std::er
             },
         },
     }])?;
-    let fixture = || release_with_nodes(1, Layout::Normal, &dir, &leaf);
+    let fixture = || release_with_nodes(1, Layout::Normal, None, &dir, &leaf);
     fixture().build(1024, 300)?;
     assert!(matches!(
         fixture().build(1024, 100),

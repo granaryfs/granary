@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::output::CommandExt as _;
+use super::readiness_event::listening_address;
+use super::signal::send_signal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader};
@@ -489,8 +491,8 @@ impl Process {
     pub(super) async fn ready(&mut self) -> SocketAddr {
         timeout(WAIT, async {
             loop {
-                if let Some((_, after)) = self.output().split_once("\"addr\":\"") {
-                    return after.split('"').next().unwrap().parse().unwrap();
+                if let Some(addr) = self.output().lines().find_map(listening_address) {
+                    return addr.parse().unwrap();
                 }
                 assert!(
                     self.child.try_wait().unwrap().is_none(),
@@ -504,13 +506,7 @@ impl Process {
         .unwrap_or_else(|_| panic!("no readiness: {}", self.output()))
     }
     pub(super) fn signal(&self, signal: &str) {
-        assert!(
-            Command::new("/bin/kill")
-                .args([format!("-{signal}"), self.child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(send_signal(self.child.id(), signal).unwrap().success());
     }
     pub(super) async fn exit(&mut self, code: i32, bound: Duration) {
         let status = timeout(bound, async {

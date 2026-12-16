@@ -13,12 +13,13 @@ manage the authority log. Unknown commands exit with a usage error.
 The server reads named environment variables at startup. Restart it to apply
 configuration changes.
 
-Exit codes: **0** drained cleanly · **1** serving failed · **2** startup refused
+Exit codes: **0** drained cleanly or shielded startup was canceled before readiness · **1** serving failed · **2** startup refused
 (nothing was served; every refusal, including a host refusal, carries
 `startup failed: <reason>` on stderr naming what is at fault; the write waits
 at most 250 ms, so a wedged stderr, or a machine too loaded to run the writer
 within that, loses the line but not the exit code) · **3** the drain or authority-stop deadline expired · **4** the publication
 authority fenced. An observed fence takes precedence over deadline expiry and clean drain.
+Shield startup cancellation skips the connection drain and wire snapshot.
 
 ## The boot variables
 
@@ -32,12 +33,13 @@ authority fenced. An observed fence takes precedence over deadline expiry and cl
 | `GRANARY_STORE_ENDPOINT` | with `s3:` | the endpoint URL; its scheme (`http://` or `https://`, any case) decides plaintext |
 | `GRANARY_STORE_REGION` | with `s3:` | the region |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | no | store credentials; absent, the store's own provider chain is used. No other `AWS_*` variable is read |
-| `GRANARY_ALLOW_UNAUTHENTICATED_WRITES` | no | without an authority, `true` admits storage writes (`PUT` of bins, meta, roots and hints) from every TLS peer, with no authentication; `false` or absent serves read-only and refuses every write. Any other value refuses startup, and so does setting it at all in authority mode |
+| `GRANARY_ALLOW_UNAUTHENTICATED_WRITES` | no | In unshielded standalone serving, `true` admits storage writes (`PUT` of bins, meta, roots and hints) from every TLS peer without authentication. `false` or absent keeps standalone serving read-only. Startup refuses `true` with an origin shield, any value other than `true` or `false`, and any setting of this variable in authority mode. |
 | `RUST_LOG` | no | log filter, defaulting to `info` when unset or empty. Malformed values refuse startup. Runtime logs are JSON lines on stderr |
 
 **Without an authority, nothing authenticates a writer.** The server asks for no
-client certificate, so with `GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true` anyone
-who can reach the listener can write any volume. Root writes are create-only,
+client certificate, so when an unshielded standalone server sets
+`GRANARY_ALLOW_UNAUTHENTICATED_WRITES=true`, anyone who can reach the listener
+can write any volume. Root writes are create-only,
 and a volume's head is the root at the highest usable sequence number (1 to
 2^64 − 2). A junk root written there becomes the head and blocks ordinary
 publishing until a root at a higher sequence number replaces it; no later
@@ -50,6 +52,70 @@ anywhere else.
 harness instrumentation, all three or none outside authority mode; setting any
 of them in authority mode refuses startup because wire snapshots are not
 available there. A deployment sets none of them.
+
+## Origin shield
+
+The origin shield is opt-in for standalone, read-only `s3:` serving. Leave
+all shield variables unset for ordinary serving. A shield variable without
+`GRANARY_SHIELD` refuses startup. Authority mode, writable serving, and
+`memory:` cannot enable the shield.
+
+| variable | required | what it holds |
+|---|---|---|
+| `GRANARY_SHIELD` | to enable | `collapse` shares overlapping requests for the same eligible frame. `retain` also keeps verified frames in a bounded least-recently-used cache |
+| `GRANARY_SHIELD_VOLUME` | when enabled | name of the published volume |
+| `GRANARY_SHIELD_SEQ` | when enabled | decimal release sequence from 1 to 2^64 − 2 |
+| `GRANARY_SHIELD_PUBLISHER_KEYS` | when enabled | comma-separated list of 1 to 8 distinct public keys, each `ed25519:` followed by 64 lowercase hex digits. Startup refuses an all-zero public key. The raw value, including whitespace, is limited to 8 KiB |
+| `GRANARY_SHIELD_EXPECT_ROOT` | when enabled | expected signed root object hash, `blake3:` followed by 64 lowercase hex digits |
+| `GRANARY_SHIELD_CEILING_BYTES` | when enabled | positive decimal byte ceiling for shared payloads and verification scratch |
+| `GRANARY_SHIELD_RETAIN_BYTES` | in `retain` only | positive decimal retained-byte limit at or below the ceiling. In `collapse` mode, leave this variable unset. An empty setting also prevents startup |
+| `GRANARY_SHIELD_MAX_WORK` | when enabled | decimal eligibility-walk budget from 1 to 2^64 − 2. The walk charges binmap reads and entries, manifest traversal, and related validation |
+
+Startup verifies the release signature and walks its binmap and manifest
+before binding. A missing or untrusted release, an unexpected signed root,
+or a failed eligibility walk refuses startup with exit code 2, as does
+exhausting the walk budget or the 30-second verification deadline. The walk
+checks the decoded hash of every required manifest node, so two required
+nodes with different hashes claiming the same extent can cause a startup
+refusal. After a successful walk, conflicting decoded lengths or duplicate
+extent claims exclude the affected frames from sharing. Verification
+establishes signed release identity. Freshness depends on how the operator
+obtains the expected root. A SIGTERM or SIGINT observed during verification
+or at the final readiness check exits cleanly without announcing readiness.
+
+The pin selects which release supplies the proof for sharing. Root, hint and
+maximum-sequence reads still go to the origin, so clients can discover a newer
+head while the server is running. Restart with a new sequence and expected root
+to change the pin.
+
+Only exact frame ranges proved by that release can be shared. Among reads
+that reach the shield, ineligible ranges and reads that cannot share under
+load go to the origin. The HTTP adapter can refuse over-wide ranges or shed
+requests waiting for a read permit before dispatching them to the shield.
+If a fill fails frame verification, the shield makes zero verification
+retries. The request that initiated the fill can receive the unverified
+origin bytes, waiting requests read independently from the origin, and
+subsequent requests can try a fresh fill. Clients must still verify received
+bytes. With delivery pins disabled, the shield copies shared frames and
+transfers the origin buffers directly for bypasses and rejected fills. The
+shield's internal limits are one maximum encoded frame per extent (8,421,385
+bytes), 64 concurrent fills, 64 waiters per fill and 4,096 retained entries.
+The HTTP adapter admits at most eight concurrent range and metadata reads
+combined. HTTP traffic can therefore drive at most eight fills, or seven
+waiters behind one fill. The byte ceiling excludes the startup walk and
+eligibility metadata, codec state, allocator overhead, spare capacity in
+origin buffers, direct origin reads, owned responses, and transport
+allocations.
+
+Before readiness, the server emits `origin shield enabled` at INFO with the
+effective configuration. While serving, it emits `origin shield stats` at
+INFO on a 10-second interval that skips missed ticks. Both events are best
+effort because the log filter can suppress them and the lossy stderr sink can
+drop them from the JSON logs. Each `origin shield stats` event reports cumulative
+range requests, origin calls, hits, collapses, fills, verification results,
+evictions, budget bypasses and byte totals, alongside current occupancy and
+peak charges. An origin call is a shield counter that includes cancelled work.
+Storage HTTP attempts may differ because the S3 client has its own retry policy.
 
 ## Request logging
 

@@ -1675,7 +1675,7 @@ async fn a_fast_drip_overflows_on_the_whole_wait_and_not_before() {
 /// status for, but a future that is never `Ready`.
 #[derive(Debug, Default)]
 struct StalledSeam {
-    range_read_started: AtomicBool,
+    range_read_polls: AtomicUsize,
 }
 
 impl RootStore for StalledSeam {
@@ -1734,8 +1734,11 @@ impl BinStore for StalledSeam {
         _offset: u64,
         _len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
-        self.range_read_started.store(true, Ordering::Relaxed);
-        std::future::pending().await
+        std::future::poll_fn(|_| {
+            self.range_read_polls.fetch_add(1, Ordering::Relaxed);
+            Poll::Pending
+        })
+        .await
     }
 }
 
@@ -2153,7 +2156,7 @@ async fn read_only_admission_and_dispatch_deadline_survive_the_connection_clone(
         "and §8.2's token, from the same renderer"
     );
     assert!(
-        store.range_read_started.load(Ordering::Relaxed),
+        store.range_read_polls.load(Ordering::Relaxed) > 0,
         "the GET returned unavailable before reaching get_bin_range"
     );
 }
@@ -3884,6 +3887,69 @@ fn range_request(target: &str, range: &str) -> Request<Full<Bytes>> {
         .unwrap_or_else(|e| panic!("range request: {e}"))
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_expired_dispatch_does_not_poll_its_range_reader_again() {
+    let store = Arc::new(StalledSeam::default());
+    let service = GrainService::with_deadline(
+        Arc::clone(&store),
+        "",
+        TEST_WORKER_THREADS,
+        Some(STORE_DISPATCH_DEADLINE),
+    );
+    let target = format!("/bin/{}", hex64(&[0xcc; DIGEST_LEN]));
+    let mut request = pin!(service.request_for_test(range_request(&target, "bytes=0-7")));
+
+    // Park the request in the reader before advancing to the exact cutoff.
+    std::future::poll_fn(|context| {
+        assert!(request.as_mut().poll(context).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(store.range_read_polls.load(Ordering::Relaxed), 1);
+    tokio::time::advance(STORE_DISPATCH_DEADLINE).await;
+
+    let response = request.await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(token(&response).as_deref(), Some("unavailable"));
+    assert_eq!(
+        store.range_read_polls.load(Ordering::Relaxed),
+        1,
+        "the range reader was polled again at the dispatch cutoff"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_range_read_completing_in_a_late_poll_returns_503_unavailable() {
+    const DEADLINE: Duration = Duration::from_secs(30);
+    let (store, target) = planted_body(b"01234567".to_vec()).await;
+    let mut service =
+        GrainService::with_deadline(Arc::new(store), "", TEST_WORKER_THREADS, Some(DEADLINE));
+    let request = || range_request(&target, "bytes=0-7");
+    let timely = service.request_for_test(request()).await;
+    assert_eq!(timely.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body_of(timely), b"01234567".as_slice());
+
+    service.range_reader = Some(|store, digest, offset, len| {
+        Box::pin(async move {
+            let bytes = store.get_bin_range(digest, offset, len).await?;
+            // Cross the deadline in the same poll that returns the bytes.
+            let mut advance = pin!(tokio::time::advance(DEADLINE + Duration::from_secs(1)));
+            assert!(
+                advance
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            Ok(crate::wire::ResponseBody::Owned(bytes))
+        })
+    });
+    let late = service.request_for_test(request()).await;
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(token(&late).as_deref(), Some("unavailable"));
+    assert!(!late.headers().contains_key(CONTENT_RANGE));
+    assert!(body_of(late).is_empty());
+}
+
 /// A configured cap alone leaves ordinary delivery on the vector path.
 /// The opt-in clone pins the retained frame, then charges a distinct
 /// frame to the original service's budget while that pin is live.
@@ -4688,12 +4754,10 @@ fn seq_key(seq: u64) -> String {
 /// SUCCESS and broke a pinned rule — is
 /// [`a_store_that_breaks_its_contract_is_logged_with_the_rule_it_broke`].
 ///
-/// An operator whose `GRANARY_STORE_BUCKET` does not exist sees
-/// `status=500 error=internal` on every request, for as long as the
-/// server runs, with the cause recorded NOWHERE — §8.4 forbids
-/// putting the store's text on the wire and until this row nothing
-/// put it anywhere else. `config.rs` explains why the answer is not
-/// a startup probe; this is the other half.
+/// Unshielded S3 serving requires `GRANARY_STORE_BUCKET` and signals
+/// readiness even if the named bucket does not exist. When a store failure
+/// produces a `500`/`internal` response, this event exposes the diagnosis
+/// to the operator. Section 8.4 keeps the store's text off the wire.
 ///
 /// The fixture is a range past the end of a stored object, which is
 /// the `Backend` error `no_refusal_discloses_what_the_store_said`
