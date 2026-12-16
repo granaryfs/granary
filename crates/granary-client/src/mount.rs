@@ -971,13 +971,11 @@ impl<R> MountSession<R> {
     /// record is what forced the cold metadata-acquisition benchmark's
     /// counted and timed repetitions apart; the content read is ~100,000 grains.
     ///
-    /// **What it is FOR.** The cold whole-tree read measured `GranaryFS`
-    /// 3.54x slower than CernVM-FS while moving 0.09%
-    /// different bytes, and the reading offered for that gap is that
-    /// this path is serial. Each callback fetches one grain or an opt-in
+    /// **What it is FOR.** It tests whether this path is serial during a
+    /// cold whole-tree read. Each callback fetches one grain or an opt-in
     /// pair at a time behind `granary-fuse`'s single-threaded loop. Armed
-    /// at the phase boundary in `open`, this should therefore print
-    /// `1`. **If a real mount ever prints more, that reading is wrong**
+    /// at the phase boundary in `open`, its `inflight_high_water` should
+    /// therefore print `1`. **If a real mount ever prints more, that hypothesis is wrong**
     /// and the counter set built on it is aimed at the wrong layer.
     ///
     /// `window` is the LIVE window, not [`crate::fetcher::FETCH_WINDOW`]:
