@@ -11,6 +11,9 @@ repository.workspace = true
 publish.workspace = true
 description = "dedup benchmark harness (unpublished)"
 
+[features]
+test-support = []
+
 [dependencies]
 # The harness is a binary + library: core (chunker, hash, manifest
 # encoder) and the pinned chunker are RUNTIME deps here, not dev.

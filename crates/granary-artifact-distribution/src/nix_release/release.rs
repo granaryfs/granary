@@ -18,6 +18,7 @@ use super::MAX_DIAGNOSTICS;
 use super::narinfo::{self, MAX_NARINFO_BYTES, TrustedPublicKey};
 use super::path_info::ObjectInfo;
 use super::plan::ClosurePlan;
+use super::regular_file::open_regular;
 use super::store_path::{HASH_LEN, STORE_DIR};
 
 /// Name of the plan descriptor at the root of the binary cache.
@@ -116,12 +117,7 @@ pub fn check_release(
     plan: &ClosurePlan,
     trusted_public_keys: &[TrustedPublicKey],
 ) -> Result<ReleaseReport, ReleaseError> {
-    let mut check = Check {
-        dir: release_dir,
-        total: 0,
-        problems: Vec::new(),
-        checked: Vec::new(),
-    };
+    let mut check = Check::new(release_dir);
     if let Err(error) = TrustedPublicKey::validate_set(trusted_public_keys) {
         check.problem(".", error);
         return Err(ReleaseError {
@@ -160,7 +156,16 @@ pub fn check_release(
     })
 }
 
-impl Check<'_> {
+impl<'a> Check<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            total: 0,
+            problems: Vec::new(),
+            checked: Vec::new(),
+        }
+    }
+
     fn problem(&mut self, path: impl Into<PathBuf>, reason: impl Into<String>) {
         self.total += 1;
         let problem = ReleaseProblem {
@@ -231,8 +236,9 @@ impl Check<'_> {
     fn open(&mut self, entries: &mut Entries, directory: &Path, name: &str) -> Option<File> {
         let path = directory.join(name);
         match entries.remove(OsStr::new(name)) {
-            Some(kind) if kind.is_file() => match File::open(self.dir.join(&path)) {
-                Ok(file) => return Some(file),
+            Some(kind) if kind.is_file() => match open_regular(&self.dir.join(&path)) {
+                Ok(Some(file)) => return Some(file),
+                Ok(None) => self.problem(path, "expected a regular file"),
                 Err(error) => self.problem(path, error.to_string()),
             },
             Some(_) => self.problem(path, "expected a regular file"),

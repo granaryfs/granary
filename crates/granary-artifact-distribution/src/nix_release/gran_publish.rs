@@ -14,19 +14,21 @@ use core::fmt::Write as _;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
 
+use super::cache_url::file_cache_url;
 use super::narinfo::TrustedPublicKey;
 use super::plan::ClosurePlan;
 use super::preflight::{
     ClosurePublisher, CommandOutput, NixHost, Program, PublicationReceipt, STDERR_KEEP, cut,
     run_to_completion, succeed,
 };
+use super::regular_file::open_regular;
 use super::release::{DESCRIPTOR_FILE, ReleaseReport, check_release};
 use granary_bench::json::Json;
 
@@ -41,13 +43,15 @@ pub trait GranHost {
     /// Run gran with these arguments.
     ///
     /// # Errors
-    /// The command could not start or be waited for.
+    /// The host refused startup after a stop request, or the command
+    /// could not start or be waited for.
     fn run(&mut self, args: &[OsString]) -> io::Result<CommandOutput>;
 
     /// Run gran and read its stdout as it arrives.
     ///
     /// # Errors
-    /// The command could not start or be waited for, or reading failed.
+    /// The host refused startup after a stop request, the command could not
+    /// start or be waited for, or reading failed.
     fn read_stdout<T>(
         &mut self,
         args: &[OsString],
@@ -281,6 +285,7 @@ impl<N: NixHost, G: GranHost> ClosurePublisher for GranPublisher<'_, N, G> {
         fs::File::create_new(release.join(DESCRIPTOR_FILE))
             .and_then(|mut file| file.write_all(&plan.descriptor_bytes()))
             .map_err(|e| format!("write descriptor: {e}"))?;
+        self.nix.check_stop().map_err(|e| e.to_string())?;
         let report = check_release(&release, plan, &config.trusted_public_keys)
             .map_err(|e| e.to_string())?;
         let mut args = vec![
@@ -362,18 +367,9 @@ pub fn check_seed_public_key(seed: &Path, publisher_key: &str) -> Result<(), Str
     const SIDECAR_ERROR: &str = "the key seed's .pub sidecar must be a regular 32-byte file";
     let mut name = seed.as_os_str().to_owned();
     name.push(".pub");
-    // The client's guarded open is crate-private. OpenOptions sets close-on-exec.
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(PathBuf::from(name))
-        .map_err(|e| format!("{SIDECAR_ERROR}: {e}"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("{SIDECAR_ERROR}: {e}"))?;
-    if !metadata.is_file() {
-        return Err(SIDECAR_ERROR.into());
-    }
+    let file = open_regular(Path::new(&name))
+        .map_err(|e| format!("{SIDECAR_ERROR}: {e}"))?
+        .ok_or(SIDECAR_ERROR)?;
     let mut bytes = Vec::with_capacity(33);
     file.take(33)
         .read_to_end(&mut bytes)
@@ -390,19 +386,6 @@ pub fn check_seed_public_key(seed: &Path, publisher_key: &str) -> Result<(), Str
     } else {
         Err("the key seed's public key is not the expected --publisher-key".into())
     }
-}
-
-fn file_cache_url(path: &Path) -> String {
-    let mut url = String::from("file://");
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(char::from(byte));
-        } else {
-            let _ = write!(url, "%{byte:02X}");
-        }
-    }
-    url.push_str("?compression=none");
-    url
 }
 
 /// Format the exit status and the first [`STDERR_KEEP`] bytes of stderr.

@@ -25,6 +25,9 @@ store, for example `/nix/store/HASH-nix-2.34.6/bin`. The tool resolves
 profile switch or an in-place upgrade cannot change the client during a run.
 
 `granary-artifact-nix-release` checks the cache against the closure plan.
+When opening a release file, it uses `O_NOFOLLOW` on the final path component
+and `O_NONBLOCK` to avoid blocking on a FIFO. It requires the opened descriptor
+to name a regular file before reading it.
 The seed path must name an existing regular file. Immediately before running
 `gran publish`, the adapter opens the seed's `.pub` sidecar and compares its
 32 raw public-key bytes with the expected `--publisher-key`. If the seed and
@@ -43,7 +46,36 @@ The mounted tree must have exactly the checked directories and regular files.
 The verifier checks file lengths and SHA-256 hashes and compares the descriptor
 byte for byte. A stalled walk or premature closure of the mount's report pipe
 fails verification. The verifier stops and reaps the mount child before
-writing `report.json`. Keep `publish.stdout` if verification fails after landing.
+writing `report.json`. The publisher retains at most 1 MiB plus one byte of
+raw `gran publish` stdout in `publish.stdout` and drains any remaining stdout.
+A landed report only qualifies for verification and a receipt when
+`gran publish` exits successfully.
+
+The first SIGINT or SIGTERM handler to record a stop requests a graceful exit.
+The publisher waits for its current child to exit. A stop recorded before the
+pre-start check prevents `gran publish` from starting. Once that check passes,
+the child can start and run to completion even if a stop is recorded. Mounted
+verification can likewise start and run to completion once its stop check passes.
+The publisher attempts to remove every GC root it created and exits 130 for a
+recorded SIGINT or 143 for a recorded SIGTERM. On interruption, the publisher
+reports the landed volume, sequence, and root on stderr if `gran publish` exited
+successfully and its report passed validation. A stop that wins the completion
+claim withholds `report.json`. A stop first recorded during final process exit
+still sets the interruption status and can skip diagnostics. A receipt already
+written stays in place.
+Terminal Ctrl-C also reaches children in the foreground process group directly.
+
+A SIGINT or SIGTERM handler that observes a recorded stop terminates the
+publisher. At PID 1 it exits with 128 plus that handler's signal number. At
+other PIDs, it restores that signal's default action and re-raises it, using
+the same exit status if either operation fails. Concurrent handlers can record
+and observe a stop in a different order from delivery. Repeated sends of the
+same signal can coalesce while it is pending.
+Termination can skip GC root cleanup. The publisher can wait
+indefinitely for a child that does not exit. Cleanup names each root link it
+failed to remove and leaves the enclosing invocation directory in place if
+any link removal fails. If all link removals succeed, cleanup attempts to
+remove the invocation directory and reports that path if directory removal fails.
 
 The threat model includes an untrusted or equivocating server, racing or
 crashed writers, accidental concurrent changes to the release directory or

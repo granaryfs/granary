@@ -64,6 +64,12 @@ pub enum Program {
 }
 
 impl Program {
+    /// The qualified `--version` response without its trailing newline.
+    #[must_use]
+    pub fn qualified_version(self) -> &'static str {
+        self.version_check().1
+    }
+
     fn version_check(self) -> (&'static str, &'static str) {
         match self {
             Self::Nix => ("nix --version", QUALIFIED_NIX_VERSION),
@@ -85,6 +91,14 @@ pub struct CommandOutput {
 
 /// The boundary between the planner and Nix.
 pub trait NixHost {
+    /// Check whether the caller has asked this preflight to stop.
+    ///
+    /// # Errors
+    /// The caller has requested interruption.
+    fn check_stop(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Run `program` with `args` to completion.
     ///
     /// # Errors
@@ -141,11 +155,14 @@ pub trait ClosurePublisher {
 /// Why a preflight stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightError {
-    /// A command could not run or exited non-zero.
+    /// A preflight step failed or observed a stop request.
     Command {
         /// Which step.
         step: &'static str,
-        /// Exit status or start error, then the start of stderr.
+        /// A local failure such as path canonicalisation, GC root directory creation,
+        /// or restaging I/O. For command failures, the launch error, or the exit
+        /// status or signal termination with the start of stderr. A stop request
+        /// is reported before a step or after a successful command.
         detail: String,
     },
     /// Derivations cannot be passed as roots to the pinning command.
@@ -303,7 +320,9 @@ pub fn stage_and_publish(
         for object in plan.objects() {
             restage_one(host, stage_root, object)?;
         }
+        check_stop(host, "check staging")?;
         let staged = staging::check(stage_root, &plan).map_err(PreflightError::Staging)?;
+        check_stop(host, "publish")?;
         let receipt = publisher
             .publish(stage_root, &plan)
             .map_err(PreflightError::Publish)?;
@@ -521,9 +540,8 @@ fn check_client(host: &mut impl NixHost) -> Result<(), PreflightError> {
     Ok(())
 }
 
-/// Add one root and confirm Nix lists it. The link is recorded as held as
-/// soon as the add command was attempted, so a partial failure still
-/// removes whatever it may have created.
+/// Add one root and confirm Nix lists it. Record the link for cleanup before
+/// the add command's stop check so cleanup also covers a partially failed add.
 fn acquire(
     host: &mut impl NixHost,
     link: &Path,
@@ -577,6 +595,7 @@ fn restage_one(
     stage_root: &Path,
     object: &path_info::ObjectInfo,
 ) -> Result<(), PreflightError> {
+    check_stop(host, "restage")?;
     let dest = stage_root.join(object.name.as_str());
     let got = host
         .restage(&object.name, &dest)
@@ -611,13 +630,16 @@ fn restage_one(
 /// Run a Nix command and require a successful exit.
 ///
 /// # Errors
-/// Returns a command error if the host cannot run it or it exits unsuccessfully.
+/// Returns a command error if the host cannot run it, it exits unsuccessfully,
+/// or the host reports a stop request before execution or after a successful
+/// exit.
 pub fn succeed(
     host: &mut impl NixHost,
     step: &'static str,
     program: Program,
     args: &[OsString],
 ) -> Result<CommandOutput, PreflightError> {
+    check_stop(host, step)?;
     let out = host
         .run(program, args)
         .map_err(|e| PreflightError::Command {
@@ -625,6 +647,7 @@ pub fn succeed(
             detail: format!("could not run: {e}"),
         })?;
     if out.status == Some(0) {
+        check_stop(host, step)?;
         Ok(out)
     } else {
         let status = out
@@ -635,6 +658,13 @@ pub fn succeed(
             detail: format!("{status}: {}", cut(&out.stderr)),
         })
     }
+}
+
+fn check_stop(host: &impl NixHost, step: &'static str) -> Result<(), PreflightError> {
+    host.check_stop().map_err(|error| PreflightError::Command {
+        step,
+        detail: error.to_string(),
+    })
 }
 
 /// The first [`STDERR_KEEP`] bytes, lossily decoded.
@@ -662,6 +692,21 @@ impl ProcessHost {
         let host = Self::resolve(nix, nix_store)?;
         host.validate_store_paths()?;
         Ok(host)
+    }
+
+    /// Resolve controlled fixture executables outside the Nix store.
+    ///
+    /// # Panics
+    /// Panics if either fixture path cannot be resolved.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_test(nix: PathBuf, nix_store: PathBuf) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "a missing test executable is a fixture error"
+        )]
+        Self::resolve(nix, nix_store).expect("resolve test clients")
     }
 
     fn resolve(nix: PathBuf, nix_store: PathBuf) -> Result<Self, PreflightError> {
@@ -766,8 +811,12 @@ pub fn run_to_completion(exe: &Path, args: &[OsString]) -> io::Result<CommandOut
 impl NixHost for ProcessHost {
     fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
         let mut command = self.command(program);
-        command.args(args).stdin(Stdio::null());
-        let out = start_client(|| command.output())?;
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = start_client(|| command.spawn()?.wait_with_output())?;
         Ok(CommandOutput {
             status: out.status.code(),
             stdout: out.stdout,
@@ -820,20 +869,28 @@ impl NixHost for ProcessHost {
         Ok(total)
     }
 
-    /// A link that does not exist is already released: acquisition records
-    /// a link before `nix-store --add-root` ran, so a failed add leaves
-    /// nothing to remove.
     fn remove_root(&mut self, link: &Path) -> io::Result<()> {
-        let meta = match std::fs::symlink_metadata(link) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        if !meta.is_symlink() {
-            return Err(io::Error::other("gc root link is not a symlink"));
-        }
-        std::fs::remove_file(link)
+        remove_root_link(link)
     }
+}
+
+/// Remove an acquired GC root symlink. A missing link counts as released
+/// because acquisition records the path before the stop check for the add
+/// command, which can prevent the command from running.
+///
+/// # Errors
+/// The path holds an entry other than a symlink, or inspecting or removing
+/// the link fails.
+pub fn remove_root_link(link: &Path) -> io::Result<()> {
+    let meta = match std::fs::symlink_metadata(link) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_symlink() {
+        return Err(io::Error::other("gc root link is not a symlink"));
+    }
+    std::fs::remove_file(link)
 }
 
 #[expect(

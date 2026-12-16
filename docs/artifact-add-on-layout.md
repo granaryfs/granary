@@ -38,6 +38,7 @@ crates/granary-artifact-distribution/
         verify.rs    Pinned mount and probe checks
       granary-artifact-nix-release/
         main.rs      Publish and verify a Nix release
+        interrupts.rs  Stop requests, signal escape, and receipt completion
   tests/             Receipt, policy, service and native Nix release integration tests
 scripts/
   artifact-gateway-lab.py
@@ -86,13 +87,19 @@ and credential configuration.
   release receipt format serve more than one ecosystem.
 
 The workspace discovers packages under `crates/*`. Declare inherited
-package settings and lints in the new manifest. The member shares the
-toolchain, lockfile and dependency inventory. Whole-workspace builds and
-tests include the new package. The server bundle builds the serving and
+package settings in the new manifest. `granary-artifact-distribution`
+repeats the workspace lint table instead of inheriting it, because the
+publisher's one licensed `unsafe` site needs `unsafe_code = "deny"`
+rather than `forbid`. The member shares the toolchain, lockfile and
+dependency inventory. Whole-workspace builds and tests include the new
+package. The server bundle builds the serving and
 operator binaries with the default features using
 `cargo build --locked --release -p granary-artifact-distribution --bins`.
 On the Linux publishing host, enable the optional `nix-release` feature
-to build the publisher separately.
+to build the publisher separately. Its signal handler records the first stop
+request while the active publishing step finishes. Preflight attempts to
+remove every GC root before returning and reports any that remain, and the publisher withholds the receipt if the stop
+wins the completion claim. A second stop signal can skip cleanup.
 
 ```sh
 cargo build --locked --release -p granary-artifact-distribution --features nix-release --bin granary-artifact-nix-release

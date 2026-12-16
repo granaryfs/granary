@@ -11,8 +11,10 @@
 
 use granary_bench::nix_closure::{MAX_DIAGNOSTICS, hash, path_info, plan, preflight, store_path};
 
+mod cache_url;
 pub mod gran_publish;
 pub mod narinfo;
+mod regular_file;
 pub mod release;
 
 #[cfg(test)]

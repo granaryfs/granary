@@ -2,26 +2,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Publish a realized Nix closure as a signed `GranaryFS` release.
+//!
+//! The pre-start stop check can refuse publication. A stop recorded between
+//! that check and spawn lets the child start and finish, then withholds the receipt.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Write as _};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-#[cfg(not(target_os = "linux"))]
-use granary_artifact_distribution::nix_release::gran_publish::LandedRelease;
 use granary_artifact_distribution::nix_release::gran_publish::{
-    Connection, GranProcess, GranPublisher, PublishConfig, validate_key_seed,
-    validate_publisher_key,
+    Connection, GranHost, GranProcess, GranPublisher, LandedRelease, PublishConfig, StreamOutput,
+    validate_key_seed, validate_publisher_key,
 };
 use granary_artifact_distribution::nix_release::narinfo::TrustedPublicKey;
 use granary_bench::json::Json;
 use granary_bench::nix_closure::plan::ClosurePlan;
-use granary_bench::nix_closure::preflight::{self, LeakedRoot, ProcessHost, PublicationReceipt};
+use granary_bench::nix_closure::preflight::{
+    self, CommandOutput, LeakedRoot, NixHost, ProcessHost, Program, PublicationReceipt, Published,
+};
 use granary_bench::nix_closure::store_path::StoreBasename;
 use granary_core::{hash::GrainId, root::VolumeName};
+
+mod interrupts;
+
+use interrupts::Interrupts;
 
 const USAGE: &str = "\
 Usage: granary-artifact-nix-release --nix-bin DIR --gran PATH --writer-dir DIR --volume NAME
@@ -37,6 +45,11 @@ existing regular signing seed file for gran. The output directory must not
 exist.
 Requires Linux. One pinned mount observes the landed signed root and checks
 every path and every file byte a client can be served from that root.
+The first SIGINT or SIGTERM handler to record a stop requests exit after
+the current step, with an attempt to remove every GC root and report any
+that remain. A SIGINT or SIGTERM handler that observes a recorded stop
+terminates the publisher immediately and can skip cleanup. Repeated sends
+of the same signal can coalesce.
 If removing the verification directory fails, the command exits nonzero
 and reports that the release was verified.";
 
@@ -145,10 +158,109 @@ fn text(flag: &str, value: OsString) -> Result<String, String> {
         .map_err(|_| format!("{flag} needs a UTF-8 value"))
 }
 
-fn run(args: Args) -> Result<(), String> {
+#[derive(Clone)]
+struct Stoppable<'a, H> {
+    host: H,
+    interrupts: &'a Interrupts,
+}
+
+impl<H: NixHost> NixHost for Stoppable<'_, H> {
+    fn check_stop(&self) -> io::Result<()> {
+        self.interrupts.check_stop()?;
+        #[cfg(test)]
+        tests::nix_stop_checked(self.interrupts);
+        self.host.check_stop()
+    }
+
+    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
+        self.host.run(program, args)
+    }
+
+    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<u64> {
+        self.host.restage(object, dest)
+    }
+
+    fn remove_root(&mut self, link: &Path) -> io::Result<()> {
+        self.host.remove_root(link)
+    }
+}
+
+/// Check for a recorded stop before handing off to the gran host. A stop
+/// recorded after this check leaves child startup and waiting to the host.
+impl<G: GranHost> GranHost for Stoppable<'_, G> {
+    fn run(&mut self, args: &[OsString]) -> io::Result<CommandOutput> {
+        self.interrupts.check_stop()?;
+        self.host.run(args)
+    }
+
+    fn read_stdout<T>(
+        &mut self,
+        args: &[OsString],
+        read: impl FnOnce(&mut dyn io::Read) -> io::Result<T>,
+    ) -> io::Result<StreamOutput<T>> {
+        self.interrupts.check_stop()?;
+        self.host.read_stdout(args, read)
+    }
+}
+
+struct Hosts<N, V> {
+    nix: N,
+    gran: GranProcess,
+    verify: V,
+}
+
+type HostVerifier = fn(
+    &mut GranProcess,
+    &Path,
+    &PublicationReceipt,
+    &ClosurePlan,
+    &LandedRelease,
+    &PublishConfig,
+) -> Result<Option<String>, String>;
+
+fn native_hosts(args: &mut Args) -> Result<Hosts<ProcessHost, HostVerifier>, String> {
     validate_key_seed(&args.key_seed)?;
-    let mut nix = ProcessHost::new(args.nix_bin.join("nix"), args.nix_bin.join("nix-store"))
-        .map_err(|error| format!("nix client: {error}"))?;
+    Ok(Hosts {
+        nix: ProcessHost::new(args.nix_bin.join("nix"), args.nix_bin.join("nix-store"))
+            .map_err(|error| format!("nix client: {error}"))?,
+        gran: GranProcess::new(args.gran.clone()),
+        verify: verify_on_host,
+    })
+}
+
+fn run<N: NixHost + Clone>(
+    mut args: Args,
+    interrupts: &Interrupts,
+    prepare_hosts: impl FnOnce(&mut Args) -> Result<Hosts<N, HostVerifier>, String>,
+) -> Result<PublicationReceipt, String> {
+    #[cfg(test)]
+    if let Some(probe) = interrupts::tests::MAIN_PROBE.take() {
+        return probe.run(interrupts);
+    }
+    let hosts = prepare_hosts(&mut args)?;
+    run_with(args, hosts, interrupts)
+}
+
+fn run_with<N, V>(
+    args: Args,
+    hosts: Hosts<N, V>,
+    interrupts: &Interrupts,
+) -> Result<PublicationReceipt, String>
+where
+    N: NixHost + Clone,
+    V: FnOnce(
+        &mut GranProcess,
+        &Path,
+        &PublicationReceipt,
+        &ClosurePlan,
+        &LandedRelease,
+        &PublishConfig,
+    ) -> Result<Option<String>, String>,
+{
+    let mut nix = Stoppable {
+        host: hosts.nix,
+        interrupts,
+    };
 
     let out = &create_protected_output(&args.output_dir)?;
     let roots_dir = out.join("roots");
@@ -170,7 +282,10 @@ fn run(args: Args) -> Result<(), String> {
     // Both hosts run the same qualified binaries. The cache copy is called
     // from inside preflight while it still owns the GC roots.
     let mut copy_host = nix.clone();
-    let mut gran = GranProcess::new(args.gran);
+    let mut gran = Stoppable {
+        host: hosts.gran,
+        interrupts,
+    };
     let config = PublishConfig {
         writer_dir: args.writer_dir,
         release_dir: out.join("release"),
@@ -202,47 +317,129 @@ fn run(args: Args) -> Result<(), String> {
         .outcome
         .map_err(|error| format!("{error}{}", leaks(&report.leaked_roots)))?;
     let receipt = &landed.receipt;
-    let release = release.ok_or("missing release check for landed publication")?;
-    let cleanup = verify_on_host(&mut gran, out, receipt, &landed.plan, &release, &config)
-        .map_err(|error| {
-            format!(
-                "{} but mounted verification failed: {error}{}",
-                landed_summary(receipt),
-                leaks(&report.leaked_roots)
+    let release = require_landed_release(release, receipt, &report.leaked_roots)?;
+    verify_and_write_receipt(
+        out,
+        &landed,
+        release.manifest_root(),
+        &config.publisher_key,
+        &report.leaked_roots,
+        interrupts,
+        || {
+            (hosts.verify)(
+                &mut gran.host,
+                out,
+                receipt,
+                &landed.plan,
+                &release,
+                &config,
             )
-        })?;
+        },
+    )?;
+    Ok(landed.receipt)
+}
+
+fn require_landed_release(
+    release: Option<LandedRelease>,
+    receipt: &PublicationReceipt,
+    leaked_roots: &[LeakedRoot],
+) -> Result<LandedRelease, String> {
+    release.ok_or_else(|| {
+        format!(
+            "{} but release check is missing{}",
+            landed_summary(receipt),
+            leaks(leaked_roots)
+        )
+    })
+}
+
+fn verify_and_write_receipt(
+    out: &Path,
+    landed: &Published,
+    manifest_root: GrainId,
+    publisher: &str,
+    leaked_roots: &[LeakedRoot],
+    interrupts: &Interrupts,
+    verify: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let receipt = &landed.receipt;
+    let stopped = |error| {
+        format!(
+            "{}: {error}{}",
+            landed_summary(receipt),
+            leaks(leaked_roots)
+        )
+    };
+    interrupts.check_stop().map_err(stopped)?;
+    let cleanup = verify().map_err(|error| {
+        format!(
+            "{} but mounted verification failed: {error}{}",
+            landed_summary(receipt),
+            leaks(leaked_roots)
+        )
+    })?;
     if let Some(error) = cleanup {
         return Err(format!(
             "{} and was verified on a pinned mount, but cleanup failed: {error}{}",
             landed_summary(receipt),
-            leaks(&report.leaked_roots)
+            leaks(leaked_roots)
         ));
     }
 
+    interrupts.check_stop().map_err(stopped)?;
     let json = report_json(
         &landed.plan,
         receipt,
-        release.manifest_root(),
-        &config.publisher_key,
-        &report.leaked_roots,
+        manifest_root,
+        publisher,
+        leaked_roots,
     );
-    let temp = out.join("report.json.tmp");
-    fs::write(&temp, json.to_pretty())
-        .and_then(|()| fs::rename(temp, out.join("report.json")))
-        .map_err(|e| {
-            format!(
-                "{} but report write failed: {e}{}",
-                landed_summary(receipt),
-                leaks(&report.leaked_roots)
-            )
-        })?;
-    if !report.leaked_roots.is_empty() {
+    let written = write_receipt(out, &json, interrupts).map_err(|e| {
+        format!(
+            "{} but report write failed: {e}{}",
+            landed_summary(receipt),
+            leaks(leaked_roots)
+        )
+    })?;
+    if let ReceiptWrite::Stopped(cleanup) = written {
+        let reason = stopped(Interrupts::stop_error());
+        return Err(match cleanup {
+            Ok(()) => reason,
+            Err(error) => format!("{reason}. Removing {TEMP_RECEIPT_FILE} failed: {error}"),
+        });
+    }
+    if !leaked_roots.is_empty() {
         return Err(format!(
-            "release landed and was verified on a pinned mount, but cleanup failed{}",
-            leaks(&report.leaked_roots)
+            "{} and was verified on a pinned mount, but cleanup failed{}",
+            landed_summary(receipt),
+            leaks(leaked_roots)
         ));
     }
     Ok(())
+}
+
+enum ReceiptWrite {
+    Written,
+    Stopped(io::Result<()>),
+}
+
+const TEMP_RECEIPT_FILE: &str = "report.json.tmp";
+
+fn write_receipt(out: &Path, report: &Json, interrupts: &Interrupts) -> io::Result<ReceiptWrite> {
+    let temp = out.join(TEMP_RECEIPT_FILE);
+    fs::write(&temp, report.to_pretty())?;
+    #[cfg(test)]
+    tests::receipt_prepared(&temp, interrupts);
+    // After the bytes are ready, this claim and the signal handler compete
+    // for the same state before the final path can become visible.
+    if interrupts.claim_completion() {
+        #[cfg(test)]
+        tests::receipt_claimed(&temp);
+        fs::rename(temp, out.join("report.json"))?;
+        Ok(ReceiptWrite::Written)
+    } else {
+        Ok(ReceiptWrite::Stopped(fs::remove_file(temp)))
+    }
 }
 
 const LINUX_REQUIRED: &str =
@@ -338,12 +535,8 @@ fn leaks(leaked: &[LeakedRoot]) -> String {
         return String::new();
     }
     format!(
-        ". {} leaked GC root link(s) or directories: {:?}",
-        leaked.len(),
-        leaked
-            .iter()
-            .take(granary_bench::nix_closure::MAX_DIAGNOSTICS)
-            .collect::<Vec<_>>()
+        ". {} leaked GC root link(s) or directories: {leaked:?}",
+        leaked.len()
     )
 }
 
@@ -420,20 +613,59 @@ fn report_json(
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(test)]
+    let args = if interrupts::tests::MAIN_PROBE.get().is_some() {
+        tests::flags()
+    } else {
+        args
+    };
+    main_with(args, native_hosts)
+}
+
+fn main_with<N: NixHost + Clone>(
+    args: Vec<OsString>,
+    prepare_hosts: impl FnOnce(&mut Args) -> Result<Hosts<N, HostVerifier>, String>,
+) -> ExitCode {
     if matches!(args.as_slice(), [flag] if flag == "--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", test)) {
         eprintln!("granary-artifact-nix-release: {LINUX_REQUIRED}");
         return ExitCode::FAILURE;
     }
-    match Args::parse(args).and_then(run) {
-        Ok(()) => ExitCode::SUCCESS,
+    match interrupts::install() {
+        Ok(interrupts) => {
+            let result = Args::parse(args).and_then(|args| run(args, interrupts, prepare_hosts));
+            ExitCode::from(finish(interrupts, &result))
+        }
         Err(error) => {
-            eprintln!("granary-artifact-nix-release: {error}");
+            eprintln!("granary-artifact-nix-release: install stop handlers: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn finish(interrupts: &Interrupts, result: &Result<PublicationReceipt, String>) -> u8 {
+    let mut stderr = io::stderr().lock();
+    if let Err(error) = result {
+        let _ = writeln!(stderr, "granary-artifact-nix-release: {error}");
+    }
+    if let Some(signal) = interrupts.begin_exit() {
+        if let Ok(receipt) = result {
+            let _ = writeln!(
+                stderr,
+                "granary-artifact-nix-release: {}",
+                landed_summary(receipt)
+            );
+        }
+        let _ = writeln!(
+            stderr,
+            "granary-artifact-nix-release: interrupted by {signal}"
+        );
+        interrupts::exit_status(signal)
+    } else {
+        u8::from(result.is_err())
     }
 }
 

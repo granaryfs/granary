@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::super::fixtures::{CA, LIBIDN2, info, n};
+use super::super::fixtures::{CA, LIBIDN2, LIBUNISTRING, info, n};
 use super::super::path_info;
 use super::*;
 
@@ -41,7 +41,7 @@ fn observed_hello_closure_plans() {
             "754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57",
             LIBIDN2,
             HELLO,
-            "f2i0dpmh1pbk1mbjn4kbp1ddixm946ma-libunistring-1.4.2",
+            LIBUNISTRING,
         ]
     );
     assert_eq!(

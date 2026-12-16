@@ -18,7 +18,7 @@ a script here, so any of them can be run by hand.
 | [`check-core-purity.sh`](check-core-purity.sh) | I/O, tokio, clocks or proc-macros reaching `granary-core` |
 | [`check-file-dispositions.sh`](check-file-dispositions.sh) | a `crates/*/src` file over 3,000 lines with no `// @file-disposition:` directive; and, at EVERY size, an `// @file-disposition-lines: <N>` assertion that no longer matches the file |
 | [`check-fsguard-sites.sh`](check-fsguard-sites.sh) | an unaudited filesystem-lint licence; pins the licensed-site count |
-| [`check-unsafe-sites.sh`](check-unsafe-sites.sh) | an `unsafe` site outside the per-crate table the gate carries |
+| [`check-unsafe-sites.sh`](check-unsafe-sites.sh) | a source `#[expect(unsafe_code)]` count that differs from the licensed count or an unlicensed crate setting `unsafe_code` |
 | [`check-licence-boundary.sh`](check-licence-boundary.sh) | AGPL server logic reaching an Apache crate |
 | [`check-licence-resolved.py`](check-licence-resolved.py) | the same boundary, over what `cargo metadata` resolved and what rustc's own dep-info compiled — the spellings a text scan cannot reach |
 | [`check-vfs-purity.sh`](check-vfs-purity.sh), [`check-vfs-deps.sh`](check-vfs-deps.sh), [`check-vfs-root-shape.sh`](check-vfs-root-shape.sh) | `granary-vfs`'s source and dependency axes, and the root shape of `granary-vfs`, `granary-fuse`, and `granary-dir-stream` |
@@ -31,6 +31,15 @@ a script here, so any of them can be run by hand.
 | [`check-fail-open.py`](check-fail-open.py) | a gate that silently stops checking — the fail-open shape lint |
 
 [`check-fail-open.py`](check-fail-open.py) is the one row `ci.yml` does not run; run it by hand.
+
+[`check-unsafe-sites.sh`](check-unsafe-sites.sh) is a text-based guard against
+honest mistakes. It refuses `allow(unsafe_code)`, symlinked scan roots,
+directories and `.rs` files, `#[path]` inside a Rust scope or without a plain
+or raw string literal, and explicit source paths that resolve outside the
+package or the scanned files. Known deliberate-evasion limits include
+shadowing built-in macro names such as `stringify!` and symlink aliasing
+through non-`.rs` Cargo target paths. Compiler-enforced `unsafe_code` site
+licensing is a follow-up.
 
 Scanners the gates call rather than run themselves: [`fsguard-scan.py`](fsguard-scan.py),
 [`vfs-purity-scan.py`](vfs-purity-scan.py), [`vfs-root-shape-scan.py`](vfs-root-shape-scan.py), [`dep-inventory.sh`](dep-inventory.sh).

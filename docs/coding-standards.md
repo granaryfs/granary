@@ -14,7 +14,7 @@ and ADR identifiers are append-only.
    table must set `unsafe_code = "deny"` (MUST-2). Lint suppressions use
    `#[expect(lint, reason = "…")]`, never bare `#[allow]` — `expect` warns
    when the suppression goes stale. Enforced by the compiler where a crate
-   denies `clippy::allow_attributes` (`granary-client`, `granary-cli` and
+   denies `clippy::allow_attributes` (`granary-artifact-distribution`, `granary-client`, `granary-cli` and
    `granary-dir-stream` do);
    the other crates rely on review until the workspace table carries it.
 2. `unsafe_code = "forbid"` in every crate except explicitly named
@@ -40,12 +40,16 @@ and ADR identifiers are append-only.
    `dirent` reader, five test functions and helpers for descriptor
    transfer and ownership, and an independent libc listing that supplies
    raw `d_type` bytes for comparison.
-   `scripts/check-unsafe-sites.sh` pins this inventory.
+   The optional Nix release publisher in `granary-artifact-distribution`
+   licenses one site for its POSIX signal dispositions.
+   The [text-based unsafe-site gate](../scripts/README.md#the-gates) checks
+   this inventory for honest mistakes.
    A scheduled nightly-toolchain CI lane will run
    `cargo miri nextest run` scoped to every crate whose own lint table
    sets `unsafe_code = "deny"` instead of the workspace `forbid` — the
    `scripts/check-unsafe-sites.sh` table is the lane's crate set, and it
-   holds granary-client, granary-dir-stream and granary-cli today; a
+   holds granary-artifact-distribution, granary-client, granary-dir-stream
+   and granary-cli today; a
    crate joins the table the day its first `unsafe` lands. Implementing a filesystem
    does not itself require `unsafe`: a full read-only
    `fuser::Filesystem` implementation was compiled successfully

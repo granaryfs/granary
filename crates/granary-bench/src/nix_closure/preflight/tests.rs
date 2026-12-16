@@ -6,19 +6,28 @@
 //! edits of it; the scripted host never runs Nix, so these tests prove the
 //! adapter's behaviour against those answers and nothing about the client.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::rc::Rc;
 
-use super::super::fixtures::{LIBIDN2, n};
+use super::super::fixtures::{LIBIDN2, LIBUNISTRING, n};
 use super::super::path_info::{self, Entry};
 use super::*;
 use crate::json::Json;
 
 const HELLO_V2: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
 const HELLO: &str = "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3";
+const TWO_ROOT_CLEANUP_STEPS: [&str; 7] = [
+    "version",
+    "store-version",
+    "add-root",
+    "query-roots",
+    "add-root",
+    "remove-root",
+    "remove-root",
+];
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -64,7 +73,7 @@ impl Trace {
 
 /// A host that answers each pinned command from a script and logs every
 /// call in order, including the publisher's.
-struct Scripted {
+struct Scripted<'a> {
     trace: Rc<RefCell<Trace>>,
     version: String,
     store_version: String,
@@ -73,6 +82,10 @@ struct Scripted {
     /// Fail the n-th (0-based) add-root.
     fail_add: Option<usize>,
     adds: usize,
+    stop_after_add: Option<usize>,
+    /// After this many successful stop checks following the named call,
+    /// record a stop as control returns from the last check.
+    stop_after_check: Cell<Option<(&'a str, u8)>>,
     /// Leave added roots out of `--query --roots`.
     hide_roots: bool,
     /// Per-object overrides of the restaged NAR length.
@@ -81,11 +94,11 @@ struct Scripted {
     hash: BTreeMap<String, String>,
     /// Put a `.gran`-prefixed name inside this object when restaging.
     poison: Option<String>,
-    fail_remove: bool,
+    fail_remove: Option<StoreBasename>,
     stderr: Vec<u8>,
 }
 
-impl Scripted {
+impl Scripted<'_> {
     fn new() -> Self {
         Self {
             trace: Rc::default(),
@@ -95,11 +108,13 @@ impl Scripted {
             records: observed_records(),
             fail_add: None,
             adds: 0,
+            stop_after_add: None,
+            stop_after_check: Cell::new(None),
             hide_roots: false,
             restage_len: BTreeMap::new(),
             hash: BTreeMap::new(),
             poison: None,
-            fail_remove: false,
+            fail_remove: None,
             stderr: Vec::new(),
         }
     }
@@ -113,7 +128,26 @@ impl Scripted {
     }
 }
 
-impl NixHost for Scripted {
+impl NixHost for Scripted<'_> {
+    fn check_stop(&self) -> io::Result<()> {
+        if self.stop_after_add == Some(self.adds)
+            || matches!(self.stop_after_check.get(), Some((_, 0)))
+        {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if let Some((call, checks)) = self.stop_after_check.get()
+            && self
+                .trace
+                .borrow()
+                .log
+                .last()
+                .is_some_and(|last| last == call)
+        {
+            self.stop_after_check.set(Some((call, checks - 1)));
+        }
+        Ok(())
+    }
+
     fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
         let words: Vec<String> = args
             .iter()
@@ -214,7 +248,11 @@ impl NixHost for Scripted {
             .borrow_mut()
             .log
             .push(format!("remove-root {}", link.display()));
-        if self.fail_remove {
+        if self
+            .fail_remove
+            .as_ref()
+            .is_some_and(|root| link.ends_with(root.as_str()))
+        {
             return Err(io::Error::other("read-only roots directory"));
         }
         self.trace
@@ -233,7 +271,7 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn binding(host: &Scripted) -> Self {
+    fn binding(host: &Scripted<'_>) -> Self {
         Self {
             trace: Rc::clone(&host.trace),
             calls: 0,
@@ -312,7 +350,7 @@ fn separate_preflights_use_separate_root_links_under_the_same_parent() {
         assert!(report.outcome.is_ok());
         assert!(report.leaked_roots.is_empty());
     }
-    let added = |host: &Scripted| {
+    let added = |host: &Scripted<'_>| {
         host.trace
             .borrow()
             .log
@@ -405,6 +443,15 @@ fn another_client_version_is_refused_before_any_root() {
 }
 
 #[test]
+fn clients_expose_their_qualified_version_strings() {
+    assert_eq!(Program::Nix.qualified_version(), "nix (Nix) 2.34.6");
+    assert_eq!(
+        Program::NixStore.qualified_version(),
+        "nix-store (Nix) 2.34.6"
+    );
+}
+
+#[test]
 fn another_store_version_is_refused_before_any_root() {
     let dir = scratch("store-version");
     let mut host = Scripted::new();
@@ -437,18 +484,7 @@ fn a_failed_root_stops_before_enumeration_and_releases_every_attempt() {
         matches!(&err, PreflightError::Command { step: "add gc root", detail } if detail.starts_with("exit 1: error: path is required")),
         "{err}"
     );
-    assert_eq!(
-        host.trace.borrow().steps(),
-        [
-            "version",
-            "store-version",
-            "add-root",
-            "query-roots",
-            "add-root",
-            "remove-root",
-            "remove-root"
-        ]
-    );
+    assert_eq!(host.trace.borrow().steps(), TWO_ROOT_CLEANUP_STEPS);
     assert!(host.trace.borrow().held.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -472,7 +508,7 @@ fn an_unconfirmed_root_stops_before_enumeration() {
 }
 
 #[track_caller]
-fn publish_refused(host: &mut Scripted, name: &str) -> PreflightError {
+fn publish_refused(host: &mut Scripted<'_>, name: &str) -> PreflightError {
     let dir = scratch(name);
     let mut publisher = Recorder::binding(host);
     let report = stage_and_publish(
@@ -495,6 +531,35 @@ fn publish_refused(host: &mut Scripted, name: &str) -> PreflightError {
 }
 
 #[test]
+fn a_stop_between_steps_prevents_the_next_step() {
+    let last_hash = format!("hash {LIBUNISTRING}");
+    for (call, checks, step, forbidden_call, poison) in [
+        ("query-roots", 1, "path-info", "path-info", None),
+        ("path-info", 1, "restage", "restage", None),
+        (&last_hash, 1, "check staging", "publish", Some(LIBIDN2)),
+        (&last_hash, 2, "publish", "publish", None),
+    ] {
+        let mut host = Scripted::new();
+        host.stop_after_check.set(Some((call, checks)));
+        // The poisoned tree makes validation observable through its refusal.
+        host.poison = poison.map(str::to_owned);
+        let error = publish_refused(&mut host, "stop-between-steps");
+        let trace = host.trace.borrow();
+        assert!(
+            !trace.steps().contains(&forbidden_call),
+            "{forbidden_call} started after the stop"
+        );
+        assert_eq!(
+            error,
+            PreflightError::Command {
+                step,
+                detail: io::Error::from(io::ErrorKind::Interrupted).to_string(),
+            }
+        );
+    }
+}
+
+#[test]
 fn invalid_path_info_output_publishes_nothing() {
     let mut host = Scripted::new();
     host.path_info = b"warning: '--json' without '--json-format' is deprecated\n{}".to_vec();
@@ -512,7 +577,7 @@ fn an_incomplete_closure_publishes_nothing() {
         for (key, value) in top.iter_mut() {
             if let (true, Json::Obj(records)) = (key == "info", value) {
                 for (name, record) in records.iter_mut() {
-                    if name.ends_with("-libunistring-1.4.2") {
+                    if name == LIBUNISTRING {
                         *record = Json::Null;
                     }
                 }
@@ -527,9 +592,7 @@ fn an_incomplete_closure_publishes_nothing() {
     };
     assert_eq!(
         plan_err.problems,
-        [plan::Problem::InvalidPath(n(
-            "f2i0dpmh1pbk1mbjn4kbp1ddixm946ma-libunistring-1.4.2"
-        ))]
+        [plan::Problem::InvalidPath(n(LIBUNISTRING))]
     );
 }
 
@@ -711,7 +774,7 @@ fn a_receipt_for_another_descriptor_is_refused() {
 fn a_root_that_cannot_be_removed_is_reported_not_dropped() {
     let dir = scratch("leak");
     let mut host = Scripted::new();
-    host.fail_remove = true;
+    host.fail_remove = Some(n(HELLO));
     let report = dry_run(&mut host, &dir.join("roots"), &[n(HELLO)]);
     assert!(report.outcome.is_ok());
     let [root] = report.leaked_roots.as_slice() else {
@@ -731,6 +794,37 @@ fn a_root_that_cannot_be_removed_is_reported_not_dropped() {
 }
 
 #[test]
+fn stop_after_add_releases_every_attempted_root_even_if_one_unlink_fails() {
+    let dir = scratch("stop-during-add");
+    let mut host = Scripted::new();
+    host.stop_after_add = Some(2);
+    host.fail_remove = Some(n(HELLO));
+    let report = dry_run(&mut host, &dir.join("roots"), &[n(HELLO), n(LIBIDN2)]);
+    let trace = host.trace.borrow();
+    assert_eq!(
+        trace.steps(),
+        TWO_ROOT_CLEANUP_STEPS,
+        "the second add finished, and cleanup must be the next operation"
+    );
+    assert!(matches!(
+        report.outcome,
+        Err(PreflightError::Command {
+            step: "add gc root",
+            ..
+        })
+    ));
+    let [leak] = report.leaked_roots.as_slice() else {
+        panic!("expected one leaked root");
+    };
+    assert!(leak.link.ends_with(HELLO));
+    assert_eq!(
+        trace.held.iter().collect::<Vec<_>>(),
+        [&leak.link.display().to_string()]
+    );
+    fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
 fn command_diagnostics_are_bounded() {
     let dir = scratch("stderr");
     let mut host = Scripted::new();
@@ -744,14 +838,8 @@ fn command_diagnostics_are_bounded() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-impl ProcessHost {
-    fn for_test(nix: PathBuf, nix_store: PathBuf) -> Self {
-        Self::resolve(nix, nix_store).expect("resolve test clients")
-    }
-}
-
 #[test]
-fn process_host_treats_an_absent_root_link_as_released() {
+fn process_host_distinguishes_an_absent_root_link_from_inspection_failure() {
     let dir = scratch("absent-link");
     let mut host = ProcessHost::for_test("/bin/sh".into(), "/bin/sh".into());
     assert!(host.remove_root(&dir.join("roots/never-made")).is_ok());
@@ -761,6 +849,12 @@ fn process_host_treats_an_absent_root_link_as_released() {
         "only symlinks are removed"
     );
     assert!(dir.join("roots/plain").exists());
+    assert_eq!(
+        host.remove_root(&dir.join("roots/plain/child"))
+            .expect_err("a regular file cannot be a root link's parent")
+            .kind(),
+        io::ErrorKind::NotADirectory
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
