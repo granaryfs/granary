@@ -149,13 +149,8 @@ fi
 
 cd "$(dirname "$0")/.."
 
-# THE GATED CRATE SET. The gated-set criterion was never "granary-vfs"; it is
-# **a root that is already an index**,
-# so the gate states a property the crate has rather than one imposed on it.
-# Exactly three crates satisfy it. The other ten workspace members include
-# eight libraries with 84 `pub mod` declarations across their roots, plus
-# the CLI and xtask binaries, whose `main.rs` files carry none. The gate
-# would need 84 named exceptions just to allow those existing declarations.
+# The gate covers crates whose roots serve as indexes.
+# Other workspace members may expose public modules at their roots.
 GATED_CRATES=(granary-vfs granary-fuse granary-dir-stream)
 
 # root_allowlist <crate> — the EXACT crate-scope constructs, beyond the
@@ -2344,4 +2339,4 @@ for gated_crate in "${GATED_CRATES[@]}"; do
   echo "$arm_b_out"
 done
 
-echo "vfs-root-shape: ok — each of ${#GATED_CRATES[@]} gated crate roots (${GATED_CRATES[*]}) is entirely attributes, non-pub extern crate/mod/use, and a pub use of named leaves rooted in one of that crate's own modules (arm A, through the first-segment check and the named-leaf check), plus that crate's own named allow-list entries, and no #[macro_export] exists anywhere under its src/ (arm B). Not frozen at any item count: a new named pub use (plain or aliased) is exactly as green as it was before this gate existed — see the not-a-freeze control in --self-test. The glob route IS closed here, by this gate's own named-leaf check; the workspace clippy config (warn-on-all-wildcard-imports) is defence-in-depth, not the closing mechanism. The granary-vfs and granary-dir-stream roots need no exceptions. The granary-fuse allow-list has four named constructs (the release wall, the readlink ceiling, its static assert, and FUSE_SERVE_LIMITS) — each REQUIRED to match exactly one construct, so a stale entry is rc=2 rather than a silent widening. The other ten workspace members include eight libraries with 84 pub mod declarations across their roots and two binaries, the CLI and xtask."
+echo "vfs-root-shape: ok — each of ${#GATED_CRATES[@]} gated crate roots (${GATED_CRATES[*]}) is entirely attributes, non-pub extern crate/mod/use, and a pub use of named leaves rooted in one of that crate's own modules (arm A, through the first-segment check and the named-leaf check), plus that crate's own named allow-list entries, and no #[macro_export] exists anywhere under its src/ (arm B). The gate accepts new plain or aliased re-exports of named leaves and refuses glob re-exports. The granary-vfs and granary-dir-stream roots need no exceptions. The granary-fuse allow-list has four named constructs (the release wall, the readlink ceiling, its static assert, and FUSE_SERVE_LIMITS) — each REQUIRED to match exactly one construct, so a stale entry is rc=2 rather than a silent widening."

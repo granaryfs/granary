@@ -65,14 +65,20 @@ pid_is_dead() {
   ! pid_is_alive "$1"
 }
 
+stage_stack_fixture() {
+  local repo="$1"
+  mkdir -p "$repo/scripts" "$repo/target/debug"
+  cp "$STACK_SCRIPT" "$repo/scripts/"
+}
+
 assert "implementation exists and is executable" test -x "$STACK_SCRIPT"
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/stack-self-check.XXXXXX")"
 SCRATCH="$(cd "$SCRATCH" && pwd -P)"
 FIXTURE_REPO="$SCRATCH/repo"
 TRACE="$SCRATCH/trace"
-mkdir -p "$FIXTURE_REPO/scripts" "$FIXTURE_REPO/target/debug" "$TRACE"
-cp "$STACK_SCRIPT" "$FIXTURE_REPO/scripts/stack.sh"
+stage_stack_fixture "$FIXTURE_REPO"
+mkdir -p "$TRACE"
 
 mkdir -p "$FIXTURE_REPO/fake-bin"
 cat > "$FIXTURE_REPO/fake-bin/ps" <<'FAKE_PS'
@@ -679,8 +685,7 @@ assert "second MinIO is gone" pid_is_dead "$MINIO_B"
 # binary that is present and +x but cannot produce its own diagnostic is exactly
 # the macOS-Mach-O-under-Linux case the probes exist for, and `[ -x ]` passes it.
 PROBE_REPO="$SCRATCH/probe-repo"
-mkdir -p "$PROBE_REPO/scripts" "$PROBE_REPO/target/debug"
-cp "$STACK_SCRIPT" "$PROBE_REPO/scripts/stack.sh"
+stage_stack_fixture "$PROBE_REPO"
 cp "$FIXTURE_REPO/scripts/minio-harness.sh" "$PROBE_REPO/scripts/minio-harness.sh"
 cp "$FIXTURE_REPO/target/debug/granary-server" "$PROBE_REPO/target/debug/granary-server"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$PROBE_REPO/target/debug/gran"
@@ -700,8 +705,9 @@ assert "the gran execution probe names the failure" \
 assert "a failed gran probe emits no partial env contract" \
   test ! -s "$SCRATCH/probe-gran.env"
 
-# The version acceptance is exact: one stdout line, no leading zeros, and the
-# legacy banner only at the start of a stderr line with exit 2.
+# A version must be one stdout line with no leading zeros in core numbers or
+# numeric prerelease identifiers. Exit 2 requires a legacy banner at the
+# start of a stderr line.
 # A case named *-raw prints its text with no newline after it; NUL bytes
 # and a missing newline must be refused, not dropped on the way to a match.
 for case in leading-zero:0:'gran 01.2.3+--' prerelease-zero:0:'gran 1.2.3-01' \

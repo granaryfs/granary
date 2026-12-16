@@ -3769,9 +3769,9 @@ cmd_self_test() {
   rm -rf "$s12b_target"
 
   # ---- S12-gran-version: the version acceptance itself, on fixture output.
-  # A version line is accepted only alone on stdout, byte for byte, with exit
-  # 0 and without leading zeros (a NUL or a missing newline is refused); the
-  # legacy banner only with exit 2 at a stderr line start.
+  # A version line must be alone on stdout, byte for byte, with exit 0.
+  # Core numbers and numeric prerelease identifiers reject leading zeros.
+  # The legacy banner is accepted with exit 2 at the start of a stderr line.
   local gv_dir gv_case gv_rc gv_out gv_err gv_want gv_got
   gv_dir="$(mktemp -d "${TMPDIR:-/tmp}/linux-container-selftest-gv.XXXXXX")"
   for gv_case in \

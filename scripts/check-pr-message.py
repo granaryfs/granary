@@ -83,8 +83,29 @@ def trailer_parts(line):
 def visible_assistance(value):
     return any(
         unicodedata.category(char)[0] in "LN" and char not in FILLERS
-        for char in html.unescape(value)
+        for char in value
     )
+
+
+def complete_trailer_block(block, trailers, label):
+    """Validate the common literal trailer grammar and return Class's index."""
+    keys = [key for key, _ in trailers]
+    missing = f"{label} needs one valid Class and one Assisted-by"
+    if keys.count("class") != 1 or keys.count("assisted-by") != 1:
+        raise ValueError(missing)
+    class_at, assisted_at = keys.index("class"), keys.index("assisted-by")
+    if assisted_at != class_at + 1:
+        raise ValueError("Class must immediately precede Assisted-by")
+    if (not CLASS_LINE.fullmatch(f"Class: {trailers[class_at][1]}")
+            or not trailers[assisted_at][1].strip()):
+        raise ValueError(missing)
+    if (not CLASS_LINE.fullmatch(block[class_at])
+            or not block[assisted_at].startswith("Assisted-by: ")):
+        raise ValueError(f"{label}: Class and Assisted-by must use their literal format")
+    if class_at > 1 or any(not TASK_LINE.fullmatch(line) or line.endswith(" ")
+                           for line in block[:class_at]):
+        raise ValueError(f"{label}: at most one literal Task may precede Class")
+    return class_at
 
 
 def metadata_line(line):
@@ -106,32 +127,18 @@ def check_layout(body, *, final=False):
     if not words:
         raise ValueError("explain what changed before the trailer block")
 
-    keys = [trailer_parts(line)[0] for line in block]
-    if ("class" in keys and "assisted-by" in keys
-            and keys.index("assisted-by") != keys.index("class") + 1):
-        raise ValueError("Class must immediately precede Assisted-by")
+    trailers = [trailer_parts(line) for line in block]
+    keys = [key for key, _ in trailers]
+    if final or ("class" in keys and "assisted-by" in keys):
+        label = "final trailer block" if final else "trailer block"
+        class_at = complete_trailer_block(block, trailers, label)
+        _, assistance = trailers[class_at + 1]
+        # Draft and squash checks have source text. The ready check also
+        # compares the rendered trailers with the source.
+        if not visible_assistance(html.unescape(assistance)):
+            raise ValueError("Assisted-by needs a visible value")
     if SIGNOFF in keys and "ai-reviewed-by" in keys[keys.index(SIGNOFF) + 1:]:
         raise ValueError("AI-Reviewed-by must precede human sign-offs")
-
-    if final or ("class" in keys and "assisted-by" in keys):
-        trailers = [trailer_parts(line) for line in block]
-        classes = [value for key, value in trailers if key == "class"]
-        assistance = [value for key, value in trailers if key == "assisted-by"]
-        if (len(classes) != 1 or classes[0] not in {"E", "I", "P", "S", "R"}
-                or len(assistance) != 1 or not assistance[0].strip()):
-            label = "final trailer block" if final else "trailer block"
-            raise ValueError(f"{label} needs one valid Class and one Assisted-by")
-        class_at, assisted_at = keys.index("class"), keys.index("assisted-by")
-        if (not CLASS_LINE.fullmatch(block[class_at])
-                or not block[assisted_at].startswith("Assisted-by: ")):
-            raise ValueError("trailer block: Class and Assisted-by must use their literal format")
-        if not visible_assistance(block[assisted_at][13:]):
-            raise ValueError("Assisted-by needs a visible value")
-        if class_at > 1 or any(
-            not TASK_LINE.fullmatch(line) or line != line.rstrip(" \t")
-            for line in block[:class_at]
-        ):
-            raise ValueError("trailer block: at most one literal Task may precede Class")
     if final and words > 500:
         print(f"warning: squash body is {words} words, consider shortening it", file=sys.stderr)
     return block
