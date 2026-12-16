@@ -6,6 +6,7 @@ use super::store_path::StoreBasename;
 
 pub(super) const CA: &str = "fixed:r:sha256:0000000000000000000000000000000000000000000000000000";
 pub(super) const LIBIDN2: &str = "b595iz5p53fs9lgf9204vrcmis10b2pp-libidn2-2.3.8";
+pub(super) const LIBUNISTRING: &str = "f2i0dpmh1pbk1mbjn4kbp1ddixm946ma-libunistring-1.4.2";
 
 pub(super) fn n(s: &str) -> StoreBasename {
     StoreBasename::parse(s).expect(s)

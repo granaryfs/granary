@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::time::Duration;
+
 use super::*;
 use crate::nix_release::path_info::{Entry, NarHash};
 use crate::nix_release::plan::plan;
 use crate::nix_release::store_path::StoreBasename;
 use crate::nix_release::tests::{
     KEY, NAME, NAR_HASH, NAR_PATH, NARINFO, Scratch, closure, closure_with_ca, narinfo,
-    populate_cache, signed_narinfo, trusted_public_key,
+    populate_cache, run_bounded, signed_narinfo, trusted_public_key,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -359,4 +361,50 @@ fn diagnostics_are_bounded_and_ordered() {
 fn assert_refusal(dir: &Path, plan: &ClosurePlan, reason: &str) {
     let err = run_check(dir, plan).unwrap_err().to_string();
     assert!(err.contains(reason), "{reason:?} missing from {err:?}");
+}
+
+#[test]
+fn fifo_replaced_after_enumeration_is_refused_before_reading() {
+    let (dir, _) = cache();
+    let path = dir.0.clone();
+    let problems = run_bounded(
+        Duration::from_secs(3),
+        "opening a replacement FIFO without a writer must not block",
+        move || {
+            check_replaced_cache_info(&path, |file| {
+                nix::unistd::mkfifo(file, nix::sys::stat::Mode::S_IRUSR).unwrap();
+            })
+        },
+    );
+    assert_eq!(
+        problems,
+        [ReleaseProblem {
+            path: CACHE_INFO.into(),
+            reason: "expected a regular file".into(),
+        }],
+        "refuse the opened descriptor before reading FIFO content"
+    );
+}
+
+#[test]
+fn symlink_replaced_after_enumeration_is_refused() {
+    let (dir, _) = cache();
+    let target = dir.0.join("elsewhere");
+    fs::copy(dir.0.join(CACHE_INFO), &target).unwrap();
+    let problems = check_replaced_cache_info(&dir.0, |file| {
+        std::os::unix::fs::symlink(&target, file).unwrap();
+    });
+    assert_eq!(problems.len(), 1, "opening the replacement must fail");
+    assert_eq!(problems.first().unwrap().path, Path::new(CACHE_INFO));
+}
+
+fn check_replaced_cache_info(dir: &Path, replace: impl FnOnce(&Path)) -> Vec<ReleaseProblem> {
+    let mut check = Check::new(dir);
+    let mut root = check.root_entries();
+    assert!(root.get(OsStr::new(CACHE_INFO)).unwrap().is_file());
+    let file = dir.join(CACHE_INFO);
+    fs::remove_file(&file).unwrap();
+    replace(&file);
+    check.check_cache_info(&mut root);
+    check.problems
 }

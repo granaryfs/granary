@@ -7,6 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+
 use super::{MountSession, MountedEntry, MountedTree};
 use crate::nix_release::plan::ClosurePlan;
 use crate::nix_release::release::{
@@ -84,13 +86,23 @@ pub(super) fn supervise_walk<S: MountSession>(
     let (done, result) = mpsc::channel();
     // Joining a stalled filesystem worker would prevent the caller from
     // stopping the mount. Stopping the FUSE child releases pending requests.
-    std::thread::Builder::new()
+    // The detached worker can outlive verification. Inherit a blocked mask
+    // so the caller handles stop signals even during final exit.
+    let mut stop_signals = SigSet::from(Signal::SIGINT);
+    stop_signals.add(Signal::SIGTERM);
+    let caller_mask = stop_signals
+        .thread_swap_mask(SigmaskHow::SIG_BLOCK)
+        .map_err(|error| format!("block stop signals for verification worker: {error}"))?;
+    let worker = std::thread::Builder::new()
         .name("granary-verify-mount".into())
         .spawn(move || {
             let checked = verify_tree(&tree, &report, &descriptor, &worker_progress);
             let _ = done.send(checked);
-        })
-        .map_err(|error| format!("start verification walk: {error}"))?;
+        });
+    caller_mask.thread_set_mask().map_err(|error| {
+        format!("restore stop signal mask after starting verification worker: {error}")
+    })?;
+    worker.map_err(|error| format!("start verification walk: {error}"))?;
 
     let checked = (|| {
         loop {

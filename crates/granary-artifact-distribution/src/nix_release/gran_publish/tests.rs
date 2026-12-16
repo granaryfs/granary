@@ -1,16 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use super::*;
 use crate::nix_release::store_path::StoreBasename;
+pub(super) use crate::nix_release::tests::PUBLISHER;
 use crate::nix_release::tests::{
-    NAME, NARINFO, Scratch, closure, populate_cache, trusted_public_key,
+    NARINFO, Scratch, closure, fake_nix_copy, matching_seed, populate_cache, publication_report,
+    run_bounded, trusted_public_key,
 };
 
-pub(super) const PUBLISHER: &str =
-    "ed25519:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 pub(super) const ROOT: &str =
     "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -24,18 +26,7 @@ struct Nix {
 
 impl NixHost for Nix {
     fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
-        assert_eq!(program, Program::Nix);
-        assert_eq!(
-            args,
-            [
-                OsString::from("copy"),
-                "--to".into(),
-                format!("file://{}?compression=none", self.release.display()).into(),
-                format!("/nix/store/{NAME}").into(),
-            ]
-        );
-        populate_cache(&self.release);
-        fs::create_dir(self.release.join("realisations")).unwrap();
+        fake_nix_copy(&self.release, program, args);
         if !self.valid {
             fs::remove_file(self.release.join(NARINFO)).unwrap();
         }
@@ -91,9 +82,7 @@ fn output(stdout: Vec<u8>, status: i32) -> CommandOutput {
 }
 
 fn report(outcome: &str) -> String {
-    format!(
-        "{{\"schema_version\":1,\"volume\":\"test-volume\",\"outcome\":\"{outcome}\",\"completion\":{{\"seq\":7,\"id\":\"{ROOT}\",\"manifest_root\":\"{MANIFEST}\"}}}}\n"
-    )
+    publication_report("test-volume", outcome, 7, ROOT, MANIFEST)
 }
 
 fn connection() -> Connection {
@@ -113,14 +102,11 @@ fn connection_refusals_name_granaryfs() {
 }
 
 pub(super) fn config(base: &Path) -> PublishConfig {
-    let key_seed = base.join("seed");
-    fs::File::create_new(&key_seed).unwrap();
-    fs::write(base.join("seed.pub"), [0xaa_u8; 32]).unwrap();
     PublishConfig {
         writer_dir: base.join("writer"),
         release_dir: base.join("release"),
         volume: VolumeName::new("test-volume".into()).unwrap(),
-        key_seed,
+        key_seed: matching_seed(base),
         publisher_key: PUBLISHER.into(),
         connection: connection(),
         trusted_public_keys: vec![trusted_public_key()],
@@ -130,7 +116,8 @@ pub(super) fn config(base: &Path) -> PublishConfig {
 #[test]
 fn validated_release_publishes_with_the_expected_key_and_records_landed_coordinates() {
     let dir = Scratch::new();
-    let config = config(&dir.0);
+    let mut config = config(&dir.0);
+    config.release_dir = dir.0.join("release #?%+");
     let plan = closure();
     let mut gran = Gran {
         replies: [output(
@@ -184,6 +171,62 @@ fn failed_release_never_calls_gran() {
         .unwrap_err();
     assert!(error.contains("missing file"), "{error}");
     assert!(gran.calls.is_empty());
+}
+
+#[test]
+fn stop_at_cache_cleanup_prevents_release_validation() {
+    let dir = Scratch::new();
+    let config = config(&dir.0);
+    let plan = closure();
+    let mut gran = Gran::default();
+    let mut nix = StopAtCleanup {
+        host: Nix {
+            release: config.release_dir.clone(),
+            valid: false,
+        },
+        stopped: Cell::new(false),
+    };
+    let error = GranPublisher::new(&mut nix, &mut gran, &config)
+        .publish(Path::new("stage"), &plan)
+        .unwrap_err();
+    assert!(!config.release_dir.join("realisations").exists());
+    assert_eq!(
+        fs::read(config.release_dir.join(DESCRIPTOR_FILE)).unwrap(),
+        plan.descriptor_bytes()
+    );
+    assert_eq!(error, "stop requested");
+    assert!(gran.calls.is_empty());
+}
+
+struct StopAtCleanup {
+    host: Nix,
+    stopped: Cell<bool>,
+}
+
+impl NixHost for StopAtCleanup {
+    fn check_stop(&self) -> io::Result<()> {
+        if self.stopped.get() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stop requested"));
+        }
+        // The post-copy check has sampled the stop state. Record a stop as
+        // control passes from that check to local cache cleanup.
+        if self.host.release.join("realisations").is_dir() {
+            self.stopped.set(true);
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
+        self.host.run(program, args)
+    }
+
+    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<u64> {
+        self.host.restage(object, dest)
+    }
+
+    fn remove_root(&mut self, link: &Path) -> io::Result<()> {
+        self.host.remove_root(link)
+    }
 }
 
 #[test]
@@ -395,14 +438,12 @@ fn fifo_sidecar_is_refused_without_a_writer() {
     let dir = Scratch::new();
     nix::unistd::mkfifo(&dir.0.join("seed.pub"), nix::sys::stat::Mode::S_IRUSR).unwrap();
     let seed = dir.0.join("seed");
-    let (complete, result) = std::sync::mpsc::channel();
-    std::thread::spawn(move || complete.send(check_seed_public_key(&seed, PUBLISHER)));
-    assert!(
-        result
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("checking a FIFO must return without waiting for a writer")
-            .is_err()
+    let result = run_bounded(
+        Duration::from_secs(2),
+        "checking a FIFO must return without waiting for a writer",
+        move || check_seed_public_key(&seed, PUBLISHER),
     );
+    assert!(result.is_err());
 }
 
 #[test]
