@@ -502,6 +502,13 @@ impl Refusal {
         }
     }
 
+    /// The refusal answered on `resource`; see [`Outcome::refused_on`].
+    fn on(self, resource: Resource) -> Self {
+        Self {
+            outcome: self.outcome.refused_on(resource),
+        }
+    }
+
     /// The response, borrowed.
     #[must_use]
     pub const fn outcome(&self) -> &Outcome {
@@ -1061,6 +1068,19 @@ pub(crate) fn admit_service<'a>(
     // Step 1 — the target's total grammar. Runs first, so a malformed
     // target is `404` whatever the method and whatever else was sent.
     let target = parse_target(head.path, head.base).ok_or_else(Refusal::unknown_target)?;
+    // Every later refusal is answered on the parsed target's resource, so
+    // an authority target's refusals carry its directive (§6).
+    let resource = target.resource();
+    admit_target(head, target, max_extent, mode).map_err(|refusal| refusal.on(resource))
+}
+
+/// Steps 2 to 6 on a target that passed the grammar.
+fn admit_target<'a>(
+    head: &RequestHead<'a>,
+    target: Target<'a>,
+    max_extent: Option<u32>,
+    mode: AdmissionMode,
+) -> Result<Admitted<'a>, Refusal> {
     if target.is_authority() && mode != AdmissionMode::Authority {
         return Err(Refusal::unknown_target());
     }

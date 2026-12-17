@@ -1274,8 +1274,10 @@ impl Outcome {
     // relaying the diagnostic text a refusal actually has — a store key
     // in particular — so declining is the answer that cannot leak.
     //
-    // Generic seam refusals carry no cache directive. Max-seq and hint
-    // misses carry their resource directives (§6). Publish and status answer
+    // Generic seam refusals carry no cache directive of their own; one
+    // answered on an authority resource takes that resource's refusal
+    // directive through `refused_on`. Max-seq and hint misses carry their
+    // resource directives (§6). Publish and status answer
     // refusals through `publish_refused` and `status_refused`, which carry
     // `no-store` and admit only the refusals §5.11 and §5.12 define; the
     // one refusal both kinds share by construction, the `405`, takes its
@@ -1403,6 +1405,19 @@ impl Outcome {
         refusal.allow = Some(resource.allow());
         refusal.cache_control = resource.refusal_cache_control();
         refusal
+    }
+
+    /// This refusal, answered on `resource`, with the resource's refusal
+    /// directive (§6). Authority resources require `no-store` on every
+    /// refusal, whichever step produced it, so a refusal the gate or a
+    /// transport mints without one still carries it. A success, and a
+    /// refusal on a store resource, keep their own directive.
+    #[must_use]
+    pub const fn refused_on(mut self, resource: Resource) -> Self {
+        if self.error().is_some() && resource.refusal_cache_control().is_some() {
+            self.cache_control = resource.refusal_cache_control();
+        }
+        self
     }
 
     /// `413` + `too-large` — the body exceeds the cap for its object kind

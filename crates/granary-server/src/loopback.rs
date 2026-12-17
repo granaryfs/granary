@@ -961,6 +961,47 @@ async fn degenerate_targets_are_404_unknown_target_on_the_h1_leg() {
     }
 }
 
+/// §6 over a real connection: a server with no authority routing answers
+/// the publish, status and intent targets `404 unknown-target` with
+/// `no-store`, on both legs, from the refusal itself.
+#[tokio::test]
+async fn unconfigured_authority_targets_are_no_store_on_both_legs() {
+    let server = Loopback::start().await;
+    let targets = [
+        ("POST", format!("/volume/{VOLUME}/publish")),
+        ("GET", format!("/volume/{VOLUME}/status")),
+        ("GET", format!("/volume/{VOLUME}/intent")),
+        ("POST", format!("/volume/{VOLUME}/intent/release")),
+    ];
+    for (method, target) in &targets {
+        let mut client = server.h1().await;
+        let reply = client
+            .request(&h1(method, target.as_bytes(), &[], None), true)
+            .await;
+        assert_eq!(
+            (reply.status, reply.token(), reply.field("cache-control")),
+            (404, Some("unknown-target"), Some("no-store")),
+            "h1: {method} {target}"
+        );
+    }
+    let mut client = server.h2().await;
+    for (method, target) in &targets {
+        let reply = client.request(method, target, &[]).await;
+        assert_eq!(
+            (
+                reply.status,
+                reply.token(),
+                reply
+                    .headers
+                    .get("cache-control")
+                    .and_then(|value| value.to_str().ok()),
+            ),
+            (404, Some("unknown-target"), Some("no-store")),
+            "h2: {method} {target}"
+        );
+    }
+}
+
 /// The two methods below the protocol's own vocabulary, and the three
 /// targets the LIBRARY refuses before any handler.
 ///

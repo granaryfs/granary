@@ -250,6 +250,7 @@ def outcome_cache(wire, renderer):
     special = {
         "from_answer": "None",
         "method_not_allowed": "resource.refusal_cache_control()",
+        "refused_on": "resource.refusal_cache_control()",
     }
     for required in (*special, "cache_control"):
         if required not in functions:

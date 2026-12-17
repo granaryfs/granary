@@ -383,3 +383,71 @@ async fn read_misses_keep_their_directives() {
     venue.stop().await;
     table.check();
 }
+
+/// The store-only door renders the wire contract with no adapter in
+/// front of it: `crate::admit` refuses every authority target as
+/// `unknown-target`, and `crate::dispatch` answers an authority operation
+/// the same way. Both carry `no-store` on the `Outcome` itself.
+#[tokio::test]
+async fn store_only_door_refusals_are_no_store() {
+    fn outcome_answered(outcome: &Outcome) -> Answered {
+        (
+            outcome.status().as_u16(),
+            outcome.error().map(|token| token.as_str().to_owned()),
+            outcome
+                .cache_control()
+                .map(|directive| directive.as_str().to_owned()),
+        )
+    }
+    let store = FakeSeam::default();
+    let unknown = expected(404, Some("unknown-target"), Some("no-store"));
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (method, suffix) in [
+        ("POST", "publish"),
+        ("GET", "status"),
+        ("GET", "intent"),
+        ("POST", "intent"),
+        ("POST", "intent/release"),
+        ("POST", "intent/ownership"),
+    ] {
+        let path = target(suffix);
+        let head = RequestHead {
+            method,
+            path: &path,
+            base: "",
+            range: &[],
+            conditionals: Conditionals::default(),
+            declared_len: None,
+        };
+        let refused = match admit(&head) {
+            Ok(admitted) => panic!(
+                "admit: {method} {suffix} admitted {:?}",
+                admitted.operation()
+            ),
+            Err(refusal) => refusal.into_outcome(),
+        };
+        observed.push((
+            format!("admit: {method} {suffix}"),
+            outcome_answered(&refused),
+        ));
+        wanted.push((format!("admit: {method} {suffix}"), unknown.clone()));
+
+        let Ok(admitted) = crate::admission::admit_service(
+            &head,
+            None,
+            crate::admission::AdmissionMode::Authority,
+        ) else {
+            panic!("admit_service: {method} {suffix} refused in authority mode");
+        };
+        let dispatched =
+            crate::handlers::dispatch(&store, admitted, Vec::new(), VerifyPolicy::seam_only())
+                .await;
+        observed.push((
+            format!("dispatch: {method} {suffix}"),
+            outcome_answered(&dispatched),
+        ));
+        wanted.push((format!("dispatch: {method} {suffix}"), unknown.clone()));
+    }
+    assert_eq!(observed, wanted);
+}
