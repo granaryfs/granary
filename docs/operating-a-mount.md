@@ -865,6 +865,92 @@ channel's sequence for `N`. Compare the read receipt's `seq=` and `root=` with t
 channel's sequence and root ID. Hand the mount to the build or rollout only
 when both match and the bounded read succeeds.
 
+### A reachable server can replay an old head
+
+A server you can reach can keep serving an old, validly signed publication
+indefinitely. Nothing in GranaryFS bounds how long. The signed freshness lease
+that would bound it does not exist yet; [#132] makes it a prerequisite for
+leaving the versioned-mount pilot and for any view that moves by default. Until it lands, "the newest
+publication" means the newest one the server chooses to report. Each statement
+below names the code that enforces it, at the commit this section was written
+against.
+
+- **Discovery takes the server's word for the head.** Without `--seq`, the mount
+  asks the server for the volume's highest sequence and uses that number
+  ([mount.rs:1282–1289][replay-discover]). The reply is a bare decimal number
+  with no signature ([http_store.rs:2000–2009][replay-max-seq]). A server that
+  withholds a newer publication looks the same as one that has none.
+- **A signature proves who wrote a root, not when.** `--root-key` checks that the
+  root names this volume and sequence and that a trusted key signed it
+  ([resolve.rs:1820][replay-resolve-root], [root_check.rs:155–163][replay-check-head]).
+  That check reads no clock. The root's signed timestamp only becomes the
+  mount's file times ([filesystem.rs:283–286][replay-mount-time]).
+- **The floors refuse only a lower sequence.** In `--root-key` and
+  `--trust-server` discovery, a head below the mount-private or the shared
+  floor is refused with `StaleHead`. A head equal to the higher floor is
+  accepted ([mount.rs:1306–1337][replay-floor-check]), so a server can serve the
+  publication a floor records for as long as it likes.
+- **A floor remembers only this cache directory.** Both floors are files in the
+  cache directory. A missing or malformed file reads as no floor
+  ([cache.rs:2382–2391][replay-shared-read], [cache.rs:2485–2496][replay-private-read])
+  and counts as zero ([mount.rs:1311–1312][replay-floor-read]). A new cache
+  directory, or one whose mount-private floor `--reset-floor` cleared, accepts
+  any validly signed head the server offers at or above the floor that remains.
+- **Who raises each floor.** Every mount accepted in `--root-key` or
+  `--trust-server` mode raises the mount-private floor to its sequence, and
+  never the shared one ([mount.rs:1491–1508][replay-floor-raise]). Other
+  commands that use the same cache directory raise the shared floor: `gran cat`
+  after it verifies a head or a selected sequence
+  ([resolve.rs:1567][replay-cat-head], [resolve.rs:2143–2147][replay-cat-seq]),
+  and a publish that warms the cache ([publication.rs:1204–1206][replay-publish]).
+- **`--seq N` selects one publication and skips the floor comparison.** The
+  mount asks for the root at N, not for the head, and the floor check runs only
+  for a discovered head ([mount.rs:1282–1306][replay-seq]). With `--root-key`
+  the root at N must still verify. A pinned mount cannot tell that a newer
+  publication exists, and it is not meant to.
+- **`--manifest-root` pins content, not currency.** It reads and writes no floor
+  ([mount.rs:1342][replay-manifest-floor]) and accepts any sequence whose root
+  names the requested tree ([mount.rs:1367–1373][replay-manifest-pin]).
+- **A running read-only mount never asks again.** It serves the snapshot it
+  opened until it is unmounted ([filesystem.rs:56][replay-snapshot]). Only the
+  writable mount's sync engine accepts a later root into an open session
+  ([writable_start/sync.rs:2116–2125][replay-writable-accept]). A replay that starts after a
+  read-only mount opened does not affect it, and a newer publication does not
+  reach it either.
+- **Two signed roots at one sequence are refused only against a cached copy.**
+  Under `--root-key`, when the cache already holds a different root at the same
+  sequence that also verifies, the mount refuses with `CachedRootEquivocation`.
+  The keyless modes print the `EQUIVOCATION` line and continue
+  ([mount.rs:1439–1475][replay-equivocation]). A cache that holds no root at that
+  sequence has nothing to compare.
+
+Detecting a replay at the floor needs a second source of truth. For builds and
+rollouts, compare the read receipt with the release channel as described above.
+
+[`tests/replayed_head.rs`](../crates/granary-client/tests/replayed_head.rs)
+pins the floor, `--seq` and fresh-cache behaviour above with `--root-key` trust.
+
+[#132]: https://github.com/granaryfs/granary/issues/132
+[replay-discover]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/mount.rs#L1282-L1289
+[replay-max-seq]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/http_store.rs#L2000-L2009
+[replay-resolve-root]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/resolve.rs#L1820
+[replay-check-head]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-store/src/crypto/root_check.rs#L155-L163
+[replay-mount-time]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-fuse/src/filesystem.rs#L283-L286
+[replay-floor-check]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/mount.rs#L1306-L1337
+[replay-shared-read]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/cache.rs#L2382-L2391
+[replay-private-read]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/cache.rs#L2485-L2496
+[replay-floor-read]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/mount.rs#L1311-L1312
+[replay-floor-raise]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/mount.rs#L1491-L1508
+[replay-cat-head]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/resolve.rs#L1567
+[replay-cat-seq]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/resolve.rs#L2143-L2147
+[replay-publish]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-cli/src/publication.rs#L1204-L1206
+[replay-seq]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/mount.rs#L1282-L1306
+[replay-manifest-floor]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/mount.rs#L1342
+[replay-manifest-pin]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/mount.rs#L1367-L1373
+[replay-snapshot]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-fuse/src/filesystem.rs#L56
+[replay-writable-accept]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/writable_start/sync.rs#L2116-L2125
+[replay-equivocation]: https://github.com/granaryfs/granary/blob/930bfd7fa85604a131280952eae7f21e3c4840dc/crates/granary-client/src/mount.rs#L1439-L1475
+
 ## Readiness: the mount table is not the answer
 
 `systemctl start` returning, or the process being alive, or even a row appearing in
