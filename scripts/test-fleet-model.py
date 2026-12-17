@@ -403,6 +403,21 @@ class Shield(unittest.TestCase):
         self.assertEqual((backend["data_gets"], backend["coalesced"], backend["hits"]),
                          (1, 7, 1))
 
+    def test_arrival_at_fill_completion_sees_the_retained_range(self):
+        # The fill finishes 5.79 ms after it arrives (0.2 ms overhead, 5 ms
+        # latency and 0.59 ms transfer). The second cohort arrives at that
+        # instant. With a 12 ms RTT its arrival is scheduled before the
+        # fill's completion, but publication still runs first.
+        for rtt in (0.008, 0.012):
+            with self.subTest(wan_rtt_s=rtt):
+                result = run(**dict(self.PARAMS, backend_latency_s=0.005), cohorts=2,
+                             cohort_offset_s=0.00579, cohort_overlap=1,
+                             shield_max_waiters_per_fill=0, wan_rtt_s=rtt)
+                backend = result["layers"]["backend"]
+                self.assertEqual((backend["data_gets"], backend["coalesced"], backend["hits"]),
+                                 (1, 0, 1))
+                self.assertEqual(result["clients"]["successful"], 2)
+
     def test_processes_have_distinct_shields(self):
         result = run(**self.PARAMS, granary_processes=2)
         self.assertEqual(result["layers"]["backend"]["data_gets"], 2)
@@ -479,6 +494,24 @@ class PermitPool(unittest.TestCase):
                              ("granary", "peak_completed_permit_reads_per_s")):
             with self.subTest(layer=layer):
                 self.assertEqual(result[layer][field], 40)
+
+    def test_permit_peaks_exclude_same_instant_releases(self):
+        # Two waves of eight reads. Each read takes 5.79 ms of service. At
+        # 5.79 ms the second wave arrives as the first releases its permits,
+        # so no read waits. Arriving 10 us earlier, the waves overlap.
+        for processes, offset, queue, busy in ((1, 0.00579, 0, 8), (2, 0.00579, 0, 8),
+                                               (1, 0.00578, 8, 8), (2, 0.00578, 0, 16)):
+            for rtt in (0.008, 0.012):
+                with self.subTest(processes=processes, offset=offset, wan_rtt_s=rtt):
+                    result = run(installed_clients=16, mount=False, data_reads_per_client=1,
+                                 release_window_s=0, cohorts=2, cohort_offset_s=offset,
+                                 cohort_overlap=0, backend_latency_s=0.005,
+                                 granary_processes=processes, wan_rtt_s=rtt)
+                    g = result["granary"]
+                    self.assertEqual((g["peak_permit_queue"], g["peak_permits_busy"]),
+                                     (queue, busy))
+                    if queue == 0:
+                        self.assertEqual(g["permit_wait_s"]["p99"], 0.0)
 
     def test_throughput_stays_under_the_permit_ceiling(self):
         g = self.sync_result["granary"]
