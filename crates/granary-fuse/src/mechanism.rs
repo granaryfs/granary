@@ -690,6 +690,46 @@ impl Obs {
     fn count(&self, op: Op) {
         self.lock().count(op);
     }
+
+    /// Takes the observation lock, THEN samples the inode table and, on
+    /// `Some`, publishes the count with a fresh `seq` and wakes waiters
+    /// before releasing the lock. Sampling under the lock orders samples,
+    /// not only stores: two workers cannot publish an older sample with a
+    /// later `seq`. The sampler's own inode work takes the adapter's lock,
+    /// never this one.
+    fn publish_resident(&self, sample: impl FnOnce() -> Option<usize>) {
+        let mut state = self.lock();
+        if let Some(resident) = sample() {
+            state.resident = resident;
+            state.seq = state.seq.wrapping_add(1);
+            self.cv.notify_all();
+        }
+    }
+}
+
+#[test]
+fn publish_resident_samples_while_holding_the_observation_lock() {
+    let obs = Obs::new();
+    obs.publish_resident(|| {
+        assert!(
+            matches!(
+                obs.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "the sample must be taken under the observation lock"
+        );
+        Some(7)
+    });
+    let state = obs.lock();
+    assert_eq!((state.resident, state.seq), (7, 1));
+    drop(state);
+    obs.publish_resident(|| None);
+    let state = obs.lock();
+    assert_eq!(
+        (state.resident, state.seq),
+        (7, 1),
+        "None publishes nothing"
+    );
 }
 
 // =====================================================================
@@ -736,13 +776,11 @@ impl<B: MountBackend> Observed<B> {
     /// and wakes anyone waiting on it. Called after every callback that
     /// can move the table (readdir/readdirplus grow it, forget shrinks
     /// it) — cheap, since it locks the SAME `inner` mutex the callback
-    /// just released.
+    /// just released. [`Obs::publish_resident`] samples under the
+    /// observation lock, so a later `seq` always carries a later sample.
     fn publish_resident(&self) {
-        let resident = self.inner.resident_count();
-        let mut state = self.lock_state();
-        state.resident = resident;
-        state.seq = state.seq.wrapping_add(1);
-        self.obs.cv.notify_all();
+        self.obs
+            .publish_resident(|| Some(self.inner.resident_count()));
     }
 }
 
@@ -1697,12 +1735,10 @@ impl<B: MountBackend> ReferenceFs<B> {
     /// after `readdirplus` (growth, the baseline high-water mark) and
     /// after `forget` (shrink, or its absence under `NeverReclaim`).
     fn publish_resident(&self) {
-        if let Ok(resident) = self.with_inner(|inner| Ok(inner.inodes.resident_count())) {
-            let mut state = self.obs.lock();
-            state.resident = resident;
-            state.seq = state.seq.wrapping_add(1);
-            self.obs.cv.notify_all();
-        }
+        self.obs.publish_resident(|| {
+            self.with_inner(|inner| Ok(inner.inodes.resident_count()))
+                .ok()
+        });
     }
 }
 

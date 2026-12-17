@@ -54,16 +54,29 @@ struct TestBackend {
     /// finds nothing to close. There is no real resource to take
     /// here, so this is a plain bool doing the same job.
     disarmed: bool,
-    /// When set, `grain` waits at both barriers: a fetch that has started
-    /// and waits on the network.
-    stall: Option<Arc<(std::sync::Barrier, std::sync::Barrier)>>,
+    /// When set, `grain` is a fetch that has started and waits on the
+    /// network: see [`Stall`].
+    stall: Option<Arc<Stall>>,
+}
+
+/// A bounded, releasable fetch gate. `grain` sends on `entered` (buffered,
+/// so it never blocks), then waits until the driver sends on `release` or
+/// drops its sole sender, so a driver that fails or panics still frees it.
+#[derive(Debug)]
+struct Stall {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl GrainFetch for TestBackend {
     fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
         if let Some(stall) = &self.stall {
-            stall.0.wait();
-            stall.1.wait();
+            let _ = stall.entered.send(());
+            let _ = stall
+                .release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
         }
         self.grains
             .get(id)

@@ -400,8 +400,8 @@ pub trait MountBackend: GrainFetch + 'static {
 
     /// A content handle the adapter may fetch through after it releases its
     /// own lock, so lookups, attributes and listings answer while a read
-    /// waits on the network. `None`, the default, keeps every read under the
-    /// adapter's lock. Only a read-only mount asks for it.
+    /// waits on the network. Only read-only mounts ask for the handle; `None`
+    /// keeps the snapshot read under the adapter lock.
     fn content(&mut self) -> Option<Box<dyn GrainFetch>> {
         None
     }

@@ -67,9 +67,11 @@ const ENTRY_TTL: Duration = Duration::from_mins(1);
 /// The `fuser::Filesystem` adapter over an already-validated, immutable
 /// [`Snapshot`], generic over the mutable backend `B`.
 ///
-/// The immutable snapshot stays outside the adapter gate. One fuser worker
-/// dispatches callbacks; owned deferred completions can reacquire the gate from
-/// the client runtime.
+/// The immutable snapshot stays outside the adapter gate. The CLI uses four
+/// fuser workers for read-only mounts and one for writable mounts. Workers
+/// serialize access to `inner`, not whole callbacks: read-only content handles
+/// fetch after releasing the gate, and owned deferred completions can reacquire
+/// the gate from the client runtime.
 ///
 /// The generic backend keeps storage, fetch state and runtime ownership in the
 /// client without a dependency from this adapter to the client crate.
@@ -798,14 +800,11 @@ impl<B: MountBackend> GranaryFs<B> {
     /// work, drop the guard, THEN reply" (R7) structural rather than a
     /// discipline callers have to remember.
     ///
-    /// A poisoned lock and an already-shut-down `None` both fold into
-    /// `ReaderError::Inconsistent` — the same answer `errno` already
-    /// gives every other reader disagreement. Neither happens on a live
-    /// mount: a panic that poisons this lock ends the callback thread
-    /// under fuser's single-threaded event loop, so no further callback
-    /// reaches here afterward, and `destroy` (which handles poison
-    /// itself, see its own doc) runs exactly once, last. This fallback
-    /// exists for exhaustiveness, not because production reaches it.
+    /// A poisoned adapter lock or an empty `inner` slot returns
+    /// `ReaderError::Inconsistent` (`EIO` at the reply boundary). If a
+    /// worker unwinds while holding this lock, another worker entering this
+    /// helper can observe the poison. `destroy` takes poisoned adapter
+    /// state and abandons the backend rather than shutting it down cleanly.
     fn with_inner<T>(
         &self,
         f: impl FnOnce(&mut MountInner<B>) -> Result<T, ReaderError>,
@@ -827,7 +826,7 @@ impl<B: MountBackend> GranaryFs<B> {
     /// mechanism tests' `Observed` wrapper publishes it after each
     /// table-mutating callback); absent from every non-test build, so
     /// the daemon never carries it. Returns 0 on a poisoned/shut-down
-    /// `inner`, which no live mount reaches. Gated to `target_os =
+    /// `inner`. Gated to `target_os =
     /// "linux"` as well as `test`, because its only caller is
     /// `mechanism.rs`'s `Observed` wrapper, which is `#[cfg(all(test,
     /// target_os = "linux"))]` — on the macOS dev machine the
@@ -1056,10 +1055,11 @@ impl<B: MountBackend> GranaryFs<B> {
     /// sends whatever comes back unchanged, so there is no truncation
     /// left for this layer to get wrong. An empty `Ok` is EOF, which is
     /// not a short read.
-    /// A backend that offers a content handle is read after this adapter's
-    /// lock is released, so lookups, attributes and listings answer while
-    /// the read waits on the network (#217). One without a handle is read
-    /// under the lock.
+    /// On a read-only mount, a backend that offers a content handle is read
+    /// after this adapter's lock is released, so lookups, attributes and
+    /// listings answer while the read waits on the network (#217). One
+    /// without a handle, and every writable mount (including writable
+    /// snapshot fixtures), takes the locked fallback.
     fn read_bytes(&self, ino: INodeNo, offset: u64, size: u32) -> Result<Vec<u8>, ReplyError> {
         self.with_inner(|inner| {
             let entry = self.resolve_own_entry(&inner.inodes, u64::from(ino))?;
@@ -1071,7 +1071,12 @@ impl<B: MountBackend> GranaryFs<B> {
             else {
                 return Err(ReaderError::Inconsistent);
             };
-            let read = match inner.backend.content() {
+            let content = if self.writability == crate::MountWritability::ReadOnly {
+                inner.backend.content()
+            } else {
+                None
+            };
+            let read = match content {
                 Some(content) => PlannedRead::Released(content, grains),
                 None => PlannedRead::Done(self.snapshot.read_at(
                     &mut inner.backend,
