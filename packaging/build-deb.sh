@@ -28,11 +28,13 @@ case "$arch:$rust_host" in
         ;;
 esac
 
-build_dir=${CARGO_TARGET_DIR:-"$source_dir/target"}
-case "$build_dir" in
-    /*) ;;
-    *) build_dir="$source_dir/$build_dir" ;;
-esac
+# Resolve a directory, relative to the source tree, to its absolute physical
+# path, creating it if needed, so that the compiler flags below name the same
+# paths that cargo and rustc see.
+physical_dir() {
+    mkdir -p -- "$1" && CDPATH='' cd -- "$1" && pwd -P
+}
+build_dir=$(physical_dir "${CARGO_TARGET_DIR:-target}")
 
 # Rebuilding a commit must give the same bytes, so the package carries the
 # commit time rather than the build time. A caller may supply its own
@@ -60,7 +62,9 @@ if [ -n "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
     printf 'Unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS: the package build sets its own compiler flags.\n' >&2
     exit 2
 fi
-cargo_home=${CARGO_HOME:-${HOME:?}/.cargo}
+cargo_home=$(physical_dir "${CARGO_HOME:-${HOME:?}/.cargo}")
+CARGO_HOME=$cargo_home
+export CARGO_HOME
 # With the rust-src component installed, rustc names inlined standard library
 # code by its sysroot path, so map that back to the /rustc/<commit> name the
 # standard library is built with.
@@ -70,10 +74,18 @@ if [ -z "$rust_commit" ]; then
     printf 'Could not read the Rust toolchain commit from rustc -vV.\n' >&2
     exit 2
 fi
-# rustc applies the last matching prefix, and the target directory may sit
-# inside the source tree, so it comes last.
+# rustc applies the last matching prefix, and these directories may nest, as
+# a target directory or Cargo home inside the source tree does. A directory's
+# path is shorter than the path of any directory inside it, so order the rules
+# from the shortest prefix to the longest.
 flag_separator=$(printf '\037')
-CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$rust_src=/rustc/$rust_commit$flag_separator--remap-path-prefix=$cargo_home=/cargo$flag_separator--remap-path-prefix=$source_dir=/granary$flag_separator--remap-path-prefix=$build_dir=/target"
+CARGO_ENCODED_RUSTFLAGS=$(
+    for rule in "$rust_src=/rustc/$rust_commit" "$source_dir=/granary" "$cargo_home=/cargo" "$build_dir=/target"; do
+        prefix=${rule%=*}
+        printf '%s %s\n' "${#prefix}" "$rule"
+    done | sort -n -k 1,1 | sed 's/^[0-9]* /--remap-path-prefix=/' | tr '\n' "$flag_separator"
+)
+CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%"$flag_separator"}
 export CARGO_ENCODED_RUSTFLAGS
 
 staging=
@@ -119,8 +131,10 @@ if [ -z "$depends" ] || [ "$depends" = "$shlibs" ]; then
 fi
 # Count each file's size in KiB, rounded up, and 1 KiB for every other entry,
 # as dpkg-gencontrol does. du would count the build filesystem's blocks.
-installed_size=$(find "$package_dir/usr" -type f -printf 'file %s\n' -o -printf 'other\n' |
-    awk '$1 == "file" { total += int(($2 + 1023) / 1024); next } { total += 1 } END { print total }')
+# Write the list to a file first, so that a failed find stops the build.
+find "$package_dir/usr" -type f -printf 'file %s\n' -o -printf 'other\n' > installed-sizes
+installed_size=$(awk '$1 == "file" { total += int(($2 + 1023) / 1024); next } { total += 1 } END { print total }' \
+    installed-sizes)
 cat > "$package_dir/DEBIAN/control" <<CONTROL
 Package: granary
 Version: $version
@@ -138,7 +152,8 @@ CONTROL
 # dpkg-deb records each entry's mode and mtime. A default ACL on the staging
 # directory can override the umask, so set the modes that install did not set,
 # and date every entry at SOURCE_DATE_EPOCH.
-find "$package_dir" -type d -exec chmod 0755 {} +
+# GNU chmod keeps a directory's setgid bit unless the mode clears it.
+find "$package_dir" -type d -exec chmod 00755 {} +
 chmod 0644 "$package_dir/DEBIAN/control"
 find "$package_dir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 # With SOURCE_DATE_EPOCH exported, dpkg-deb sorts the archive entries and

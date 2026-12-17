@@ -21,16 +21,24 @@ dpkg --validate-version "$version"
 
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 
+# Build the commit that HEAD names now, even if HEAD moves during the builds.
+commit=$(git -C "$source_dir" rev-parse --verify 'HEAD^{commit}')
+
 scratch=
+# Run every cleanup step even if one fails, and keep the script's exit status.
 cleanup() {
+    exit_status=$?
     if [ -n "$scratch" ]; then
         for build in first second; do
             if [ -e "$scratch/$build/source" ]; then
-                git -C "$source_dir" worktree remove --force "$scratch/$build/source"
+                git -C "$source_dir" worktree remove --force "$scratch/$build/source" || :
             fi
         done
-        rm -r -- "$scratch"
+        rm -rf -- "$scratch" || :
+        # Forget any worktree that could not be removed above.
+        git -C "$source_dir" worktree prune || :
     fi
+    exit "$exit_status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -39,7 +47,7 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/granary-reproducible.XXXXXX")
 
 for build in first second; do
     mkdir "$scratch/$build"
-    git -C "$source_dir" worktree add --quiet --detach "$scratch/$build/source" HEAD
+    git -C "$source_dir" worktree add --quiet --detach "$scratch/$build/source" "$commit"
     (
         cd "$scratch/$build"
         CARGO_TARGET_DIR="$scratch/$build/target" sh source/packaging/build-deb.sh "$version"
@@ -48,7 +56,6 @@ done
 
 first=$scratch/first/granary.deb
 second=$scratch/second/granary.deb
-revision=$(git -C "$source_dir" rev-parse HEAD)
 status=0
 
 # Neither build's directories nor the Cargo and rustup homes may appear in
@@ -69,10 +76,10 @@ if [ -n "$leaks" ]; then
 fi
 
 if cmp -s -- "$first" "$second"; then
-    printf 'Both builds of %s are byte-identical: %s\n' "$revision" "$(sha256sum -- "$first" | cut -d' ' -f1)"
+    printf 'Both builds of %s are byte-identical: %s\n' "$commit" "$(sha256sum -- "$first" | cut -d' ' -f1)"
 else
     # Name what differs.
-    printf 'Not reproducible: the two builds of %s differ.\n' "$revision" >&2
+    printf 'Not reproducible: the two builds of %s differ.\n' "$commit" >&2
     sha256sum -- "$first" "$second" >&2
     for build in first second; do
         deb=$scratch/$build/granary.deb

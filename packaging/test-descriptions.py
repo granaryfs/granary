@@ -56,10 +56,34 @@ DPKG_DEB = shutil.which("dpkg-deb", path=os.defpath)
 SUMMARY = "GranaryFS filesystem client and server"
 
 
-def build_with_fake_toolchain(scratch, environment=None, binaries=None):
+def is_gnu(tool):
+    """Return whether the named tool on the default path is the GNU one."""
+    path = shutil.which(tool, path=os.defpath)
+    if path is None:
+        return False
+    result = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30)
+    return result.returncode == 0 and "GNU" in result.stdout
+
+
+# The package build runs on Debian and calls find -printf and touch -d @SECONDS.
+GNU_TOOLS = is_gnu("find") and is_gnu("touch")
+NEEDS_GNU_TOOLS = "build-deb.sh needs GNU find and touch, which this host does not have"
+
+
+def copy_source_tree(destination):
+    """Copy the files build-deb.sh reads from the checkout to another source tree."""
+    for name in ("LICENSE-APACHE", "LICENSE-AGPL", "LICENSING.md",
+                 "packaging/build-deb.sh", "packaging/debian-copyright"):
+        (destination / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PACKAGING.parent / name, destination / name)
+
+
+def build_with_fake_toolchain(scratch, environment=None, binaries=None, source=None, commands=None):
     """Run the real build-deb.sh with stand-ins for cargo, rustc and dpkg.
 
-    Returns the finished process and the path of the package it wrote.
+    The build runs from the checkout, or from the source tree given. Commands
+    replace or add stand-ins. Returns the finished process and the path of
+    the package it wrote.
     """
     tools = scratch / "bin"
     tools.mkdir()
@@ -70,7 +94,7 @@ def build_with_fake_toolchain(scratch, environment=None, binaries=None):
         (release / binary).write_bytes((binaries or {}).get(binary, b""))
 
     # Supply the build inputs while running the real package staging script.
-    commands = {
+    stand_ins = {
         "dpkg": """case "$1" in
             --validate-version) test "$2" = 0.0.1 ;;
             --print-architecture) echo arm64 ;;
@@ -81,8 +105,15 @@ def build_with_fake_toolchain(scratch, environment=None, binaries=None):
             '--print sysroot') echo /toolchain ;;
             *) exit 2 ;;
         esac""",
-        # Record the compiler flags the build passes to cargo.
-        "cargo": 'test "$1" = build && printf %s "$CARGO_ENCODED_RUSTFLAGS" > "$TMPDIR/rustflags"',
+        # Record the compiler flags, Cargo home and target directory the
+        # build passes to cargo.
+        "cargo": """test "$1" = build || exit 2
+        printf %s "$CARGO_ENCODED_RUSTFLAGS" > "$TMPDIR/rustflags"
+        printf %s "$CARGO_HOME" > "$TMPDIR/seen-cargo-home"
+        while [ "$#" -gt 0 ]; do
+            if [ "$1" = --target-dir ]; then printf %s "$2" > "$TMPDIR/seen-target-dir"; fi
+            shift
+        done""",
         "dpkg-shlibdeps": (
             'test "$(grep \'^Description:\' debian/control)" = '
             f"{shlex.quote(f'Description: {SUMMARY}')} || {{\n"
@@ -96,10 +127,11 @@ def build_with_fake_toolchain(scratch, environment=None, binaries=None):
     if DPKG_DEB is None:
         # Capture the control file at the archiver boundary on hosts
         # without dpkg-deb.
-        commands["dpkg-deb"] = (
+        stand_ins["dpkg-deb"] = (
             'test "$1 $2" = "--root-owner-group --build" && cp "$3/DEBIAN/control" "$4"'
         )
-    for name, command in commands.items():
+    stand_ins.update(commands or {})
+    for name, command in stand_ins.items():
         script = tools / name
         script.write_text(f"#!/bin/sh\n{command}\n", encoding="utf-8")
         script.chmod(0o755)
@@ -112,7 +144,7 @@ def build_with_fake_toolchain(scratch, environment=None, binaries=None):
     }
     env.update(environment or {})
     result = subprocess.run(
-        ["/bin/sh", str(PACKAGING / "build-deb.sh"), "0.0.1"],
+        ["/bin/sh", str((source or PACKAGING.parent) / "packaging" / "build-deb.sh"), "0.0.1"],
         cwd=scratch,
         env=env,
         capture_output=True,
@@ -123,12 +155,23 @@ def build_with_fake_toolchain(scratch, environment=None, binaries=None):
 
 
 def tar_entries(stream):
-    """Return (name, mode, uid, gid, owner, group, mtime) for each entry of a tar stream."""
+    """Return (name, is_dir, mode, uid, gid, owner, group, mtime) for each entry of a tar stream."""
     with tarfile.open(fileobj=io.BytesIO(stream)) as archive:
         return [
-            (member.name, member.mode, member.uid, member.gid, member.uname, member.gname, member.mtime)
+            (member.name, member.isdir(), member.mode, member.uid, member.gid,
+             member.uname, member.gname, member.mtime)
             for member in archive.getmembers()
         ]
+
+
+def remap(path, flags):
+    """Map a path as rustc does with --remap-path-prefix flags: the last matching prefix wins."""
+    mapped = str(path)
+    for flag in flags:
+        prefix, _, replacement = flag.removeprefix("--remap-path-prefix=").rpartition("=")
+        if str(path) == prefix or str(path).startswith(prefix + "/"):
+            mapped = replacement + str(path)[len(prefix):]
+    return mapped
 
 
 def ar_member_dates(deb):
@@ -146,6 +189,7 @@ def ar_member_dates(deb):
 
 
 class PackageDescriptionTests(unittest.TestCase):
+    @unittest.skipUnless(GNU_TOOLS, NEEDS_GNU_TOOLS)
     def test_debian_package_description(self):
         with tempfile.TemporaryDirectory() as directory:
             result, archive = build_with_fake_toolchain(Path(directory))
@@ -236,13 +280,33 @@ class PackageDescriptionTests(unittest.TestCase):
 
 
 @unittest.skipIf(DPKG_DEB is None, "dpkg-deb is required to inspect the package")
+@unittest.skipUnless(GNU_TOOLS, NEEDS_GNU_TOOLS)
 class DebianPackageReproducibilityTests(unittest.TestCase):
-    def build(self, environment=None, binaries=None):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        result, archive = build_with_fake_toolchain(Path(directory.name), environment, binaries)
+    def build(self, environment=None, binaries=None, scratch=None):
+        if scratch is None:
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            scratch = Path(directory.name)
+        result, archive = build_with_fake_toolchain(scratch, environment, binaries)
         self.assertEqual(result.returncode, 0, result.stderr)
-        return Path(directory.name), archive
+        return scratch, archive
+
+    def assert_exact_modes(self, archive):
+        """Check that every directory is 0755 and the control file 0644."""
+        directories = set()
+        for option in ("--ctrl-tarfile", "--fsys-tarfile"):
+            stream = subprocess.check_output([DPKG_DEB, option, archive], timeout=30)
+            for name, is_dir, mode, *_ in tar_entries(stream):
+                if is_dir:
+                    directories.add((option, name))
+                    self.assertEqual((name, oct(mode)), (name, oct(0o755)))
+                elif option == "--ctrl-tarfile" and name == "./control":
+                    self.assertEqual((name, oct(mode)), (name, oct(0o644)))
+        self.assertLessEqual(
+            {("--ctrl-tarfile", "."), ("--fsys-tarfile", "."), ("--fsys-tarfile", "./usr/bin"),
+             ("--fsys-tarfile", "./usr/share/doc/granary")},
+            directories,
+        )
 
     def test_rebuild_gives_identical_bytes(self):
         _, first = self.build()
@@ -260,10 +324,19 @@ class DebianPackageReproducibilityTests(unittest.TestCase):
                 self.assertEqual(ar_member_dates(archive), [epoch] * 3)
                 for option in ("--ctrl-tarfile", "--fsys-tarfile"):
                     stream = subprocess.check_output([DPKG_DEB, option, archive], timeout=30)
-                    for name, mode, uid, gid, owner, group, mtime in tar_entries(stream):
+                    for name, _, _, uid, gid, owner, group, mtime in tar_entries(stream):
                         self.assertEqual((name, uid, gid, owner, group, mtime), (name, 0, 0, "root", "root", epoch))
-                        if name.endswith("/") or name == ".":
-                            self.assertEqual((name, mode), (name, 0o755))
+                self.assert_exact_modes(archive)
+
+    def test_directory_modes_ignore_an_inherited_setgid_bit(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        scratch = Path(directory.name)
+        # Directories made in the staging area inherit the setgid bit.
+        scratch.chmod(0o2700)
+        self.assertTrue(scratch.stat().st_mode & 0o2000)
+        _, archive = self.build(scratch=scratch)
+        self.assert_exact_modes(archive)
 
     def test_malformed_epoch_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -282,15 +355,56 @@ class DebianPackageReproducibilityTests(unittest.TestCase):
         control = subprocess.check_output([DPKG_DEB, "--field", archive, "Installed-Size"], text=True, timeout=30)
         self.assertEqual(int(control), expected)
 
+    def assert_paths_mapped(self, scratch, source, cargo_home, target):
+        """Check that cargo gets the physical directories and the flags map each one."""
+        self.assertEqual((scratch / "seen-cargo-home").read_text(encoding="utf-8"), str(cargo_home))
+        self.assertEqual((scratch / "seen-target-dir").read_text(encoding="utf-8"), str(target))
+        flags = (scratch / "rustflags").read_text(encoding="utf-8").split("\x1f")
+        self.assertEqual(len(flags), 4, flags)
+        for path, expected in (
+            ("/toolchain/lib/rustlib/src/rust/library/core/src/lib.rs", "/rustc/0123abcd/library/core/src/lib.rs"),
+            (source / "crates/cli/src/main.rs", "/granary/crates/cli/src/main.rs"),
+            (cargo_home / "registry/src/serde/lib.rs", "/cargo/registry/src/serde/lib.rs"),
+            (target / "release/build/out.rs", "/target/release/build/out.rs"),
+        ):
+            with self.subTest(path=str(path)):
+                self.assertEqual(remap(path, flags), expected)
+
     def test_compiler_flags_map_build_paths(self):
         scratch, _ = self.build()
-        flags = (scratch / "rustflags").read_text(encoding="utf-8").split("\x1f")
-        self.assertEqual(flags, [
-            "--remap-path-prefix=/toolchain/lib/rustlib/src/rust=/rustc/0123abcd",
-            f"--remap-path-prefix={scratch / 'cargo-home'}=/cargo",
-            f"--remap-path-prefix={PACKAGING.parent}=/granary",
-            f"--remap-path-prefix={scratch / 'target'}=/target",
-        ])
+        scratch = scratch.resolve()
+        self.assert_paths_mapped(scratch, PACKAGING.parent, scratch / "cargo-home", scratch / "target")
+
+    def test_compiler_flags_map_nested_and_relative_paths(self):
+        for case, environment, cargo_home, target in (
+            ("Cargo home inside the source tree", {"CARGO_HOME": "{source}/.ci-cache/cargo"},
+             "{source}/.ci-cache/cargo", "{scratch}/target"),
+            ("relative Cargo home", {"CARGO_HOME": ".ci-cache/cargo"},
+             "{source}/.ci-cache/cargo", "{scratch}/target"),
+            ("target directory with ..", {"CARGO_TARGET_DIR": "{scratch}/elsewhere/../target"},
+             "{scratch}/cargo-home", "{scratch}/target"),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                scratch = Path(directory).resolve()
+                source = scratch / "granary"
+                copy_source_tree(source)
+                (scratch / "elsewhere").mkdir()
+                places = {"scratch": scratch, "source": source}
+                environment = {name: value.format(**places) for name, value in environment.items()}
+                environment["SOURCE_DATE_EPOCH"] = "1700000000"
+                result, _ = build_with_fake_toolchain(scratch, environment, source=source)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_paths_mapped(
+                    scratch, source, Path(cargo_home.format(**places)), Path(target.format(**places)))
+
+    def test_failed_size_listing_stops_the_build(self):
+        find = shlex.quote(shutil.which("find", path=os.defpath))
+        # Print the listing, then fail, as find does when it cannot read a directory.
+        stand_in = f'case "$*" in *-printf*) {find} "$@"; exit 1 ;; esac\nexec {find} "$@"'
+        with tempfile.TemporaryDirectory() as directory:
+            result, archive = build_with_fake_toolchain(Path(directory), commands={"find": stand_in})
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(archive.exists())
 
     def test_caller_compiler_flags_are_refused(self):
         for variable in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
