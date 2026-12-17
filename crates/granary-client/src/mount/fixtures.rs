@@ -5,7 +5,7 @@
 
 use std::{ffi::OsString, path::Path, sync::Arc};
 
-pub use crate::publish::fixtures::serve_read;
+pub use crate::publish::fixtures::{ReadRoutes, serve_read};
 use crate::verified_grains::VerifiedGrains;
 use granary_core::{hash::GrainId, overlay_discard::hex, root::VolumeName};
 use granary_net::http_fixture::LoopbackTls;
@@ -59,7 +59,7 @@ pub fn serve_mount_publication(
         move |request: hyper::Request<_>| {
             observe_request(request.uri().path());
             let remote = Arc::clone(&remote);
-            async move { serve_read(remote.as_ref(), MOUNT_VOLUME, request).await }
+            async move { serve_read(remote.as_ref(), MOUNT_VOLUME, ReadRoutes::Mount, &request).await }
         }
     });
     let root_key = format!("ed25519:{}", hex(key.public_key()));
@@ -68,6 +68,15 @@ pub fn serve_mount_publication(
 
 /// The published volume name.
 pub const MOUNT_VOLUME: &str = "vol";
+
+// The native and helper command-line builders describe `gran mount` and
+// `mount.gran` operands, but they live here because the CLI cannot share a
+// module between its unit tests and its integration tests. `granary-cli` is a
+// binary-only crate, so its integration tests cannot import its unit-test
+// code, and the source-closure gate in `scripts/check-fsguard-sites.sh` pins
+// its target paths and refuses the `#[path]` module or `include!` that would
+// splice one file into both. This fixture is already the one module both
+// test targets import.
 
 /// Build foreground native mount operands for the fixture volume.
 #[must_use]

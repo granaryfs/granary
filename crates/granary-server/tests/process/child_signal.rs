@@ -32,6 +32,21 @@ pub(super) fn send(child: &Child, signal: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Wait out `settle` and refuse a child that exited during it. Signal
+/// delivery can succeed for an exited, unreaped child, so a delivered signal
+/// alone does not show that the child was running. `exited` words the
+/// refusal.
+pub(super) fn require_running(
+    child: &mut ChildGuard,
+    settle: Duration,
+    exited: impl FnOnce(ExitStatus) -> String,
+) -> io::Result<()> {
+    match child.wait_within(settle)? {
+        Some(status) => Err(io::Error::other(exited(status))),
+        None => Ok(()),
+    }
+}
+
 /// Require exit after a signal. The caller's guard reaps the child on unwind.
 #[track_caller]
 pub(super) fn require_exit(
@@ -39,14 +54,9 @@ pub(super) fn require_exit(
     bound: Duration,
     diagnostics: impl FnOnce() -> String,
 ) -> ExitStatus {
-    match child.wait_within(bound) {
-        Ok(Some(status)) => status,
-        Err(error) => panic!("waiting for the child: {error}"),
-        Ok(None) => {
-            panic!(
-                "the binary ignored the signal for {bound:?}\n--- binary stderr ---\n{}",
-                diagnostics()
-            );
-        }
-    }
+    child.require_exit(
+        bound,
+        &format!("the binary ignored the signal for {bound:?}\n--- binary stderr ---"),
+        diagnostics,
+    )
 }

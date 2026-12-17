@@ -17,6 +17,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use granary_client::mount_test_fixture::{ReadRoutes, serve_read};
 use granary_core::authlog::{EPOCH_LEN, Epoch};
 use granary_core::authority_answer::{self, Head, LAST_CANDIDATE_SEQ, OpenPosition, VolumeStatus};
 use granary_core::hash::GrainId;
@@ -36,9 +37,7 @@ use object_store::memory::InMemory;
     reason = "explore status uses the command and home helpers in shared test support"
 )]
 mod support;
-use support::publication::{
-    Publication, ReadRoutes, assert_partial_bin_response, populated_bin, serve_read,
-};
+use support::publication::{Publication, assert_partial_bin_response, populated_bin};
 use support::{Home, gran_command};
 
 const STATUS_MEDIA: &str = "application/vnd.granary.volume-status.v1";

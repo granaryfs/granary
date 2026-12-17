@@ -8,7 +8,7 @@ use crate::resolve::{
     self,
     tests::{WalkCache, stamp, volume},
 };
-use granary_core::grainsource::{GrainSource, GrainSourceError};
+use crate::verified_grains::VerifiedGrains;
 use granary_core::root;
 use granary_store::crypto::SigningKey;
 
@@ -838,19 +838,6 @@ async fn a_cacheless_walk_keeps_the_cursor_walk() {
     assert_eq!(f.tree.seam.ranges(), (2, 223));
 }
 
-impl GrainSource for Fixture {
-    fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
-        self.objects
-            .get(id)
-            .cloned()
-            .ok_or(GrainSourceError::Missing(*id))
-    }
-
-    fn has(&self, id: &GrainId) -> bool {
-        self.objects.contains_key(id)
-    }
-}
-
 async fn published(f: &Fixture, key: &SigningKey) -> (FakeSeam, Vec<u8>) {
     use crate::publish::{Policy, RemoteState, commit, prepare_from_state};
 
@@ -858,7 +845,7 @@ async fn published(f: &Fixture, key: &SigningKey) -> (FakeSeam, Vec<u8>) {
     store.accept_writes = true;
     let prepared = prepare_from_state(
         &store,
-        f,
+        &VerifiedGrains::new(&f.objects),
         f.tree.root,
         crate::HarvestStats::default(),
         &volume(),

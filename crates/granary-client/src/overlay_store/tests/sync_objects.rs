@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::verified_grains::VerifiedGrains;
 use crate::{
     ClientMetrics, DurableFile, Policy, SyncProjectionQueue, SyncTarget, VerifiedBase,
     accept_sync_projection, rechunk_captured,
@@ -17,13 +18,10 @@ use granary_store::crypto::{SigningKey, TrustedKeys};
 pub(super) struct Objects(pub(super) BTreeMap<GrainId, Vec<u8>>);
 impl GrainSource for Objects {
     fn has(&self, id: &GrainId) -> bool {
-        self.0.contains_key(id)
+        VerifiedGrains::new(&self.0).has(id)
     }
     fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
-        self.0
-            .get(id)
-            .cloned()
-            .ok_or(GrainSourceError::Missing(*id))
+        VerifiedGrains::new(&self.0).get(id)
     }
 }
 #[derive(Default)]
