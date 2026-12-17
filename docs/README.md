@@ -24,6 +24,7 @@
 | Manage server processes in CI | [Server processes in CI](server-process-lifecycle.md) |
 | Add a dependency | [Dependency policy](dependency-policy.md) |
 | Understand the licence split | [Licensing rationale](licensing-rationale.md) |
+| See which GranaryFS interfaces are versioned and why | [Versioned interfaces](versioned-interfaces.md) |
 
 ## Native Linux trial
 
