@@ -18,7 +18,8 @@ source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$source_dir"
 
 arch=$(dpkg --print-architecture)
-rust_host=$(rustc -vV | sed -n 's/^host: //p')
+rustc_version=$(rustc -vV)
+rust_host=$(printf '%s\n' "$rustc_version" | sed -n 's/^host: //p')
 case "$arch:$rust_host" in
     arm64:aarch64-unknown-linux-gnu | amd64:x86_64-unknown-linux-gnu) ;;
     *)
@@ -32,6 +33,48 @@ case "$build_dir" in
     /*) ;;
     *) build_dir="$source_dir/$build_dir" ;;
 esac
+
+# Rebuilding a commit must give the same bytes, so the package carries the
+# commit time rather than the build time. A caller may supply its own
+# SOURCE_DATE_EPOCH, as https://reproducible-builds.org/specs/source-date-epoch/
+# describes.
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    SOURCE_DATE_EPOCH=$(git -C "$source_dir" log -1 --format=%ct) || {
+        printf 'Set SOURCE_DATE_EPOCH when building outside a git checkout.\n' >&2
+        exit 2
+    }
+fi
+case "$SOURCE_DATE_EPOCH" in
+    '' | *[!0-9]*)
+        printf 'SOURCE_DATE_EPOCH must be a whole number of seconds, not %s.\n' "$SOURCE_DATE_EPOCH" >&2
+        exit 2
+        ;;
+esac
+export SOURCE_DATE_EPOCH
+
+# Panic locations name registry sources under CARGO_HOME, standard library
+# sources and generated code under the target directory, so map those
+# build-machine paths to fixed names.
+# Caller flags would change the binaries, so the build refuses them.
+if [ -n "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+    printf 'Unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS: the package build sets its own compiler flags.\n' >&2
+    exit 2
+fi
+cargo_home=${CARGO_HOME:-${HOME:?}/.cargo}
+# With the rust-src component installed, rustc names inlined standard library
+# code by its sysroot path, so map that back to the /rustc/<commit> name the
+# standard library is built with.
+rust_src="$(rustc --print sysroot)/lib/rustlib/src/rust"
+rust_commit=$(printf '%s\n' "$rustc_version" | sed -n 's/^commit-hash: //p')
+if [ -z "$rust_commit" ]; then
+    printf 'Could not read the Rust toolchain commit from rustc -vV.\n' >&2
+    exit 2
+fi
+# rustc applies the last matching prefix, and the target directory may sit
+# inside the source tree, so it comes last.
+flag_separator=$(printf '\037')
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$rust_src=/rustc/$rust_commit$flag_separator--remap-path-prefix=$cargo_home=/cargo$flag_separator--remap-path-prefix=$source_dir=/granary$flag_separator--remap-path-prefix=$build_dir=/target"
+export CARGO_ENCODED_RUSTFLAGS
 
 staging=
 archive=
@@ -74,7 +117,10 @@ if [ -z "$depends" ] || [ "$depends" = "$shlibs" ]; then
     printf 'Could not derive package dependencies from the release binaries.\n' >&2
     exit 1
 fi
-installed_size=$(du -sk "$package_dir/usr" | cut -f1)
+# Count each file's size in KiB, rounded up, and 1 KiB for every other entry,
+# as dpkg-gencontrol does. du would count the build filesystem's blocks.
+installed_size=$(find "$package_dir/usr" -type f -printf 'file %s\n' -o -printf 'other\n' |
+    awk '$1 == "file" { total += int(($2 + 1023) / 1024); next } { total += 1 } END { print total }')
 cat > "$package_dir/DEBIAN/control" <<CONTROL
 Package: granary
 Version: $version
@@ -89,6 +135,14 @@ Description: GranaryFS filesystem client and server
  Command-line client and server for publishing and reading GranaryFS volumes.
 CONTROL
 
+# dpkg-deb records each entry's mode and mtime. A default ACL on the staging
+# directory can override the umask, so set the modes that install did not set,
+# and date every entry at SOURCE_DATE_EPOCH.
+find "$package_dir" -type d -exec chmod 0755 {} +
+chmod 0644 "$package_dir/DEBIAN/control"
+find "$package_dir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+# With SOURCE_DATE_EPOCH exported, dpkg-deb sorts the archive entries and
+# dates the ar members with it.
 dpkg-deb --root-owner-group --build "$package_dir" "$archive"
 chmod 0644 "$archive"
 mv -fT -- "$archive" "$output_dir/granary.deb"

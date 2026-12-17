@@ -1,0 +1,97 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# Builds granary.deb twice from the committed HEAD and fails unless the two
+# packages are byte-identical and name no build-machine path. Each build runs
+# build-deb.sh from its own fresh worktree with its own empty target directory,
+# at a different path, so a timestamp, file order or host path that reaches
+# the package shows up as a difference. Uncommitted changes are not part of
+# either build.
+
+set -eu
+umask 022
+
+if [ "$#" -ne 1 ]; then
+    printf 'Usage: %s VERSION\n' "$0" >&2
+    exit 2
+fi
+version=$1
+dpkg --validate-version "$version"
+
+source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+
+scratch=
+cleanup() {
+    if [ -n "$scratch" ]; then
+        for build in first second; do
+            if [ -e "$scratch/$build/source" ]; then
+                git -C "$source_dir" worktree remove --force "$scratch/$build/source"
+            fi
+        done
+        rm -r -- "$scratch"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/granary-reproducible.XXXXXX")
+
+for build in first second; do
+    mkdir "$scratch/$build"
+    git -C "$source_dir" worktree add --quiet --detach "$scratch/$build/source" HEAD
+    (
+        cd "$scratch/$build"
+        CARGO_TARGET_DIR="$scratch/$build/target" sh source/packaging/build-deb.sh "$version"
+    )
+done
+
+first=$scratch/first/granary.deb
+second=$scratch/second/granary.deb
+revision=$(git -C "$source_dir" rev-parse HEAD)
+status=0
+
+# Neither build's directories nor the Cargo and rustup homes may appear in
+# the package.
+dpkg-deb --extract "$first" "$scratch/first/data"
+dpkg-deb --control "$first" "$scratch/first/data/DEBIAN"
+cargo_home=${CARGO_HOME:-${HOME:?}/.cargo}
+rustup_home=${RUSTUP_HOME:-${HOME:?}/.rustup}
+find "$scratch/first/data" -type f -exec strings -a -- {} + > "$scratch/strings"
+# grep exits 1 when nothing matches and 2 when it fails.
+leaks=$(grep -F -e "$scratch" -e "$cargo_home" -e "$rustup_home" -- "$scratch/strings") || [ "$?" -eq 1 ]
+if [ -n "$leaks" ]; then
+    printf '%s\n' "$leaks" | LC_ALL=C sort -u > "$scratch/leaks"
+    printf 'Not reproducible: the package names %s paths under %s, %s or %s, such as:\n' \
+        "$(wc -l < "$scratch/leaks")" "$scratch" "$cargo_home" "$rustup_home" >&2
+    sed 5q "$scratch/leaks" >&2
+    status=1
+fi
+
+if cmp -s -- "$first" "$second"; then
+    printf 'Both builds of %s are byte-identical: %s\n' "$revision" "$(sha256sum -- "$first" | cut -d' ' -f1)"
+else
+    # Name what differs.
+    printf 'Not reproducible: the two builds of %s differ.\n' "$revision" >&2
+    sha256sum -- "$first" "$second" >&2
+    for build in first second; do
+        deb=$scratch/$build/granary.deb
+        {
+            printf '== ar members\n'
+            ar tv "$deb"
+            printf '== control\n'
+            dpkg-deb --ctrl-tarfile "$deb" | tar -tv --full-time
+            dpkg-deb --field "$deb"
+            printf '== data\n'
+            dpkg-deb --fsys-tarfile "$deb" | tar -tv --full-time
+            mkdir -p "$scratch/$build/files"
+            dpkg-deb --extract "$deb" "$scratch/$build/files"
+            (cd "$scratch/$build/files" && find . -type f -exec sha256sum -- {} + | LC_ALL=C sort -k2)
+        } > "$scratch/$build/listing"
+    done
+    diff -u -- "$scratch/first/listing" "$scratch/second/listing" >&2 || :
+    status=1
+fi
+if [ "$status" -ne 0 ]; then
+    exit "$status"
+fi
