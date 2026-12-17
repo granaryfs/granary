@@ -3,6 +3,7 @@
 use super::*;
 use crate::protected_dir::tests::{Call, Phase, Recorder, chmod, scratch};
 use granary_core::authlog::{Envelope, Epoch, encode_envelope};
+use nix::{fcntl::OFlag, sys::stat::Mode};
 use std::{
     os::unix::fs::MetadataExt as _,
     sync::{
@@ -621,6 +622,56 @@ fn support_export_unknown_and_planted_key() {
         b"attacker-filename",
         b"unknown content",
     ] {
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret));
+    }
+}
+/// A source name that is not UTF-8 is listed like any other: refused as
+/// not allowlisted under a generated id, never opened, and its bytes do
+/// not reach the archive. Linux only, because APFS refuses such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn support_export_refuses_a_non_utf8_name_unread() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let f = Fixture::new();
+    f.positive();
+    let name = b"odd-\xff\xfe-name";
+    for root in [&f.s, &f.d] {
+        std::fs::write(root.join(std::ffi::OsStr::from_bytes(name)), b"unread").unwrap();
+    }
+    let ops = Recorder::new();
+    let (bytes, _, _) = collect(&ops, f.request(), &f.clock()).unwrap();
+    let a = SupportArchive::decode(&bytes).unwrap();
+    let unknowns: Vec<_> = a
+        .manifest
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                SourceKind::UnknownSupport | SourceKind::UnknownState
+            )
+        })
+        .collect();
+    assert_eq!(
+        (
+            unknowns.len(),
+            unknowns
+                .iter()
+                .any(|e| e.kind == SourceKind::UnknownSupport),
+            unknowns.iter().any(|e| e.kind == SourceKind::UnknownState),
+            unknowns.iter().all(|e| e.id.starts_with(b"unknown-")
+                && e.id.len() == b"unknown-0000".len()
+                && e.status == EntryStatus::Refused(ExportRefusal::NotAllowlisted)),
+        ),
+        (2, true, true, true)
+    );
+    let opens = ops
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::OpenReadAt(_)))
+        .count();
+    assert_eq!((opens, a.members.len()), (6, 6));
+    for secret in [name.as_slice(), b"odd-", b"unread"] {
         assert!(!bytes.windows(secret.len()).any(|w| w == secret));
     }
 }
