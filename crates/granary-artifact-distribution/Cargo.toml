@@ -47,6 +47,10 @@ nix-release = [
 name = "granary-artifact-nix-release"
 required-features = ["nix-release"]
 
+[[bin]]
+name = "granary-artifact-nix-check"
+required-features = ["nix-release"]
+
 [[test]]
 name = "nix_closure_native"
 required-features = ["nix-release"]

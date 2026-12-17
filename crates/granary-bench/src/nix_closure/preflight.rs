@@ -20,7 +20,8 @@
 //!    keeps the whole closure alive: Nix's collector keeps the closure of
 //!    every root.
 //! 3. `nix path-info --json --json-format 2 --recursive <roots>`, parsed and
-//!    planned. Enumeration happens only after every root is held.
+//!    planned by [`plan_path_info`]. Enumeration happens only after every
+//!    root is held.
 //! 4. For a staged run only: each object is re-dumped as a canonical NAR and
 //!    restored under the staging root (symlinks and exec bits as the NAR
 //!    records them), its NAR length compared with `narSize`, and
@@ -586,7 +587,25 @@ fn enumerate(
     roots: &[StoreBasename],
 ) -> Result<ClosurePlan, PreflightError> {
     let out = succeed(host, "path-info", Program::Nix, &argv::path_info(roots))?;
-    let entries = path_info::parse(&out.stdout).map_err(PreflightError::PathInfo)?;
+    plan_path_info(roots, &out.stdout)
+}
+
+/// Step 3 without the command: parse one [`argv::path_info`] answer and
+/// plan the closure of `roots` from it.
+///
+/// The preflight plans every closure through this function, and a checker
+/// that reads an answer captured elsewhere uses it to apply the same schema
+/// and completeness rules to the same bytes.
+///
+/// # Errors
+/// [`PreflightError::PathInfo`] when the answer is not a format-2 document
+/// over the store directory, and [`PreflightError::Plan`] when the closure
+/// is refused.
+pub fn plan_path_info(
+    roots: &[StoreBasename],
+    answer: &[u8],
+) -> Result<ClosurePlan, PreflightError> {
+    let entries = path_info::parse(answer).map_err(PreflightError::PathInfo)?;
     plan::plan(roots, entries).map_err(PreflightError::Plan)
 }
 

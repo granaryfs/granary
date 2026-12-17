@@ -19,6 +19,8 @@ use crate::json::Json;
 
 const HELLO_V2: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
 const HELLO: &str = "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3";
+const HELLO_DESCRIPTOR: &str =
+    "blake3:f1624063f4225cb1b15334edcfd723dca30e002865e16820d43872e01f178dba";
 const TWO_ROOT_CLEANUP_STEPS: [&str; 7] = [
     "version",
     "store-version",
@@ -594,6 +596,167 @@ fn an_incomplete_closure_publishes_nothing() {
         plan_err.problems,
         [plan::Problem::InvalidPath(n(LIBUNISTRING))]
     );
+}
+
+/// The observed hello answer with each record passed through `edit`, which
+/// returns false to drop the record.
+fn edited_hello(mut edit: impl FnMut(&str, &mut Json) -> bool) -> Vec<u8> {
+    let mut doc = Json::parse(HELLO_V2).expect("fixture");
+    if let Json::Obj(top) = &mut doc {
+        for (key, value) in top.iter_mut() {
+            if let (true, Json::Obj(records)) = (key == "info", value) {
+                records.retain_mut(|(name, record)| edit(name, record));
+            }
+        }
+    }
+    doc.to_pretty().into_bytes()
+}
+
+/// A named path-info answer, the root it is read for, and the descriptor id
+/// the planner accepts or the refusal it reports.
+type PlannerCase = (
+    &'static str,
+    Vec<u8>,
+    &'static str,
+    Result<&'static str, String>,
+);
+
+/// The hello answer with libidn2 recorded under another store directory.
+fn hello_with_foreign_store_dir() -> Vec<u8> {
+    edited_hello(|name, record| {
+        if let (true, Json::Obj(fields)) = (name == LIBIDN2, record) {
+            for (key, value) in fields.iter_mut() {
+                if key == "storeDir" {
+                    *value = Json::s("/gnu/store");
+                }
+            }
+        }
+        true
+    })
+}
+
+/// Path-info answers for hello, each with the outcome the planner must give:
+/// the descriptor id it accepts or the refusal it reports.
+fn planner_cases() -> Vec<PlannerCase> {
+    let invalid_dependency = edited_hello(|name, record| {
+        if name == LIBUNISTRING {
+            *record = Json::Null;
+        }
+        true
+    });
+    let v1 = include_bytes!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v1.json");
+    let libgcc = "5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc";
+    let glibc = "754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57";
+    let unreachable = |names: &[&str]| -> String {
+        names
+            .iter()
+            .map(|name| format!("; {name}: not reachable from any root"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let refused = |text: String| Err(format!("closure refused: {text}"));
+    let bad_answer = |text: &str| Err(format!("path-info: {text}"));
+    vec![
+        (
+            "observed answer",
+            HELLO_V2.into(),
+            HELLO,
+            Ok(HELLO_DESCRIPTOR),
+        ),
+        (
+            "format 1 answer",
+            v1.to_vec(),
+            HELLO,
+            bad_answer(&format!(
+                "path-info schema: unknown key \"/nix/store/{libgcc}\""
+            )),
+        ),
+        (
+            "not JSON",
+            b"warning: deprecated\n{}".to_vec(),
+            HELLO,
+            bad_answer("path-info answer: json parse error at byte 0: expected a JSON value"),
+        ),
+        (
+            "not UTF-8",
+            b"{\"info\": \xff}".to_vec(),
+            HELLO,
+            bad_answer("path-info answer is not utf-8"),
+        ),
+        (
+            "too large",
+            vec![b' '; path_info::MAX_ANSWER_BYTES + 1],
+            HELLO,
+            bad_answer(&format!(
+                "path-info answer is {} bytes (max {})",
+                path_info::MAX_ANSWER_BYTES + 1,
+                path_info::MAX_ANSWER_BYTES
+            )),
+        ),
+        (
+            "another store directory",
+            hello_with_foreign_store_dir(),
+            HELLO,
+            bad_answer(&format!("store directory is not /nix/store in {LIBIDN2}")),
+        ),
+        (
+            "dependency not valid",
+            invalid_dependency,
+            HELLO,
+            refused(format!(
+                "1 problem(s); {LIBUNISTRING}: not valid in the store"
+            )),
+        ),
+        (
+            "missing dependency",
+            edited_hello(|name, _| name != LIBUNISTRING),
+            HELLO,
+            refused(format!(
+                "1 problem(s); {LIBIDN2}: references {LIBUNISTRING}, which has no record"
+            )),
+        ),
+        (
+            "missing root",
+            edited_hello(|name, _| name != HELLO),
+            HELLO,
+            refused(format!(
+                "5 problem(s); {HELLO}: requested root has no record{}",
+                unreachable(&[libgcc, glibc, LIBIDN2, LIBUNISTRING])
+            )),
+        ),
+        (
+            "answer for another root",
+            HELLO_V2.into(),
+            LIBIDN2,
+            refused(format!(
+                "3 problem(s){}",
+                unreachable(&[libgcc, glibc, HELLO])
+            )),
+        ),
+    ]
+}
+
+#[test]
+fn plan_path_info_accepts_and_refuses_exactly_what_the_preflight_does() {
+    for (case, answer, root, expected) in planner_cases() {
+        let roots = [n(root)];
+        let moved = plan_path_info(&roots, &answer);
+        let outcome = moved
+            .as_ref()
+            .map(|plan| plan.descriptor_id().to_string())
+            .map_err(ToString::to_string);
+        assert_eq!(outcome, expected.map(str::to_owned), "{case}");
+        let mut host = Scripted::new();
+        host.path_info = answer;
+        let dir = scratch("plan-path-info");
+        let report = dry_run(&mut host, &dir.join("roots"), &roots);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            moved, report.outcome,
+            "{case}: the preflight decided otherwise"
+        );
+        assert!(host.trace.borrow().held.is_empty(), "{case}: roots held");
+    }
 }
 
 #[test]

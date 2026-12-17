@@ -39,6 +39,8 @@ crates/granary-artifact-distribution/
       granary-artifact-nix-release/
         main.rs      Publish and verify a Nix release
         interrupts.rs  Stop requests, signal escape, and receipt completion
+      granary-artifact-nix-check/
+        main.rs      Run the publisher's closure planning and cache checks without publishing
   tests/             Receipt, policy, service and native Nix release integration tests
 scripts/
   artifact-gateway-lab.py
@@ -60,7 +62,7 @@ and credential configuration.
 
 ## Executable names
 
-- `granary-artifact-distribution` is the Cargo package for four executables.
+- `granary-artifact-distribution` is the Cargo package for five executables.
   The bundle includes the gateway and admin on all supported platforms
   and adds the view supervisor on Linux.
 - `granary-artifact-gateway` is the serving executable. Its project prefix
@@ -82,6 +84,10 @@ and credential configuration.
   publishing the serving bind and reporting readiness.
 - [`granary-artifact-nix-release`](../addons/artifact-distribution/adapters/nix/README.md)
   runs on the Linux publishing host. The server bundle omits it.
+- [`granary-artifact-nix-check`](../addons/artifact-distribution/adapters/nix/README.md#check-a-staged-cache-without-publishing)
+  runs the publisher's closure planning and cache checks on a staged cache
+  without publishing. The native-client lab uses it. The server bundle
+  omits it.
 - Adapter directories use the native ecosystem names `nix` and `apt`.
   Keep those names at the integration layer. The gateway and shared
   release receipt format serve more than one ecosystem.
@@ -96,13 +102,14 @@ package. The server bundle builds the serving and
 operator binaries with the default features using
 `cargo build --locked --release -p granary-artifact-distribution --bins`.
 On the Linux publishing host, enable the optional `nix-release` feature
-to build the publisher separately. Its signal handler records the first stop
+to build the publisher and the checker separately. The publisher's signal handler records the first stop
 request while the active publishing step finishes. Preflight attempts to
 remove every GC root before returning and reports any that remain, and the publisher withholds the receipt if the stop
 wins the completion claim. A second stop signal can skip cleanup.
 
 ```sh
 cargo build --locked --release -p granary-artifact-distribution --features nix-release --bin granary-artifact-nix-release
+cargo build --locked --release -p granary-artifact-distribution --features nix-release --bin granary-artifact-nix-check
 ```
 
 The standard Containerfile and Debian packaging select the CLI and server

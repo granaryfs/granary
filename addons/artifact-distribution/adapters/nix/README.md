@@ -83,6 +83,37 @@ seed files, and hung or crashed child processes. A hostile process running
 as the publisher's own UID is outside the threat model because it can ptrace
 or replace the verifier.
 
+## Check a staged cache without publishing
+
+`granary-artifact-nix-check` runs the publisher's own closure checks on a
+cache and stops before publication. Build it like the publisher.
+
+```sh
+cargo build --locked --release -p granary-artifact-distribution --features nix-release --bin granary-artifact-nix-check
+```
+
+Give it the answer of
+`nix path-info --json --json-format 2 --recursive ROOT`, the uncompressed
+cache written by `nix copy --to 'file:///path/to/cache?compression=none' ROOT`,
+each root and each trusted public key. The answer is planned by the same
+function the publisher's preflight uses, and the cache is checked against
+that plan by the publisher's release check. The plan fixes the descriptor
+bytes, so a cache bound to another closure is refused. With
+`--write-descriptor` the checker first writes `granary-closure.json` into
+the cache from the plan, as the publisher does after `nix copy`; nothing
+else is written. On success it prints the descriptor ID and the object,
+NAR file and byte counts as JSON. On refusal it prints the problems and
+exits 1.
+
+```sh
+granary-artifact-nix-check --cache /staging/cache --path-info /staging/path-info.json \
+    --root /nix/store/OUTPUT --trusted-public-key "$(cat /staging/nix-public-key)" \
+    --write-descriptor
+```
+
+Unlike the publisher, the checker holds no GC roots and does not restage or
+hash the store objects. Keep the roots realized while the check runs.
+
 ## Consume a registered release
 
 Use the immutable HTTPS base URL as a standard binary cache. Give the
