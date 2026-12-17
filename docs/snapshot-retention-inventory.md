@@ -67,9 +67,9 @@ State that lives outside the bucket:
 | `write_hint` (`granary-store` backend) | overwrites the head hint | the hint is advisory; readers verify the root it names |
 | `intent::evict` (`granary-server` authority) | released intent rows past retention | `keep = !row.root.is_empty() \|\| !expired`: a live row is never evicted |
 | `intent::transition` (`granary-server` authority) | a row's prepared root bytes (`Row.root`) | none: a higher-generation registration replaces them and a release clears them at once, before any released-row retention |
-| `VerifiedContent::evict_cached_objects` | an in-memory binmap cache | a later attempt re-reads only what it needs; `binmap::validate` reuses the parent's proof with no read when the manifest and binmap are unchanged |
+| `VerifiedContent::evict_cached_objects` (called only in tests) and `Proofs::install` | an in-memory binmap cache; `Proofs::install` drops whole landed proofs under its resident limit | a later attempt re-reads only what it needs; `binmap::validate` reuses a retained parent proof with no read when the manifest and binmap are unchanged. With no retained proof (dropped, or after a restart), the worker requests intake, which reads the binmap, bins and manifest and refuses a missing inherited shard with `VolumeDamaged` |
 | shield `Table::evict` (`granary-store/src/shield.rs`) | in-memory byte ranges | a buffer held by a `DeliveryPin` stays alive |
-| client cache `evict_to_fit`, `evict_id`, `evict_oversized` | local cache files | Eviction does not check mount use; a removed file is a cache miss, but degraded head resolution returns `ResolveError::Degraded` before fetching if a required content grain is missing at preflight. |
+| client cache `evict_to_fit`, `evict_id`, `evict_oversized` | index entries and their quota; `evict_to_fit` and `evict_oversized` also try to unlink the file, `evict_id` alone does not, and a failed unlink is only logged. A file left behind stays readable, because `Cache::get` opens objects by path | Eviction does not check mount use; a removed file is a cache miss, but degraded head resolution returns `ResolveError::Degraded` before fetching if a required content grain is missing at preflight. |
 | client cache `evict_root_bytes` | a cached root | only after it failed the verifier that the wire root passed |
 | client cache `reset_mount_anchor` | the mount-private rollback floor | only on `gran mount --reset-floor` |
 | publication store `remove_temporaries` and `unlink` | temporaries and duplicate names | never a `frozen` name; a duplicate in a separate file only after the archive is durable |
@@ -81,7 +81,9 @@ State that lives outside the bucket:
 The authority log truncation in `crates/granary-core/src/decisionlog.rs` only
 discards an uncommitted tail that recovery classified as an interrupted append.
 
-The server answers an HTTP `DELETE` on a bin with 405 and `Allow: GET, PUT`.
+The server answers an HTTP `DELETE` on a bin with 405, with `Allow: GET` on the
+default read-only standalone service and `Allow: GET, PUT` where writes are
+admitted.
 The only `delete_stream` in the server is a delegating wrapper in the
 test-only `conformance_http` module.
 
@@ -162,24 +164,34 @@ volume, and no root or manifest names another volume.
   when a read finds a newly required object absent, and
   `ValidationError::Unavailable` when a read finds an already verified object
   absent (`content/budget.rs`). Validation reads only what it needs: with an
-  unchanged manifest and binmap it reads neither, so it can succeed while
-  inherited objects are missing. It is not a reachability check.
+  unchanged manifest and binmap and a retained parent proof it reads neither,
+  so it can succeed while inherited objects are missing. Without that proof
+  (dropped by `Proofs::install` or lost in a restart), intake reads the
+  binmap, bins and manifest and a missing inherited shard returns
+  `VolumeDamaged`. It is not a reachability check.
 - A client fetch of missing content fails with `ResolveError::Missing`. A
   missing requested root fails with `NoHead` (`resolve_root`), and a missing
-  ancestor during the chain check with `ChainBroken` (`check_chain`).
+  ancestor during the chain check with `ChainBroken` (`check_chain`). In
+  degraded mode an ancestor missing from the cache fails with
+  `ResolveError::Degraded` instead (`read_root_bytes`), which says nothing
+  about the remote chain.
 - A head read can succeed at an older sequence than the one first discovered.
   When the discovered sequence came from the hint and its root is missing,
   `resolve_head_verified_live` retries once with `max_seq`. On a transport
-  failure before any bytes are emitted, `resolve_head_verified` attempts
-  cache-only fallback only with a verifying reader, a readable anchor and
+  failure before any bytes are emitted, `resolve_head_verified` falls back to
+  the anchor's sequence only with a verifying reader, a readable anchor and
   cached bytes for that anchor's root; otherwise it returns the original remote
-  error. The anchor and root do not guarantee that the requested content is
-  still resident. Success therefore does not show
-  that the first discovered sequence was readable.
+  error. The fallback is not cache-only: `resolve_head_degraded` passes the
+  original remote on, so metadata the cache lacks is still fetched from the
+  origin, and that fetch can fail too. Success therefore shows neither that the
+  cached revision can be served offline nor that the first discovered sequence
+  was readable.
 - For an evicted or unknown row, `Takeover`, `Register` and `Release` return
   `IntentAbsent`, but `Acquire` with the current cursor can create a fresh row.
   For an existing row, a stale takeover epoch or a stale registration or
-  release epoch/instance returns `IntentSuperseded`. `intent_roots` reports
+  release epoch/instance returns `IntentSuperseded`, except that an exact
+  retry of a takeover whose grant is still current returns the saved grant
+  with 200 and changes nothing. `intent_roots` reports
   unavailable or fenced state as an error, never as an empty mark.
 - The publication store reports `MissingPublication`, `Abandoned`,
   `RemoteIntegrity` or `Unavailable`.
