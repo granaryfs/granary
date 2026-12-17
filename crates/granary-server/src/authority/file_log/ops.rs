@@ -40,6 +40,7 @@ use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 
 use granary_core::runmarker::{CLEAN_LEN, RUNNING_LEN};
+use granary_dir_stream::DirStream;
 use nix::fcntl::{AtFlags, OFlag};
 use nix::sys::stat::Mode;
 
@@ -206,16 +207,9 @@ impl StdFileOps {
         while let Some(dir) = pending.pop() {
             let stat = NixOps.fstat(&dir)?;
             times.directories.push(stat.ctime);
-            let mut entries = nix::dir::Dir::openat(
-                &dir,
-                ".",
-                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(errno)?;
-            for entry in entries.iter() {
-                let entry = entry.map_err(errno)?;
-                let name = entry.file_name();
+            for record in DirStream::open_fresh(&dir)? {
+                let record = record?;
+                let name = record.name.as_c_str();
                 if name.to_bytes() == b"." || name.to_bytes() == b".." {
                     continue;
                 }
@@ -310,16 +304,9 @@ impl FileOps for StdFileOps {
 
     fn dir_state(&self) -> io::Result<DirState> {
         // A description of its own, so the read starts at the first entry.
-        let mut dir = nix::dir::Dir::openat(
-            &self.held.dir,
-            ".",
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(errno)?;
-        for entry in dir.iter() {
-            let entry = entry.map_err(errno)?;
-            let name = entry.file_name().to_bytes();
+        for record in DirStream::open_fresh(&self.held.dir)? {
+            let record = record?;
+            let name = record.name.as_bytes();
             if name != b"." && name != b".." {
                 return Ok(DirState::Occupied);
             }

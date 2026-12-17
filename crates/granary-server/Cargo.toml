@@ -119,14 +119,23 @@ libc = { workspace = true }
 # `unsafe`, which the workspace lint table forbids; nix wraps each one
 # safely. ZERO new packages: `nix` is already `=0.31.3` in the lock via
 # `fuser`, and `granary-fuse` and `granary-conformance` declare it. `fuser`
-# already enables `fs` and `user` in the workspace graph. `dir` is the one
-# feature this line adds: `fdopendir`/`readdir` on a held descriptor, so
-# the authority's log adapter can tell its held state directory empty from
-# occupied without naming it by path. It is `nix`'s own module over `fs`:
-# no new package, no build-time code.
+# already enables `fs` and `user` in the workspace graph. Directory
+# listings do not go through nix: they read `granary-dir-stream` below.
 # `time`: the grant clock projects startup UTC through suspend-inclusive
 # CLOCK_BOOTTIME. nix's safe wrapper adds no package or build-time edge.
-nix = { workspace = true, features = ["dir", "fs", "user", "time"] }
+nix = { workspace = true, features = ["fs", "user", "time"] }
+# The listings of held directories (the log adapter's empty-or-occupied
+# check, its unfence timestamp walk, and the support export's source
+# scans) read records through `DirStream::open_fresh`, a SAFE constructor
+# over a fresh `.` of the held descriptor, so this crate keeps the
+# workspace lint table and its ban on unsafe code. The reader's FFI is
+# licensed in that crate (`scripts/check-unsafe-sites.sh`); it reads each
+# record by raw field pointer rather than forming a `&dirent` to a
+# variable-length record, as nix's `Dir` does. The edge runs AGPL ->
+# Apache, the direction the licence boundary permits, and adds no
+# package: `granary-dir-stream` is a workspace member whose own
+# dependencies, `libc` and `nix`, are already direct edges of this crate.
+granary-dir-stream = { path = "../granary-dir-stream" }
 
 [dev-dependencies]
 rcgen = { workspace = true, features = ["pem"] }
