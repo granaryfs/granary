@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{Arc, BTreeSet, CommitWalk, GrainId, follows, verify_commit_entries};
+use crate::verified_grains::VerifiedGrains;
 use crate::{OverlayEntry, OverlayKind, SyncRuntime as _};
-use granary_core::grainsource::{GrainSource, GrainSourceError};
 use granary_core::manifest::{self, DirEntry, EntryKind, FileGrains, GrainRef, Name};
 use std::collections::BTreeMap;
 
@@ -125,24 +125,12 @@ fn a_parent_at_the_seq_ceiling_has_no_successor() {
     assert!(!follows(u64::MAX, u64::MAX));
 }
 
-struct Nodes(BTreeMap<GrainId, Vec<u8>>);
-impl GrainSource for Nodes {
-    fn has(&self, id: &GrainId) -> bool {
-        self.0.contains_key(id)
-    }
-    fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
-        self.0
-            .get(id)
-            .cloned()
-            .ok_or(GrainSourceError::Missing(*id))
-    }
-}
 fn name(s: &str) -> Name {
     Name::new(s.as_bytes().to_vec()).unwrap()
 }
 
 /// `f` (one inline grain), and `d/s` (a spilled grain list of 130 grains).
-fn landed() -> (GrainId, Nodes, Vec<OverlayEntry>) {
+fn landed() -> (GrainId, BTreeMap<GrainId, Vec<u8>>, Vec<OverlayEntry>) {
     let mut objects = BTreeMap::new();
     let mut grain = |bytes: Vec<u8>| {
         let id = GrainId::of(&bytes);
@@ -197,13 +185,14 @@ fn landed() -> (GrainId, Nodes, Vec<OverlayEntry>) {
         entry(vec![name("d"), name("s")], content(130, &spill), 130),
         entry(vec![name("f")], content(6, &inline), 6),
     ];
-    (top.root, Nodes(objects), expected)
+    (top.root, objects, expected)
 }
 
 #[test]
 fn a_landed_walk_refuses_any_object_its_binmap_does_not_resolve() {
-    let (root, source, expected) = landed();
-    let every: BTreeSet<GrainId> = source.0.keys().copied().collect();
+    let (root, objects, expected) = landed();
+    let source = VerifiedGrains::new(&objects);
+    let every: BTreeSet<GrainId> = objects.keys().copied().collect();
     let walk = verify_commit_entries(root, &expected, &source, Some(&every))
         .unwrap_or_else(|e| panic!("a fully mapped closure was refused: {e}"));
     let _: CommitWalk = walk;

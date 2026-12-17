@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 pub(super) struct ChildGuard(pub(super) Child);
 
 impl ChildGuard {
+    /// Wait up to `bound` for the child to exit. `None` means the child was
+    /// still running at a status check made after `bound` had elapsed.
     #[expect(
         clippy::disallowed_methods,
         reason = "fixture process waits use real elapsed time, outside simulated execution"
@@ -18,10 +20,12 @@ impl ChildGuard {
         let started = Instant::now();
         let (_held, pause) = mpsc::channel::<()>();
         loop {
+            // Read the clock before the status, so a timeout always rests on a
+            // status check made after the bound.
+            let remaining = bound.saturating_sub(started.elapsed());
             if let Some(status) = self.0.try_wait()? {
                 return Ok(Some(status));
             }
-            let remaining = bound.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Ok(None);
             }

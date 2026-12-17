@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::sync::CommitWalk;
+use crate::verified_grains::VerifiedGrains;
 use granary_core::{
     grainsource::GrainSourceError,
     root::{self, RootDoc, RootSig, VolumeName},
@@ -17,13 +18,10 @@ mod diff;
 struct Roots(BTreeMap<GrainId, Vec<u8>>);
 impl GrainSource for Roots {
     fn has(&self, id: &GrainId) -> bool {
-        self.0.contains_key(id)
+        VerifiedGrains::new(&self.0).has(id)
     }
     fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
-        self.0
-            .get(id)
-            .cloned()
-            .ok_or(GrainSourceError::Missing(*id))
+        VerifiedGrains::new(&self.0).get(id)
     }
 }
 
