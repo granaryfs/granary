@@ -5,6 +5,7 @@
 //! root references a dependency, and both narinfos are signed with the test
 //! key.
 
+#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -115,6 +116,7 @@ impl Fixture {
 
     /// Run the publisher's dry run and staging on a host whose path-info
     /// prints `answer`.
+    #[cfg(target_os = "linux")]
     fn with_publisher(&mut self, answer: Vec<u8>) -> Result<Json, String> {
         let host = ScriptedNix::new(&self.args.roots, answer);
         self.with_host(host).map_err(|failure| {
@@ -393,6 +395,7 @@ fn a_derivation_root_is_refused_as_the_publisher_refuses_it() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn the_publishers_dry_run_must_plan_the_same_descriptor() {
     let mut fixture = Fixture::new();
     let plan = preflight::plan_path_info(&fixture.args.roots, &answer(&[NAME, DEP])).unwrap();
@@ -422,6 +425,7 @@ fn the_publishers_dry_run_must_plan_the_same_descriptor() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_dry_run_that_plans_another_closure_is_refused_before_anything_is_written() {
     let mut fixture = Fixture::new();
     let descriptor = fixture.args.cache.join(DESCRIPTOR_FILE);
@@ -445,6 +449,7 @@ fn a_dry_run_that_plans_another_closure_is_refused_before_anything_is_written() 
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_dry_run_refusal_is_the_checkers_refusal() {
     let mut fixture = Fixture::new();
     assert_eq!(
@@ -521,6 +526,60 @@ fn a_symlinked_cache_spelled_as_a_directory_is_refused_before_anything_is_writte
 }
 
 #[test]
+fn a_cache_path_through_a_parent_component_is_refused_before_anything_is_written() {
+    let mut fixture = Fixture::new();
+    let target = fixture.args.cache.clone();
+    let descriptor = target.join(DESCRIPTOR_FILE);
+    let bytes = fs::read(&descriptor).unwrap();
+    fs::remove_file(&descriptor).unwrap();
+    fs::create_dir(target.join("log")).unwrap();
+    // front/nar/.. names front, but resolving it follows the nar symlink
+    // into the cache and lands on the cache itself.
+    let front = fixture.dir.0.join("front");
+    fs::create_dir(&front).unwrap();
+    symlink(target.join("nar"), front.join("nar")).unwrap();
+    fixture.args.cache = front.join("nar/..");
+    fixture.args.write_descriptor = true;
+    let parent = "\".\": the release path has a .. component, which could lead through a symlink";
+    assert_eq!(
+        fixture.refused(),
+        format!("release refused: 1 problem(s); {parent}")
+    );
+    assert!(
+        !descriptor.exists(),
+        "the descriptor was written through .."
+    );
+    assert!(!front.join(DESCRIPTOR_FILE).exists());
+    assert!(target.join("log").is_dir(), "log was removed through ..");
+    fs::remove_dir(target.join("log")).unwrap();
+    fs::write(&descriptor, bytes).unwrap();
+    fixture.args.write_descriptor = false;
+    let refused = fixture.refused();
+    assert!(
+        refused.contains(&format!("; {parent};")),
+        "a complete cache reached through ..: {refused}"
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn the_publishers_preflight_is_refused_before_it_starts_off_linux() {
+    let mut fixture = Fixture::new();
+    let failure = fixture
+        .with_host(ScriptedNix::new(&fixture.args.roots, answer(&[NAME, DEP])))
+        .unwrap_err();
+    assert_eq!(
+        failure,
+        Failure {
+            reason: PREFLIGHT_LINUX_ONLY.to_owned(),
+            stop: None,
+        }
+    );
+    assert!(!fixture.dir.0.join("stage").exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_closure_the_publishers_staging_refuses_is_refused_before_anything_is_written() {
     let mut fixture = Fixture::new();
     let descriptor = fixture.args.cache.join(DESCRIPTOR_FILE);
@@ -545,6 +604,7 @@ fn a_closure_the_publishers_staging_refuses_is_refused_before_anything_is_writte
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_stop_signal_during_the_preflight_releases_the_roots_and_stops() {
     for step in ["path-info", "hash"] {
         let mut fixture = Fixture::new();
@@ -569,6 +629,21 @@ fn a_stop_signal_during_the_preflight_releases_the_roots_and_stops() {
         );
         assert!(!descriptor.exists(), "{step}");
     }
+}
+
+/// A stop signal that is still pending when the preflight ends is the
+/// stop, read when the signals are released.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_stop_signal_pending_at_release_is_the_stop() {
+    let stops = StopSignals::hold().unwrap();
+    nix::sys::signal::raise(Signal::SIGTERM).unwrap();
+    assert_eq!(stops.release().unwrap(), Some(Signal::SIGTERM));
+    let stops = StopSignals::hold().unwrap();
+    assert_eq!(stops.requested().unwrap(), None);
+    nix::sys::signal::raise(Signal::SIGINT).unwrap();
+    nix::sys::signal::raise(Signal::SIGTERM).unwrap();
+    assert_eq!(stops.release().unwrap(), Some(Signal::SIGINT));
 }
 
 #[test]

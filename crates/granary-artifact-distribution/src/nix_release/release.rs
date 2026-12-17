@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileType};
 use std::io::{self, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
 use nix::errno::Errno;
@@ -104,14 +104,18 @@ impl core::error::Error for ReleaseError {}
 /// The release directory is opened once, without following a symlink in
 /// its final component however the path is spelled, and both steps act
 /// relative to that handle, so nothing is removed or written through a
-/// symlink or a directory swapped in after the open.
+/// symlink or a directory swapped in after the open. A path with a `..`
+/// component is refused before anything is opened.
 ///
 /// # Errors
-/// The release directory is not a directory, a leftover directory is not
-/// empty, or the descriptor already exists or cannot be written.
+/// The release path has a `..` component, the release directory is not a
+/// directory, a leftover directory is not empty, or the descriptor already
+/// exists or cannot be written.
 pub fn finish_nix_copy(release_dir: &Path, plan: &ClosurePlan) -> Result<(), String> {
+    let root_path =
+        root_path(release_dir).map_err(|reason| format!("open release directory: {reason}"))?;
     let root = fcntl::open(
-        &root_path(release_dir),
+        &root_path,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
@@ -138,12 +142,13 @@ pub fn finish_nix_copy(release_dir: &Path, plan: &ClosurePlan) -> Result<(), Str
     .map_err(|e| format!("write descriptor: {e}"))
 }
 
-/// Refuse a release root that [`check_release`] would refuse: anything but
-/// a directory, a symlink to one included however the path is spelled, with
-/// the same diagnostic.
+/// Refuse a release root that [`check_release`] would refuse: a path with a
+/// `..` component, or anything but a directory, a symlink to one included
+/// however the path is spelled, with the same diagnostic.
 ///
 /// # Errors
-/// The release root is not a directory or cannot be inspected.
+/// The release path has a `..` component, or the release root is not a
+/// directory or cannot be inspected.
 pub fn check_release_root(release_dir: &Path) -> Result<(), ReleaseError> {
     let mut check = Check::new(release_dir);
     if check.root_is_directory() {
@@ -156,12 +161,24 @@ pub fn check_release_root(release_dir: &Path) -> Result<(), ReleaseError> {
     }
 }
 
+/// Why a release path with a `..` component is refused: the directory
+/// before it would be resolved, through a symlink too, before the release
+/// root itself is inspected.
+const PARENT_COMPONENT: &str =
+    "the release path has a .. component, which could lead through a symlink";
+
 /// The release root spelled without trailing slashes or `.` components,
 /// so its final component names the root itself: `release/` and
 /// `release/.` both become `release`, and a symlink there is inspected
-/// rather than followed.
-fn root_path(release_dir: &Path) -> PathBuf {
-    release_dir.components().collect()
+/// rather than followed. A `..` component is refused.
+fn root_path(release_dir: &Path) -> Result<PathBuf, &'static str> {
+    if release_dir
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(PARENT_COMPONENT);
+    }
+    Ok(release_dir.components().collect())
 }
 
 type Entries = BTreeMap<OsString, FileType>;
@@ -169,6 +186,8 @@ type NarFiles = BTreeMap<String, Option<([u8; 32], u64)>>;
 
 struct Check {
     dir: PathBuf,
+    /// Why the release path itself is refused before any lookup.
+    refused_path: Option<&'static str>,
     total: usize,
     problems: Vec<ReleaseProblem>,
     checked: Vec<CheckedFile>,
@@ -182,8 +201,9 @@ struct Check {
 /// check and returned for comparison with the signed view.
 ///
 /// # Errors
-/// A missing, extra, unreadable or nonregular entry, or metadata or content
-/// that differs from the plan or the supported cache schema.
+/// A release path with a `..` component, a missing, extra, unreadable or
+/// nonregular entry, or metadata or content that differs from the plan or
+/// the supported cache schema.
 pub fn check_release(
     release_dir: &Path,
     plan: &ClosurePlan,
@@ -230,8 +250,13 @@ pub fn check_release(
 
 impl Check {
     fn new(release_dir: &Path) -> Self {
+        let (dir, refused_path) = match root_path(release_dir) {
+            Ok(dir) => (dir, None),
+            Err(reason) => (release_dir.to_path_buf(), Some(reason)),
+        };
         Self {
-            dir: root_path(release_dir),
+            dir,
+            refused_path,
             total: 0,
             problems: Vec::new(),
             checked: Vec::new(),
@@ -263,6 +288,10 @@ impl Check {
 
     fn root_is_directory(&mut self) -> bool {
         let relative = Path::new(".");
+        if let Some(reason) = self.refused_path {
+            self.problem(relative, reason);
+            return false;
+        }
         match fs::symlink_metadata(&self.dir) {
             Ok(meta) if meta.is_dir() => true,
             Ok(_) => {

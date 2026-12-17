@@ -6,18 +6,19 @@
 //!
 //! The path-info answer is planned by [`preflight::plan_path_info`], the
 //! publisher's planning step, and the cache is checked against that plan by
-//! [`check_release`], the publisher's cache check. With `--nix-bin` the
-//! checker holds GC roots, as the publisher does, while it runs the
-//! publisher's own dry run and then its staging step, [`preflight::stage`]:
-//! both plan the same roots with the qualified client and must plan the
-//! answer's descriptor, and staging restages every object and refuses a
-//! staged tree the publisher would refuse. A SIGINT or SIGTERM while the
-//! roots are held stops after the current Nix command, as the publisher
-//! stops, and the roots are released before the checker exits. With
-//! `--write-descriptor` the cache is first finished by [`finish_nix_copy`],
-//! as the publisher finishes it after `nix copy`; nothing else is written
-//! into the cache.
+//! [`check_release`], the publisher's cache check. With `--nix-bin`, which
+//! needs Linux as the publisher does, the checker holds GC roots while it
+//! runs the publisher's own dry run and then its staging step,
+//! [`preflight::stage`]: both plan the same roots with the qualified client
+//! and must plan the answer's descriptor, and staging restages every object
+//! and refuses a staged tree the publisher would refuse. A SIGINT or
+//! SIGTERM while the roots are held stops after the current Nix command, as
+//! the publisher stops, and the roots are released before the checker
+//! exits. With `--write-descriptor` the cache is first finished by
+//! [`finish_nix_copy`], as the publisher finishes it after `nix copy`;
+//! nothing else is written into the cache.
 
+#[cfg(target_os = "linux")]
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -39,8 +40,11 @@ use granary_bench::nix_closure::preflight::{
     self, CommandOutput, LeakedRoot, NixHost, ProcessHost, Program, Report,
 };
 use granary_bench::nix_closure::store_path::StoreBasename;
-use nix::sys::signal::{SigSet, SigmaskHow, Signal};
-use nix::sys::signalfd::{SfdFlags, SignalFd};
+use nix::sys::signal::Signal;
+#[cfg(target_os = "linux")]
+use nix::sys::signal::{SigSet, SigmaskHow};
+#[cfg(target_os = "linux")]
+use nix::sys::signalfd::{SfdFlags, SignalFd, siginfo};
 
 const USAGE: &str = "\
 Usage: granary-artifact-nix-check --cache DIR --path-info FILE
@@ -50,23 +54,23 @@ Usage: granary-artifact-nix-check --cache DIR --path-info FILE
 Repeat --root and --trusted-public-key as needed. FILE is a regular file
 holding the answer of nix path-info --json --json-format 2 --recursive for
 the roots. DIR is an uncompressed cache written by nix copy, with the
-closure descriptor granary-closure.json at its root as the publisher leaves
-it before publication. --nix-bin, --roots-dir and --stage-dir go together:
-the checker then runs the publisher's dry run and staging step, holding the
-roots under the existing --roots-dir, planning them with the qualified nix
-and nix-store in --nix-bin, as the publisher's --nix-bin requires, and
-restaging every object under --stage-dir, which must not exist and is left
-with the staged copy. Both must plan the same descriptor as FILE, and the
-staged copy must be one the publisher would publish. A SIGINT or SIGTERM
-while the roots are held stops after the current Nix command; the roots are
-released and the exit status is 128 plus the signal number. With
---write-descriptor the cache root must be a directory, the empty log and
-realisations directories nix copy may leave are removed and the descriptor,
-which must be absent, is written from the plan, as the publisher does. The
-answer and the cache are checked with the publisher's own planning and
-cache checks; nothing else is written into the cache. On success a JSON
-object on stdout describes the checked closure; on refusal the reason goes
-to stderr and the exit status is 1.";
+closure descriptor granary-closure.json at its root as the publisher
+leaves it before publication. --nix-bin, --roots-dir and --stage-dir go
+together and need Linux: the checker then runs the publisher's dry run and
+staging step, holding the roots under the existing --roots-dir, planning
+them with the qualified nix and nix-store in --nix-bin, as the publisher's
+--nix-bin requires, and restaging every object under --stage-dir, which
+must not exist and is left with the staged copy. Both must plan the same
+descriptor as FILE, and the staged copy must be one the publisher would
+publish. A SIGINT or SIGTERM while the roots are held stops after the
+current Nix command; the roots are released and the exit status is 128
+plus the signal number. With --write-descriptor the cache root must be a
+directory, the empty log and realisations directories nix copy may leave
+are removed and the descriptor, which must be absent, is written from the
+plan, as the publisher does. The answer and the cache are checked with the
+publisher's own planning and cache checks; nothing else is written into
+the cache. On success a JSON object on stdout describes the checked
+closure; on refusal the reason goes to stderr and the exit status is 1.";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -196,12 +200,14 @@ impl From<String> for Failure {
 /// SIGINT and SIGTERM held pending on this thread while the publisher's
 /// preflight holds GC roots, and read without blocking at each of its stop
 /// checks. The checker runs on one thread, so this is the process's mask.
+#[cfg(target_os = "linux")]
 struct StopSignals {
     signals: SignalFd,
     previous: SigSet,
     stop: Cell<Option<Signal>>,
 }
 
+#[cfg(target_os = "linux")]
 impl StopSignals {
     fn hold() -> io::Result<Self> {
         let mut set = SigSet::empty();
@@ -221,30 +227,67 @@ impl StopSignals {
         }
     }
 
+    /// Keep `info` as the stop unless an earlier signal already is.
+    fn record(&self, info: &siginfo) -> io::Result<()> {
+        if self.stop.get().is_none() {
+            let number = i32::try_from(info.ssi_signo).map_err(io::Error::other)?;
+            self.stop.set(Some(Signal::try_from(number)?));
+        }
+        Ok(())
+    }
+
     /// The first stop signal received so far.
     fn requested(&self) -> io::Result<Option<Signal>> {
         if self.stop.get().is_none()
             && let Some(info) = self.signals.read_signal()?
         {
-            let number = i32::try_from(info.ssi_signo).map_err(io::Error::other)?;
-            self.stop.set(Some(Signal::try_from(number)?));
+            self.record(&info)?;
         }
         Ok(self.stop.get())
     }
 
     /// Take every pending stop signal, so none is delivered, and restore
-    /// the previous mask. Returns the first stop signal received.
+    /// the previous mask. Returns the first stop signal received, counting
+    /// one that arrives while the pending signals are read.
     fn release(self) -> io::Result<Option<Signal>> {
-        let stop = self.requested();
         let drained = (|| {
-            while self.signals.read_signal()?.is_some() {}
-            Ok::<_, nix::Error>(())
+            while let Some(info) = self.signals.read_signal()? {
+                self.record(&info)?;
+            }
+            Ok::<_, io::Error>(())
         })();
         self.previous.thread_set_mask()?;
         drained?;
-        stop
+        Ok(self.stop.get())
     }
 }
+
+/// The publisher's preflight is refused before it starts on other targets,
+/// as the publisher itself requires Linux: the stop handling above reads
+/// signals through signalfd.
+#[cfg(not(target_os = "linux"))]
+enum StopSignals {}
+
+#[cfg(not(target_os = "linux"))]
+impl StopSignals {
+    fn hold() -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            PREFLIGHT_LINUX_ONLY,
+        ))
+    }
+
+    fn requested(&self) -> io::Result<Option<Signal>> {
+        match *self {}
+    }
+
+    fn release(self) -> io::Result<Option<Signal>> {
+        match self {}
+    }
+}
+
+const PREFLIGHT_LINUX_ONLY: &str =
+    "--nix-bin requires Linux, where the checker holds stop signals with signalfd";
 
 /// The publisher's Nix host, stopping at the preflight's own stop checks
 /// when a stop signal arrives, as the publisher's host does.
@@ -331,6 +374,9 @@ fn check<H: NixHost>(
     let plan = preflight::plan_path_info(&args.roots, &answer).map_err(|e| e.to_string())?;
     let preflight = match &args.preflight {
         Some(preflight) => {
+            if !cfg!(target_os = "linux") {
+                return Err(PREFLIGHT_LINUX_ONLY.to_owned().into());
+            }
             let host = publisher_host(&preflight.nix_bin)?;
             std::fs::DirBuilder::new()
                 .mode(0o700)

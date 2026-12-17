@@ -131,7 +131,10 @@ and GnuPG installed. Build the 0.2.0 and 0.3.0 pilot bundles from the unpublishe
 from this tree. Pass the qualified Nix as `--nix`, the `nix` executable in
 its Nix store directory beside `nix-store`, as the publisher's `--nix-bin`
 requires. Realize two different signed output paths in the local Nix
-store and provide a file containing their trusted public key. The lab builds
+store. Each needs at least one dependency besides itself, because the
+missing-dependency control removes one from its cache. Provide a file with
+one trusted public key: the checker takes a single `--trusted-public-key`,
+so every object in both closures must verify against that key. The lab builds
 signed APT repositories in its own scratch space.
 
 ```sh

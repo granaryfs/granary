@@ -102,18 +102,19 @@ cache is checked against that plan by the publisher's release check. The
 plan fixes the descriptor bytes, so a cache bound to another closure is
 refused.
 
-With `--nix-bin`, `--roots-dir` and `--stage-dir`, given together, the
-checker also runs the publisher's own preflight on the roots: it holds them
-as GC roots under the existing roots directory, runs the publisher's dry run
-with the qualified `nix` and `nix-store` in the `--nix-bin` directory, which
-must resolve into the Nix store as the publisher's `--nix-bin` does, then
-runs the publisher's staging step, which restages each object into the new
-`--stage-dir` directory, hashes the copy and checks its names, and releases
-the roots. Only the publication is left out. Both steps must plan the
-descriptor of the given answer, or the check is refused. The stage
-directory must not exist and keeps the staged copy afterwards. SIGINT or
-SIGTERM stops the preflight after the current Nix command, releases the
-roots and exits with 128 plus the signal number, as the publisher does.
+On Linux, with `--nix-bin`, `--roots-dir` and `--stage-dir` given
+together, the checker also runs the publisher's own preflight on the
+roots: it holds them as GC roots under the existing roots directory, runs
+the publisher's dry run with the qualified `nix` and `nix-store` in the
+`--nix-bin` directory, which must resolve into the Nix store as the
+publisher's `--nix-bin` does, then runs the publisher's staging step,
+which restages each object into the new `--stage-dir` directory, hashes
+the copy and checks its names, and releases the roots. Only the
+publication is left out. Both steps must plan the descriptor of the given
+answer, or the check is refused. The stage directory must not exist and
+keeps the staged copy afterwards. SIGINT or SIGTERM stops the preflight
+after the current Nix command, releases the roots and exits with 128 plus
+the signal number, as the publisher does.
 
 With `--write-descriptor` the checker finishes the cache with the
 publisher's own step: it removes the empty `log` and `realisations`
