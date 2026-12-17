@@ -29,17 +29,17 @@ pub enum ReadRoutes {
     /// Root, metadata and bin reads for the configured volume only. Head
     /// discovery and every other target are `404 unknown-target`.
     Content,
-    /// Every read route for any valid volume, as a mount reads them. A volume
-    /// with no publication reports max sequence zero, and an unknown target is
-    /// `400`.
+    /// Every read route for the configured volume, as a mount reads them. The
+    /// configured volume reports max sequence zero when it has no publication,
+    /// and any other volume or unknown target is `400`.
     Mount,
 }
 
 impl ReadRoutes {
     fn accepts_volume(self, configured: &str, requested: &str) -> bool {
         match self {
-            Self::All | Self::Mount => VolumeName::from_bytes(requested.as_bytes()).is_ok(),
-            Self::Content => requested == configured,
+            Self::All => VolumeName::from_bytes(requested.as_bytes()).is_ok(),
+            Self::Content | Self::Mount => requested == configured,
         }
     }
 

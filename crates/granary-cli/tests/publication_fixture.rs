@@ -364,6 +364,23 @@ fn mount_fixture_refuses_a_query_or_an_invalid_volume() {
 }
 
 #[test]
+fn mount_fixture_refuses_a_volume_other_than_the_configured_one() {
+    let store = Publication::new(InMemory::new());
+    let id = GrainId::of(b"missing metadata");
+    loopback_runtime().block_on(async {
+        for path in [
+            "/volume/other/hint".to_owned(),
+            "/volume/other/max-seq".to_owned(),
+            "/volume/other/root/00000000000000000001".to_owned(),
+            format!("/volume/other/meta/{id}"),
+        ] {
+            let response = serve(&store, ReadRoutes::Mount, &path, &[]).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+    });
+}
+
+#[test]
 fn mount_fixture_shares_bin_range_checks() {
     loopback_runtime().block_on(async {
         let (store, path) = populated_bin().await;

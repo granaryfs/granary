@@ -200,7 +200,8 @@ impl BinRange {
     ///
     /// The field must be `bytes=start-end` with decimal digits only and an
     /// end that does not precede the start. An omitted or overflowing end
-    /// asks for the widest extent.
+    /// asks for more than the declared extent, so it is refused as too wide
+    /// unless the start is already beyond the bin.
     ///
     /// # Errors
     /// Returns [`BinRangeRefusal::Malformed`] for a missing, repeated or
