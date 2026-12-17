@@ -540,7 +540,7 @@ def workflow_self_test(public=False):
             ]
             if job == "breakage":
                 prefix, _, _ = block.partition("    steps:\n")
-                for malformed in ("[noop]", "noop"):
+                for malformed in ("[]", "[noop]", "noop"):
                     controls.append((prefix + f"    steps: {malformed}\n",
                                      f"server process steps must be a list of mappings: {job}"))
                 malformed_checkout = re.sub(r"(?m)^      - uses: actions/checkout@[^\n]+",

@@ -274,6 +274,12 @@ def check_job(job, body, name):
                      f" ({runner or 'no runs-on'}) without the fork guard `if: {GUARD}`")
 
 
+def check_quoted_key(name, line):
+    """Refuse a quoted or explicit key, whose name this reader cannot judge."""
+    if QUOTED_KEY.search(line):
+        raise ValueError(f"{name}: a quoted or explicit key, which this reader cannot judge: {line.strip()}")
+
+
 def check_workflow(name, text, public=False, path=None, raw=None):
     """Refuse a rule breach with ValueError; return (jobs, own-runner jobs)."""
     lines = uncommented(text)
@@ -285,8 +291,7 @@ def check_workflow(name, text, public=False, path=None, raw=None):
             raise ValueError(f"{name}: an expression does not close on its own line: {line.strip()}")
         if re.search(r"\bgithub\s*\[", line) or any(INDEXED.search(inner) for inner in expressions):
             raise ValueError(f"{name}: indexes a context, which this reader cannot judge: {line.strip()}")
-        if QUOTED_KEY.search(line):
-            raise ValueError(f"{name}: a quoted or explicit key, which this reader cannot judge: {line.strip()}")
+        check_quoted_key(name, line)
         if BLOCK_CHECKOUT.search(line):
             raise ValueError(f"{name}: a block scalar on `ref:` or `repository:`,"
                              f" which this reader cannot judge: {line.strip()}")
@@ -522,6 +527,23 @@ def job_steps(job, diagnostic):
     for step in steps:
         check_lowercase_keys(step, "step")
     return steps
+
+
+def check_canonical_keys(name, text):
+    """Refuse quoted, explicit and non-lowercase keys anywhere in a workflow.
+
+    For readers that pin only part of a workflow: workflow, job and step keys
+    they do not read are still refused, in every mode, as the guard refuses them.
+    """
+    lines = uncommented(text)
+    for line in lines:
+        check_quoted_key(name, line)
+    workflow_header(lines)
+    for body in jobs(lines, name).values():
+        steps = workflow_job(body).get("steps")
+        for step in steps if isinstance(steps, list) else ():
+            if isinstance(step, dict):
+                check_lowercase_keys(step, "step")
 
 
 def public_expression(expression):
@@ -995,6 +1017,7 @@ jobs:
     case("flow job", fixture.replace("  build:\n", "  build: { runs-on: ubuntu-24.04 }\n"), "unreadable job declaration")
     case("mapping steps", fixture.replace("    steps:\n      - run: true\n", "    steps: {}\n"), "canonical steps sequence")
     case("scalar steps", fixture.replace("    steps:\n      - run: true\n", "    steps: [echo]\n"), "canonical steps sequence")
+    case("empty steps", fixture.replace("    steps:\n      - run: true\n", "    steps: []\n"), "canonical steps sequence")
     case("continued action", fixture.replace("uses: actions/checkout@", "uses: >-\n          actions/checkout@"), "full commit pin")
     named = fixture.replace(checkout, "      - name: checkout\n        uses: actions/checkout@" + "0" * 40 + "\n        with:\n          persist-credentials: false\n")
     case("named checkout with block inputs", named)
@@ -1113,7 +1136,7 @@ jobs:
         case(f"CI gates soften {suite} with a case-variant key",
              text.replace(step, step + "        Continue-on-error: true\n", 1),
              "step keys must be lowercase: Continue-on-error", name=ci.name)
-    if cases != 157:
+    if cases != 158:
         raise RuntimeError(f"public guard controls missing: {cases}")
     print(f"public fork guard self-test: {cases}/{cases} fixture controls passed")
     witness_self_test()

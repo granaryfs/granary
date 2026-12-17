@@ -267,6 +267,8 @@ def inventory(workflow, workers, detector=None, public=False):
             '          PARTITION: ${{ matrix.partition }}',
             MAC_DOCTEST]:
         raise ValueError("macOS partition test steps differ from ci.yml")
+    # The pins above read canonical keys only, so every mode refuses the rest.
+    process_check["workflow_reader"]()["check_canonical_keys"]("ci.yml", text)
     if public:
         process_check["workflow_wiring"](text, public=True)
 
@@ -287,9 +289,10 @@ def step_conditions(job):
     The first key of a step follows its `- ` marker, so it is read at the same
     indent as the rest. A more-indented line after `if:` would fold into the
     condition (`== 2 && false`), so it refuses, as for a job-level `if:`.
-    Only the lowercase `if:` key is read. This reads canonical YAML only: the
-    fork guard in the same `gates` job refuses keys that are not lowercase,
-    quoted and explicit keys, bare `-` entries, anchors and tags. Like every pin here, it
+    Only the lowercase `if:` key is read. `inventory` refuses keys that are
+    not lowercase and quoted and explicit keys in every mode, through the
+    shared workflow reader; the fork guard in the same `gates` job also refuses
+    bare `-` entries, anchors and tags. Like every pin here, it
     matches text to catch an accidental change, not a crafted one (such as
     step-like text inside a block scalar): ci.yml is a trusted gate, so any
     change to it lands only through an owner-pinned exception.
@@ -559,6 +562,12 @@ def self_test(workers):
                 ("no final newline", text.rstrip("\n"), "must end with a newline"),
                 ("tab before a job env colon", text.replace("  lint:\n", "  lint:\n    env\t: {CARGO_TERM_COLOR: always}\n"),
                  "job-level env differs"),
+                *((f"{spelling} step condition in the test job", text.replace(
+                    "      - name: process cleanup controls\n",
+                    f"      - name: process cleanup controls\n        {spelling}: false\n", 1), message)
+                  for spelling, message in (("If", "step keys must be lowercase: If"),
+                                            ("'if'", "a quoted or explicit key"),
+                                            ('"if"', "a quoted or explicit key"))),
                 ("NEXTEST through GITHUB_ENV", text.replace(
                     "      - " + LINUX_NEXTEST,
                     '      - run: echo NEXTEST_RETRIES=5 >> "$GITHUB_ENV"\n      - ' + LINUX_NEXTEST, 1),
@@ -696,7 +705,7 @@ def self_test(workers):
     workflow_contract(workflow, canary)
     cases += 1
     print("freshness self-test: independent full runs and hosted alarm PASS")
-    if cases != 98:
+    if cases != 101:
         raise RuntimeError(f"wrong case count {cases}")
     inventory(".github/workflows/ci.yml", workers)
     print(f"freshness self-test: {cases}/{cases} controls passed; worker inventory matches")
@@ -712,8 +721,12 @@ def public_self_test(workers):
         root = Path(directory)
         fixture = root / ".github/workflows/ci.yml"
         fixture.parent.mkdir(parents=True)
-        private = re.sub(r"(?m)^  (?!ci-green:)([a-z][a-z0-9-]*):[^\n]*\n",
-                         lambda match: match[0] + "    if: " + FORK_GUARD + "\n", text)
+        # Guard only the jobs: workflow keys such as `on:` children and the
+        # workflow env carry no fork guard.
+        head, jobs_header, section = text.partition("\njobs:\n")
+        private = head + jobs_header + re.sub(
+            r"(?m)^  (?!ci-green:)([a-z][a-z0-9-]*):[^\n]*\n",
+            lambda match: match[0] + "    if: " + FORK_GUARD + "\n", section)
         fixture.write_text(private)
         (fixture.parent / "ci-freshness.yml").write_text(canary)
         try:
