@@ -20,6 +20,9 @@ test-support = []
 granary-core = { path = "../granary-core" }
 zstd = { workspace = true }
 fastcdc = { workspace = true }
+# Decodes the SRI digest in a Nix format-2 content address. The same exact
+# pin as granary-artifact-distribution, so the inventory gains no package.
+base64 = "=0.22.1"
 
 [dev-dependencies]
 # Heavy test/bench deps live HERE, never in granary-core: the purity

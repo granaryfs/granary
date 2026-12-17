@@ -5,6 +5,11 @@
 
 use core::fmt;
 
+use base64::{
+    Engine as _, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
+
 use super::store_path::NIX32;
 
 /// A Nix content address with a canonical nix32 digest.
@@ -50,7 +55,9 @@ impl ContentAddress {
         if method == "text" && algorithm != "sha256" {
             return Err(ContentAddressError::TextNotSha256);
         }
-        let digest = decode_base64(digest).ok_or(ContentAddressError::Digest)?;
+        let digest = SRI_BASE64
+            .decode(digest)
+            .map_err(|_| ContentAddressError::Digest)?;
         // Parsing the rendering checks the digest length for its type.
         Self::parse(&format!("{prefix}{algorithm}:{}", encode_nix32(&digest)))
             .ok_or(ContentAddressError::Digest)
@@ -131,32 +138,14 @@ fn encode_nix32(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Decode padded standard base64, as Nix prints SRI digests. Unused low bits
-/// must be zero, so one digest has one accepted spelling.
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let body = bytes
-        .strip_suffix(b"==")
-        .or_else(|| bytes.strip_suffix(b"="));
-    let body = body.unwrap_or(bytes);
-    let mut out = Vec::with_capacity(body.len() * 3 / 4);
-    let (mut acc, mut bits) = (0_u32, 0_u32);
-    for c in body {
-        let value = u32::try_from(ALPHABET.iter().position(|a| a == c)?).ok()?;
-        acc = (acc << 6) | value;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from(acc >> bits).ok()?);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    (acc & ((1 << bits) - 1) == 0).then_some(out)
-}
+/// Padded standard base64, as Nix prints SRI digests. Padding is required
+/// and unused low bits must be zero, so one digest has one accepted spelling.
+const SRI_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical)
+        .with_decode_allow_trailing_bits(false),
+);
 
 /// Whether `hash` is the canonical nix32 digest of `algorithm`, or `None`
 /// for a hash type Nix content addresses do not use.

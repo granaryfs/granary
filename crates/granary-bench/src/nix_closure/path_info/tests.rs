@@ -231,6 +231,8 @@ fn malformed_content_address_objects_are_refused() {
         (sha256.trim_end_matches('=').to_owned(), not_canonical),
         (format!("sha256-{}J=", &digest[..42]), not_canonical),
         (format!("sha256-{}!=", &digest[..42]), not_canonical),
+        (format!("sha256-{}==", &digest[..42]), not_canonical),
+        (format!("sha256-{digest}AAAA"), not_canonical),
         // The digest length must match its type.
         (OBSERVED_CA[4].1.replace("sha1-", "sha256-"), not_canonical),
         (format!("sha512-{digest}"), not_canonical),
@@ -257,6 +259,10 @@ fn malformed_content_address_objects_are_refused() {
         (
             format!(r#"{{"hash":"{sha256}","method":"flat","method":"nar"}}"#),
             r#"key "method" appears twice"#.to_owned(),
+        ),
+        (
+            format!(r#"{{"hash":"{sha256}","hash":"{sha256}","method":"flat"}}"#),
+            r#"key "hash" appears twice"#.to_owned(),
         ),
         (
             format!(r#"{{"hash":"{sha256}","method":1}}"#),
