@@ -293,6 +293,13 @@ impl StopSignals {
 /// mean. The publisher's own release paths are not refused this way.
 const PARENT_COMPONENT: &str = "--cache has a .. component, which could lead through a symlink";
 
+/// Why a `--stage-dir` path with a `..` component is refused before
+/// anything is read or written: the directory before the `..` is resolved
+/// through a symlink too, so the stage directory could land somewhere the
+/// separation check did not compare.
+const STAGE_PARENT_COMPONENT: &str =
+    "--stage-dir has a .. component, which could lead through a symlink";
+
 /// Why a `--stage-dir` at or under `--cache` is refused: the checker
 /// creates and fills the stage directory before it inspects the cache, so
 /// a malformed cache could redirect those writes.
@@ -302,37 +309,90 @@ const STAGE_IN_CACHE: &str = "--stage-dir must not be --cache or lie under it";
 /// stage directory before the cache is inspected.
 const CACHE_IN_STAGE: &str = "--cache must not lie under --stage-dir";
 
-/// Refuse a stage directory that is the cache or lies under it, and a cache
-/// that lies under the stage directory, comparing absolute lexical paths:
-/// `.` and `..` components are folded without looking at the filesystem.
-fn refuse_nested_stage_dir(cache: &Path, stage_dir: &Path) -> Result<(), String> {
-    let cache = lexical_absolute("--cache", cache)?;
-    let stage_dir = lexical_absolute("--stage-dir", stage_dir)?;
-    if stage_dir.starts_with(&cache) {
-        Err(STAGE_IN_CACHE.to_owned())
-    } else if cache.starts_with(&stage_dir) {
-        Err(CACHE_IN_STAGE.to_owned())
-    } else {
-        Ok(())
-    }
-}
+/// Why a `--roots-dir` that is `--cache`, lies under it or holds it is
+/// refused: the checker creates and removes GC roots there before it
+/// inspects the cache.
+const ROOTS_AND_CACHE: &str = "--roots-dir must not be --cache, lie under it or hold it";
 
-/// `path` made absolute against the current directory, with `.` dropped and
-/// each `..` removing the component before it, without following symlinks.
-fn lexical_absolute(flag: &str, path: &Path) -> Result<PathBuf, String> {
-    let absolute =
-        std::path::absolute(path).map_err(|e| format!("resolve {flag} {}: {e}", path.display()))?;
-    let mut lexical = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                lexical.pop();
-            }
-            other => lexical.push(other),
+/// Refuse a preflight whose stage directory or roots directory overlaps
+/// the cache: a stage directory with a `..` component, a stage directory
+/// that is the cache or lies under it, a cache under the stage directory,
+/// and a roots directory that is the cache, lies under it or holds it.
+/// The paths are compared both as spelled, made absolute, and as the
+/// filesystem resolves them, symlinks included, so neither an alias of the
+/// cache nor a symlink inside it, such as `nar`, can lead around the check.
+fn refuse_overlapping_preflight(cache: &Path, preflight: &Preflight) -> Result<(), String> {
+    if has_parent_component(&preflight.stage_dir) {
+        return Err(STAGE_PARENT_COMPONENT.to_owned());
+    }
+    let spelled = |flag: &str, path: &Path| {
+        std::path::absolute(path)
+            .map(|absolute| absolute.components().collect::<PathBuf>())
+            .map_err(|e| format!("resolve {flag} {}: {e}", path.display()))
+    };
+    let views = [
+        (
+            spelled("--cache", cache)?,
+            spelled("--stage-dir", &preflight.stage_dir)?,
+            spelled("--roots-dir", &preflight.roots_dir)?,
+        ),
+        (
+            resolved("--cache", cache)?,
+            resolved("--stage-dir", &preflight.stage_dir)?,
+            resolved("--roots-dir", &preflight.roots_dir)?,
+        ),
+    ];
+    for (cache, stage_dir, roots_dir) in &views {
+        if stage_dir.starts_with(cache) {
+            return Err(STAGE_IN_CACHE.to_owned());
+        }
+        if cache.starts_with(stage_dir) {
+            return Err(CACHE_IN_STAGE.to_owned());
+        }
+        if roots_dir.starts_with(cache) || cache.starts_with(roots_dir) {
+            return Err(ROOTS_AND_CACHE.to_owned());
         }
     }
-    Ok(lexical)
+    Ok(())
+}
+
+/// `path` as the filesystem resolves it: its longest existing ancestor
+/// canonicalized, symlinks and `..` included, with the components that do
+/// not exist yet appended. A component that exists but cannot be resolved,
+/// such as a dangling symlink, and a `..` among the components that do not
+/// exist, are refused.
+fn resolved(flag: &str, path: &Path) -> Result<PathBuf, String> {
+    let refuse =
+        |reason: &dyn std::fmt::Display| format!("resolve {flag} {}: {reason}", path.display());
+    let absolute = std::path::absolute(path).map_err(|e| refuse(&e))?;
+    let mut existing = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut resolved) => {
+                for component in missing.into_iter().rev() {
+                    match component {
+                        Component::Normal(name) => resolved.push(name),
+                        Component::CurDir => {}
+                        _ => return Err(refuse(&"a .. follows a directory that does not exist")),
+                    }
+                }
+                return Ok(resolved);
+            }
+            Err(error) => match std::fs::symlink_metadata(existing) {
+                Err(missing_error) if missing_error.kind() == io::ErrorKind::NotFound => {
+                    match (existing.parent(), existing.components().next_back()) {
+                        (Some(parent), Some(component)) => {
+                            missing.push(component);
+                            existing = parent;
+                        }
+                        _ => return Err(refuse(&error)),
+                    }
+                }
+                _ => return Err(refuse(&error)),
+            },
+        }
+    }
 }
 
 const PREFLIGHT_LINUX_ONLY: &str =
@@ -422,7 +482,7 @@ fn check<H: NixHost>(
         return Err(PARENT_COMPONENT.to_owned().into());
     }
     if let Some(preflight) = &args.preflight {
-        refuse_nested_stage_dir(&args.cache, &preflight.stage_dir)?;
+        refuse_overlapping_preflight(&args.cache, preflight)?;
     }
     let answer = read_answer(&args.path_info)
         .map_err(|error| format!("read {}: {error}", args.path_info.display()))?;

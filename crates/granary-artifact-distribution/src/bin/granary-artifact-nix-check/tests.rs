@@ -556,46 +556,52 @@ fn a_cache_path_through_a_parent_component_is_refused_before_anything_is_written
     );
 }
 
-/// Run the checker with `stage_dir` as `--stage-dir` and return its
+/// Run the checker's preflight with these directories and return its
 /// refusal, which must come before the publisher's host is started.
-fn refused_stage_dir(fixture: &Fixture, stage_dir: PathBuf) -> Failure {
-    let roots_dir = fixture.dir.0.join("roots");
-    fs::create_dir_all(&roots_dir).unwrap();
-    let mut args = Args {
+fn refused_preflight(fixture: &Fixture, roots_dir: PathBuf, stage_dir: PathBuf) -> Failure {
+    let args = Args {
         cache: fixture.args.cache.clone(),
         path_info: fixture.args.path_info.clone(),
         roots: fixture.args.roots.clone(),
         trusted_public_keys: fixture.args.trusted_public_keys.clone(),
-        preflight: None,
+        preflight: Some(Preflight {
+            nix_bin: PathBuf::from("/nix/store/qualified-nix/bin"),
+            roots_dir,
+            stage_dir,
+        }),
         write_descriptor: true,
     };
-    args.preflight = Some(Preflight {
-        nix_bin: PathBuf::from("/nix/store/qualified-nix/bin"),
-        roots_dir,
-        stage_dir,
-    });
     check(&args, |_| -> Result<ScriptedNix, String> {
         panic!("the publisher's host was started")
     })
-    .expect_err("the checker accepted a nested stage directory")
+    .expect_err("the checker accepted an overlapping preflight")
 }
 
-/// Check that `stage_dir` is refused for `reason` and nothing is written
-/// into the cache or created at `stage_dir`.
-fn assert_stage_dir_refused(fixture: &Fixture, stage_dir: &Path, reason: &str) {
+/// Check that the preflight with these directories is refused for `reason`
+/// and nothing is written into the cache or created at `stage_dir`.
+fn assert_preflight_refused(fixture: &Fixture, roots_dir: &Path, stage_dir: &Path, reason: &str) {
     let before = cache_entries(&fixture.args.cache);
     let existed = stage_dir.exists();
     assert_eq!(
-        refused_stage_dir(fixture, stage_dir.to_path_buf()),
+        refused_preflight(fixture, roots_dir.to_path_buf(), stage_dir.to_path_buf()),
         Failure {
             reason: reason.to_owned(),
             stop: None,
         },
-        "{}",
+        "--roots-dir {} --stage-dir {}",
+        roots_dir.display(),
         stage_dir.display()
     );
     assert_eq!(cache_entries(&fixture.args.cache), before);
     assert_eq!(stage_dir.exists(), existed, "{}", stage_dir.display());
+}
+
+/// Check that `stage_dir` is refused for `reason`, with a separate roots
+/// directory.
+fn assert_stage_dir_refused(fixture: &Fixture, stage_dir: &Path, reason: &str) {
+    let roots_dir = fixture.dir.0.join("roots");
+    fs::create_dir_all(&roots_dir).unwrap();
+    assert_preflight_refused(fixture, &roots_dir, stage_dir, reason);
 }
 
 #[test]
@@ -606,7 +612,6 @@ fn a_stage_dir_equal_to_the_cache_is_refused_before_anything_is_written() {
         cache.clone(),
         cache.join("."),
         PathBuf::from(format!("{}/", cache.display())),
-        fixture.dir.0.join("other/../release"),
     ] {
         assert_stage_dir_refused(&fixture, &stage_dir, STAGE_IN_CACHE);
     }
@@ -636,6 +641,62 @@ fn a_cache_inside_the_stage_dir_is_refused_before_anything_is_written() {
     let fixture = Fixture::new();
     assert_stage_dir_refused(&fixture, &fixture.dir.0, CACHE_IN_STAGE);
     assert!(fixture.args.cache.join(DESCRIPTOR_FILE).exists());
+}
+
+#[test]
+fn a_stage_dir_through_an_alias_of_the_cache_is_refused_before_anything_is_written() {
+    let fixture = Fixture::new();
+    let cache = &fixture.args.cache;
+    // alias names the cache, so alias/stage is the cache's stage.
+    let alias = fixture.dir.0.join("alias");
+    symlink(cache, &alias).unwrap();
+    assert_stage_dir_refused(&fixture, &alias.join("stage"), STAGE_IN_CACHE);
+    // A real directory holding a symlink to the cache's parent.
+    let front = fixture.dir.0.join("front");
+    fs::create_dir(&front).unwrap();
+    symlink(&fixture.dir.0, front.join("up")).unwrap();
+    assert_stage_dir_refused(
+        &fixture,
+        &front.join("up/release/nar/stage"),
+        STAGE_IN_CACHE,
+    );
+}
+
+#[test]
+fn a_stage_dir_with_a_parent_component_is_refused_before_anything_is_written() {
+    let mut fixture = Fixture::new();
+    // With the cache a symlink, link/../release/stage reads as a sibling of
+    // the link but resolves into the cache.
+    let real = fixture.dir.0.join("real");
+    fs::create_dir(&real).unwrap();
+    fs::rename(&fixture.args.cache, real.join("release")).unwrap();
+    let link = fixture.dir.0.join("link");
+    symlink(real.join("release"), &link).unwrap();
+    fixture.args.cache = link.clone();
+    let stage_dir = link.join("../release/stage");
+    assert_stage_dir_refused(&fixture, &stage_dir, STAGE_PARENT_COMPONENT);
+    assert!(!real.join("release/stage").exists());
+    // A `..` that names the cache itself is refused the same way.
+    let fixture = Fixture::new();
+    let stage_dir = fixture.dir.0.join("other/../release");
+    assert_stage_dir_refused(&fixture, &stage_dir, STAGE_PARENT_COMPONENT);
+}
+
+#[test]
+fn a_roots_dir_overlapping_the_cache_is_refused_before_anything_is_written() {
+    let fixture = Fixture::new();
+    let cache = &fixture.args.cache;
+    let stage_dir = fixture.dir.0.join("stage");
+    let alias = fixture.dir.0.join("alias");
+    symlink(cache, &alias).unwrap();
+    for roots_dir in [
+        cache.clone(),
+        cache.join("nar"),
+        alias.join("nar"),
+        fixture.dir.0.clone(),
+    ] {
+        assert_preflight_refused(&fixture, &roots_dir, &stage_dir, ROOTS_AND_CACHE);
+    }
 }
 
 /// Every path under `dir`, to show that a refusal wrote nothing there.

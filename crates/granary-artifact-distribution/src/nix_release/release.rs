@@ -105,9 +105,9 @@ impl core::error::Error for ReleaseError {}
 /// its final component however the path is spelled, and both steps act
 /// relative to that handle, so nothing is removed or written through a
 /// symlink or a directory swapped in after the open. A path with a `..`
-/// component is finished by name, as the publisher always did, because
-/// the publisher's library callers may spell their release directory that
-/// way.
+/// component is finished by name instead, each step resolving the path,
+/// because the publisher's library callers may spell their release
+/// directory that way.
 ///
 /// # Errors
 /// The release directory is not a directory, a leftover directory is not
@@ -144,8 +144,8 @@ pub fn finish_nix_copy(release_dir: &Path, plan: &ClosurePlan) -> Result<(), Str
     .map_err(|e| format!("write descriptor: {e}"))
 }
 
-/// The publisher's finishing step for a release path with a `..`
-/// component, unchanged: each step resolves the path by name.
+/// The finishing step for a release path with a `..` component: each step
+/// resolves the path by name.
 fn finish_nix_copy_by_name(release: &Path, plan: &ClosurePlan) -> Result<(), String> {
     for name in ["log", "realisations"] {
         match fs::remove_dir(release.join(name)) {
@@ -163,9 +163,9 @@ fn finish_nix_copy_by_name(release: &Path, plan: &ClosurePlan) -> Result<(), Str
 /// a directory, with the same diagnostic. A symlink to a directory is
 /// refused whether the path ends in the root's name, `/` or `/.`, except
 /// for a path with a `..` component: `root_path` keeps that path as
-/// given, so a `..` path ending in `/` or `/.` follows a final symlink, as
-/// main did. The checker refuses `--cache` with a `..` component before it
-/// calls this.
+/// given, so a `..` path ending in `/` or `/.` follows a final symlink.
+/// The checker refuses `--cache` with a `..` component before it calls
+/// this.
 ///
 /// # Errors
 /// The release root is not a directory or cannot be inspected.
@@ -191,8 +191,7 @@ pub fn has_parent_component(path: &Path) -> bool {
 /// The release root spelled without trailing slashes or `.` components,
 /// so its final component names the root itself: `release/` and
 /// `release/.` both become `release`, and a symlink there is inspected
-/// rather than followed. A path with a `..` component is kept as given,
-/// as the publisher always took it.
+/// rather than followed. A path with a `..` component is kept as given.
 fn root_path(release_dir: &Path) -> PathBuf {
     if has_parent_component(release_dir) {
         release_dir.to_path_buf()
@@ -206,6 +205,8 @@ type NarFiles = BTreeMap<String, Option<([u8; 32], u64)>>;
 
 struct Check {
     dir: PathBuf,
+    /// The release path as the caller spelled it.
+    given: PathBuf,
     total: usize,
     problems: Vec<ReleaseProblem>,
     checked: Vec<CheckedFile>,
@@ -269,6 +270,7 @@ impl Check {
     fn new(release_dir: &Path) -> Self {
         Self {
             dir: root_path(release_dir),
+            given: release_dir.to_path_buf(),
             total: 0,
             problems: Vec::new(),
             checked: Vec::new(),
@@ -302,8 +304,15 @@ impl Check {
         let relative = Path::new(".");
         match fs::symlink_metadata(&self.dir) {
             Ok(meta) if meta.is_dir() => true,
-            Ok(_) => {
-                self.problem(relative, "expected a directory");
+            Ok(meta) => {
+                // A root that is neither a directory nor a symlink, spelled
+                // `file/` or `file/.`, is refused with the error that path
+                // gives, as for any other path that cannot be inspected.
+                let reason = match fs::symlink_metadata(&self.given) {
+                    Err(error) if !meta.is_symlink() => error.to_string(),
+                    _ => "expected a directory".to_owned(),
+                };
+                self.problem(relative, reason);
                 false
             }
             Err(error) => {
