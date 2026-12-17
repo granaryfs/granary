@@ -411,14 +411,23 @@ Note membership is decided under Interfaces above.
 
 1. **Receipt stabilization.** The shared field set after the second-format
    test is the current fourteen fields, including `adapter_version`, which
-   is carried for provenance; beyond the fields every reader enforces
-   through `Receipt::parse` (`version`, `required`, `expires_at`;
-   `crates/granary-artifact-distribution/src/receipt.rs:33-46,66`;
-   `addons/artifact-distribution/contract/receipt-v1.md:22-23`), the
-   gateway's subset (`id`, `root`, `scope`,
-   `audience`) and the view's subset (`origin`, `publisher`, `volume`,
-   `sequence`, `root`) — the view rejects a receipt unless its origin and
-   publisher match independently configured trust, before any mount
+   is carried for provenance; beyond what every reader checks through
+   `Receipt::parse` (the envelope version and required rules, agreement
+   between `required` and `audience`, the syntax of every field, including
+   a positive `sequence` and the digest form, and expiry;
+   `crates/granary-artifact-distribution/src/receipt.rs:33-71`;
+   `addons/artifact-distribution/contract/receipt-v1.md:13,15,18,20-23,30`)
+   and the requested `id`, which both consumers check when they load the
+   receipt from the catalog
+   (`crates/granary-artifact-distribution/src/catalog.rs:49-57`;
+   `crates/granary-artifact-distribution/src/bin/granary-artifact-gateway/policy.rs:49`;
+   `crates/granary-artifact-distribution/src/bin/granary-artifact-view/service.rs:69`),
+   the gateway's subset (`root`, `scope` and the `audience` grants) and
+   the view's subset (`origin`, `publisher`, `volume`, `sequence`,
+   `root`; both consumers check `root`, the gateway against the request
+   and the view against the mount's report) — the view rejects a
+   receipt unless its origin and publisher match independently configured
+   trust, before any mount
    (`crates/granary-artifact-distribution/src/bin/granary-artifact-view/service.rs:82-87`)
    — will be documented per consumer at stabilization
    (`crates/granary-artifact-distribution/src/receipt.rs:11-26`;
@@ -544,7 +553,10 @@ Note membership is decided under Interfaces above.
    verified session. Invariant: a verified credential resolves to a
    stable enrolled principal. Whether protected reads resolve per request
    and whether resolution may be cached wait for Milestone 22's hot-path
-   cost and shared-mount identity results (judgment). Decided, except
+   cost, from checking access on each fetch (`README.md:137-140`), and
+   [Milestone 24](https://github.com/granaryfs/granary/milestone/24)'s
+   per-caller results on shared mounts (`README.md:149-153`) (judgment).
+   Decided, except
    where marked judgment.
 
 ## Qualification evidence
