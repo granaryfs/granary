@@ -58,6 +58,7 @@ usage: granary-server
   C is a credential's written digest (clientspki-v1:…) or a PEM certificate
   file; P is a principal (principal:…). Each directory path must be absolute.
   The directory commands also take --accept-unsupported-filesystem.
+  init and initialize are aliases of initialise; --output is an alias of --out.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +196,7 @@ fn parse(args: &[OsString]) -> Result<Args, String> {
         Some(first) if first == "enrollment" => {}
         Some(first) => {
             return Err(format!(
-                "unknown command `{}`; the commands are `demo`, `enrollment`, `debug-grant`, `support-export`, `initialise` and `unfence`",
+                "unknown command `{}`; the commands are `demo`, `enrollment`, `debug-grant`, `support-export`, `initialise` (or its aliases `init` and `initialize`) and `unfence`",
                 first.display()
             ));
         }

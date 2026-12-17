@@ -13,7 +13,8 @@ use std::{ffi::OsString, io::Write, path::PathBuf};
 
 const USAGE: &str = "usage: granary-server support-export --support-dir S --state-dir D --out A\n\
   [--incarnation incarnation:<32 lowercase hex>] [--accept-unsupported-filesystem]\n\
-  S, D and A must be absolute; A must be a new archive outside the source trees\n";
+  S, D and A must be absolute; A must be a new archive outside the source trees\n\
+  --output is an alias of --out\n";
 
 struct Args {
     support: PathBuf,
@@ -39,7 +40,7 @@ fn parse(args: &[OsString]) -> Result<Args, &'static str> {
                 }
                 accept = true;
             }
-            "--support-dir" | "--state-dir" | "--out" => {
+            "--support-dir" | "--state-dir" | "--out" | "--output" => {
                 let slot = match flag {
                     "--support-dir" => &mut support,
                     "--state-dir" => &mut state,
