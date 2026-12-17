@@ -18,7 +18,8 @@ source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$source_dir"
 
 arch=$(dpkg --print-architecture)
-rust_host=$(rustc -vV | sed -n 's/^host: //p')
+rustc_version=$(rustc -vV)
+rust_host=$(printf '%s\n' "$rustc_version" | sed -n 's/^host: //p')
 case "$arch:$rust_host" in
     arm64:aarch64-unknown-linux-gnu | amd64:x86_64-unknown-linux-gnu) ;;
     *)
@@ -27,17 +28,86 @@ case "$arch:$rust_host" in
         ;;
 esac
 
-build_dir=${CARGO_TARGET_DIR:-"$source_dir/target"}
-case "$build_dir" in
-    /*) ;;
-    *) build_dir="$source_dir/$build_dir" ;;
+# Rebuilding a commit must give the same bytes, so the package carries the
+# commit time rather than the build time. A caller may supply its own
+# SOURCE_DATE_EPOCH, as https://reproducible-builds.org/specs/source-date-epoch/
+# describes.
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    SOURCE_DATE_EPOCH=$(git -C "$source_dir" log -1 --format=%ct) || {
+        printf 'Set SOURCE_DATE_EPOCH when building outside a git checkout.\n' >&2
+        exit 2
+    }
+fi
+case "$SOURCE_DATE_EPOCH" in
+    '' | *[!0-9]*)
+        printf 'SOURCE_DATE_EPOCH must be a whole number of seconds, not %s.\n' "$SOURCE_DATE_EPOCH" >&2
+        exit 2
+        ;;
 esac
+export SOURCE_DATE_EPOCH
+
+# Panic locations name registry sources under CARGO_HOME, standard library
+# sources and generated code under the target directory, so map those
+# build-machine paths to fixed names.
+# Caller flags would change the binaries, so the build refuses them.
+if [ -n "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+    printf 'Unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS: the package build sets its own compiler flags.\n' >&2
+    exit 2
+fi
+# With the rust-src component installed, rustc names inlined standard library
+# code by its sysroot path, so map that back to the /rustc/<commit> name the
+# standard library is built with.
+rust_src="$(rustc --print sysroot)/lib/rustlib/src/rust"
+rust_commit=$(printf '%s\n' "$rustc_version" | sed -n 's/^commit-hash: //p')
+if [ -z "$rust_commit" ]; then
+    printf 'Could not read the Rust toolchain commit from rustc -vV.\n' >&2
+    exit 2
+fi
+
+# Resolve a directory, relative to the source tree, to its absolute physical
+# path, creating it if needed, so that the compiler flags below name the same
+# paths that cargo and rustc see. This runs after every check above, so a
+# refused build creates nothing.
+physical_dir() {
+    mkdir -p -- "$1" && CDPATH='' cd -- "$1" && pwd -P
+}
+build_dir=$(physical_dir "${CARGO_TARGET_DIR:-target}")
+cargo_home=$(physical_dir "${CARGO_HOME:-${HOME:?}/.cargo}")
+CARGO_HOME=$cargo_home
+export CARGO_HOME
+# rustc applies the last matching prefix, and these directories may nest, as
+# a target directory or Cargo home inside the source tree does. A directory's
+# path is shorter than the path of any directory inside it, so order the rules
+# from the shortest prefix to the longest.
+flag_separator=$(printf '\037')
+CARGO_ENCODED_RUSTFLAGS=$(
+    for rule in "$rust_src=/rustc/$rust_commit" "$source_dir=/granary" "$cargo_home=/cargo" "$build_dir=/target"; do
+        prefix=${rule%=*}
+        printf '%s %s\n' "${#prefix}" "$rule"
+    done | sort -n -k 1,1 | sed 's/^[0-9]* /--remap-path-prefix=/' | tr '\n' "$flag_separator"
+)
+CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%"$flag_separator"}
+# The shell sees only the last command's status in a pipeline, so check that
+# every rule came through.
+for prefix in "$rust_src" "$source_dir" "$cargo_home" "$build_dir"; do
+    case "$flag_separator$CARGO_ENCODED_RUSTFLAGS$flag_separator" in
+        *"$flag_separator--remap-path-prefix=$prefix="*) ;;
+        *)
+            printf 'Could not build the compiler flags that map %s.\n' "$prefix" >&2
+            exit 1
+            ;;
+    esac
+done
+export CARGO_ENCODED_RUSTFLAGS
 
 staging=
 archive=
+# Run every cleanup step even if one fails, and keep the script's exit status.
 cleanup() {
-    if [ -n "$archive" ]; then rm -- "$archive"; fi
-    if [ -n "$staging" ]; then rm -r -- "$staging"; fi
+    exit_status=$?
+    if [ -n "$archive" ]; then rm -- "$archive" || :; fi
+    if [ -n "$staging" ]; then rm -r -- "$staging" || :; fi
+    exit "$exit_status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -74,7 +144,12 @@ if [ -z "$depends" ] || [ "$depends" = "$shlibs" ]; then
     printf 'Could not derive package dependencies from the release binaries.\n' >&2
     exit 1
 fi
-installed_size=$(du -sk "$package_dir/usr" | cut -f1)
+# Count each file's size in KiB, rounded up, and 1 KiB for every other entry,
+# as dpkg-gencontrol does. du would count the build filesystem's blocks.
+# Write the list to a file first, so that a failed find stops the build.
+find "$package_dir/usr" -type f -printf 'file %s\n' -o -printf 'other\n' > installed-sizes
+installed_size=$(awk '$1 == "file" { total += int(($2 + 1023) / 1024); next } { total += 1 } END { print total }' \
+    installed-sizes)
 cat > "$package_dir/DEBIAN/control" <<CONTROL
 Package: granary
 Version: $version
@@ -89,6 +164,15 @@ Description: GranaryFS filesystem client and server
  Command-line client and server for publishing and reading GranaryFS volumes.
 CONTROL
 
+# dpkg-deb records each entry's mode and mtime. A default ACL on the staging
+# directory can override the umask, so set the modes that install did not set,
+# and date every entry at SOURCE_DATE_EPOCH.
+# GNU chmod keeps a directory's setgid bit unless the mode clears it.
+find "$package_dir" -type d -exec chmod 00755 {} +
+chmod 0644 "$package_dir/DEBIAN/control"
+find "$package_dir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+# With SOURCE_DATE_EPOCH exported, dpkg-deb sorts the archive entries and
+# dates the ar members with it.
 dpkg-deb --root-owner-group --build "$package_dir" "$archive"
 chmod 0644 "$archive"
 mv -fT -- "$archive" "$output_dir/granary.deb"

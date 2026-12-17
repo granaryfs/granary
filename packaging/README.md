@@ -15,6 +15,22 @@ the locked release dependencies and writes `granary.deb` in the directory
 where you ran it, replacing a previous output after a successful build.
 It derives shared-library dependencies from the two staged executables.
 
+The build is reproducible: building the same commit with the same toolchain
+and build dependencies gives a byte-identical `granary.deb`. The package is
+dated at the commit time, or at `SOURCE_DATE_EPOCH` if you set it, and the
+build maps its source, target and Cargo directories to fixed names in the
+binaries. It refuses to run with `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` set,
+because those would change the binaries.
+
+To check this, commit your changes and run:
+
+```sh
+sh packaging/check-reproducible-deb.sh 0.0.1~trial
+```
+
+It builds the committed `HEAD` twice, each time in a new worktree and target
+directory, and fails if the two packages differ or name a build-machine path.
+
 On a compatible Linux machine, with `granary.deb` and its runtime
 dependencies available, run:
 
