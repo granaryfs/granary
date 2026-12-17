@@ -105,17 +105,19 @@ impl core::error::Error for ReleaseError {}
 /// its final component however the path is spelled, and both steps act
 /// relative to that handle, so nothing is removed or written through a
 /// symlink or a directory swapped in after the open. A path with a `..`
-/// component is refused before anything is opened.
+/// component is finished by name, as the publisher always did, because
+/// the publisher's library callers may spell their release directory that
+/// way.
 ///
 /// # Errors
-/// The release path has a `..` component, the release directory is not a
-/// directory, a leftover directory is not empty, or the descriptor already
-/// exists or cannot be written.
+/// The release directory is not a directory, a leftover directory is not
+/// empty, or the descriptor already exists or cannot be written.
 pub fn finish_nix_copy(release_dir: &Path, plan: &ClosurePlan) -> Result<(), String> {
-    let root_path =
-        root_path(release_dir).map_err(|reason| format!("open release directory: {reason}"))?;
+    if has_parent_component(release_dir) {
+        return finish_nix_copy_by_name(release_dir, plan);
+    }
     let root = fcntl::open(
-        &root_path,
+        &root_path(release_dir),
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
@@ -142,13 +144,27 @@ pub fn finish_nix_copy(release_dir: &Path, plan: &ClosurePlan) -> Result<(), Str
     .map_err(|e| format!("write descriptor: {e}"))
 }
 
-/// Refuse a release root that [`check_release`] would refuse: a path with a
-/// `..` component, or anything but a directory, a symlink to one included
-/// however the path is spelled, with the same diagnostic.
+/// The publisher's finishing step for a release path with a `..`
+/// component, unchanged: each step resolves the path by name.
+fn finish_nix_copy_by_name(release: &Path, plan: &ClosurePlan) -> Result<(), String> {
+    for name in ["log", "realisations"] {
+        match fs::remove_dir(release.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove empty Nix cache directory {name}: {e}")),
+        }
+    }
+    File::create_new(release.join(DESCRIPTOR_FILE))
+        .and_then(|mut file| file.write_all(&plan.descriptor_bytes()))
+        .map_err(|e| format!("write descriptor: {e}"))
+}
+
+/// Refuse a release root that [`check_release`] would refuse: anything but
+/// a directory, a symlink to one included however the path is spelled, with
+/// the same diagnostic.
 ///
 /// # Errors
-/// The release path has a `..` component, or the release root is not a
-/// directory or cannot be inspected.
+/// The release root is not a directory or cannot be inspected.
 pub fn check_release_root(release_dir: &Path) -> Result<(), ReleaseError> {
     let mut check = Check::new(release_dir);
     if check.root_is_directory() {
@@ -161,24 +177,24 @@ pub fn check_release_root(release_dir: &Path) -> Result<(), ReleaseError> {
     }
 }
 
-/// Why a release path with a `..` component is refused: the directory
-/// before it would be resolved, through a symlink too, before the release
-/// root itself is inspected.
-const PARENT_COMPONENT: &str =
-    "the release path has a .. component, which could lead through a symlink";
+/// Whether `path` has a `..` component.
+#[must_use]
+pub fn has_parent_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| component == Component::ParentDir)
+}
 
 /// The release root spelled without trailing slashes or `.` components,
 /// so its final component names the root itself: `release/` and
 /// `release/.` both become `release`, and a symlink there is inspected
-/// rather than followed. A `..` component is refused.
-fn root_path(release_dir: &Path) -> Result<PathBuf, &'static str> {
-    if release_dir
-        .components()
-        .any(|component| component == Component::ParentDir)
-    {
-        return Err(PARENT_COMPONENT);
+/// rather than followed. A path with a `..` component is kept as given,
+/// as the publisher always took it.
+fn root_path(release_dir: &Path) -> PathBuf {
+    if has_parent_component(release_dir) {
+        release_dir.to_path_buf()
+    } else {
+        release_dir.components().collect()
     }
-    Ok(release_dir.components().collect())
 }
 
 type Entries = BTreeMap<OsString, FileType>;
@@ -186,8 +202,6 @@ type NarFiles = BTreeMap<String, Option<([u8; 32], u64)>>;
 
 struct Check {
     dir: PathBuf,
-    /// Why the release path itself is refused before any lookup.
-    refused_path: Option<&'static str>,
     total: usize,
     problems: Vec<ReleaseProblem>,
     checked: Vec<CheckedFile>,
@@ -201,9 +215,8 @@ struct Check {
 /// check and returned for comparison with the signed view.
 ///
 /// # Errors
-/// A release path with a `..` component, a missing, extra, unreadable or
-/// nonregular entry, or metadata or content that differs from the plan or
-/// the supported cache schema.
+/// A missing, extra, unreadable or nonregular entry, or metadata or content
+/// that differs from the plan or the supported cache schema.
 pub fn check_release(
     release_dir: &Path,
     plan: &ClosurePlan,
@@ -250,13 +263,8 @@ pub fn check_release(
 
 impl Check {
     fn new(release_dir: &Path) -> Self {
-        let (dir, refused_path) = match root_path(release_dir) {
-            Ok(dir) => (dir, None),
-            Err(reason) => (release_dir.to_path_buf(), Some(reason)),
-        };
         Self {
-            dir,
-            refused_path,
+            dir: root_path(release_dir),
             total: 0,
             problems: Vec::new(),
             checked: Vec::new(),
@@ -288,10 +296,6 @@ impl Check {
 
     fn root_is_directory(&mut self) -> bool {
         let relative = Path::new(".");
-        if let Some(reason) = self.refused_path {
-            self.problem(relative, reason);
-            return false;
-        }
         match fs::symlink_metadata(&self.dir) {
             Ok(meta) if meta.is_dir() => true,
             Ok(_) => {

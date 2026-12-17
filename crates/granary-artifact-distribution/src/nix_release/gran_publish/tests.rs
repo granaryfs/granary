@@ -159,6 +159,32 @@ fn validated_release_publishes_with_the_expected_key_and_records_landed_coordina
 }
 
 #[test]
+fn a_release_path_through_a_parent_component_is_still_published() {
+    let dir = Scratch::new();
+    let mut config = config(&dir.0);
+    fs::create_dir(dir.0.join("sub")).unwrap();
+    config.release_dir = dir.0.join("sub/../release");
+    let plan = closure();
+    let mut gran = Gran {
+        replies: [output(report("landed").into_bytes(), 0)].into(),
+        ..Gran::default()
+    };
+    let mut nix = Nix {
+        release: config.release_dir.clone(),
+        valid: true,
+    };
+    let mut publisher = GranPublisher::new(&mut nix, &mut gran, &config);
+    let receipt = publisher.publish(Path::new("stage"), &plan).unwrap();
+    assert_eq!(receipt.descriptor, plan.descriptor_id());
+    assert_eq!(
+        fs::read(dir.0.join("release").join(DESCRIPTOR_FILE)).unwrap(),
+        plan.descriptor_bytes()
+    );
+    assert_eq!(gran.calls.len(), 1);
+    assert_eq!(gran.calls[0][2], OsString::from(config.release_dir));
+}
+
+#[test]
 fn failed_release_never_calls_gran() {
     let dir = Scratch::new();
     let config = config(&dir.0);

@@ -540,11 +540,7 @@ fn a_cache_path_through_a_parent_component_is_refused_before_anything_is_written
     symlink(target.join("nar"), front.join("nar")).unwrap();
     fixture.args.cache = front.join("nar/..");
     fixture.args.write_descriptor = true;
-    let parent = "\".\": the release path has a .. component, which could lead through a symlink";
-    assert_eq!(
-        fixture.refused(),
-        format!("release refused: 1 problem(s); {parent}")
-    );
+    assert_eq!(fixture.refused(), PARENT_COMPONENT);
     assert!(
         !descriptor.exists(),
         "the descriptor was written through .."
@@ -554,10 +550,10 @@ fn a_cache_path_through_a_parent_component_is_refused_before_anything_is_written
     fs::remove_dir(target.join("log")).unwrap();
     fs::write(&descriptor, bytes).unwrap();
     fixture.args.write_descriptor = false;
-    let refused = fixture.refused();
-    assert!(
-        refused.contains(&format!("; {parent};")),
-        "a complete cache reached through ..: {refused}"
+    assert_eq!(
+        fixture.refused(),
+        PARENT_COMPONENT,
+        "a complete cache reached through .."
     );
 }
 

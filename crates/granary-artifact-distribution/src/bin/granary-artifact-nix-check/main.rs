@@ -31,7 +31,7 @@ use granary_artifact_distribution::nix_release::cli::text;
 use granary_artifact_distribution::nix_release::narinfo::TrustedPublicKey;
 use granary_artifact_distribution::nix_release::regular_file::open_regular;
 use granary_artifact_distribution::nix_release::release::{
-    check_release, check_release_root, finish_nix_copy,
+    check_release, check_release_root, finish_nix_copy, has_parent_component,
 };
 use granary_bench::json::Json;
 use granary_bench::nix_closure::path_info::MAX_ANSWER_BYTES;
@@ -55,22 +55,23 @@ Repeat --root and --trusted-public-key as needed. FILE is a regular file
 holding the answer of nix path-info --json --json-format 2 --recursive for
 the roots. DIR is an uncompressed cache written by nix copy, with the
 closure descriptor granary-closure.json at its root as the publisher
-leaves it before publication. --nix-bin, --roots-dir and --stage-dir go
-together and need Linux: the checker then runs the publisher's dry run and
-staging step, holding the roots under the existing --roots-dir, planning
-them with the qualified nix and nix-store in --nix-bin, as the publisher's
---nix-bin requires, and restaging every object under --stage-dir, which
-must not exist and is left with the staged copy. Both must plan the same
-descriptor as FILE, and the staged copy must be one the publisher would
-publish. A SIGINT or SIGTERM while the roots are held stops after the
-current Nix command; the roots are released and the exit status is 128
-plus the signal number. With --write-descriptor the cache root must be a
-directory, the empty log and realisations directories nix copy may leave
-are removed and the descriptor, which must be absent, is written from the
-plan, as the publisher does. The answer and the cache are checked with the
-publisher's own planning and cache checks; nothing else is written into
-the cache. On success a JSON object on stdout describes the checked
-closure; on refusal the reason goes to stderr and the exit status is 1.";
+leaves it before publication. DIR must have no .. component. --nix-bin,
+--roots-dir and --stage-dir go together and need Linux: the checker then
+runs the publisher's dry run and staging step, holding the roots under the
+existing --roots-dir, planning them with the qualified nix and nix-store
+in --nix-bin, as the publisher's --nix-bin requires, and restaging every
+object under --stage-dir, which must not exist and is left with the staged
+copy. Both must plan the same descriptor as FILE, and the staged copy must
+be one the publisher would publish. A SIGINT or SIGTERM while the roots
+are held stops after the current Nix command; the roots are released and
+the exit status is 128 plus the signal number. With --write-descriptor the
+cache root must be a directory, the empty log and realisations directories
+nix copy may leave are removed and the descriptor, which must be absent,
+is written from the plan, as the publisher does. The answer and the cache
+are checked with the publisher's own planning and cache checks; nothing
+else is written into the cache. On success a JSON object on stdout
+describes the checked closure; on refusal the reason goes to stderr and
+the exit status is 1.";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -286,6 +287,12 @@ impl StopSignals {
     }
 }
 
+/// Why a `--cache` path with a `..` component is refused before anything
+/// is read or written: the directory before the `..` is resolved through
+/// a symlink too, so the path could name a directory the operator did not
+/// mean. The publisher's own release paths are not refused this way.
+const PARENT_COMPONENT: &str = "--cache has a .. component, which could lead through a symlink";
+
 const PREFLIGHT_LINUX_ONLY: &str =
     "--nix-bin requires Linux, where the checker holds stop signals with signalfd";
 
@@ -369,6 +376,9 @@ fn check<H: NixHost>(
     args: &Args,
     publisher_host: impl FnOnce(&Path) -> Result<H, String>,
 ) -> Result<Json, Failure> {
+    if has_parent_component(&args.cache) {
+        return Err(PARENT_COMPONENT.to_owned().into());
+    }
     let answer = read_answer(&args.path_info)
         .map_err(|error| format!("read {}: {error}", args.path_info.display()))?;
     let plan = preflight::plan_path_info(&args.roots, &answer).map_err(|e| e.to_string())?;

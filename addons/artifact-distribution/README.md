@@ -133,9 +133,9 @@ its Nix store directory beside `nix-store`, as the publisher's `--nix-bin`
 requires. Realize two different signed output paths in the local Nix
 store. Each needs at least one dependency besides itself, because the
 missing-dependency control removes one from its cache. Provide a file with
-one trusted public key: the checker takes a single `--trusted-public-key`,
-so every object in both closures must verify against that key. The lab builds
-signed APT repositories in its own scratch space.
+one trusted public key as `--nix-key`: the lab passes that one key to the
+checker, so every object in both closures must verify against it. The lab
+builds signed APT repositories in its own scratch space.
 
 ```sh
 python3 scripts/artifact-native-clients-lab.py     --old-bundle /binaries/addon-0.2.0.tar.gz     --new-bundle /binaries/addon-0.3.0.tar.gz     --gran /binaries/gran --granary-server /binaries/granary-server     --minio /binaries/minio --caddy /binaries/caddy --nix /nix/store/HASH-nix-2.34.6/bin/nix     --nix-check /binaries/granary-artifact-nix-check     --store-path-a /nix/store/OUTPUT_A --store-path-b /nix/store/OUTPUT_B     --nix-key /staging/nix-public-key --results /output/native-clients

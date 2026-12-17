@@ -101,13 +101,17 @@ def nix_check(args, cache, answer, root, key, env, *extra, ok=True):
     """Run the publisher's planning and cache checks on a staged cache.
 
     The checker gets the environment the lab's own Nix commands use, so the
-    publisher's dry run and staging see the same Nix settings.
+    publisher's dry run and staging see the same Nix settings. A refusal
+    must exit with status 1, the checker's refusal status; any other
+    status, a stop by signal included, fails the lab, and the caller then
+    requires the expected diagnostic.
     """
     result = subprocess.run([args.nix_check, "--cache", cache, "--path-info", answer,
                              "--root", root, "--trusted-public-key", key, *extra],
                             env=env, capture_output=True, timeout=600)
     detail = result.stderr.decode(errors="replace").strip()
-    require((result.returncode == 0) == ok, f"Nix closure check: {detail or 'accepted'}")
+    require(result.returncode == (0 if ok else 1),
+            f"Nix closure check exited {result.returncode}: {detail or 'accepted'}")
     return json.loads(result.stdout) if ok else detail
 
 
