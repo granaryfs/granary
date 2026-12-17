@@ -242,3 +242,26 @@ fn field_after(stdout: &str, label: &str, occurrence: usize) -> u64 {
         .parse()
         .unwrap_or_else(|e| panic!("field {label:?} not a number in {stdout:?}: {e}"))
 }
+
+/// The golden-root test also passes when it inherits an invalid log
+/// format. Rerun it with `GRANARY_LOG_FORMAT=bogus`, which `gran harvest`
+/// refuses if the variable reaches it.
+#[test]
+fn golden_root_test_ignores_an_inherited_log_format() {
+    let output = Command::new(
+        std::env::current_exe().unwrap_or_else(|e| panic!("locate test executable: {e}")),
+    )
+    .args([
+        "--exact",
+        "fixture_tar_extracts_and_harvests_to_the_golden_root",
+    ])
+    .env("GRANARY_LOG_FORMAT", "bogus")
+    .output()
+    .unwrap_or_else(|e| panic!("rerun the golden-root test: {e}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
