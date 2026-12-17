@@ -118,6 +118,38 @@ fn parse_accepts_the_public_root_signing_key_for_a_revision() {
     assert!(parsed.unwrap().verifier.is_verifying());
 }
 
+/// `--root-key` is one slot: the last occurrence selects the trusted key,
+/// and an earlier malformed occurrence still refuses, as `docs/cli.md`
+/// states under "Publisher public keys". The all-zero key parses but is
+/// refused as an anchor, so only the key that reaches the verifier
+/// decides whether parsing succeeds.
+#[test]
+fn parse_root_key_last_wins_and_every_occurrence_validates() {
+    let pin = a_pin();
+    let zero = format!("ed25519:{}", "00".repeat(32));
+    let key = format!("ed25519:{}", "12".repeat(32));
+    let with_keys = |keys: [&str; 2]| {
+        parse(&args(&[
+            "--status",
+            "photos",
+            "--endpoint",
+            "https://127.0.0.1:7469",
+            "--pin",
+            &pin,
+            "--root-key",
+            keys[0],
+            "--root-key",
+            keys[1],
+        ]))
+    };
+    assert!(with_keys([&zero, &key]).unwrap().verifier.is_verifying());
+    let refused = with_keys([&key, &zero]).map_or_else(|error| error, |_| panic!("zero key last"));
+    assert!(refused.starts_with("--root-key: "), "{refused}");
+    let malformed =
+        with_keys(["ed25519:zz", &key]).map_or_else(|error| error, |_| panic!("malformed first"));
+    assert!(malformed.starts_with("--root-key: "), "{malformed}");
+}
+
 #[test]
 fn parse_requires_an_explicit_volume_endpoint_and_pin() {
     let target = target();
