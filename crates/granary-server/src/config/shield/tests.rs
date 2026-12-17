@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt as _;
 use std::sync::Arc;
 
 use granary_store::backend::GranaryStore;
@@ -144,6 +145,79 @@ fn shield_configuration_refuses_malformed_or_contradictory_values() {
             "{name}: {result:?}"
         );
     }
+}
+
+#[test]
+fn shield_delivery_pin_cap_is_off_unless_set() {
+    let root = GrainId::of(b"root");
+    let retention = Some(OsString::from("768"));
+    for (mode, retain) in [("collapse", None), ("retain", retention)] {
+        for (cap, expected) in [(None, 0), (Some("1"), 1), (Some("1024"), 1024)] {
+            let config = configured(
+                mode,
+                root,
+                &[
+                    (ENV_SHIELD_RETAIN_BYTES, retain.clone()),
+                    (ENV_SHIELD_DELIVERY_PIN_CAP_BYTES, cap.map(OsString::from)),
+                ],
+                false,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{mode} {cap:?}: {error}"))
+            .unwrap_or_else(|| panic!("{mode} did not enable a shield"));
+            assert_eq!(config.delivery_pin_cap, expected, "{mode} {cap:?}");
+        }
+    }
+}
+
+#[test]
+fn shield_refuses_an_invalid_delivery_pin_cap() {
+    let root = GrainId::of(b"root");
+    let name = ENV_SHIELD_DELIVERY_PIN_CAP_BYTES;
+    let malformed = format!("{name}: expected a positive decimal integer that fits in u64");
+    let above = format!("{name} must be at most {ENV_SHIELD_CEILING_BYTES}");
+    let mut refused = vec![
+        (OsString::from("1025"), above.clone()),
+        (
+            OsString::from_vec(vec![0xff]),
+            format!("{name} is not valid UTF-8"),
+        ),
+    ];
+    for value in ["", "0", "+1", "-1", " 1", "0x1", "18446744073709551616"] {
+        refused.push((value.into(), malformed.clone()));
+    }
+    for (value, expected) in refused {
+        let result = configured(
+            "collapse",
+            root,
+            &[(name, Some(value.clone()))],
+            false,
+            false,
+        );
+        assert!(
+            matches!(result, Err(ref error) if error == &expected),
+            "{value:?}: {result:?}"
+        );
+    }
+    let retained = configured(
+        "retain",
+        root,
+        &[
+            (ENV_SHIELD_RETAIN_BYTES, Some("768".into())),
+            (name, Some("1025".into())),
+        ],
+        false,
+        false,
+    );
+    assert!(
+        matches!(retained, Err(ref error) if error == &above),
+        "{retained:?}"
+    );
+    let stray = parse(&|var| (var == name).then(|| "1".into()), false, false);
+    assert!(
+        matches!(stray, Err(ref error) if error == &format!("{name} is set without {ENV_SHIELD}")),
+        "{stray:?}"
+    );
 }
 
 #[test]
@@ -557,6 +631,54 @@ async fn configured_shield_does_not_refetch_a_rejected_frame()
             stats.verified_fills()
         ),
         (1, 1, 0)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_delivery_pin_cap_reaches_the_shield() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (origin, root, _) = seeded("delivery-pin-cap").await;
+    let frame = release::frame(&origin, GrainId::of(release::CONTENT)).await?;
+    let len = u64::from(frame.len);
+    let config = configured(
+        "collapse",
+        root,
+        &[
+            (
+                ENV_SHIELD_CEILING_BYTES,
+                Some((len + 1024).to_string().into()),
+            ),
+            (
+                ENV_SHIELD_DELIVERY_PIN_CAP_BYTES,
+                Some(len.to_string().into()),
+            ),
+        ],
+        false,
+        false,
+    )?
+    .ok_or("collapse did not enable a shield")?;
+    let store = config.verify_release(GranaryStore::new(origin)).await?;
+    let read = || store.get_bin_range_body(frame.bin.digest(), frame.offset, frame.len);
+
+    let held = read()
+        .await?
+        .try_into_pin()
+        .map_err(|_| "the first response was copied under a free cap")?;
+    assert_eq!(held.as_ref(), frame.bytes.as_slice());
+    // Collapse mode refills, and the held pin leaves no room for a second one.
+    assert!(matches!(read().await?.try_into_pin(), Err(bytes) if bytes == frame.bytes));
+    drop(held);
+    let again = read().await?.try_into_pin();
+    assert!(matches!(again, Ok(ref pin) if pin.as_ref() == frame.bytes.as_slice()));
+    let stats = store.stats();
+    assert_eq!(
+        (
+            stats.origin_reads(),
+            stats.peak_delivery_pinned_bytes(),
+            stats.delivery_cap_fallback_copies(),
+        ),
+        (3, len, 1)
     );
     Ok(())
 }
