@@ -5,10 +5,12 @@
 
   scripts/check-fork-guard.py              check .github/workflows (exit 1 on a refusal)
   scripts/check-fork-guard.py --self-test  paired controls, then the real tree
-  scripts/check-fork-guard.py --public     require read-only standard hosted jobs
+  scripts/check-fork-guard.py --public     check hosted jobs and scoped permissions
 
 The explicit public mode retains the private fixture controls and adds hosted
 runner, permission, checkout, reusable witness and failure-propagation checks.
+The byte-pinned PR metadata check and scheduled canary use
+pull-requests: read. The byte-pinned main-only label sync uses issues: write.
 The public reader accepts a narrow canonical YAML subset and rejects unknown
 representations. It is a static check of committed files, not the runner access
 boundary: a fork can edit its own guard. Repository and runner-group settings
@@ -89,12 +91,46 @@ REFUSAL_STEP = (
 )
 
 
-def uncommented(text):
-    return [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+def uncommented(text, *, keep_literal_runs=False):
+    """Read structure, optionally retaining the original lines inside literal run blocks."""
+    lines, pending = [], []
+    run_indent = content_indent = None
+    for line in (text.split("\n") if keep_literal_runs else text.splitlines()):
+        if run_indent is not None:
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if not stripped:
+                pending.append(line)
+                continue
+            if content_indent is None and indent > run_indent:
+                content_indent = indent
+            if content_indent is not None and indent >= content_indent:
+                lines.extend(blank.ljust(content_indent) for blank in pending)
+                pending.clear()
+                lines.append(line)
+                continue
+            pending.clear()
+            run_indent = content_indent = None
+        if line.strip() and not line.lstrip().startswith("#"):
+            lines.append(line)
+            if keep_literal_runs:
+                run = re.fullmatch(r"( *)(- )?run: \|(?: +#.*)? *", line)
+                if run:
+                    run_indent = len(run[1]) + len(run[2] or "")
+    return lines
 
 
 def workflow_preamble(lines):
     return lines[:lines.index("jobs:")] if "jobs:" in lines else lines
+
+
+def workflow_root(lines):
+    """Read root properties on either side of the canonical jobs block."""
+    preamble = workflow_preamble(lines)
+    end = len(preamble) + 1
+    while end < len(lines) and lines[end].startswith(" "):
+        end += 1
+    return preamble + lines[end:]
 
 
 def value(line):
@@ -258,21 +294,21 @@ def check_workflow(name, text, public=False, path=None, raw=None):
     if (any(HEAD_REF.search(line.replace(GUARD, "").replace(FORK, "")) for line in lines)
             and any(SECRET.search(line) for line in lines)):
         raise ValueError(f"{name}: checks out a pull request head with secrets")
-    preamble = workflow_preamble(lines)
-    on = triggers(preamble, name)
+    root = workflow_root(lines)
+    on = triggers(root, name)
     blocks = jobs(lines, name)
-    if "ci-green" in blocks and any(re.match(r"defaults:", line) for line in lines):
-        raise ValueError(f"{name}: a workflow-level `defaults:` could let ci-green's refusal step fail softly")
     if public:
-        canary = False
-        if path is not None and Path(path) == CANARY_WORKFLOW:
-            if Path(path).is_symlink() or not Path(path).is_file():
-                raise ValueError(f"{name}: canary workflow must be a regular file")
-            if hashlib.sha256(raw if raw is not None else text.encode("utf-8")).hexdigest() != CANARY_SHA256:
-                raise ValueError(f"{name}: canary workflow differs from reviewed bytes")
-            canary = True
-        check_public(name, preamble, on, blocks, lines, canary=canary)
+        reviewed = Path(path) if path is not None else None
+        if reviewed in REVIEWED_WORKFLOW_PINS:
+            if reviewed.is_symlink() or not reviewed.is_file():
+                raise ValueError(f"{name}: reviewed workflow must be a regular file")
+            digest = hashlib.sha256(raw if raw is not None else text.encode("utf-8")).hexdigest()
+            if digest != REVIEWED_WORKFLOW_PINS[reviewed]:
+                raise ValueError(f"{name}: workflow differs from reviewed bytes")
+        check_public(name, root, on, blocks, lines, reviewed=reviewed)
         return len(blocks), 0
+    if "ci-green" in blocks and any(line.startswith("defaults:") for line in root):
+        raise ValueError(f"{name}: a workflow-level `defaults:` could let ci-green's refusal step fail softly")
     own = 0
     for job, body in blocks.items():
         try:
@@ -289,20 +325,41 @@ def check_workflow(name, text, public=False, path=None, raw=None):
 
 PUBLIC_HOSTED = {"ubuntu-24.04", "ubuntu-24.04-arm", "macos-26", "macos-15"}
 CANDIDATE_WORKFLOW = "./.github/workflows/public-ci-candidate.yml"
-CANARY_WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ready-pr-metadata-canary.yml"
-CANARY_SHA256 = "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98fc"
+WORKFLOWS = Path(__file__).resolve().parent.parent / ".github/workflows"
+CANDIDATE_PATH = WORKFLOWS / Path(CANDIDATE_WORKFLOW).name
+CANARY_WORKFLOW = WORKFLOWS / "ready-pr-metadata-canary.yml"
+LABEL_SYNC_WORKFLOW = WORKFLOWS / "labels-sync.yml"
+LABEL_SYNC_MAIN_IF = "needs.check-ref.outputs.group == 'labels-sync'"
+PR_METADATA_JOB = "pr-metadata"
+PR_METADATA_WORKFLOW = f"{PR_METADATA_JOB}.yml"
+PR_METADATA_PATH = WORKFLOWS / PR_METADATA_WORKFLOW
+PR_METADATA_IF = "always() && (!cancelled() || needs.check-ref.result != 'success')"
+PR_METADATA_READ_TOKEN = "          PR_READ_TOKEN: ${{ github.token }}"
+PR_METADATA_READ_ENV = {
+    "PR_NUMBER": "${{ github.event.pull_request.number }}",
+    "PR_READ_TOKEN": "${{ github.token }}",
+}
+PR_METADATA_TYPES = {"opened", "reopened", "synchronize", "edited", "labeled", "unlabeled",
+                     "ready_for_review", "converted_to_draft"}
+METADATA_PYTHON = '"$RUNNER_TEMP/pr-metadata-venv/bin/python"'
+REVIEWED_WORKFLOW_PINS = {
+    CANARY_WORKFLOW: "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98fc",
+    LABEL_SYNC_WORKFLOW: "d1c85f0359df51cc978668fcce60a72170a65c50190292b717e85ade9eb572f2",
+    PR_METADATA_PATH: "f569578bf04c4366a78400c2aaba28864b118f24ce69e221fd6cf14be86c2970",
+}
 
 
-def public_permissions(body, indent, canary=False):
-    declarations = [i for i, line in enumerate(body) if re.match(" " * indent + r"permissions:", line)]
+def public_permissions(body, indent, reviewed_fields=()):
+    prefix = " " * indent + "permissions:"
+    declarations = [i for i, line in enumerate(body) if line.casefold().startswith(prefix)]
     if len(declarations) != 1:
         raise ValueError("public permissions must be explicit and read-only")
     index, = declarations
+    if not body[index].startswith(prefix):
+        raise ValueError("public permissions must be explicit and read-only")
     raw = value(body[index])
-    if raw == "{}":
-        return
     if raw.startswith("{") and raw.endswith("}"):
-        fields = [field.strip() for field in raw[1:-1].split(",")]
+        fields = [field.strip() for field in raw[1:-1].split(",")] if raw != "{}" else []
     elif not raw:
         fields = []
         for line in body[index + 1:]:
@@ -311,7 +368,11 @@ def public_permissions(body, indent, canary=False):
             fields.append(line.strip())
     else:
         fields = []
-    if canary and fields == ["contents: read", "pull-requests: read"]:
+    if reviewed_fields:
+        if tuple(fields) != reviewed_fields:
+            raise ValueError("public permissions must be explicit and read-only or match the exact reviewed scope")
+        return
+    if raw == "{}":
         return
     if (not fields or len(fields) != len(set(fields))
             or any(not re.fullmatch(r"(?:actions|contents): read", field) for field in fields)):
@@ -354,6 +415,7 @@ def public_flow_fields(text):
 
 
 PUBLIC_KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?: (.*))?$")
+PUBLIC_JOB_NAME = re.compile(r"""(?P<quote>['"]?)(?P<name>[-A-Za-z0-9_.]+(?: +[-A-Za-z0-9_.]+)*)(?P=quote)""")
 
 
 def public_scalar(raw):
@@ -510,31 +572,186 @@ def check_fuse_finalizer_working_directory(header, job):
         raise ValueError("FUSE finalizers must run from the checkout root")
 
 
-def check_public(name, preamble, on, blocks, lines, canary=False):
-    header = public_mapping(preamble, 0)
+def check_pr_metadata_triggers(header, on):
+    trigger = header["on"].get("pull_request") if isinstance(header["on"], dict) else None
+    types = trigger.get("types") if isinstance(trigger, dict) else None
+    if (on != {"pull_request"} or not isinstance(types, list)
+            or not all(isinstance(action, str) for action in types)
+            or len(types) != len(PR_METADATA_TYPES) or set(types) != PR_METADATA_TYPES):
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: expected all configured pull_request types")
+    if set(trigger) != {"types"}:
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: pull_request filters can skip required metadata checks")
+
+
+def workspace_checkout(step, ref):
+    return (
+        str(step.get("uses", "")).startswith("actions/checkout@")
+        and step.get("with") == {"ref": ref, "persist-credentials": "false"}
+    )
+
+
+def matching_keys(mapping, *keys):
+    """Return the original spellings of keys matching lowercase names."""
+    return {key for key in mapping if key.casefold() in keys}
+
+
+def unconditional_step(step):
+    return not matching_keys(step, "if")
+
+
+def check_ci_gate_suites(steps):
+    commands = {step["run"] for step in steps
+                if isinstance(step.get("run"), str) and unconditional_step(step)
+                and not matching_keys(step, "shell", "working-directory")}
+    for suite in ("test-pr-message.py", "test-labels.py", "test-landing-evidence.py"):
+        if f"'{METADATA_PYTHON} -I scripts/{suite}'" not in commands:
+            raise ValueError(f"ci.yml: gates job must run {suite} unconditionally"
+                             " with the default shell and working directory")
+
+
+def check_ref_group_job(name, job, steps):
+    if matching_keys(job, "concurrency"):
+        raise ValueError(f"{name}: check-ref job cannot use concurrency")
+    if ({"needs", "strategy"} & job.keys() or len(steps) != 1 or "run" not in steps[0]
+            or steps[0].get("id") != "ref"
+            or job.get("outputs") != {"group": "${{ steps.ref.outputs.group }}"}):
+        raise ValueError(f"{name}: expected an independent concurrency group job")
+    if matching_keys(steps[0], "shell"):
+        raise ValueError(f"{name}: check-ref step must use the default shell")
+
+
+def check_label_sync_job(name, job, steps):
+    if job.get("needs") != "check-ref":
+        raise ValueError(f"{name}: expected sync to depend only on check-ref")
+    if job.get("concurrency") != {
+        "group": "${{ needs.check-ref.outputs.group }}",
+        "cancel-in-progress": "false",
+    }:
+        raise ValueError(f"{name}: sync must queue in the concurrency group from check-ref")
+    if len(steps) != 2:
+        raise ValueError(f"{name}: expected checkout and label sync steps")
+    checkout, sync = steps
+    if not unconditional_step(checkout):
+        raise ValueError(f"{name}: expected an unconditional checkout")
+    if not workspace_checkout(checkout, "refs/heads/main"):
+        raise ValueError(f"{name}: checkout must use refs/heads/main in the workspace")
+    if not unconditional_step(sync):
+        raise ValueError(f"{name}: expected an unconditional sync step")
+    if matching_keys(sync, "shell"):
+        raise ValueError(f"{name}: sync step must use the default shell")
+    if matching_keys(sync, "working-directory"):
+        raise ValueError(f"{name}: sync step must run in the workspace")
+    if "run" not in sync or sync.get("env") != {
+        "GH_REPO": "${{ github.repository }}",
+        "GH_TOKEN": "${{ github.token }}",
+    }:
+        raise ValueError(f"{name}: expected the repository and token bindings in the sync environment")
+
+
+def check_pr_metadata_job(job_id, job, steps):
+    if not all(unconditional_step(step) for step in steps):
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: steps must run unconditionally")
+    if job_id == "check-ref":
+        check_ref_group_job(PR_METADATA_WORKFLOW, job, steps)
+        return
+    if job.get("name") != PR_METADATA_JOB or job.get("needs") != "check-ref" or "strategy" in job:
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: expected {PR_METADATA_JOB} to depend only on check-ref")
+    if matching_keys(job, "concurrency") != {"concurrency"} or job.get("concurrency") != {
+        "group": "${{ needs.check-ref.outputs.group || "
+                 "format('pr-metadata-refusal-{0}-{1}', github.run_id, github.run_attempt) }}",
+        "cancel-in-progress": "true",
+    }:
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: expected the metadata concurrency group from check-ref")
+    if len(steps) != 6:
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: expected refusal, fetch, checkout, parser install, validation and recheck")
+    refuse, fetch, checkout, install, validate, recheck = steps
+    if "run" not in refuse or refuse.get("env") != {
+        "CHECK_REF_RESULT": "${{ needs.check-ref.result }}",
+        "CHECK_REF_GROUP": "${{ needs.check-ref.outputs.group }}",
+    }:
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: expected refusal of an unsuccessful or missing concurrency group")
+    for step, role in ((refuse, "refusal"), (install, "parser install"),
+                       (validate, "validation"), (recheck, "recheck")):
+        if matching_keys(step, "shell"):
+            raise ValueError(f"{PR_METADATA_WORKFLOW}: {role} step must use the default shell")
+    if "run" not in install or install.get("name") != "Install pinned Markdown parser":
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: expected pinned Markdown parser install")
+    if matching_keys(validate, "working-directory"):
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: validation step must run in the workspace")
+    if ("run" not in validate
+            or any("run" not in step or step.get("id") != step_id or step.get("env") != PR_METADATA_READ_ENV
+                   for step, step_id in ((fetch, "current"), (recheck, "verify-current")))):
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: expected scoped metadata fetch and validation")
+    if not workspace_checkout(checkout, "${{ steps.current.outputs.base_sha }}"):
+        raise ValueError(f"{PR_METADATA_WORKFLOW}: checkout must use the observed base in the workspace")
+
+
+def public_job_name(workflow, job, parsed):
+    # A check name must be readable without evaluating expressions or folding YAML.
+    diagnostic = f"{workflow}: job {job} requires a canonical literal job name"
+    if matching_keys(parsed, "name") - {"name"}:
+        raise ValueError(diagnostic)
+    if "name" not in parsed:
+        return ""
+    raw = parsed["name"]
+    match = PUBLIC_JOB_NAME.fullmatch(raw) if isinstance(raw, str) else None
+    if match is None:
+        raise ValueError(diagnostic)
+    return match["name"].casefold()
+
+
+def check_public(name, root, on, blocks, lines, reviewed=None):
+    header = public_mapping(root, 0)
+    ci = name == "ci.yml"
+    metadata = name == PR_METADATA_WORKFLOW
+    label_workflow = reviewed == LABEL_SYNC_WORKFLOW
+    if ci and "gates" not in blocks:
+        raise ValueError(f"{name}: expected a gates job")
+    if metadata:
+        check_pr_metadata_triggers(header, on)
+        if set(blocks) != {"check-ref", PR_METADATA_JOB}:
+            raise ValueError(f"{name}: expected only the check-ref and {PR_METADATA_JOB} jobs")
+    if label_workflow and not {"check-ref", "sync"} <= blocks.keys():
+        raise ValueError(f"{name}: expected the check-ref and sync jobs")
+    if (metadata or label_workflow) and matching_keys(header, "concurrency"):
+        raise ValueError(f"{name}: workflow concurrency can cancel check-ref before it runs")
     sensitive = bool(on & {"pull_request", "workflow_call"})
     if sensitive:
         public_context_scalars(header)
+        # check_pr_metadata_job requires this binding in both read steps.
+        # Allow exactly those two occurrences in the pinned workflow.
+        scoped_reads = metadata and reviewed == PR_METADATA_PATH and lines.count(PR_METADATA_READ_TOKEN) == 2
         for line in lines:
+            if scoped_reads and line == PR_METADATA_READ_TOKEN:
+                continue
             for expression in EXPRESSION.findall(line):
                 public_expression(expression)
     if not on <= TRIGGERS | {"workflow_call"}:
         raise ValueError("unsupported public workflow trigger")
-    if [line for line in preamble if line.startswith("permissions:")] != ["permissions: {}"]:
+    if [line for line in root if line.casefold().startswith("permissions:")] != ["permissions: {}"]:
         raise ValueError("public workflow permissions must be empty")
-    if any(line.startswith("defaults:") for line in preamble):
-        raise ValueError("public workflows cannot override the shell")
     if any(re.search(r"\bsecrets\b", line, re.IGNORECASE)
            or re.match(r" *[^#]*\b(?:environment|container|services):", line) for line in lines):
         raise ValueError("public workflows cannot use secrets, environments, containers or services")
     for job, body in blocks.items():
         parsed = public_mapping(body, 4)
+        if matching_keys(parsed, "if") - {"if"}:
+            raise ValueError(f"{name}: {job}: job-level condition key must be lowercase `if:`")
+        job_name = public_job_name(name, job, parsed)
+        if (not (metadata and job == PR_METADATA_JOB)
+                and PR_METADATA_JOB in (job.casefold(), job_name)):
+            raise ValueError(f"{name}: {PR_METADATA_JOB} is reserved for {PR_METADATA_WORKFLOW}")
         if sensitive:
             public_context_scalars(parsed)
             public_bare_if(parsed.get("if"))
-        public_permissions(body, 4, canary=canary and job == "sample")
-        if any(re.match(r"    (?:continue-on-error|defaults):", line) for line in body):
-            raise ValueError("public jobs cannot soften failures or override the shell")
+        label_sync = label_workflow and job == "sync"
+        reviewed_fields = ()
+        if (reviewed, job) in {(CANARY_WORKFLOW, "sample"), (PR_METADATA_PATH, PR_METADATA_JOB)}:
+            reviewed_fields = ("contents: read", "pull-requests: read")
+        elif label_sync:
+            # Only this byte-pinned main-only job can write issue labels.
+            reviewed_fields = ("contents: read", "issues: write")
+        public_permissions(body, 4, reviewed_fields)
         if job == "candidate-identity":
             if body != ["    permissions: {}", "    uses: " + CANDIDATE_WORKFLOW]:
                 raise ValueError("candidate-identity must use the exact relative witness without overrides")
@@ -542,17 +759,33 @@ def check_public(name, preamble, on, blocks, lines, canary=False):
         runner = runs_on(body)
         if runner not in PUBLIC_HOSTED:
             raise ValueError("public jobs require a literal standard hosted runner")
-        expected_conditions = ["always()"] if job == "ci-green" else []
-        if conditions(body) != expected_conditions:
+        actual_conditions = conditions(body)
+        if label_sync:
+            if actual_conditions != [LABEL_SYNC_MAIN_IF]:
+                raise ValueError(f"{name}: sync must use the main-only condition from check-ref")
+        elif metadata and job == PR_METADATA_JOB:
+            if actual_conditions != [PR_METADATA_IF]:
+                raise ValueError(f"{name}: {job} must always run after a failed prerequisite and allow cancellation")
+        elif actual_conditions != (["always()"] if job == "ci-green" else []):
             raise ValueError("public workers must be unconditional and ci-green must always run")
         if len([line for line in body if line.startswith("    timeout-minutes:")]) != 1:
             raise ValueError("public jobs require an explicit timeout")
         steps = parsed.get("steps")
         if not isinstance(steps, list) or not steps or any(not isinstance(step, dict) for step in steps):
             raise ValueError("public jobs require a nonempty canonical steps sequence")
-        if name == "ci.yml" and job == "fuse":
+        if ci and job == "fuse":
             check_fuse_finalizer_working_directory(header, parsed)
             check_fuse_finalizer_order(steps)
+        if matching_keys(parsed, "continue-on-error", "defaults"):
+            raise ValueError("public jobs cannot soften failures or override the shell")
+        if metadata:
+            check_pr_metadata_job(job, parsed, steps)
+        elif label_workflow and job == "check-ref":
+            check_ref_group_job(name, parsed, steps)
+            if not unconditional_step(steps[0]):
+                raise ValueError(f"{name}: expected an unconditional check-ref step")
+        elif ci and job == "gates":
+            check_ci_gate_suites(steps)
         if "uses" in parsed:
             raise ValueError("only candidate-identity may call a reusable workflow")
         for step in steps:
@@ -563,8 +796,10 @@ def check_public(name, preamble, on, blocks, lines, canary=False):
             if "uses" in step and (not isinstance(step["uses"], str) or not re.fullmatch(
                     r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", step["uses"])):
                 raise ValueError("public actions require a full commit pin")
-            if "continue-on-error" in step and not (
-                    name == "macos-weekly.yml" and step.get("name") == "report test binary unwind sizes"
+            soft_failure_keys = matching_keys(step, "continue-on-error")
+            if soft_failure_keys and not (
+                    soft_failure_keys == {"continue-on-error"}
+                    and name == "macos-weekly.yml" and step.get("name") == "report test binary unwind sizes"
                     and step["continue-on-error"] == "true" and isinstance(step.get("run"), str)
                     and "scripts/report-macos-unwind.py" in step["run"]):
                 raise ValueError("required public steps cannot soften failures")
@@ -575,6 +810,11 @@ def check_public(name, preamble, on, blocks, lines, canary=False):
                     raise ValueError("public checkout requires canonical lowercase input keys")
                 if not isinstance(inputs, dict) or inputs.get("persist-credentials") != "false":
                     raise ValueError("public checkout must disable persisted credentials")
+        if label_sync:
+            check_label_sync_job(name, parsed, steps)
+    # Give the FUSE checkout-root check precedence over the defaults refusal.
+    if matching_keys(header, "defaults"):
+        raise ValueError("public workflows cannot override the shell")
     if name == "public-ci-candidate.yml":
         body = blocks.get("verify", [])
         if (on != {"workflow_call"} or set(blocks) != {"verify"}
@@ -605,7 +845,7 @@ jobs:
       - run: true
 """
     cases = 0
-    def case(label, text, diagnostic=None, name="ci.yml"):
+    def case(label, text, diagnostic=None, name="fixture.yml"):
         nonlocal cases
         try:
             check_workflow(name, text, public=True)
@@ -626,6 +866,16 @@ jobs:
         case("permissions " + permission, fixture.replace("{ contents: read }", permission), "explicit and read-only")
     case("missing job permissions", fixture.replace("    permissions: { contents: read }\n", ""), "explicit and read-only")
     case("workflow write permission", fixture.replace("permissions: {}", "permissions: write-all"), "workflow permissions must be empty")
+    case("noncanonical workflow permissions key", fixture.replace("permissions: {}", "Permissions: {}", 1),
+         "workflow permissions must be empty")
+    case("mixed-case duplicate workflow permissions key after jobs", fixture + "Permissions: {}\n",
+         "workflow permissions must be empty")
+    case("noncanonical job permissions key", fixture.replace("    permissions:", "    Permissions:", 1),
+         "explicit and read-only")
+    case("mixed-case duplicate job permissions key",
+         fixture.replace("    permissions: { contents: read }\n",
+                         "    permissions: { contents: read }\n    Permissions: {}\n", 1),
+         "explicit and read-only")
     case("persist credentials", fixture.replace("persist-credentials: false", "persist-credentials: true"), "disable persisted")
     case("default credentials", fixture.replace("        with: { persist-credentials: false }\n", ""), "disable persisted")
     case("action tag", fixture.replace("@" + "0" * 40, "@v7"), "full commit pin")
@@ -637,7 +887,9 @@ jobs:
     case("weekly suite soft failure", fixture.replace("      - run: true", "      - run: true\n        continue-on-error: true"), "soften failures", name="macos-weekly.yml")
     diagnostic = "      - name: report test binary unwind sizes\n        continue-on-error: true\n        run: python3 scripts/report-macos-unwind.py inventory\n"
     case("weekly diagnostic", fixture.replace("      - run: true\n", diagnostic), name="macos-weekly.yml")
-    case("workflow shell override", fixture.replace("jobs:\n", "defaults: { run: { shell: sh } }\njobs:\n"), "workflow-level `defaults:`")
+    case("workflow shell override",
+         fixture.replace("jobs:\n", "defaults:\n  run:\n    shell: sh\njobs:\n", 1),
+         "public workflows cannot override the shell")
     for key in ("environment: private", "container: private", "services: {}", "env: { TOKEN: '${{ secrets.DEPLOY }}' }"):
         case(key, fixture.replace("  build:\n", "  build:\n    " + key + "\n"), "cannot use secrets")
     case("explicit PR token", fixture.replace("      - run: true", "      - run: echo '${{ github.token }}'"), "explicit token")
@@ -735,25 +987,64 @@ jobs:
     case("escaped YAML context name", context_env('"${{ ' + chr(92) + 'u0067ithub.token }}"'), "do not support escapes")
     for spelling in ("Secrets.DEPLOY", "SECRETS.DEPLOY", "toJSON(SeCrEtS)"):
         case("case-variant secret context " + spelling, context_env("${{ " + spelling + " }}"), "cannot use secrets")
-    witness = (Path(__file__).resolve().parent.parent / ".github/workflows/public-ci-candidate.yml").read_text()
+    witness = CANDIDATE_PATH.read_text()
     for expression in ("toJSON(github)", "GitHub.Token"):
         case("reusable witness context " + expression,
              witness.replace("${{ github.event.number }}", "${{ " + expression + " }}"),
-             "explicit token", name="public-ci-candidate.yml")
-    freshness = (Path(__file__).resolve().parent.parent / ".github/workflows/ci-freshness.yml").read_text()
-    case("scheduled scoped read token", freshness, name="ci-freshness.yml")
+             "explicit token", name=CANDIDATE_PATH.name)
+    freshness = WORKFLOWS / "ci-freshness.yml"
+    case("scheduled scoped read token", freshness.read_text(), name=freshness.name)
     case("quoted context names are data", context_env("${{ format('github.token', 'github') }}"))
-    if cases != 109:
+    ci = WORKFLOWS / "ci.yml"
+    text = ci.read_text()
+    case("CI gates run the metadata and label suites", text, name=ci.name)
+    case("CI gates job missing", text.replace("  gates:\n", "  other-gates:\n", 1),
+         "expected a gates job", name=ci.name)
+    case("CI gates job case-variant condition",
+         text.replace("  gates:\n", "  gates:\n    If: false\n", 1),
+         "job-level condition key must be lowercase", name=ci.name)
+    case("FUSE working directory from workflow defaults",
+         text.replace("jobs:\n", "defaults:\n  run:\n    working-directory: .github\njobs:\n", 1),
+         "FUSE finalizers must run from the checkout root", name=ci.name)
+    case("FUSE working directory from job defaults",
+         text.replace("  fuse:\n", "  fuse:\n    defaults:\n      run:\n        working-directory: .github\n", 1),
+         "FUSE finalizers must run from the checkout root", name=ci.name)
+    case("CI workflow case-variant defaults",
+         text.replace("jobs:\n", "Defaults:\n  run:\n    shell: sh\njobs:\n", 1),
+         "public workflows cannot override the shell", name=ci.name)
+    case("CI workflow default shell after jobs", text + "defaults:\n  run:\n    shell: sh\n",
+         "public workflows cannot override the shell", name=ci.name)
+    case("FUSE workflow default working directory after jobs",
+         text + "defaults:\n  run:\n    working-directory: .github\n",
+         "FUSE finalizers must run from the checkout root", name=ci.name)
+    case("CI gates job case-variant defaults",
+         text.replace("  gates:\n", "  gates:\n    Defaults:\n      run:\n        shell: sh\n", 1),
+         "public jobs cannot soften failures or override the shell", name=ci.name)
+    for suite in ("test-pr-message.py", "test-labels.py", "test-landing-evidence.py"):
+        step = f"      - run: '{METADATA_PYTHON} -I scripts/{suite}'\n"
+        diagnostic = f"gates job must run {suite} unconditionally"
+        case(f"CI gates missing {suite}", text.replace(step, "", 1), diagnostic, name=ci.name)
+        case(f"CI gates skip {suite}", text.replace(step, step + "        if: false\n", 1),
+             diagnostic, name=ci.name)
+        case(f"CI gates override the shell for {suite}", text.replace(step, step + "        shell: bash\n", 1),
+             f"{diagnostic} with the default shell", name=ci.name)
+        case(f"CI gates override the working directory for {suite}",
+             text.replace(step, step + "        working-directory: .github\n", 1),
+             f"{diagnostic} with the default shell and working directory", name=ci.name)
+        case(f"CI gates soften {suite} with a case-variant key",
+             text.replace(step, step + "        Continue-on-error: true\n", 1),
+             "required public steps cannot soften failures", name=ci.name)
+    if cases != 137:
         raise RuntimeError(f"public guard controls missing: {cases}")
     print(f"public fork guard self-test: {cases}/{cases} fixture controls passed")
     witness_self_test()
     canary_self_test()
+    labels_sync_self_test()
+    pr_metadata_self_test()
 
 
 def canary_self_test():
-    """The reviewed-byte pin refuses any changed workflow or copied path."""
     text = CANARY_WORKFLOW.read_text()
-    check_workflow(CANARY_WORKFLOW.name, text, public=True, path=CANARY_WORKFLOW)
     changes = (
         ("extra byte", text + "\n"),
         ("dispatch", text.replace("  schedule:", "  workflow_dispatch:", 1)),
@@ -765,34 +1056,79 @@ def canary_self_test():
         ("head checkout", text.replace("ref: ${{ github.sha }}",
                                         "ref: ${{ github.event.pull_request.head.sha }}", 1)),
     )
+    reviewed_workflow_self_test(CANARY_WORKFLOW, text, changes)
+
+
+def labels_sync_self_test():
+    workflow = LABEL_SYNC_WORKFLOW
+    text = workflow.read_text()
+    changes = (
+        ("pull request trigger", text.replace("  workflow_dispatch:", "  pull_request:", 1)),
+        ("unrestricted dispatch", text.replace(f"    if: {LABEL_SYNC_MAIN_IF}\n", "", 1)),
+        ("wider permission", text.replace("contents: read", "contents: write", 1)),
+        ("checkout other ref", text.replace("ref: refs/heads/main", "ref: ${{ github.ref }}", 1)),
+    )
+    reviewed_workflow_self_test(workflow, text, changes)
+
+
+def pr_metadata_self_test():
+    text = PR_METADATA_PATH.read_text()
+    changes = (
+        ("wider permission", text.replace("pull-requests: read", "pull-requests: write", 1)),
+        ("different token", text.replace(PR_METADATA_READ_TOKEN, "          PR_READ_TOKEN: ${{ github }}", 1)),
+        ("head checkout", text.replace("ref: ${{ steps.current.outputs.base_sha }}",
+                                       "ref: ${{ github.event.pull_request.head.sha }}", 1)),
+    )
+    reviewed_workflow_self_test(PR_METADATA_PATH, text, changes,
+                                copied_path_diagnostic="cannot receive an explicit token")
+
+    # Keep the copied job's permission block and replace its token-using steps.
+    copied, _, _ = text.rpartition("    steps:\n")
+    copied = copied.replace(f"  {PR_METADATA_JOB}:\n    name: {PR_METADATA_JOB}\n",
+                            "  metadata-copy:\n", 1)
+    copied = copied.replace(f"    if: {PR_METADATA_IF}\n", "", 1)
+    copied += "    steps:\n      - run: echo metadata copy\n"
+    copy_path = PR_METADATA_PATH.with_name("other.yml")
+    check_workflow(copy_path.name, copied.replace("      pull-requests: read\n", "", 1),
+                   public=True, path=copy_path)
+    copied_workflow_self_test(PR_METADATA_PATH, copied, "public permissions must be explicit and read-only",
+                              label="token-free copied path with pull-requests permission")
+
+
+def reviewed_workflow_self_test(workflow, text, changes, *,
+                                copied_path_diagnostic="public permissions must be explicit and read-only"):
+    """A scoped permission requires the reviewed bytes at their original path."""
+    check_workflow(workflow.name, text, public=True, path=workflow)
     for label, changed in changes:
         if changed == text:
-            raise RuntimeError(f"canary {label}: mutation did not change workflow")
+            raise RuntimeError(f"{workflow.name} {label}: mutation did not change workflow")
         try:
-            check_workflow(CANARY_WORKFLOW.name, changed, public=True, path=CANARY_WORKFLOW)
+            check_workflow(workflow.name, changed, public=True, path=workflow)
         except ValueError as exc:
-            if f"{CANARY_WORKFLOW.name}: canary workflow differs from reviewed bytes" not in str(exc):
-                raise RuntimeError(f"canary {label}: unexpected refusal {exc}") from exc
-            print(f"public fork guard self-test: canary byte change ({label}) refused PASS")
+            if str(exc) != f"{workflow.name}: workflow differs from reviewed bytes":
+                raise RuntimeError(f"{workflow.name} {label}: unexpected refusal {exc}") from exc
+            print(f"public fork guard self-test: {workflow.name} byte change ({label}) refused PASS")
         else:
-            raise RuntimeError(f"canary {label}: accepted changed workflow")
-    # The scheduled workflow may read pull requests only at its pinned path;
-    # a copy is refused by that permission rule.
+            raise RuntimeError(f"{workflow.name} {label}: accepted changed workflow")
+    copied_workflow_self_test(workflow, text, copied_path_diagnostic)
+
+
+def copied_workflow_self_test(workflow, text, diagnostic, *, label="copied path"):
     try:
-        check_workflow("other.yml", text, public=True, path=CANARY_WORKFLOW.with_name("other.yml"))
+        check_workflow("other.yml", text, public=True, path=workflow.with_name("other.yml"))
     except ValueError as exc:
-        if "public permissions must be explicit and read-only" not in str(exc):
-            raise RuntimeError(f"canary copied path: unexpected refusal {exc}") from exc
-        print("public fork guard self-test: canary copied path refused PASS")
+        if diagnostic not in str(exc):
+            raise RuntimeError(f"{workflow.name} {label}: unexpected refusal {exc}") from exc
+        print(f"public fork guard self-test: {workflow.name} {label} refused PASS")
     else:
-        raise RuntimeError("canary copied path accepted")
+        raise RuntimeError(f"{workflow.name} {label} accepted")
 
 
 def witness_self_test():
     import os
     import subprocess
     import textwrap
-    workflow = Path(__file__).resolve().parent.parent / ".github/workflows/public-ci-candidate.yml"
+    workflow = CANDIDATE_PATH
     text = workflow.read_text()
     check_workflow(workflow.name, text, public=True)
     script = textwrap.dedent(text.split("        run: |\n", 1)[1])
@@ -827,6 +1163,8 @@ def check_tree(root, public=False):
     files = sorted([*root.glob("*.yml"), *root.glob("*.yaml")])
     if not files:
         raise ValueError(f"no workflow files under {root}")
+    if public and root / PR_METADATA_WORKFLOW not in files:
+        raise ValueError(f"{PR_METADATA_WORKFLOW} is required under {root}")
     total = own = 0
     for path in files:
         if path.is_symlink() or not path.is_file():
@@ -1063,9 +1401,8 @@ def self_test(public=False):
         return
 
     # The real tree, each guard removed in turn: every one must refuse, naming its job.
-    root = Path(__file__).resolve().parent.parent / ".github" / "workflows"
     removed = 0
-    for path in sorted(root.glob("*.yml")):
+    for path in sorted(WORKFLOWS.glob("*.yml")):
         text = path.read_text()
         for match in re.finditer(r"(?m)^  ([A-Za-z0-9_-]+):[^\n]*\n((?:    #[^\n]*\n)*)" + re.escape(GUARD_LINE), text):
             removed += 1
@@ -1080,7 +1417,7 @@ def self_test(public=False):
     if removed == 0:
         raise RuntimeError("no guard found to remove in the real workflows")
     print(f"fork guard self-test: {removed} real guards each removed and refused PASS")
-    own = check_tree(root)
+    own = check_tree(WORKFLOWS)
     routed = own - removed
     if routed < 1:
         raise RuntimeError("ci-green is not fork-routed")
@@ -1091,13 +1428,14 @@ def self_test(public=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--public", action="store_true", help="require read-only standard hosted workflows")
+    parser.add_argument("--public", action="store_true",
+                        help="check hosted jobs, including byte-pinned permission exceptions")
     args = parser.parse_args()
     try:
         if args.self_test:
             self_test(args.public)
         else:
-            check_tree(Path(__file__).resolve().parent.parent / ".github" / "workflows", args.public)
+            check_tree(WORKFLOWS, args.public)
     except (ValueError, OSError) as exc:
         print(f"fork guard: refused — {exc}", file=sys.stderr)
         return 1

@@ -81,10 +81,31 @@ Use the class that describes the strongest guarantee your change affects.
 End the completed PR description with a blank line and one contiguous block of
 trailers. Put the change class in `Class:`, followed by `Assisted-by:`, any
 applicable `AI-Reviewed-by:` credits, and the applicable human sign-offs. Drafts
-can omit the trailer block while the details are being worked out. The checked
-squash requires the summary, `Class:`, `Assisted-by:`, and the verbatim human
-sign-offs from the contribution commits. The maintainer reviews the class and
-credits before merging.
+can omit the trailer block while the details are being worked out. When the
+PR has a `Class:` trailer, its one `class:` label must match. Only draft PRs
+may carry a class label without the matching `Class:` trailer. Ask a maintainer
+to apply the label if you lack permission. The checked squash requires the
+summary, `Class:`, `Assisted-by:`, and the verbatim human sign-offs from the
+contribution commits. The maintainer reviews the class and credits before
+merging.
+
+The `pr-metadata` workflow runs the checker from the observed PR target
+commit. Seed the `class:` labels and deploy a checker that supports
+`draft --require-class-label-check` to each supported PR target before
+requiring class-label validation. The workflow passes the option when the
+target checker advertises it. With an older checker, it runs the draft message
+checks and warns that class-label validation is unavailable.
+
+For local PR message checks, squash proofs, and landing evidence, install the
+same pinned Markdown parser in a virtual environment. Run the scripts with
+that environment's Python.
+
+```sh
+python3 -I -m venv .venv
+.venv/bin/python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r scripts/ready-pr-metadata-requirements.txt
+.venv/bin/python -I scripts/check-pr-message.py --help
+.venv/bin/python -I scripts/check-landing-evidence.py --help
+```
 
 This sample PR description records how a test for existing behavior was verified.
 
@@ -95,6 +116,17 @@ Class: I
 Assisted-by: none
 Signed-off-by: Jamie Example <jamie@example.com>
 ```
+
+### Rename a repository label
+
+Before renaming a repository label, identify every open PR carrying it and
+pause landing those PRs. The rename can leave their `pr-metadata` checks stale
+because it changes the repository label without a PR label event.
+
+After the rename, edit each affected PR's description to trigger a fresh
+`pr-metadata` run for its current head and target branch. Resolve any label
+and trailer mismatch. Resume landing each PR after its fresh `pr-metadata`
+check passes, and run the live landing preflight as usual.
 
 ## Sign your commits
 

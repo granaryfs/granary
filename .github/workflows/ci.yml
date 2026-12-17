@@ -23,7 +23,9 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
 # Forks and maintainer changes run on disposable standard hosted VMs.
-# The public workflow guard refuses private runner routes and write permissions.
+# The public workflow guard requires read-only jobs with byte-pinned exceptions.
+# The pr-metadata and scheduled metadata canary jobs use pull-requests: read.
+# Main-only label sync uses issues: write.
 jobs:
   changes:
     runs-on: ubuntu-24.04
@@ -529,10 +531,20 @@ jobs:
       # Check protocol constants on every PR, main push and nightly run,
       # including document-only changes.
       - run: python3 -I scripts/check-protocol-constants.py
-      # Require read-only hosted execution, including fork pull requests.
+      # Check hosted runners and permissions, including the byte-pinned
+      # main-only label sync job's issues: write scope.
       # The private guard fixtures remain part of the public self-test.
       - run: python3 -I scripts/check-fork-guard.py --public --self-test
       - run: python3 -I scripts/check-fork-guard.py --public
+      - name: Install pinned Markdown parser
+        run: |
+          set -euo pipefail
+          python3 -I -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else 1)'
+          python3 -I -m venv "$RUNNER_TEMP/pr-metadata-venv"
+          "$RUNNER_TEMP/pr-metadata-venv/bin/python" -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r scripts/ready-pr-metadata-requirements.txt
+      - run: '"$RUNNER_TEMP/pr-metadata-venv/bin/python" -I scripts/test-pr-message.py'
+      - run: '"$RUNNER_TEMP/pr-metadata-venv/bin/python" -I scripts/test-labels.py'
+      - run: '"$RUNNER_TEMP/pr-metadata-venv/bin/python" -I scripts/test-landing-evidence.py'
       # The freshness checker's own controls run on every PR. Its scheduled
       # alarm is advisory and runs hours late.
       - run: python3 -I scripts/check-ci-freshness.py --public --self-test

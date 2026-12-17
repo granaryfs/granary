@@ -3,22 +3,122 @@
 name: pr-metadata
 on:
   pull_request:
-    types: [opened, reopened, synchronize, edited]
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review, converted_to_draft]
 permissions: {}
-concurrency:
-  group: pr-metadata-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 jobs:
+  check-ref:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      group: ${{ steps.ref.outputs.group }}
+    steps:
+      - name: Identify the concurrency group
+        id: ref
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          # Actions compares concurrency groups case-insensitively.
+          base_digest=$(printf '%s' "$BASE_REF" | sha256sum)
+          printf 'group=pr-metadata-%s-%s-%s\n' "$PR_NUMBER" "$HEAD_SHA" "${base_digest%% *}" >> "$GITHUB_OUTPUT"
   pr-metadata:
     name: pr-metadata
+    needs: check-ref
+    # A skipped required check can count as success. Keep the refusal eligible
+    # after a failed prerequisite and allow newer runs to cancel validation.
+    if: always() && (!cancelled() || needs.check-ref.result != 'success')
+    concurrency:
+      group: ${{ needs.check-ref.outputs.group || format('pr-metadata-refusal-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
     steps:
+      - name: Require a successful concurrency group check
+        env:
+          CHECK_REF_RESULT: ${{ needs.check-ref.result }}
+          CHECK_REF_GROUP: ${{ needs.check-ref.outputs.group }}
+        run: |
+          if [ "$CHECK_REF_RESULT" != success ] || [ -z "$CHECK_REF_GROUP" ]; then
+            echo "::error::check-ref must succeed and supply a concurrency group"
+            exit 1
+          fi
+      - name: Read current pull request metadata
+        id: current
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_READ_TOKEN: ${{ github.token }}
+        run: |
+          # Both reads must identify the same PR revision and target as the event.
+          cat > "$RUNNER_TEMP/read-pr-metadata.sh" <<'SH'
+          current_pr="$RUNNER_TEMP/pr-metadata.json"
+          curl --disable --fail --silent --show-error --max-time 15 --max-filesize 4194304 \
+            --retry 2 --retry-max-time 15 --retry-all-errors --output "$current_pr" \
+            --header 'Accept: application/vnd.github+json' --header 'Cache-Control: no-cache' \
+            --header "Authorization: Bearer $PR_READ_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          jq --exit-status --slurp '
+            def identity: [.base.repo.full_name, .number, .head.sha, .base.ref];
+            .[0] as $event | .[1] as $pr |
+            if length != 2 or ($pr | identity) != ($event.pull_request | identity)
+                           or $pr.number != $event.number then
+              error("current pull request identity differs from the event")
+            elif ($pr.draft | type) != "boolean" then
+              error("current pull request draft flag must be a Boolean")
+            elif ($pr.base.sha | if type == "string" then test("\\A[0-9a-f]{40}\\z") else false end | not) then
+              error("current pull request base SHA must be a full commit ID")
+            else
+              $event | .pull_request = $pr
+            end
+          ' "$GITHUB_EVENT_PATH" "$current_pr"
+          SH
+          # The target can advance after the event. Use the observed base's checker.
+          current_event="$RUNNER_TEMP/pr-metadata-event.json"
+          bash -eo pipefail "$RUNNER_TEMP/read-pr-metadata.sh" > "$current_event"
+          base_sha=$(jq --exit-status --raw-output '.pull_request.base.sha' "$current_event")
+          printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ steps.current.outputs.base_sha }}
           persist-credentials: false
-      - name: Check draft squash message
-        run: python3 scripts/check-pr-message.py draft "$GITHUB_EVENT_PATH"
+      - name: Install pinned Markdown parser
+        run: |
+          set -euo pipefail
+          python3 -I -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else 1)'
+          python3 -I -m venv "$RUNNER_TEMP/pr-metadata-venv"
+          # Older targets can still supply a standard-library checker.
+          if [[ -f scripts/ready-pr-metadata-requirements.txt ]]; then
+            "$RUNNER_TEMP/pr-metadata-venv/bin/python" -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r scripts/ready-pr-metadata-requirements.txt
+          fi
+      - name: Check draft squash message and class label
+        run: |
+          venv_python="$RUNNER_TEMP/pr-metadata-venv/bin/python"
+          draft_help=$("$venv_python" -I scripts/check-pr-message.py draft --help)
+          class_label_args=()
+          if [[ $draft_help == *--require-class-label-check* ]]; then
+            class_label_args+=(--require-class-label-check)
+          else
+            echo "::warning::The target checker does not validate class labels"
+          fi
+          "$venv_python" -I scripts/check-pr-message.py draft "${class_label_args[@]}" "$RUNNER_TEMP/pr-metadata-event.json"
+      - name: Verify checked pull request metadata is still current
+        id: verify-current
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_READ_TOKEN: ${{ github.token }}
+        run: |
+          verified_event="$RUNNER_TEMP/pr-metadata-verified.json"
+          bash -eo pipefail "$RUNNER_TEMP/read-pr-metadata.sh" > "$verified_event"
+          # Success applies to the checked title, body, draft state and label
+          # names under the checker from the same base commit.
+          jq --exit-status --slurp '
+            def checked: .pull_request |
+              [.base.sha, .title, .body, .draft,
+               (.labels | if type == "array" then map(.name) | sort else . end)];
+            if length == 2 and (.[0] | checked) == (.[1] | checked) then true
+            else error("current pull request metadata changed during validation") end
+          ' "$RUNNER_TEMP/pr-metadata-event.json" "$verified_event" > /dev/null

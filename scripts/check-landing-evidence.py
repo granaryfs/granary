@@ -11,6 +11,7 @@ point-in-time evidence record.
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -105,7 +106,7 @@ def validate_policy(args):
     return manifest
 
 
-def read_candidate(args, root):
+def read_candidate(args, root, check_pr_message):
     live_pr = github(f"{root}/pulls/{args.pr}")
     expect(live_pr, "live PR is not the pinned open, ready PR with the tested merge",
            number=args.pr, state="open", draft=False, merged=False, merge_commit_sha=args.tested_merge)
@@ -113,6 +114,10 @@ def read_candidate(args, root):
     expect(live_pr["base"]["repo"], "live PR targets the wrong repository",
            id=args.repo_id, full_name=args.repo)
     expect(live_pr["head"], "live PR head differs from the pinned head", sha=args.head)
+    try:
+        check_pr_message(live_pr)
+    except SystemExit as exc:
+        raise ValueError("check-pr-message.py exited during validation") from exc
     head_repo = live_pr["head"]["repo"]["id"]
     head_ref = live_pr["head"]["ref"]
     if not positive(head_repo) or not isinstance(head_ref, str) or not head_ref:
@@ -205,16 +210,25 @@ def verify_registration(args, root):
 
 
 def preflight(args):
+    checker = Path(__file__).resolve().with_name("check-pr-message.py")
+    try:
+        if not checker.is_file():
+            raise ValueError("expected a Python source file")
+        namespace = {"__file__": str(checker), "__name__": checker.stem}
+        exec(compile(checker.read_bytes(), str(checker), "exec"), namespace)
+        check_pr_message = namespace["check_pr_message"]
+    except (Exception, SystemExit) as exc:
+        raise ValueError(f"could not load {checker.name}") from exc
     manifest = validate_policy(args)
     root = f"repos/{args.repo}"
     verify_registration(args, root)
 
-    head_identity = read_candidate(args, root)
+    head_identity = read_candidate(args, root, check_pr_message)
     run_path = f"{root}/actions/runs/{args.run_id}"
     suite, reusable, jobs = read_run_evidence(args, root, run_path, head_identity)
     if read_run_evidence(args, root, run_path, head_identity) != (suite, reusable, jobs):
         raise ValueError("required job or check suite identity changed during preflight")
-    if read_candidate(args, root) != head_identity:
+    if read_candidate(args, root, check_pr_message) != head_identity:
         raise ValueError("live PR head identity changed during preflight")
     verify_registration(args, root)
     if validate_run(github(run_path), args, head_identity) != (suite, reusable):
@@ -239,7 +253,11 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__,
         epilog=(
-            "Run the trusted copy with owner-pinned policy and Git objects. gh supplies GitHub read access.\n"
+            "Keep trusted copies of check-landing-evidence.py and check-pr-message.py\n"
+            "in the same resolved directory. Run the preflight with owner-pinned policy\n"
+            "and Git objects. gh supplies GitHub read access.\n"
+            "Use the Python that installed scripts/ready-pr-metadata-requirements.txt\n"
+            "with pip --require-hashes.\n"
             "A successful result describes the observed state. Refs and attempts can change after it."
         ),
     )

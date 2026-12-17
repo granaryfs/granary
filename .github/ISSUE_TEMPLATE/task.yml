@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Task
 description: Track a specific improvement or follow-up.
+labels: ["status:needs-triage"]
 body:
   - type: textarea
     id: outcome

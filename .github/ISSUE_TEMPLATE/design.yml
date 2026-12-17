@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Design proposal
 description: Discuss a potential change to GranaryFS's behavior or contracts.
+labels: ["status:needs-triage"]
 body:
   - type: textarea
     id: problem

@@ -3,20 +3,47 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the public PR and squash message command from its file inputs."""
 
+from functools import partial
+from hashlib import sha256
 import json
 from pathlib import Path
+import re
+import runpy
 import subprocess
 import sys
 import tempfile
+from textwrap import indent
 import unittest
+from unittest.mock import patch
 
 
 CHECK = Path(__file__).with_name("check-pr-message.py")
+ROOT = CHECK.resolve().parent.parent
+WORKFLOW = ROOT / ".github/workflows/pr-metadata.yml"
+GUARD = runpy.run_path(str(CHECK.with_name("check-fork-guard.py")))
+WORKFLOW_SUPPORT = runpy.run_path(str(CHECK.with_name("workflow-test-support.py")))
+GFM_CONTAINER_SUMMARIES = runpy.run_path(str(CHECK.with_name("message-test-support.py")))["gfm_container_summaries"]
+LITERAL_RUN = WORKFLOW_SUPPORT["literal_run"]
+RUN_CHECK_REF = WORKFLOW_SUPPORT["run_check_ref"]
+workflow_mappings = partial(WORKFLOW_SUPPORT["workflow_mappings"], GUARD, WORKFLOW.name)
+check_reviewed_workflow_fixture = partial(WORKFLOW_SUPPORT["check_reviewed_workflow_fixture"], GUARD, WORKFLOW)
 ALICE = "Signed-off-by: Alice Example <alice@example.invalid>"
 BOB = "Signed-off-by: Bob Example <bob@example.invalid>"
 BODY = "Explain why the runner check needs a timeout."
 METADATA = "Class: I\nAssisted-by: none"
 INVISIBLE_ASSISTANCE = ("\u3164", "&#32;", "&#x3164;")
+PUBLIC_JOB_FIXTURE = """\
+name: fixture
+on: [pull_request]
+permissions: {}
+jobs:
+  copy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: true
+"""
 
 
 class MessageTests(unittest.TestCase):
@@ -36,9 +63,12 @@ class MessageTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         return result
 
-    def draft(self, title, body, expected_error=None):
+    def draft(self, title, body, expected_error=None, *, labels=(), draft=False):
         event = self.directory / "event.json"
-        event.write_text(json.dumps({"pull_request": {"title": title, "body": body}}))
+        event.write_text(json.dumps({"pull_request": {
+            "title": title, "body": body, "draft": draft,
+            "labels": [{"name": label} for label in labels],
+        }}))
         return self.run_check(expected_error, "draft", event)
 
     def squash(self, message, signoffs, expected_error=None):
@@ -53,6 +83,641 @@ class MessageTests(unittest.TestCase):
     def test_metadata_edit_corrects_the_same_pull_request(self):
         self.draft("check runner timeout", "<!-- explain what changed -->", "description is empty")
         self.draft("check runner timeout", BODY)
+
+    def test_workflow_rejects_missing_metadata_triggers(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        GUARD["check_workflow"](WORKFLOW.name, text, public=True, path=WORKFLOW)
+        for action in ("labeled", "unlabeled", "ready_for_review", "converted_to_draft"):
+            with self.subTest(action=action):
+                changed = text.replace(f", {action}", "", 1)
+                self.assertNotEqual(changed, text)
+                with self.assertRaisesRegex(ValueError, "pr-metadata.*pull_request types"):
+                    check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_rejects_metadata_trigger_filters(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for restriction in ("branches: [other]", "paths: ['docs/**']", "paths-ignore: ['**']"):
+            with self.subTest(restriction=restriction), self.assertRaisesRegex(
+                ValueError, "pr-metadata.*pull_request filters",
+            ):
+                changed = text.replace("  pull_request:\n", f"  pull_request:\n    {restriction}\n", 1)
+                check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_rejects_a_renamed_metadata_workflow(self):
+        workflow = self.directory / "renamed.yml"
+        workflow.write_bytes(WORKFLOW.read_bytes())
+        with self.assertRaisesRegex(ValueError, "pr-metadata.yml.*required"):
+            GUARD["check_tree"](self.directory, public=True)
+
+    def test_workflow_rejects_a_duplicate_metadata_check(self):
+        text = PUBLIC_JOB_FIXTURE.replace("  copy:\n", "  copy:\n    name: pr-metadata\n", 1)
+        with self.assertRaisesRegex(ValueError, "pr-metadata.*reserved"):
+            GUARD["check_workflow"]("copy.yml", text, public=True)
+
+    def test_workflow_reserves_metadata_job_id_without_a_display_name(self):
+        text = PUBLIC_JOB_FIXTURE.replace("  copy:\n", "  pr-metadata:\n", 1)
+        with self.assertRaisesRegex(ValueError, "pr-metadata.*reserved"):
+            GUARD["check_workflow"]("copy.yml", text, public=True)
+
+    def test_workflow_rejects_nonliteral_job_display_names(self):
+        for display in (">-\n      pr-metadata", "${{ format('pr-metadata') }}"):
+            changed = PUBLIC_JOB_FIXTURE.replace("  copy:\n", f"  copy:\n    name: {display}\n", 1)
+            with self.subTest(display=display), self.assertRaisesRegex(ValueError, "literal job name"):
+                GUARD["check_workflow"]("copy.yml", changed, public=True)
+
+    def test_workflow_rejects_noncanonical_job_display_name_key(self):
+        changed = PUBLIC_JOB_FIXTURE.replace("  copy:\n", "  copy:\n    Name: pr-metadata\n", 1)
+        with self.assertRaisesRegex(ValueError, "literal job name"):
+            GUARD["check_workflow"]("copy.yml", changed, public=True)
+
+    def test_workflow_concurrency_groups_by_pr_revision(self):
+        output = self.directory / "group"
+        values = {"PR_NUMBER": "42", "HEAD_SHA": "a" * 40, "BASE_REF": "main", "BASE_SHA": "c" * 40}
+        group = self.run_concurrency_group(output, values)
+        self.assertEqual(group, self.run_concurrency_group(output, values | {"BASE_SHA": "d" * 40}))
+        self.assertEqual(group, f"pr-metadata-42-{'a' * 40}-{sha256(b'main').hexdigest()}")
+        for field, value in (("PR_NUMBER", "43"), ("HEAD_SHA", "b" * 40)):
+            with self.subTest(field=field):
+                self.assertNotEqual(group, self.run_concurrency_group(output, values | {field: value}))
+
+    def test_workflow_rejects_metadata_concurrency_after_jobs(self):
+        output = self.directory / "group"
+        values = {"PR_NUMBER": "42", "HEAD_SHA": "a" * 40, "BASE_REF": "main", "BASE_SHA": "c" * 40}
+        text = WORKFLOW.read_text(encoding="utf-8")
+        changed = text + "concurrency:\n  group: all-runs\n  cancel-in-progress: true\n"
+        with self.assertRaisesRegex(AssertionError, "workflow concurrency can cancel check-ref"):
+            self.run_concurrency_group(output, values, text=changed)
+        with self.assertRaisesRegex(ValueError, "workflow concurrency can cancel check-ref"):
+            check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_rejects_check_ref_concurrency(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        values = {"PR_NUMBER": "42", "HEAD_SHA": "a" * 40, "BASE_REF": "main", "BASE_SHA": "c" * 40}
+
+        def replay(changed):
+            return self.run_concurrency_group(self.directory / "group", values, text=changed)
+
+        WORKFLOW_SUPPORT["assert_check_ref_concurrency_refused"](self, check_reviewed_workflow_fixture, replay, text)
+
+    def test_workflow_rejects_shell_overrides_on_refusal_and_recheck_path(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for field, diagnostic in (("id: ref", "check-ref"),
+                                  ("name: Require a successful concurrency group check", "refusal"),
+                                  ("name: Install pinned Markdown parser", "parser install"),
+                                  ("id: verify-current", "recheck")):
+            WORKFLOW_SUPPORT["assert_shell_overrides_refused"](
+                self, check_reviewed_workflow_fixture, text, field, f"{diagnostic} step must use the default shell",
+            )
+
+    def test_workflow_replays_parser_install_only_with_base_requirements(self):
+        _, jobs = workflow_mappings(WORKFLOW.read_text(encoding="utf-8"))
+        install, = (step for step in jobs["pr-metadata"]["steps"]
+                    if step.get("name") == "Install pinned Markdown parser")
+        python = self.directory / "python3"
+        log = self.directory / "python-calls"
+        python.write_text(
+            f"#!{sys.executable} -I\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"with Path({str(log)!r}).open('a') as log:\n"
+            "    print(json.dumps(sys.argv[1:]), file=log)\n"
+            "if sys.argv[1:4] == ['-I', '-m', 'venv']:\n"
+            "    target = Path(sys.argv[4]) / 'bin/python'\n"
+            "    target.parent.mkdir(parents=True)\n"
+            "    target.symlink_to(Path(__file__).resolve())\n",
+            encoding="utf-8",
+        )
+        python.chmod(0o700)
+        requirements = "scripts/ready-pr-metadata-requirements.txt"
+        for present in (False, True):
+            with self.subTest(base_has_requirements=present):
+                log.unlink(missing_ok=True)
+                base = self.directory / str(present)
+                (base / "scripts").mkdir(parents=True)
+                if present:
+                    (base / requirements).touch()
+                runner_temp = base / "runner"
+                result = subprocess.run(
+                    ["/bin/bash", "-eo", "pipefail", "-c", LITERAL_RUN(install)],
+                    cwd=base, env={"PATH": str(self.directory), "RUNNER_TEMP": str(runner_temp)},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = [
+                    ["-I", "-c", "import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else 1)"],
+                    ["-I", "-m", "venv", str(runner_temp / "pr-metadata-venv")],
+                ]
+                if present:
+                    expected.append(["-I", "-m", "pip", "install", "--disable-pip-version-check",
+                                     "--require-hashes", "--only-binary=:all:", "-r", requirements])
+                self.assertEqual([json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()], expected)
+
+    def test_workflow_guard_requires_metadata_job_concurrency(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        start = text.index("    concurrency:\n")
+        end = text.index("    runs-on:", start)
+        block = text[start:end]
+        for changed in ("", block.replace("concurrency:", "Concurrency:"),
+                        block.replace("cancel-in-progress: true", "cancel-in-progress: false"),
+                        block.replace("needs.check-ref.outputs.group", "'other'")):
+            with self.subTest(concurrency=changed), self.assertRaisesRegex(ValueError, "metadata concurrency group"):
+                check_reviewed_workflow_fixture(text[:start] + changed + text[end:])
+
+    def test_workflow_fails_after_unsuccessful_check_ref(self):
+        _, jobs = workflow_mappings(WORKFLOW.read_text(encoding="utf-8"))
+        job = jobs["pr-metadata"]
+        self.assertEqual(job.get("if"), GUARD["PR_METADATA_IF"])
+        self.assertEqual(job["concurrency"]["group"], "${{ needs.check-ref.outputs.group || "
+                         "format('pr-metadata-refusal-{0}-{1}', github.run_id, github.run_attempt) }}")
+        for result, group, expected in (
+            ("failure", "fixture-group", 1), ("cancelled", "fixture-group", 1),
+            ("cancelled", "", 1), ("skipped", "", 1),
+            ("success", "", 1), ("success", "fixture-group", 0),
+        ):
+            with self.subTest(result=result, group=group):
+                refuse = job["steps"][0]
+                self.assertFalse(GUARD["matching_keys"](refuse, "if", "shell"))
+                needs = {"${{ needs.check-ref.result }}": result, "${{ needs.check-ref.outputs.group }}": group}
+                process = subprocess.run(
+                    ["/bin/bash", "-eo", "pipefail", "-c", LITERAL_RUN(refuse)],
+                    env={key: needs[value] for key, value in refuse["env"].items()},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(process.returncode, expected, process.stdout + process.stderr)
+
+    def test_workflow_guard_requires_failure_propagation(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        _, jobs = workflow_mappings(text)
+        condition = jobs["pr-metadata"].get("if", "always()")
+        changed = text.replace(f"    if: {condition}\n", "", 1)
+        with self.assertRaisesRegex(ValueError, "pr-metadata.*always run"):
+            check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_guard_requires_refusal_step(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        job_start, job_end = GUARD["job_span"](text, "pr-metadata")
+        start = text.index("    steps:\n", job_start, job_end) + len("    steps:\n")
+        end = text.index("      - name: Read current pull request metadata", start, job_end)
+        with self.assertRaisesRegex(ValueError, "pr-metadata.*refusal"):
+            check_reviewed_workflow_fixture(text[:start] + text[end:])
+
+    def test_workflow_guard_requires_refusal_bindings(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for binding, literal in (
+            ("CHECK_REF_RESULT: ${{ needs.check-ref.result }}", "CHECK_REF_RESULT: success"),
+            ("CHECK_REF_GROUP: ${{ needs.check-ref.outputs.group }}", "CHECK_REF_GROUP: fixture-group"),
+        ):
+            with self.subTest(binding=binding):
+                changed = text.replace(binding, literal, 1)
+                self.assertNotEqual(changed, text)
+                with self.assertRaisesRegex(ValueError, "expected refusal of an unsuccessful or missing concurrency group"):
+                    check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_guard_reserves_metadata_name_within_the_workflow(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        changed = text.replace("  check-ref:\n", "  check-ref:\n    name: 'PR-Metadata'\n", 1)
+        with self.assertRaisesRegex(ValueError, "pr-metadata.*reserved"):
+            check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_guard_binds_group_output_to_its_step_id(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        changed = text.replace("        id: ref\n", "        id: renamed\n", 1)
+        with self.assertRaisesRegex(ValueError, "pr-metadata.*concurrency group job"):
+            check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_rejects_skipped_metadata_steps(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for step, following_key, condition in (
+            ("Identify the concurrency group", "id: ref", "if"),
+            ("Read current pull request metadata", "id: current", "if"),
+            ("actions/checkout", "with:", "if"),
+            ("Check draft squash message and class label", "run:", "if"),
+            ("Check draft squash message and class label", "run:", "If"),
+            ("Verify checked pull request metadata is still current", "id: verify-current", "if"),
+        ):
+            with self.subTest(step=step, condition=condition), self.assertRaisesRegex(
+                ValueError, "pr-metadata.*steps must run unconditionally",
+            ):
+                start = text.index(f"        {following_key}", text.index(step))
+                changed = text[:start] + f"        {condition}: false\n" + text[start:]
+                self.assertNotEqual(changed, text)
+                check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_rejects_case_variant_metadata_working_directory(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        step = "      - name: Check draft squash message and class label\n"
+        changed = text.replace(step, step + "        Working-Directory: .github\n", 1)
+        self.assertNotEqual(changed, text)
+        with self.assertRaisesRegex(ValueError, "pr-metadata.*validation step must run in the workspace"):
+            check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_rejects_metadata_validation_shell_override(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        WORKFLOW_SUPPORT["assert_shell_overrides_refused"](
+            self, check_reviewed_workflow_fixture, text,
+            "name: Check draft squash message and class label",
+            "pr-metadata.*validation step must use the default shell",
+        )
+
+    def test_workflow_rejects_metadata_job_wiring_that_skips_the_check(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for field in ("needs: missing-job", "strategy:\n      matrix:\n        runner: []"):
+            with self.subTest(field=field), self.assertRaisesRegex(
+                ValueError, "pr-metadata.*depend only on check-ref",
+            ):
+                changed = (text.replace("    needs: check-ref", "    " + field, 1)
+                           if field.startswith("needs:") else
+                           text.replace("  pr-metadata:\n", f"  pr-metadata:\n    {field}\n", 1))
+                check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_rejects_metadata_checkout_from_a_different_base(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for change in ("ref: refs/heads/main", "ref: ${{ steps.current.outputs.base_sha }}\n          path: other"):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "pr-metadata.*observed base"):
+                changed = text.replace("ref: ${{ steps.current.outputs.base_sha }}", change, 1)
+                self.assertNotEqual(changed, text)
+                check_reviewed_workflow_fixture(changed)
+
+    def test_workflow_rejects_a_read_token_outside_the_metadata_fetches(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        binding = "          PR_READ_TOKEN: ${{ github.token }}\n"
+        token_env = "        env:\n" + binding
+        variants = [(None, text, 3, "cannot receive an explicit token")]
+        for fetch in ("Read current pull request metadata", "Verify checked pull request metadata is still current"):
+            start = text.index(binding, text.index(fetch))
+            without_binding = text[:start] + text[start + len(binding):]
+            variants.append((fetch, without_binding, 2, "expected scoped metadata fetch and validation"))
+        for step in ("- name: Check draft squash message and class label", "- uses: actions/checkout"):
+            for fetch, source, count, diagnostic in variants:
+                with self.subTest(step=step, fetch=fetch):
+                    end = source.index("\n", source.index(step)) + 1
+                    changed = source[:end] + token_env + source[end:]
+                    self.assertEqual(changed.count(binding), count)
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        check_reviewed_workflow_fixture(changed)
+
+    def test_ready_and_squash_use_the_same_literal_class_grammar(self):
+        ready = runpy.run_path(str(CHECK.with_name("check-ready-pr-metadata.py")))
+        body = f"{BODY}\n\nClass: Q\nAssisted-by: none"
+        with self.subTest(check="squash", grammar="default"), self.assertRaisesRegex(
+            ValueError, "final trailer block needs one valid Class",
+        ):
+            ready["MESSAGE"].check_squash_message(f"Check timeout\n\n{body}", [])
+        with self.subTest(check="ready source", grammar="default"), self.assertRaisesRegex(
+            ready["Refused"], "terminal block needs one valid Class",
+        ):
+            ready["terminal"](body)
+        with patch.object(ready["MESSAGE"], "CLASS_LINE", re.compile(r"Class: (Q)")):
+            with self.subTest(check="squash"):
+                ready["MESSAGE"].check_squash_message(f"Check timeout\n\n{body}", [])
+            with self.subTest(check="ready source"):
+                ready["terminal"](body)
+
+    def test_draft_parses_class_once_for_layout_and_label(self):
+        ready = runpy.run_path(str(CHECK.with_name("check-ready-pr-metadata.py")))
+        message = ready["MESSAGE"]
+        event = self.directory / "event.json"
+        event.write_text(json.dumps({"pull_request": {
+            "title": "check runner timeout", "body": f"{BODY}\n\n{METADATA}",
+            "draft": False, "labels": [{"name": "class:E"}],
+        }}), encoding="utf-8")
+        with (
+            patch.object(message, "CLASS_LINE", wraps=message.CLASS_LINE) as grammar,
+            self.assertRaisesRegex(ValueError, "Class: I requires label class:I, found 'class:E'"),
+        ):
+            message.check_draft(event)
+        grammar.fullmatch.assert_called_once_with("Class: I")
+
+    def workflow_replay(self, text=None, *, directory=None, event_base_sha="c" * 40,
+                        event_base_ref="main", base_checker=CHECK, require_class_label_check=True):
+        if text is None:
+            text = WORKFLOW.read_text(encoding="utf-8")
+        check_reviewed_workflow_fixture(text)
+        _, jobs = workflow_mappings(text)
+        fetch, checkout, _, validate, recheck = jobs["pr-metadata"]["steps"][1:]
+        self.assertEqual(checkout["with"]["ref"], f"${{{{ steps.{fetch['id']}.outputs.base_sha }}}}")
+        directory = self.directory if directory is None else directory
+        output = directory / "output"
+
+        repo = "fixture/granary"
+        number = 42
+        pr = {
+            "title": "check runner timeout", "body": BODY, "draft": True,
+            "labels": [{"name": "class:E"}], "number": number,
+            "base": {"repo": {"full_name": repo}, "ref": event_base_ref, "sha": event_base_sha},
+            "head": {"sha": "a" * 40},
+        }
+        event = directory / "event.json"
+        payload = {"number": number, "pull_request": pr}
+        event.write_text(json.dumps(payload), encoding="utf-8")
+        response = directory / "response.json"
+        curl_args = directory / "curl-args.json"
+        curl = directory / "curl"
+        curl.write_text(
+            f"#!{sys.executable} -I\n"
+            "import json, sys\nfrom pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            f"if args[-1] != 'https://api.example.invalid/repos/{repo}/pulls/{number}':\n"
+            "    sys.exit('unexpected PR URL')\n"
+            f"with Path({str(curl_args)!r}).open('a') as log:\n"
+            "    print(json.dumps(args), file=log)\n"
+            f"data = Path({str(response)!r}).read_bytes()\n"
+            "if '--output' in args:\n"
+            "    Path(args[args.index('--output') + 1]).write_bytes(data)\n"
+            "else:\n"
+            "    sys.stdout.buffer.write(data)\n",
+            encoding="utf-8",
+        )
+        curl.chmod(0o700)
+        checked = directory / "checked.json"
+        python = directory / "pr-metadata-venv/bin/python"
+        python.parent.mkdir(parents=True, exist_ok=True)
+        flags = ["--require-class-label-check"] if require_class_label_check else []
+        python.write_text(
+            f"#!{sys.executable} -I\n"
+            "import os, sys\nfrom pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if args[:3] != ['-I', 'scripts/check-pr-message.py', 'draft']:\n"
+            "    sys.exit('expected the base checker draft invocation')\n"
+            "if args[3:] != ['--help']:\n"
+            f"    if len(args) != {4 + len(flags)} or args[3:-1] != {flags!r}:\n"
+            f'        sys.exit("expected draft flags {flags} before the event path")\n'
+            f"    Path({str(checked)!r}).write_bytes(Path(args[-1]).read_bytes())\n"
+            f"os.execv(sys.executable, [sys.executable, '-I', {str(base_checker)!r}, *args[2:]])\n",
+            encoding="utf-8",
+        )
+        python.chmod(0o700)
+        child_env = {
+            "PATH": f"{directory}:{Path(sys.executable).parent}:/usr/bin:/bin",
+            "GITHUB_API_URL": "https://api.example.invalid", "GITHUB_REPOSITORY": repo,
+            "GITHUB_EVENT_PATH": str(event), "RUNNER_TEMP": str(directory),
+            "GITHUB_OUTPUT": str(output),
+        }
+        bindings = {
+            "${{ github.event.pull_request.number }}": str(number),
+            "${{ github.token }}": "fixture-read-token",
+        }
+        self.assertEqual(fetch["env"], {
+            "PR_NUMBER": "${{ github.event.pull_request.number }}",
+            "PR_READ_TOKEN": "${{ github.token }}",
+        })
+        self.assertEqual(recheck["env"], fetch["env"])
+
+        def run_step(step, script):
+            return subprocess.run(
+                ["/bin/bash", "-eo", "pipefail", "-c", script], cwd=ROOT,
+                env=child_env | {key: bindings[value] for key, value in step.get("env", {}).items()},
+                capture_output=True, text=True, check=False,
+            )
+
+        fetch_run, validate_run, recheck_run = map(LITERAL_RUN, (fetch, validate, recheck))
+
+        def replay(changes, expected, *, reaches_checker, before_validate=None, live_changes=None,
+                   final_fetch_fails=False):
+            checked.unlink(missing_ok=True)
+            output.unlink(missing_ok=True)
+            curl_args.unlink(missing_ok=True)
+            if changes is None:
+                response.unlink(missing_ok=True)
+            else:
+                response.write_text(json.dumps(pr | changes), encoding="utf-8")
+            result = run_step(fetch, fetch_run)
+            if reaches_checker:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(encoding="utf-8"),
+                                 f"base_sha={(pr | changes)['base']['sha']}\n")
+                if before_validate is not None:
+                    before_validate()
+                if live_changes is not None:
+                    response.write_text(json.dumps(pr | changes | live_changes), encoding="utf-8")
+                result = run_step(validate, validate_run)
+                if not require_class_label_check:
+                    self.assertIn("::warning::The target checker does not validate class labels", result.stdout)
+                if result.returncode == 0:
+                    self.assertIn("draft message checks passed", result.stdout)
+                    if final_fetch_fails:
+                        response.unlink()
+                    result = run_step(recheck, recheck_run)
+            else:
+                self.assertFalse(output.exists())
+            if expected is None:
+                self.assertEqual(result.returncode, 0, result.stderr)
+            else:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(expected, result.stderr)
+            if reaches_checker:
+                self.assertEqual(json.loads(checked.read_bytes()), payload | {"pull_request": pr | changes})
+            else:
+                self.assertFalse(checked.exists())
+            calls = []
+            for line in curl_args.read_text(encoding="utf-8").splitlines():
+                args = json.loads(line)
+                headers = [value for option, value in zip(args, args[1:]) if option in ("--header", "-H")]
+                self.assertIn("Cache-Control: no-cache", headers)
+                calls.append((args, headers))
+            return calls
+
+        return pr, replay
+
+    def test_workflow_replay_rejects_folded_metadata_script(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        start = text.index("      - name: Read current pull request metadata\n")
+        changed = text[:start] + text[start:].replace("run: |\n", "run: >\n", 1)
+        self.assertNotEqual(changed, text)
+        with self.assertRaisesRegex(ValueError, "literal run block"):
+            self.workflow_replay(changed)
+
+    def test_workflow_checks_current_metadata_on_an_older_event(self):
+        _, replay = self.workflow_replay()
+        for changes, expected, reaches_checker in (
+            ({"title": "wrong\nsubject"}, "title must be one line", True),
+            ({"draft": False}, "label class:E requires a Class: E trailer", True),
+            ({"body": f"{BODY}\n\nClass: I"}, "Class: I requires label class:I", True),
+            ({"body": f"{BODY}\n\nClass: I", "labels": []}, "no class label is set", True),
+            ({"body": f"{BODY}\n\nClass: E", "draft": False}, None, True),
+            ({"number": 43}, "current pull request identity differs from the event", False),
+            ({"head": {"sha": "b" * 40}}, "current pull request identity differs from the event", False),
+            ({"draft": None}, "current pull request draft flag must be a Boolean", False),
+            (None, "No such file", False),
+        ):
+            with self.subTest(changes=changes):
+                replay(changes, expected, reaches_checker=reaches_checker)
+
+    def test_workflow_refuses_same_head_metadata_from_a_different_base(self):
+        pr, replay = self.workflow_replay()
+        for change in ({"ref": "release"}, {"ref": "Main"}, {"repo": {"full_name": "fixture/other"}}):
+            with self.subTest(change=change):
+                replay({"base": pr["base"] | change},
+                       "current pull request identity differs from the event", reaches_checker=False)
+
+    def test_workflow_checks_draft_metadata_with_a_legacy_base_checker(self):
+        legacy = self.directory / CHECK.name
+        legacy.write_text(
+            "import argparse, json, sys\n"
+            "from pathlib import Path\n"
+            "parser = argparse.ArgumentParser()\n"
+            "draft = parser.add_subparsers(required=True).add_parser('draft')\n"
+            "draft.add_argument('event')\n"
+            "args = parser.parse_args()\n"
+            "pr = json.loads(Path(args.event).read_text(encoding='utf-8'))['pull_request']\n"
+            "if not pr['body'].strip():\n"
+            "    sys.exit('description is empty')\n"
+            "print('draft message checks passed')\n",
+            encoding="utf-8",
+        )
+        _, replay = self.workflow_replay(
+            event_base_ref="release", base_checker=legacy, require_class_label_check=False,
+        )
+        calls = replay({"body": f"{BODY}\n\n{METADATA}", "draft": False},
+                       None, reaches_checker=True)
+        self.assertEqual(len(calls), 2)
+        calls = replay({"body": "", "draft": False}, "description is empty", reaches_checker=True)
+        self.assertEqual(len(calls), 1)
+
+    def test_workflow_accepts_same_target_after_base_sha_advances(self):
+        pr, replay = self.workflow_replay()
+        replay({"base": pr["base"] | {"sha": "d" * 40}}, None, reaches_checker=True)
+        for bad in (None, "main", "d" * 40 + "\n"):
+            with self.subTest(sha=bad):
+                replay({"base": pr["base"] | {"sha": bad}},
+                       "current pull request base SHA must be a full commit ID", reaches_checker=False)
+
+    def test_overlapping_stale_and_current_metadata_share_a_concurrency_group(self):
+        stale_pr, replay_stale = self.workflow_replay()
+        current_dir = self.directory / "current"
+        current_dir.mkdir()
+        current_pr, replay_current = self.workflow_replay(directory=current_dir, event_base_sha="d" * 40)
+        groups = []
+
+        def check_current():
+            groups.append(self.concurrency_group_for(current_pr))
+            replay_current({"draft": False}, "label class:E requires a Class: E trailer",
+                           reaches_checker=True)
+
+        groups.append(self.concurrency_group_for(stale_pr))
+        replay_stale({}, None, reaches_checker=True, before_validate=check_current)
+        stale, current = groups
+        self.assertEqual(stale.casefold(), current.casefold())
+
+    def test_workflow_rechecks_an_overlapping_same_head_retarget(self):
+        stale_pr, replay_stale = self.workflow_replay()
+        current_dir = self.directory / "current"
+        current_dir.mkdir()
+        current_pr, replay_current = self.workflow_replay(
+            directory=current_dir, event_base_sha="d" * 40, event_base_ref="release",
+        )
+        self.assertEqual(stale_pr["head"], current_pr["head"])
+        self.assertNotEqual(self.concurrency_group_for(stale_pr).casefold(),
+                            self.concurrency_group_for(current_pr).casefold())
+
+        def check_current():
+            replay_current({"draft": False}, "label class:E requires a Class: E trailer",
+                           reaches_checker=True)
+
+        replay_stale({}, "current pull request identity differs from the event", reaches_checker=True,
+                     before_validate=check_current, live_changes=current_pr | {"draft": False})
+
+    def test_workflow_rechecks_same_target_metadata_before_success(self):
+        pr, replay = self.workflow_replay()
+        for changes in ({"draft": False}, {"title": "a new title"}, {"body": "a new description"},
+                        {"labels": [{"name": "class:I"}]}, {"base": pr["base"] | {"sha": "d" * 40}}):
+            with self.subTest(changes=changes):
+                replay({}, "current pull request metadata changed during validation",
+                       reaches_checker=True, live_changes=changes)
+
+    def test_workflow_refuses_a_failed_final_metadata_fetch(self):
+        _, replay = self.workflow_replay()
+        calls = replay({}, "No such file", reaches_checker=True, final_fetch_fails=True)
+        self.assertEqual(len(calls), 2)
+
+    def test_workflow_recheck_ignores_unchecked_fields_and_label_order(self):
+        _, replay = self.workflow_replay()
+        labels = [{"name": "class:E", "color": "000000"}, {"name": "help wanted"}]
+        calls = replay({"labels": labels}, None, reaches_checker=True, live_changes={
+            "labels": [labels[1], labels[0] | {"color": "ffffff"}], "comments": 1,
+        })
+        self.assertEqual(len(calls), 2)
+
+    def test_workflow_allows_cancellation_after_successful_check_ref(self):
+        _, jobs = workflow_mappings(WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(jobs["pr-metadata"].get("if"),
+                         "always() && (!cancelled() || needs.check-ref.result != 'success')")
+
+    def test_workflow_authenticates_the_scoped_pr_read(self):
+        _, replay = self.workflow_replay()
+        for _, headers in replay({}, None, reaches_checker=True):
+            self.assertIn("Authorization: Bearer fixture-read-token", headers)
+
+    def test_workflow_replay_preserves_blank_and_comment_lines(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        continuation = next(line for line in text.splitlines() if "--retry 2" in line)
+        for insert in ("\n", "            # interrupt the curl continuation\n"):
+            with self.subTest(insert=insert):
+                changed = text.replace(continuation, insert + continuation, 1)
+                _, jobs = workflow_mappings(changed)
+                fetch = jobs["pr-metadata"]["steps"][1]
+                script = LITERAL_RUN(fetch)
+                inserted = "\n" if insert == "\n" else insert[10:]
+                self.assertIn("\\\n" + inserted + continuation[10:], script)
+                result = subprocess.run(
+                    ["/bin/bash", "-eo", "pipefail", "-c", "curl() { return 0; }\nexport -f curl\n" + script],
+                    env={"RUNNER_TEMP": str(self.directory)}, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 127, result.stderr)
+                self.assertIn("--retry: command not found", result.stderr)
+
+    def test_workflow_concurrency_distinguishes_case_only_retargets(self):
+        output = self.directory / "group"
+        values = {"PR_NUMBER": "42", "HEAD_SHA": "a" * 40, "BASE_SHA": "c" * 40}
+        main = self.run_concurrency_group(output, values | {"BASE_REF": "main"})
+        retarget = self.run_concurrency_group(output, values | {"BASE_REF": "Main"})
+        self.assertNotEqual(main.casefold(), retarget.casefold())
+
+    def concurrency_group_for(self, pr):
+        return self.run_concurrency_group(self.directory / "group", {
+            "PR_NUMBER": str(pr["number"]), "HEAD_SHA": pr["head"]["sha"],
+            "BASE_REF": pr["base"]["ref"], "BASE_SHA": pr["base"]["sha"],
+        })
+
+    def run_concurrency_group(self, output, values, *, text=None):
+        if text is None:
+            text = WORKFLOW.read_text(encoding="utf-8")
+        header, jobs = workflow_mappings(text)
+        step = WORKFLOW_SUPPORT["check_ref_step"](
+            self, GUARD, header, jobs["check-ref"], "workflow concurrency can cancel check-ref",
+        )
+        job = jobs["pr-metadata"]
+        self.assertEqual(job["needs"], "check-ref")
+        concurrency = job["concurrency"]
+        group_expression = concurrency["group"].removeprefix("${{ ").removesuffix(" }}")
+        self.assertEqual(group_expression.partition(" || ")[0], "needs.check-ref.outputs.group")
+        self.assertEqual(concurrency["cancel-in-progress"], "true")
+        event_values = {
+            "${{ github.event.pull_request.number }}": values["PR_NUMBER"],
+            "${{ github.event.pull_request.head.sha }}": values["HEAD_SHA"],
+            "${{ github.event.pull_request.base.ref }}": values["BASE_REF"],
+            "${{ github.event.pull_request.base.sha }}": values["BASE_SHA"],
+        }
+        env = {key: event_values[expression] for key, expression in step["env"].items()}
+        return RUN_CHECK_REF(self, LITERAL_RUN(step), output, env | {"PATH": "/sbin:/usr/bin:/bin"})
+
+    def test_workflow_configures_bounded_retries_for_pr_fetch(self):
+        _, replay = self.workflow_replay()
+        for args, _ in replay({}, None, reaches_checker=True):
+            self.assertIn("--retry-all-errors", args)
+            for option, argument in (("--retry", "2"), ("--retry-max-time", "15"), ("--max-time", "15")):
+                self.assertIn(option, args)
+                self.assertEqual(args[args.index(option) + 1], argument)
+            self.assertIn("--output", args)
+
+    def test_workflow_replay_requires_cache_revalidation(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for header in ("", "--header 'Cache-Control: max-age=0' "):
+            changed = text.replace("--header 'Cache-Control: no-cache' ", header, 1)
+            self.assertNotEqual(changed, text)
+            _, replay = self.workflow_replay(changed)
+            with self.subTest(header=header), self.assertRaisesRegex(AssertionError, "Cache-Control: no-cache"):
+                replay({}, None, reaches_checker=True)
 
     def test_event_requires_a_pull_request_object(self):
         event = self.directory / "event.json"
@@ -85,6 +750,70 @@ class MessageTests(unittest.TestCase):
     def test_draft_code_sample_is_not_a_trailer(self):
         self.draft("explain sign-offs", "Show the syntax.\n\n```text\nSigned-off-by: Alice\n```")
 
+    def assert_visible_class_trailer(self, title, body):
+        with self.subTest(check="matching label"):
+            self.draft(title, body, labels=("class:S",))
+        with self.subTest(check="missing label"):
+            self.draft(title, body, "Class: S requires label class:S, but no class label is set")
+        with self.subTest(check="mismatched draft label"):
+            self.draft(title, body, "Class: S requires label class:S", labels=("class:I",), draft=True)
+
+    def test_list_code_sample_does_not_hide_the_class_trailer(self):
+        examples = (
+            "- ~~~sh\n  echo example\n  ~~~",
+            "10. Example\n\n    ```sh\n    echo example\n    ````",
+            "- ~~~sh\n  echo example",
+        )
+        title = "Check runner timeout"
+        for example in examples:
+            body = f"{BODY}\n\n{example}\n\nClass: S\nAssisted-by: none"
+            with self.subTest(example=example):
+                self.assert_visible_class_trailer(title, body)
+
+    def test_thematic_break_does_not_hide_trailers_after_fence(self):
+        title = "Check runner timeout"
+        for marker in ("- - -", "* * *", "___", "  _\t_ _  ", "   ----", "***"):
+            body = f"{BODY}\n\n{marker}\n\n  ~~~sh\necho example\n~~~\n\nClass: S\nAssisted-by: none"
+            with self.subTest(marker=marker):
+                self.squash(f"{title}\n\n{body}\n", "")
+                self.assert_visible_class_trailer(title, body)
+
+    def test_gfm_container_boundaries_leave_terminal_trailers_visible(self):
+        title = "Check runner timeout"
+        for summary in GFM_CONTAINER_SUMMARIES(BODY):
+            body = f"{summary}\n\nClass: S\nAssisted-by: none"
+            with self.subTest(summary=summary):
+                self.squash(f"{title}\n\n{body}\n", "")
+                self.assert_visible_class_trailer(title, body)
+
+    def test_list_fence_hides_trailer_shaped_content(self):
+        body = f"{BODY}\n\n- ~~~text\n  Class: S\n  ~~~\n\n{METADATA}"
+        checker = runpy.run_path(str(CHECK))
+        roots = checker["gfm_blocks"](checker["render_gfm"](body))
+        self.assertNotIn("Class: S", "".join(text for block in roots.blocks for text in block.text))
+        self.draft("check runner timeout", body, labels=("class:I",))
+
+    def test_gfm_examples_cannot_supply_terminal_trailers(self):
+        title = "Check runner timeout"
+        for example in (indent(METADATA, "    "), indent(METADATA, "> "),
+                        f"<pre>\n\n{METADATA}\n</pre>",
+                        f"<!--\n{METADATA}\n-->", f"~~~\n{METADATA}"):
+            with self.subTest(example=example):
+                body = f"{BODY}\n\n{example}"
+                self.draft(title, body)
+                self.draft(title, body, "label class:I requires a Class: I trailer", labels=("class:I",))
+                self.squash(f"{title}\n\n{body}\n", "", "final trailer block needs one valid Class")
+
+    def test_missing_markdown_parser_refuses_validation(self):
+        event = self.directory / "event.json"
+        event.write_text(json.dumps({"pull_request": {"title": "check runner timeout", "body": BODY,
+                                                      "labels": []}}), encoding="utf-8")
+        result = subprocess.run([sys.executable, "-I", "-S", str(CHECK), "draft", str(event)],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("required cmarkgfm dependency is unavailable", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_draft_requires_a_summary_before_trailers(self):
         self.draft("check runner timeout", f"<!-- Explain the change. -->\n\n{METADATA}",
                    "explain what changed before the trailer block")
@@ -111,14 +840,74 @@ class MessageTests(unittest.TestCase):
                            "trailer block")
 
     def test_draft_accepts_a_complete_trailer_block(self):
-        self.draft("check runner timeout", f"{BODY}\n\nTask: #28\n{METADATA}\n{ALICE}")
+        self.draft("check runner timeout", f"{BODY}\n\nTask: #28\n{METADATA}\n{ALICE}",
+                   labels=("class:I",))
+
+    def test_class_label_must_match_the_trailer(self):
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                self.draft("check runner timeout", f"{BODY}\n\n{METADATA}",
+                           "Class: I requires label class:I, found 'class:P'",
+                           labels=("class:P",), draft=draft)
+                self.draft("check runner timeout", f"{BODY}\n\n{METADATA}",
+                           labels=("area:ci-tooling", "class:I"), draft=draft)
+
+    def test_class_trailer_requires_the_class_label(self):
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                self.draft("check runner timeout", f"{BODY}\n\nClass: S",
+                           "Class: S requires label class:S, but no class label is set",
+                           labels=("area:ci-tooling",), draft=draft)
+                self.draft("check runner timeout", f"{BODY}\n\nClass: S",
+                           labels=("class:S",), draft=draft)
+
+    def test_draft_check_refuses_lone_carriage_returns(self):
+        self.draft("check runner timeout", f"{BODY}\r\rClass: I\rAssisted-by: none",
+                   "body contains a lone carriage return")
+
+    def test_draft_check_accepts_crlf_line_endings(self):
+        self.draft("check runner timeout", f"{BODY}\n\n{METADATA}".replace("\n", "\r\n"),
+                   labels=("class:I",))
+
+    def test_multiple_class_labels_are_refused(self):
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                self.draft("check runner timeout", BODY, "use at most one class label",
+                           labels=("class:I", "class:R"), draft=draft)
+                self.draft("check runner timeout", BODY, labels=("area:ci-tooling",), draft=draft)
+
+    def test_single_class_label_needs_a_trailer_when_ready(self):
+        body = f"{BODY}\n\n```text\nClass: E\n```"
+        self.draft("check runner timeout", body, "label class:E requires a Class: E trailer",
+                   labels=("class:E",))
+        self.draft("check runner timeout", body, labels=("class:E",), draft=True)
+
+    def test_unknown_class_label_is_refused_even_on_a_draft(self):
+        self.draft("check runner timeout", BODY, "use one of class:S, class:P, class:I, class:E, class:R",
+                   labels=("class:i",), draft=True)
+
+    def test_partial_class_trailer_has_one_valid_literal_value(self):
+        for trailer in ("Class: X", "class: P", "Class: P\nClass: P"):
+            with self.subTest(trailer=trailer):
+                self.draft("check runner timeout", f"{BODY}\n\n{trailer}",
+                           "use one Class: trailer in literal format", labels=("class:P",), draft=True)
+        self.draft("check runner timeout", f"{BODY}\n\nClass: P", labels=("class:P",), draft=True)
+
+    def test_incomplete_label_payload_is_refused(self):
+        event = self.directory / "event.json"
+        for fields in ({}, {"labels": [{"color": "000000"}]}):
+            with self.subTest(fields=fields):
+                event.write_text(json.dumps({"pull_request": {"title": "check runner timeout",
+                                                             "body": BODY, "draft": False, **fields}}))
+                self.run_check("event has no valid pull request labels", "draft", event)
 
     def test_draft_accepts_assistance_source_spellings(self):
         for value in ("&#x6e;one", "Codex & ChatGPT", "<editor@example.invalid>",
                       "<https://example.invalid>", "[Codex](x)", "<span>Codex</span>",
                       r"[](Codex\)", "[](x)", "<span></span>"):
             with self.subTest(value=value):
-                self.draft("check runner timeout", f"{BODY}\n\nClass: I\nAssisted-by: {value}")
+                self.draft("check runner timeout", f"{BODY}\n\nClass: I\nAssisted-by: {value}",
+                           labels=("class:I",))
 
     def test_draft_refuses_invisible_assistance(self):
         for value in INVISIBLE_ASSISTANCE:
@@ -135,7 +924,8 @@ class MessageTests(unittest.TestCase):
                    "AI-Reviewed-by must precede human sign-offs")
 
     def test_draft_accepts_ai_credit_before_signoff(self):
-        self.draft("check runner timeout", f"{BODY}\n\n{METADATA}\nAI-Reviewed-by: Model\n{ALICE}")
+        self.draft("check runner timeout", f"{BODY}\n\n{METADATA}\nAI-Reviewed-by: Model\n{ALICE}",
+                   labels=("class:I",))
 
     def test_long_single_line_subject_warns_without_refusing_a_draft(self):
         result = self.draft("a" * 73, BODY)
