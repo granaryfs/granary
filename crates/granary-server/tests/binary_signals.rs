@@ -29,8 +29,10 @@
 
 #![cfg(unix)]
 
-#[path = "support/memory_server.rs"]
-mod memory_server;
+#[path = "process/exit.rs"]
+mod exit;
+#[path = "support/http_request.rs"]
+mod http_request;
 mod mounted;
 #[path = "process/output.rs"]
 mod output;
@@ -39,8 +41,12 @@ mod pipe;
 mod process;
 #[path = "process/readiness_event.rs"]
 mod readiness_event;
+#[path = "support/rust_log.rs"]
+mod rust_log;
 #[path = "support/scratch.rs"]
 mod scratch;
+#[path = "fixtures/server_command.rs"]
+mod server_command;
 #[path = "process/shipped_readiness.rs"]
 mod shipped_readiness;
 #[path = "process/child_signal.rs"]
@@ -62,20 +68,21 @@ use std::future::Future;
 use std::io::{self, Read as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-use granary_server::{EXIT_DRAINED, EXIT_STARTUP_FAILED};
+use granary_server::EXIT_DRAINED;
 use output::CommandExt as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use memory_server::memory_server_command;
+use http_request::max_seq_request;
 use process::ChildGuard;
-use readiness_event::READY_KEY;
+use rust_log::{MALFORMED_RUST_LOG, assert_malformed_rust_log_refused};
 use scratch::scratch;
+use server_command::memory_server_command;
 use stderr::{StderrDrain, captured};
 use tls::{HOST, connect as tls_connect, connector as tls_connector, mint_into};
 use wire_snapshot::request_server_snapshot;
@@ -105,12 +112,9 @@ fn memory_fixture_reaches_log_validation() -> io::Result<()> {
     let dir = scratch("binary-memory-log-validation");
     let (chain, key) = mint_into(dir.path());
     let output = memory_server_command(&chain, &key)
-        .env("RUST_LOG", "probe=debug,other=notalevel")
+        .env("RUST_LOG", MALFORMED_RUST_LOG)
         .guarded_output()?;
-    let log = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(EXIT_STARTUP_FAILED), "{log}");
-    assert!(log.contains("malformed RUST_LOG"), "{log}");
-    assert!(!log.contains(READY_KEY), "{log}");
+    assert_malformed_rust_log_refused(output.status, &String::from_utf8_lossy(&output.stderr));
     Ok(())
 }
 
@@ -259,7 +263,7 @@ fn drain_on_sigterm(
     if tls_attempts != 0 && !backpressured {
         runtime.block_on(wait_for_tls_warnings(&log, stderr_mode));
     }
-    wait_until_parked(&mut child.0, &log);
+    wait_until_parked(&mut child, &log);
     if let Some(writer) = &mut writer {
         stderr_pipe::assert_full(writer);
     }
@@ -324,11 +328,7 @@ async fn probe_with_full_stderr(
 ) -> io::Result<[u8; NOT_FOUND_STATUS.len()]> {
     let mut stream = tls_connect(addr, &tls_connector(trust)).await?;
     // The handler emits its served event before writing the response.
-    stream
-        .write_all(
-            b"GET /volume/v1/max-seq HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
+    stream.write_all(&max_seq_request()).await?;
     let mut status = [0; NOT_FOUND_STATUS.len()];
     stream.read_exact(&mut status).await?;
     Ok(status)
@@ -602,7 +602,7 @@ fn drains_on(signal: &str) {
     let log = Arc::new(Mutex::new(String::new()));
     let (_, finished) = read_readiness(&mut child, &log);
 
-    wait_until_parked(&mut child.0, &log);
+    wait_until_parked(&mut child, &log);
 
     signal::require_delivery(&child.0, signal);
 
@@ -617,20 +617,20 @@ fn drains_on(signal: &str) {
     finished.require_eof(WALL_BOUND, &log, "");
 }
 
-fn wait_until_parked(child: &mut Child, log: &Arc<Mutex<String>>) {
+#[track_caller]
+fn wait_until_parked(child: &mut ChildGuard, log: &Arc<Mutex<String>>) {
     // A spurious startup shutdown can leave a zombie with a clean exit code
     // that still accepts kill(1). Allow time for that early exit to surface.
-    let (_hold, settle) = mpsc::channel::<()>();
-    let _elapsed = settle.recv_timeout(SETTLE);
-    let early = child
-        .try_wait()
-        .unwrap_or_else(|error| panic!("try_wait: {error}"));
-    assert!(
-        early.is_none(),
-        "the binary exited {early:?} before it received any signal\n\
-         --- binary stderr ---\n{}",
-        captured(log)
-    );
+    let parked = signal::require_running(child, SETTLE, |status| {
+        format!(
+            "the binary exited {status:?} before it received any signal\n\
+             --- binary stderr ---\n{}",
+            captured(log)
+        )
+    });
+    if let Err(error) = parked {
+        panic!("{error}");
+    }
 }
 
 fn spawn_with_stderr(command: &mut Command, stderr: Stdio) -> ChildGuard {

@@ -41,7 +41,8 @@ use shield_config::{REQUIRED_SHIELD_PARAMETERS, shield_env};
 
 #[test]
 fn shipped_shield_refuses_invalid_mode_before_binding() -> std::io::Result<()> {
-    let (chain, key) = mint_into(&scratch("shipped-store-config-shield-refusal"));
+    let dir = scratch_dir("shipped-store-config-shield-refusal");
+    let (chain, key) = mint_into(dir.path());
     for mode in ["length-only", ""] {
         assert_startup_refusal(
             memory_server_command(&chain, &key)
@@ -258,7 +259,8 @@ fn shield_refusal_command() -> Command {
 
 #[test]
 fn shipped_shield_refuses_invalid_wire_snapshot_before_origin_setup() -> std::io::Result<()> {
-    let (chain, key) = mint_into(&scratch("shipped-store-config-shield-wire"));
+    let dir = scratch_dir("shipped-store-config-shield-wire");
+    let (chain, key) = mint_into(dir.path());
     assert_startup_refusal(
         shield_server_command(
             &chain,
@@ -277,7 +279,8 @@ fn shipped_shield_refuses_invalid_wire_snapshot_before_origin_setup() -> std::io
 #[test]
 fn shipped_read_only_s3_reaches_readiness_without_probing_the_origin()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (chain, key) = mint_into(&scratch("shipped-store-config-shield-default"));
+    let dir = scratch_dir("shipped-store-config-shield-default");
+    let (chain, key) = mint_into(dir.path());
     let origin = TcpListener::bind("127.0.0.1:0")?;
     origin.set_nonblocking(true)?;
     let ReadyServer { child, log, .. } = spawn_ready_server(
@@ -297,9 +300,9 @@ fn shipped_read_only_s3_reaches_readiness_without_probing_the_origin()
 
 #[test]
 fn shipped_shield_exits_on_sigterm_during_verification() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = scratch("shipped-store-config-shield-shutdown");
-    let (chain, key) = mint_into(&dir);
-    let snapshot = dir.join("wire-snapshot.json");
+    let dir = scratch_dir("shipped-store-config-shield-shutdown");
+    let (chain, key) = mint_into(dir.path());
+    let snapshot = dir.path().join("wire-snapshot.json");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -501,7 +504,9 @@ fn shipped_shield_retains_an_exact_frame_after_one_origin_read()
 -> Result<(), Box<dyn std::error::Error>> {
     const RETAIN_BYTES: u64 = 524_288;
     let fixture = ShippedShield::new("shipped-shield-retain", None)?;
-    let ReadyServer { child, addr, log } = spawn_ready_server(
+    let ReadyServer {
+        child, addr, log, ..
+    } = spawn_ready_server(
         fixture
             .command()
             .env(ENV_SHIELD, "retain")
@@ -595,7 +600,9 @@ fn shipped_shield_collapses_overlapping_exact_frames_without_retaining_them()
         "shipped-shield-collapse",
         Some(OriginFault::HoldFirstExactRead(hold)),
     )?;
-    let ReadyServer { child, addr, log } = spawn_ready_server(&mut fixture.command(), READY_BOUND)?;
+    let ReadyServer {
+        child, addr, log, ..
+    } = spawn_ready_server(&mut fixture.command(), READY_BOUND)?;
     let frame = &fixture.frame;
     let (path, range) = fixture.frame_target();
     let overlap = [fixture.manifest_range.as_str(), range.as_str()];
@@ -657,7 +664,9 @@ fn shipped_shield_answers_503_at_dispatch_deadline_on_a_stalled_frame()
         "shipped-shield-dispatch-deadline",
         Some(OriginFault::HoldFirstExactRead(hold)),
     )?;
-    let ReadyServer { child, addr, log } = spawn_ready_server(&mut fixture.command(), READY_BOUND)?;
+    let ReadyServer {
+        child, addr, log, ..
+    } = spawn_ready_server(&mut fixture.command(), READY_BOUND)?;
     fixture.assert_verified_manifest_read(&log);
     let (path, range) = fixture.frame_target();
     // Allow for TLS setup and scheduling while staying below the origin client's timeout.
@@ -714,7 +723,9 @@ fn shipped_shield_answers_503_at_dispatch_deadline_on_a_stalled_frame()
 fn shipped_shield_refuses_put_without_writing_to_origin() -> Result<(), Box<dyn std::error::Error>>
 {
     let fixture = ShippedShield::new("shipped-shield-read-only", None)?;
-    let ReadyServer { child, addr, log } = spawn_ready_server(
+    let ReadyServer {
+        child, addr, log, ..
+    } = spawn_ready_server(
         fixture
             .command()
             .env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", "false"),
@@ -754,12 +765,17 @@ struct ShippedShield {
     manifest_range: String,
     reads: Arc<Mutex<Vec<String>>>,
     writes: Arc<AtomicUsize>,
+    /// Holds the certificate files, the seeded release and any wire
+    /// snapshot. Declared last so the other fields drop first; each test
+    /// binds its server after the fixture, so the child exits before the
+    /// directory is removed.
+    _dir: scratch::ScratchDir,
 }
 
 impl ShippedShield {
     fn new(name: &str, fault: Option<OriginFault>) -> Result<Self, Box<dyn std::error::Error>> {
-        let dir = scratch(name);
-        let (chain, key) = mint_into(&dir);
+        let dir = scratch_dir(name);
+        let (chain, key) = mint_into(dir.path());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -768,7 +784,7 @@ impl ShippedShield {
         let reads = Arc::new(Mutex::new(Vec::new()));
         let writes = Arc::new(AtomicUsize::new(0));
         let (endpoint, root, frame, manifest_range) = runtime.block_on(async {
-            let (root, manifest) = release::seed(origin.clone(), &dir).await?;
+            let (root, manifest) = release::seed(origin.clone(), dir.path()).await?;
             let frame = release::frame(&origin, GrainId::of(release::CONTENT)).await?;
             let manifest = release::frame(&origin, manifest).await?;
             assert_eq!(manifest.location, frame.location);
@@ -838,6 +854,7 @@ impl ShippedShield {
             manifest_range,
             reads,
             writes,
+            _dir: dir,
         })
     }
 

@@ -132,7 +132,7 @@ pub(crate) use control::SupportRequestFailure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::MountScratchDir;
+pub(crate) use tests::{MountScratchDir, mount_argv};
 
 /// Mount admission, operator controls, and exit codes.
 pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint <url> --pin \
@@ -461,7 +461,7 @@ pub(crate) const MOUNT_ATTACHED_VALUE_REFUSED: &str = "mount flags do not accept
     clippy::too_many_lines,
     reason = "one flag-by-flag parse table (endpoint, pin, three trust-mode flags, cache-dir, \
               seq, uid, gid, other valueless flags, positionals) plus its cross-flag \
-              refusals is one linear surface, on `crate::parse_publish`'s own \
+              refusals is one linear surface, on `crate::parse_publish_checked`'s own \
               too_many_lines precedent — splitting the table across helpers hides which \
               flags are mutually exclusive, the property the refusals check"
 )]
