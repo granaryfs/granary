@@ -160,8 +160,12 @@ fn finish_nix_copy_by_name(release: &Path, plan: &ClosurePlan) -> Result<(), Str
 }
 
 /// Refuse a release root that [`check_release`] would refuse: anything but
-/// a directory, a symlink to one included however the path is spelled, with
-/// the same diagnostic.
+/// a directory, with the same diagnostic. A symlink to a directory is
+/// refused whether the path ends in the root's name, `/` or `/.`, except
+/// for a path with a `..` component: `root_path` keeps that path as
+/// given, so a `..` path ending in `/` or `/.` follows a final symlink, as
+/// main did. The checker refuses `--cache` with a `..` component before it
+/// calls this.
 ///
 /// # Errors
 /// The release root is not a directory or cannot be inspected.

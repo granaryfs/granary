@@ -5,7 +5,6 @@
 //! root references a dependency, and both narinfos are signed with the test
 //! key.
 
-#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -555,6 +554,104 @@ fn a_cache_path_through_a_parent_component_is_refused_before_anything_is_written
         PARENT_COMPONENT,
         "a complete cache reached through .."
     );
+}
+
+/// Run the checker with `stage_dir` as `--stage-dir` and return its
+/// refusal, which must come before the publisher's host is started.
+fn refused_stage_dir(fixture: &Fixture, stage_dir: PathBuf) -> Failure {
+    let roots_dir = fixture.dir.0.join("roots");
+    fs::create_dir_all(&roots_dir).unwrap();
+    let mut args = Args {
+        cache: fixture.args.cache.clone(),
+        path_info: fixture.args.path_info.clone(),
+        roots: fixture.args.roots.clone(),
+        trusted_public_keys: fixture.args.trusted_public_keys.clone(),
+        preflight: None,
+        write_descriptor: true,
+    };
+    args.preflight = Some(Preflight {
+        nix_bin: PathBuf::from("/nix/store/qualified-nix/bin"),
+        roots_dir,
+        stage_dir,
+    });
+    check(&args, |_| -> Result<ScriptedNix, String> {
+        panic!("the publisher's host was started")
+    })
+    .expect_err("the checker accepted a nested stage directory")
+}
+
+/// Check that `stage_dir` is refused for `reason` and nothing is written
+/// into the cache or created at `stage_dir`.
+fn assert_stage_dir_refused(fixture: &Fixture, stage_dir: &Path, reason: &str) {
+    let before = cache_entries(&fixture.args.cache);
+    let existed = stage_dir.exists();
+    assert_eq!(
+        refused_stage_dir(fixture, stage_dir.to_path_buf()),
+        Failure {
+            reason: reason.to_owned(),
+            stop: None,
+        },
+        "{}",
+        stage_dir.display()
+    );
+    assert_eq!(cache_entries(&fixture.args.cache), before);
+    assert_eq!(stage_dir.exists(), existed, "{}", stage_dir.display());
+}
+
+#[test]
+fn a_stage_dir_equal_to_the_cache_is_refused_before_anything_is_written() {
+    let fixture = Fixture::new();
+    let cache = fixture.args.cache.clone();
+    for stage_dir in [
+        cache.clone(),
+        cache.join("."),
+        PathBuf::from(format!("{}/", cache.display())),
+        fixture.dir.0.join("other/../release"),
+    ] {
+        assert_stage_dir_refused(&fixture, &stage_dir, STAGE_IN_CACHE);
+    }
+}
+
+#[test]
+fn a_stage_dir_inside_the_cache_is_refused_before_anything_is_written() {
+    let fixture = Fixture::new();
+    let stage_dir = fixture.args.cache.join("stage");
+    assert_stage_dir_refused(&fixture, &stage_dir, STAGE_IN_CACHE);
+}
+
+#[test]
+fn a_stage_dir_under_a_symlinked_nar_is_refused_before_anything_is_written() {
+    let fixture = Fixture::new();
+    let cache = &fixture.args.cache;
+    // With nar a symlink out of the cache, nar/stage would land outside it.
+    let outside = fixture.dir.0.join("outside-nar");
+    fs::rename(cache.join("nar"), &outside).unwrap();
+    symlink(&outside, cache.join("nar")).unwrap();
+    assert_stage_dir_refused(&fixture, &cache.join("nar/stage"), STAGE_IN_CACHE);
+    assert!(!outside.join("stage").exists());
+}
+
+#[test]
+fn a_cache_inside_the_stage_dir_is_refused_before_anything_is_written() {
+    let fixture = Fixture::new();
+    assert_stage_dir_refused(&fixture, &fixture.dir.0, CACHE_IN_STAGE);
+    assert!(fixture.args.cache.join(DESCRIPTOR_FILE).exists());
+}
+
+/// Every path under `dir`, to show that a refusal wrote nothing there.
+fn cache_entries(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut entries = BTreeSet::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path.clone());
+            }
+            entries.insert(path);
+        }
+    }
+    entries
 }
 
 #[test]
