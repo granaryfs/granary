@@ -12,7 +12,9 @@
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::mount::{MntFlags, umount2};
@@ -50,6 +52,17 @@ const FUSERMOUNT_CANDIDATES: &[&str] = &[
     "/usr/bin/fusermount",
     "/bin/fusermount",
 ];
+
+/// How long one `fusermount` helper run may take before it is killed.
+///
+/// A lazy unmount detaches without waiting for the filesystem to go
+/// idle, so a helper still running after this long is treated as hung. [`fusermount_lazy_unmount_with`] takes the deadline as
+/// an argument so this module's tests can drive a hanging helper without
+/// waiting this long; the production call site passes this constant.
+const FUSERMOUNT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How often a running helper is checked for exit while its deadline runs.
+const FUSERMOUNT_POLL: Duration = Duration::from_millis(10);
 
 /// Failure detaching the mount at a target path.
 #[derive(Debug)]
@@ -116,6 +129,26 @@ pub enum UnmountError {
         /// One entry per helper that was actually run, in the order run.
         attempts: Vec<FusermountAttempt>,
     },
+    /// A `fusermount` helper was still running at its deadline, so it was
+    /// killed and reaped, and no later candidate was tried.
+    ///
+    /// The later candidates are the same helper under another spelling
+    /// (`/bin` and `/usr/bin` are one directory on merged-`/usr`
+    /// distributions, and `fusermount` is usually a link to
+    /// `fusermount3`), so trying them would most likely hang again and
+    /// multiply the time a hung helper holds up teardown.
+    FusermountTimedOut {
+        /// The absolute path of the helper that did not exit in time.
+        binary: PathBuf,
+        /// How long it was given.
+        deadline: Duration,
+        /// The helpers run before it that exited reporting failure, in
+        /// the order run.
+        attempts: Vec<FusermountAttempt>,
+        /// `Ok` once the helper was killed and reaped; the error if it
+        /// could not be.
+        reap: std::io::Result<()>,
+    },
 }
 
 /// One `<helper> -u -z -- <target>` run that did not detach the mount.
@@ -133,7 +166,8 @@ pub struct FusermountAttempt {
 #[derive(Debug)]
 pub enum FusermountOutcome {
     /// The binary could not be spawned (it vanished between the
-    /// existence check and the spawn, or is not executable).
+    /// existence check and the spawn, or is not executable), or waiting
+    /// for it to exit failed.
     Spawn(std::io::Error),
     /// The binary ran and exited reporting failure.
     Failed(ExitStatus),
@@ -214,6 +248,26 @@ impl fmt::Display for UnmountError {
                 }
                 Ok(())
             }
+            UnmountError::FusermountTimedOut {
+                binary,
+                deadline,
+                attempts,
+                reap,
+            } => {
+                write!(
+                    f,
+                    "fusermount helper {} did not exit within {deadline:?}",
+                    binary.display()
+                )?;
+                match reap {
+                    Ok(()) => write!(f, "; it was killed and reaped")?,
+                    Err(err) => write!(f, "; it could not be killed and reaped: {err}")?,
+                }
+                for attempt in attempts {
+                    write!(f, "; before it, {attempt}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -282,7 +336,9 @@ fn resolve_target(target: &Path) -> Result<PathBuf, UnmountError> {
 /// `FUSERMOUNT3_BIN` in fuser's `fuse_pure.rs` — so a mount made through
 /// the legacy binary can only ever be detached by also trying it here).
 /// The helpers are run from the fixed absolute paths in
-/// `FUSERMOUNT_CANDIDATES`, never through `PATH`.
+/// `FUSERMOUNT_CANDIDATES`, never through `PATH`, and each run is
+/// bounded by `FUSERMOUNT_DEADLINE`: a helper still running then is
+/// killed and reaped, and the fallback stops there.
 ///
 /// `target` is resolved to an absolute path FIRST, before any of that.
 /// This is not cosmetic: a relative, `-`-leading spelling (e.g. `-V`)
@@ -384,7 +440,8 @@ fn resolve_target(target: &Path) -> Result<PathBuf, UnmountError> {
 /// absolute path, does not end in an ordinary named component, has a
 /// parent that cannot be canonicalised or is not already its own
 /// canonical form, or if neither `umount2` nor any installed
-/// `fusermount` helper detaches the mount.
+/// `fusermount` helper detaches the mount, including when a helper is
+/// still running at its deadline.
 pub fn detach_unmount(target: &Path) -> Result<(), UnmountError> {
     let resolved = resolve_target(target)?;
     match umount2(&resolved, MntFlags::MNT_DETACH | MntFlags::UMOUNT_NOFOLLOW) {
@@ -394,21 +451,63 @@ pub fn detach_unmount(target: &Path) -> Result<(), UnmountError> {
     }
 }
 
-/// Runs `<binary> -u -z -- <target>`, reporting which of the two ways it
-/// can fail to detach the mount.
-fn try_fusermount(binary: &Path, target: &Path) -> Result<(), FusermountOutcome> {
-    let status = Command::new(binary)
+/// Why one helper run did not detach the mount.
+#[derive(Debug)]
+enum HelperStop {
+    /// The helper could not be run, or exited reporting failure.
+    Outcome(FusermountOutcome),
+    /// The helper was still running at its deadline; `reap` is the
+    /// result of killing and reaping it.
+    TimedOut { reap: std::io::Result<()> },
+}
+
+/// Runs `<binary> -u -z -- <target>` for at most `deadline`, reporting
+/// how it failed to detach the mount.
+///
+/// A helper still running at the deadline is killed and reaped before
+/// this returns. `SIGKILL` takes effect once the helper leaves any
+/// uninterruptible kernel wait it is in, and the reap waits for that.
+fn try_fusermount(binary: &Path, target: &Path, deadline: Duration) -> Result<(), HelperStop> {
+    let mut child = Command::new(binary)
         .arg("-u")
         .arg("-z")
         .arg("--")
         .arg(target)
-        .status()
-        .map_err(FusermountOutcome::Spawn)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(FusermountOutcome::Failed(status))
+        .spawn()
+        .map_err(|err| HelperStop::Outcome(FusermountOutcome::Spawn(err)))?;
+    match wait_within(&mut child, deadline) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(HelperStop::Outcome(FusermountOutcome::Failed(status))),
+        Ok(None) => Err(HelperStop::TimedOut {
+            reap: child.kill().and_then(|()| child.wait()).map(drop),
+        }),
+        // Every successful spawn is reaped: Rust does not reap a `Child`
+        // on drop. The kill's result is ignored because the helper may
+        // already have exited.
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(HelperStop::Outcome(FusermountOutcome::Spawn(err)))
+        }
     }
+}
+
+/// Waits for `child` to exit, for at most `deadline`: `Ok(None)` if it is
+/// still running then.
+///
+/// Bounded by a count of polls, each a receive that never arrives, as
+/// this crate's other bounded waits are, so no clock is read. Each poll
+/// sleeps at least `FUSERMOUNT_POLL`, so the child is given at least
+/// `deadline`, plus the time the polls themselves take.
+fn wait_within(child: &mut Child, deadline: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let (_never, poll) = mpsc::channel::<()>();
+    for _ in 0..deadline.as_millis().div_ceil(FUSERMOUNT_POLL.as_millis()) {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let _ = poll.recv_timeout(FUSERMOUNT_POLL);
+    }
+    child.try_wait()
 }
 
 /// The production fallback: the fixed `FUSERMOUNT_CANDIDATES` list and
@@ -419,12 +518,13 @@ fn try_fusermount(binary: &Path, target: &Path) -> Result<(), FusermountOutcome>
 /// have no `UMOUNT_NOFOLLOW` equivalent — they need the guarded path
 /// even more than the raw `umount2` call does.
 fn fusermount_lazy_unmount(target: &Path) -> Result<(), UnmountError> {
-    fusermount_lazy_unmount_with(FUSERMOUNT_CANDIDATES, target)
+    fusermount_lazy_unmount_with(FUSERMOUNT_CANDIDATES, FUSERMOUNT_DEADLINE, target)
 }
 
 /// The mechanism behind [`fusermount_lazy_unmount`], with the candidate
 /// list as a parameter so this module's tests (`unmount/tests.rs`) can drive it with fake
-/// helpers instead of planting binaries on `PATH`.
+/// helpers instead of planting binaries on `PATH`, and the per-helper
+/// deadline as a parameter so they can drive a hanging one.
 ///
 /// PRIVATE ON PURPOSE. The production call site passes the fixed
 /// constant, and no public seam lets a caller choose the binary — a gate
@@ -436,8 +536,13 @@ fn fusermount_lazy_unmount(target: &Path) -> Result<(), UnmountError> {
 /// today. A candidate that does not exist is skipped, so an
 /// installation carrying only one of the two helper names reports the
 /// real failure of the one it has, not a spawn error for the one it does
-/// not.
-fn fusermount_lazy_unmount_with(candidates: &[&str], target: &Path) -> Result<(), UnmountError> {
+/// not. A candidate still running at `deadline` is killed and reaped, and
+/// ends the search (see [`UnmountError::FusermountTimedOut`]).
+fn fusermount_lazy_unmount_with(
+    candidates: &[&str],
+    deadline: Duration,
+    target: &Path,
+) -> Result<(), UnmountError> {
     let mut attempts = Vec::new();
     let mut searched = Vec::new();
     for candidate in candidates {
@@ -446,9 +551,19 @@ fn fusermount_lazy_unmount_with(candidates: &[&str], target: &Path) -> Result<()
             searched.push(binary);
             continue;
         }
-        match try_fusermount(&binary, target) {
+        match try_fusermount(&binary, target, deadline) {
             Ok(()) => return Ok(()),
-            Err(outcome) => attempts.push(FusermountAttempt { binary, outcome }),
+            Err(HelperStop::Outcome(outcome)) => {
+                attempts.push(FusermountAttempt { binary, outcome });
+            }
+            Err(HelperStop::TimedOut { reap }) => {
+                return Err(UnmountError::FusermountTimedOut {
+                    binary,
+                    deadline,
+                    attempts,
+                    reap,
+                });
+            }
         }
     }
     if attempts.is_empty() {
