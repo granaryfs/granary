@@ -482,17 +482,23 @@ fn gran_mount_trusts_only_the_last_root_key() {
                 first,
                 &home.0.join("cache"),
                 ["--root-key", last.as_str()],
-                false,
+                cfg!(feature = "conformance-breakage"),
             ))
             .output()
             .unwrap_or_else(|error| panic!("run gran mount: {error}"));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         // The fixture's reserved FIFO is refused only after the root
-        // signature check has accepted the publication.
+        // signature check has accepted the publication; a refused root
+        // names the missing signature instead.
         assert_eq!(
             stderr.contains("contains reserved fifo entry"),
             opens,
+            "last key opens: {opens}: {stderr}"
+        );
+        assert_eq!(
+            stderr.contains("carries no signature from a configured signing key"),
+            !opens,
             "last key opens: {opens}: {stderr}"
         );
     }
