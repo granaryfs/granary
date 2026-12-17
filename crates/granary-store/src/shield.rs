@@ -115,7 +115,7 @@ impl ShieldStats {
         self.peak_charged_bytes
     }
 
-    /// Sum of the sampled [`Self::fill_reservation_denied`] and
+    /// Wrapping sum of the sampled [`Self::fill_reservation_denied`] and
     /// [`Self::decode_scratch_denied`] counts.
     #[must_use]
     pub const fn bypass_budget_full(&self) -> u64 {
