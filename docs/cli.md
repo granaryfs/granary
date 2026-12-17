@@ -107,7 +107,8 @@ byte budget` and does not try another sequence.
 The charge grows with the number of files, folders, grains and bins and with
 the length of names, symlink targets and other variable-length metadata. File
 contents are not charged, but file sizes and history move the charge
-indirectly. A larger file splits into more grains of up to 8 MiB each, and more
+indirectly. A larger file produces more grains, each at most 2 MiB with the
+current publisher, and more
 content fills more bins, each of which adds a digest to the bin table. Every
 binmap entry in every shard is charged, including entries the publisher
 carries forward from earlier revisions, so deleting files does not necessarily
@@ -115,7 +116,7 @@ lower the charge.
 
 The table records where the budget refused two generated trees. These are
 measurements of those trees, not a guaranteed limit; a tree with longer names
-or a different shape is refused at another size. Each top-level folder name is
+or a different shape may be refused at another size. Each top-level folder name is
 37 to 40 bytes, every other folder name 2 bytes and every file name 5 bytes.
 Every file in these trees is one grain, so the binmap entries are the files
 plus the structure nodes, about one node per folder. Each tree was the first
