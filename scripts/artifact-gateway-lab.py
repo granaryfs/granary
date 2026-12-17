@@ -427,6 +427,9 @@ def origin(args, work, private, cert, key, pin):
             "GRANARY_STORE": "s3:", "GRANARY_STORE_BUCKET": bucket, "GRANARY_STORE_ENDPOINT": s3,
             "GRANARY_STORE_REGION": "us-east-1", "GRANARY_LISTEN": "127.0.0.1:0",
             "GRANARY_TLS_CERT": str(cert), "GRANARY_TLS_KEY": str(key), "RUST_LOG": "info",
+            # This loopback origin has no authority, so the labs' legacy-server publishes
+            # need the opt-in; without it the server answers storage writes with 405.
+            "GRANARY_ALLOW_UNAUTHENTICATED_WRITES": "true",
         }
         log = args.results / "granary.log"
         with process([args.granary_server], log, config) as server:
