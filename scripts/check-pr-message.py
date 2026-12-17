@@ -7,6 +7,7 @@ import argparse
 from dataclasses import dataclass
 from hashlib import sha256
 import html
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -15,21 +16,24 @@ import subprocess
 import sys
 import unicodedata
 
+try:
+    import cmarkgfm
+    from cmarkgfm.cmark import Options
+except ImportError:
+    cmarkgfm = None
+    Options = None
+
 
 SIGNOFF = "signed-off-by"
 AI_TRAILERS = {"assisted-by": "Assisted-by", "ai-reviewed-by": "AI-Reviewed-by"}
 METADATA_TRAILERS = {"class", SIGNOFF, *AI_TRAILERS}
 IDENTITY = re.compile(r"[^<>\s][^<>]*[ \t]<[^\s<>@]+@[^\s<>@]+>")
-MESSAGE_EXAMPLE = re.compile(
-    r"""
-      (?P<comment> <!-- .*? --> | ^[ ]{0,3} <!-- .*? \Z )
-    | ^[ ]{0,3} (?P<backticks>`{3,}) [^`\n]* \n .*? (?: ^[ ]{0,3}(?P=backticks)`*[ \t]*$ | \Z )
-    | ^[ ]{0,3} (?P<tildes>~{3,}) [^\n]* \n .*? (?: ^[ ]{0,3}(?P=tildes)~*[ \t]*$ | \Z )
-    """,
-    re.MULTILINE | re.DOTALL | re.VERBOSE,
-)
+SPAN = re.compile(r"([1-9][0-9]{0,8}):([1-9][0-9]{0,8})-([1-9][0-9]{0,8}):([0-9]{1,9})")
+VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 TRAILER_LINE = re.compile(r"[a-zA-Z0-9-]+[ \t]*:.*")
-CLASS_LINE = re.compile(r"Class: [EIPSR]")
+CLASS_CODE = r"[EIPSR]"
+CLASS_LINE = re.compile(rf"Class: ({CLASS_CODE})")
+CLASS_LABEL = re.compile(rf"class:({CLASS_CODE})")
 TASK_LINE = re.compile(r"Task: [A-Za-z0-9#./-][A-Za-z0-9 #./-]*")
 FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
 OID = re.compile(r"[0-9a-f]{40}")
@@ -57,22 +61,97 @@ def check_title(title):
         print(f"warning: squash subject is {len(title)} characters, aim for 72 or fewer", file=sys.stderr)
 
 
-def mask_examples(message, *, comments_only=False):
-    # Keep source line and paragraph boundaries. When ignoring only comments,
-    # leave fenced Markdown intact so an apparent comment in code stays literal.
-    def replace(match):
-        if comments_only and match["comment"] is None:
-            return match[0]
-        return re.sub(r"[^ \t\n]", " " if comments_only else "\0", match[0])
+@dataclass
+class Block:
+    tag: str
+    span: tuple[int, int, int, int] | None
+    text: list[str]
+    omitted_html: bool = False
 
-    return MESSAGE_EXAMPLE.sub(replace, message)
+
+class RootBlocks(HTMLParser):
+    """Collect positioned root blocks from the renderer with raw HTML disabled."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.blocks = []
+        self.last = None
+
+    def handle_starttag(self, tag, attrs):
+        if not self.stack:
+            positions = [value for key, value in attrs if key == "data-sourcepos"]
+            match = SPAN.fullmatch(positions[0]) if len(positions) == 1 and positions[0] else None
+            self.last = Block(tag, tuple(map(int, match.groups())) if match else None, [])
+            self.blocks.append(self.last)
+        if tag not in VOID:
+            if len(self.stack) >= 256:
+                raise ValueError("local renderer nesting exceeds limit")
+            self.stack.append(tag)
+        elif tag == "br":
+            self.handle_data("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        if tag not in VOID:
+            raise ValueError("local renderer used an ambiguous self-closing element")
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if not self.stack or self.stack.pop() != tag:
+            raise ValueError("local renderer has mismatched HTML")
+
+    def handle_data(self, data):
+        if self.stack:
+            if "pre" not in self.stack:
+                self.last.text.append(data)
+        elif data.strip(" \t\n\r\f"):
+            self.last = None
+
+    def handle_comment(self, _data):
+        if self.stack:
+            self.last.omitted_html = True
+        else:
+            self.last = None
+
+    def handle_decl(self, _decl):
+        raise ValueError("local renderer has an unexpected declaration")
+
+    unknown_decl = handle_decl
+    handle_pi = handle_decl
+
+
+def render_gfm(body):
+    if cmarkgfm is None:
+        raise ValueError("required cmarkgfm dependency is unavailable. "
+                         "Install scripts/ready-pr-metadata-requirements.txt with pip --require-hashes")
+    try:
+        return cmarkgfm.github_flavored_markdown_to_html(
+            body, options=Options.CMARK_OPT_SOURCEPOS | Options.CMARK_OPT_HARDBREAKS)
+    except Exception as exc:
+        raise ValueError("local GFM conversion failed") from exc
+
+
+def gfm_blocks(rendered):
+    roots = RootBlocks()
+    roots.feed(rendered)
+    roots.close()
+    if roots.stack:
+        raise ValueError("local GFM HTML has an unclosed element")
+    return roots
 
 
 def check_description(body):
-    if not isinstance(body, str) or not mask_examples(body, comments_only=True).strip():
+    if not isinstance(body, str) or not body.strip():
         raise ValueError("description is empty")
     if "\0" in body:
         raise ValueError("description contains a NUL")
+
+
+def normalize_body_line_endings(body):
+    body = body.replace("\r\n", "\n")
+    if "\r" in body:
+        raise ValueError("body contains a lone carriage return")
+    return body
 
 
 def trailer_parts(line):
@@ -96,11 +175,11 @@ def complete_trailer_block(block, trailers, label):
     class_at, assisted_at = keys.index("class"), keys.index("assisted-by")
     if assisted_at != class_at + 1:
         raise ValueError("Class must immediately precede Assisted-by")
-    if (not CLASS_LINE.fullmatch(f"Class: {trailers[class_at][1]}")
-            or not trailers[assisted_at][1].strip()):
+    literal_class = CLASS_LINE.fullmatch(block[class_at])
+    if (not trailers[assisted_at][1].strip()
+            or (literal_class is None and not CLASS_LINE.fullmatch(f"Class: {trailers[class_at][1]}"))):
         raise ValueError(missing)
-    if (not CLASS_LINE.fullmatch(block[class_at])
-            or not block[assisted_at].startswith("Assisted-by: ")):
+    if literal_class is None or not block[assisted_at].startswith("Assisted-by: "):
         raise ValueError(f"{label}: Class and Assisted-by must use their literal format")
     if class_at > 1 or any(not TASK_LINE.fullmatch(line) or line.endswith(" ")
                            for line in block[:class_at]):
@@ -112,36 +191,73 @@ def metadata_line(line):
     return TRAILER_LINE.fullmatch(line) and trailer_parts(line)[0] in METADATA_TRAILERS
 
 
-def check_layout(body, *, final=False):
-    prose, block = terminal_paragraph(body)
-    masked = mask_examples(body)
-    _, visible_block = terminal_paragraph(masked)
-    if (block != visible_block or not any(metadata_line(line) for line in block)
-            or not all(TRAILER_LINE.fullmatch(line) for line in block)):
-        prose, block = body.split("\n"), []
+def metadata_keys(lines):
+    return {trailer_parts(line)[0] for line in lines if metadata_line(line)}
 
-    preceding = masked.split("\n")[:len(prose)]
-    if any(metadata_line(line) for line in preceding):
-        raise ValueError("keep the trailers together at the end, after a blank line")
-    words = len("\n".join(preceding).replace("\0", " ").split())
+
+def gfm_terminal_block(body, last):
+    if last is None or last.tag != "p" or last.span is None:
+        return []
+    start, column, end, _ = last.span
+    lines = body.split("\n")
+    # The source block must have a blank separator and be last in the source.
+    if (column != 1 or not start <= end <= len(lines)
+            or (start > 1 and lines[start - 2].strip(" \t"))
+            or any(line.strip(" \t") for line in lines[end:])):
+        return []
+    block = lines[start - 1:end]
+    if last.omitted_html:
+        # Require literal declarations to survive omission of inline HTML.
+        if (any("<!--" in line for line in block)
+                or metadata_keys(block) - metadata_keys("".join(last.text).split("\n"))):
+            return []
+    return block
+
+
+def check_layout(body, *, final=False, roots=None):
+    if roots is None:
+        roots = gfm_blocks(render_gfm(body))
+    if not roots.blocks:
+        raise ValueError("description is empty")
+    block = gfm_terminal_block(body, roots.last)
+    if not any(metadata_line(line) for line in block) or not all(TRAILER_LINE.fullmatch(line) for line in block):
+        block = []
+
+    lines = body.split("\n")
+    preceding = roots.blocks[:-1] if block else roots.blocks
+    words = 0
+    for root in preceding:
+        rendered = "".join(root.text)
+        words += len(rendered.split())
+        if root.span is not None:
+            start, _, end, _ = root.span
+            if metadata_keys(lines[start - 1:end]) & metadata_keys(rendered.split("\n")):
+                raise ValueError("keep the trailers together at the end, after a blank line")
     if not words:
         raise ValueError("explain what changed before the trailer block")
 
     trailers = [trailer_parts(line) for line in block]
     keys = [key for key, _ in trailers]
+    class_code = None
     if final or ("class" in keys and "assisted-by" in keys):
         label = "final trailer block" if final else "trailer block"
         class_at = complete_trailer_block(block, trailers, label)
+        _, class_code = trailers[class_at]
         _, assistance = trailers[class_at + 1]
         # Draft and squash checks have source text. The ready check also
         # compares the rendered trailers with the source.
         if not visible_assistance(html.unescape(assistance)):
             raise ValueError("Assisted-by needs a visible value")
+    elif "class" in keys:
+        match = CLASS_LINE.fullmatch(block[keys.index("class")])
+        if keys.count("class") != 1 or match is None:
+            raise ValueError("use one Class: trailer in literal format (Class: S, P, I, E or R)")
+        class_code = match[1]
     if SIGNOFF in keys and "ai-reviewed-by" in keys[keys.index(SIGNOFF) + 1:]:
         raise ValueError("AI-Reviewed-by must precede human sign-offs")
     if final and words > 500:
         print(f"warning: squash body is {words} words, consider shortening it", file=sys.stderr)
-    return block
+    return block, class_code
 
 
 def check_trailers(message, *, check_ai=True):
@@ -163,17 +279,48 @@ def check_trailers(message, *, check_ai=True):
     return signoffs
 
 
+def check_class_label(pr, class_code):
+    labels = pr.get("labels")
+    if not isinstance(labels, list) or any(
+        not isinstance(label, dict) or not isinstance(label.get("name"), str)
+        or not label["name"] for label in labels
+    ):
+        raise ValueError("event has no valid pull request labels")
+
+    class_labels = [label["name"] for label in labels if label["name"].casefold().startswith("class:")]
+    if len(class_labels) > 1:
+        raise ValueError("use at most one class label")
+    label = class_labels[0] if class_labels else None
+    label_match = CLASS_LABEL.fullmatch(label) if label is not None else None
+    if label is not None and label_match is None:
+        raise ValueError("use one of class:S, class:P, class:I, class:E, class:R")
+
+    if class_code is None:
+        if label_match and pr.get("draft") is not True:
+            raise ValueError(f"label {label} requires a Class: {label_match[1]} trailer")
+        return
+    expected = f"class:{class_code}"
+    if label != expected:
+        actual = f"found {label!r}" if label is not None else "but no class label is set"
+        raise ValueError(f"Class: {class_code} requires label {expected}, {actual}")
+
+
 def check_draft(event_path):
     event = json.loads(read_utf8(event_path))
     pr = event.get("pull_request") if isinstance(event, dict) else None
     if not isinstance(pr, dict):
         raise ValueError("event has no pull request object")
+    check_pr_message(pr)
+
+
+def check_pr_message(pr):
     title, body = pr.get("title"), pr.get("body")
     check_title(title)
     check_description(body)
-    block = check_layout(body.replace("\r\n", "\n"))
+    block, class_code = check_layout(normalize_body_line_endings(body))
     if block:
         check_trailers(f"{title}\n\n" + "\n".join(block))
+    check_class_label(pr, class_code)
 
 
 def terminal_paragraph(message):
@@ -187,14 +334,17 @@ def terminal_paragraph(message):
     return lines[:start], lines[start:end]
 
 
-def raw_signoffs(message, *, check_ai=True):
+def raw_signoffs(message, body=None, roots=None, *, check_ai=True):
     parsed = check_trailers(message, check_ai=check_ai)
-    # Git can parse trailer-shaped text inside comments and fenced examples.
-    # Mask those characters without changing line and paragraph boundaries.
-    _, block = terminal_paragraph(mask_examples(message))
-    for line in block:
+    if not parsed:
+        return
+    if body is None:
+        body = message
+    if roots is None:
+        roots = gfm_blocks(render_gfm(body))
+    for line in gfm_terminal_block(body, roots.last):
         key, value = trailer_parts(line)
-        if key == SIGNOFF and "\0" not in line and value in parsed:
+        if key == SIGNOFF and value in parsed:
             yield line
 
 
@@ -206,7 +356,8 @@ def check_squash_message(message, required_lines):
     if not separator:
         raise ValueError("separate the squash subject and description with a blank line")
     check_description(body)
-    present = set(raw_signoffs(message))
+    roots = gfm_blocks(render_gfm(body))
+    present = set(raw_signoffs(message, body, roots))
     for line in required_lines:
         if not line:
             continue
@@ -215,7 +366,7 @@ def check_squash_message(message, required_lines):
             raise ValueError("malformed required sign-off")
         if line not in present:
             raise ValueError("missing required sign-off in the final trailer block")
-    check_layout(body, final=True)
+    check_layout(body, final=True, roots=roots)
 
 
 def check_squash(message_path, signoffs_path):
@@ -312,10 +463,19 @@ def verify_landed(approval_path, landed_oid):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Install scripts/ready-pr-metadata-requirements.txt with pip --require-hashes "
+               "and run this command with the same Python.",
+    )
     subcommands = parser.add_subparsers(dest="mode", required=True)
     draft = subcommands.add_parser("draft")
     draft.add_argument("event", type=Path, help="pull request event JSON")
+    # A caller using a target branch's checker can require this capability.
+    draft.add_argument(
+        "--require-class-label-check", action="store_true", dest=argparse.SUPPRESS,
+        help="require a checker that validates the pull request's class label",
+    )
     squash = subcommands.add_parser("squash")
     squash.add_argument("message", type=Path, help="exact squash message")
     squash.add_argument(

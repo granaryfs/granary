@@ -17,21 +17,25 @@ import sys
 import traceback
 import unicodedata
 
-try:
-    import cmarkgfm
-    from cmarkgfm.cmark import Options
-except Exception:
-    cmarkgfm = None
-    Options = None
-
-# The draft message checker owns the mechanical trailer-block reading. Its
-# policy differs: this checker adds the ready-only limits and source spans.
+# The message checker reads trailer blocks using GFM source spans. The ready
+# checker adds policy limits, stricter span validation and viewer comparison.
 try:
     MESSAGE_SPEC = importlib.util.spec_from_file_location(
         "ready_pr_message_checker", Path(__file__).resolve().with_name("check-pr-message.py"))
     MESSAGE = importlib.util.module_from_spec(MESSAGE_SPEC)
     sys.modules[MESSAGE_SPEC.name] = MESSAGE
     MESSAGE_SPEC.loader.exec_module(MESSAGE)
+    if not all(callable(helper) for helper in (
+        MESSAGE.normalize_body_line_endings,
+        MESSAGE.terminal_paragraph,
+        MESSAGE.render_gfm,
+        MESSAGE.gfm_blocks,
+        MESSAGE.TRAILER_LINE.fullmatch,
+        MESSAGE.trailer_parts,
+        MESSAGE.complete_trailer_block,
+        MESSAGE.visible_assistance,
+    )):
+        MESSAGE = None
 except Exception:
     MESSAGE = None
 
@@ -50,8 +54,6 @@ AUTOLINK = re.compile(
     r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+)>"
 )
 SOURCE_MARKUP = re.compile(r"[<>\[\]`\\&*~]")
-SPAN = re.compile(r"([1-9][0-9]{0,8}):([1-9][0-9]{0,8})-([1-9][0-9]{0,8}):([1-9][0-9]{0,8})")
-VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 BLOCK = frozenset(
     "p pre div details summary blockquote ul ol li table thead tbody tr td th "
     "h1 h2 h3 h4 h5 h6 hr dl dt dd section article figure figcaption "
@@ -106,9 +108,12 @@ def terminal(body):
         raise Refused("body is not UTF-8 encodable") from exc
     if size > BODY_BYTES:
         raise Refused("body exceeds the byte limit")
-    body = body.replace("\r\n", "\n")
-    if any(char in body for char in ("\r", "\0", "\ufeff")):
-        raise Refused("body contains a lone carriage return, NUL or BOM")
+    try:
+        body = MESSAGE.normalize_body_line_endings(body)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    if any(char in body for char in ("\0", "\ufeff")):
+        raise Refused("body contains a NUL or BOM")
     if any(char in OTHER_LINE_BREAKS for char in body):
         raise Refused("body contains an unsupported line separator")
     prose, block = MESSAGE.terminal_paragraph(body)
@@ -125,77 +130,26 @@ def terminal(body):
     return body, start + 1, end, tuple(block), class_at
 
 
-class RootBlocks(HTMLParser):
-    """Retain only the final root element and its source position."""
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.stack = []
-        self.last = None
-
-    def handle_starttag(self, tag, attrs):
-        if not self.stack:
-            self.last = (tag, [value for key, value in attrs if key == "data-sourcepos"])
-        if tag not in VOID:
-            if len(self.stack) >= 256:
-                raise Refused("local renderer nesting exceeds limit")
-            self.stack.append(tag)
-
-    def handle_startendtag(self, tag, attrs):
-        if tag not in VOID:
-            raise Refused("local renderer used an ambiguous self-closing element")
-        self.handle_starttag(tag, attrs)
-
-    def handle_endtag(self, tag):
-        if not self.stack or self.stack.pop() != tag:
-            raise Refused("local renderer has mismatched HTML")
-
-    def handle_data(self, data):
-        if not self.stack and data.strip(" \t\n\r\f"):
-            self.last = None
-
-    def handle_comment(self, _data):
-        if not self.stack:
-            self.last = None
-
-    def handle_decl(self, _decl):
-        raise Refused("local renderer has an unexpected declaration")
-
-    unknown_decl = handle_decl
-    handle_pi = handle_decl
-
-
 def local_origin(body):
     """Return the final root paragraph span; this is not a visibility verdict."""
     text, first, last, _block, _class_at = terminal(body)
-    if cmarkgfm is None or Options is None:
-        raise Unavailable("required cmarkgfm dependency is unavailable")
-    options = Options.CMARK_OPT_SOURCEPOS | Options.CMARK_OPT_HARDBREAKS
     try:
-        html = cmarkgfm.github_flavored_markdown_to_html(text, options=options)
-    except Exception as exc:
-        raise Unavailable("local GFM conversion failed") from exc
+        html = MESSAGE.render_gfm(text)
+    except ValueError as exc:
+        raise Unavailable(str(exc)) from exc
     if not isinstance(html, str) or len(html) > LOCAL_HTML_CHARS:
         raise Refused("local GFM output is invalid or too large")
-    roots = RootBlocks()
     try:
-        roots.feed(html)
-        roots.close()
-    except Refused:
-        raise
+        roots = MESSAGE.gfm_blocks(html)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
     except Exception as exc:
         raise Refused("local GFM HTML could not be parsed") from exc
-    if roots.stack:
-        raise Refused("local GFM HTML has an unclosed element")
-    if roots.last is None or roots.last[0] != "p":
+    if roots.last is None or roots.last.tag != "p":
         raise Refused("terminal metadata is not a root paragraph")
-    spans = roots.last[1]
-    if len(spans) != 1 or not isinstance(spans[0], str):
-        raise Refused("terminal paragraph lacks one source position")
-    match = SPAN.fullmatch(spans[0])
-    if match is None:
-        raise Refused("terminal paragraph has an invalid source position")
-    start_line, start_column, end_line, end_column = map(int, match.groups())
+    if roots.last.span is None or roots.last.span[3] == 0:
+        raise Refused("terminal paragraph lacks a valid source position")
+    start_line, start_column, end_line, end_column = roots.last.span
     if (start_line, start_column, end_line) != (first, 1, last):
         raise Refused("terminal paragraph does not span the literal trailer block")
     return start_line, start_column, end_line, end_column
@@ -262,7 +216,7 @@ class ViewerHTML(HTMLParser):
         if (tag not in FINAL_MARKUP or "hidden" in attributes or "style" in attributes
                 or attributes.get("aria-hidden") == "true"):
             self.roots[-1].unsafe = True
-        if tag not in VOID:
+        if tag not in MESSAGE.VOID:
             self.stack.append(tag)
             self.directions.append({
                 "auto": tag == "p" or attributes.get("dir") == "auto",
@@ -274,7 +228,7 @@ class ViewerHTML(HTMLParser):
             self.handle_starttag(tag, attrs)
             self.handle_endtag(tag)
             return
-        if tag not in VOID:
+        if tag not in MESSAGE.VOID:
             raise Refused("viewer HTML has ambiguous self-closing markup")
         self.handle_starttag(tag, attrs)
 

@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+name: labels-sync
+on:
+  push:
+    branches: [main]
+    paths: [.github/labels.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check-ref:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      group: ${{ steps.ref.outputs.group }}
+    steps:
+      - name: Check the dispatch or push ref
+        id: ref
+        run: |
+          # Actions compares refs and concurrency group names case-insensitively.
+          group=labels-sync-other
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            group=labels-sync
+          fi
+          printf 'group=%s\n' "$group" >> "$GITHUB_OUTPUT"
+  sync:
+    needs: check-ref
+    if: needs.check-ref.outputs.group == 'labels-sync'
+    concurrency:
+      group: ${{ needs.check-ref.outputs.group }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Queued runs reconcile the current catalog even if push events arrive out of order.
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Create or update repository labels
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/sync-labels.py .github/labels.yml

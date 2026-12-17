@@ -7,13 +7,18 @@ import copy
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
 
 
 CHECK = Path(__file__).with_name("check-landing-evidence.py").resolve()
+MESSAGE_CHECK = CHECK.with_name("check-pr-message.py")
+GFM_CONTAINER_SUMMARIES = runpy.run_path(str(CHECK.with_name("message-test-support.py")))["gfm_container_summaries"]
 REPO = "example/granary"
 REPO_ID = 523043277
 FORK_ID = 910311225
@@ -71,6 +76,16 @@ with calls.open("a") as log:
 responses = json.loads(fixture.read_text())[endpoint]
 print(json.dumps(responses[min(history.count(endpoint), len(responses) - 1)]))
 '''
+
+
+class LandingEvidenceHelpTests(unittest.TestCase):
+    def test_help_requires_trusted_sibling_scripts_in_the_resolved_directory(self):
+        result = subprocess.run([sys.executable, "-I", str(CHECK), "--help"],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("trusted copies of check-landing-evidence.py and check-pr-message.py",
+                      result.stdout)
+        self.assertIn("same resolved directory", result.stdout)
 
 
 class LandingEvidenceTests(unittest.TestCase):
@@ -133,6 +148,8 @@ class LandingEvidenceTests(unittest.TestCase):
                                       "ref": f"refs/pull/{PR}/merge"}],
         }
         pr = {"number": PR, "state": "open", "draft": False, "merged": False, "merge_commit_sha": self.merge,
+              "title": "Check landing evidence", "body": "Describe the change.\n\nClass: I",
+              "labels": [{"name": "class:I"}],
               "base": {"ref": "main", "sha": self.base, "repo": {"id": REPO_ID, "full_name": REPO}},
               "head": {"ref": "patch", "sha": self.head, "repo": {"id": FORK_ID}}}
         responses = {PR_ENDPOINT: [pr],
@@ -153,13 +170,13 @@ class LandingEvidenceTests(unittest.TestCase):
         responses[JOBS_ENDPOINT] = [[{"total_count": 2, "jobs": jobs}]]
         return responses
 
-    def check(self, responses=None, *, error=None, gate_paths=(GATE,)):
+    def check(self, responses=None, *, error=None, gate_paths=(GATE,), checker=CHECK):
         fixtures = self.directory / ".git" / "gh-fixture.json"
         fixtures.write_text(json.dumps(responses if responses is not None else self.fixture()))
         (self.directory / ".git" / "gh-calls").unlink(missing_ok=True)
         env = dict(os.environ, PATH=f"{self.directory / '.git'}{os.pathsep}{os.environ['PATH']}")
         args = [
-            sys.executable, str(CHECK), "--repo", REPO, "--repo-id", str(REPO_ID), "--pr", str(PR),
+            sys.executable, str(checker), "--repo", REPO, "--repo-id", str(REPO_ID), "--pr", str(PR),
             "--base-ref", "main", "--base", self.base, "--head", self.head, "--tested-merge", self.merge,
             "--workflow-id", str(WORKFLOW_ID), "--workflow-path", WORKFLOW, "--required-job", "ci-green",
             "--actions-app-id", str(APP), "--run-id", str(RUN), "--attempt", "1",
@@ -174,6 +191,56 @@ class LandingEvidenceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(error, result.stderr)
         self.assertEqual(result.stdout, "")
+        self.assertNotIn("Traceback", result.stderr)
+
+    def check_message_checker_refusal(self, reason="could not load check-pr-message.py"):
+        checker = self.directory / CHECK.name
+        checker.write_bytes(CHECK.read_bytes())
+        self.check(checker=checker, error=f"refused: {reason}")
+
+    def test_missing_message_checker_is_a_refusal(self):
+        self.check_message_checker_refusal()
+
+    def test_message_checker_directory_entry_point_is_a_refusal(self):
+        checker = self.directory / MESSAGE_CHECK.name
+        checker.mkdir()
+        (checker / "__main__.py").write_bytes(MESSAGE_CHECK.read_bytes())
+        self.check_message_checker_refusal()
+
+    def test_message_checker_zip_entry_point_is_a_refusal(self):
+        with ZipFile(self.directory / MESSAGE_CHECK.name, "w") as checker:
+            checker.write(MESSAGE_CHECK, "__main__.py")
+        self.check_message_checker_refusal()
+
+    def test_message_checker_permission_error_is_a_refusal(self):
+        preflight = runpy.run_path(str(CHECK))["preflight"]
+        with patch.object(Path, "read_bytes", side_effect=PermissionError("permission denied")):
+            with self.assertRaisesRegex(ValueError, "could not load check-pr-message.py") as refusal:
+                preflight(None)
+        self.assertIsInstance(refusal.exception.__cause__, PermissionError)
+
+    def test_malformed_message_checker_is_a_refusal(self):
+        checker = self.directory / "check-pr-message.py"
+        for source in ("def check_pr_message(\n", "raise RuntimeError('broken checker')\n",
+                       "missing_name()\n"):
+            with self.subTest(source=source):
+                checker.write_text(source, encoding="utf-8")
+                self.check_message_checker_refusal()
+
+    def test_message_checker_cannot_exit_successfully_during_load(self):
+        checker = self.directory / "check-pr-message.py"
+        checker.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        self.check_message_checker_refusal()
+
+    def test_message_checker_cannot_exit_successfully_during_validation(self):
+        sibling = self.directory / MESSAGE_CHECK.name
+        sibling.write_text("import sys\ndef check_pr_message(pr):\n    sys.exit(0)\n", encoding="utf-8")
+        self.check_message_checker_refusal("check-pr-message.py exited during validation")
+
+    def test_symlinked_preflight_loads_the_message_checker_from_its_real_directory(self):
+        link = self.directory / CHECK.name
+        link.symlink_to(CHECK)
+        self.assertEqual(self.check(checker=link), self.check())
 
     def test_fork_run_binds_exact_candidate(self):
         self.assertEqual(self.check(), {
@@ -190,6 +257,28 @@ class LandingEvidenceTests(unittest.TestCase):
                 for path in (WORKFLOW, REUSABLE, GATE)
             ],
         })
+
+    def test_refuses_live_class_drift_on_either_candidate_read(self):
+        for read in (0, 1):
+            for change, diagnostic in (
+                ({"labels": []}, "Class: I requires label class:I"),
+                ({"labels": [{"name": "class:i"}]}, "use one of class:S, class:P, class:I, class:E, class:R"),
+                ({"labels": [{"name": "class:S"}]}, "Class: I requires label class:I"),
+                ({"body": "Describe the change."}, "label class:I requires a Class: I trailer"),
+            ):
+                with self.subTest(read=read, change=change):
+                    responses = self.fixture()
+                    current = responses[PR_ENDPOINT][0]
+                    responses[PR_ENDPOINT] = [current.copy(), current.copy()]
+                    responses[PR_ENDPOINT][read].update(change)
+                    self.check(responses, error=diagnostic)
+
+    def test_live_trailers_after_gfm_examples_require_their_class_label(self):
+        for summary in GFM_CONTAINER_SUMMARIES("Summary."):
+            with self.subTest(summary=summary):
+                responses = self.fixture()
+                responses[PR_ENDPOINT][0].update(body=f"{summary}\n\nClass: S\nAssisted-by: none", labels=[])
+                self.check(responses, error="Class: S requires label class:S")
 
     def test_manifest_change_changes_receipt_with_same_candidate(self):
         first = self.check()

@@ -441,7 +441,7 @@ class ReadyMetadataTests(unittest.TestCase):
         event['pull_request']['draft'] = True
         self.event.write_text(json.dumps(event), encoding='utf-8')
         CHECKER.check_event(self.event, fetcher=lambda _event: self.fail('draft queried viewer'))
-        with patch.object(CHECKER.cmarkgfm, 'github_flavored_markdown_to_html',
+        with patch.object(CHECKER.MESSAGE.cmarkgfm, 'github_flavored_markdown_to_html',
                           side_effect=RuntimeError('renderer down')):
             with self.assertRaises(CHECKER.Unavailable):
                 CHECKER.local_origin(body)
@@ -488,7 +488,7 @@ class ReadyMetadataTests(unittest.TestCase):
     def test_source_span_and_viewer_attribute_guards(self):
         body = f'{BODY}\n\n{FIELDS}'
         self.assertEqual(CHECKER.local_origin(body), (3, 1, 4, 17))
-        with patch.object(CHECKER.cmarkgfm, 'github_flavored_markdown_to_html',
+        with patch.object(CHECKER.MESSAGE.cmarkgfm, 'github_flavored_markdown_to_html',
                           return_value='<p data-sourcepos="1:1-1:1">Class: E</p>'):
             with self.assertRaisesRegex(CHECKER.Refused, 'does not span the literal'):
                 CHECKER.local_origin(body)
@@ -771,17 +771,24 @@ class ReadyMetadataTests(unittest.TestCase):
         self.assertIn('GitHub credential is unavailable', api_unavailable.stderr)
         self.assertNotIn('Traceback', api_unavailable.stderr)
 
-    def test_missing_message_checker_is_unavailable(self):
+    def test_missing_message_checker_helpers_are_unavailable(self):
         with patch.object(CHECKER, 'MESSAGE', None):
             self.check({'pull_request': {'draft': False, 'body': f'{BODY}\n\n{FIELDS}'}},
                        'check-pr-message.py helpers', CHECKER.Unavailable)
-        alone = self.event.with_name('check-ready-pr-metadata.py')
-        alone.write_bytes(CHECK.read_bytes())
-        result = subprocess.run([sys.executable, '-I', str(alone), str(self.event)],
-                                capture_output=True, text=True, check=False)
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn('unavailable: required check-pr-message.py helpers', result.stderr)
-        self.assertNotIn('Traceback', result.stderr)
+        script = self.event.with_name(CHECK.name)
+        script.write_bytes(CHECK.read_bytes())
+        sibling = script.with_name('check-pr-message.py')
+        for missing_helper in (None, 'normalize_body_line_endings', 'complete_trailer_block',
+                               'visible_assistance'):
+            with self.subTest(missing_helper=missing_helper):
+                if missing_helper is not None:
+                    source = CHECK.with_name(sibling.name).read_text(encoding='utf-8')
+                    sibling.write_text(f'{source}\ndel {missing_helper}\n', encoding='utf-8')
+                result = subprocess.run([sys.executable, '-I', str(script), str(self.event)],
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(result.stderr,
+                                 'unavailable: required check-pr-message.py helpers are unavailable\n')
 
 
 if __name__ == '__main__':

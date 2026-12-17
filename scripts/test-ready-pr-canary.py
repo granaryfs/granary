@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,9 @@ GUARD = importlib.util.module_from_spec(GUARD_SPEC)
 sys.modules[GUARD_SPEC.name] = GUARD
 GUARD_SPEC.loader.exec_module(GUARD)
 WORKFLOW = SCRIPT.parent.parent / ".github/workflows/ready-pr-metadata-canary.yml"
+CHECK_REVIEWED_FIXTURE = runpy.run_path(str(SCRIPT.with_name("workflow-test-support.py")))[
+    "check_reviewed_workflow_fixture"
+]
 VALID = "Canary description.\n\nTask: #5\nClass: E\nAssisted-by: Test tool"
 INVALID = "Canary description.\n\nTask: #5\nAssisted-by: Test tool"
 
@@ -175,6 +179,7 @@ class ReadyCanaryTests(unittest.TestCase):
             copied = workflows / WORKFLOW.name
             shutil.copy2(GUARD_SPEC.origin, guard)
             shutil.copy2(WORKFLOW, copied)
+            shutil.copy2(WORKFLOW.with_name(GUARD.PR_METADATA_WORKFLOW), workflows)
             command = [sys.executable, "-I", str(guard), "--public"]
             self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
             copied.write_bytes(copied.read_bytes() + b"\n")
@@ -214,9 +219,7 @@ class ReadyCanaryTests(unittest.TestCase):
     def test_reviewed_exception_preserves_independent_structural_rules(self):
         text = WORKFLOW.read_text()
         harmless = text + "\n# harmless comment\n"
-        with patch.object(GUARD, "CANARY_SHA256", hashlib.sha256(harmless.encode()).hexdigest()):
-            self.assertEqual(GUARD.check_workflow(WORKFLOW.name, harmless, public=True,
-                                                  path=WORKFLOW), (1, 0))
+        self.assertEqual(CHECK_REVIEWED_FIXTURE(vars(GUARD), WORKFLOW, harmless), (1, 0))
         mutations = (
             (text.replace("pull-requests: read", "pull-requests: write", 1), "explicit and read-only"),
             (text.replace("    runs-on: ubuntu-24.04", "    runs-on: self-hosted", 1), "literal standard hosted runner"),
@@ -226,10 +229,8 @@ class ReadyCanaryTests(unittest.TestCase):
             (text.replace("  schedule:\n", "  pull_request_target:\n", 1), "names pull_request_target"),
         )
         for changed, diagnostic in mutations:
-            with self.subTest(changed=changed), \
-                 patch.object(GUARD, "CANARY_SHA256", hashlib.sha256(changed.encode()).hexdigest()):
-                with self.assertRaisesRegex(ValueError, diagnostic):
-                    GUARD.check_workflow(WORKFLOW.name, changed, public=True, path=WORKFLOW)
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, diagnostic):
+                CHECK_REVIEWED_FIXTURE(vars(GUARD), WORKFLOW, changed)
 
     def test_transport_recursion_outside_decoding_is_not_a_query_row(self):
         with patch.object(CANARY.CHECKER.http.client, "HTTPSConnection", side_effect=RecursionError), \
@@ -294,11 +295,16 @@ class ReadyCanaryTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             GUARD.canary_self_test()
         original = GUARD.check_workflow
-        for message in ("an unrelated refusal", "other.yml: canary workflow differs from reviewed bytes"):
+        extra_byte = WORKFLOW.read_text() + "\n"
+        for message in (
+            "an unrelated refusal",
+            "other.yml: workflow differs from reviewed bytes",
+            f"unexpected error: {WORKFLOW.name}: workflow differs from reviewed bytes",
+        ):
             def other_refusal(name, text, **kwargs):
-                if text == WORKFLOW.read_text() and kwargs.get("path") == WORKFLOW:
-                    return original(name, text, **kwargs)
-                raise ValueError(message)
+                if text == extra_byte and kwargs.get("path") == WORKFLOW:
+                    raise ValueError(message)
+                return original(name, text, **kwargs)
             with self.subTest(message=message), \
                  patch.object(GUARD, "check_workflow", side_effect=other_refusal), \
                  redirect_stdout(io.StringIO()):
