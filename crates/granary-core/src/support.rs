@@ -17,7 +17,7 @@ pub use bundle::{
         BUNDLE_OVERLAY_MAX, BUNDLE_VERSION_MAX, BundleCache, BundleConfiguration, BundleFailure,
         BundleFailures, BundleHistogram, BundleLogs, BundleMetrics, BundleOverlay, BundleVersion,
     },
-    records::{bundle_record_events, bundle_record_keys},
+    records::{bundle_record_events, bundle_record_keys, bundle_record_renames},
 };
 mod export;
 pub use export::{

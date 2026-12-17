@@ -2081,9 +2081,7 @@ async fn unavailable_monotonic_sample_counts_exchange_without_zero_duration() {
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     let report: Vec<_> = text
         .lines()
-        .filter(|line| {
-            line.contains("\"event\":\"client.sync.registration.timing.sample.unavailable\"")
-        })
+        .filter(|line| line.contains("\"event\":\"client.sync.registration_timing_unavailable\""))
         .collect();
     assert_eq!(report.len(), 1, "timing report missing or repeated: {text}");
     assert!(report[0].contains("\"level\":\"DEBUG\""));

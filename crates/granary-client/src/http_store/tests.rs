@@ -706,7 +706,7 @@ async fn touching_http_transport_retry_cannot_start_at_cutoff() {
             event: &tracing::Event<'_>,
             _: tracing_subscriber::layer::Context<'_, S>,
         ) {
-            if event.metadata().name() == "client.seam.attempt.failed.retrying.once" {
+            if event.metadata().name() == "client.seam.attempt_retry" {
                 self.0.store(true, Ordering::SeqCst);
             }
         }

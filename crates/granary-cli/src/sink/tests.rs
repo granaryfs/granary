@@ -1258,12 +1258,8 @@ fn every_event_seeded_sweep_inspects_held_queue_and_each_output_destination() {
                         );
                         if format == LogFormat::Json {
                             let first = match *name {
-                                "client.mount.startup.preamble.counters.before.the.read.phase" => {
-                                    101
-                                }
-                                "client.mount.teardown.read.path.counters.for.the.read.phase" => {
-                                    201
-                                }
+                                "client.mount.startup_counters" => 101,
+                                "client.mount.read_counters" => 201,
                                 _ => continue,
                             };
                             for (field, value) in fields

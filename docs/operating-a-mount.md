@@ -639,7 +639,7 @@ connected`), and a shutdown that released exits 3, since the cache close never
 ran. A mount namespace cloned while the mount existed can keep a private copy
 and hold the session open the same way, even though the daemon's own unmount
 succeeds. When the daemon stops waiting, it logs
-`client.gran.mount.the.fuse.session.did.not.end.after.its.unmount` with
+`client.mount.session_outlived_unmount` with
 `listed` (`gone`, `listed`, or `unknown`) and `connection` (`alive`, `gone`,
 or `unknown`). Once the kernel has begun tearing the session down, the daemon
 waits for the cache close however long it takes.

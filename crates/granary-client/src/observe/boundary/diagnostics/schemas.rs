@@ -12,7 +12,7 @@ static CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_META);
 pub(super) static CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.journal.is.broken.after.a.failed.reopen.mid",
+        "client.cache.journal_orphaned",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -28,7 +28,7 @@ static CACHE_JOURNAL_FLUSH_FAILED_RECORDS_STAY_BUFFERED_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_JOURNAL_FLUSH_FAILED_RECORDS_STAY_BUFFERED_META);
 pub(super) static CACHE_JOURNAL_FLUSH_FAILED_RECORDS_STAY_BUFFERED_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.journal.flush.failed.records.stay.buffered",
+        "client.cache.journal_flush_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -44,7 +44,7 @@ static CACHE_COMPACTION_FAILED_JOURNAL_LEFT_UNCOMPACTED_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_COMPACTION_FAILED_JOURNAL_LEFT_UNCOMPACTED_META);
 pub(super) static CACHE_COMPACTION_FAILED_JOURNAL_LEFT_UNCOMPACTED_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.compaction.failed.journal.left.uncompacted",
+        "client.cache.compaction_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -61,7 +61,7 @@ static CACHE_JOURNAL_BUFFER_EXCEEDED_ITS_CAP_UNDER_SUSTAINED_FREE_SITE: DefaultC
 pub(super) static CACHE_JOURNAL_BUFFER_EXCEEDED_ITS_CAP_UNDER_SUSTAINED_FREE_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.cache.journal.buffer.exceeded.its.cap.under.sustained.free",
+    "client.cache.journal_buffer_overflow",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -77,7 +77,7 @@ static CACHE_JOURNAL_FLUSH_REFUSED_BY_THE_FREE_SPACE_WATERMARK_SITE: DefaultCall
     DefaultCallsite::new(&CACHE_JOURNAL_FLUSH_REFUSED_BY_THE_FREE_SPACE_WATERMARK_META);
 pub(super) static CACHE_JOURNAL_FLUSH_REFUSED_BY_THE_FREE_SPACE_WATERMARK_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.journal.flush.refused.by.the.free.space.watermark",
+        "client.cache.journal_flush_low_space",
         "granary_client::event",
         Level::DEBUG,
         Some(file!()),
@@ -94,7 +94,7 @@ static CACHE_COMPACTION_REFUSED_BY_THE_FREE_SPACE_WATERMARK_SNAPSHOT_SITE: Defau
 pub(super) static CACHE_COMPACTION_REFUSED_BY_THE_FREE_SPACE_WATERMARK_SNAPSHOT_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.cache.compaction.refused.by.the.free.space.watermark.snapshot",
+    "client.cache.compaction_low_space",
     "granary_client::event",
     Level::DEBUG,
     Some(file!()),
@@ -111,7 +111,7 @@ static CACHE_COMPACTION_REFUSED_BY_THE_FREE_SPACE_WATERMARK_BEFORE_SITE: Default
 pub(super) static CACHE_COMPACTION_REFUSED_BY_THE_FREE_SPACE_WATERMARK_BEFORE_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.cache.compaction.refused.by.the.free.space.watermark.before",
+    "client.cache.journal_truncate_low_space",
     "granary_client::event",
     Level::DEBUG,
     Some(file!()),
@@ -127,7 +127,7 @@ static CACHE_EVICTION_FOUND_NOTHING_LEFT_TO_EVICT_THE_INSERT_SITE: DefaultCallsi
     DefaultCallsite::new(&CACHE_EVICTION_FOUND_NOTHING_LEFT_TO_EVICT_THE_INSERT_META);
 pub(super) static CACHE_EVICTION_FOUND_NOTHING_LEFT_TO_EVICT_THE_INSERT_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.eviction.found.nothing.left.to.evict.the.insert",
+        "client.cache.eviction_exhausted",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -143,7 +143,7 @@ static CACHE_INSERT_THE_OBJECT_PATH_HAS_NO_FANOUT_PARENT_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_INSERT_THE_OBJECT_PATH_HAS_NO_FANOUT_PARENT_META);
 pub(super) static CACHE_INSERT_THE_OBJECT_PATH_HAS_NO_FANOUT_PARENT_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.insert.the.object.path.has.no.fanout.parent",
+        "client.cache.insert_parentless",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -159,7 +159,7 @@ static CACHE_INSERT_REFUSED_THE_OBJECT_FANOUT_IS_NOT_A_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_INSERT_REFUSED_THE_OBJECT_FANOUT_IS_NOT_A_META);
 pub(super) static CACHE_INSERT_REFUSED_THE_OBJECT_FANOUT_IS_NOT_A_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.insert.refused.the.object.fanout.is.not.a",
+        "client.cache.insert_bad_fanout",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -176,7 +176,7 @@ static CACHE_INSERT_DECLINED_A_DIRECTORY_OCCUPIES_THE_OBJECT_PATH_SITE: DefaultC
 pub(super) static CACHE_INSERT_DECLINED_A_DIRECTORY_OCCUPIES_THE_OBJECT_PATH_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.cache.insert.declined.a.directory.occupies.the.object.path",
+    "client.cache.insert_directory_collision",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -192,7 +192,7 @@ static CACHE_INSERT_A_FOREIGN_ENTRY_SITS_AT_THE_OBJECT_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_INSERT_A_FOREIGN_ENTRY_SITS_AT_THE_OBJECT_META);
 pub(super) static CACHE_INSERT_A_FOREIGN_ENTRY_SITS_AT_THE_OBJECT_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.insert.a.foreign.entry.sits.at.the.object",
+        "client.cache.insert_foreign_entry",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -208,7 +208,7 @@ static CACHE_INSERT_FAILED_TO_INSPECT_THE_OBJECT_PATH_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_INSERT_FAILED_TO_INSPECT_THE_OBJECT_PATH_META);
 pub(super) static CACHE_INSERT_FAILED_TO_INSPECT_THE_OBJECT_PATH_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.insert.failed.to.inspect.the.object.path",
+        "client.cache.insert_inspect_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -224,7 +224,7 @@ static CACHE_INSERT_REFUSED_OBJECT_IS_LARGER_THAN_THE_WHOLE_SITE: DefaultCallsit
     DefaultCallsite::new(&CACHE_INSERT_REFUSED_OBJECT_IS_LARGER_THAN_THE_WHOLE_META);
 pub(super) static CACHE_INSERT_REFUSED_OBJECT_IS_LARGER_THAN_THE_WHOLE_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.insert.refused.object.is.larger.than.the.whole",
+        "client.cache.insert_over_quota",
         "granary_client::event",
         Level::DEBUG,
         Some(file!()),
@@ -240,7 +240,7 @@ static CACHE_INSERT_FAILED_TO_STAGE_THE_OBJECT_NOTHING_WAS_SITE: DefaultCallsite
     DefaultCallsite::new(&CACHE_INSERT_FAILED_TO_STAGE_THE_OBJECT_NOTHING_WAS_META);
 pub(super) static CACHE_INSERT_FAILED_TO_STAGE_THE_OBJECT_NOTHING_WAS_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.insert.failed.to.stage.the.object.nothing.was",
+        "client.cache.insert_stage_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -256,7 +256,7 @@ static CACHE_INSERT_REFUSED_BY_THE_FREE_SPACE_WATERMARK_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_INSERT_REFUSED_BY_THE_FREE_SPACE_WATERMARK_META);
 pub(super) static CACHE_INSERT_REFUSED_BY_THE_FREE_SPACE_WATERMARK_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.insert.refused.by.the.free.space.watermark",
+        "client.cache.insert_low_space",
         "granary_client::event",
         Level::DEBUG,
         Some(file!()),
@@ -272,7 +272,7 @@ static CACHE_INSERT_FAILED_TO_CREATE_ITS_FANOUT_DIRECTORY_SITE: DefaultCallsite 
     DefaultCallsite::new(&CACHE_INSERT_FAILED_TO_CREATE_ITS_FANOUT_DIRECTORY_META);
 pub(super) static CACHE_INSERT_FAILED_TO_CREATE_ITS_FANOUT_DIRECTORY_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.insert.failed.to.create.its.fanout.directory",
+        "client.cache.insert_fanout_create_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -287,7 +287,7 @@ pub(super) static CACHE_INSERT_FAILED_TO_CREATE_ITS_FANOUT_DIRECTORY_META: Metad
 static CACHE_INSERT_FAILED_TO_WRITE_THE_OBJECT_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_INSERT_FAILED_TO_WRITE_THE_OBJECT_META);
 pub(super) static CACHE_INSERT_FAILED_TO_WRITE_THE_OBJECT_META: Metadata<'static> = Metadata::new(
-    "client.cache.insert.failed.to.write.the.object",
+    "client.cache.insert_write_failed",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -303,7 +303,7 @@ static CACHE_INSERT_OBJECT_TOO_LARGE_TO_INDEX_THE_FILE_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_INSERT_OBJECT_TOO_LARGE_TO_INDEX_THE_FILE_META);
 pub(super) static CACHE_INSERT_OBJECT_TOO_LARGE_TO_INDEX_THE_FILE_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.insert.object.too.large.to.index.the.file",
+        "client.cache.insert_unindexed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -319,7 +319,7 @@ static CACHE_ROOT_WRITE_SKIPPED_THE_ROOT_PATH_HAS_NO_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_ROOT_WRITE_SKIPPED_THE_ROOT_PATH_HAS_NO_META);
 pub(super) static CACHE_ROOT_WRITE_SKIPPED_THE_ROOT_PATH_HAS_NO_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.root.write.skipped.the.root.path.has.no",
+        "client.cache.root_write_parentless",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -335,7 +335,7 @@ static CACHE_ROOT_WRITE_SKIPPED_THE_VOLUME_DIRECTORY_IS_NOT_SITE: DefaultCallsit
     DefaultCallsite::new(&CACHE_ROOT_WRITE_SKIPPED_THE_VOLUME_DIRECTORY_IS_NOT_META);
 pub(super) static CACHE_ROOT_WRITE_SKIPPED_THE_VOLUME_DIRECTORY_IS_NOT_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.root.write.skipped.the.volume.directory.is.not",
+        "client.cache.root_write_bad_volume_dir",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -352,7 +352,7 @@ static CACHE_ROOT_WRITE_SKIPPED_A_DIRECTORY_OCCUPIES_THE_DESTINATION_SITE: Defau
 pub(super) static CACHE_ROOT_WRITE_SKIPPED_A_DIRECTORY_OCCUPIES_THE_DESTINATION_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.cache.root.write.skipped.a.directory.occupies.the.destination",
+    "client.cache.root_write_directory_collision",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -368,7 +368,7 @@ static CACHE_ROOT_WRITE_A_FOREIGN_ENTRY_SITS_AT_THE_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_ROOT_WRITE_A_FOREIGN_ENTRY_SITS_AT_THE_META);
 pub(super) static CACHE_ROOT_WRITE_A_FOREIGN_ENTRY_SITS_AT_THE_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.root.write.a.foreign.entry.sits.at.the",
+        "client.cache.root_write_foreign_entry",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -384,7 +384,7 @@ static CACHE_ROOT_WRITE_SKIPPED_THE_DESTINATION_COULD_NOT_BE_SITE: DefaultCallsi
     DefaultCallsite::new(&CACHE_ROOT_WRITE_SKIPPED_THE_DESTINATION_COULD_NOT_BE_META);
 pub(super) static CACHE_ROOT_WRITE_SKIPPED_THE_DESTINATION_COULD_NOT_BE_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.root.write.skipped.the.destination.could.not.be",
+        "client.cache.root_write_unclassified",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -400,7 +400,7 @@ static CACHE_ROOT_WRITE_REFUSED_BY_THE_FREE_SPACE_WATERMARK_SITE: DefaultCallsit
     DefaultCallsite::new(&CACHE_ROOT_WRITE_REFUSED_BY_THE_FREE_SPACE_WATERMARK_META);
 pub(super) static CACHE_ROOT_WRITE_REFUSED_BY_THE_FREE_SPACE_WATERMARK_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.root.write.refused.by.the.free.space.watermark",
+        "client.cache.root_write_low_space",
         "granary_client::event",
         Level::DEBUG,
         Some(file!()),
@@ -416,7 +416,7 @@ static CACHE_ROOT_WRITE_FAILED_TO_CREATE_ITS_VOLUME_DIRECTORY_SITE: DefaultCalls
     DefaultCallsite::new(&CACHE_ROOT_WRITE_FAILED_TO_CREATE_ITS_VOLUME_DIRECTORY_META);
 pub(super) static CACHE_ROOT_WRITE_FAILED_TO_CREATE_ITS_VOLUME_DIRECTORY_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.root.write.failed.to.create.its.volume.directory",
+        "client.cache.root_write_volume_create_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -431,7 +431,7 @@ pub(super) static CACHE_ROOT_WRITE_FAILED_TO_CREATE_ITS_VOLUME_DIRECTORY_META: M
 static CACHE_ROOT_WRITE_FAILED_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_ROOT_WRITE_FAILED_META);
 pub(super) static CACHE_ROOT_WRITE_FAILED_META: Metadata<'static> = Metadata::new(
-    "client.cache.root.write.failed",
+    "client.cache.root_write_failed",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -447,7 +447,7 @@ static ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_REFUSING_SITE: DefaultCalls
     DefaultCallsite::new(&ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_REFUSING_META);
 pub(super) static ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_REFUSING_META: Metadata<'static> =
     Metadata::new(
-        "client.anchor.floor.candidate.is.an.absent.class.seq.refusing",
+        "client.anchor.floor_absent_class",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -463,7 +463,7 @@ static HINT_TOKEN_IS_EMPTY_AN_ETAG_LESS_BACKEND_RETAINING_SITE: DefaultCallsite 
     DefaultCallsite::new(&HINT_TOKEN_IS_EMPTY_AN_ETAG_LESS_BACKEND_RETAINING_META);
 pub(super) static HINT_TOKEN_IS_EMPTY_AN_ETAG_LESS_BACKEND_RETAINING_META: Metadata<'static> =
     Metadata::new(
-        "client.hint.token.is.empty.an.etag.less.backend.retaining",
+        "client.anchor.hint_token_empty",
         "granary_client::event",
         Level::DEBUG,
         Some(file!()),
@@ -479,7 +479,7 @@ static HINT_IS_UNPERSISTABLE_TOKEN_BYTES_LENGTH_STAMP_SIGN_OR_SITE: DefaultCalls
     DefaultCallsite::new(&HINT_IS_UNPERSISTABLE_TOKEN_BYTES_LENGTH_STAMP_SIGN_OR_META);
 pub(super) static HINT_IS_UNPERSISTABLE_TOKEN_BYTES_LENGTH_STAMP_SIGN_OR_META: Metadata<'static> =
     Metadata::new(
-        "client.hint.is.unpersistable.token.bytes.length.stamp.sign.or",
+        "client.anchor.hint_unpersistable",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -495,7 +495,7 @@ static CACHE_ANCHOR_WRITE_FAILED_TO_CREATE_ITS_DIRECTORY_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_ANCHOR_WRITE_FAILED_TO_CREATE_ITS_DIRECTORY_META);
 pub(super) static CACHE_ANCHOR_WRITE_FAILED_TO_CREATE_ITS_DIRECTORY_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.anchor.write.failed.to.create.its.directory",
+        "client.cache.anchor_dir_create_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -510,7 +510,7 @@ pub(super) static CACHE_ANCHOR_WRITE_FAILED_TO_CREATE_ITS_DIRECTORY_META: Metada
 static CACHE_ANCHOR_WRITE_FAILED_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_ANCHOR_WRITE_FAILED_META);
 pub(super) static CACHE_ANCHOR_WRITE_FAILED_META: Metadata<'static> = Metadata::new(
-    "client.cache.anchor.write.failed",
+    "client.cache.anchor_write_failed",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -526,7 +526,7 @@ static MOUNT_ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_SITE: DefaultCallsite
     DefaultCallsite::new(&MOUNT_ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_META);
 pub(super) static MOUNT_ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_META: Metadata<'static> =
     Metadata::new(
-        "client.mount.anchor.floor.candidate.is.an.absent.class.seq",
+        "client.mount.anchor_floor_absent_class",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -542,7 +542,7 @@ static CACHE_ROOT_EVICTION_SKIPPED_THE_ROOT_PATH_HAS_NO_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_ROOT_EVICTION_SKIPPED_THE_ROOT_PATH_HAS_NO_META);
 pub(super) static CACHE_ROOT_EVICTION_SKIPPED_THE_ROOT_PATH_HAS_NO_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.root.eviction.skipped.the.root.path.has.no",
+        "client.cache.root_evict_parentless",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -558,7 +558,7 @@ static CACHE_ROOT_EVICTION_SKIPPED_THE_VOLUME_DIRECTORY_IS_NOT_SITE: DefaultCall
     DefaultCallsite::new(&CACHE_ROOT_EVICTION_SKIPPED_THE_VOLUME_DIRECTORY_IS_NOT_META);
 pub(super) static CACHE_ROOT_EVICTION_SKIPPED_THE_VOLUME_DIRECTORY_IS_NOT_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.root.eviction.skipped.the.volume.directory.is.not",
+        "client.cache.root_evict_bad_volume_dir",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -574,7 +574,7 @@ static CACHE_ROOT_EVICTION_FAILED_TO_REMOVE_THE_FILE_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_ROOT_EVICTION_FAILED_TO_REMOVE_THE_FILE_META);
 pub(super) static CACHE_ROOT_EVICTION_FAILED_TO_REMOVE_THE_FILE_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.root.eviction.failed.to.remove.the.file",
+        "client.cache.root_evict_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -590,7 +590,7 @@ static CACHE_GUARD_PRESENT_AT_OPEN_THE_PREVIOUS_WRITER_DID_SITE: DefaultCallsite
     DefaultCallsite::new(&CACHE_GUARD_PRESENT_AT_OPEN_THE_PREVIOUS_WRITER_DID_META);
 pub(super) static CACHE_GUARD_PRESENT_AT_OPEN_THE_PREVIOUS_WRITER_DID_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.guard.present.at.open.the.previous.writer.did",
+        "client.cache.unclean_close",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -606,7 +606,7 @@ static CACHE_LOCK_HELD_BY_ANOTHER_PROCESS_OPENING_READ_ONLY_SITE: DefaultCallsit
     DefaultCallsite::new(&CACHE_LOCK_HELD_BY_ANOTHER_PROCESS_OPENING_READ_ONLY_META);
 pub(super) static CACHE_LOCK_HELD_BY_ANOTHER_PROCESS_OPENING_READ_ONLY_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.lock.held.by.another.process.opening.read.only",
+        "client.cache.locked_read_only",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -622,7 +622,7 @@ static CACHE_READ_REFUSED_THE_OBJECT_FANOUT_IS_NOT_A_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_READ_REFUSED_THE_OBJECT_FANOUT_IS_NOT_A_META);
 pub(super) static CACHE_READ_REFUSED_THE_OBJECT_FANOUT_IS_NOT_A_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.read.refused.the.object.fanout.is.not.a",
+        "client.cache.read_bad_fanout",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -639,7 +639,7 @@ static CACHE_OBJECT_FAILED_HASH_VERIFICATION_UNLINKING_AND_EVICTING_SITE: Defaul
 pub(super) static CACHE_OBJECT_FAILED_HASH_VERIFICATION_UNLINKING_AND_EVICTING_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.cache.object.failed.hash.verification.unlinking.and.evicting",
+    "client.cache.object_hash_mismatch",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -655,7 +655,7 @@ static CACHE_OBJECT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_SITE: DefaultCallsite 
     DefaultCallsite::new(&CACHE_OBJECT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META);
 pub(super) static CACHE_OBJECT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.object.exceeds.the.size.bound.treating.it.as",
+        "client.cache.object_oversized",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -671,7 +671,7 @@ static CACHED_ROOT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHED_ROOT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META);
 pub(super) static CACHED_ROOT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META: Metadata<'static> =
     Metadata::new(
-        "client.cached.root.exceeds.the.size.bound.treating.it.as",
+        "client.cache.root_oversized",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -687,7 +687,7 @@ static CACHE_MAINTAIN_JOURNAL_FLUSH_FAILED_SKIPPING_COMPACTION_THIS_CYCLE_SITE: 
     DefaultCallsite::new(&CACHE_MAINTAIN_JOURNAL_FLUSH_FAILED_SKIPPING_COMPACTION_THIS_CYCLE_META);
 pub(super) static CACHE_MAINTAIN_JOURNAL_FLUSH_FAILED_SKIPPING_COMPACTION_THIS_CYCLE_META:
     Metadata<'static> = Metadata::new(
-    "client.cache.maintain.journal.flush.failed.skipping.compaction.this.cycle",
+    "client.cache.maintain_flush_failed",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -702,7 +702,7 @@ pub(super) static CACHE_MAINTAIN_JOURNAL_FLUSH_FAILED_SKIPPING_COMPACTION_THIS_C
 static CACHE_MAINTAIN_COMPACTION_FAILED_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_MAINTAIN_COMPACTION_FAILED_META);
 pub(super) static CACHE_MAINTAIN_COMPACTION_FAILED_META: Metadata<'static> = Metadata::new(
-    "client.cache.maintain.compaction.failed",
+    "client.cache.maintain_compaction_failed",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -718,7 +718,7 @@ static SET_IN_THE_ENVIRONMENT_AND_IGNORED_THE_DIRECT_S3_SITE: DefaultCallsite =
     DefaultCallsite::new(&SET_IN_THE_ENVIRONMENT_AND_IGNORED_THE_DIRECT_S3_META);
 pub(super) static SET_IN_THE_ENVIRONMENT_AND_IGNORED_THE_DIRECT_S3_META: Metadata<'static> =
     Metadata::new(
-        "client.set.in.the.environment.and.ignored.the.direct.s3",
+        "client.transport.proxy_variable_ignored",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -734,7 +734,7 @@ static WIRE_SNAPSHOT_PUBLISH_THE_TEMP_FILE_COULD_NOT_BE_SITE: DefaultCallsite =
     DefaultCallsite::new(&WIRE_SNAPSHOT_PUBLISH_THE_TEMP_FILE_COULD_NOT_BE_META);
 pub(super) static WIRE_SNAPSHOT_PUBLISH_THE_TEMP_FILE_COULD_NOT_BE_META: Metadata<'static> =
     Metadata::new(
-        "client.wire.snapshot.publish.the.temp.file.could.not.be",
+        "client.snapshot.temp_file_left",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -750,7 +750,7 @@ static A_CACHE_DIR_IS_PRESENT_BUT_A_TRANSPORT_DOWN_SITE: DefaultCallsite =
     DefaultCallsite::new(&A_CACHE_DIR_IS_PRESENT_BUT_A_TRANSPORT_DOWN_META);
 pub(super) static A_CACHE_DIR_IS_PRESENT_BUT_A_TRANSPORT_DOWN_META: Metadata<'static> =
     Metadata::new(
-        "client.a.cache.dir.is.present.but.a.transport.down",
+        "client.transport.degraded_serve_keyless",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -766,7 +766,7 @@ static THE_TRANSPORT_GAVE_NO_ANSWER_FALLING_BACK_TO_THE_SITE: DefaultCallsite =
     DefaultCallsite::new(&THE_TRANSPORT_GAVE_NO_ANSWER_FALLING_BACK_TO_THE_META);
 pub(super) static THE_TRANSPORT_GAVE_NO_ANSWER_FALLING_BACK_TO_THE_META: Metadata<'static> =
     Metadata::new(
-        "client.the.transport.gave.no.answer.falling.back.to.the",
+        "client.transport.cached_head_fallback",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -782,7 +782,7 @@ static STORE_AN_OBJECT_PATH_HAS_NO_FANOUT_PARENT_REPORTING_SITE: DefaultCallsite
     DefaultCallsite::new(&STORE_AN_OBJECT_PATH_HAS_NO_FANOUT_PARENT_REPORTING_META);
 pub(super) static STORE_AN_OBJECT_PATH_HAS_NO_FANOUT_PARENT_REPORTING_META: Metadata<'static> =
     Metadata::new(
-        "client.store.an.object.path.has.no.fanout.parent.reporting",
+        "client.store.object_parentless",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -798,7 +798,7 @@ static STORE_AN_OBJECT_FANOUT_IS_NOT_A_REAL_DIRECTORY_SITE: DefaultCallsite =
     DefaultCallsite::new(&STORE_AN_OBJECT_FANOUT_IS_NOT_A_REAL_DIRECTORY_META);
 pub(super) static STORE_AN_OBJECT_FANOUT_IS_NOT_A_REAL_DIRECTORY_META: Metadata<'static> =
     Metadata::new(
-        "client.store.an.object.fanout.is.not.a.real.directory",
+        "client.store.object_bad_fanout",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -814,7 +814,7 @@ static STORE_AN_OBJECT_LEAF_IS_NOT_A_REGULAR_FILE_SITE: DefaultCallsite =
     DefaultCallsite::new(&STORE_AN_OBJECT_LEAF_IS_NOT_A_REGULAR_FILE_META);
 pub(super) static STORE_AN_OBJECT_LEAF_IS_NOT_A_REGULAR_FILE_META: Metadata<'static> =
     Metadata::new(
-        "client.store.an.object.leaf.is.not.a.regular.file",
+        "client.store.object_irregular_leaf",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -830,7 +830,7 @@ static STORE_AN_OBJECT_LEAF_COULD_NOT_BE_CLASSIFIED_REPORTING_SITE: DefaultCalls
     DefaultCallsite::new(&STORE_AN_OBJECT_LEAF_COULD_NOT_BE_CLASSIFIED_REPORTING_META);
 pub(super) static STORE_AN_OBJECT_LEAF_COULD_NOT_BE_CLASSIFIED_REPORTING_META: Metadata<'static> =
     Metadata::new(
-        "client.store.an.object.leaf.could.not.be.classified.reporting",
+        "client.store.object_leaf_unclassified",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -845,7 +845,7 @@ pub(super) static STORE_AN_OBJECT_LEAF_COULD_NOT_BE_CLASSIFIED_REPORTING_META: M
 static STORE_PUT_THE_OBJECT_FANOUT_IS_NOT_A_REAL_SITE: DefaultCallsite =
     DefaultCallsite::new(&STORE_PUT_THE_OBJECT_FANOUT_IS_NOT_A_REAL_META);
 pub(super) static STORE_PUT_THE_OBJECT_FANOUT_IS_NOT_A_REAL_META: Metadata<'static> = Metadata::new(
-    "client.store.put.the.object.fanout.is.not.a.real",
+    "client.store.put_bad_fanout",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -860,7 +860,7 @@ pub(super) static STORE_PUT_THE_OBJECT_FANOUT_IS_NOT_A_REAL_META: Metadata<'stat
 static STORE_PUT_AN_OBJECT_LEAF_IS_NOT_A_REGULAR_SITE: DefaultCallsite =
     DefaultCallsite::new(&STORE_PUT_AN_OBJECT_LEAF_IS_NOT_A_REGULAR_META);
 pub(super) static STORE_PUT_AN_OBJECT_LEAF_IS_NOT_A_REGULAR_META: Metadata<'static> = Metadata::new(
-    "client.store.put.an.object.leaf.is.not.a.regular",
+    "client.store.put_irregular_leaf",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -875,7 +875,7 @@ pub(super) static STORE_PUT_AN_OBJECT_LEAF_IS_NOT_A_REGULAR_META: Metadata<'stat
 static STORE_GET_THE_OBJECT_FANOUT_IS_NOT_A_REAL_SITE: DefaultCallsite =
     DefaultCallsite::new(&STORE_GET_THE_OBJECT_FANOUT_IS_NOT_A_REAL_META);
 pub(super) static STORE_GET_THE_OBJECT_FANOUT_IS_NOT_A_REAL_META: Metadata<'static> = Metadata::new(
-    "client.store.get.the.object.fanout.is.not.a.real",
+    "client.store.get_bad_fanout",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -891,7 +891,7 @@ static STORE_ESTABLISHED_OPEN_TXN_IS_NOT_A_REAL_DIRECTORY_SITE: DefaultCallsite 
     DefaultCallsite::new(&STORE_ESTABLISHED_OPEN_TXN_IS_NOT_A_REAL_DIRECTORY_META);
 pub(super) static STORE_ESTABLISHED_OPEN_TXN_IS_NOT_A_REAL_DIRECTORY_META: Metadata<'static> =
     Metadata::new(
-        "client.store.established.open.txn.is.not.a.real.directory",
+        "client.store.open_bad_txn_dir",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -907,7 +907,7 @@ static STORE_ESTABLISHED_OPEN_AN_ORPHANED_TXN_ENTRY_COULD_NOT_SITE: DefaultCalls
     DefaultCallsite::new(&STORE_ESTABLISHED_OPEN_AN_ORPHANED_TXN_ENTRY_COULD_NOT_META);
 pub(super) static STORE_ESTABLISHED_OPEN_AN_ORPHANED_TXN_ENTRY_COULD_NOT_META: Metadata<'static> =
     Metadata::new(
-        "client.store.established.open.an.orphaned.txn.entry.could.not",
+        "client.store.open_txn_orphan_stuck",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -923,7 +923,7 @@ static STORE_ESTABLISHED_OPEN_SWEPT_ORPHANED_TXN_STAGING_FILES_SITE: DefaultCall
     DefaultCallsite::new(&STORE_ESTABLISHED_OPEN_SWEPT_ORPHANED_TXN_STAGING_FILES_META);
 pub(super) static STORE_ESTABLISHED_OPEN_SWEPT_ORPHANED_TXN_STAGING_FILES_META: Metadata<'static> =
     Metadata::new(
-        "client.store.established.open.swept.orphaned.txn.staging.files",
+        "client.store.open_txn_swept",
         "granary_client::event",
         Level::DEBUG,
         Some(file!()),
@@ -938,7 +938,7 @@ pub(super) static STORE_ESTABLISHED_OPEN_SWEPT_ORPHANED_TXN_STAGING_FILES_META: 
 static SEAM_ATTEMPT_FAILED_RETRYING_ONCE_SITE: DefaultCallsite =
     DefaultCallsite::new(&SEAM_ATTEMPT_FAILED_RETRYING_ONCE_META);
 pub(super) static SEAM_ATTEMPT_FAILED_RETRYING_ONCE_META: Metadata<'static> = Metadata::new(
-    "client.seam.attempt.failed.retrying.once",
+    "client.seam.attempt_retry",
     "granary_client::event",
     Level::DEBUG,
     Some(file!()),
@@ -953,7 +953,7 @@ pub(super) static SEAM_ATTEMPT_FAILED_RETRYING_ONCE_META: Metadata<'static> = Me
 static WRITABLE_SHUTDOWN_COORDINATION_FAILED_SITE: DefaultCallsite =
     DefaultCallsite::new(&WRITABLE_SHUTDOWN_COORDINATION_FAILED_META);
 pub(super) static WRITABLE_SHUTDOWN_COORDINATION_FAILED_META: Metadata<'static> = Metadata::new(
-    "client.writable.shutdown.coordination.failed",
+    "client.writable.shutdown_coordination_failed",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -970,7 +970,7 @@ static MOUNT_SESSION_SHUTDOWN_CLOSING_THE_CACHE_FAILED_THE_CRASH_SITE: DefaultCa
 pub(super) static MOUNT_SESSION_SHUTDOWN_CLOSING_THE_CACHE_FAILED_THE_CRASH_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.mount.session.shutdown.closing.the.cache.failed.the.crash",
+    "client.mount.shutdown_cache_close_failed",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -986,7 +986,7 @@ static MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_SITE: DefaultCallsi
     DefaultCallsite::new(&MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META);
 pub(super) static MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META: Metadata<'static> =
     Metadata::new(
-        "client.mount.startup.preamble.counters.before.the.read.phase",
+        "client.mount.startup_counters",
         "granary_client::event",
         Level::INFO,
         Some(file!()),
@@ -1019,7 +1019,7 @@ static MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_SITE: DefaultCallsit
     DefaultCallsite::new(&MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META);
 pub(super) static MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META: Metadata<'static> =
     Metadata::new(
-        "client.mount.teardown.read.path.counters.for.the.read.phase",
+        "client.mount.read_counters",
         "granary_client::event",
         Level::INFO,
         Some(file!()),
@@ -1059,7 +1059,7 @@ static MOUNT_SESSION_DROP_CLOSING_THE_CACHE_FAILED_THE_CRASH_SITE: DefaultCallsi
     DefaultCallsite::new(&MOUNT_SESSION_DROP_CLOSING_THE_CACHE_FAILED_THE_CRASH_META);
 pub(super) static MOUNT_SESSION_DROP_CLOSING_THE_CACHE_FAILED_THE_CRASH_META: Metadata<'static> =
     Metadata::new(
-        "client.mount.session.drop.closing.the.cache.failed.the.crash",
+        "client.mount.drop_cache_close_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1075,7 +1075,7 @@ static CACHE_ANCHOR_FILE_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_SITE: DefaultCallsit
     DefaultCallsite::new(&CACHE_ANCHOR_FILE_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_META);
 pub(super) static CACHE_ANCHOR_FILE_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.anchor.file.exceeds.the.size.bound.treating.it",
+        "client.cache.anchor_oversized",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1091,7 +1091,7 @@ static CACHE_ANCHOR_FILE_FAILED_STRICT_PARSE_TREATING_IT_AS_SITE: DefaultCallsit
     DefaultCallsite::new(&CACHE_ANCHOR_FILE_FAILED_STRICT_PARSE_TREATING_IT_AS_META);
 pub(super) static CACHE_ANCHOR_FILE_FAILED_STRICT_PARSE_TREATING_IT_AS_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.anchor.file.failed.strict.parse.treating.it.as",
+        "client.cache.anchor_unparsable",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1107,7 +1107,7 @@ static MOUNT_ANCHOR_FILE_CARRIES_A_HINT_LINE_WHICH_ITS_SITE: DefaultCallsite =
     DefaultCallsite::new(&MOUNT_ANCHOR_FILE_CARRIES_A_HINT_LINE_WHICH_ITS_META);
 pub(super) static MOUNT_ANCHOR_FILE_CARRIES_A_HINT_LINE_WHICH_ITS_META: Metadata<'static> =
     Metadata::new(
-        "client.mount.anchor.file.carries.a.hint.line.which.its",
+        "client.mount.anchor_hint_line",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1123,7 +1123,7 @@ static REFUSING_TO_UNLINK_AN_OBJECT_PATH_THAT_HAS_NO_SITE: DefaultCallsite =
     DefaultCallsite::new(&REFUSING_TO_UNLINK_AN_OBJECT_PATH_THAT_HAS_NO_META);
 pub(super) static REFUSING_TO_UNLINK_AN_OBJECT_PATH_THAT_HAS_NO_META: Metadata<'static> =
     Metadata::new(
-        "client.refusing.to.unlink.an.object.path.that.has.no",
+        "client.object.unlink_parentless",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1139,7 +1139,7 @@ static REFUSING_TO_UNLINK_AN_OBJECT_THROUGH_A_FOREIGN_FANOUT_SITE: DefaultCallsi
     DefaultCallsite::new(&REFUSING_TO_UNLINK_AN_OBJECT_THROUGH_A_FOREIGN_FANOUT_META);
 pub(super) static REFUSING_TO_UNLINK_AN_OBJECT_THROUGH_A_FOREIGN_FANOUT_META: Metadata<'static> =
     Metadata::new(
-        "client.refusing.to.unlink.an.object.through.a.foreign.fanout",
+        "client.object.unlink_foreign_fanout",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1155,7 +1155,7 @@ static REFUSING_TO_UNLINK_AN_OBJECT_UNDER_A_FANOUT_THAT_SITE: DefaultCallsite =
     DefaultCallsite::new(&REFUSING_TO_UNLINK_AN_OBJECT_UNDER_A_FANOUT_THAT_META);
 pub(super) static REFUSING_TO_UNLINK_AN_OBJECT_UNDER_A_FANOUT_THAT_META: Metadata<'static> =
     Metadata::new(
-        "client.refusing.to.unlink.an.object.under.a.fanout.that",
+        "client.object.unlink_unclassified_fanout",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1171,7 +1171,7 @@ static AN_OBJECT_LEAF_COULD_NOT_BE_UNLINKED_IT_STAYS_SITE: DefaultCallsite =
     DefaultCallsite::new(&AN_OBJECT_LEAF_COULD_NOT_BE_UNLINKED_IT_STAYS_META);
 pub(super) static AN_OBJECT_LEAF_COULD_NOT_BE_UNLINKED_IT_STAYS_META: Metadata<'static> =
     Metadata::new(
-        "client.an.object.leaf.could.not.be.unlinked.it.stays",
+        "client.object.unlink_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1187,7 +1187,7 @@ static COLD_REBUILD_WALK_SKIPPING_A_NON_DIGEST_FILE_NAME_SITE: DefaultCallsite =
     DefaultCallsite::new(&COLD_REBUILD_WALK_SKIPPING_A_NON_DIGEST_FILE_NAME_META);
 pub(super) static COLD_REBUILD_WALK_SKIPPING_A_NON_DIGEST_FILE_NAME_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.skipping.a.non.digest.file.name",
+        "client.rebuild.skip_non_digest_name",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1203,7 +1203,7 @@ static COLD_REBUILD_WALK_SKIPPING_A_FILE_WHOSE_NAME_DOES_SITE: DefaultCallsite =
     DefaultCallsite::new(&COLD_REBUILD_WALK_SKIPPING_A_FILE_WHOSE_NAME_DOES_META);
 pub(super) static COLD_REBUILD_WALK_SKIPPING_A_FILE_WHOSE_NAME_DOES_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.skipping.a.file.whose.name.does",
+        "client.rebuild.skip_misplaced_name",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1219,7 +1219,7 @@ pub(super) static COLD_REBUILD_WALK_SKIPPING_AN_ENTRY_WHOSE_METADATA_COULD_SITE:
     DefaultCallsite::new(&COLD_REBUILD_WALK_SKIPPING_AN_ENTRY_WHOSE_METADATA_COULD_META);
 pub(super) static COLD_REBUILD_WALK_SKIPPING_AN_ENTRY_WHOSE_METADATA_COULD_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.skipping.an.entry.whose.metadata.could",
+        "client.rebuild.skip_unreadable_metadata",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1235,7 +1235,7 @@ static COLD_REBUILD_WALK_SKIPPING_A_NON_REGULAR_FILE_ENTRY_SITE: DefaultCallsite
     DefaultCallsite::new(&COLD_REBUILD_WALK_SKIPPING_A_NON_REGULAR_FILE_ENTRY_META);
 pub(super) static COLD_REBUILD_WALK_SKIPPING_A_NON_REGULAR_FILE_ENTRY_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.skipping.a.non.regular.file.entry",
+        "client.rebuild.skip_irregular_file",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1251,7 +1251,7 @@ static COLD_REBUILD_WALK_SKIPPING_AN_OVERSIZED_FOREIGN_FILE_SITE: DefaultCallsit
     DefaultCallsite::new(&COLD_REBUILD_WALK_SKIPPING_AN_OVERSIZED_FOREIGN_FILE_META);
 pub(super) static COLD_REBUILD_WALK_SKIPPING_AN_OVERSIZED_FOREIGN_FILE_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.skipping.an.oversized.foreign.file",
+        "client.rebuild.skip_oversized_file",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1267,7 +1267,7 @@ static COLD_REBUILD_WALK_SKIPPING_A_SIZE_THAT_CANNOT_FIT_SITE: DefaultCallsite =
     DefaultCallsite::new(&COLD_REBUILD_WALK_SKIPPING_A_SIZE_THAT_CANNOT_FIT_META);
 pub(super) static COLD_REBUILD_WALK_SKIPPING_A_SIZE_THAT_CANNOT_FIT_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.skipping.a.size.that.cannot.fit",
+        "client.rebuild.skip_unindexable_size",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1283,7 +1283,7 @@ static COLD_REBUILD_WALK_SKIPPING_A_NON_FANOUT_ENTRY_UNDER_SITE: DefaultCallsite
     DefaultCallsite::new(&COLD_REBUILD_WALK_SKIPPING_A_NON_FANOUT_ENTRY_UNDER_META);
 pub(super) static COLD_REBUILD_WALK_SKIPPING_A_NON_FANOUT_ENTRY_UNDER_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.skipping.a.non.fanout.entry.under",
+        "client.rebuild.skip_non_fanout_name",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1299,7 +1299,7 @@ static COLD_REBUILD_WALK_SKIPPING_A_FANOUT_ENTRY_WHOSE_TYPE_SITE: DefaultCallsit
     DefaultCallsite::new(&COLD_REBUILD_WALK_SKIPPING_A_FANOUT_ENTRY_WHOSE_TYPE_META);
 pub(super) static COLD_REBUILD_WALK_SKIPPING_A_FANOUT_ENTRY_WHOSE_TYPE_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.skipping.a.fanout.entry.whose.type",
+        "client.rebuild.skip_unreadable_fanout",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1315,7 +1315,7 @@ static COLD_REBUILD_WALK_SKIPPING_A_NON_DIRECTORY_ENTRY_UNDER_SITE: DefaultCalls
     DefaultCallsite::new(&COLD_REBUILD_WALK_SKIPPING_A_NON_DIRECTORY_ENTRY_UNDER_META);
 pub(super) static COLD_REBUILD_WALK_SKIPPING_A_NON_DIRECTORY_ENTRY_UNDER_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.skipping.a.non.directory.entry.under",
+        "client.rebuild.skip_non_directory",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1331,7 +1331,7 @@ static COLD_REBUILD_WALK_THE_ADOPTION_CAP_WAS_REACHED_THE_SITE: DefaultCallsite 
     DefaultCallsite::new(&COLD_REBUILD_WALK_THE_ADOPTION_CAP_WAS_REACHED_THE_META);
 pub(super) static COLD_REBUILD_WALK_THE_ADOPTION_CAP_WAS_REACHED_THE_META: Metadata<'static> =
     Metadata::new(
-        "client.cold.rebuild.walk.the.adoption.cap.was.reached.the",
+        "client.rebuild.adoption_cap_reached",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1348,7 +1348,7 @@ static COLD_REBUILD_WALK_SNAPSHOT_REWRITE_AND_JOURNAL_RESET_REFUSED_SITE: Defaul
 pub(super) static COLD_REBUILD_WALK_SNAPSHOT_REWRITE_AND_JOURNAL_RESET_REFUSED_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.cold.rebuild.walk.snapshot.rewrite.and.journal.reset.refused",
+    "client.rebuild.rewrite_low_space",
     "granary_client::event",
     Level::DEBUG,
     Some(file!()),
@@ -1364,7 +1364,7 @@ static CACHE_INDEX_FILE_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_SITE: DefaultCallsite
     DefaultCallsite::new(&CACHE_INDEX_FILE_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_META);
 pub(super) static CACHE_INDEX_FILE_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.index.file.exceeds.the.size.bound.treating.it",
+        "client.cache.index_oversized",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1380,7 +1380,7 @@ static CACHE_INDEX_FILE_GREW_PAST_THE_SIZE_BOUND_BETWEEN_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_INDEX_FILE_GREW_PAST_THE_SIZE_BOUND_BETWEEN_META);
 pub(super) static CACHE_INDEX_FILE_GREW_PAST_THE_SIZE_BOUND_BETWEEN_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.index.file.grew.past.the.size.bound.between",
+        "client.cache.index_grew_during_read",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1396,7 +1396,7 @@ static CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_SITE: DefaultCall
     DefaultCallsite::new(&CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_META);
 pub(super) static CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.snapshot.present.with.no.journal.a.creation.crash",
+        "client.cache.journal_recreated",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1412,7 +1412,7 @@ static CACHE_WRITER_OPEN_AN_ORPHANED_TXN_ENTRY_COULD_NOT_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_WRITER_OPEN_AN_ORPHANED_TXN_ENTRY_COULD_NOT_META);
 pub(super) static CACHE_WRITER_OPEN_AN_ORPHANED_TXN_ENTRY_COULD_NOT_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.writer.open.an.orphaned.txn.entry.could.not",
+        "client.cache.open_txn_orphan_stuck",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1428,7 +1428,7 @@ static CACHE_WRITER_OPEN_SWEPT_ORPHANED_TXN_STAGING_FILES_SITE: DefaultCallsite 
     DefaultCallsite::new(&CACHE_WRITER_OPEN_SWEPT_ORPHANED_TXN_STAGING_FILES_META);
 pub(super) static CACHE_WRITER_OPEN_SWEPT_ORPHANED_TXN_STAGING_FILES_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.writer.open.swept.orphaned.txn.staging.files",
+        "client.cache.open_txn_swept",
         "granary_client::event",
         Level::DEBUG,
         Some(file!()),
@@ -1468,7 +1468,7 @@ static GRAN_MOUNT_UNMOUNT_FAILED_FALLING_BACK_TO_A_LAZY_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_UNMOUNT_FAILED_FALLING_BACK_TO_A_LAZY_META);
 pub(super) static GRAN_MOUNT_UNMOUNT_FAILED_FALLING_BACK_TO_A_LAZY_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.unmount.failed.falling.back.to.a.lazy",
+        "client.mount.unmount_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1484,7 +1484,7 @@ static GRAN_MOUNT_THE_MOUNT_WAS_LAZILY_DETACHED_MNT_DETACH_SITE: DefaultCallsite
     DefaultCallsite::new(&GRAN_MOUNT_THE_MOUNT_WAS_LAZILY_DETACHED_MNT_DETACH_META);
 pub(super) static GRAN_MOUNT_THE_MOUNT_WAS_LAZILY_DETACHED_MNT_DETACH_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.the.mount.was.lazily.detached.mnt.detach",
+        "client.mount.lazy_detach",
         "granary_client::event",
         Level::INFO,
         Some(file!()),
@@ -1500,7 +1500,7 @@ static GRAN_MOUNT_BOTH_THE_PLAIN_UNMOUNT_AND_THE_MNT_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_BOTH_THE_PLAIN_UNMOUNT_AND_THE_MNT_META);
 pub(super) static GRAN_MOUNT_BOTH_THE_PLAIN_UNMOUNT_AND_THE_MNT_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.both.the.plain.unmount.and.the.mnt",
+        "client.mount.detach_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1517,7 +1517,7 @@ static GRAN_MOUNT_A_SIGNAL_READINESS_REPORT_NEVER_ARRIVED_BEFORE_SITE: DefaultCa
 pub(super) static GRAN_MOUNT_A_SIGNAL_READINESS_REPORT_NEVER_ARRIVED_BEFORE_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.gran.mount.a.signal.readiness.report.never.arrived.before",
+    "client.mount.signal_readiness_missing",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -1533,7 +1533,7 @@ static GRAN_MOUNT_A_CACHED_ROOT_AND_THE_WIRE_ROOT_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_A_CACHED_ROOT_AND_THE_WIRE_ROOT_META);
 pub(super) static GRAN_MOUNT_A_CACHED_ROOT_AND_THE_WIRE_ROOT_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.a.cached.root.and.the.wire.root",
+        "client.mount.root_mismatch",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1549,7 +1549,7 @@ static GRAN_MOUNT_COULD_NOT_BUILD_A_RUNTIME_FOR_SIGINT_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_COULD_NOT_BUILD_A_RUNTIME_FOR_SIGINT_META);
 pub(super) static GRAN_MOUNT_COULD_NOT_BUILD_A_RUNTIME_FOR_SIGINT_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.could.not.build.a.runtime.for.sigint",
+        "client.mount.sigint_runtime_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1565,7 +1565,7 @@ static GRAN_MOUNT_COULD_NOT_REGISTER_A_SIGINT_HANDLER_THIS_SITE: DefaultCallsite
     DefaultCallsite::new(&GRAN_MOUNT_COULD_NOT_REGISTER_A_SIGINT_HANDLER_THIS_META);
 pub(super) static GRAN_MOUNT_COULD_NOT_REGISTER_A_SIGINT_HANDLER_THIS_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.could.not.register.a.sigint.handler.this",
+        "client.mount.sigint_handler_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1581,7 +1581,7 @@ static GRAN_MOUNT_THE_SIGINT_STREAM_ENDED_WITHOUT_DELIVERING_A_SITE: DefaultCall
     DefaultCallsite::new(&GRAN_MOUNT_THE_SIGINT_STREAM_ENDED_WITHOUT_DELIVERING_A_META);
 pub(super) static GRAN_MOUNT_THE_SIGINT_STREAM_ENDED_WITHOUT_DELIVERING_A_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.the.sigint.stream.ended.without.delivering.a",
+        "client.mount.sigint_stream_ended",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1597,7 +1597,7 @@ static GRAN_MOUNT_COULD_NOT_BUILD_A_RUNTIME_FOR_SIGTERM_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_COULD_NOT_BUILD_A_RUNTIME_FOR_SIGTERM_META);
 pub(super) static GRAN_MOUNT_COULD_NOT_BUILD_A_RUNTIME_FOR_SIGTERM_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.could.not.build.a.runtime.for.sigterm",
+        "client.mount.sigterm_runtime_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1613,7 +1613,7 @@ static GRAN_MOUNT_COULD_NOT_REGISTER_A_SIGTERM_HANDLER_THIS_SITE: DefaultCallsit
     DefaultCallsite::new(&GRAN_MOUNT_COULD_NOT_REGISTER_A_SIGTERM_HANDLER_THIS_META);
 pub(super) static GRAN_MOUNT_COULD_NOT_REGISTER_A_SIGTERM_HANDLER_THIS_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.could.not.register.a.sigterm.handler.this",
+        "client.mount.sigterm_handler_failed",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1630,7 +1630,7 @@ static GRAN_MOUNT_DETACH_TARGET_UNAVAILABLE_LAZY_DETACH_CANNOT_BE_SITE: DefaultC
 pub(super) static GRAN_MOUNT_DETACH_TARGET_UNAVAILABLE_LAZY_DETACH_CANNOT_BE_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.gran.mount.detach.target.unavailable.lazy.detach.cannot.be",
+    "client.mount.detach_target_unavailable",
     "granary_client::event",
     Level::WARN,
     Some(file!()),
@@ -1645,7 +1645,7 @@ pub(super) static GRAN_MOUNT_DETACH_TARGET_UNAVAILABLE_LAZY_DETACH_CANNOT_BE_MET
 static GRAN_MOUNT_RECEIVED_SIGNAL_UNMOUNTING_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_RECEIVED_SIGNAL_UNMOUNTING_META);
 pub(super) static GRAN_MOUNT_RECEIVED_SIGNAL_UNMOUNTING_META: Metadata<'static> = Metadata::new(
-    "client.gran.mount.received.signal.unmounting",
+    "client.mount.signal_unmount",
     "granary_client::event",
     Level::INFO,
     Some(file!()),
@@ -1661,7 +1661,7 @@ static GRAN_MOUNT_THE_FUSE_SESSION_ENDED_WITH_AN_ERROR_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_THE_FUSE_SESSION_ENDED_WITH_AN_ERROR_META);
 pub(super) static GRAN_MOUNT_THE_FUSE_SESSION_ENDED_WITH_AN_ERROR_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.the.fuse.session.ended.with.an.error",
+        "client.mount.session_error",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1694,7 +1694,7 @@ static GRAN_MOUNT_THE_FUSE_SESSION_THREAD_PANICKED_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_THE_FUSE_SESSION_THREAD_PANICKED_META);
 pub(super) static GRAN_MOUNT_THE_FUSE_SESSION_THREAD_PANICKED_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.the.fuse.session.thread.panicked",
+        "client.mount.session_panic",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1710,7 +1710,7 @@ static GRAN_MOUNT_COULD_NOT_CAPTURE_THE_MOUNT_IDENTITY_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_COULD_NOT_CAPTURE_THE_MOUNT_IDENTITY_META);
 pub(super) static GRAN_MOUNT_COULD_NOT_CAPTURE_THE_MOUNT_IDENTITY_META: Metadata<'static> =
     Metadata::new(
-        "client.gran.mount.could.not.capture.the.mount.identity",
+        "client.mount.identity_unavailable",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1727,7 +1727,7 @@ static GRAN_MOUNT_THE_FUSE_SESSION_ENDED_ECONNABORTED_RACING_ITS_UNMOUNT_SITE: D
 pub(super) static GRAN_MOUNT_THE_FUSE_SESSION_ENDED_ECONNABORTED_RACING_ITS_UNMOUNT_META: Metadata<
     'static,
 > = Metadata::new(
-    "client.gran.mount.the.fuse.session.ended.econnaborted.racing.its.unmount",
+    "client.mount.session_aborted",
     "granary_client::event",
     Level::DEBUG,
     Some(file!()),
@@ -1743,7 +1743,7 @@ static SYNC_REGISTRATION_TIMING_SAMPLE_UNAVAILABLE_SITE: DefaultCallsite =
     DefaultCallsite::new(&SYNC_REGISTRATION_TIMING_SAMPLE_UNAVAILABLE_META);
 pub(super) static SYNC_REGISTRATION_TIMING_SAMPLE_UNAVAILABLE_META: Metadata<'static> =
     Metadata::new(
-        "client.sync.registration.timing.sample.unavailable",
+        "client.sync.registration_timing_unavailable",
         "granary_client::event",
         Level::DEBUG,
         Some(file!()),
@@ -1919,74 +1919,74 @@ pub(in crate::observe::boundary) fn domain(
     text: &str,
 ) -> Option<bool> {
     Some(match meta.name() {
-        "client.cache.journal.is.broken.after.a.failed.reopen.mid" => match name {
+        "client.cache.journal_orphaned" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "Cache journal appends stopped after a journal replacement attempt failed. Some cache changes may be missing from the on-disk index."
             }
             _ => false,
         },
-        "client.cache.journal.flush.failed.records.stay.buffered" => match name {
+        "client.cache.journal_flush_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache journal flush failed; records stay buffered",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.compaction.failed.journal.left.uncompacted" => match name {
+        "client.cache.compaction_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache compaction failed",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.journal.buffer.exceeded.its.cap.under.sustained.free" => match name {
+        "client.cache.journal_buffer_overflow" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache journal buffer exceeded its cap under sustained free-space refusal; dropping buffered records. The OBJECTS on disk stay correct and hash-verifiable; the INDEX now under-counts them, and nothing repairs that automatically — ordinary reads do not adopt a healthy unindexed object, and `gran verify` reports the divergence without fixing it. A cold rebuild (or removing the cache directory) is what resolves it."
             }
             _ => false,
         },
-        "client.cache.journal.flush.refused.by.the.free.space.watermark" => match name {
+        "client.cache.journal_flush_low_space" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache journal flush refused by the free-space watermark; records stay buffered"
             }
             _ => false,
         },
-        "client.cache.compaction.refused.by.the.free.space.watermark.snapshot" => match name {
+        "client.cache.compaction_low_space" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache compaction refused by the free-space watermark; snapshot left stale"
             }
             _ => false,
         },
-        "client.cache.compaction.refused.by.the.free.space.watermark.before" => match name {
+        "client.cache.journal_truncate_low_space" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache compaction refused by the free-space watermark before truncating the journal; the snapshot already advanced, so the next open safely replays a stale-but-idempotent journal"
             }
             _ => false,
         },
-        "client.cache.eviction.found.nothing.left.to.evict.the.insert" => match name {
+        "client.cache.eviction_exhausted" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache eviction found nothing left to evict; the insert that needed the room is declined rather than writing over quota"
             }
             _ => false,
         },
-        "client.cache.insert.the.object.path.has.no.fanout.parent" => match name {
+        "client.cache.insert_parentless" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache insert: the object path has no fanout parent",
             "id" => text == "<object>",
             _ => false,
         },
-        "client.cache.insert.refused.the.object.fanout.is.not.a" => match name {
+        "client.cache.insert_bad_fanout" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache insert refused: the object fanout is not a real directory",
             "id" => text == "<object>",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.insert.declined.a.directory.occupies.the.object.path" => match name {
+        "client.cache.insert_directory_collision" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache insert declined: a DIRECTORY occupies the object path, which no write can replace; nothing is evicted and nothing is written"
@@ -1995,7 +1995,7 @@ pub(in crate::observe::boundary) fn domain(
             "path" => text == "<file>",
             _ => false,
         },
-        "client.cache.insert.a.foreign.entry.sits.at.the.object" => match name {
+        "client.cache.insert_foreign_entry" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache insert: a foreign entry sits at the object path; if this write goes through, the atomic rename replaces that NAME (never what it points at) — the size, eviction and watermark gates below can still decline it"
@@ -2004,20 +2004,20 @@ pub(in crate::observe::boundary) fn domain(
             "path" => text == "<file>",
             _ => false,
         },
-        "client.cache.insert.failed.to.inspect.the.object.path" => match name {
+        "client.cache.insert_inspect_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache insert failed to inspect the object path",
             "id" => text == "<object>",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.insert.refused.object.is.larger.than.the.whole" => match name {
+        "client.cache.insert_over_quota" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache insert refused: object is larger than the whole quota",
             "id" => text == "<object>",
             _ => false,
         },
-        "client.cache.insert.failed.to.stage.the.object.nothing.was" => match name {
+        "client.cache.insert_stage_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache insert failed to stage the object; nothing was evicted, and any staged bytes were removed or left under txn/ for the next sweep"
@@ -2026,27 +2026,27 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.insert.refused.by.the.free.space.watermark" => match name {
+        "client.cache.insert_low_space" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache insert refused by the free-space watermark",
             "id" => text == "<object>",
             _ => false,
         },
-        "client.cache.insert.failed.to.create.its.fanout.directory" => match name {
+        "client.cache.insert_fanout_create_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache insert failed to create its fanout directory",
             "id" => text == "<object>",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.insert.failed.to.write.the.object" => match name {
+        "client.cache.insert_write_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache insert failed to write the object",
             "id" => text == "<object>",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.insert.object.too.large.to.index.the.file" => match name {
+        "client.cache.insert_unindexed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache insert: object too large to index; the file is cached but stays UNINDEXED (the single-object crash window's own shape; gran verify REPORTS it, and nothing re-indexes it short of a cold rebuild)"
@@ -2054,13 +2054,13 @@ pub(in crate::observe::boundary) fn domain(
             "id" => text == "<object>",
             _ => false,
         },
-        "client.cache.root.write.skipped.the.root.path.has.no" => match name {
+        "client.cache.root_write_parentless" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache root write skipped: the root path has no volume parent",
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.cache.root.write.skipped.the.volume.directory.is.not" => match name {
+        "client.cache.root_write_bad_volume_dir" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache root write skipped: the volume directory is not a real directory, so nothing below it describes this cache"
@@ -2069,7 +2069,7 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.root.write.skipped.a.directory.occupies.the.destination" => match name {
+        "client.cache.root_write_directory_collision" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache root write skipped: a DIRECTORY occupies the destination, which no write can replace"
@@ -2078,7 +2078,7 @@ pub(in crate::observe::boundary) fn domain(
             "path" => text == "<file>",
             _ => false,
         },
-        "client.cache.root.write.a.foreign.entry.sits.at.the" => match name {
+        "client.cache.root_write_foreign_entry" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache root write: a foreign entry sits at the destination; if this write goes through, the atomic rename replaces that NAME (never what it points at) — the free-space watermark below can still decline it"
@@ -2087,7 +2087,7 @@ pub(in crate::observe::boundary) fn domain(
             "path" => text == "<file>",
             _ => false,
         },
-        "client.cache.root.write.skipped.the.destination.could.not.be" => match name {
+        "client.cache.root_write_unclassified" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache root write skipped: the destination could not be classified, so put-if-absent cannot know whether a root is already there"
@@ -2096,27 +2096,27 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.root.write.refused.by.the.free.space.watermark" => match name {
+        "client.cache.root_write_low_space" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache root write refused by the free-space watermark",
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.cache.root.write.failed.to.create.its.volume.directory" => match name {
+        "client.cache.root_write_volume_create_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache root write failed to create its volume directory",
             "volume" => text == "<volume>",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.root.write.failed" => match name {
+        "client.cache.root_write_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache root write failed",
             "volume" => text == "<volume>",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.anchor.floor.candidate.is.an.absent.class.seq.refusing" => match name {
+        "client.anchor.floor_absent_class" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "anchor floor candidate is an absent-class seq; refusing to persist it"
@@ -2124,7 +2124,7 @@ pub(in crate::observe::boundary) fn domain(
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.hint.token.is.empty.an.etag.less.backend.retaining" => match name {
+        "client.anchor.hint_token_empty" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "hint token is empty (an ETag-less backend); retaining the prior persisted hint — expected, not a warning"
@@ -2132,7 +2132,7 @@ pub(in crate::observe::boundary) fn domain(
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.hint.is.unpersistable.token.bytes.length.stamp.sign.or" => match name {
+        "client.anchor.hint_unpersistable" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "hint is unpersistable (token bytes/length, stamp sign, or absent-class seq); retaining the prior persisted hint instead — the floor still writes"
@@ -2140,21 +2140,21 @@ pub(in crate::observe::boundary) fn domain(
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.cache.anchor.write.failed.to.create.its.directory" => match name {
+        "client.cache.anchor_dir_create_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache anchor write failed to create its directory",
             "volume" => text == "<volume>",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.anchor.write.failed" => match name {
+        "client.cache.anchor_write_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache anchor write failed",
             "volume" => text == "<volume>",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.mount.anchor.floor.candidate.is.an.absent.class.seq" => match name {
+        "client.mount.anchor_floor_absent_class" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "mount anchor floor candidate is an absent-class seq; refusing to persist it"
@@ -2162,13 +2162,13 @@ pub(in crate::observe::boundary) fn domain(
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.cache.root.eviction.skipped.the.root.path.has.no" => match name {
+        "client.cache.root_evict_parentless" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache root eviction skipped: the root path has no volume parent",
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.cache.root.eviction.skipped.the.volume.directory.is.not" => match name {
+        "client.cache.root_evict_bad_volume_dir" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache root eviction skipped: the volume directory is not a real directory"
@@ -2177,14 +2177,14 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.root.eviction.failed.to.remove.the.file" => match name {
+        "client.cache.root_evict_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache root eviction failed to remove the file",
             "volume" => text == "<volume>",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.guard.present.at.open.the.previous.writer.did" => match name {
+        "client.cache.unclean_close" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache guard present at open: the previous writer did not close cleanly; replaying the journal to reconcile"
@@ -2192,13 +2192,13 @@ pub(in crate::observe::boundary) fn domain(
             "root" => text == "<cache-root>",
             _ => false,
         },
-        "client.cache.lock.held.by.another.process.opening.read.only" => match name {
+        "client.cache.locked_read_only" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache lock held by another process; opening read-only degraded",
             "root" => text == "<cache-root>",
             _ => false,
         },
-        "client.cache.read.refused.the.object.fanout.is.not.a" => match name {
+        "client.cache.read_bad_fanout" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache read refused: the object fanout is not a real directory, so nothing below it belongs to this cache"
@@ -2207,13 +2207,13 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.object.failed.hash.verification.unlinking.and.evicting" => match name {
+        "client.cache.object_hash_mismatch" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache object failed hash verification; unlinking and evicting",
             "id" => text == "<object>",
             _ => false,
         },
-        "client.cache.object.exceeds.the.size.bound.treating.it.as" => match name {
+        "client.cache.object_oversized" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache object exceeds the size bound; treating it as a miss and unlinking"
@@ -2221,13 +2221,13 @@ pub(in crate::observe::boundary) fn domain(
             "id" => text == "<object>",
             _ => false,
         },
-        "client.cached.root.exceeds.the.size.bound.treating.it.as" => match name {
+        "client.cache.root_oversized" => match name {
             "event" => text == meta.name(),
             "message" => text == "cached root exceeds the size bound; treating it as a miss",
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.cache.maintain.journal.flush.failed.skipping.compaction.this.cycle" => match name {
+        "client.cache.maintain_flush_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache maintain: journal flush failed; skipping compaction this cycle"
@@ -2235,13 +2235,13 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.maintain.compaction.failed" => match name {
+        "client.cache.maintain_compaction_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache maintain: compaction failed",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.set.in.the.environment.and.ignored.the.direct.s3" => match name {
+        "client.transport.proxy_variable_ignored" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "set in the environment and ignored: the direct-S3 route connects directly"
@@ -2260,7 +2260,7 @@ pub(in crate::observe::boundary) fn domain(
             ),
             _ => false,
         },
-        "client.wire.snapshot.publish.the.temp.file.could.not.be" => match name {
+        "client.snapshot.temp_file_left" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "wire-snapshot publish: the temp file could not be removed after a successful hard_link — the destination is published and correct; the temp name is a leftover, not a failure"
@@ -2269,7 +2269,7 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.a.cache.dir.is.present.but.a.transport.down" => match name {
+        "client.transport.degraded_serve_keyless" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "a cache dir is present, but a transport-down degraded serve requires the volume's root key to verify what it returns; this reader holds none, so the transport failure is returned unchanged"
@@ -2277,7 +2277,7 @@ pub(in crate::observe::boundary) fn domain(
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.the.transport.gave.no.answer.falling.back.to.the" => match name {
+        "client.transport.cached_head_fallback" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "the transport gave no answer; falling back to the cache's last verified head for this volume (possibly stale) — the read fails closed if the cache cannot fully satisfy it"
@@ -2286,7 +2286,7 @@ pub(in crate::observe::boundary) fn domain(
             "age" => text == "unknown",
             _ => false,
         },
-        "client.store.an.object.path.has.no.fanout.parent.reporting" => match name {
+        "client.store.object_parentless" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "store: an object path has no fanout parent; reporting the object absent"
@@ -2294,7 +2294,7 @@ pub(in crate::observe::boundary) fn domain(
             "path" => text == "<file>",
             _ => false,
         },
-        "client.store.an.object.fanout.is.not.a.real.directory" => match name {
+        "client.store.object_bad_fanout" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "store: an object fanout is not a real directory; reporting the object absent"
@@ -2303,13 +2303,13 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.store.an.object.leaf.is.not.a.regular.file" => match name {
+        "client.store.object_irregular_leaf" => match name {
             "event" => text == meta.name(),
             "message" => text == "store: an object leaf is not a regular file; reporting it absent",
             "path" => text == "<file>",
             _ => false,
         },
-        "client.store.an.object.leaf.could.not.be.classified.reporting" => match name {
+        "client.store.object_leaf_unclassified" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "store: an object leaf could not be classified; reporting it absent"
@@ -2318,7 +2318,7 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.store.put.the.object.fanout.is.not.a.real" => match name {
+        "client.store.put_bad_fanout" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "store put: the object fanout is not a real directory; refusing rather than writing or classifying through it"
@@ -2327,7 +2327,7 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.store.put.an.object.leaf.is.not.a.regular" => match name {
+        "client.store.put_irregular_leaf" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "store put: an object leaf is not a regular file; refusing rather than renaming over it"
@@ -2335,7 +2335,7 @@ pub(in crate::observe::boundary) fn domain(
             "path" => text == "<file>",
             _ => false,
         },
-        "client.store.get.the.object.fanout.is.not.a.real" => match name {
+        "client.store.get_bad_fanout" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "store get: the object fanout is not a real directory; refusing rather than reading through it"
@@ -2344,7 +2344,7 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.store.established.open.txn.is.not.a.real.directory" => match name {
+        "client.store.open_bad_txn_dir" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "store established open: txn/ is not a real directory (symlink or other); refusing the open rather than sweeping through it"
@@ -2352,7 +2352,7 @@ pub(in crate::observe::boundary) fn domain(
             "path" => text == "<directory>",
             _ => false,
         },
-        "client.store.established.open.an.orphaned.txn.entry.could.not" => match name {
+        "client.store.open_txn_orphan_stuck" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "store established open: an orphaned txn/ entry could not be removed; skipping it — the staging NAME it occupies stays wedged for the pid that would use it"
@@ -2361,12 +2361,12 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.store.established.open.swept.orphaned.txn.staging.files" => match name {
+        "client.store.open_txn_swept" => match name {
             "event" => text == meta.name(),
             "message" => text == "store established open: swept orphaned txn/ staging files",
             _ => false,
         },
-        "client.seam.attempt.failed.retrying.once" => match name {
+        "client.seam.attempt_retry" => match name {
             "event" => text == meta.name(),
             "message" => text == "seam attempt failed; retrying once",
             "seam" => matches!(
@@ -2391,13 +2391,13 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.writable.shutdown.coordination.failed" => match name {
+        "client.writable.shutdown_coordination_failed" => match name {
             "event" => text == meta.name(),
             "message" => text == "WritableShutdownCoordinationFailed",
             "coordination" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.mount.session.shutdown.closing.the.cache.failed.the.crash" => match name {
+        "client.mount.shutdown_cache_close_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "mount session shutdown: closing the cache failed; the crash guard may remain"
@@ -2406,18 +2406,18 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.mount.startup.preamble.counters.before.the.read.phase" => match name {
+        "client.mount.startup_counters" => match name {
             "event" => text == meta.name(),
             "message" => text == "mount startup: preamble counters before the read phase",
             _ => false,
         },
-        "client.mount.teardown.read.path.counters.for.the.read.phase" => match name {
+        "client.mount.read_counters" => match name {
             "event" => text == meta.name(),
             "message" => text == "mount teardown: read-path counters for the read phase",
             "via" => matches!(text, "shutdown" | "drop"),
             _ => false,
         },
-        "client.mount.session.drop.closing.the.cache.failed.the.crash" => match name {
+        "client.mount.drop_cache_close_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "mount session drop: closing the cache failed; the crash guard may remain"
@@ -2426,19 +2426,19 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.anchor.file.exceeds.the.size.bound.treating.it" => match name {
+        "client.cache.anchor_oversized" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache anchor file exceeds the size bound; treating it as absent",
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.cache.anchor.file.failed.strict.parse.treating.it.as" => match name {
+        "client.cache.anchor_unparsable" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache anchor file failed strict parse; treating it as absent",
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.mount.anchor.file.carries.a.hint.line.which.its" => match name {
+        "client.mount.anchor_hint_line" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "mount anchor file carries a hint line, which its grammar forbids; treating it as absent"
@@ -2446,7 +2446,7 @@ pub(in crate::observe::boundary) fn domain(
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.refusing.to.unlink.an.object.path.that.has.no" => match name {
+        "client.object.unlink_parentless" => match name {
             "event" => text == meta.name(),
             "message" => text == "refusing to unlink an object path that has no fanout parent",
             "path" => text == "<file>",
@@ -2456,7 +2456,7 @@ pub(in crate::observe::boundary) fn domain(
             ),
             _ => false,
         },
-        "client.refusing.to.unlink.an.object.through.a.foreign.fanout" => match name {
+        "client.object.unlink_foreign_fanout" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "refusing to unlink an object through a foreign fanout directory; nothing on disk is touched"
@@ -2468,7 +2468,7 @@ pub(in crate::observe::boundary) fn domain(
             ),
             _ => false,
         },
-        "client.refusing.to.unlink.an.object.under.a.fanout.that" => match name {
+        "client.object.unlink_unclassified_fanout" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "refusing to unlink an object under a fanout that could not be classified; nothing on disk is touched and the object is still there"
@@ -2481,7 +2481,7 @@ pub(in crate::observe::boundary) fn domain(
             ),
             _ => false,
         },
-        "client.an.object.leaf.could.not.be.unlinked.it.stays" => match name {
+        "client.object.unlink_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "an object leaf could not be unlinked; it stays on disk as an unindexed residue, and this cache's accounting under-counts it until a cold rebuild re-adopts it or an operator removes it"
@@ -2494,13 +2494,13 @@ pub(in crate::observe::boundary) fn domain(
             ),
             _ => false,
         },
-        "client.cold.rebuild.walk.skipping.a.non.digest.file.name" => match name {
+        "client.rebuild.skip_non_digest_name" => match name {
             "event" => text == meta.name(),
             "message" => text == "cold rebuild walk: skipping a non-digest file name",
             "name" => text == "<name>",
             _ => false,
         },
-        "client.cold.rebuild.walk.skipping.a.file.whose.name.does" => match name {
+        "client.rebuild.skip_misplaced_name" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cold rebuild walk: skipping a file whose name does not match its fanout directory"
@@ -2508,7 +2508,7 @@ pub(in crate::observe::boundary) fn domain(
             "name" | "dir" => text == "<name>",
             _ => false,
         },
-        "client.cold.rebuild.walk.skipping.an.entry.whose.metadata.could" => match name {
+        "client.rebuild.skip_unreadable_metadata" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cold rebuild walk: skipping an entry whose metadata could not be read"
@@ -2517,19 +2517,19 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cold.rebuild.walk.skipping.a.non.regular.file.entry" => match name {
+        "client.rebuild.skip_irregular_file" => match name {
             "event" => text == meta.name(),
             "message" => text == "cold rebuild walk: skipping a non-regular-file entry",
             "path" => text == "<file>",
             _ => false,
         },
-        "client.cold.rebuild.walk.skipping.an.oversized.foreign.file" => match name {
+        "client.rebuild.skip_oversized_file" => match name {
             "event" => text == meta.name(),
             "message" => text == "cold rebuild walk: skipping an oversized foreign file",
             "path" => text == "<file>",
             _ => false,
         },
-        "client.cold.rebuild.walk.skipping.a.size.that.cannot.fit" => match name {
+        "client.rebuild.skip_unindexable_size" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cold rebuild walk: skipping a size that cannot fit the index format"
@@ -2537,13 +2537,13 @@ pub(in crate::observe::boundary) fn domain(
             "path" => text == "<file>",
             _ => false,
         },
-        "client.cold.rebuild.walk.skipping.a.non.fanout.entry.under" => match name {
+        "client.rebuild.skip_non_fanout_name" => match name {
             "event" => text == meta.name(),
             "message" => text == "cold rebuild walk: skipping a non-fanout entry under objects/",
             "name" => text == "<name>",
             _ => false,
         },
-        "client.cold.rebuild.walk.skipping.a.fanout.entry.whose.type" => match name {
+        "client.rebuild.skip_unreadable_fanout" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cold rebuild walk: skipping a fanout entry whose type could not be read"
@@ -2552,7 +2552,7 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cold.rebuild.walk.skipping.a.non.directory.entry.under" => match name {
+        "client.rebuild.skip_non_directory" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cold rebuild walk: skipping a non-directory entry under objects/ (a symlink to one included)"
@@ -2560,21 +2560,21 @@ pub(in crate::observe::boundary) fn domain(
             "path" => text == "<file>",
             _ => false,
         },
-        "client.cold.rebuild.walk.the.adoption.cap.was.reached.the" => match name {
+        "client.rebuild.adoption_cap_reached" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cold rebuild walk: the adoption cap was reached; the dropped entries' files stay on disk and stay hash-verifiable by path, and a get() for one still HITS — but it is not re-indexed by that read (touch_id no-ops for an untracked id and insert() returns early because the file exists), so it stays outside quota and LRU accounting. gran verify reports it as `adopted`; nothing repairs it short of raising the cap or removing the cache directory."
             }
             _ => false,
         },
-        "client.cold.rebuild.walk.snapshot.rewrite.and.journal.reset.refused" => match name {
+        "client.rebuild.rewrite_low_space" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cold rebuild walk: snapshot rewrite and journal reset refused together by the free-space watermark; neither was touched and the next open will simply walk again"
             }
             _ => false,
         },
-        "client.cache.index.file.exceeds.the.size.bound.treating.it" => match name {
+        "client.cache.index_oversized" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache index file exceeds the size bound; treating it as untrustworthy"
@@ -2583,7 +2583,7 @@ pub(in crate::observe::boundary) fn domain(
             "what" => matches!(text, "snapshot" | "journal" | "other"),
             _ => false,
         },
-        "client.cache.index.file.grew.past.the.size.bound.between" => match name {
+        "client.cache.index_grew_during_read" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache index file grew past the size bound between the stat and the read; treating it as untrustworthy"
@@ -2592,7 +2592,7 @@ pub(in crate::observe::boundary) fn domain(
             "what" => matches!(text, "snapshot" | "journal" | "other"),
             _ => false,
         },
-        "client.cache.snapshot.present.with.no.journal.a.creation.crash" => match name {
+        "client.cache.journal_recreated" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache snapshot present with no journal. Recreating an empty journal"
@@ -2600,7 +2600,7 @@ pub(in crate::observe::boundary) fn domain(
             "root" => text == "<cache-root>",
             _ => false,
         },
-        "client.cache.writer.open.an.orphaned.txn.entry.could.not" => match name {
+        "client.cache.open_txn_orphan_stuck" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache writer open: an orphaned txn/ entry could not be removed; skipping it — the staging NAME it occupies stays wedged for the pid that would use it"
@@ -2609,7 +2609,7 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.cache.writer.open.swept.orphaned.txn.staging.files" => match name {
+        "client.cache.open_txn_swept" => match name {
             "event" => text == meta.name(),
             "message" => text == "cache writer open: swept orphaned txn/ staging files",
             _ => false,
@@ -2620,7 +2620,7 @@ pub(in crate::observe::boundary) fn domain(
             "outcome" => matches!(text, "done" | "need" | "error"),
             _ => false,
         },
-        "client.gran.mount.unmount.failed.falling.back.to.a.lazy" => match name {
+        "client.mount.unmount_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: unmount failed; falling back to a lazy detach — the session thread is presumed wedged (still blocked reading /dev/fuse, since unmounting is what would have let it return) and will NOT be joined — joining a wedged thread is exactly what would hang this coordinator forever"
@@ -2628,14 +2628,14 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.gran.mount.the.mount.was.lazily.detached.mnt.detach" => match name {
+        "client.mount.lazy_detach" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: the mount was lazily detached (MNT_DETACH) after the plain unmount was refused; the FUSE connection itself may still outlive this process until every already-open file on it is closed"
             }
             _ => false,
         },
-        "client.gran.mount.both.the.plain.unmount.and.the.mnt" => match name {
+        "client.mount.detach_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: both the plain unmount and the MNT_DETACH fallback failed; the mount is likely still attached"
@@ -2643,14 +2643,14 @@ pub(in crate::observe::boundary) fn domain(
             "unmount_error" | "detach_error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.gran.mount.a.signal.readiness.report.never.arrived.before" => match name {
+        "client.mount.signal_readiness_missing" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: a signal-readiness report never arrived before Session::new (the producer thread ended before reporting, most likely a panic); proceeding without waiting for the other one"
             }
             _ => false,
         },
-        "client.gran.mount.a.cached.root.and.the.wire.root" => match name {
+        "client.mount.root_mismatch" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: a cached root and the wire root disagreed at open; served the wire root"
@@ -2659,14 +2659,14 @@ pub(in crate::observe::boundary) fn domain(
             "finding" => text == "<equivocation>",
             _ => false,
         },
-        "client.gran.mount.could.not.build.a.runtime.for.sigint" => match name {
+        "client.mount.sigint_runtime_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: could not build a runtime for SIGINT handling; this daemon is now deaf to SIGINT (SIGTERM and an external `gran umount` are still live)"
             }
             _ => false,
         },
-        "client.gran.mount.could.not.register.a.sigint.handler.this" => match name {
+        "client.mount.sigint_handler_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: could not register a SIGINT handler; this daemon is now deaf to SIGINT (SIGTERM and an external `gran umount` are still live)"
@@ -2674,28 +2674,28 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.gran.mount.the.sigint.stream.ended.without.delivering.a" => match name {
+        "client.mount.sigint_stream_ended" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: the SIGINT stream ended without delivering a signal; this daemon is now deaf to SIGINT (SIGTERM and an external `gran umount` are still live)"
             }
             _ => false,
         },
-        "client.gran.mount.could.not.build.a.runtime.for.sigterm" => match name {
+        "client.mount.sigterm_runtime_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: could not build a runtime for SIGTERM handling; this daemon is now deaf to SIGTERM — under systemd this means TimeoutStopSec then SIGKILL, which skips destroy/Cache::close entirely"
             }
             _ => false,
         },
-        "client.gran.mount.could.not.register.a.sigterm.handler.this" => match name {
+        "client.mount.sigterm_handler_failed" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: could not register a SIGTERM handler; this daemon is now deaf to SIGTERM — under systemd this means TimeoutStopSec then SIGKILL, which skips destroy/Cache::close entirely"
             }
             _ => false,
         },
-        "client.gran.mount.detach.target.unavailable.lazy.detach.cannot.be" => match name {
+        "client.mount.detach_target_unavailable" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: detach target unavailable; lazy detach cannot be attempted"
@@ -2703,13 +2703,13 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.gran.mount.received.signal.unmounting" => match name {
+        "client.mount.signal_unmount" => match name {
             "event" => text == meta.name(),
             "message" => text == "gran mount: received signal, unmounting",
             "signal" => matches!(text, "SIGINT" | "SIGTERM" | "other"),
             _ => false,
         },
-        "client.gran.mount.the.fuse.session.ended.with.an.error" => match name {
+        "client.mount.session_error" => match name {
             "event" => text == meta.name(),
             "message" => text == "gran mount: the FUSE session ended with an error",
             "error" => FailureClass::parse(text).is_some(),
@@ -2726,12 +2726,12 @@ pub(in crate::observe::boundary) fn domain(
                 .any(|member| member.as_str() == text),
             _ => false,
         },
-        "client.gran.mount.the.fuse.session.thread.panicked" => match name {
+        "client.mount.session_panic" => match name {
             "event" => text == meta.name(),
             "message" => text == "gran mount: the FUSE session thread panicked",
             _ => false,
         },
-        "client.gran.mount.could.not.capture.the.mount.identity" => match name {
+        "client.mount.identity_unavailable" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: could not capture the mount identity; a session end that races its unmount will report a failure"
@@ -2739,14 +2739,14 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.gran.mount.the.fuse.session.ended.econnaborted.racing.its.unmount" => match name {
+        "client.mount.session_aborted" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "gran mount: the FUSE session ended ECONNABORTED racing its unmount and the mount is gone; a clean end"
             }
             _ => false,
         },
-        "client.sync.registration.timing.sample.unavailable" => match name {
+        "client.sync.registration_timing_unavailable" => match name {
             "event" => text == meta.name(),
             "message" => text == "registration timing sample unavailable",
             _ => false,
@@ -2762,59 +2762,51 @@ pub(in crate::observe::boundary) fn path_class(
 ) -> Option<&'static str> {
     match (meta.name(), field) {
         (
-            "client.cache.insert.declined.a.directory.occupies.the.object.path"
-            | "client.cache.insert.a.foreign.entry.sits.at.the.object"
-            | "client.cache.root.write.skipped.a.directory.occupies.the.destination"
-            | "client.cache.root.write.a.foreign.entry.sits.at.the"
-            | "client.store.an.object.path.has.no.fanout.parent.reporting"
-            | "client.store.an.object.leaf.is.not.a.regular.file"
-            | "client.store.an.object.leaf.could.not.be.classified.reporting"
-            | "client.store.put.an.object.leaf.is.not.a.regular"
-            | "client.refusing.to.unlink.an.object.path.that.has.no"
-            | "client.an.object.leaf.could.not.be.unlinked.it.stays"
-            | "client.cold.rebuild.walk.skipping.an.entry.whose.metadata.could"
-            | "client.cold.rebuild.walk.skipping.a.non.regular.file.entry"
-            | "client.cold.rebuild.walk.skipping.an.oversized.foreign.file"
-            | "client.cold.rebuild.walk.skipping.a.size.that.cannot.fit"
-            | "client.cold.rebuild.walk.skipping.a.fanout.entry.whose.type"
-            | "client.cold.rebuild.walk.skipping.a.non.directory.entry.under"
-            | "client.cache.index.file.exceeds.the.size.bound.treating.it"
-            | "client.cache.index.file.grew.past.the.size.bound.between",
+            "client.cache.insert_directory_collision"
+            | "client.cache.insert_foreign_entry"
+            | "client.cache.root_write_directory_collision"
+            | "client.cache.root_write_foreign_entry"
+            | "client.store.object_parentless"
+            | "client.store.object_irregular_leaf"
+            | "client.store.object_leaf_unclassified"
+            | "client.store.put_irregular_leaf"
+            | "client.object.unlink_parentless"
+            | "client.object.unlink_failed"
+            | "client.rebuild.skip_unreadable_metadata"
+            | "client.rebuild.skip_irregular_file"
+            | "client.rebuild.skip_oversized_file"
+            | "client.rebuild.skip_unindexable_size"
+            | "client.rebuild.skip_unreadable_fanout"
+            | "client.rebuild.skip_non_directory"
+            | "client.cache.index_oversized"
+            | "client.cache.index_grew_during_read",
             "path",
         )
-        | ("client.wire.snapshot.publish.the.temp.file.could.not.be", "from" | "to") => {
-            Some("<file>")
-        }
+        | ("client.snapshot.temp_file_left", "from" | "to") => Some("<file>"),
         (
-            "client.cache.guard.present.at.open.the.previous.writer.did"
-            | "client.cache.lock.held.by.another.process.opening.read.only"
-            | "client.mount.session.shutdown.closing.the.cache.failed.the.crash"
-            | "client.mount.session.drop.closing.the.cache.failed.the.crash"
-            | "client.cache.snapshot.present.with.no.journal.a.creation.crash",
+            "client.cache.unclean_close"
+            | "client.cache.locked_read_only"
+            | "client.mount.shutdown_cache_close_failed"
+            | "client.mount.drop_cache_close_failed"
+            | "client.cache.journal_recreated",
             "root",
         ) => Some("<cache-root>"),
         (
-            "client.store.an.object.fanout.is.not.a.real.directory"
-            | "client.store.put.the.object.fanout.is.not.a.real"
-            | "client.store.get.the.object.fanout.is.not.a.real"
-            | "client.refusing.to.unlink.an.object.through.a.foreign.fanout"
-            | "client.refusing.to.unlink.an.object.under.a.fanout.that",
+            "client.store.object_bad_fanout"
+            | "client.store.put_bad_fanout"
+            | "client.store.get_bad_fanout"
+            | "client.object.unlink_foreign_fanout"
+            | "client.object.unlink_unclassified_fanout",
             "fanout",
         )
         | (
-            "client.store.established.open.txn.is.not.a.real.directory"
-            | "client.store.established.open.an.orphaned.txn.entry.could.not"
-            | "client.cache.writer.open.an.orphaned.txn.entry.could.not",
+            "client.store.open_bad_txn_dir"
+            | "client.store.open_txn_orphan_stuck"
+            | "client.cache.open_txn_orphan_stuck",
             "path",
         ) => Some("<directory>"),
-        (
-            "client.cold.rebuild.walk.skipping.a.non.digest.file.name"
-            | "client.cold.rebuild.walk.skipping.a.non.fanout.entry.under",
-            "name",
-        )
-        | ("client.cold.rebuild.walk.skipping.a.file.whose.name.does", "name" | "dir") => {
-            Some("<name>")
-        }
+        ("client.rebuild.skip_non_digest_name" | "client.rebuild.skip_non_fanout_name", "name")
+        | ("client.rebuild.skip_misplaced_name", "name" | "dir") => Some("<name>"),
         _ => None,
     }
 }
