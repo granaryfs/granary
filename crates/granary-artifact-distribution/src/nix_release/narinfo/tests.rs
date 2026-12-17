@@ -260,3 +260,84 @@ fn small_order_trusted_keys_are_refused() {
         .parse::<TrustedPublicKey>()
         .expect("the real cache key is not small-order");
 }
+
+/// Observed: `nix path-info --json --json-format 2` of content-addressed
+/// paths and one input-addressed path, and the uncompressed narinfo `nix copy`
+/// wrote for each content-addressed path, nix 2.34.6 (provenance in
+/// tests/fixtures/nix/content-address/README.md).
+const CA_ANSWER: &str =
+    include_str!("../../../tests/fixtures/nix/content-address/path-info-v2.json");
+const CA_NARINFO: [&str; 8] = [
+    include_str!(
+        "../../../tests/fixtures/nix/content-address/75fmqhzjxihay1iwn57i9fd0x6hca8kn.narinfo"
+    ),
+    include_str!(
+        "../../../tests/fixtures/nix/content-address/7da7iz50m7pzd9qzv2zspi7yv7vy39bz.narinfo"
+    ),
+    include_str!(
+        "../../../tests/fixtures/nix/content-address/8aihjbwjmzhb13h0j927ib65y26axbvy.narinfo"
+    ),
+    include_str!(
+        "../../../tests/fixtures/nix/content-address/8nmfz2pirapl5nhg0yscsr399v4m861k.narinfo"
+    ),
+    include_str!(
+        "../../../tests/fixtures/nix/content-address/gvjbm97rps59ycjgw23vqlbj1hvi9d32.narinfo"
+    ),
+    include_str!(
+        "../../../tests/fixtures/nix/content-address/j1m07ihjx8gpv08cf0szbk9crdsh4rrx.narinfo"
+    ),
+    include_str!(
+        "../../../tests/fixtures/nix/content-address/lvj39rpw7zvs3pvrhg9zc6rcyhriy7yh.narinfo"
+    ),
+    include_str!(
+        "../../../tests/fixtures/nix/content-address/n3jb07cbmhrk5bvb96i1vn28cp9l25sz.narinfo"
+    ),
+];
+/// Observed with git-hashing enabled: a method narinfo `CA` cannot carry.
+const GIT_ANSWER: &str =
+    include_str!("../../../tests/fixtures/nix/content-address/git-hashing.path-info-v2.json");
+const INPUT_ADDRESSED: &str = "0y221n4x5cwrig34sq4i40n3lls0m2ac-attr-2.5.2";
+
+#[test]
+fn format_2_content_addresses_match_the_narinfo_ca_lines() {
+    let entries =
+        path_info::parse(CA_ANSWER.as_bytes()).expect("observed content-addressed answer");
+    let objects: Vec<_> = entries
+        .into_iter()
+        .map(|entry| match entry {
+            path_info::Entry::Valid(object) => object,
+            path_info::Entry::Invalid(name) => panic!("{name} is not valid"),
+        })
+        .collect();
+    assert_eq!(objects.len(), CA_NARINFO.len() + 1);
+    for text in CA_NARINFO {
+        let info = parse(text.as_bytes()).expect("observed narinfo");
+        let object = objects
+            .iter()
+            .find(|object| object.name == info.store_path)
+            .expect("narinfo path is in the answer");
+        assert!(info.content_address.is_some(), "{}", info.store_path);
+        assert_eq!(
+            object.content_address, info.content_address,
+            "{}",
+            info.store_path
+        );
+        assert_eq!(object.nar_hash, info.nar_hash);
+        assert_eq!(object.references, info.references);
+    }
+    let input_addressed = objects
+        .iter()
+        .find(|object| object.name.as_str() == INPUT_ADDRESSED)
+        .expect("input-addressed record");
+    assert_eq!(input_addressed.content_address, None);
+}
+
+#[test]
+fn format_2_git_content_address_is_refused() {
+    let err = path_info::parse(GIT_ANSWER.as_bytes()).expect_err("git method");
+    assert_eq!(
+        err.to_string(),
+        "path-info schema in 0y32v4zmbvxqnxc5n85rm4ckaf6wpqld-g.txt: \
+         content address method \"git\" is not flat, nar or text"
+    );
+}

@@ -1,0 +1,9 @@
+StorePath: /nix/store/7da7iz50m7pzd9qzv2zspi7yv7vy39bz-f-sha512.txt
+URL: nar/0fxdffli2sx95a8aya3f5hcsmja8wail3rbgn47gpdrqfgsk4d6k.nar
+Compression: none
+FileHash: sha256:0fxdffli2sx95a8aya3f5hcsmja8wail3rbgn47gpdrqfgsk4d6k
+FileSize: 128
+NarHash: sha256:0fxdffli2sx95a8aya3f5hcsmja8wail3rbgn47gpdrqfgsk4d6k
+NarSize: 128
+References: 
+CA: fixed:sha512:0n2p4z69qgx9jd0b5cddnhvx86s9fzkbp6k1jjrclb1mf2lq81cbb9vnp914kmyy1a8zvnh58fyx8x6504izkf113xwv6ilmb6rj6ar
