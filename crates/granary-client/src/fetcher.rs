@@ -796,14 +796,12 @@ where
 
 /// The read-path counter set — Tier 1 of the K3 follow-up.
 ///
-/// **Every field is a count, never a duration.** Timing the read path needs
-/// a monotonic seam this workspace deliberately does not have
-/// (`Instant::now` has zero call sites and clippy bans it outside the
-/// `Clock` seam), so duration instrumentation requires an explicit seam.
-/// Counts need none of it, and they are what decomposes the cold-read gap: the
-/// cold whole-tree read measured 3.54x slower than CernVM-FS
-/// while moving 0.09% different bytes, so the question is not how many
-/// bytes moved but how many round trips they took and how many ran at once.
+/// **Every field is a count, never a duration**, so these counters need no
+/// clock. For a given volume of data, the cost of a cold whole-tree read
+/// depends on how many origin requests it makes and how many it keeps in
+/// flight. The counters record origin calls at the store seam (transport
+/// retries stay inside the store) and the peak number of admitted fetch
+/// slots.
 ///
 /// **Comparability is the design constraint.** CernVM-FS does not split
 /// metadata from content in its own accounting — `cvmfs/fetch.cc`
