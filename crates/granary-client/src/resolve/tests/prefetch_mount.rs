@@ -31,27 +31,7 @@ fn manifest_prefetch_is_local_to_one_mount_open() {
         MountOptions::default().into(),
     ] {
         let cache = ScratchDir::new();
-        let (remote, log) = Recorder::new(remote_handle(&tree.mem));
-        let ((), walk) = observe_manifest_walk(|| {
-            let session = MountSession::open(
-                remote,
-                tree.volume.clone(),
-                Some(Box::new(*tree.key.public_key())),
-                None,
-                false,
-                None,
-                &cache.0,
-                256 * 1024 * 1024,
-                &crate::overlay_test_support::origin(),
-                options,
-                &mut std::io::sink(),
-            )
-            .unwrap_or_else(|e| panic!("cold mount: {e}"));
-            assert_eq!(session.startup_sequence(), tree.seq);
-            assert!(session.structure_node(&tree.manifest_root).is_some());
-            assert_eq!(session.structure_node_count(), 2);
-        });
-        let calls = lock(&log).clone();
+        let (calls, walk) = open_read_only(&tree, &cache, options, "cold");
         assert_eq!(
             calls
                 .iter()
@@ -60,9 +40,79 @@ fn manifest_prefetch_is_local_to_one_mount_open() {
             2
         );
         assert_eq!(baseline.get_or_insert_with(|| calls.clone()), &calls);
-        observations.push((walk.last_rounds, walk.peak_reserved));
+        observations.push(walk);
     }
     assert_eq!(observations, [(2, 65_536), (3, 0), (2, 65_536)]);
+}
+
+/// A fresh mount over a warm disk cache asks the store for the same
+/// requests with the manifest prefetch on as with it off. Each arm opens
+/// cold, then reopens over the same cache directory with the same option.
+/// The cold opens differ, so the prefetch is in play: the prefetching walk
+/// reserves a speculative fetch for the child directory. On the warm
+/// reopen both arms read only the head and the root record, and neither
+/// walk reserves speculative bytes, because every structure node is
+/// already in the cache.
+#[test]
+fn warm_remount_does_the_same_store_work_with_manifest_prefetch_on_and_off() {
+    let tree = PublishedTree::publish_nested("frontier-remount");
+    let mut cold = Vec::new();
+    let mut warm = Vec::new();
+    for manifest_prefetch in [true, false] {
+        let options = || MountOpenOptions {
+            sharing: MountOptions::default(),
+            manifest_prefetch,
+        };
+        let cache = ScratchDir::new();
+        let (_, cold_walk) = open_read_only(&tree, &cache, options(), "cold");
+        let (calls, (rounds, reserved)) = open_read_only(&tree, &cache, options(), "warm");
+        cold.push(cold_walk);
+        warm.push((calls, rounds, reserved));
+    }
+    assert_eq!(cold, [(2, 65_536), (3, 0)], "the prefetch was in play");
+    let head_and_root = vec![
+        Call::MaxSeq,
+        Call::GetRoot(tree.volume.as_str().to_owned(), tree.seq),
+    ];
+    assert_eq!(
+        warm,
+        [(head_and_root.clone(), 3, 0), (head_and_root, 3, 0)],
+        "warm remount store requests, walk rounds and speculative bytes, \
+         prefetch on then off"
+    );
+}
+
+/// Opens `tree` read-only over `cache` with `options`, and returns the
+/// requests the open made and its manifest walk's last round and peak
+/// speculative reservation.
+fn open_read_only(
+    tree: &PublishedTree,
+    cache: &ScratchDir,
+    options: MountOpenOptions,
+    pass: &str,
+) -> (Vec<Call>, (u64, u64)) {
+    let (remote, log) = Recorder::new(remote_handle(&tree.mem));
+    let ((), walk) = observe_manifest_walk(|| {
+        let session = MountSession::open(
+            remote,
+            tree.volume.clone(),
+            Some(Box::new(*tree.key.public_key())),
+            None,
+            false,
+            None,
+            &cache.0,
+            256 * 1024 * 1024,
+            &crate::overlay_test_support::origin(),
+            options,
+            &mut std::io::sink(),
+        )
+        .unwrap_or_else(|e| panic!("{pass} mount: {e}"));
+        assert_eq!(session.startup_sequence(), tree.seq);
+        assert!(session.structure_node(&tree.manifest_root).is_some());
+        assert_eq!(session.structure_node_count(), 2);
+    });
+    let calls = lock(&log).clone();
+    (calls, (walk.last_rounds, walk.peak_reserved))
 }
 
 #[tokio::test]
