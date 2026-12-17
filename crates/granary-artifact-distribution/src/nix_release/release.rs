@@ -9,10 +9,14 @@ use core::fmt;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileType};
-use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
+use nix::errno::Errno;
+use nix::fcntl::{self, OFlag};
+use nix::sys::stat::Mode;
+use nix::unistd::{self, UnlinkatFlags};
 
 use super::MAX_DIAGNOSTICS;
 use super::narinfo::{self, MAX_NARINFO_BYTES, TrustedPublicKey};
@@ -92,11 +96,117 @@ impl fmt::Display for ReleaseError {
 
 impl core::error::Error for ReleaseError {}
 
+/// Finish a cache that `nix copy` wrote, as the publisher finishes it
+/// before checking it: remove the empty auxiliary `log` and `realisations`
+/// directories a local cache initialization may create, then write the
+/// plan's descriptor as a new file, never over an existing one.
+///
+/// The release directory is opened once, without following a symlink in
+/// its final component however the path is spelled, and both steps act
+/// relative to that handle, so nothing is removed or written through a
+/// symlink or a directory swapped in after the open. A path with a `..`
+/// component is finished by name instead, each step resolving the path,
+/// because the publisher's library callers may spell their release
+/// directory that way.
+///
+/// # Errors
+/// The release directory is not a directory, a leftover directory is not
+/// empty, or the descriptor already exists or cannot be written.
+pub fn finish_nix_copy(release_dir: &Path, plan: &ClosurePlan) -> Result<(), String> {
+    if has_parent_component(release_dir) {
+        return finish_nix_copy_by_name(release_dir, plan);
+    }
+    let root = fcntl::open(
+        &root_path(release_dir),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open release directory: {}", io::Error::from(e)))?;
+    for name in ["log", "realisations"] {
+        match unistd::unlinkat(&root, name, UnlinkatFlags::RemoveDir) {
+            Ok(()) | Err(Errno::ENOENT) => {}
+            Err(e) => {
+                return Err(format!(
+                    "remove empty Nix cache directory {name}: {}",
+                    io::Error::from(e)
+                ));
+            }
+        }
+    }
+    fcntl::openat(
+        &root,
+        DESCRIPTOR_FILE,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o666),
+    )
+    .map_err(io::Error::from)
+    .and_then(|descriptor| File::from(descriptor).write_all(&plan.descriptor_bytes()))
+    .map_err(|e| format!("write descriptor: {e}"))
+}
+
+/// The finishing step for a release path with a `..` component: each step
+/// resolves the path by name.
+fn finish_nix_copy_by_name(release: &Path, plan: &ClosurePlan) -> Result<(), String> {
+    for name in ["log", "realisations"] {
+        match fs::remove_dir(release.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove empty Nix cache directory {name}: {e}")),
+        }
+    }
+    File::create_new(release.join(DESCRIPTOR_FILE))
+        .and_then(|mut file| file.write_all(&plan.descriptor_bytes()))
+        .map_err(|e| format!("write descriptor: {e}"))
+}
+
+/// Refuse a release root that [`check_release`] would refuse: anything but
+/// a directory, with the same diagnostic. A symlink to a directory is
+/// refused whether the path ends in the root's name, `/` or `/.`, except
+/// for a path with a `..` component: `root_path` keeps that path as
+/// given, so a `..` path ending in `/` or `/.` follows a final symlink.
+/// The checker refuses `--cache` with a `..` component before it calls
+/// this.
+///
+/// # Errors
+/// The release root is not a directory or cannot be inspected.
+pub fn check_release_root(release_dir: &Path) -> Result<(), ReleaseError> {
+    let mut check = Check::new(release_dir);
+    if check.root_is_directory() {
+        Ok(())
+    } else {
+        Err(ReleaseError {
+            problems: check.problems,
+            total: check.total,
+        })
+    }
+}
+
+/// Whether `path` has a `..` component.
+#[must_use]
+pub fn has_parent_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| component == Component::ParentDir)
+}
+
+/// The release root spelled without trailing slashes or `.` components,
+/// so its final component names the root itself: `release/` and
+/// `release/.` both become `release`, and a symlink there is inspected
+/// rather than followed. A path with a `..` component is kept as given.
+fn root_path(release_dir: &Path) -> PathBuf {
+    if has_parent_component(release_dir) {
+        release_dir.to_path_buf()
+    } else {
+        release_dir.components().collect()
+    }
+}
+
 type Entries = BTreeMap<OsString, FileType>;
 type NarFiles = BTreeMap<String, Option<([u8; 32], u64)>>;
 
-struct Check<'a> {
-    dir: &'a Path,
+struct Check {
+    dir: PathBuf,
+    /// The release path as the caller spelled it.
+    given: PathBuf,
     total: usize,
     problems: Vec<ReleaseProblem>,
     checked: Vec<CheckedFile>,
@@ -156,10 +266,11 @@ pub fn check_release(
     })
 }
 
-impl<'a> Check<'a> {
-    fn new(dir: &'a Path) -> Self {
+impl Check {
+    fn new(release_dir: &Path) -> Self {
         Self {
-            dir,
+            dir: root_path(release_dir),
+            given: release_dir.to_path_buf(),
             total: 0,
             problems: Vec::new(),
             checked: Vec::new(),
@@ -182,16 +293,31 @@ impl<'a> Check<'a> {
     }
 
     fn root_entries(&mut self) -> Entries {
+        if self.root_is_directory() {
+            self.entries(Path::new("."))
+        } else {
+            Entries::new()
+        }
+    }
+
+    fn root_is_directory(&mut self) -> bool {
         let relative = Path::new(".");
-        match fs::symlink_metadata(self.dir) {
-            Ok(meta) if meta.is_dir() => self.entries(relative),
-            Ok(_) => {
-                self.problem(relative, "expected a directory");
-                Entries::new()
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() => true,
+            Ok(meta) => {
+                // A root that is neither a directory nor a symlink, spelled
+                // `file/` or `file/.`, is refused with the error that path
+                // gives, as for any other path that cannot be inspected.
+                let reason = match fs::symlink_metadata(&self.given) {
+                    Err(error) if !meta.is_symlink() => error.to_string(),
+                    _ => "expected a directory".to_owned(),
+                };
+                self.problem(relative, reason);
+                false
             }
             Err(error) => {
                 self.problem(relative, error.to_string());
-                Entries::new()
+                false
             }
         }
     }

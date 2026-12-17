@@ -6,6 +6,8 @@
 
 import argparse
 import base64
+import binascii
+import io
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -14,10 +16,12 @@ import os
 from pathlib import Path
 import runpy
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -29,6 +33,12 @@ run, require, identity, own, process, wait_for, json_file, file_hash, sha, clear
 EDGE, OPERATOR = lab["EDGE"], lab["OPERATOR"]
 PACKAGE = "granary-adapter-fixture"
 DEB = f"pool/{PACKAGE}.deb"
+# The publisher's qualified client and its path-info command, argv::path_info.
+QUALIFIED_NIX = "nix (Nix) 2.34.6"
+PATH_INFO = ("path-info", "--json", "--json-format", "2", "--recursive")
+STORE_DIR = "/nix/store"
+# A well-formed key that signed nothing in either cache.
+UNTRUSTED_KEY = "untrusted-1:" + base64.b64encode(bytes(range(32))).decode()
 
 
 def command(args, *, env=None, cwd=None, ok=True):
@@ -63,17 +73,211 @@ def nix_copy(args, url, work, store_path, trusted, env, cert=None, token=None, *
         return None
     command([args.nix, "store", "verify", "--store", store, "--recursive", "--sigs-needed", "1",
              store_path], env=config)
-    rows = json.loads(command([args.nix, "path-info", "--json", "--recursive",
-                               "--store", store, store_path], env=config))
-    items = rows.items() if isinstance(rows, dict) else ((row["path"], row) for row in rows)
-    closure = {
-        path: {"narHash": info["narHash"], "narSize": info["narSize"],
-               "references": sorted(info["references"]), "signatures": sorted(info["signatures"])}
-        for path, info in items
-    }
-    require(store_path in closure and all(info["signatures"] for info in closure.values()),
+    closure = closure_records(command([args.nix, *PATH_INFO, "--store", store, store_path],
+                                      env=config))
+    require(store_path.removeprefix(f"{STORE_DIR}/") in closure
+            and all(info["signatures"] for info in closure.values()),
             "Nix closure lacks a signed path")
     return {"paths": len(closure), "closure_sha256": sha(json.dumps(closure, sort_keys=True).encode())}
+
+
+def closure_records(answer):
+    """Read a path-info answer in the publisher's format 2 schema, keyed by store basename."""
+    document = json.loads(answer)
+    require(isinstance(document, dict) and document.get("version") == 2
+            and document.get("storeDir") == STORE_DIR and isinstance(document.get("info"), dict),
+            "path-info answer is not format 2 over /nix/store")
+    closure = {}
+    for name, info in document["info"].items():
+        require(isinstance(info, dict) and info.get("version") == 2
+                and info.get("storeDir") == STORE_DIR, f"path-info record {name} is not valid")
+        closure[name] = {"narHash": info["narHash"], "narSize": info["narSize"],
+                         "references": sorted(info["references"]), "ca": info.get("ca"),
+                         "signatures": sorted(info.get("signatures") or [])}
+    return closure
+
+
+def nix_check(args, cache, answer, root, key, env, *extra, ok=True):
+    """Run the publisher's planning and cache checks on a staged cache.
+
+    The checker gets the environment the lab's own Nix commands use, so the
+    publisher's dry run and staging see the same Nix settings. A refusal
+    must exit with status 1, the checker's refusal status; any other
+    status, a stop by signal included, fails the lab, and the caller then
+    requires the expected diagnostic.
+    """
+    result = subprocess.run([args.nix_check, "--cache", cache, "--path-info", answer,
+                             "--root", root, "--trusted-public-key", key, *extra],
+                            env=env, capture_output=True, timeout=600)
+    detail = result.stderr.decode(errors="replace").strip()
+    require(result.returncode == (0 if ok else 1),
+            f"Nix closure check exited {result.returncode}: {detail or 'accepted'}")
+    return json.loads(result.stdout) if ok else detail
+
+
+def nix_config(env):
+    """The settings every lab Nix command and the checker run with."""
+    return env | {"NIX_CONFIG": "experimental-features = nix-command\nsubstituters =\n"}
+
+
+def publisher_preflight(args, private, name):
+    """Checker flags that run the publisher's dry run and staging, and the roots directory."""
+    roots = private / f"roots-{name}"
+    roots.mkdir(mode=0o700)
+    return roots, ("--nix-bin", args.nix.parent, "--roots-dir", roots,
+                   "--stage-dir", private / f"stage-{name}")
+
+
+def stage_nix_release(args, private, label, store_path, key, env):
+    """Stage a cache as the publisher does, then check it with the publisher's checks.
+
+    The checker also runs the publisher's own dry run and staging on the
+    candidate, requires both to plan the descriptor of the lab's path-info
+    answer, and finishes the cache as the publisher does after nix copy.
+    """
+    config = nix_config(env)
+    answer = private / f"path-info-{label}.json"
+    answer.write_bytes(command([args.nix, *PATH_INFO, store_path], env=config))
+    cache = private / f"nix-cache-{label}"
+    cache.mkdir(mode=0o700)
+    command([args.nix, "copy", "--to", f"{cache.as_uri()}?compression=none", store_path],
+            env=config)
+    roots, preflight = publisher_preflight(args, private, label)
+    accepted = nix_check(args, cache, answer, store_path, key, config, *preflight,
+                         "--write-descriptor")
+    require(accepted.get("preflight_descriptor_id") == accepted["descriptor_id"],
+            "the publisher's dry run planned another closure than the lab's path-info answer")
+    require(accepted.get("staged_object_count") == len(closure_records(answer.read_bytes())),
+            "the publisher's staging restaged another closure than the lab's path-info answer")
+    require(not any(roots.iterdir()), "the publisher's preflight left a GC root")
+    return cache, answer, accepted
+
+
+def refused_reserved_name(args, private, env):
+    """Check that a signed, hash-matching closure the publisher's staging refuses is refused.
+
+    The fixture holds lib/.gran-meta, a name with the reserved .gran prefix.
+    It is input-addressed, as content-addressed objects are another case, and
+    signed with a key made for this run, so only staging can refuse it.
+    """
+    config = nix_config(env)
+    secret = private / "reserved-name.sk"
+    secret.write_bytes(command([args.nix, "key", "generate-secret", "--key-name",
+                                "granary-lab-reserved-1"], env=config))
+    secret.chmod(0o600)
+    key = subprocess.run([args.nix, "key", "convert-secret-to-public"], input=secret.read_bytes(),
+                         env=config, capture_output=True, timeout=30, check=True).stdout
+    key = key.decode().strip()
+    # An input-addressed object made by Nix's own builtin unpacker, so the
+    # build needs no shell or tools from outside the qualified client.
+    fixture = private / "gran-meta-fixture.tar"
+    with tarfile.open(fixture, "w") as archive:
+        directory = tarfile.TarInfo("fixture")
+        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(directory)
+        meta = tarfile.TarInfo("fixture/.gran-meta")
+        meta.size, meta.mode = len(b"reserved\n"), 0o644
+        archive.addfile(meta, io.BytesIO(b"reserved\n"))
+    source = command([args.nix, "store", "add", "--mode", "flat", fixture], env=config)
+    expression = (
+        'derivation { name = "gran-meta-fixture"; system = "builtin"; '
+        'builder = "builtin:unpack-channel"; channelName = "lib"; '
+        f'src = builtins.storePath "{source.decode().strip()}"; }}'
+    )
+    # The lab runs as root without the build users group, as nix_copy does.
+    build = config | {"NIX_CONFIG": config["NIX_CONFIG"] + "build-users-group =\n"}
+    store_path = command([args.nix, "build", "--impure", "--no-link", "--print-out-paths",
+                          "--expr", expression], env=build).decode().strip()
+    command([args.nix, "store", "sign", "--key-file", secret, store_path], env=config)
+    answer = private / "path-info-reserved-name.json"
+    answer.write_bytes(command([args.nix, *PATH_INFO, store_path], env=config))
+    cache = private / "nix-cache-reserved-name"
+    cache.mkdir(mode=0o700)
+    command([args.nix, "copy", "--to", f"{cache.as_uri()}?compression=none", store_path],
+            env=config)
+    nix_check(args, cache, answer, store_path, key, config, "--write-descriptor")
+    (cache / "granary-closure.json").unlink()
+    roots, preflight = publisher_preflight(args, private, "reserved-name")
+    detail = nix_check(args, cache, answer, store_path, key, config, *preflight,
+                       "--write-descriptor", ok=False)
+    require(detail.endswith("bad name: name starts with reserved prefix '.gran'")
+            and "publisher staging: staging refused: 1 problem(s); " in detail
+            and '"lib/.gran-meta"' in detail,
+            f"the reserved name was refused for another reason: {detail}")
+    require(not (cache / "granary-closure.json").exists(),
+            "the descriptor was written for a closure the publisher refuses")
+    require(not any(roots.iterdir()), "the publisher's preflight left a GC root")
+    return {"store_path": store_path, "refused": detail}
+
+
+def refused_nix_releases(args, private, staged, key, env):
+    """Check that the publisher's checks refuse broken copies of the staged caches."""
+    def root_narinfo(cache, store_path):
+        return cache / (store_path.removeprefix(f"{STORE_DIR}/").split("-", 1)[0] + ".narinfo")
+
+    def drop_dependency(cache, store_path):
+        dependencies = sorted(set(cache.glob("*.narinfo")) - {root_narinfo(cache, store_path)})
+        require(dependencies, "pilot candidate has no dependency to remove")
+        dependencies[0].unlink()
+
+    signer = key.split(":", 1)[0]
+
+    def signature_bytes(encoded):
+        """Decode a Sig value as the publisher does, or return None where it ignores it."""
+        data = encoded.split("=", 1)[0]
+        try:
+            raw = base64.b64decode(data + "=" * (-len(data) % 4), validate=True)
+        except binascii.Error:
+            return None
+        return raw if len(raw) == 64 else None
+
+    def tamper_signatures(cache, store_path):
+        # The untampered cache was accepted, so one of the trusted signer's
+        # signatures verifies; corrupt every one the publisher would try.
+        narinfo = root_narinfo(cache, store_path)
+        lines = narinfo.read_text().splitlines()
+        tampered = 0
+        for index, line in enumerate(lines):
+            name, _, encoded = line.removeprefix("Sig: ").partition(":")
+            raw = signature_bytes(encoded) if line.startswith("Sig: ") and name == signer else None
+            if raw is not None:
+                raw = bytearray(raw)
+                raw[0] ^= 1
+                lines[index] = f"Sig: {name}:{base64.b64encode(raw).decode()}"
+                tampered += 1
+        require(tampered, f"{narinfo.name} has no signature by {signer} to tamper")
+        narinfo.write_text("\n".join(lines) + "\n")
+
+    def unchanged(cache, store_path):
+        pass
+
+    def bind_to(other_cache):
+        # Only the descriptor differs, so its problem is the only one and no
+        # narinfo problem can push it out of the bounded diagnostics.
+        def change(cache, store_path):
+            shutil.copyfile(other_cache / "granary-closure.json", cache / "granary-closure.json")
+        return change
+
+    refused = {}
+    for label, other in (("a", "b"), ("b", "a")):
+        cache, answer, store_path = staged[label]
+        other_cache = staged[other][0]
+        cases = {
+            "missing-dependency": (drop_dependency, key, "missing file"),
+            "invalid-signature": (tamper_signatures, key, "no valid trusted signature"),
+            "untrusted-key": (unchanged, UNTRUSTED_KEY, "no valid trusted signature"),
+            "wrong-root-binding": (bind_to(other_cache), key,
+                                   'release refused: 1 problem(s); "granary-closure.json": '),
+        }
+        refused[label] = {}
+        for case, (change, trusted, reason) in cases.items():
+            copy = private / f"refused-{label}-{case}"
+            shutil.copytree(cache, copy)
+            change(copy, store_path)
+            detail = nix_check(args, copy, answer, store_path, trusted, nix_config(env), ok=False)
+            require(reason in detail, f"{case} refused for another reason: {detail}")
+            refused[label][case] = detail
+    return refused
 
 
 def apt_repository(private, arch, sequence, keyhome):
@@ -387,12 +591,15 @@ def main():
     os.umask(0o022)
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("old-bundle", "new-bundle", "gran", "granary-server", "minio", "caddy", "nix",
-                 "nix-cache-a", "nix-cache-b", "nix-key", "results"):
+                 "nix-check", "nix-key", "results"):
         parser.add_argument(f"--{name}", required=True, type=lambda path: Path(path).resolve())
     for name in ("store-path-a", "store-path-b"):
         parser.add_argument(f"--{name}", required=True)
     args = parser.parse_args()
     require(sys.platform == "linux" and os.getuid() == 0, "run in an isolated Linux FUSE namespace")
+    require(args.store_path_a != args.store_path_b, "the two Nix candidates must differ")
+    require(run(args.nix, "--version").decode().strip() == QUALIFIED_NIX,
+            f"the native Nix check needs the publisher's qualified client, {QUALIFIED_NIX}")
     args.results.mkdir()
     with tempfile.TemporaryDirectory(dir="/run", prefix="gna-") as tmp:
         work = Path(tmp)
@@ -420,11 +627,23 @@ def main():
         arch = run("dpkg", "--print-architecture").decode().strip()
         cert, key, pin = lab["tls_keys"](work)
         native = {"arch": arch, "apt-key": public, "nix-key": args.nix_key.read_text().strip()}
-        stages = {}
-        for label, cache, path, seq in (("a", args.nix_cache_a, args.store_path_a, 1),
-                                        ("b", args.nix_cache_b, args.store_path_b, 2)):
+        stages, staged, nix_checks = {}, {}, {}
+        for label, path in (("a", args.store_path_a), ("b", args.store_path_b)):
+            cache, answer, accepted = stage_nix_release(args, private, label, path,
+                                                        native["nix-key"], env)
+            staged[label] = (cache, answer, path)
+            nix_checks[label] = {"path_info_sha256": file_hash(answer), "accepted": accepted}
+            shutil.copyfile(answer, args.results / answer.name)
+        for label, refused in refused_nix_releases(args, private, staged, native["nix-key"],
+                                                   env).items():
+            nix_checks[label]["refused"] = refused
+        nix_checks["reserved-name"] = refused_reserved_name(args, private, env)
+        for (label, (cache, answer, path)), seq in zip(staged.items(), (1, 2)):
             baseline = nix_copy(args, cache.as_uri(), private / f"direct-{label}", path,
                                 native["nix-key"], env)
+            planned = closure_records(answer.read_bytes())
+            require(baseline["closure_sha256"] == sha(json.dumps(planned, sort_keys=True).encode()),
+                    "stock Nix fetched another closure than the publisher planned")
             nix_release, apt_release = f"nix-{label}", f"apt-{label}"
             native[nix_release] = {"store_path": path, "baseline": baseline}
             stages[nix_release] = (cache, "nix", baseline["closure_sha256"])
@@ -446,12 +665,13 @@ def main():
             results = exercise(args, work, private, bundles, cert, key, views, receipts, native)
         report = {
             "cases": results, "roots": {name: receipt["root"] for name, receipt in receipts.items()},
+            "nix_checks": nix_checks,
             "nix_version": run(args.nix, "--version").decode().strip(),
             "apt_version": run("apt-get", "--version").decode().splitlines()[0],
             "linux": os.uname().release,
             "input_sha256": {item.name: file_hash(item) for item in
                              (args.gran, args.granary_server, args.minio, args.caddy,
-                              args.old_bundle, args.new_bundle)},
+                              args.nix_check, args.old_bundle, args.new_bundle)},
         }
         (args.results / "native-clients.json").write_text(json.dumps(report, indent=2) + "\n")
         total = sum(case.get("client") != "curl" for case in results)
