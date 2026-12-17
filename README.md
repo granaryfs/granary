@@ -22,17 +22,26 @@ development may change.
 
 - Clients mount on Linux today, read-only or writable. The `gran` CLI also
   builds and runs on macOS, without mounting.
-- Each server names its own volumes; the shared namespace below is planned.
-- A read-only mount serves the version it mounted until you remount it.
+- Each server names its own volumes. A shared namespace is exploratory.
+- A read-only mount serves the publication selected at startup until you
+  remount it. Use `--seq` to select a specific publication.
 - The mount handles one filesystem request at a time.
 - Files keep their type, size, executable bit and symlink target. Mode, owner
   and timestamps are synthesised by the client.
-- There is no replica or proxy tier yet, and no reclamation of unreferenced
-  stored objects.
+- The Linux artifact pilot tracks qualification of manual failover between
+  endpoints serving a pinned release. [#175](https://github.com/granaryfs/granary/issues/175)
+  Automated regional replication is exploratory.
+- Operators can configure an origin shield for standalone, read-only S3
+  serving. The open issue tracks enabling it by configuration in the shipped
+  `granary-server` and reproducing measurements from a clean release checkout.
+  [Origin shield setup](docs/operating-the-server.md#origin-shield)
+  · [#199](https://github.com/granaryfs/granary/issues/199)
+- Conservative collection of unreferenced data is tracked for qualification on
+  a disposable store. [Milestone #13](https://github.com/granaryfs/granary/milestone/13)
 
 ## Roadmap
 
-### Available
+### Completed
 
 - **Run a native Linux trial.** The trial is available on Ubuntu 24.04 amd64.
   Install the package, start the loopback demo, import its connection card,
@@ -44,53 +53,131 @@ development may change.
   Trial acceptance passed on the released package.
   [#129](https://github.com/granaryfs/granary/issues/129)
 
-### Active
-
-- **Correct `gran recover` outcomes.** Preserve recovery's pending refusal
-  reports across interruptions and document when a report counts as delivered.
+- **Interactive `gran explore`.** The read-only terminal console shows command
+  help and server volume status and can verify a local store or cache.
+  [Milestone #5](https://github.com/granaryfs/granary/milestone/5)
+- **Correct `gran recover` outcomes.** Recovery preserves pending refusal
+  reports across interruptions, retries failed delivery and suppresses repeats
+  after durable acknowledgement. The delivery guarantee is documented.
   [Milestone #6](https://github.com/granaryfs/granary/milestone/6)
   · [#108](https://github.com/granaryfs/granary/issues/108)
 
 ### Next
 
-1. **Pilot versioned read-only mounts.** Opt in to newer signed publications
-   through `latest` and read a retained sequence through `@seq`.
-   Ordinary read-only mounts stay pinned.
+1. **Pilot versioned read-only mounts.** Establish the Linux baseline and
+   qualify opt-in access to newer signed publications through `latest` and to
+   retained sequences through `@seq`. Check coherent open traversals, refusal
+   of unverified or conflicting heads and stale reporting when the mount
+   serves last-verified data during an outage. Ordinary read-only mounts stay
+   pinned.
    [Milestone #8](https://github.com/granaryfs/granary/milestone/8)
    · [#132](https://github.com/granaryfs/granary/issues/132)
-2. **Browse published revisions in `gran explore`.** Choose a revision and
-   browse its folders and preview files in a terminal without mounting it.
+2. **Browse published revisions in `gran explore`.** Qualify selection of a
+   published sequence, trust and history indicators, folder navigation and
+   on-demand file previews in a terminal without mounting the revision.
    [Milestone #9](https://github.com/granaryfs/granary/milestone/9)
    · [#93](https://github.com/granaryfs/granary/issues/93)
 
-The mount pilot's baseline measurement can run alongside the native trial.
-Revision browsing can proceed independently of the pilot.
-
 ### Planned
 
-- **Operate a durable publishing service.** Set up a Linux authority, enroll a
-  publisher, publish a signed tree, and rehearse revocation and recovery.
-- **Mount volumes at the same path across machines.** A cell is an
-  organisation's naming domain. Clients find its servers through DNS SVCB
-  records and pin its Ed25519 key. A named volume can appear at a path such as
-  `/gran/example.com/<volume>/`.
-- **Retain and restore published versions.** Give retained roots names under
-  `.gran/snapshots/` and roll back by republishing an earlier root.
-- **Reclaim unused storage.** Collect unreferenced data while preserving
-  retained publications and data still in use.
-- **Enforce shared-volume permissions.** Use directory ACLs to control what
-  independently enrolled writers can change on a shared volume.
-- **Support enterprise sign-in.** Integrate Kerberos and Active Directory.
-- **Set volume quotas.** Give operators per-volume storage limits.
-- **Serve reads in more regions.** Put read-only replicas near clients and
-  serve each volume's writes from one home region.
-- **Support AFS migration.** Validate `gran harvest` on a mounted AFS tree.
-  Provide a read-only AFS gateway and an NFS gateway for older Unix systems.
-- **Mount on more operating systems.** Add macOS (FSKit) and Windows
-  (WinFsp or ProjFS) clients, and FUSE mounts on the BSDs.
+- **Qualify read performance on Linux.** Reproduce cold, warm and sparse
+  reads of signed, pinned artifacts. Check output correctness, compatibility and
+  resource limits, and record rollout decisions for read and cache changes.
+  [Milestone #10](https://github.com/granaryfs/granary/milestone/10)
+- **Pilot opt-in Linux artifact distribution.** Qualify pinned HTTPS releases
+  with stock Nix and APT clients using their native trust checks. Rehearse
+  rollout, rollback, manually switched read endpoints and restoration of a
+  single active publication authority. The pilot depends on versioned mounts.
+  [Milestone #11](https://github.com/granaryfs/granary/milestone/11)
+- **Baseline hardening and operator consistency.** Verify safe directory
+  iteration, fix shared behavior and validation needed for release, record
+  compatibility decisions, and verify the advisory consistency check and
+  required CI on the candidate.
+  [Milestone #12](https://github.com/granaryfs/granary/milestone/12)
+- **Retain versions and qualify conservative collection.** Define retention,
+  release and rollback guarantees. Audit which data remains reachable and
+  verify that collection preserves retained publications and data still in use
+  when operations overlap or fail on a disposable store.
+  [Milestone #13](https://github.com/granaryfs/granary/milestone/13)
+- **Qualify a sustainable release.** Record whether a pinned read-only Linux
+  release meets the gates for packages, provenance, support, upgrade and
+  rollback, restoration, endurance and required CI.
+  [Milestone #14](https://github.com/granaryfs/granary/milestone/14)
+- **Serve concurrent verified reads.** Check bounded concurrency and independent
+  cancellation while preserving coherent open views and keeping cached reads
+  and metadata responsive during blocked cold reads.
+  [Milestone #15](https://github.com/granaryfs/granary/milestone/15)
+- **Native mount feasibility.** Use filesystem mechanisms provided by the
+  target operating system. Evaluate Windows SMB routing and containment, FSKit
+  packaging, entitlements and helper communication, and the macOS inbox NFS
+  client's per-user identity and cache behavior.
+  [Milestone #16](https://github.com/granaryfs/granary/milestone/16)
+  · [#227](https://github.com/granaryfs/granary/issues/227)
+- **Enrolled authentication.** Map verified credentials to stable request
+  identities. Check compatibility with existing mutual TLS enrollment, explicit
+  method choice, rotation, recovery, revocation and per-identity resource limits.
+  [Milestone #17](https://github.com/granaryfs/granary/milestone/17)
+- **Enrollment and support versioning.** Define and verify format changes before
+  persistent OIDC or Kerberos enrollment. Check coexistence with v1, restore and
+  refusal of rollback that would lose revocations or retired identities.
+  [Milestone #18](https://github.com/granaryfs/granary/milestone/18)
+- **First OIDC login.** Qualify one provider for human sign-in through the API
+  and CLI. Check token binding, stable identity, replay protection, recovery and
+  revocation on disposable fixtures.
+  [Milestone #19](https://github.com/granaryfs/granary/milestone/19)
+- **Portable verified reader.** Build an internal reader for native clients
+  that verifies pinned snapshots, looks up directory entries and reads exact
+  byte ranges. Check cancellation and consistent views during concurrent reads.
+  [Milestone #20](https://github.com/granaryfs/granary/milestone/20)
+- **Owner-only macOS FSKit.** Qualify a signed, read-only FSKit mount on one
+  Apple silicon macOS build. Check installation, authenticated helper
+  communication, a verified snapshot pin and isolation from a second login.
+  [Milestone #21](https://github.com/granaryfs/granary/milestone/21)
+  · [#234](https://github.com/granaryfs/granary/issues/234)
+- **Protected volume reads.** Qualify authority-managed ACLs and groups for a
+  signed read-only volume with one publisher. Check access on each metadata and
+  data fetch, cache isolation, audit, revocation and recovery with two callers.
+  [Milestone #22](https://github.com/granaryfs/granary/milestone/22)
+- **Managed Kerberos SMB and owner-only Windows.** Qualify the Windows inbox
+  SMB client on one managed Windows 11 x64 build against an authority-hosted
+  read-only endpoint. Check signed data, Kerberos session binding, reconnect and
+  refusal behavior. Protected or shared use requires enforced SMB 3.1.1
+  encryption.
+  [Milestone #23](https://github.com/granaryfs/granary/milestone/23)
+  · [#240](https://github.com/granaryfs/granary/issues/240)
+  · [#241](https://github.com/granaryfs/granary/issues/241)
+- **Shared read-only qualification.** Verify per-caller access and cache
+  isolation on one Linux mount, then on a shared Windows SMB mount with
+  encryption and downgrade refusal. Record what would justify revisiting shared
+  macOS mounts.
+  [Milestone #24](https://github.com/granaryfs/granary/milestone/24)
 
-[Milestones](https://github.com/granaryfs/granary/milestones) track issues and
-acceptance checks for each scheduled outcome.
+- **Operate a durable publishing service.** Linux authority setup and recovery
+  are documented. A full walkthrough from publisher enrollment through signed
+  publication, revocation and recovery has no milestone yet. Tracked work
+  covers [enrollment and revocation](https://github.com/granaryfs/granary/milestone/17)
+  and [manual authority restoration](https://github.com/granaryfs/granary/issues/175).
+- **Shared namespace and cells.** Exploratory, with no milestone yet. A cell
+  could give an organisation common mount paths such as
+  `/gran/example.com/<volume>/`, with DNS SVCB for server discovery and a pinned
+  Ed25519 cell key.
+- **Shared-write ACLs.** Exploratory, with no milestone yet. Directory ACLs
+  would control what independently enrolled writers can change on a volume.
+- **Broader Active Directory integration.** Exploratory, with no milestone yet.
+- **Volume quotas.** Exploratory, with no milestone yet. Operators could set
+  per-volume storage limits.
+- **Automated regional replication.** Exploratory, with no milestone yet.
+  Replicas could serve reads near clients, with writes handled in one home
+  region for each volume.
+- **AFS migration and AFS/NFS gateways.** Exploratory, with no milestone yet.
+  Ideas include validating `gran harvest` on mounted AFS trees, a read-only AFS
+  gateway and an NFS gateway for older Unix systems.
+- **BSD mounts.** Exploratory, with no milestone yet. A possible route uses the
+  operating system's stock NFS client.
+
+Linked milestones describe tracked outcomes and their acceptance checks.
+Items without a milestone of their own are exploratory or tracked only in part.
+Links within those items point to the related work already tracked.
 
 ## How it works
 
