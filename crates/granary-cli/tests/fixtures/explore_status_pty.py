@@ -34,36 +34,29 @@ def main(gran, endpoint, pin, journey, root_key=""):
         result = subprocess.run(args, env=env)
         os._exit(result.returncode if termios.tcgetattr(0) == original else 111)
 
-    buffer = [b""]
+    screen = Screen(fd)
 
     def expect(*needles, absent=(), structure=None):
         structure_row = None if structure is None else b"\x1b[3;1H" + structure + ERASE_LINE_TAIL
         deadline = time.monotonic() + 20
         while True:
-            current, _, _ = snapshot(buffer[0])
+            current, _, _ = snapshot(screen.screen)
             if ((structure_row is None or structure_row in current)
                     and all(n in current for n in needles)
                     and not any(a in current for a in absent)):
                 return current
-            if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            # A frame read at or after the deadline does not count.
+            if not screen.read_some(deadline):
                 raise AssertionError((needles, absent, structure, current[-1500:]))
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError as error:
-                if error.errno != errno.EIO:
-                    raise
-                raise AssertionError((needles, buffer[0][-1500:])) from error
-            assert chunk, (needles, buffer[0][-1500:])
-            buffer[0] += chunk
 
     def quiet(seconds):
         """Read for a while and require that no new frame arrives."""
-        before = buffer[0]
+        before = screen.screen
         deadline = time.monotonic() + seconds
         while (left := deadline - time.monotonic()) > 0:
             if select.select([fd], [], [], left)[0]:
-                buffer[0] += os.read(fd, 65536)
-        assert buffer[0] == before, "the view must not redraw or read on its own"
+                screen.screen += os.read(fd, 65536)
+        assert screen.screen == before, "the view must not redraw or read on its own"
 
     def send(keys):
         os.write(fd, keys)
@@ -154,7 +147,7 @@ def main(gran, endpoint, pin, journey, root_key=""):
                     resize(fd, 100, 24)
                     expect(*trust, b"Root folder", b"> zz\\x1Bfolder/", absent=(b"inner/",),
                            structure=structure)
-                    assert b"zz\x1bfolder" not in buffer[0]
+                    assert b"zz\x1bfolder" not in screen.screen
             else:
                 mode = (b"Root signature checked" if journey == "revision-signed"
                         else b"Integrity only. Signature not checked.")
@@ -163,8 +156,8 @@ def main(gran, endpoint, pin, journey, root_key=""):
                        b"Earlier root agreement: not checked", b"Root folder", b"folder/",
                        b"empty.txt  0 B  executable", b"escape\\x1Bname", b"jump -> bad\\x1B[31m",
                        b"Arrows Move/Page", absent=(b"z17",))
-                assert b"escape\x1bname" not in buffer[0]
-                assert b"jump -> bad\x1b[31m" not in buffer[0]
+                assert b"escape\x1bname" not in screen.screen
+                assert b"jump -> bad\x1b[31m" not in screen.screen
                 resize(fd, 34, 7)
                 expect(b"Resize terminal", b"Esc Back", absent=(b"Root folder",))
                 resize(fd, 100, 24)
@@ -232,7 +225,7 @@ def main(gran, endpoint, pin, journey, root_key=""):
                 expect(b"Observed", b"Sequence 10", b"Next        Sequence 11", b"Decision 12",
                        b"R Refresh  Esc Exit", absent=(b"Earlier", b"Read failed"))
                 # The malformed token never reached the terminal, in any frame.
-                assert b"SECRET" not in buffer[0]
+                assert b"SECRET" not in screen.screen
                 quiet(1.0)
                 # Esc while a read is in flight exits without waiting for it.
                 send(b"r")

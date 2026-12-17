@@ -24,19 +24,6 @@ pub(super) fn card_fixture(name: &str) -> Vec<u8> {
     granary_net::connection_card::fixtures::fixture(name)
 }
 
-pub(super) fn hex_bytes(text: &str) -> Vec<u8> {
-    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
-    assert!(rest.is_empty());
-    pairs
-        .iter()
-        .map(|pair| {
-            let pair = std::str::from_utf8(pair)
-                .unwrap_or_else(|error| panic!("expected ASCII hex: {error}"));
-            u8::from_str_radix(pair, 16).unwrap_or_else(|error| panic!("invalid hex: {error}"))
-        })
-        .collect()
-}
-
 /// A `gran` command with no logging or color preference inherited, so the
 /// caller's environment cannot change what a row reads back: the scrub
 /// keeps that extra output out of the result a row asserts.

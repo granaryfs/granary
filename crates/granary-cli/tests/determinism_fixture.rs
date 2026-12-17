@@ -41,6 +41,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use granary_core::hash::GrainId;
 
+#[expect(
+    dead_code,
+    reason = "the determinism suite only uses gran_command from shared test support"
+)]
+mod support;
+use support::gran_command;
+
 /// The committed fixture tar's content hash — a tar-bytes pin. Guards
 /// against silent regeneration drift: if `determinism_v1.tar` is ever
 /// regenerated (even byte-identically in intent), this must still
@@ -110,7 +117,7 @@ fn parse_manifest_root_line(stdout: &str) -> &str {
 }
 
 fn run_harvest(source: &Path, store: &Path) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_gran"))
+    let out = gran_command()
         .arg("harvest")
         .arg(source)
         .arg(store)

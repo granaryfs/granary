@@ -252,3 +252,11 @@ fn terminal_wait_rejects_expired_reads_stale_frames_and_status_in_a_path() {
     terminal_case(include_str!("fixtures/explore_screen_checks.py"), &[]);
     terminal_case(PALETTE, &["palette-freshness"]);
 }
+
+#[test]
+fn status_driver_rejects_a_frame_read_after_its_deadline() {
+    terminal_case(
+        include_str!("fixtures/explore_status_checks.py"),
+        &[include_str!("fixtures/explore_status_pty.py")],
+    );
+}
