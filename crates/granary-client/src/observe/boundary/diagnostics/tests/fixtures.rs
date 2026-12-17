@@ -573,7 +573,7 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
         &["event", "message", "path", "len", "what"],
     ),
     (
-        "client.cache.journal_recreated",
+        "client.cache.crash_journal_missing",
         &["event", "message", "root"],
     ),
     (

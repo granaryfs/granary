@@ -1396,7 +1396,7 @@ static CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_SITE: DefaultCall
     DefaultCallsite::new(&CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_META);
 pub(super) static CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.journal_recreated",
+        "client.cache.crash_journal_missing",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -2592,7 +2592,7 @@ pub(in crate::observe::boundary) fn domain(
             "what" => matches!(text, "snapshot" | "journal" | "other"),
             _ => false,
         },
-        "client.cache.journal_recreated" => match name {
+        "client.cache.crash_journal_missing" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache snapshot present with no journal: a creation-crash window from the last compaction; recreating an empty journal"
@@ -2788,7 +2788,7 @@ pub(in crate::observe::boundary) fn path_class(
             | "client.cache.locked_read_only"
             | "client.mount.shutdown_cache_close_failed"
             | "client.mount.drop_cache_close_failed"
-            | "client.cache.journal_recreated",
+            | "client.cache.crash_journal_missing",
             "root",
         ) => Some("<cache-root>"),
         (

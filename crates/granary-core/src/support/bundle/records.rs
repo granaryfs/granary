@@ -410,7 +410,7 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
         "client.cache.index_grew_during_read",
         &["message", "path", "len", "what"],
     ),
-    ("client.cache.journal_recreated", &["message", "root"]),
+    ("client.cache.crash_journal_missing", &["message", "root"]),
     (
         "client.cache.open_txn_orphan_stuck",
         &["message", "path", "error"],
@@ -807,7 +807,7 @@ const RENAMED_EVENTS: &[(&str, &str)] = &[
     ),
     (
         "client.cache.snapshot.present.with.no.journal.a.creation.crash",
-        "client.cache.journal_recreated",
+        "client.cache.crash_journal_missing",
     ),
     (
         "client.cache.writer.open.an.orphaned.txn.entry.could.not",

@@ -52,7 +52,12 @@ diagnostic naming the source and key.
 
     gran: --log-format: expected one of text, json; got "xml"
     gran: GRANARY_LOG_FILE: needs a nonempty file path
-    gran: /etc/gran/log.conf: format: expected one of text, json; got "xml"
+    gran: gran-log.conf: format: expected one of text, json; got "xml"
+
+A configuration file's diagnostics start with its path exactly as
+`--log-config` or `GRANARY_LOG_CONFIG` gave it; the last line above follows
+`--log-config gran-log.conf`. `gran` reads no configuration file unless one of
+them names it.
 
 Logging setup validates the four settings from flags, environment variables,
 and the selected configuration file, including overridden values. When
@@ -599,7 +604,7 @@ that replaced it.
 | `client.cold.rebuild.walk.snapshot.rewrite.and.journal.reset.refused` | `client.rebuild.rewrite_low_space` |
 | `client.cache.index.file.exceeds.the.size.bound.treating.it` | `client.cache.index_oversized` |
 | `client.cache.index.file.grew.past.the.size.bound.between` | `client.cache.index_grew_during_read` |
-| `client.cache.snapshot.present.with.no.journal.a.creation.crash` | `client.cache.journal_recreated` |
+| `client.cache.snapshot.present.with.no.journal.a.creation.crash` | `client.cache.crash_journal_missing` |
 | `client.cache.writer.open.an.orphaned.txn.entry.could.not` | `client.cache.open_txn_orphan_stuck` |
 | `client.cache.writer.open.swept.orphaned.txn.staging.files` | `client.cache.open_txn_swept` |
 | `client.gran.mount.unmount.failed.falling.back.to.a.lazy` | `client.mount.unmount_failed` |
