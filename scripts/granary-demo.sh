@@ -59,7 +59,8 @@ cleanup() {
     fi
     rm -rf -- "$work" || removal_status=$?
     if [ "$removal_status" -ne 0 ]; then
-        echo "Could not remove the demo work directory: $work" >&2
+        # A failed write to stderr must not replace the status kept above.
+        echo "Could not remove the demo work directory: $work" >&2 || :
         [ "$status" -ne 0 ] || status=$removal_status
     fi
     exit "$status"

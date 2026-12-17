@@ -217,7 +217,7 @@ class WorkspacePermissions(unittest.TestCase):
         workflow = WORKFLOW.read_text()
         start, end = FORK_GUARD["job_span"](workflow, "fuse")
         prefix, _, _ = workflow[start:end].partition("    steps:\n")
-        for steps in ("", "    steps: [noop]\n", "    steps: noop\n"):
+        for steps in ("", "    steps: []\n", "    steps: [noop]\n", "    steps: noop\n"):
             with self.subTest(steps=steps), self.assertRaisesRegex(
                     ValueError, "workspace test steps must be a list of mappings: fuse"):
                 self.ci_steps(workflow[:start] + prefix + steps + workflow[end:])
