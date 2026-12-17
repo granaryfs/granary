@@ -93,6 +93,15 @@ does. Absence from gates and CI therefore does not make them closed harnesses.
 [`linux-container.sh`](linux-container.sh) is itself not CI-invoked; its [`.github/`](../.github/) reference is
 a comment, which does not count as an invocation.
 
+## An advisory report
+
+[`check-consistency.py`](check-consistency.py) (#204) lists what a change adds, edits, moves and
+removes against a base, and the evidence a reviewer weighs for rules 18-20 of the
+[coding standards](../docs/coding-standards.md): likely copies, other callers of changed helpers,
+new definitions nothing calls, helpers that lost their last caller, and comments that name a
+changed item. It exits 0 clean, 1 with findings and 2 when it could not obtain its evidence.
+No gate or CI job runs it. Its tests are [`test-check-consistency.py`](test-check-consistency.py).
+
 ## A library, not a script
 
 [`vfs-scratch-fixture.sh`](vfs-scratch-fixture.sh) is **sourced**, not run: [`check-vfs-deps.sh`](check-vfs-deps.sh) and
