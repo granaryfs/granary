@@ -26,19 +26,35 @@ def mount_line(view, options):
 
 
 class MountProbe(unittest.TestCase):
-    def probe(self, table, script):
+    def probe(self, table, script, tools=None):
+        """Run SCRIPT after the probes; TOOLS maps a command name to a
+        shell script that replaces it on PATH."""
         with TemporaryDirectory() as temp:
             mountinfo = Path(temp) / "mountinfo"
             if table is not None:
                 mountinfo.write_text(table)
+            path = "/usr/bin:/bin"
+            if tools:
+                bin_dir = Path(temp) / "bin"
+                bin_dir.mkdir()
+                for name, body in tools.items():
+                    tool = bin_dir / name
+                    tool.write_text("#!/bin/sh\n" + body)
+                    tool.chmod(0o755)
+                path = f"{bin_dir}:{path}"
             return subprocess.run(
                 ["sh", "-ec", "mountinfo=$1\nview=$2\n" + SMOKE["MOUNT_PROBE"] + script,
                  "sh", str(mountinfo), VIEW],
                 capture_output=True,
                 text=True,
                 check=False,
-                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                env={"PATH": path, "LC_ALL": "C"},
             )
+
+    def assert_stops(self, result, message, case):
+        self.assertEqual(result.returncode, 1, case)
+        self.assertEqual(result.stdout, "", case)
+        self.assertIn(message, result.stderr, case)
 
     def test_a_listed_view_is_mounted_and_its_options_are_read(self):
         other = mount_line("/elsewhere", "ro")
@@ -56,9 +72,29 @@ class MountProbe(unittest.TestCase):
     def test_an_unreadable_or_empty_table_stops_the_shutdown_check(self):
         for name, table in (("missing", None), ("empty", "")):
             result = self.probe(table, SHUTDOWN_CHECK)
-            self.assertEqual(result.returncode, 1, name)
-            self.assertEqual(result.stdout, "", name)
-            self.assertIn("Could not read the mount table", result.stderr, name)
+            self.assert_stops(result, "Could not read the mount table", name)
+
+    def test_a_failed_read_with_partial_output_stops_the_shutdown_check(self):
+        # cat prints one unrelated row, then fails.
+        cat = f"printf '%s' '{mount_line('/elsewhere', 'ro').strip()}'\nexit 1\n"
+        result = self.probe(None, SHUTDOWN_CHECK, {"cat": cat})
+        self.assert_stops(result, "Could not read the mount table", "partial read")
+
+    def test_an_unparseable_table_stops_the_shutdown_check(self):
+        for name, table in (
+            ("garbage", "garbage\n"),
+            ("no separator", "36 35 0:42 / /elsewhere ro shared:1\n"),
+            ("garbage after a row", mount_line("/elsewhere", "ro") + "garbage\n"),
+        ):
+            result = self.probe(table, SHUTDOWN_CHECK)
+            self.assert_stops(result, "Could not scan the mount table", name)
+
+    def test_a_failed_scan_stops_the_shutdown_check(self):
+        # awk reads its input and exits 2, as on a scan error.
+        awk = "cat > /dev/null\nexit 2\n"
+        for script in (SHUTDOWN_CHECK, 'mounted_read_only "$view" || :\necho unmounted\n'):
+            result = self.probe(mount_line("/elsewhere", "ro"), script, {"awk": awk})
+            self.assert_stops(result, "awk exited 2", script)
 
     def test_read_mount_probes_the_process_mount_table(self):
         self.assertTrue(

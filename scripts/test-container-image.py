@@ -26,9 +26,11 @@ printf 'Hello from Granary\n' > "$HOME/source/hello"
 gran publish "$HOME/store" "$HOME/source" example --publish-mode legacy-server \
   --endpoint "$1" --pin "$2" --key-seed "$HOME/seed"
 '''
-# Mount-table probes for READ_MOUNT. A table that cannot be read, or reads
-# empty, stops the script: treating it as "not mounted" would pass the
-# shutdown check without looking.
+# Mount-table probes for READ_MOUNT. A table that cannot be read, reads
+# empty, or has a line that is not a mountinfo row stops the script, and so
+# does a scan that fails: treating any of these as "not mounted" would pass
+# the shutdown check without looking. Only a scan that read every row and
+# found no match answers "not mounted".
 MOUNT_PROBE = r'''
 mount_table() {
     if ! table=$(cat "$mountinfo") || test -z "$table"; then
@@ -37,18 +39,33 @@ mount_table() {
     fi
 }
 
-mounted() {
+# scan_mounts VIEW fuse|ro: 0 when VIEW is listed as a FUSE mount (fuse) or
+# with the ro option (ro), 1 when every row parsed and none matched.
+scan_mounts() {
     mount_table
-    printf '%s\n' "$table" | awk -v view="$1" '$5 == view && $0 ~ / - fuse/ {
-        found=1
-    } END {exit !found}'
+    scan=0
+    printf '%s\n' "$table" | awk -v view="$1" -v want="$2" '{
+        sep = 0
+        for (i = 7; i <= NF; i++) if ($i == "-") { sep = i; break }
+        if ($5 !~ /^\// || sep == 0 || NF < sep + 2) { bad = 1; exit }
+        if ($5 == view && (want == "ro" ? $6 ~ /^ro(,|$)/ : $(sep + 1) ~ /^fuse/)) found = 1
+    } END {
+        if (bad) exit 3
+        exit !found
+    }' || scan=$?
+    case $scan in
+        0|1) return "$scan" ;;
+    esac
+    echo "Could not scan the mount table $mountinfo (awk exited $scan)" >&2
+    exit 1
+}
+
+mounted() {
+    scan_mounts "$1" fuse
 }
 
 mounted_read_only() {
-    mount_table
-    printf '%s\n' "$table" | awk -v view="$1" '$5 == view && $6 ~ /^ro(,|$)/ {
-        found=1
-    } END {exit !found}'
+    scan_mounts "$1" ro
 }
 '''
 READ_MOUNT = 'mountinfo=/proc/self/mountinfo\n' + MOUNT_PROBE + r'''
