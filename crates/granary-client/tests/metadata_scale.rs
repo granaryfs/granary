@@ -569,30 +569,29 @@ fn build_tree(root: &Path, shape: &Shape) -> Vec<Vec<String>> {
     let mut files = Vec::new();
     let mut index: u64 = 0;
     for g in 0..shape.groups {
-        let group = padded(
-            &format!("{:032x}-pkg{g}", u128::from(mix(u64::from(g)))),
-            "",
-            shape.name_len,
-        );
+        let group = format!("{:032x}-pkg{g}", u128::from(mix(u64::from(g))));
         for leaf in 0..shape.leaf_dirs_per_group() {
-            let mut rel = vec![group.clone()];
+            // `plain` is the unpadded path. It labels each body, so file
+            // contents do not depend on `name_len`.
+            let mut plain = vec![group.clone()];
+            let mut rel = vec![padded(&group, "", shape.name_len)];
             let mut rest = leaf;
             for _ in 0..shape.depth {
-                rel.push(padded(
-                    &format!("d{}", rest % u64::from(shape.branch)),
-                    "",
-                    shape.name_len,
-                ));
+                let stem = format!("d{}", rest % u64::from(shape.branch));
+                rel.push(padded(&stem, "", shape.name_len));
+                plain.push(stem);
                 rest /= u64::from(shape.branch);
             }
             let dir = rel.iter().fold(root.to_path_buf(), |p, c| p.join(c));
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
             for i in 0..shape.files_per_dir {
                 let name = padded(&format!("m{i}"), ".py", shape.name_len);
-                let mut path = rel.clone();
-                path.push(name.clone());
-                std::fs::write(dir.join(&name), body(shape, index, &path.join("/")))
+                let mut label = plain.clone();
+                label.push(format!("m{i}.py"));
+                std::fs::write(dir.join(&name), body(shape, index, &label.join("/")))
                     .unwrap_or_else(|e| panic!("{e}"));
+                let mut path = rel.clone();
+                path.push(name);
                 files.push(path);
                 index += 1;
             }
@@ -1137,6 +1136,38 @@ fn row_name_length_pads_every_generated_name() {
             assert_eq!(file.extension(), Some(std::ffi::OsStr::new("py")));
         }
     }
+}
+
+/// File contents do not depend on `name_len`. A padded row writes the
+/// bytes of the unpadded row with the same shape, so files that
+/// `dup_permille=0` makes distinct stay distinct, and an unpadded row
+/// writes what it wrote before rows had a ninth field (930bfd7f).
+#[test]
+fn row_name_length_keeps_file_contents() {
+    let contents = |row: &str| -> Vec<Vec<u8>> {
+        let shape = Shape::parse(row);
+        let scratch = ScratchDir::new("contents");
+        let source = scratch.path("source");
+        build_tree(&source, &shape)
+            .iter()
+            .map(|f| {
+                let path = f.iter().fold(source.clone(), |p, c| p.join(c));
+                std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            })
+            .collect()
+    };
+    let padded = contents("contents,2,1,2,3,100,0,0,120");
+    let mut distinct = padded.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), padded.len(), "padded files share contents");
+    let plain = contents("contents,2,1,2,3,100,0,0");
+    assert!(padded == plain, "padding changed file contents");
+    assert_eq!(
+        GrainId::of(&plain.concat()).to_string(),
+        "blake3:82f76bd945f83475d6d2caeef464a46e65e0bf89edb5de60901665293f51af93",
+        "unpadded contents changed"
+    );
 }
 
 #[test]
