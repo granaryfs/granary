@@ -253,7 +253,7 @@ use tracing::Instrument as _;
 
 use crate::admission::{
     AdmissionMode, Admitted, Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead,
-    admit_service, is_intent_target, is_publish_target, is_status_target,
+    admit_service, is_authority_target, is_intent_target, is_publish_target, is_status_target,
 };
 use crate::handlers::{RangeFuture, RangeReader, dispatch_with_reader};
 use crate::policy::VerifyPolicy;
@@ -2607,14 +2607,6 @@ where
                     .map_or(parts.uri.path(), |p| p.as_str()),
                 base,
             );
-        let status_target = authority.and_then(|a| a.handle.as_ref()).is_some()
-            && is_status_target(
-                parts
-                    .uri
-                    .path_and_query()
-                    .map_or(parts.uri.path(), |p| p.as_str()),
-                base,
-            );
         let mut principal = None;
         let mut response = answer(
             store,
@@ -2642,7 +2634,17 @@ where
                     .map_or(parts.uri.path(), |p| p.as_str()),
                 base,
             );
-        if publish_target || status_target || intent_target {
+        // Every publish, status and intent response is `no-store`, with or
+        // without authority routing: without it the gate answers these
+        // targets `404 unknown-target`, and a stored `404` would outlive
+        // the authority being configured.
+        if is_authority_target(
+            parts
+                .uri
+                .path_and_query()
+                .map_or(parts.uri.path(), |p| p.as_str()),
+            base,
+        ) {
             response
                 .headers_mut()
                 .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

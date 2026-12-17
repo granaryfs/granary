@@ -633,6 +633,19 @@ impl Target<'_> {
             Self::Hint { .. } => Resource::Hint,
         }
     }
+
+    /// The targets only the authority answers. No wildcard arm, for the
+    /// same reason as [`Target::resource`].
+    const fn is_authority(&self) -> bool {
+        match self {
+            Self::Intent { .. } | Self::Publish { .. } | Self::VolumeStatus { .. } => true,
+            Self::Bin { .. }
+            | Self::Meta { .. }
+            | Self::Root { .. }
+            | Self::MaxSeq { .. }
+            | Self::Hint { .. } => false,
+        }
+    }
 }
 
 /// §5a.6 step 1 — §4.3's total grammars, over the whole target.
@@ -714,6 +727,12 @@ pub(crate) fn is_status_target(path: &str, base: &str) -> bool {
 
 pub(crate) fn is_intent_target(path: &str, base: &str) -> bool {
     matches!(parse_target(path, base), Some(Target::Intent { .. }))
+}
+
+/// Whether the full target has the publish, status or intent grammar,
+/// independent of method and of whether authority routing is configured.
+pub(crate) fn is_authority_target(path: &str, base: &str) -> bool {
+    parse_target(path, base).is_some_and(|target| target.is_authority())
 }
 
 // -------------------------------------------------------------- the method
@@ -1042,11 +1061,7 @@ pub(crate) fn admit_service<'a>(
     // Step 1 — the target's total grammar. Runs first, so a malformed
     // target is `404` whatever the method and whatever else was sent.
     let target = parse_target(head.path, head.base).ok_or_else(Refusal::unknown_target)?;
-    if matches!(
-        target,
-        Target::Intent { .. } | Target::Publish { .. } | Target::VolumeStatus { .. }
-    ) && mode != AdmissionMode::Authority
-    {
+    if target.is_authority() && mode != AdmissionMode::Authority {
         return Err(Refusal::unknown_target());
     }
     let resource = target.resource();
