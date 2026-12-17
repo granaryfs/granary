@@ -8,10 +8,10 @@
 milestone owns this note. Line references point to `main` at `930bfd7f`.
 Each interface and each item under Decided direction below is marked
 decided, provisional or proposed; the follow-ups are marked exploratory.
-The maintainer's 2026-12-17 decisions, recorded on #262, are under Decided
-mechanics; the Milestone 22 effects they leave open stay judgment where
-marked. A change that falsifies a statement here updates this note in the
-same change.
+The maintainer's 2026-12-17 decisions are recorded in this note under
+Decided mechanics; #262 does not yet record them. The Milestone 22 effects
+they leave open stay judgment where marked. A change that falsifies a
+statement here updates this note in the same change.
 
 ## Interfaces
 
@@ -29,18 +29,18 @@ each adapter owns its names, media types, release roots and trust policy
 
 The members are the artifact add-on receipt contract (criterion a,
 provisional), which the selector and catalog naming rules join when the
-schema is stabilized; the sign-in credential interface (criterion b), under
-which the v1→v2 enrollment format-change qualification
+schema is stabilized, and the sign-in credential interface (criterion b),
+under which the v1→v2 enrollment format-change qualification
 ([#231](https://github.com/granaryfs/granary/issues/231),
 [Milestone 18](https://github.com/granaryfs/granary/milestone/18)) is
 tracked while enrollment format v1 itself stays under Current
-implementation; the optional read-only resolver, which joins under (a) only
-if it is built; and the `gran publish --json` publication report (criterion
-a), which joins once its consumer skew behaviour is documented. The pinned
-mount report line is an explicit candidate (member 4). The enrollment set
-(format v1) and connection cards stay under Current implementation; the
-server wire types stay internal (member 4). Decided. Each member is listed
-below with its status and its public sources.
+implementation. The optional read-only resolver joins under (a) only if it
+is built, and the `gran publish --json` publication report joins under (a)
+once its consumer skew behaviour is documented. The pinned mount report
+line is an explicit candidate (section 4). The enrollment set (format v1)
+and connection cards stay under Current implementation; the server wire
+types stay internal (section 4). Decided. Each member and candidate is
+listed below with its status and its public sources.
 
 ### 1. Artifact add-on receipt contract — provisional
 
@@ -106,7 +106,7 @@ implementation.
 The artifact catalog's write side stays read-only remotely, for now:
 receipt registration and selector promotion have no remote API, and
 GranaryFS volume publication stays `gran publish` over the authority path.
-Receipts are authored locally from the publication report (member 4,
+Receipts are authored locally from the publication report (section 4,
 `crates/granary-cli/src/publication_report.rs:284-372`), which the Nix
 publisher already projects into its own `report.json`'s `receipt_fields` —
 volume, sequence, publisher, root, evidence — though only the sequence
@@ -169,8 +169,9 @@ and [Milestone 23](https://github.com/granaryfs/granary/milestone/23),
 Managed Kerberos SMB and owner-only Windows, tracks
 [#240](https://github.com/granaryfs/granary/issues/240) and
 [#241](https://github.com/granaryfs/granary/issues/241). Provider
-selection, the credential interface and the group model are decided
-(Decided mechanics 3); their qualification stays with Milestones
+selection, the credential interface and the group model are decided in
+this note (Decided mechanics 3), superseding #262, which lists them as
+pending; their qualification stays with Milestones
 17, 18, 19, 22 and 23, with Milestone 22 qualifying the authority-managed
 ACLs and groups (`README.md:137-140`). Provider replaceability is
 promised only after a migration between two independently configured
@@ -180,19 +181,22 @@ real providers has been rehearsed.
 
 `gran publish --json` emits one final report object for every route,
 carrying `schema_version` 1 and, when the outcome is `landed`, the
-completion's sequence, signed root and manifest root — a successful exit
+completion's sequence and signed root (`id`), and its manifest root when
+it decodes (it may be null) — a successful exit
 alone does not establish a completion: `abandon` succeeds with outcome
 `abandoned` and no completion, and only `outcome == "landed"` proves a
 publication, as the Nix reader checks
 (`crates/granary-cli/src/publication_report.rs:284-372`, the version at
-`:320`; `crates/granary-cli/src/publication.rs:301-335`;
+`:320`; the nullable manifest root at
+`crates/granary-cli/src/publication_report.rs:150,157-161`;
+`crates/granary-cli/src/publication.rs:301-335`;
 `crates/granary-cli/src/publication_report.rs:28,250,353-354`;
 `crates/granary-artifact-distribution/src/nix_release/gran_publish.rs:441-457`;
 documented at `docs/client-publication-configuration.md:229-247`).
 Third-party publishers integrate against `gran publish` and this report,
-not the raw wire protocol: the server's write endpoints and their versioned
+not the raw wire protocol: the server's HTTP resources and their versioned
 media types (`application/vnd.granary.*.v1`,
-`crates/granary-server/src/wire.rs:426-434,508-520`) stay internal, and a
+`crates/granary-server/src/wire.rs:426-434,500-521`) stay internal, and a
 documented wire protocol is reconsidered only when a concrete gran-less
 consumer exists — no open issue names one. The report joins under
 criterion (a) once its consumer skew behaviour is documented; documenting
@@ -244,12 +248,12 @@ Decided.
    rehearsed. Decided; no claim is made today.
 
 8. **The third-party publishing boundary is `gran` and its report**
-   (member 4). Decided.
+   (section 4). Decided.
 
 9. **No remote write API for the artifact catalog, for now.** Receipt
    registration and selector promotion have no remote API; GranaryFS
    volume publication stays `gran publish` over the authority path
-   (member 2). Decided.
+   (section 2). Decided.
 
 ## Why there is no plugin platform
 
@@ -296,7 +300,8 @@ versioned refuse-unknown contract with two-direction skew tests and two
 independent reviews. Sign-in, storage and mount surfaces stay first-party
 until their recorded revisit triggers fire (sign-in: three independent
 organizations needing a method not expressible across the boundary;
-storage: three independent deployments; mount: unless the owner amends).
+storage: three independent deployments; mount: no trigger, only an owner
+amendment).
 A filed compliance requirement that keys never exist on disk in plaintext
 is answered first by an out-of-process signer or an exec credential helper
 (direction 4), or an in-tree keychain adapter (direction 2). Decided.
@@ -315,8 +320,8 @@ mount feasibility) and
 [Milestone 21](https://github.com/granaryfs/granary/milestone/21)
 (Owner-only macOS FSKit), and the owner-only Windows work in
 [Milestone 23](https://github.com/granaryfs/granary/milestone/23) (Managed
-Kerberos SMB and owner-only Windows). The FUSE backend is already
-platform-specific (`MountBackend`,
+Kerberos SMB and owner-only Windows). The FUSE adapter already has its
+own internal backend seam (`MountBackend`,
 `crates/granary-fuse/src/source.rs:343-358`).
 
 ## Exploratory follow-ups
@@ -340,8 +345,8 @@ envelope versions and rules before admission
 requires versioning the receipt format from the first pilot, with an older
 reader refusing unknown required features or a version it cannot
 interpret before routing a request (`docs/artifact-add-on-plan.md:57-59`).
-The `granary-artifact-distribution` crate builds four executables, and the
-Nix publisher is built separately behind the `nix-release` feature
+The `granary-artifact-distribution` crate has four executables; the Nix
+publisher, one of the four, builds only with the `nix-release` feature
 (`docs/artifact-add-on-layout.md:63-65,98-99`;
 `crates/granary-artifact-distribution/Cargo.toml:46-48`). The Nix and APT
 adapters are documented under `addons/artifact-distribution/adapters/nix/`
@@ -406,7 +411,11 @@ Note membership is decided under Interfaces above.
 
 1. **Receipt stabilization.** The shared field set after the second-format
    test is the current fourteen fields, including `adapter_version`, which
-   is carried for provenance; the gateway's subset (`id`, `root`, `scope`,
+   is carried for provenance; beyond the fields every reader enforces
+   through `Receipt::parse` (`version`, `required`, `expires_at`;
+   `crates/granary-artifact-distribution/src/receipt.rs:33-46,66`;
+   `addons/artifact-distribution/contract/receipt-v1.md:22-23`), the
+   gateway's subset (`id`, `root`, `scope`,
    `audience`) and the view's subset (`origin`, `publisher`, `volume`,
    `sequence`, `root`) — the view rejects a receipt unless its origin and
    publisher match independently configured trust, before any mount
@@ -439,8 +448,10 @@ Note membership is decided under Interfaces above.
    `crates/granary-artifact-distribution/src/bin/granary-artifact-gateway/policy.rs:111-125`).
    The delivery format and the native delivery reference stay out of the
    receipt: an explicit divergence from the plan's proposal
-   (`docs/artifact-add-on-plan.md:42-53`). Until then, the native delivery
-   reference that direction 4 exchanges has no versioned home; it gains
+   (`docs/artifact-add-on-plan.md:42-53`). Until the resolver is built or
+   a qualified adapter needs it, the native delivery reference that
+   direction 4 exchanges has no versioned home, so direction 4's
+   versioning covers only the receipt today; it gains
    one only if the resolver is built (it returns the reference) or a
    qualified adapter shows an in-receipt delivery reference is needed —
    open, since no independent adapter deployment is qualified today
@@ -472,7 +483,7 @@ Note membership is decided under Interfaces above.
    is readers before producers: every gateway and view unit serving a
    catalog, and the admin binary, is upgraded before receipts carrying a
    new rule or envelope are promoted — hardened by an admin reader floor
-   that will refuse (not yet built) receipts exceeding the floor recorded
+   (not yet built) that will refuse receipts exceeding the floor recorded
    for the catalog, with expiry-driven rotation (also a new design)
    preferred over dual registration. Dual registration is an
    envelope-bump mechanism only, and must never strip a
@@ -495,9 +506,10 @@ Note membership is decided under Interfaces above.
    resolved at whichever boundary #241's qualification fixes. Enrollment
    format v2, when needed, keys a kind-qualified digest under public
    domain separation with defined issuer normalization, or stores a
-   structured public identifier; the choice follows
-   [#231](https://github.com/granaryfs/granary/issues/231)'s
-   operator-audit requirements, and the set keeps holding no secret
+   structured public identifier; the choice follows the versioned format
+   for method-qualified identities and the compatibility and migration
+   rules that [#231](https://github.com/granaryfs/granary/issues/231)
+   defines, and the set keeps holding no secret
    (`docs/operating-enrollment.md:41-43`; its integrity check already
    uses the public label "granary enrollment set v1",
    `crates/granary-core/src/enrollment.rs:27`). Readers that tolerate
@@ -512,11 +524,11 @@ Note membership is decided under Interfaces above.
    principals;
    [Milestone 22](https://github.com/granaryfs/granary/milestone/22)
    names authority-managed ACLs and groups (`README.md:137-140`). Method
-   choice follows
-   [#229](https://github.com/granaryfs/granary/issues/229) on every
-   surface — deployment and request policy first, then an explicit choice
-   or the configured default, and the method, account and target shown
-   before any credential is persisted — bounded by fixed floors: SMB
+   choice on the API and CLI follows
+   [#229](https://github.com/granaryfs/granary/issues/229) — deployment
+   and request policy first, then an explicit choice or the configured
+   default, and the method, account and target shown before any
+   credential is persisted — and fixed floors bound every surface: SMB
    accepts only Kerberos, with no NTLM or anonymous fallback, and client
    certificates are the default on the API and CLI, with OIDC the
    explicitly chosen second method once Milestone 19 qualifies it. The
@@ -564,8 +576,9 @@ No support or stabilization claim is made until the evidence below exists:
    restore, and refusal of a rollback that would lose revocations or
    retired identities (Milestone 18, `README.md:120-123`),
    qualification of one human OIDC provider with sender-constrained
-   tokens (Milestone 19), and qualification of managed Kerberos for SMB
-   (Milestone 23).
+   tokens (Milestone 19), qualification of managed Kerberos for SMB
+   (Milestone 23), and qualification of authority-managed ACLs and groups
+   (Milestone 22, `README.md:137-140`).
 
 4. **Provider replaceability** — a rehearsed migration between two
    independently configured real providers, before any replaceability
