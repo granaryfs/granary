@@ -13,7 +13,7 @@
 use core::fmt::Write as _;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,7 +29,7 @@ use super::preflight::{
     run_to_completion, succeed,
 };
 use super::regular_file::open_regular;
-use super::release::{DESCRIPTOR_FILE, ReleaseReport, check_release};
+use super::release::{ReleaseReport, check_release, write_descriptor};
 use granary_bench::json::Json;
 
 mod mount;
@@ -282,9 +282,7 @@ impl<N: NixHost, G: GranHost> ClosurePublisher for GranPublisher<'_, N, G> {
                 Err(e) => return Err(format!("remove empty Nix cache directory {name}: {e}")),
             }
         }
-        fs::File::create_new(release.join(DESCRIPTOR_FILE))
-            .and_then(|mut file| file.write_all(&plan.descriptor_bytes()))
-            .map_err(|e| format!("write descriptor: {e}"))?;
+        write_descriptor(&release, plan)?;
         self.nix.check_stop().map_err(|e| e.to_string())?;
         let report = check_release(&release, plan, &config.trusted_public_keys)
             .map_err(|e| e.to_string())?;

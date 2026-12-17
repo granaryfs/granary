@@ -6,9 +6,11 @@
 //! key.
 
 use std::fs;
+use std::os::unix::fs::symlink;
 
 use super::*;
 use granary_artifact_distribution::nix_release::release::DESCRIPTOR_FILE;
+use granary_bench::nix_closure::preflight::{CommandOutput, Program, argv};
 
 #[path = "../../nix_release/tests/cache_fixture.rs"]
 #[expect(dead_code, reason = "the checker never runs nix copy")]
@@ -28,6 +30,7 @@ use scratch::Scratch;
 
 const DEP: &str = "00000000000000000000000000000000-dep-1.0";
 const DEP_NARINFO: &str = "00000000000000000000000000000000.narinfo";
+const DERIVATION: &str = "11111111111111111111111111111111-dep-1.0.drv";
 const OTHER_KEY: &str = "other-1:ERERERERERERERERERERERERERERERERERERERERERE=";
 const NIX_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 
@@ -63,7 +66,7 @@ fn root(name: &str) -> StoreBasename {
 /// A cache and path-info answer for `NAME` and its dependency, as the
 /// publisher leaves them before publication.
 struct Fixture {
-    _dir: Scratch,
+    dir: Scratch,
     args: Args,
 }
 
@@ -96,14 +99,101 @@ impl Fixture {
                 path_info,
                 roots,
                 trusted_public_keys: vec![trusted_public_key()],
+                preflight: None,
                 write_descriptor: false,
             },
-            _dir: dir,
+            dir,
         }
     }
 
     fn refused(&self) -> String {
-        check(&self.args).expect_err("the checker accepted a refused closure")
+        offline(&self.args).expect_err("the checker accepted a refused closure")
+    }
+
+    /// Run the publisher's dry run on a host whose path-info prints `answer`.
+    fn with_publisher(&mut self, answer: Vec<u8>) -> Result<Json, String> {
+        let roots_dir = self.dir.0.join("roots");
+        fs::create_dir_all(&roots_dir).unwrap();
+        self.args.preflight = Some(Preflight {
+            nix_bin: PathBuf::from("/nix/store/qualified-nix/bin"),
+            roots_dir: roots_dir.clone(),
+        });
+        let roots = self.args.roots.clone();
+        let result = check(&self.args, |nix_bin| {
+            assert_eq!(nix_bin, Path::new("/nix/store/qualified-nix/bin"));
+            Ok(ScriptedNix {
+                roots,
+                answer,
+                held: Vec::new(),
+            })
+        });
+        assert_eq!(
+            fs::read_dir(&roots_dir).unwrap().count(),
+            0,
+            "the dry run left a root"
+        );
+        result
+    }
+}
+
+/// Check without the publisher's dry run.
+fn offline(args: &Args) -> Result<Json, String> {
+    check(args, |_| -> Result<ScriptedNix, String> {
+        panic!("the dry run ran without --nix-bin")
+    })
+}
+
+/// The qualified client as the publisher's dry run drives it, with a
+/// path-info answer chosen by the test.
+struct ScriptedNix {
+    roots: Vec<StoreBasename>,
+    answer: Vec<u8>,
+    held: Vec<PathBuf>,
+}
+
+impl NixHost for ScriptedNix {
+    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
+        let stdout = match (program, args.first().and_then(|arg| arg.to_str())) {
+            (_, Some("--version")) => format!("{}\n", program.qualified_version()).into_bytes(),
+            (Program::NixStore, Some("--add-root")) => {
+                let link = PathBuf::from(args.get(1).unwrap());
+                let root = self
+                    .roots
+                    .iter()
+                    .find(|root| link.ends_with(root.as_str()))
+                    .unwrap();
+                assert_eq!(args, argv::add_root(&link, root));
+                symlink(root.store_path(), &link)?;
+                self.held.push(link.clone());
+                format!("{}\n", link.display()).into_bytes()
+            }
+            (Program::NixStore, Some("--query")) => self
+                .held
+                .iter()
+                .zip(&self.roots)
+                .map(|(link, root)| format!("{} -> {}\n", link.display(), root.store_path()))
+                .collect::<Vec<_>>()
+                .concat()
+                .into_bytes(),
+            (Program::Nix, Some("path-info")) => {
+                assert_eq!(args, argv::path_info(&self.roots));
+                self.answer.clone()
+            }
+            _ => panic!("unexpected {program:?} command: {args:?}"),
+        };
+        Ok(CommandOutput {
+            status: Some(0),
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+
+    fn restage(&mut self, _: &StoreBasename, _: &Path) -> io::Result<u64> {
+        panic!("a dry run never restages")
+    }
+
+    fn remove_root(&mut self, link: &Path) -> io::Result<()> {
+        preflight::remove_root_link(link)
     }
 }
 
@@ -111,7 +201,7 @@ impl Fixture {
 fn a_complete_signed_closure_is_accepted() {
     let fixture = Fixture::new();
     let plan = preflight::plan_path_info(&fixture.args.roots, &answer(&[NAME, DEP])).unwrap();
-    let Json::Obj(summary) = check(&fixture.args).unwrap() else {
+    let Json::Obj(summary) = offline(&fixture.args).unwrap() else {
         panic!("summary is not an object");
     };
     assert_eq!(
@@ -135,10 +225,10 @@ fn the_descriptor_is_written_as_the_publisher_writes_it() {
     let expected = fs::read(&descriptor).unwrap();
     fs::remove_file(&descriptor).unwrap();
     fixture.args.write_descriptor = true;
-    let written = check(&fixture.args).unwrap();
+    let written = offline(&fixture.args).unwrap();
     assert_eq!(fs::read(&descriptor).unwrap(), expected);
     fixture.args.write_descriptor = false;
-    assert_eq!(check(&fixture.args).unwrap(), written);
+    assert_eq!(offline(&fixture.args).unwrap(), written);
     fixture.args.write_descriptor = true;
     let exists = io::Error::from_raw_os_error(nix::libc::EEXIST);
     assert_eq!(fixture.refused(), format!("write descriptor: {exists}"));
@@ -219,6 +309,117 @@ fn a_cache_bound_to_another_closure_is_refused() {
 }
 
 #[test]
+fn a_symlinked_cache_is_refused_before_the_descriptor_is_written() {
+    let mut fixture = Fixture::new();
+    let target = fixture.args.cache.clone();
+    fs::remove_file(target.join(DESCRIPTOR_FILE)).unwrap();
+    let link = target.with_file_name("linked-release");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    fixture.args.cache = link;
+    fixture.args.write_descriptor = true;
+    let refused = fixture.refused();
+    assert!(
+        !target.join(DESCRIPTOR_FILE).exists(),
+        "the descriptor was written through the symlink"
+    );
+    assert_eq!(
+        refused,
+        "release refused: 1 problem(s); \".\": expected a directory"
+    );
+}
+
+#[test]
+fn a_derivation_root_is_refused_as_the_publisher_refuses_it() {
+    let mut fixture = Fixture::new();
+    let descriptor = fixture.args.cache.join(DESCRIPTOR_FILE);
+    fs::remove_file(&descriptor).unwrap();
+    fixture.args.write_descriptor = true;
+    fixture.args.roots.push(root(DERIVATION));
+    assert_eq!(
+        fixture.refused(),
+        format!("{DERIVATION}: expected a realized store object")
+    );
+    assert!(!descriptor.exists());
+}
+
+#[test]
+fn the_publishers_dry_run_must_plan_the_same_descriptor() {
+    let mut fixture = Fixture::new();
+    let plan = preflight::plan_path_info(&fixture.args.roots, &answer(&[NAME, DEP])).unwrap();
+    let Json::Obj(summary) = fixture.with_publisher(answer(&[NAME, DEP])).unwrap() else {
+        panic!("summary is not an object");
+    };
+    let descriptor = Json::s(plan.descriptor_id().to_string());
+    assert_eq!(
+        summary.first(),
+        Some(&("descriptor_id".to_owned(), descriptor.clone()))
+    );
+    assert_eq!(
+        summary.get(1),
+        Some(&("preflight_descriptor_id".to_owned(), descriptor))
+    );
+}
+
+#[test]
+fn a_dry_run_that_plans_another_closure_is_refused_before_anything_is_written() {
+    let mut fixture = Fixture::new();
+    let descriptor = fixture.args.cache.join(DESCRIPTOR_FILE);
+    fs::remove_file(&descriptor).unwrap();
+    fixture.args.write_descriptor = true;
+    let mut other = serde_json::from_slice::<serde_json::Value>(&answer(&[NAME, DEP])).unwrap();
+    other["info"][DEP]["narSize"] = serde_json::json!(NAR_BYTES.len() + 1);
+    let lab = preflight::plan_path_info(&fixture.args.roots, &answer(&[NAME, DEP])).unwrap();
+    let publisher =
+        preflight::plan_path_info(&fixture.args.roots, &serde_json::to_vec(&other).unwrap())
+            .unwrap();
+    assert_eq!(
+        fixture.with_publisher(serde_json::to_vec(&other).unwrap()),
+        Err(format!(
+            "publisher dry run planned {}, the path-info answer plans {}",
+            publisher.descriptor_id(),
+            lab.descriptor_id()
+        ))
+    );
+    assert!(!descriptor.exists());
+}
+
+#[test]
+fn a_dry_run_refusal_is_the_checkers_refusal() {
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.with_publisher(answer(&[NAME])),
+        Err(format!(
+            "publisher dry run: closure refused: 1 problem(s); \
+             {NAME}: references {DEP}, which has no record"
+        ))
+    );
+}
+
+#[test]
+fn a_path_info_answer_that_is_not_a_regular_file_is_refused_without_reading_it() {
+    let mut fixture = Fixture::new();
+    let fifo = fixture.args.path_info.with_file_name("answer.fifo");
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    fixture.args.path_info = fifo.clone();
+    assert_eq!(
+        fixture.refused(),
+        format!("read {}: not a regular file", fifo.display())
+    );
+    let link = fifo.with_file_name("answer-link.json");
+    symlink(fixture.dir.0.join("path-info.json"), &link).unwrap();
+    fixture.args.path_info = link.clone();
+    let refused = fixture.refused();
+    assert!(
+        refused.starts_with(&format!("read {}: ", link.display())),
+        "{refused}"
+    );
+}
+
+#[test]
 fn cli_requires_every_flag_and_accepts_repeated_roots_and_keys() {
     let flags = |extra: &[&str]| -> Vec<OsString> {
         [
@@ -251,6 +452,16 @@ fn cli_requires_every_flag_and_accepts_repeated_roots_and_keys() {
         [NIX_KEY.parse().unwrap(), OTHER_KEY.parse().unwrap()]
     );
     assert!(!parsed.write_descriptor);
+    assert_eq!(parsed.preflight, None);
+    assert_eq!(
+        Args::parse(flags(&["--nix-bin", "/nix-bin", "--roots-dir", "/roots"]))
+            .unwrap()
+            .preflight,
+        Some(Preflight {
+            nix_bin: PathBuf::from("/nix-bin"),
+            roots_dir: PathBuf::from("/roots"),
+        })
+    );
     assert!(
         Args::parse(flags(&["--write-descriptor"]))
             .unwrap()
@@ -269,6 +480,14 @@ fn cli_requires_every_flag_and_accepts_repeated_roots_and_keys() {
             "unknown check option. See --help",
         ),
         (vec!["--root", "/tmp/x"], "--root: "),
+        (
+            vec!["--nix-bin", "/nix-bin"],
+            "--nix-bin and --roots-dir go together",
+        ),
+        (
+            vec!["--roots-dir", "/roots"],
+            "--nix-bin and --roots-dir go together",
+        ),
     ] {
         let error = Args::parse(flags(&extra)).unwrap_err();
         assert!(error.starts_with(reason), "{extra:?}: {error}");

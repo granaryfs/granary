@@ -19,6 +19,7 @@ use crate::json::Json;
 
 const HELLO_V2: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
 const HELLO: &str = "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3";
+const HELLO_DRV: &str = "cndmmlpr0267zpnciq9m084bw62ynpsx-hello-2.12.3.drv";
 const HELLO_DESCRIPTOR: &str =
     "blake3:f1624063f4225cb1b15334edcfd723dca30e002865e16820d43872e01f178dba";
 const TWO_ROOT_CLEANUP_STEPS: [&str; 7] = [
@@ -80,6 +81,10 @@ struct Scripted<'a> {
     version: String,
     store_version: String,
     path_info: Vec<u8>,
+    /// Exit status of `nix path-info`.
+    path_info_status: i32,
+    /// The roots `nix path-info` must be asked for, in order.
+    path_info_roots: Option<Vec<String>>,
     records: BTreeMap<String, (u64, String)>,
     /// Fail the n-th (0-based) add-root.
     fail_add: Option<usize>,
@@ -107,6 +112,8 @@ impl Scripted<'_> {
             version: "nix (Nix) 2.34.6\n".to_owned(),
             store_version: "nix-store (Nix) 2.34.6\n".to_owned(),
             path_info: HELLO_V2.as_bytes().to_vec(),
+            path_info_status: 0,
+            path_info_roots: None,
             records: observed_records(),
             fail_add: None,
             adds: 0,
@@ -204,8 +211,22 @@ impl NixHost for Scripted<'_> {
             }
             (Program::Nix, "path-info") => {
                 self.trace.borrow_mut().log.push("path-info".into());
+                // The pinned command, spelled out so a change to argv::path_info fails here.
+                let (pinned, roots) = words.split_at(5.min(words.len()));
+                assert_eq!(
+                    pinned,
+                    ["path-info", "--json", "--json-format", "2", "--recursive"]
+                );
+                assert!(!roots.is_empty(), "path-info without roots");
+                if let Some(expected) = &self.path_info_roots {
+                    let expected: Vec<String> = expected
+                        .iter()
+                        .map(|root| format!("/nix/store/{root}"))
+                        .collect();
+                    assert_eq!(roots, expected);
+                }
                 Ok(CommandOutput {
-                    status: Some(0),
+                    status: Some(self.path_info_status),
                     stdout: self.path_info.clone(),
                     stderr: self.stderr.clone(),
                 })
@@ -392,7 +413,7 @@ fn an_empty_root_request_is_refused_before_running_nix() {
 fn a_derivation_root_is_refused_before_running_nix() {
     let dir = scratch("derivation");
     let mut host = Scripted::new();
-    let derivation = n("cndmmlpr0267zpnciq9m084bw62ynpsx-hello-2.12.3.drv");
+    let derivation = n(HELLO_DRV);
     let report = dry_run(&mut host, &dir.join("roots"), &[n(HELLO), derivation]);
     assert!(report.outcome.is_err());
     assert!(host.trace.borrow().steps().is_empty());
@@ -612,12 +633,12 @@ fn edited_hello(mut edit: impl FnMut(&str, &mut Json) -> bool) -> Vec<u8> {
     doc.to_pretty().into_bytes()
 }
 
-/// A named path-info answer, the root it is read for, and the descriptor id
+/// A named path-info answer, the roots it is read for, and the descriptor id
 /// the planner accepts or the refusal it reports.
 type PlannerCase = (
     &'static str,
     Vec<u8>,
-    &'static str,
+    &'static [&'static str],
     Result<&'static str, String>,
 );
 
@@ -660,13 +681,13 @@ fn planner_cases() -> Vec<PlannerCase> {
         (
             "observed answer",
             HELLO_V2.into(),
-            HELLO,
+            &[HELLO],
             Ok(HELLO_DESCRIPTOR),
         ),
         (
             "format 1 answer",
             v1.to_vec(),
-            HELLO,
+            &[HELLO],
             bad_answer(&format!(
                 "path-info schema: unknown key \"/nix/store/{libgcc}\""
             )),
@@ -674,19 +695,19 @@ fn planner_cases() -> Vec<PlannerCase> {
         (
             "not JSON",
             b"warning: deprecated\n{}".to_vec(),
-            HELLO,
+            &[HELLO],
             bad_answer("path-info answer: json parse error at byte 0: expected a JSON value"),
         ),
         (
             "not UTF-8",
             b"{\"info\": \xff}".to_vec(),
-            HELLO,
+            &[HELLO],
             bad_answer("path-info answer is not utf-8"),
         ),
         (
             "too large",
             vec![b' '; path_info::MAX_ANSWER_BYTES + 1],
-            HELLO,
+            &[HELLO],
             bad_answer(&format!(
                 "path-info answer is {} bytes (max {})",
                 path_info::MAX_ANSWER_BYTES + 1,
@@ -696,13 +717,13 @@ fn planner_cases() -> Vec<PlannerCase> {
         (
             "another store directory",
             hello_with_foreign_store_dir(),
-            HELLO,
+            &[HELLO],
             bad_answer(&format!("store directory is not /nix/store in {LIBIDN2}")),
         ),
         (
             "dependency not valid",
             invalid_dependency,
-            HELLO,
+            &[HELLO],
             refused(format!(
                 "1 problem(s); {LIBUNISTRING}: not valid in the store"
             )),
@@ -710,7 +731,7 @@ fn planner_cases() -> Vec<PlannerCase> {
         (
             "missing dependency",
             edited_hello(|name, _| name != LIBUNISTRING),
-            HELLO,
+            &[HELLO],
             refused(format!(
                 "1 problem(s); {LIBIDN2}: references {LIBUNISTRING}, which has no record"
             )),
@@ -718,7 +739,7 @@ fn planner_cases() -> Vec<PlannerCase> {
         (
             "missing root",
             edited_hello(|name, _| name != HELLO),
-            HELLO,
+            &[HELLO],
             refused(format!(
                 "5 problem(s); {HELLO}: requested root has no record{}",
                 unreachable(&[libgcc, glibc, LIBIDN2, LIBUNISTRING])
@@ -727,7 +748,7 @@ fn planner_cases() -> Vec<PlannerCase> {
         (
             "answer for another root",
             HELLO_V2.into(),
-            LIBIDN2,
+            &[LIBIDN2],
             refused(format!(
                 "3 problem(s){}",
                 unreachable(&[libgcc, glibc, HELLO])
@@ -736,10 +757,29 @@ fn planner_cases() -> Vec<PlannerCase> {
     ]
 }
 
+/// Root requests the preflight refuses before running any command, with the
+/// observed answer they are read against.
+fn root_cases() -> Vec<PlannerCase> {
+    vec![
+        (
+            "derivation root",
+            HELLO_V2.into(),
+            &[HELLO, HELLO_DRV],
+            Err(format!("{HELLO_DRV}: expected a realized store object")),
+        ),
+        (
+            "no roots",
+            HELLO_V2.into(),
+            &[],
+            Err("closure refused: 1 problem(s); no roots requested".to_owned()),
+        ),
+    ]
+}
+
 #[test]
 fn plan_path_info_accepts_and_refuses_exactly_what_the_preflight_does() {
-    for (case, answer, root, expected) in planner_cases() {
-        let roots = [n(root)];
+    for (case, answer, roots, expected) in planner_cases().into_iter().chain(root_cases()) {
+        let roots: Vec<_> = roots.iter().map(|root| n(root)).collect();
         let moved = plan_path_info(&roots, &answer);
         let outcome = moved
             .as_ref()
@@ -748,6 +788,7 @@ fn plan_path_info_accepts_and_refuses_exactly_what_the_preflight_does() {
         assert_eq!(outcome, expected.map(str::to_owned), "{case}");
         let mut host = Scripted::new();
         host.path_info = answer;
+        host.path_info_roots = Some(roots.iter().map(ToString::to_string).collect());
         let dir = scratch("plan-path-info");
         let report = dry_run(&mut host, &dir.join("roots"), &roots);
         let _ = fs::remove_dir_all(&dir);
@@ -757,6 +798,29 @@ fn plan_path_info_accepts_and_refuses_exactly_what_the_preflight_does() {
         );
         assert!(host.trace.borrow().held.is_empty(), "{case}: roots held");
     }
+}
+
+#[test]
+fn a_failed_path_info_is_refused_even_with_a_valid_answer() {
+    let dir = scratch("path-info-status");
+    let mut host = Scripted::new();
+    host.path_info_status = 1;
+    host.stderr = b"error: cannot connect to the daemon".to_vec();
+    host.path_info_roots = Some(vec![HELLO.to_owned()]);
+    let report = dry_run(&mut host, &dir.join("roots"), &[n(HELLO)]);
+    assert_eq!(
+        report.outcome.expect_err("refused"),
+        PreflightError::Command {
+            step: "path-info",
+            detail: "exit 1: error: cannot connect to the daemon".into(),
+        }
+    );
+    assert!(host.trace.borrow().steps().contains(&"path-info"));
+    assert!(host.trace.borrow().held.is_empty());
+    assert!(report.leaked_roots.is_empty());
+    // The same bytes plan when read as an answer: the exit status is what refuses them.
+    assert!(plan_path_info(&[n(HELLO)], &host.path_info).is_ok());
+    fs::remove_dir_all(&dir).expect("cleanup");
 }
 
 #[test]

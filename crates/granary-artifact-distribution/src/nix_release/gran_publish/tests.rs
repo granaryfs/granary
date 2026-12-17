@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::*;
+use crate::nix_release::release::DESCRIPTOR_FILE;
 use crate::nix_release::store_path::StoreBasename;
 pub(super) use crate::nix_release::tests::PUBLISHER;
 use crate::nix_release::tests::{

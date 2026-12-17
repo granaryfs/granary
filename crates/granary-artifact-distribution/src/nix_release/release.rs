@@ -9,7 +9,7 @@ use core::fmt;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileType};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
@@ -91,6 +91,34 @@ impl fmt::Display for ReleaseError {
 }
 
 impl core::error::Error for ReleaseError {}
+
+/// Write the plan's descriptor into the release directory as the publisher
+/// does after `nix copy`: a new file, never over an existing one.
+///
+/// # Errors
+/// The descriptor already exists or cannot be written.
+pub fn write_descriptor(release_dir: &Path, plan: &ClosurePlan) -> Result<(), String> {
+    File::create_new(release_dir.join(DESCRIPTOR_FILE))
+        .and_then(|mut file| file.write_all(&plan.descriptor_bytes()))
+        .map_err(|e| format!("write descriptor: {e}"))
+}
+
+/// Refuse a release root that [`check_release`] would refuse: anything but
+/// a directory, a symlink to one included, with the same diagnostic.
+///
+/// # Errors
+/// The release root is not a directory or cannot be inspected.
+pub fn check_release_root(release_dir: &Path) -> Result<(), ReleaseError> {
+    let mut check = Check::new(release_dir);
+    if check.root_is_directory() {
+        Ok(())
+    } else {
+        Err(ReleaseError {
+            problems: check.problems,
+            total: check.total,
+        })
+    }
+}
 
 type Entries = BTreeMap<OsString, FileType>;
 type NarFiles = BTreeMap<String, Option<([u8; 32], u64)>>;
@@ -182,16 +210,24 @@ impl<'a> Check<'a> {
     }
 
     fn root_entries(&mut self) -> Entries {
+        if self.root_is_directory() {
+            self.entries(Path::new("."))
+        } else {
+            Entries::new()
+        }
+    }
+
+    fn root_is_directory(&mut self) -> bool {
         let relative = Path::new(".");
         match fs::symlink_metadata(self.dir) {
-            Ok(meta) if meta.is_dir() => self.entries(relative),
+            Ok(meta) if meta.is_dir() => true,
             Ok(_) => {
                 self.problem(relative, "expected a directory");
-                Entries::new()
+                false
             }
             Err(error) => {
                 self.problem(relative, error.to_string());
-                Entries::new()
+                false
             }
         }
     }

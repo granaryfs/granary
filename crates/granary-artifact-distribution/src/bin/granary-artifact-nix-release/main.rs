@@ -14,6 +14,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use granary_artifact_distribution::nix_release::cli::text;
 use granary_artifact_distribution::nix_release::gran_publish::{
     Connection, GranHost, GranProcess, GranPublisher, LandedRelease, PublishConfig, StreamOutput,
     validate_key_seed, validate_publisher_key,
@@ -150,12 +151,6 @@ impl Args {
             output_dir: need("--output-dir")?.into(),
         })
     }
-}
-
-fn text(flag: &str, value: OsString) -> Result<String, String> {
-    value
-        .into_string()
-        .map_err(|_| format!("{flag} needs a UTF-8 value"))
 }
 
 #[derive(Clone)]

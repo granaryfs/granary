@@ -6,6 +6,7 @@
 
 import argparse
 import base64
+import binascii
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -89,7 +90,7 @@ def closure_records(answer):
         require(isinstance(info, dict) and info.get("version") == 2
                 and info.get("storeDir") == STORE_DIR, f"path-info record {name} is not valid")
         closure[name] = {"narHash": info["narHash"], "narSize": info["narSize"],
-                         "references": sorted(info["references"]),
+                         "references": sorted(info["references"]), "ca": info.get("ca"),
                          "signatures": sorted(info.get("signatures") or [])}
     return closure
 
@@ -105,7 +106,11 @@ def nix_check(args, cache, answer, root, key, *extra, ok=True):
 
 
 def stage_nix_release(args, private, label, store_path, key, env):
-    """Stage a cache as the publisher does, then check it with the publisher's checks."""
+    """Stage a cache as the publisher does, then check it with the publisher's checks.
+
+    The checker also runs the publisher's own dry run on the candidate and
+    requires it to plan the descriptor of the lab's path-info answer.
+    """
     config = env | {"NIX_CONFIG": "experimental-features = nix-command\nsubstituters =\n"}
     answer = private / f"path-info-{label}.json"
     answer.write_bytes(command([args.nix, *PATH_INFO, store_path], env=config))
@@ -116,7 +121,13 @@ def stage_nix_release(args, private, label, store_path, key, env):
     for name in ("log", "realisations"):
         if (cache / name).exists():
             (cache / name).rmdir()
-    accepted = nix_check(args, cache, answer, store_path, key, "--write-descriptor")
+    roots = private / f"roots-{label}"
+    roots.mkdir(mode=0o700)
+    accepted = nix_check(args, cache, answer, store_path, key, "--nix-bin", args.nix.parent,
+                         "--roots-dir", roots, "--write-descriptor")
+    require(accepted.get("preflight_descriptor_id") == accepted["descriptor_id"],
+            "the publisher's dry run planned another closure than the lab's path-info answer")
+    require(not any(roots.iterdir()), "the publisher's dry run left a GC root")
     return cache, answer, accepted
 
 
@@ -130,39 +141,61 @@ def refused_nix_releases(args, private, staged, key):
         require(dependencies, "pilot candidate has no dependency to remove")
         dependencies[0].unlink()
 
+    signer = key.split(":", 1)[0]
+
+    def signature_bytes(encoded):
+        """Decode a Sig value as the publisher does, or return None where it ignores it."""
+        data = encoded.split("=", 1)[0]
+        try:
+            raw = base64.b64decode(data + "=" * (-len(data) % 4), validate=True)
+        except binascii.Error:
+            return None
+        return raw if len(raw) == 64 else None
+
     def tamper_signatures(cache, store_path):
+        # The untampered cache was accepted, so one of the trusted signer's
+        # signatures verifies; corrupt every one the publisher would try.
         narinfo = root_narinfo(cache, store_path)
         lines = narinfo.read_text().splitlines()
+        tampered = 0
         for index, line in enumerate(lines):
-            if line.startswith("Sig: "):
-                name, signature = line.removeprefix("Sig: ").split(":", 1)
-                raw = bytearray(base64.b64decode(signature))
+            name, _, encoded = line.removeprefix("Sig: ").partition(":")
+            raw = signature_bytes(encoded) if line.startswith("Sig: ") and name == signer else None
+            if raw is not None:
+                raw = bytearray(raw)
                 raw[0] ^= 1
                 lines[index] = f"Sig: {name}:{base64.b64encode(raw).decode()}"
+                tampered += 1
+        require(tampered, f"{narinfo.name} has no signature by {signer} to tamper")
         narinfo.write_text("\n".join(lines) + "\n")
 
     def unchanged(cache, store_path):
         pass
 
+    def bind_to(other_cache):
+        # Only the descriptor differs, so its problem is the only one and no
+        # narinfo problem can push it out of the bounded diagnostics.
+        def change(cache, store_path):
+            shutil.copyfile(other_cache / "granary-closure.json", cache / "granary-closure.json")
+        return change
+
     refused = {}
     for label, other in (("a", "b"), ("b", "a")):
         cache, answer, store_path = staged[label]
-        _, other_answer, other_root = staged[other]
+        other_cache = staged[other][0]
         cases = {
-            "missing-dependency": (drop_dependency, answer, store_path, key, "missing file"),
-            "invalid-signature": (tamper_signatures, answer, store_path, key,
-                                  "no valid trusted signature"),
-            "untrusted-key": (unchanged, answer, store_path, UNTRUSTED_KEY,
-                              "no valid trusted signature"),
-            "wrong-root-binding": (unchanged, other_answer, other_root, key,
-                                   '"granary-closure.json"'),
+            "missing-dependency": (drop_dependency, key, "missing file"),
+            "invalid-signature": (tamper_signatures, key, "no valid trusted signature"),
+            "untrusted-key": (unchanged, UNTRUSTED_KEY, "no valid trusted signature"),
+            "wrong-root-binding": (bind_to(other_cache), key,
+                                   'release refused: 1 problem(s); "granary-closure.json": '),
         }
         refused[label] = {}
-        for case, (change, case_answer, root, trusted, reason) in cases.items():
+        for case, (change, trusted, reason) in cases.items():
             copy = private / f"refused-{label}-{case}"
             shutil.copytree(cache, copy)
             change(copy, store_path)
-            detail = nix_check(args, copy, case_answer, root, trusted, ok=False)
+            detail = nix_check(args, copy, answer, store_path, trusted, ok=False)
             require(reason in detail, f"{case} refused for another reason: {detail}")
             refused[label][case] = detail
     return refused
