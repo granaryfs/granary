@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -323,11 +324,25 @@ class ReadyCanaryTests(unittest.TestCase):
     def test_source_origin_and_viewer_html_are_each_required(self):
         good_html = rendered(VALID)
         source_hidden = "Canary description.\n\n```\n\nTask: #5\nClass: E\nAssisted-by: Test tool"
-        _normalized, _first, _last, block, class_at = CANARY.CHECKER.terminal(source_hidden)
+        visible = CANARY.CHECKER.terminal(VALID)
+        _normalized, _first, _last, block, class_at = visible
         CANARY.CHECKER.check_body_html(good_html, block, class_at)
         self.assertEqual(CANARY.classify(source_hidden, good_html), "REFUSED")
-        with patch.object(CANARY.CHECKER, "local_origin", return_value=None):
+        with (
+            patch.object(CANARY.CHECKER, "local_origin", return_value=None),
+            patch.object(CANARY.CHECKER, "terminal", return_value=visible),
+        ):
             self.assertEqual(CANARY.classify(source_hidden, good_html), "PASS")
+        # The trailer reader accepts a zero end column; only local_origin() refuses it.
+        local_html = CANARY.CHECKER.MESSAGE.render_gfm(VALID)
+        zero_column = re.sub(r'(data-sourcepos="3:1-5:)[0-9]+"', r'\g<1>0"', local_html)
+        self.assertNotEqual(zero_column, local_html)
+        with patch.object(CANARY.CHECKER.MESSAGE.cmarkgfm, "github_flavored_markdown_to_html",
+                          return_value=zero_column):
+            CANARY.CHECKER.terminal(VALID)
+            self.assertEqual(CANARY.classify(VALID, good_html), "REFUSED")
+            with patch.object(CANARY.CHECKER, "local_origin", return_value=None):
+                self.assertEqual(CANARY.classify(VALID, good_html), "PASS")
         bad_html = good_html.replace("Assisted-by: Test tool", "Assisted-by: Other tool")
         CANARY.CHECKER.local_origin(VALID)
         self.assertEqual(CANARY.classify(VALID, bad_html), "REFUSED")
