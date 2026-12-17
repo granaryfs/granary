@@ -1,0 +1,10 @@
+StorePath: /nix/store/n3jb07cbmhrk5bvb96i1vn28cp9l25sz-fod-hello
+URL: nar/0waqs1rygx64wmdy7qc61p89cyngvk4ykdldl915zh6wc7sw043m.nar
+Compression: none
+FileHash: sha256:0waqs1rygx64wmdy7qc61p89cyngvk4ykdldl915zh6wc7sw043m
+FileSize: 168
+NarHash: sha256:0waqs1rygx64wmdy7qc61p89cyngvk4ykdldl915zh6wc7sw043m
+NarSize: 168
+References: 
+Deriver: iinzczfxzfmv3np93rng91a34hch0ln5-fod-hello.drv
+CA: fixed:sha256:15sqg1j6gq6081nk0v5c6npadlswb9238l336wb2g9bmmrry779c

@@ -1,0 +1,9 @@
+StorePath: /nix/store/75fmqhzjxihay1iwn57i9fd0x6hca8kn-ca-ref
+URL: nar/05w5vrvhw91xvh11v2y48wip0byj9flfdx4rdikq375n0hd6ir13.nar
+Compression: none
+FileHash: sha256:05w5vrvhw91xvh11v2y48wip0byj9flfdx4rdikq375n0hd6ir13
+FileSize: 168
+NarHash: sha256:05w5vrvhw91xvh11v2y48wip0byj9flfdx4rdikq375n0hd6ir13
+NarSize: 168
+References: lvj39rpw7zvs3pvrhg9zc6rcyhriy7yh-ca-text
+CA: text:sha256:0vcgv4a8v0ad782zz54l1bpy9cccshgf5aighlbk48wmsvn1pzc9

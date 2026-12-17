@@ -103,6 +103,180 @@ fn malformed_or_non_string_content_addresses_are_refused() {
     }
 }
 
+/// Observed `--json-format 2` content address objects and the `CA:` line
+/// `nix copy --to file://` wrote for the same path, nix 2.34.6
+/// (provenance in granary-artifact-distribution's
+/// tests/fixtures/nix/content-address/README.md).
+const OBSERVED_CA: [(&str, &str, &str); 6] = [
+    (
+        "flat",
+        "sha256-LJ3jc651pScWN2NQNERaXNOmrjWsbDBtQMDgZ2R4WJc=",
+        "fixed:sha256:15sqg1j6gq6081nk0v5c6npadlswb9238l336wb2g9bmmrry779c",
+    ),
+    (
+        "nar",
+        "sha256-ZC9jnmoT/hJWt2mz/0FE9wqQ0718VSOdPlkpQKJXNLg=",
+        "fixed:r:sha256:1f1layi40aar7sfj6mbwpp9r02pp8i0zzcv9nxb15zhkdag66bv4",
+    ),
+    (
+        "text",
+        "sha256-HyiNa142T/4ikcKF01JmreHHgd4Sk6UUoOFqQ1D120U=",
+        "text:sha256:0ifvym846sp1l0aab4qjvs0wgqddcr9d71f2j4igwkrnbrmqsa0z",
+    ),
+    (
+        "flat",
+        "md5-lJiEBdMZo2G9ZCS4KrZ0DQ==",
+        "fixed:md5:0dfjv2mf14cjyn38qrsc2q964l",
+    ),
+    (
+        "flat",
+        "sha1-+7WL+tTKimICfDkGxZ4/hUbW9gk=",
+        "fixed:sha1:17vdcil57ygca1irgh1652naskx8pdgv",
+    ),
+    (
+        "flat",
+        "sha512-WRmZzao0ms37CMHNHwkopqPuHSrQ7o9U8L5OEtK1O63FAsJUuBoWZVnKMM1d87ukDeob2tZYWaDJ1B9O5pMrLA==",
+        "fixed:sha512:0n2p4z69qgx9jd0b5cddnhvx86s9fzkbp6k1jjrclb1mf2lq81cbb9vnp914kmyy1a8zvnh58fyx8x6504izkf113xwv6ilmb6rj6ar",
+    ),
+];
+
+fn with_ca(ca: &str) -> String {
+    doc(&rec(
+        A,
+        &body(H, "1", "").replace(r#""ca":null"#, &format!(r#""ca":{ca}"#)),
+    ))
+}
+
+fn ca_object(method: &str, hash: &str) -> String {
+    format!(r#"{{"hash":"{hash}","method":"{method}"}}"#)
+}
+
+fn parsed_ca(text: &str) -> Option<ContentAddress> {
+    match parse(text.as_bytes()).expect("valid record").as_slice() {
+        [Entry::Valid(info)] => info.content_address.clone(),
+        other => panic!("expected one valid record, got {other:?}"),
+    }
+}
+
+#[test]
+fn format_2_content_address_object_equals_its_string_form() {
+    for (method, hash, rendered) in OBSERVED_CA {
+        let from_object = parsed_ca(&with_ca(&ca_object(method, hash)));
+        let from_string = parsed_ca(&with_ca(&format!(r#""{rendered}""#)));
+        assert_eq!(
+            from_object.as_ref().map(ContentAddress::as_str),
+            Some(rendered)
+        );
+        assert_eq!(from_object, from_string, "{method} {hash}");
+    }
+}
+
+#[test]
+fn input_addressed_record_without_ca_is_unchanged() {
+    let absent = doc(&rec(A, &body(H, "1", "").replace(r#""ca":null,"#, "")));
+    assert_eq!(parsed_ca(&absent), None);
+    assert_eq!(parsed_ca(&with_ca("null")), None);
+}
+
+#[test]
+fn unknown_content_address_methods_and_hash_types_are_refused() {
+    // Observed with git-hashing enabled; the rendered form cannot carry it.
+    let git = ca_object("git", "sha1-WHvmtMP5P5PEicARG7pVlhR6Jss=");
+    assert_eq!(
+        schema_why(&with_ca(&git)),
+        r#"content address method "git" is not flat, nar or text"#
+    );
+    let (_, sha256, _) = OBSERVED_CA[0];
+    let digest = sha256.trim_start_matches("sha256-");
+    for (method, hash, why) in [
+        (
+            "recursive",
+            sha256.to_owned(),
+            r#"content address method "recursive" is not flat, nar or text"#,
+        ),
+        (
+            "flat",
+            format!("blake3-{digest}"),
+            r#"content address hash type "blake3" is not md5, sha1, sha256 or sha512"#,
+        ),
+        (
+            "flat",
+            format!("SHA256-{digest}"),
+            r#"content address hash type "SHA256" is not md5, sha1, sha256 or sha512"#,
+        ),
+        (
+            "text",
+            OBSERVED_CA[4].1.to_owned(),
+            "text content address hash type is not sha256",
+        ),
+    ] {
+        assert_eq!(
+            refused(&with_ca(&ca_object(method, &hash))),
+            schema(Some(A), why),
+            "{method} {hash}"
+        );
+    }
+}
+
+#[test]
+fn malformed_content_address_objects_are_refused() {
+    let (_, sha256, _) = OBSERVED_CA[0];
+    let digest = sha256.trim_start_matches("sha256-");
+    let not_canonical = "content address hash is not a canonical SRI digest";
+    for (hash, why) in [
+        // SRI is `<type>-<base64>`; Nix's colon form is not accepted here.
+        (format!("sha256:{digest}"), not_canonical),
+        (digest.to_owned(), not_canonical),
+        // One digest, one spelling: padding is required and spare bits are 0.
+        (sha256.trim_end_matches('=').to_owned(), not_canonical),
+        (format!("sha256-{}J=", &digest[..42]), not_canonical),
+        (format!("sha256-{}!=", &digest[..42]), not_canonical),
+        (format!("sha256-{}==", &digest[..42]), not_canonical),
+        (format!("sha256-{digest}AAAA"), not_canonical),
+        // The digest length must match its type.
+        (OBSERVED_CA[4].1.replace("sha1-", "sha256-"), not_canonical),
+        (format!("sha512-{digest}"), not_canonical),
+        ("sha256-".to_owned(), not_canonical),
+    ] {
+        assert_eq!(
+            refused(&with_ca(&ca_object("flat", &hash))),
+            schema(Some(A), why),
+            "{hash}"
+        );
+    }
+
+    let at = format!("{A} ca");
+    for (ca, why) in [
+        ("{}".to_owned(), r#"missing key "hash""#.to_owned()),
+        (
+            format!(r#"{{"hash":"{sha256}"}}"#),
+            r#"missing key "method""#.to_owned(),
+        ),
+        (
+            format!(r#"{{"hash":"{sha256}","method":"flat","algo":"sha256"}}"#),
+            r#"unknown key "algo""#.to_owned(),
+        ),
+        (
+            format!(r#"{{"hash":"{sha256}","method":"flat","method":"nar"}}"#),
+            r#"key "method" appears twice"#.to_owned(),
+        ),
+        (
+            format!(r#"{{"hash":"{sha256}","hash":"{sha256}","method":"flat"}}"#),
+            r#"key "hash" appears twice"#.to_owned(),
+        ),
+        (
+            format!(r#"{{"hash":"{sha256}","method":1}}"#),
+            "method is not a string".to_owned(),
+        ),
+        (
+            r#"{"hash":null,"method":"flat"}"#.to_owned(),
+            "hash is not a string".to_owned(),
+        ),
+    ] {
+        assert_eq!(refused(&with_ca(&ca)), schema(Some(&at), &why), "{ca}");
+    }
+}
+
 #[test]
 fn duplicate_content_address_key_is_refused() {
     let text = doc(&rec(A, &format!(r#"{},"ca":null"#, body(H, "1", ""))));

@@ -3,6 +3,13 @@
 
 //! Nix's nix32 hash and content address formats shared by path-info and narinfo.
 
+use core::fmt;
+
+use base64::{
+    Engine as _, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
+
 use super::store_path::NIX32;
 
 /// A Nix content address with a canonical nix32 digest.
@@ -21,6 +28,73 @@ impl ContentAddress {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Normalise the object form, `{"method": .., "hash": ..}`, that
+    /// `--json-format 2` prints, to the rendering narinfo `CA` lines and
+    /// `--json-format 1` use, so both forms of one address compare equal.
+    ///
+    /// `method` is `flat`, `nar` or `text`; `hash` is an SRI digest whose
+    /// algorithm Nix content addresses use. Nix also prints `git`, which the
+    /// rendered form cannot carry, so it is refused like any other method.
+    ///
+    /// # Errors
+    /// [`ContentAddressError`] naming the method, the hash type or the
+    /// digest that is not accepted.
+    pub fn from_method_and_hash(method: &str, hash: &str) -> Result<Self, ContentAddressError> {
+        let prefix = match method {
+            "flat" => "fixed:",
+            "nar" => "fixed:r:",
+            "text" => "text:",
+            _ => return Err(ContentAddressError::Method(clip(method))),
+        };
+        let (algorithm, digest) = hash.split_once('-').ok_or(ContentAddressError::Digest)?;
+        // An empty digest only asks whether the hash type is one Nix uses.
+        if nix32_digest(algorithm, "").is_none() {
+            return Err(ContentAddressError::HashType(clip(algorithm)));
+        }
+        if method == "text" && algorithm != "sha256" {
+            return Err(ContentAddressError::TextNotSha256);
+        }
+        let digest = SRI_BASE64
+            .decode(digest)
+            .map_err(|_| ContentAddressError::Digest)?;
+        // Parsing the rendering checks the digest length for its type.
+        Self::parse(&format!("{prefix}{algorithm}:{}", encode_nix32(&digest)))
+            .ok_or(ContentAddressError::Digest)
+    }
+}
+
+/// Why a `--json-format 2` content address object is not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentAddressError {
+    /// A method other than `flat`, `nar` or `text`, cut to 64 bytes.
+    Method(String),
+    /// A hash type Nix content addresses do not use, cut to 64 bytes.
+    HashType(String),
+    /// A `text` address whose hash type is not SHA-256.
+    TextNotSha256,
+    /// The hash is not a canonical SRI digest of its type.
+    Digest,
+}
+
+impl fmt::Display for ContentAddressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Method(m) => write!(f, "content address method {m:?} is not flat, nar or text"),
+            Self::HashType(h) => write!(
+                f,
+                "content address hash type {h:?} is not md5, sha1, sha256 or sha512"
+            ),
+            Self::TextNotSha256 => write!(f, "text content address hash type is not sha256"),
+            Self::Digest => write!(f, "content address hash is not a canonical SRI digest"),
+        }
+    }
+}
+
+impl core::error::Error for ContentAddressError {}
+
+fn clip(text: &str) -> String {
+    text.split_at(text.floor_char_boundary(64)).0.to_owned()
 }
 
 /// Parse a `sha256:<nix32>` hash into its nix32 text and digest bytes.
@@ -49,6 +123,42 @@ fn decode_nix32<const N: usize>(text: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
+/// Render digest bytes as Nix prints them: the inverse of [`decode_nix32`].
+fn encode_nix32(bytes: &[u8]) -> String {
+    let len = (bytes.len() * 8).div_ceil(5);
+    (0..len)
+        .rev()
+        .map(|group| {
+            let bit = group * 5;
+            let byte = |i: usize| u16::from(bytes.get(i).copied().unwrap_or(0));
+            let pair = byte(bit / 8) | byte(bit / 8 + 1) << 8;
+            let digit = usize::from((pair >> (bit % 8)) & 0x1f);
+            NIX32.get(digit).map_or('?', |b| char::from(*b))
+        })
+        .collect()
+}
+
+/// Padded standard base64, as Nix prints SRI digests. Padding is required
+/// and unused low bits must be zero, so one digest has one accepted spelling.
+const SRI_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical)
+        .with_decode_allow_trailing_bits(false),
+);
+
+/// Whether `hash` is the canonical nix32 digest of `algorithm`, or `None`
+/// for a hash type Nix content addresses do not use.
+fn nix32_digest(algorithm: &str, hash: &str) -> Option<bool> {
+    Some(match algorithm {
+        "md5" => decode_nix32::<16>(hash).is_some(),
+        "sha1" => decode_nix32::<20>(hash).is_some(),
+        "sha256" => decode_nix32::<32>(hash).is_some(),
+        "sha512" => decode_nix32::<64>(hash).is_some(),
+        _ => return None,
+    })
+}
+
 fn valid_content_address(text: &str) -> bool {
     if let Some(hash) = text.strip_prefix("text:") {
         return parse_sha256_nix32(hash).is_some();
@@ -60,11 +170,5 @@ fn valid_content_address(text: &str) -> bool {
     else {
         return false;
     };
-    match algorithm {
-        "md5" => decode_nix32::<16>(hash).is_some(),
-        "sha1" => decode_nix32::<20>(hash).is_some(),
-        "sha256" => decode_nix32::<32>(hash).is_some(),
-        "sha512" => decode_nix32::<64>(hash).is_some(),
-        _ => false,
-    }
+    nix32_digest(algorithm, hash) == Some(true)
 }

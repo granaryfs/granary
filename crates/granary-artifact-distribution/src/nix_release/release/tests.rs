@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::nix_release::path_info::{Entry, NarHash};
+use crate::nix_release::path_info::{self, Entry, NarHash};
 use crate::nix_release::plan::plan;
 use crate::nix_release::store_path::StoreBasename;
 use crate::nix_release::tests::{
@@ -55,6 +55,33 @@ fn accepts_equal_ca_and_refuses_different_ca() {
     run_check(&dir.0, &plan).expect("narinfo CA matches the plan");
 
     write_narinfo_with_ca(&dir.0, &format!("fixed:r:sha256:{OTHER_HASH}"));
+    assert_ca_refusal(&dir.0, &plan);
+}
+
+#[test]
+fn checks_a_format_2_content_address_against_the_narinfo_ca_line() {
+    // Observed: Nix 2.34.6 printed this object for a path whose narinfo has
+    // `CA: fixed:r:sha256:1f1l...`; another path's line must not pass.
+    let sri = "sha256-ZC9jnmoT/hJWt2mz/0FE9wqQ0718VSOdPlkpQKJXNLg=";
+    let answer = format!(
+        r#"{{"info":{{"{NAME}":{{"ca":{{"hash":"{sri}","method":"nar"}},"narHash":"{sri}","narSize":1,"references":[],"storeDir":"/nix/store","version":2}}}},"storeDir":"/nix/store","version":2}}"#
+    );
+    let entries = path_info::parse(answer.as_bytes()).unwrap();
+    let [Entry::Valid(info)] = entries.as_slice() else {
+        panic!("one valid record: {entries:?}");
+    };
+    let ca = info.content_address.clone().unwrap();
+    let (dir, plan) = cache_with_planned_ca(Some(ca.as_str()));
+    write_narinfo_with_ca(
+        &dir.0,
+        "fixed:r:sha256:1f1layi40aar7sfj6mbwpp9r02pp8i0zzcv9nxb15zhkdag66bv4",
+    );
+    run_check(&dir.0, &plan).expect("narinfo CA matches the object");
+
+    write_narinfo_with_ca(
+        &dir.0,
+        "fixed:sha256:15sqg1j6gq6081nk0v5c6npadlswb9238l336wb2g9bmmrry779c",
+    );
     assert_ca_refusal(&dir.0, &plan);
 }
 
