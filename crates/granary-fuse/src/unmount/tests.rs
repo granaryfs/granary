@@ -873,8 +873,11 @@ fn every_fusermount_candidate_is_an_absolute_path() {
 #[test]
 fn a_bare_helper_name_is_never_spawned() {
     let scratch = scratch_dir("bare-name");
-    let result =
-        super::fusermount_lazy_unmount_with(&["fusermount3", "fusermount"], &scratch.join("mnt"));
+    let result = super::fusermount_lazy_unmount_with(
+        &["fusermount3", "fusermount"],
+        super::FUSERMOUNT_DEADLINE,
+        &scratch.join("mnt"),
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 
     match result {
@@ -939,6 +942,7 @@ fn a_relative_helper_that_really_exists_is_never_spawned() {
     let result = if resolves {
         Some(super::fusermount_lazy_unmount_with(
             &[candidate],
+            super::FUSERMOUNT_DEADLINE,
             &scratch.join("mnt"),
         ))
     } else {
@@ -1027,7 +1031,11 @@ fn no_candidate_existing_reports_which_paths_were_searched() {
         absent.to_str().expect("utf-8 scratch path"),
     ];
 
-    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"));
+    let result = super::fusermount_lazy_unmount_with(
+        &candidates,
+        super::FUSERMOUNT_DEADLINE,
+        &scratch.join("mnt"),
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 
     match result {
@@ -1069,7 +1077,11 @@ fn fusermount3_failing_falls_back_to_plain_fusermount_and_succeeds() {
         fake.to_str().expect("utf-8 scratch path"),
     ];
 
-    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"));
+    let result = super::fusermount_lazy_unmount_with(
+        &candidates,
+        super::FUSERMOUNT_DEADLINE,
+        &scratch.join("mnt"),
+    );
 
     let invocations = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -1106,7 +1118,11 @@ fn both_fusermount_binaries_failing_reports_both_failures() {
         fake.to_str().expect("utf-8 scratch path"),
     ];
 
-    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"));
+    let result = super::fusermount_lazy_unmount_with(
+        &candidates,
+        super::FUSERMOUNT_DEADLINE,
+        &scratch.join("mnt"),
+    );
 
     let invocations = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -1140,5 +1156,155 @@ fn both_fusermount_binaries_failing_reports_both_failures() {
         invocations, "fusermount3:3\nfusermount:5\n",
         "expected both fake helpers to be tried exactly once each; \
          invocation log was: {invocations:?}"
+    );
+}
+
+// ---- each helper run is bounded by a deadline ----------------------
+//
+// A helper that never exits must not hold up teardown. These rows drive
+// the same private seam with stub helpers in the test's own scratch
+// directory, and run it under `within_watchdog`, so a missing deadline
+// fails the row instead of hanging the runner.
+
+/// Long enough for a stub shell script to start and exit, short enough
+/// that the hanging row finishes quickly.
+const STUB_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a row waits for the seam to return before naming the hang.
+const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Writes an executable `/bin/sh` stand-in for a `fusermount` helper
+/// that appends `<name>:<pid>` to `log`, then runs `then` in its place.
+///
+/// `then` is `exec`ed with its standard streams on `/dev/null`, so the
+/// logged pid is the process the seam waits for, and a stub left running
+/// cannot hold the test runner's output pipe open.
+fn write_stub_helper(path: &Path, name: &str, log: &Path, then: &str) {
+    let script = format!(
+        "#!/bin/sh\nprintf '{name}:%s\\n' \"$$\" >> '{}'\nexec {then} </dev/null >/dev/null 2>&1\n",
+        log.display()
+    );
+    std::fs::write(path, script).expect("write the stub fusermount helper");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stub fusermount helper executable");
+}
+
+/// Runs `call` on its own thread and returns its result, or fails the row
+/// if it has not returned within `WATCHDOG`.
+#[track_caller]
+fn within_watchdog<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(call());
+    });
+    finished
+        .recv_timeout(WATCHDOG)
+        .unwrap_or_else(|_| panic!("the fusermount fallback did not return within {WATCHDOG:?}"))
+}
+
+/// A helper that never exits is killed and reaped at its deadline, and
+/// the error names it and the deadline. The helper that failed before it
+/// is still reported, and the candidate after it is never run.
+#[test]
+fn a_hanging_helper_is_killed_and_reaped_at_its_deadline() {
+    let scratch = scratch_dir("hanging-helper");
+    let log = scratch.join("deadline_log");
+    let failing = scratch.join("failing-fusermount3");
+    let hanging = scratch.join("fusermount3");
+    let succeeding = scratch.join("fusermount");
+    write_fake_helper(&failing, "failing", &log, 3);
+    write_stub_helper(&hanging, "hanging", &log, "sleep 600");
+    write_stub_helper(&succeeding, "succeeding", &log, "true");
+    let candidates = [&failing, &hanging, &succeeding]
+        .map(|path| path.to_str().expect("utf-8 scratch path").to_owned());
+    let target = scratch.join("mnt");
+
+    let result = within_watchdog(move || {
+        super::fusermount_lazy_unmount_with(
+            &candidates.each_ref().map(String::as_str),
+            STUB_DEADLINE,
+            &target,
+        )
+    });
+
+    let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let hanging_pid = invocations
+        .lines()
+        .find_map(|line| line.strip_prefix("hanging:"))
+        .unwrap_or_else(|| panic!("the hanging stub never ran; invocation log: {invocations:?}"));
+    assert_eq!(
+        invocations,
+        format!("failing:3\nhanging:{hanging_pid}\n"),
+        "the failing helper runs, then the hanging one, and nothing after it"
+    );
+    assert!(
+        !Path::new("/proc").join(hanging_pid).exists(),
+        "the hanging helper (pid {hanging_pid}) is still running or was never reaped"
+    );
+    let error = result.expect_err("a helper that never exits must not report success");
+    let message = error.to_string();
+    match error {
+        UnmountError::FusermountTimedOut {
+            binary,
+            deadline,
+            attempts,
+            reap,
+        } => {
+            assert_eq!(binary, hanging);
+            assert_eq!(deadline, STUB_DEADLINE);
+            reap.expect("the hanging helper is killed and reaped");
+            let earlier: Vec<(PathBuf, Option<i32>)> = attempts
+                .iter()
+                .map(|attempt| match &attempt.outcome {
+                    FusermountOutcome::Failed(status) => (attempt.binary.clone(), status.code()),
+                    FusermountOutcome::Spawn(_) => (attempt.binary.clone(), None),
+                })
+                .collect();
+            assert_eq!(earlier, vec![(failing, Some(3))]);
+        }
+        other => panic!("expected FusermountTimedOut, got {other:?}"),
+    }
+    assert_eq!(
+        message,
+        format!(
+            "fusermount helper {} did not exit within 2s; it was killed and reaped; \
+             before it, {}/failing-fusermount3 exited with exit status: 3",
+            hanging.display(),
+            scratch.display()
+        )
+    );
+}
+
+/// A helper that takes several polls to exit, well inside its deadline,
+/// detaches as before: the deadline cuts only a helper that is still
+/// running when it expires.
+#[test]
+fn a_helper_that_succeeds_within_its_deadline_detaches() {
+    let scratch = scratch_dir("succeeding-helper");
+    let log = scratch.join("deadline_log");
+    let succeeding = scratch.join("fusermount3");
+    write_stub_helper(&succeeding, "succeeding", &log, "sleep 0.2");
+    let candidate = succeeding.to_str().expect("utf-8 scratch path").to_owned();
+    let target = scratch.join("mnt");
+
+    let result = within_watchdog(move || {
+        super::fusermount_lazy_unmount_with(&[candidate.as_str()], STUB_DEADLINE, &target)
+    });
+
+    let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    if let Err(error) = result {
+        panic!("a helper exiting 0 within its deadline must detach; got {error:?}");
+    }
+    assert_eq!(
+        invocations
+            .lines()
+            .filter(|line| line.starts_with("succeeding:"))
+            .count(),
+        1,
+        "the helper runs exactly once; invocation log: {invocations:?}"
     );
 }
