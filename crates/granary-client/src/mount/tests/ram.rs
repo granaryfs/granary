@@ -208,7 +208,7 @@ fn entry_pressure_promotes_hits_and_retries_evicted_grains() {
     assert_eq!(
         lines
             .iter()
-            .filter(|line| line.contains("client.cache.insert.refused.by.the.free.space.watermark"))
+            .filter(|line| line.contains("client.cache.insert_low_space"))
             .count(),
         10
     );
@@ -282,7 +282,7 @@ fn oversized_bypass_preserves_residents_and_recency() {
     assert_eq!(
         lines
             .iter()
-            .filter(|line| line.contains("client.cache.insert.refused.by.the.free.space.watermark"))
+            .filter(|line| line.contains("client.cache.insert_low_space"))
             .count(),
         2
     );

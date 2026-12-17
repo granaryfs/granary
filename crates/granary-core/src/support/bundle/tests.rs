@@ -5,7 +5,7 @@ use super::{
     BUNDLE_MANIFEST_ENTRIES_MAX, BUNDLE_MANIFEST_MAX, BUNDLE_MEMBERS_MAX, BundleArchive,
     BundleEntry, BundleEntryStatus, BundleKind, BundleManifest, BundleRefusal,
     members::*,
-    records::{self, bundle_record_events, bundle_record_keys},
+    records::{self, bundle_record_events, bundle_record_keys, bundle_record_renames},
 };
 use crate::{
     hash::GrainId,
@@ -105,6 +105,9 @@ fn recode(kind: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// The pinned logs golden predates the short diagnostic names, so its last
+/// record keeps an earlier name: the vector stays byte-identical and shows that
+/// an archive an earlier client wrote still decodes.
 const LOG_RECORDS: [&str; 6] = [
     "{\"level\":\"ERROR\",\"target\":\"granary_client::event\",\"event\":\"op.failed\",\"kind\":\"fsync\",\"class\":\"io\",\"spans\":[{\"name\":\"op\",\"op\":\"cor-2a2a2a2a2a2a2a2a\",\"kind\":\"commit\"}]}\n",
     "{\"level\":\"WARN\",\"event\":\"log.record_refused\",\"reason\":\"record_too_large\"}\n",
@@ -1086,6 +1089,42 @@ fn bundle_manifest_and_archive_bounds_and_determinism() {
         SupportArchive::decode(&forward_bytes),
         Err(SupportError("support object kind"))
     );
+}
+
+/// An archive an earlier client wrote names its diagnostics by their earlier
+/// names. Each earlier name is a distinct name no current event uses, it maps
+/// to a current event, and a record carrying it passes or fails the check
+/// exactly as the current name's record does.
+#[test]
+fn earlier_diagnostic_names_check_against_their_current_event() {
+    let events: Vec<&str> = bundle_record_events().collect();
+    let renames: Vec<(&str, &str)> = bundle_record_renames().collect();
+    assert_eq!(renames.len(), 105);
+    let mut earlier: Vec<&str> = renames.iter().map(|(name, _)| *name).collect();
+    let mut current: Vec<&str> = renames.iter().map(|(_, name)| *name).collect();
+    earlier.sort_unstable();
+    earlier.dedup();
+    current.sort_unstable();
+    current.dedup();
+    assert_eq!((earlier.len(), current.len()), (105, 105));
+    let extra = "\"unexpected\":\"v\"}\n";
+    for (name, now) in &renames {
+        assert!(!events.contains(name), "{name} is still a current event");
+        assert!(events.contains(now), "{now} is not a current event");
+        assert_eq!(keys_of(name), keys_of(now), "{name}");
+        let record = record_for(now, None).replace(
+            &format!("\"event\":\"{now}\""),
+            &format!("\"event\":\"{name}\""),
+        );
+        assert_ne!(record, record_for(now, None), "{name}");
+        assert_eq!(records::check(&record), Ok(()), "{name}");
+        assert_eq!(
+            records::check(&record.replace("}\n", &format!(",{extra}"))),
+            Err(SupportError("log record key")),
+            "{name}"
+        );
+    }
+    assert_eq!(keys_of("client.cache.insert.failed.to.write"), None);
 }
 
 #[test]

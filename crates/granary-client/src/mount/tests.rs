@@ -600,8 +600,8 @@ fn root_key_mode_mounts_and_reads_a_file() {
 
 // ------------------------------------------------ startup instrument (#153)
 
-const STARTUP_EVENT: &str = "client.mount.startup.preamble.counters.before.the.read.phase";
-const TEARDOWN_EVENT: &str = "client.mount.teardown.read.path.counters.for.the.read.phase";
+const STARTUP_EVENT: &str = "client.mount.startup_counters";
+const TEARDOWN_EVENT: &str = "client.mount.read_counters";
 
 /// The number in `field` of a JSON event line.
 fn number_field(line: &str, field: &str) -> Option<u64> {
