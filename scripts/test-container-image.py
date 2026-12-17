@@ -26,7 +26,32 @@ printf 'Hello from Granary\n' > "$HOME/source/hello"
 gran publish "$HOME/store" "$HOME/source" example --publish-mode legacy-server \
   --endpoint "$1" --pin "$2" --key-seed "$HOME/seed"
 '''
-READ_MOUNT = r'''
+# Mount-table probes for READ_MOUNT. A table that cannot be read, or reads
+# empty, stops the script: treating it as "not mounted" would pass the
+# shutdown check without looking.
+MOUNT_PROBE = r'''
+mount_table() {
+    if ! table=$(cat "$mountinfo") || test -z "$table"; then
+        echo "Could not read the mount table $mountinfo" >&2
+        exit 1
+    fi
+}
+
+mounted() {
+    mount_table
+    printf '%s\n' "$table" | awk -v view="$1" '$5 == view && $0 ~ / - fuse/ {
+        found=1
+    } END {exit !found}'
+}
+
+mounted_read_only() {
+    mount_table
+    printf '%s\n' "$table" | awk -v view="$1" '$5 == view && $6 ~ /^ro(,|$)/ {
+        found=1
+    } END {exit !found}'
+}
+'''
+READ_MOUNT = 'mountinfo=/proc/self/mountinfo\n' + MOUNT_PROBE + r'''
 test -c /dev/fuse
 scratch=$(mktemp -d)
 mkdir "$scratch/view" "$scratch/cache"
@@ -35,14 +60,8 @@ gran mount example "$scratch/view" --endpoint "$1" --pin "$2" \
 reader=$!
 trap 'kill -TERM "$reader" 2>/dev/null || :; wait "$reader" || :' EXIT
 
-mounted() {
-    awk -v view="$scratch/view" '$5 == view && $0 ~ / - fuse/ {
-        found=1
-    } END {exit !found}' /proc/self/mountinfo
-}
-
 attempt=0
-until mounted; do
+until mounted "$scratch/view"; do
     if ! kill -0 "$reader" 2>/dev/null || test "$attempt" -ge 50; then
         echo "GranaryFS FUSE mount did not come up" >&2
         exit 1
@@ -50,9 +69,7 @@ until mounted; do
     attempt=$((attempt + 1))
     sleep 0.1
 done
-if ! awk -v view="$scratch/view" '$5 == view && $6 ~ /^ro(,|$)/ {
-    found=1
-} END {exit !found}' /proc/self/mountinfo; then
+if ! mounted_read_only "$scratch/view"; then
     echo "GranaryFS volume was not mounted read-only" >&2
     exit 1
 fi
@@ -64,7 +81,7 @@ fi
 kill -TERM "$reader"
 wait "$reader"
 trap - EXIT
-if mounted; then
+if mounted "$scratch/view"; then
     echo "GranaryFS volume is still mounted after shutdown" >&2
     exit 1
 fi
