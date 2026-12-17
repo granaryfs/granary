@@ -340,9 +340,14 @@ class DebianPackageReproducibilityTests(unittest.TestCase):
 
     def test_malformed_epoch_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
-            result, archive = build_with_fake_toolchain(Path(directory), {"SOURCE_DATE_EPOCH": "1700000000.5"})
+            scratch = Path(directory)
+            result, archive = build_with_fake_toolchain(
+                scratch, {"SOURCE_DATE_EPOCH": "1700000000.5", "CARGO_TARGET_DIR": str(scratch / "new-target")})
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertFalse(archive.exists())
+            # A refused build creates neither the target directory nor Cargo home.
+            self.assertFalse((scratch / "new-target").exists())
+            self.assertFalse((scratch / "cargo-home").exists())
 
     def test_installed_size_counts_file_sizes_not_blocks(self):
         _, archive = self.build(binaries={"gran": b"x", "granary-server": b"x" * 1025})
@@ -409,9 +414,21 @@ class DebianPackageReproducibilityTests(unittest.TestCase):
     def test_caller_compiler_flags_are_refused(self):
         for variable in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
             with self.subTest(variable=variable), tempfile.TemporaryDirectory() as directory:
-                result, archive = build_with_fake_toolchain(Path(directory), {variable: "-Ctarget-cpu=native"})
+                scratch = Path(directory)
+                result, archive = build_with_fake_toolchain(
+                    scratch, {variable: "-Ctarget-cpu=native", "CARGO_TARGET_DIR": str(scratch / "new-target")})
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse(archive.exists())
+                self.assertFalse((scratch / "new-target").exists())
+                self.assertFalse((scratch / "cargo-home").exists())
+
+    def test_failed_flag_sort_stops_the_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, archive = build_with_fake_toolchain(Path(directory), commands={"sort": "exit 1"})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("Could not build the compiler flags", result.stderr)
+            self.assertFalse(archive.exists())
+            self.assertFalse((Path(directory) / "rustflags").exists())
 
 
 if __name__ == "__main__":

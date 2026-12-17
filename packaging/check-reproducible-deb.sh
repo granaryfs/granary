@@ -25,18 +25,30 @@ source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 commit=$(git -C "$source_dir" rev-parse --verify 'HEAD^{commit}')
 
 scratch=
-# Run every cleanup step even if one fails, and keep the script's exit status.
+# Run every cleanup step even if one fails, and keep the script's exit status,
+# or the first failing step's status if the script succeeded. A worktree that
+# cannot be removed is left in place, with the scratch directory around it, and
+# named, so that only this checker's worktrees are ever touched.
 cleanup() {
     exit_status=$?
     if [ -n "$scratch" ]; then
+        worktree_left=
         for build in first second; do
             if [ -e "$scratch/$build/source" ]; then
-                git -C "$source_dir" worktree remove --force "$scratch/$build/source" || :
+                git -C "$source_dir" worktree remove --force "$scratch/$build/source" || {
+                    step_status=$?
+                    if [ "$exit_status" -eq 0 ]; then exit_status=$step_status; fi
+                    printf 'Could not remove the worktree %s.\n' "$scratch/$build/source" >&2
+                    worktree_left=yes
+                }
             fi
         done
-        rm -rf -- "$scratch" || :
-        # Forget any worktree that could not be removed above.
-        git -C "$source_dir" worktree prune || :
+        if [ -z "$worktree_left" ]; then
+            rm -rf -- "$scratch" || {
+                step_status=$?
+                if [ "$exit_status" -eq 0 ]; then exit_status=$step_status; fi
+            }
+        fi
     fi
     exit "$exit_status"
 }

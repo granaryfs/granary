@@ -28,14 +28,6 @@ case "$arch:$rust_host" in
         ;;
 esac
 
-# Resolve a directory, relative to the source tree, to its absolute physical
-# path, creating it if needed, so that the compiler flags below name the same
-# paths that cargo and rustc see.
-physical_dir() {
-    mkdir -p -- "$1" && CDPATH='' cd -- "$1" && pwd -P
-}
-build_dir=$(physical_dir "${CARGO_TARGET_DIR:-target}")
-
 # Rebuilding a commit must give the same bytes, so the package carries the
 # commit time rather than the build time. A caller may supply its own
 # SOURCE_DATE_EPOCH, as https://reproducible-builds.org/specs/source-date-epoch/
@@ -62,9 +54,6 @@ if [ -n "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
     printf 'Unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS: the package build sets its own compiler flags.\n' >&2
     exit 2
 fi
-cargo_home=$(physical_dir "${CARGO_HOME:-${HOME:?}/.cargo}")
-CARGO_HOME=$cargo_home
-export CARGO_HOME
 # With the rust-src component installed, rustc names inlined standard library
 # code by its sysroot path, so map that back to the /rustc/<commit> name the
 # standard library is built with.
@@ -74,6 +63,18 @@ if [ -z "$rust_commit" ]; then
     printf 'Could not read the Rust toolchain commit from rustc -vV.\n' >&2
     exit 2
 fi
+
+# Resolve a directory, relative to the source tree, to its absolute physical
+# path, creating it if needed, so that the compiler flags below name the same
+# paths that cargo and rustc see. This runs after every check above, so a
+# refused build creates nothing.
+physical_dir() {
+    mkdir -p -- "$1" && CDPATH='' cd -- "$1" && pwd -P
+}
+build_dir=$(physical_dir "${CARGO_TARGET_DIR:-target}")
+cargo_home=$(physical_dir "${CARGO_HOME:-${HOME:?}/.cargo}")
+CARGO_HOME=$cargo_home
+export CARGO_HOME
 # rustc applies the last matching prefix, and these directories may nest, as
 # a target directory or Cargo home inside the source tree does. A directory's
 # path is shorter than the path of any directory inside it, so order the rules
@@ -86,13 +87,27 @@ CARGO_ENCODED_RUSTFLAGS=$(
     done | sort -n -k 1,1 | sed 's/^[0-9]* /--remap-path-prefix=/' | tr '\n' "$flag_separator"
 )
 CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%"$flag_separator"}
+# The shell sees only the last command's status in a pipeline, so check that
+# every rule came through.
+for prefix in "$rust_src" "$source_dir" "$cargo_home" "$build_dir"; do
+    case "$flag_separator$CARGO_ENCODED_RUSTFLAGS$flag_separator" in
+        *"$flag_separator--remap-path-prefix=$prefix="*) ;;
+        *)
+            printf 'Could not build the compiler flags that map %s.\n' "$prefix" >&2
+            exit 1
+            ;;
+    esac
+done
 export CARGO_ENCODED_RUSTFLAGS
 
 staging=
 archive=
+# Run every cleanup step even if one fails, and keep the script's exit status.
 cleanup() {
-    if [ -n "$archive" ]; then rm -- "$archive"; fi
-    if [ -n "$staging" ]; then rm -r -- "$staging"; fi
+    exit_status=$?
+    if [ -n "$archive" ]; then rm -- "$archive" || :; fi
+    if [ -n "$staging" ]; then rm -r -- "$staging" || :; fi
+    exit "$exit_status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
