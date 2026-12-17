@@ -15,10 +15,13 @@ this page in the same change.
 
 No shipped code deletes an object from the shared object store. Signed roots,
 metadata and bins are written put-if-absent and never removed. The one
-overwritten store object is the advisory `CURRENT` hint. Every path that frees
-something does so in server memory, in the server's state directory (its intent
-state and an uncommitted authority log tail), or on a client's local disk.
-Because nothing is collected, no store-side reachability check exists yet, and
+overwritten store object is the advisory `CURRENT` hint. Local reclamation
+includes client and server memory, the server's state directory (intent state
+and an uncommitted authority log tail), and client disk. A read-only mount can
+retain verified grains in RAM when disk insertion hits the free-space watermark
+and serve them without a disk copy or reachable origin; it evicts them under
+entry or byte pressure and clears them on shutdown. Because nothing is
+collected, no store-side reachability check exists yet, and
 within one store every committed root stays stored.
 
 That is retention inside a store, not durable availability. With
@@ -66,12 +69,12 @@ State that lives outside the bucket:
 | `intent::transition` (`granary-server` authority) | a row's prepared root bytes (`Row.root`) | none: a higher-generation registration replaces them and a release clears them at once, before any released-row retention |
 | `VerifiedContent::evict_cached_objects` | an in-memory binmap cache | a later attempt re-reads only what it needs; `binmap::validate` reuses the parent's proof with no read when the manifest and binmap are unchanged |
 | shield `Table::evict` (`granary-store/src/shield.rs`) | in-memory byte ranges | a buffer held by a `DeliveryPin` stays alive |
-| client cache `evict_to_fit`, `evict_id`, `evict_oversized` | local cache files | none checks use by a mount; a removed file reads as a clean miss and is fetched again |
+| client cache `evict_to_fit`, `evict_id`, `evict_oversized` | local cache files | Eviction does not check mount use; a removed file is a cache miss, but degraded head resolution returns `ResolveError::Degraded` before fetching if a required content grain is missing at preflight. |
 | client cache `evict_root_bytes` | a cached root | only after it failed the verifier that the wire root passed |
 | client cache `reset_mount_anchor` | the mount-private rollback floor | only on `gran mount --reset-floor` |
 | publication store `remove_temporaries` and `unlink` | temporaries and duplicate names | never a `frozen` name; a duplicate in a separate file only after the archive is durable |
 | publication store `abandon` (`publication_store/archive.rs`) | the live name of a same-inode pair left by a rename crash | custody and incomplete-content checks, then `remove_duplicate` unlinks it before `durable_archive` runs; it unlinks before it syncs the directory |
-| client recovery `compare` (`recovery.rs`) and `apply_answer_classification` (`recovery/coordinator.rs`) | candidate bytes kept in a retained submission | retired candidates at an occupied sequence and history proven never decided go only on the all-submissions proof; a matching non-retired candidate only on a verified, non-deferred Lost answer; the catalogue is saved after |
+| client recovery `compare` (`recovery.rs`) and `apply_answer_classification` (`recovery/coordinator.rs`) | candidate bytes kept in a retained submission | With verified all-submissions occupancy and no owned landing, `compare` removes retired candidates at occupied sequences and history proved never decided. If the submission remains incomplete, a verified, non-deferred `Lost` removes matching non-retired entries for the current request and enters `Rebase`; a verified `StaleBase` does the same with an exact retry witness, no matching decision evidence, and a head above the candidate sequence or at it with the witnessed foreign root. On `EpochMismatch`, `retire` drops non-retired entries proved never decided and retires the rest. The updated catalogue is saved. |
 | overlay stage retirement (`overlay_store/replacement.rs`) | a retired overlay stage | refused with "retirement still held" while handles or captures remain |
 | overlay restart sweep (`replay` in `overlay_store/recovery.rs`, `classify_staging` in `granary-core/src/overlay_journal/scan.rs`) | staging files no journal stage names and with no synced mark | a staging file the journal names is kept; an unnamed one with a synced mark refuses replay with "unnamed synced staging evidence" |
 
@@ -103,7 +106,11 @@ holds memory only, never a store object.
 `JournalHeader.base_root` and `base_seq`
 (`crates/granary-core/src/overlay_journal/scan.rs`), present even when no file
 is staged; replay refuses a journal whose base differs with "base root/sequence
-mismatch". `Stage.base` and `Stage.rollback` are each staged file's own content
+mismatch". Before replay, writable startup can rewrite the journal header on a
+strictly newer base, replacing the old base reference, if there are no
+unresolved retained requests or unsettled publications and the journal is
+clean, writer-bound, bookkeeping-only, and has an empty staging directory.
+`Stage.base` and `Stage.rollback` are each staged file's own content
 checkpoint, not that revision. Nothing records the base revision as a hold in
 the store; it stays readable only because nothing deletes.
 
@@ -111,7 +118,12 @@ the store; it stays readable only because nothing deletes.
 receipt carries only `prepared_root_id`; the signed bytes are the server's
 `Row.root`. A higher-generation registration replaces those bytes and a
 release clears them at once, so released-row retention keeps the receipt
-state but not the root needed to walk the old candidate. Released rows keep
+state but not the root needed to walk the old candidate. Separately,
+`WritableStore` persists the full signed root in a pending `Register` body in
+the local `ownership` file before sending, reloads the file on open, and can
+replay eligible retained registrations on startup. A covering live reply
+replaces the carrier's current root and a covering released reply clears it;
+terminal pending bodies can be pruned separately. Released rows keep
 their state for `released_row_retention_secs`, which is max(grace, 86,400
 seconds); the server passes a grace of 86,400 seconds and runs maintenance at
 startup and every minute.
@@ -120,13 +132,20 @@ The authority's open publication is a separate hold. Before publishing, the
 worker's `admit` commits a durable `Decision` with the candidate and its base;
 startup replays it into `OpenEntry` (`VolumeState::apply` in
 `crates/granary-server/src/authority/state.rs`), and the worker's `publish`
-retries the root PUT from those bytes. A root accepted this way can land after
-a restart before it is a numbered root.
+retries the root PUT from those bytes. The open decision can survive a restart
+while the numbered root is still absent; the worker records `Landed` only after
+reading back the recorded final bytes at that sequence, and an absent root is
+`Unresolved`.
 
 `Authority::intent_roots` returns the roots of live intent rows only, so it
 omits that open publication; no collector calls it. The retained submission
 catalogue never evicts a candidate when it is full, but client recovery
-releases candidate bytes as the table above says.
+releases candidate bytes as the table above says. Pruning the catalogue does
+not remove `frozen.initial_root`: replacements of the same submission preserve
+the original signed bytes, and rebase uses them to reconstruct the manifest's
+object closure. A successful `PublicationStore::begin` with a new publication
+ID can replace the entire live `.sub` for the same scope and volume when its
+predecessor is complete or satisfies `terminal_non_landing`.
 
 **Rollback.** `gran cat --seq N` reads exactly sequence N and never engages
 by itself. Artifact release selection is a compare-and-swap on the selector
@@ -150,13 +169,18 @@ volume, and no root or manifest names another volume.
   ancestor during the chain check with `ChainBroken` (`check_chain`).
 - A head read can succeed at an older sequence than the one first discovered.
   When the discovered sequence came from the hint and its root is missing,
-  `resolve_head_verified_live` retries once with `max_seq`. When a transport
-  failure stops the read before any bytes are emitted, `resolve_head_verified`
-  falls back to the verified cached anchor. Success therefore does not show
+  `resolve_head_verified_live` retries once with `max_seq`. On a transport
+  failure before any bytes are emitted, `resolve_head_verified` attempts
+  cache-only fallback only with a verifying reader, a readable anchor and
+  cached bytes for that anchor's root; otherwise it returns the original remote
+  error. The anchor and root do not guarantee that the requested content is
+  still resident. Success therefore does not show
   that the first discovered sequence was readable.
-- An evicted or unknown intent row is refused with `IntentAbsent`; a stale
-  epoch or instance with `IntentSuperseded`. `intent_roots` reports unavailable
-  or fenced state as an error, never as an empty mark.
+- For an evicted or unknown row, `Takeover`, `Register` and `Release` return
+  `IntentAbsent`, but `Acquire` with the current cursor can create a fresh row.
+  For an existing row, a stale takeover epoch or a stale registration or
+  release epoch/instance returns `IntentSuperseded`. `intent_roots` reports
+  unavailable or fenced state as an error, never as an empty mark.
 - The publication store reports `MissingPublication`, `Abandoned`,
   `RemoteIntegrity` or `Unavailable`.
 - No refusal exists for a bin that another volume still references, because no
