@@ -134,8 +134,18 @@ fn only_structure_walk_steps_are_routine_progress() {
     assert_eq!(outcomes, [("need", true), ("done", true), ("error", false)]);
 }
 
+/// The name in a migration table cell, which holds one backticked name.
+fn name_cell<'a>(cell: &'a str, line: &str) -> &'a str {
+    cell.trim()
+        .strip_prefix('`')
+        .and_then(|cell| cell.strip_suffix('`'))
+        .filter(|name| !name.is_empty() && !name.contains('`'))
+        .unwrap_or_else(|| panic!("not a name cell: {line:?}"))
+}
+
 /// The operator document publishes core's table of earlier diagnostic names
-/// row for row, and each current name in it is a registered diagnostic.
+/// row for row, every row of it a pair of names, and each current name in it
+/// is a registered diagnostic.
 #[test]
 fn the_operator_document_publishes_the_earlier_diagnostic_names() {
     let doc = include_str!("../../../../../../docs/operating-client-observability.md");
@@ -144,13 +154,23 @@ fn the_operator_document_publishes_the_earlier_diagnostic_names() {
         .nth(1)
         .and_then(|rest| rest.split("\n#").next())
         .unwrap_or_else(|| panic!("no diagnostic names section"));
-    let mut documented: Vec<(&str, &str)> = section
+    let table: Vec<&str> = section
         .lines()
-        .filter(|line| line.starts_with("| `"))
-        .map(|line| {
-            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-            let cell = |at: usize| cells.get(at).copied().unwrap_or_default().trim_matches('`');
-            (cell(1), cell(2))
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        section.lines().filter(|line| line.contains('|')).count(),
+        table.len(),
+        "the section has one table"
+    );
+    let mut rows = table.into_iter();
+    assert_eq!(rows.next(), Some("| earlier name | current name |"));
+    assert_eq!(rows.next(), Some("|---|---|"));
+    let mut documented: Vec<(&str, &str)> = rows
+        .map(|line| match line.split('|').collect::<Vec<_>>()[..] {
+            ["", earlier, current, ""] => (name_cell(earlier, line), name_cell(current, line)),
+            _ => panic!("not a two-cell row: {line:?}"),
         })
         .collect();
     let mut core: Vec<(&str, &str)> = granary_core::support::bundle_record_renames().collect();

@@ -623,15 +623,16 @@ const MESSAGE_WORDS: &[&str] = &[
 ];
 
 /// Why `name` reads as a message instead of an identifier, or `None` when it
-/// is a short identifier: `client.<area>.<what>` for a client diagnostic and at
-/// most two segments otherwise, each a lowercase snake-case word group, at most
+/// is a short identifier: `client.<area>.<what>` when `client` (a client
+/// diagnostic) and otherwise at most two segments, the first not `client`; each
+/// segment a lowercase snake-case word group, at most
 /// seven words in all, and none of them a [`MESSAGE_WORDS`] entry.
-fn message_like(name: &str) -> Option<String> {
+fn message_like(name: &str, client: bool) -> Option<String> {
     let segments: Vec<&str> = name.split('.').collect();
-    let shape = if name.starts_with("client.") {
-        segments.len() == 3
+    let shape = if client {
+        segments.len() == 3 && segments[0] == "client"
     } else {
-        (1..=2).contains(&segments.len())
+        (1..=2).contains(&segments.len()) && segments[0] != "client"
     };
     if !shape {
         return Some(format!("{} segments", segments.len()));
@@ -661,23 +662,35 @@ fn message_like(name: &str) -> Option<String> {
         .map(|word| format!("message word {word:?}"))
 }
 
-/// Every registered event and span name is a short identifier. The control
-/// runs the same rule over every name core records as an earlier client
-/// diagnostic name, each of which it must refuse.
+/// Every registered event and span name is a short identifier. Membership in
+/// the diagnostic site list, not the name, picks the rule: each client
+/// diagnostic is `client.<area>.<what>`, and no other site uses the `client`
+/// prefix. The control runs the client rule over every name core records as
+/// an earlier client diagnostic name, each of which it must refuse.
 #[test]
 fn registered_names_are_identifiers_without_message_words() {
-    let names: Vec<&str> = registry().values().map(|meta| meta.name()).collect();
-    assert_eq!(names.len(), SITES.len() + diagnostics::SITES.len());
-    assert!(names.contains(&"client.mount.lazy_detach"));
-    for name in &names {
-        assert_eq!(message_like(name), None, "{name}");
+    assert_eq!(
+        registry().len(),
+        SITES.len() + diagnostics::SITES.len(),
+        "the registry is exactly the two site lists"
+    );
+    for meta in SITES {
+        assert_eq!(message_like(meta.name(), false), None, "{}", meta.name());
     }
+    for meta in diagnostics::SITES {
+        assert_eq!(message_like(meta.name(), true), None, "{}", meta.name());
+    }
+    assert!(
+        diagnostics::SITES
+            .iter()
+            .any(|meta| meta.name() == "client.mount.lazy_detach")
+    );
     let earlier: Vec<&str> = granary_core::support::bundle_record_renames()
         .map(|(name, _)| name)
         .collect();
     assert_eq!(earlier.len(), 105);
     for name in earlier {
-        assert!(message_like(name).is_some(), "{name} passed");
+        assert!(message_like(name, true).is_some(), "{name} passed");
     }
     for name in [
         "client.mount.was_lazily_detached",
@@ -685,9 +698,17 @@ fn registered_names_are_identifiers_without_message_words() {
         "client.detach",
         "client.Mount.detach",
         "client.mount.lazy__detach",
-        "overlay.sweep.done",
+        "mount.lazy_detach",
+        "cache.mount.lazy_detach",
     ] {
-        assert!(message_like(name).is_some(), "{name} passed");
+        assert!(message_like(name, true).is_some(), "{name} passed");
+    }
+    for name in [
+        "overlay.sweep.done",
+        "client.sweep",
+        "client.mount.lazy_detach",
+    ] {
+        assert!(message_like(name, false).is_some(), "{name} passed");
     }
 }
 
