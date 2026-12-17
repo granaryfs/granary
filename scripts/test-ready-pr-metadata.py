@@ -220,16 +220,16 @@ class ReadyMetadataTests(unittest.TestCase):
              'terminal metadata is not a root paragraph'),
             ('multiline HTML attribute',
              f'Note: <span title="\n{FIELDS}\nEnd: ">',
-             'at most one literal Task'),
+             'body must end with a standalone trailer block'),
             ('inline processing instruction',
              f'Note: <?xml\n{FIELDS}\nEnd: ?>',
-             'at most one literal Task'),
+             'body must end with a standalone trailer block'),
             ('inline declaration',
              f'Note: <!DOCTYPE\n{FIELDS}\nEnd: >',
-             'at most one literal Task'),
+             'body must end with a standalone trailer block'),
             ('inline CDATA',
              f'Note: <![CDATA[\n{FIELDS}\nEnd: ]]>',
-             'at most one literal Task'),
+             'body must end with a standalone trailer block'),
             ('multiline link title',
              f'Note: [context](https://example.invalid "\n{FIELDS}\nEnd: ")',
              'at most one literal Task'),
@@ -238,7 +238,7 @@ class ReadyMetadataTests(unittest.TestCase):
              'Signed-off-by: Attacker <attacker@example.invalid>\n'
              'Note: ")<br>Signed-off-by: Maintainer '
              '<maintainer@example.invalid><br>Note: ok',
-             'trailer block contains inline markup'),
+             'body must end with a standalone trailer block'),
             ('ruby pronunciation fallback is visually hidden',
              'Class: E\nAssisted-by: <ruby><rp>none</rp></ruby>',
              'trailer block contains inline markup'),
@@ -259,7 +259,7 @@ class ReadyMetadataTests(unittest.TestCase):
              'not a root viewer paragraph'),
             ('encoded decoy and hidden literal',
              f'Cl&#97;ss: E  \nAssisted&#45;by: none\n\n<!--\n{FIELDS}',
-             'body must end with a standalone trailer block'),
+             'terminal metadata is not a root paragraph'),
         ):
             with self.subTest(case=name):
                 self.ready(tail, first_refusal)
@@ -490,7 +490,7 @@ class ReadyMetadataTests(unittest.TestCase):
         self.assertEqual(CHECKER.local_origin(body), (3, 1, 4, 17))
         with patch.object(CHECKER.MESSAGE.cmarkgfm, 'github_flavored_markdown_to_html',
                           return_value='<p data-sourcepos="1:1-1:1">Class: E</p>'):
-            with self.assertRaisesRegex(CHECKER.Refused, 'does not span the literal'):
+            with self.assertRaisesRegex(CHECKER.Refused, 'standalone trailer block'):
                 CHECKER.local_origin(body)
         with self.assertRaisesRegex(CHECKER.Refused, 'not a root paragraph'):
             CHECKER.local_origin(f'{BODY}\n\n<pre>\n\n{FIELDS}')

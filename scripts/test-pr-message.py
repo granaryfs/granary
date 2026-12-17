@@ -373,6 +373,43 @@ class MessageTests(unittest.TestCase):
             with self.subTest(check="ready source"):
                 ready["terminal"](body)
 
+    def test_ready_source_accepts_the_shared_terminal_block(self):
+        ready = runpy.run_path(str(CHECK.with_name("check-ready-pr-metadata.py")))
+        title = "Check runner timeout"
+        body = f"{BODY}\n\n{METADATA}"
+        self.draft(title, body, labels=("class:I",))
+        self.squash(f"{title}\n\n{body}\n", "")
+        self.assertEqual(ready["terminal"](body), (body, 3, 4, tuple(METADATA.split("\n")), 0))
+        self.assertEqual(ready["local_origin"](body), (3, 1, 4, 17))
+
+    def test_ready_source_refuses_what_draft_and_squash_refuse(self):
+        ready = runpy.run_path(str(CHECK.with_name("check-ready-pr-metadata.py")))
+        title = "Check runner timeout"
+        together = "keep the trailers together at the end"
+        missing = "final trailer block needs one valid Class"
+        unlabelled = "label class:I requires a Class: I trailer"
+        shapes = (
+            ("thematic break above the trailers", f"{BODY}\n\n***\n{METADATA}", together, together),
+            ("setext underline above the trailers", f"{BODY}\n---\n{METADATA}", together, together),
+            ("setext underline below the trailers", f"{BODY}\n\n{METADATA}\n---", together, together),
+            ("trailers continue the paragraph", f"{BODY}\n{METADATA}", together, together),
+            ("unclosed fence", f"{BODY}\n\n~~~\n\n{METADATA}", unlabelled, missing),
+            ("unclosed comment", f"{BODY}\n\n<!--\n\n{METADATA}", unlabelled, missing),
+            ("unclosed HTML block", f"{BODY}\n\n<pre>\n\n{METADATA}", unlabelled, missing),
+        )
+
+        def viewer_html():
+            self.fail("the source refusal must precede the viewer query")
+
+        for name, body, draft_error, squash_error in shapes:
+            with self.subTest(shape=name):
+                self.draft(title, body, draft_error, labels=("class:I",))
+                self.squash(f"{title}\n\n{body}\n", "", squash_error)
+                with self.assertRaisesRegex(ready["Refused"], "standalone trailer block"):
+                    ready["terminal"](body)
+                with self.assertRaises(ready["Refused"]):
+                    ready["check_ready_body"](body, viewer_html)
+
     def test_draft_parses_class_once_for_layout_and_label(self):
         ready = runpy.run_path(str(CHECK.with_name("check-ready-pr-metadata.py")))
         message = ready["MESSAGE"]

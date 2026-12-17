@@ -27,9 +27,9 @@ try:
     MESSAGE_SPEC.loader.exec_module(MESSAGE)
     if not all(callable(helper) for helper in (
         MESSAGE.normalize_body_line_endings,
-        MESSAGE.terminal_paragraph,
         MESSAGE.render_gfm,
         MESSAGE.gfm_blocks,
+        MESSAGE.gfm_terminal_block,
         MESSAGE.TRAILER_LINE.fullmatch,
         MESSAGE.trailer_parts,
         MESSAGE.complete_trailer_block,
@@ -96,8 +96,8 @@ def html_fits(html):
         return False
 
 
-def terminal(body):
-    """Return normalized body and the source line range of its trailer block."""
+def source_blocks(body):
+    """Return normalized body and its locally rendered GFM root blocks."""
     if MESSAGE is None:
         raise Unavailable("required check-pr-message.py helpers are unavailable")
     if not isinstance(body, str):
@@ -116,25 +116,8 @@ def terminal(body):
         raise Refused("body contains a NUL or BOM")
     if any(char in OTHER_LINE_BREAKS for char in body):
         raise Refused("body contains an unsupported line separator")
-    prose, block = MESSAGE.terminal_paragraph(body)
-    start, end = len(prose), len(prose) + len(block)
-    if not block or any(not MESSAGE.TRAILER_LINE.fullmatch(line) for line in block):
-        raise Refused("body must end with a standalone trailer block")
     try:
-        trailers = [MESSAGE.trailer_parts(line) for line in block]
-        class_at = MESSAGE.complete_trailer_block(block, trailers, "terminal block")
-    except ValueError as exc:
-        raise Refused(str(exc)) from exc
-    if any(SOURCE_MARKUP.search(AUTOLINK.sub("", line)) for line in block):
-        raise Refused("trailer block contains inline markup that can hide source lines")
-    return body, start + 1, end, tuple(block), class_at
-
-
-def local_origin(body):
-    """Return the final root paragraph span; this is not a visibility verdict."""
-    text, first, last, _block, _class_at = terminal(body)
-    try:
-        html = MESSAGE.render_gfm(text)
+        html = MESSAGE.render_gfm(body)
     except ValueError as exc:
         raise Unavailable(str(exc)) from exc
     if not isinstance(html, str) or len(html) > LOCAL_HTML_CHARS:
@@ -145,14 +128,39 @@ def local_origin(body):
         raise Refused(str(exc)) from exc
     except Exception as exc:
         raise Refused("local GFM HTML could not be parsed") from exc
+    return body, roots
+
+
+def trailer_block(body, roots):
+    """Return body and the literal source line range of its GFM trailer block."""
+    block = MESSAGE.gfm_terminal_block(body, roots.last)
+    if not block or any(not MESSAGE.TRAILER_LINE.fullmatch(line) for line in block):
+        raise Refused("body must end with a standalone trailer block")
+    try:
+        trailers = [MESSAGE.trailer_parts(line) for line in block]
+        class_at = MESSAGE.complete_trailer_block(block, trailers, "terminal block")
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    if any(SOURCE_MARKUP.search(AUTOLINK.sub("", line)) for line in block):
+        raise Refused("trailer block contains inline markup that can hide source lines")
+    start, _column, end, _end_column = roots.last.span
+    return body, start, end, tuple(block), class_at
+
+
+def terminal(body):
+    """Return normalized body and the source line range of its trailer block."""
+    return trailer_block(*source_blocks(body))
+
+
+def local_origin(body):
+    """Return the final root paragraph span; this is not a visibility verdict."""
+    text, roots = source_blocks(body)
     if roots.last is None or roots.last.tag != "p":
         raise Refused("terminal metadata is not a root paragraph")
     if roots.last.span is None or roots.last.span[3] == 0:
         raise Refused("terminal paragraph lacks a valid source position")
-    start_line, start_column, end_line, end_column = roots.last.span
-    if (start_line, start_column, end_line) != (first, 1, last):
-        raise Refused("terminal paragraph does not span the literal trailer block")
-    return start_line, start_column, end_line, end_column
+    trailer_block(text, roots)
+    return roots.last.span
 
 
 @dataclass

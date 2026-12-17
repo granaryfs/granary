@@ -323,17 +323,6 @@ def check_pr_message(pr):
     check_class_label(pr, class_code)
 
 
-def terminal_paragraph(message):
-    lines = message.split("\n")
-    end = len(lines)
-    while end and not lines[end - 1].strip(" \t"):
-        end -= 1
-    start = end
-    while start and lines[start - 1].strip(" \t"):
-        start -= 1
-    return lines[:start], lines[start:end]
-
-
 def raw_signoffs(message, body=None, roots=None, *, check_ai=True):
     parsed = check_trailers(message, check_ai=check_ai)
     if not parsed:
