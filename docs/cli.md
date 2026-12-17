@@ -90,6 +90,67 @@ counts a repeated copy of the same key once.
 For default and required keys, see
 [using publisher keys during rotation](client-publication-configuration.md#using-publisher-keys-during-rotation).
 
+## Opening a large published revision in Explore
+
+Before Explore lists a folder of a published revision, it fetches and checks
+the revision's binmap, its sheaf and its whole tree structure, under the
+256 MiB metadata budget that `gran cat` and `gran mount` also use. The budget
+charges the binmap index, bin table and shards and the sheaf at their fetched
+sizes, 128 bytes for each binmap entry, and each decoded manifest structure node
+plus 512 bytes. The check runs before each demand read, adding that read's
+largest possible size. Structure nodes read ahead into the reader's separately
+bounded pool are checked the same way when they are promoted into the tree, not
+when they are fetched. A revision that would cross the budget does not open:
+Explore shows `resolving would retain N bytes of metadata, over the 268435456
+byte budget` and does not try another sequence.
+
+The charge grows with the number of files, folders, grains and bins and with
+the length of names, symlink targets and other variable-length metadata. File
+contents are not charged, but file sizes and history move the charge
+indirectly. A larger file produces more grains, each at most 2 MiB with the
+current publisher, and more
+content fills more bins, each of which adds a digest to the bin table. Every
+binmap entry in every shard is charged, including entries the publisher
+carries forward from earlier revisions, so deleting files does not necessarily
+lower the charge.
+
+The table records where the budget refused two generated trees. These are
+measurements of those trees, not a guaranteed limit; a tree with longer names
+or a different shape may be refused at another size. Each top-level folder name is
+37 to 40 bytes, every other folder name 2 bytes and every file name 5 bytes.
+Every file in these trees is one grain, so the binmap entries are the files
+plus the structure nodes, about one node per folder. Each tree was the first
+revision of its volume, so no entries were carried forward.
+
+| Tree | Opened | Refused |
+| --- | --- | --- |
+| 10 folders of 10 files in each top-level folder | 832,000 files (923,554 entries) | 840,000 files (932,434 entries) |
+| 3 levels of 10 folders in each top-level folder, 1 file in each bottom folder | 246,000 files (519,307 entries) | 252,000 files (531,973 entries) |
+
+They were measured on December 17, 2026 at commit `930bfd7f`, in a cloud
+container with 4 vCPUs (Intel Xeon, 2.10 GHz), 15.7 GiB of memory and Linux
+6.18 on x86_64, not on a lab host. The ignored `metadata_scale_sweep` test
+publishes each tree into an in-process store and opens it with the reader
+Explore uses, so no network or terminal is involved. The budget counts bytes,
+so the machine should change only how long a run takes. To repeat the first
+row:
+
+```sh
+env -u GRANARY_SCALE_SOURCE \
+  GRANARY_SCALE_ROWS='n832k,8320,1,10,10,600,0,0;n840k,8400,1,10,10,600,0,0' \
+  GRANARY_SCALE_DELAY_MS=0 GRANARY_SCALE_TOUCH=0 GRANARY_SCALE_SPLIT=0 \
+  cargo test --release --locked -p granary-client --test metadata_scale -- \
+  --ignored --nocapture --exact metadata_scale_sweep
+```
+
+For the second row, use
+`GRANARY_SCALE_ROWS='d246k,246,3,10,1,600,0,0;d252k,252,3,10,1,600,0,0'`.
+The command unsets `GRANARY_SCALE_SOURCE` because, when it is set, the sweep
+publishes that directory instead and ignores `GRANARY_SCALE_ROWS`.
+Each row prints a `SCALE-ROW` line: an opened tree has an `open` object and a
+refused one an `open_refused` object with the error. Each row of the first
+tree took 11 to 13 minutes there.
+
 ## Checking which publication supplied a file
 
 `gran cat` writes file bytes to stdout. After checking the publication it
