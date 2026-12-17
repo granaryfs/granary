@@ -301,6 +301,32 @@ pub fn dry_run(
     with_roots(host, roots_dir, roots, |host| enumerate(host, roots))
 }
 
+/// A planned closure restaged and found representable, not published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    /// The plan.
+    pub plan: ClosurePlan,
+    /// What was staged.
+    pub staged: Vec<StagedObject>,
+}
+
+/// Steps 1–4 and 6: hold the roots, plan, restage under `stage_root`,
+/// check, release. This is [`stage_and_publish`] without the publisher:
+/// both run the same steps in the same order, so a closure this refuses is
+/// one the publisher refuses before publishing. `roots_dir` and
+/// `stage_root` follow the [`stage_and_publish`] contract.
+#[must_use]
+pub fn stage(
+    host: &mut impl NixHost,
+    roots_dir: &Path,
+    stage_root: &Path,
+    roots: &[StoreBasename],
+) -> Report<Staged> {
+    with_roots(host, roots_dir, roots, |host| {
+        restage_and_check(host, stage_root, roots)
+    })
+}
+
 /// Steps 1–6: hold the roots, plan, restage under `stage_root`, check,
 /// publish once, release. `roots_dir` follows the [`dry_run`] contract.
 ///
@@ -317,12 +343,7 @@ pub fn stage_and_publish(
     publisher: &mut impl ClosurePublisher,
 ) -> Report<Published> {
     with_roots(host, roots_dir, roots, |host| {
-        let plan = enumerate(host, roots)?;
-        for object in plan.objects() {
-            restage_one(host, stage_root, object)?;
-        }
-        check_stop(host, "check staging")?;
-        let staged = staging::check(stage_root, &plan).map_err(PreflightError::Staging)?;
+        let Staged { plan, staged } = restage_and_check(host, stage_root, roots)?;
         check_stop(host, "publish")?;
         let receipt = publisher
             .publish(stage_root, &plan)
@@ -618,6 +639,22 @@ pub fn plan_path_info(
     check_roots(roots)?;
     let entries = path_info::parse(answer).map_err(PreflightError::PathInfo)?;
     plan::plan(roots, entries).map_err(PreflightError::Plan)
+}
+
+/// Steps 3 and 4 while the roots are held: plan, restage every object,
+/// then check the staged tree.
+fn restage_and_check(
+    host: &mut impl NixHost,
+    stage_root: &Path,
+    roots: &[StoreBasename],
+) -> Result<Staged, PreflightError> {
+    let plan = enumerate(host, roots)?;
+    for object in plan.objects() {
+        restage_one(host, stage_root, object)?;
+    }
+    check_stop(host, "check staging")?;
+    let staged = staging::check(stage_root, &plan).map_err(PreflightError::Staging)?;
+    Ok(Staged { plan, staged })
 }
 
 fn restage_one(

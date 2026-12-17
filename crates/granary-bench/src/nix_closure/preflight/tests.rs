@@ -866,6 +866,73 @@ fn an_unrepresentable_staged_name_publishes_nothing() {
     );
 }
 
+/// `stage` runs the publisher's steps without the publisher: it refuses
+/// what `stage_and_publish` refuses before publishing, with the same error,
+/// and stages a clean closure exactly as the publisher staged it.
+#[test]
+fn staging_without_a_publisher_refuses_and_stages_as_the_publisher_does() {
+    type Setup = fn(&mut Scripted<'_>, &str);
+    let wrong_hash = format!("sha256-{}=", "B".repeat(43));
+    let cases: [(&str, Setup); 4] = [
+        ("clean", |_, _| {}),
+        ("poison", |host, _| host.poison = Some(LIBIDN2.to_owned())),
+        ("size", |host, _| {
+            host.restage_len.insert(HELLO.to_owned(), 1);
+        }),
+        ("hash", |host, hash| {
+            host.hash.insert(HELLO.to_owned(), hash.to_owned());
+        }),
+    ];
+    for (name, setup) in cases {
+        let dir = scratch(&format!("stage-parity-{name}"));
+        let roots = [n(HELLO), n(LIBIDN2)];
+        let mut publishing = Scripted::new();
+        setup(&mut publishing, &wrong_hash);
+        let mut recorder = Recorder::binding(&publishing);
+        let published = stage_and_publish(
+            &mut publishing,
+            &dir.join("roots"),
+            &dir.join("stage"),
+            &roots,
+            &mut recorder,
+        );
+        let mut staging = Scripted::new();
+        setup(&mut staging, &wrong_hash);
+        fs::create_dir(dir.join("stage-only")).expect("scratch");
+        let staged = stage(
+            &mut staging,
+            &dir.join("roots"),
+            &dir.join("stage-only"),
+            &roots,
+        );
+        assert!(staged.leaked_roots.is_empty(), "{name}");
+        assert!(staging.trace.borrow().held.is_empty(), "{name}");
+        match (published.outcome, staged.outcome) {
+            (Ok(published), Ok(staged)) => {
+                assert_eq!(name, "clean");
+                assert_eq!(staged.plan, published.plan);
+                assert_eq!(staged.staged, published.staged);
+            }
+            (Err(published), Err(staged)) => {
+                assert_eq!(staged, published, "{name}");
+                assert_eq!(recorder.calls, 0, "{name}");
+            }
+            (published, staged) => panic!("{name}: {published:?} vs {staged:?}"),
+        }
+        let steps = |host: &Scripted<'_>| -> Vec<String> {
+            host.trace
+                .borrow()
+                .steps()
+                .into_iter()
+                .filter(|step| *step != "publish")
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(steps(&staging), steps(&publishing), "{name}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn a_clean_closure_is_published_once_then_released() {
     let dir = scratch("happy");

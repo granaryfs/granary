@@ -102,30 +102,39 @@ cache is checked against that plan by the publisher's release check. The
 plan fixes the descriptor bytes, so a cache bound to another closure is
 refused.
 
-With `--nix-bin` and `--roots-dir` the checker also runs the publisher's
-own dry run on the roots: it holds them as GC roots under the existing
-roots directory, reads their closure with the qualified `nix` and
-`nix-store` in the `--nix-bin` directory, which must resolve into the Nix
-store as the publisher's `--nix-bin` does, and releases them. The dry run
-must plan the descriptor of the given answer, or the check is refused.
+With `--nix-bin`, `--roots-dir` and `--stage-dir`, given together, the
+checker also runs the publisher's own preflight on the roots: it holds them
+as GC roots under the existing roots directory, runs the publisher's dry run
+with the qualified `nix` and `nix-store` in the `--nix-bin` directory, which
+must resolve into the Nix store as the publisher's `--nix-bin` does, then
+runs the publisher's staging step, which restages each object into the new
+`--stage-dir` directory, hashes the copy and checks its names, and releases
+the roots. Only the publication is left out. Both steps must plan the
+descriptor of the given answer, or the check is refused. The stage
+directory must not exist and keeps the staged copy afterwards. SIGINT or
+SIGTERM stops the preflight after the current Nix command, releases the
+roots and exits with 128 plus the signal number, as the publisher does.
 
-With `--write-descriptor` the checker writes `granary-closure.json` into
-the cache from the plan with the publisher's own write, after refusing a
-cache root that is not a directory; nothing else is written. On success it
-prints the descriptor ID, the dry run's descriptor ID when it ran, and the
-object, NAR file and byte counts as JSON. On refusal it prints the problems
-and exits 1.
+With `--write-descriptor` the checker finishes the cache with the
+publisher's own step: it removes the empty `log` and `realisations`
+directories that `nix copy` leaves and writes `granary-closure.json` from
+the plan. Both go through one handle on the cache directory opened without
+following a symlink, so a symlinked cache is refused however its path is
+spelled, for example with a trailing `/` or `/.`. Nothing else is written,
+and an existing descriptor is refused. On success it prints the descriptor
+ID, the preflight's descriptor ID and staged object count when it ran, and
+the object, NAR file and byte counts as JSON. On refusal it prints the
+problems and exits 1.
 
 ```sh
 granary-artifact-nix-check --cache /staging/cache --path-info /staging/path-info.json \
     --root /nix/store/OUTPUT --trusted-public-key "$(cat /staging/nix-public-key)" \
     --nix-bin /nix/store/HASH-nix-2.34.6/bin --roots-dir /staging/roots \
-    --write-descriptor
+    --stage-dir /staging/stage --write-descriptor
 ```
 
-Unlike the publisher, the checker holds GC roots only during its dry run
-and does not restage or hash the store objects. Keep the roots realized
-while the check runs.
+Unlike the publisher, the checker holds GC roots only during its preflight.
+Keep the roots realized while the check runs.
 
 ## Consume a registered release
 

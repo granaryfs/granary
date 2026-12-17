@@ -5,6 +5,7 @@
 //! root references a dependency, and both narinfos are signed with the test
 //! key.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 
@@ -107,53 +108,89 @@ impl Fixture {
     }
 
     fn refused(&self) -> String {
-        offline(&self.args).expect_err("the checker accepted a refused closure")
+        offline(&self.args)
+            .expect_err("the checker accepted a refused closure")
+            .reason
     }
 
-    /// Run the publisher's dry run on a host whose path-info prints `answer`.
+    /// Run the publisher's dry run and staging on a host whose path-info
+    /// prints `answer`.
     fn with_publisher(&mut self, answer: Vec<u8>) -> Result<Json, String> {
+        let host = ScriptedNix::new(&self.args.roots, answer);
+        self.with_host(host).map_err(|failure| {
+            assert_eq!(failure.stop, None);
+            failure.reason
+        })
+    }
+
+    fn with_host(&mut self, host: ScriptedNix) -> Result<Json, Failure> {
         let roots_dir = self.dir.0.join("roots");
         fs::create_dir_all(&roots_dir).unwrap();
+        let stage_dir = self.dir.0.join("stage");
+        let _ = fs::remove_dir_all(&stage_dir);
         self.args.preflight = Some(Preflight {
             nix_bin: PathBuf::from("/nix/store/qualified-nix/bin"),
             roots_dir: roots_dir.clone(),
+            stage_dir,
         });
-        let roots = self.args.roots.clone();
         let result = check(&self.args, |nix_bin| {
             assert_eq!(nix_bin, Path::new("/nix/store/qualified-nix/bin"));
-            Ok(ScriptedNix {
-                roots,
-                answer,
-                held: Vec::new(),
-            })
+            Ok(host)
         });
         assert_eq!(
             fs::read_dir(&roots_dir).unwrap().count(),
             0,
-            "the dry run left a root"
+            "the preflight left a root"
         );
         result
     }
 }
 
-/// Check without the publisher's dry run.
-fn offline(args: &Args) -> Result<Json, String> {
+/// Check without the publisher's preflight.
+fn offline(args: &Args) -> Result<Json, Failure> {
     check(args, |_| -> Result<ScriptedNix, String> {
-        panic!("the dry run ran without --nix-bin")
+        panic!("the preflight ran without --nix-bin")
     })
 }
 
-/// The qualified client as the publisher's dry run drives it, with a
-/// path-info answer chosen by the test.
+/// The qualified client as the publisher's dry run and staging drive it,
+/// with a path-info answer chosen by the test. Every object restages to a
+/// directory whose NAR has the answer's size and hash.
 struct ScriptedNix {
     roots: Vec<StoreBasename>,
     answer: Vec<u8>,
     held: Vec<PathBuf>,
+    /// An object restaged with a reserved `lib/.gran-meta` entry.
+    poison: Option<&'static str>,
+    /// Raise SIGTERM while this command runs: `path-info`, `hash`.
+    stop_during: Option<&'static str>,
+    commands: Vec<String>,
+}
+
+impl ScriptedNix {
+    fn new(roots: &[StoreBasename], answer: Vec<u8>) -> Self {
+        Self {
+            roots: roots.to_vec(),
+            answer,
+            held: Vec::new(),
+            poison: None,
+            stop_during: None,
+            commands: Vec::new(),
+        }
+    }
 }
 
 impl NixHost for ScriptedNix {
     fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
-        let stdout = match (program, args.first().and_then(|arg| arg.to_str())) {
+        let step = args
+            .first()
+            .and_then(|arg| arg.to_str())
+            .unwrap_or_default();
+        self.commands.push(step.to_owned());
+        if self.stop_during == Some(step) {
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM)?;
+        }
+        let stdout = match (program, Some(step)) {
             (_, Some("--version")) => format!("{}\n", program.qualified_version()).into_bytes(),
             (Program::NixStore, Some("--add-root")) => {
                 let link = PathBuf::from(args.get(1).unwrap());
@@ -170,14 +207,20 @@ impl NixHost for ScriptedNix {
             (Program::NixStore, Some("--query")) => self
                 .held
                 .iter()
-                .zip(&self.roots)
-                .map(|(link, root)| format!("{} -> {}\n", link.display(), root.store_path()))
+                .map(|link| {
+                    let name = link.file_name().unwrap().to_str().unwrap();
+                    format!("{} -> {}\n", link.display(), root(name).store_path())
+                })
                 .collect::<Vec<_>>()
                 .concat()
                 .into_bytes(),
             (Program::Nix, Some("path-info")) => {
                 assert_eq!(args, argv::path_info(&self.roots));
                 self.answer.clone()
+            }
+            (Program::Nix, Some("hash")) => {
+                assert_eq!(args, argv::hash_path(Path::new(args.last().unwrap())));
+                format!("{NAR_SRI}\n").into_bytes()
             }
             _ => panic!("unexpected {program:?} command: {args:?}"),
         };
@@ -188,11 +231,18 @@ impl NixHost for ScriptedNix {
         })
     }
 
-    fn restage(&mut self, _: &StoreBasename, _: &Path) -> io::Result<u64> {
-        panic!("a dry run never restages")
+    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<u64> {
+        self.commands.push(format!("restage {object}"));
+        fs::create_dir_all(dest.join("lib"))?;
+        fs::write(dest.join("lib/payload"), object.as_str())?;
+        if self.poison == Some(object.as_str()) {
+            fs::write(dest.join("lib/.gran-meta"), b"x")?;
+        }
+        Ok(NAR_BYTES.len() as u64)
     }
 
     fn remove_root(&mut self, link: &Path) -> io::Result<()> {
+        self.held.retain(|held| held != link);
         preflight::remove_root_link(link)
     }
 }
@@ -358,6 +408,17 @@ fn the_publishers_dry_run_must_plan_the_same_descriptor() {
         summary.get(1),
         Some(&("preflight_descriptor_id".to_owned(), descriptor))
     );
+    assert_eq!(
+        summary.get(2),
+        Some(&("staged_object_count".to_owned(), Json::UInt(2)))
+    );
+    let staged: Vec<_> = fs::read_dir(fixture.dir.0.join("stage"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(staged, [OsString::from(DEP), OsString::from(NAME)]);
 }
 
 #[test]
@@ -420,6 +481,97 @@ fn a_path_info_answer_that_is_not_a_regular_file_is_refused_without_reading_it()
 }
 
 #[test]
+fn a_symlinked_cache_spelled_as_a_directory_is_refused_before_anything_is_written() {
+    for spelling in ["linked-release/", "linked-release/."] {
+        let mut fixture = Fixture::new();
+        let target = fixture.args.cache.clone();
+        fs::remove_file(target.join(DESCRIPTOR_FILE)).unwrap();
+        fs::create_dir(target.join("log")).unwrap();
+        symlink(&target, target.with_file_name("linked-release")).unwrap();
+        fixture.args.cache = fixture.dir.0.join(spelling);
+        fixture.args.write_descriptor = true;
+        let refused = fixture.refused();
+        assert!(
+            !target.join(DESCRIPTOR_FILE).exists(),
+            "{spelling}: the descriptor was written through the symlink"
+        );
+        assert!(
+            target.join("log").is_dir(),
+            "{spelling}: a directory was removed through the symlink"
+        );
+        assert_eq!(
+            refused, "release refused: 1 problem(s); \".\": expected a directory",
+            "{spelling}"
+        );
+        fs::remove_dir(target.join("log")).unwrap();
+        fs::write(
+            target.join(DESCRIPTOR_FILE),
+            preflight::plan_path_info(&fixture.args.roots, &answer(&[NAME, DEP]))
+                .unwrap()
+                .descriptor_bytes(),
+        )
+        .unwrap();
+        fixture.args.write_descriptor = false;
+        let refused = fixture.refused();
+        assert!(
+            refused.contains("; \".\": expected a directory;"),
+            "{spelling}: a complete cache behind the symlink: {refused}"
+        );
+    }
+}
+
+#[test]
+fn a_closure_the_publishers_staging_refuses_is_refused_before_anything_is_written() {
+    let mut fixture = Fixture::new();
+    let descriptor = fixture.args.cache.join(DESCRIPTOR_FILE);
+    fs::remove_file(&descriptor).unwrap();
+    fixture.args.write_descriptor = true;
+    // The closure is signed and hash-matching: only staging refuses it.
+    assert!(
+        offline(&fixture.args).is_ok(),
+        "the cache itself must be accepted"
+    );
+    fs::remove_file(&descriptor).unwrap();
+    let mut host = ScriptedNix::new(&fixture.args.roots, answer(&[NAME, DEP]));
+    host.poison = Some(DEP);
+    assert_eq!(
+        fixture.with_host(host).map_err(|failure| failure.reason),
+        Err(format!(
+            "publisher staging: staging refused: 1 problem(s); \
+             {DEP}: \"lib/.gran-meta\": bad name: name starts with reserved prefix '.gran'"
+        ))
+    );
+    assert!(!descriptor.exists());
+}
+
+#[test]
+fn a_stop_signal_during_the_preflight_releases_the_roots_and_stops() {
+    for step in ["path-info", "hash"] {
+        let mut fixture = Fixture::new();
+        let descriptor = fixture.args.cache.join(DESCRIPTOR_FILE);
+        fs::remove_file(&descriptor).unwrap();
+        fixture.args.write_descriptor = true;
+        let mut host = ScriptedNix::new(&fixture.args.roots, answer(&[NAME, DEP]));
+        host.stop_during = Some(step);
+        let failure = fixture.with_host(host).unwrap_err();
+        let expected = if step == "path-info" {
+            "publisher dry run: path-info: stop requested"
+        } else {
+            "publisher staging: hash restaged copy: stop requested"
+        };
+        assert_eq!(
+            failure,
+            Failure {
+                reason: expected.to_owned(),
+                stop: Some(Signal::SIGTERM),
+            },
+            "{step}"
+        );
+        assert!(!descriptor.exists(), "{step}");
+    }
+}
+
+#[test]
 fn cli_requires_every_flag_and_accepts_repeated_roots_and_keys() {
     let flags = |extra: &[&str]| -> Vec<OsString> {
         [
@@ -454,12 +606,20 @@ fn cli_requires_every_flag_and_accepts_repeated_roots_and_keys() {
     assert!(!parsed.write_descriptor);
     assert_eq!(parsed.preflight, None);
     assert_eq!(
-        Args::parse(flags(&["--nix-bin", "/nix-bin", "--roots-dir", "/roots"]))
-            .unwrap()
-            .preflight,
+        Args::parse(flags(&[
+            "--nix-bin",
+            "/nix-bin",
+            "--roots-dir",
+            "/roots",
+            "--stage-dir",
+            "/stage"
+        ]))
+        .unwrap()
+        .preflight,
         Some(Preflight {
             nix_bin: PathBuf::from("/nix-bin"),
             roots_dir: PathBuf::from("/roots"),
+            stage_dir: PathBuf::from("/stage"),
         })
     );
     assert!(
@@ -482,11 +642,15 @@ fn cli_requires_every_flag_and_accepts_repeated_roots_and_keys() {
         (vec!["--root", "/tmp/x"], "--root: "),
         (
             vec!["--nix-bin", "/nix-bin"],
-            "--nix-bin and --roots-dir go together",
+            "--nix-bin, --roots-dir and --stage-dir go together",
         ),
         (
-            vec!["--roots-dir", "/roots"],
-            "--nix-bin and --roots-dir go together",
+            vec!["--nix-bin", "/nix-bin", "--roots-dir", "/roots"],
+            "--nix-bin, --roots-dir and --stage-dir go together",
+        ),
+        (
+            vec!["--stage-dir", "/stage"],
+            "--nix-bin, --roots-dir and --stage-dir go together",
         ),
     ] {
         let error = Args::parse(flags(&extra)).unwrap_err();

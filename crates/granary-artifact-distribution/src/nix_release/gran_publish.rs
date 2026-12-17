@@ -29,7 +29,7 @@ use super::preflight::{
     run_to_completion, succeed,
 };
 use super::regular_file::open_regular;
-use super::release::{ReleaseReport, check_release, write_descriptor};
+use super::release::{ReleaseReport, check_release, finish_nix_copy};
 use granary_bench::json::Json;
 
 mod mount;
@@ -275,14 +275,7 @@ impl<N: NixHost, G: GranHost> ClosurePublisher for GranPublisher<'_, N, G> {
 
         // Local cache initialization may create empty directories for
         // auxiliary Nix data. Retain the exact release layout.
-        for name in ["log", "realisations"] {
-            match fs::remove_dir(release.join(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("remove empty Nix cache directory {name}: {e}")),
-            }
-        }
-        write_descriptor(&release, plan)?;
+        finish_nix_copy(&release, plan)?;
         self.nix.check_stop().map_err(|e| e.to_string())?;
         let report = check_release(&release, plan, &config.trusted_public_keys)
             .map_err(|e| e.to_string())?;

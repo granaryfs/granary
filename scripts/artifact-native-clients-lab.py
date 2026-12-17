@@ -7,6 +7,7 @@
 import argparse
 import base64
 import binascii
+import io
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -20,6 +21,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -95,43 +97,116 @@ def closure_records(answer):
     return closure
 
 
-def nix_check(args, cache, answer, root, key, *extra, ok=True):
-    """Run the publisher's planning and cache checks on a staged cache."""
+def nix_check(args, cache, answer, root, key, env, *extra, ok=True):
+    """Run the publisher's planning and cache checks on a staged cache.
+
+    The checker gets the environment the lab's own Nix commands use, so the
+    publisher's dry run and staging see the same Nix settings.
+    """
     result = subprocess.run([args.nix_check, "--cache", cache, "--path-info", answer,
                              "--root", root, "--trusted-public-key", key, *extra],
-                            capture_output=True, timeout=600)
+                            env=env, capture_output=True, timeout=600)
     detail = result.stderr.decode(errors="replace").strip()
     require((result.returncode == 0) == ok, f"Nix closure check: {detail or 'accepted'}")
     return json.loads(result.stdout) if ok else detail
 
 
+def nix_config(env):
+    """The settings every lab Nix command and the checker run with."""
+    return env | {"NIX_CONFIG": "experimental-features = nix-command\nsubstituters =\n"}
+
+
+def publisher_preflight(args, private, name):
+    """Checker flags that run the publisher's dry run and staging, and the roots directory."""
+    roots = private / f"roots-{name}"
+    roots.mkdir(mode=0o700)
+    return roots, ("--nix-bin", args.nix.parent, "--roots-dir", roots,
+                   "--stage-dir", private / f"stage-{name}")
+
+
 def stage_nix_release(args, private, label, store_path, key, env):
     """Stage a cache as the publisher does, then check it with the publisher's checks.
 
-    The checker also runs the publisher's own dry run on the candidate and
-    requires it to plan the descriptor of the lab's path-info answer.
+    The checker also runs the publisher's own dry run and staging on the
+    candidate, requires both to plan the descriptor of the lab's path-info
+    answer, and finishes the cache as the publisher does after nix copy.
     """
-    config = env | {"NIX_CONFIG": "experimental-features = nix-command\nsubstituters =\n"}
+    config = nix_config(env)
     answer = private / f"path-info-{label}.json"
     answer.write_bytes(command([args.nix, *PATH_INFO, store_path], env=config))
     cache = private / f"nix-cache-{label}"
     cache.mkdir(mode=0o700)
     command([args.nix, "copy", "--to", f"{cache.as_uri()}?compression=none", store_path],
             env=config)
-    for name in ("log", "realisations"):
-        if (cache / name).exists():
-            (cache / name).rmdir()
-    roots = private / f"roots-{label}"
-    roots.mkdir(mode=0o700)
-    accepted = nix_check(args, cache, answer, store_path, key, "--nix-bin", args.nix.parent,
-                         "--roots-dir", roots, "--write-descriptor")
+    roots, preflight = publisher_preflight(args, private, label)
+    accepted = nix_check(args, cache, answer, store_path, key, config, *preflight,
+                         "--write-descriptor")
     require(accepted.get("preflight_descriptor_id") == accepted["descriptor_id"],
             "the publisher's dry run planned another closure than the lab's path-info answer")
-    require(not any(roots.iterdir()), "the publisher's dry run left a GC root")
+    require(accepted.get("staged_object_count") == len(closure_records(answer.read_bytes())),
+            "the publisher's staging restaged another closure than the lab's path-info answer")
+    require(not any(roots.iterdir()), "the publisher's preflight left a GC root")
     return cache, answer, accepted
 
 
-def refused_nix_releases(args, private, staged, key):
+def refused_reserved_name(args, private, env):
+    """Check that a signed, hash-matching closure the publisher's staging refuses is refused.
+
+    The fixture holds lib/.gran-meta, a name with the reserved .gran prefix.
+    It is input-addressed, as content-addressed objects are another case, and
+    signed with a key made for this run, so only staging can refuse it.
+    """
+    config = nix_config(env)
+    secret = private / "reserved-name.sk"
+    secret.write_bytes(command([args.nix, "key", "generate-secret", "--key-name",
+                                "granary-lab-reserved-1"], env=config))
+    secret.chmod(0o600)
+    key = subprocess.run([args.nix, "key", "convert-secret-to-public"], input=secret.read_bytes(),
+                         env=config, capture_output=True, timeout=30, check=True).stdout
+    key = key.decode().strip()
+    # An input-addressed object made by Nix's own builtin unpacker, so the
+    # build needs no shell or tools from outside the qualified client.
+    fixture = private / "gran-meta-fixture.tar"
+    with tarfile.open(fixture, "w") as archive:
+        directory = tarfile.TarInfo("fixture")
+        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(directory)
+        meta = tarfile.TarInfo("fixture/.gran-meta")
+        meta.size, meta.mode = len(b"reserved\n"), 0o644
+        archive.addfile(meta, io.BytesIO(b"reserved\n"))
+    source = command([args.nix, "store", "add", "--mode", "flat", fixture], env=config)
+    expression = (
+        'derivation { name = "gran-meta-fixture"; system = "builtin"; '
+        'builder = "builtin:unpack-channel"; channelName = "lib"; '
+        f'src = builtins.storePath "{source.decode().strip()}"; }}'
+    )
+    # The lab runs as root without the build users group, as nix_copy does.
+    build = config | {"NIX_CONFIG": config["NIX_CONFIG"] + "build-users-group =\n"}
+    store_path = command([args.nix, "build", "--impure", "--no-link", "--print-out-paths",
+                          "--expr", expression], env=build).decode().strip()
+    command([args.nix, "store", "sign", "--key-file", secret, store_path], env=config)
+    answer = private / "path-info-reserved-name.json"
+    answer.write_bytes(command([args.nix, *PATH_INFO, store_path], env=config))
+    cache = private / "nix-cache-reserved-name"
+    cache.mkdir(mode=0o700)
+    command([args.nix, "copy", "--to", f"{cache.as_uri()}?compression=none", store_path],
+            env=config)
+    nix_check(args, cache, answer, store_path, key, config, "--write-descriptor")
+    (cache / "granary-closure.json").unlink()
+    roots, preflight = publisher_preflight(args, private, "reserved-name")
+    detail = nix_check(args, cache, answer, store_path, key, config, *preflight,
+                       "--write-descriptor", ok=False)
+    require(detail.endswith("bad name: name starts with reserved prefix '.gran'")
+            and "publisher staging: staging refused: 1 problem(s); " in detail
+            and '"lib/.gran-meta"' in detail,
+            f"the reserved name was refused for another reason: {detail}")
+    require(not (cache / "granary-closure.json").exists(),
+            "the descriptor was written for a closure the publisher refuses")
+    require(not any(roots.iterdir()), "the publisher's preflight left a GC root")
+    return {"store_path": store_path, "refused": detail}
+
+
+def refused_nix_releases(args, private, staged, key, env):
     """Check that the publisher's checks refuse broken copies of the staged caches."""
     def root_narinfo(cache, store_path):
         return cache / (store_path.removeprefix(f"{STORE_DIR}/").split("-", 1)[0] + ".narinfo")
@@ -195,7 +270,7 @@ def refused_nix_releases(args, private, staged, key):
             copy = private / f"refused-{label}-{case}"
             shutil.copytree(cache, copy)
             change(copy, store_path)
-            detail = nix_check(args, copy, answer, store_path, trusted, ok=False)
+            detail = nix_check(args, copy, answer, store_path, trusted, nix_config(env), ok=False)
             require(reason in detail, f"{case} refused for another reason: {detail}")
             refused[label][case] = detail
     return refused
@@ -555,8 +630,10 @@ def main():
             staged[label] = (cache, answer, path)
             nix_checks[label] = {"path_info_sha256": file_hash(answer), "accepted": accepted}
             shutil.copyfile(answer, args.results / answer.name)
-        for label, refused in refused_nix_releases(args, private, staged, native["nix-key"]).items():
+        for label, refused in refused_nix_releases(args, private, staged, native["nix-key"],
+                                                   env).items():
             nix_checks[label]["refused"] = refused
+        nix_checks["reserved-name"] = refused_reserved_name(args, private, env)
         for (label, (cache, answer, path)), seq in zip(staged.items(), (1, 2)):
             baseline = nix_copy(args, cache.as_uri(), private / f"direct-{label}", path,
                                 native["nix-key"], env)

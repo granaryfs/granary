@@ -2,20 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Check a Nix binary cache against a closure the way the publisher does,
-//! without holding roots or publishing.
+//! without publishing.
 //!
 //! The path-info answer is planned by [`preflight::plan_path_info`], the
 //! publisher's planning step, and the cache is checked against that plan by
 //! [`check_release`], the publisher's cache check. With `--nix-bin` the
-//! publisher's own dry run plans the same roots with the qualified client,
-//! and its descriptor must equal the answer's. With `--write-descriptor`
-//! the closure descriptor is first written into the cache by
-//! [`write_descriptor`], as the publisher writes it after `nix copy`;
-//! nothing else is written.
+//! checker holds GC roots, as the publisher does, while it runs the
+//! publisher's own dry run and then its staging step, [`preflight::stage`]:
+//! both plan the same roots with the qualified client and must plan the
+//! answer's descriptor, and staging restages every object and refuses a
+//! staged tree the publisher would refuse. A SIGINT or SIGTERM while the
+//! roots are held stops after the current Nix command, as the publisher
+//! stops, and the roots are released before the checker exits. With
+//! `--write-descriptor` the cache is first finished by [`finish_nix_copy`],
+//! as the publisher finishes it after `nix copy`; nothing else is written
+//! into the cache.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Read as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -23,33 +30,43 @@ use granary_artifact_distribution::nix_release::cli::text;
 use granary_artifact_distribution::nix_release::narinfo::TrustedPublicKey;
 use granary_artifact_distribution::nix_release::regular_file::open_regular;
 use granary_artifact_distribution::nix_release::release::{
-    check_release, check_release_root, write_descriptor,
+    check_release, check_release_root, finish_nix_copy,
 };
 use granary_bench::json::Json;
 use granary_bench::nix_closure::path_info::MAX_ANSWER_BYTES;
 use granary_bench::nix_closure::plan::ClosurePlan;
-use granary_bench::nix_closure::preflight::{self, NixHost, ProcessHost};
+use granary_bench::nix_closure::preflight::{
+    self, CommandOutput, LeakedRoot, NixHost, ProcessHost, Program, Report,
+};
 use granary_bench::nix_closure::store_path::StoreBasename;
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
 
 const USAGE: &str = "\
 Usage: granary-artifact-nix-check --cache DIR --path-info FILE
        --root /nix/store/PATH --trusted-public-key NAME:BASE64
-       [--nix-bin DIR --roots-dir DIR] [--write-descriptor]
+       [--nix-bin DIR --roots-dir DIR --stage-dir NEW_DIR] [--write-descriptor]
 
 Repeat --root and --trusted-public-key as needed. FILE is a regular file
 holding the answer of nix path-info --json --json-format 2 --recursive for
 the roots. DIR is an uncompressed cache written by nix copy, with the
 closure descriptor granary-closure.json at its root as the publisher leaves
-it before publication. With --nix-bin and --roots-dir the publisher's dry
-run holds the roots under the existing --roots-dir, plans them with the
-qualified nix and nix-store in --nix-bin, as the publisher's --nix-bin
-requires, and must plan the same descriptor as FILE. With
---write-descriptor the cache root must be a directory, the descriptor must
-be absent, and it is written from the plan as the publisher writes it. The
+it before publication. --nix-bin, --roots-dir and --stage-dir go together:
+the checker then runs the publisher's dry run and staging step, holding the
+roots under the existing --roots-dir, planning them with the qualified nix
+and nix-store in --nix-bin, as the publisher's --nix-bin requires, and
+restaging every object under --stage-dir, which must not exist and is left
+with the staged copy. Both must plan the same descriptor as FILE, and the
+staged copy must be one the publisher would publish. A SIGINT or SIGTERM
+while the roots are held stops after the current Nix command; the roots are
+released and the exit status is 128 plus the signal number. With
+--write-descriptor the cache root must be a directory, the empty log and
+realisations directories nix copy may leave are removed and the descriptor,
+which must be absent, is written from the plan, as the publisher does. The
 answer and the cache are checked with the publisher's own planning and
-cache checks; nothing else is written. On success a JSON object on stdout
-describes the checked closure; on refusal the reason goes to stderr and the
-exit status is 1.";
+cache checks; nothing else is written into the cache. On success a JSON
+object on stdout describes the checked closure; on refusal the reason goes
+to stderr and the exit status is 1.";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -61,11 +78,13 @@ struct Args {
     write_descriptor: bool,
 }
 
-/// Where the publisher's dry run finds its clients and holds its roots.
+/// Where the publisher's dry run and staging find their clients, hold
+/// their roots and restage the closure.
 #[derive(Debug, PartialEq, Eq)]
 struct Preflight {
     nix_bin: PathBuf,
     roots_dir: PathBuf,
+    stage_dir: PathBuf,
 }
 
 impl Args {
@@ -89,7 +108,8 @@ impl Args {
                 | "--root"
                 | "--trusted-public-key"
                 | "--nix-bin"
-                | "--roots-dir"),
+                | "--roots-dir"
+                | "--stage-dir"),
             ) = flag.to_str()
             else {
                 return Err("unknown check option. See --help".into());
@@ -119,13 +139,18 @@ impl Args {
             return Err("at least one --root and --trusted-public-key are required".into());
         }
         TrustedPublicKey::validate_set(&trusted_public_keys)?;
-        let preflight = match (single.remove("--nix-bin"), single.remove("--roots-dir")) {
-            (Some(nix_bin), Some(roots_dir)) => Some(Preflight {
+        let preflight = match (
+            single.remove("--nix-bin"),
+            single.remove("--roots-dir"),
+            single.remove("--stage-dir"),
+        ) {
+            (Some(nix_bin), Some(roots_dir), Some(stage_dir)) => Some(Preflight {
                 nix_bin: nix_bin.into(),
                 roots_dir: roots_dir.into(),
+                stage_dir: stage_dir.into(),
             }),
-            (None, None) => None,
-            _ => return Err("--nix-bin and --roots-dir go together".into()),
+            (None, None, None) => None,
+            _ => return Err("--nix-bin, --roots-dir and --stage-dir go together".into()),
         };
         let mut need = |name: &str| {
             single
@@ -155,56 +180,188 @@ fn read_answer(path: &Path) -> io::Result<Vec<u8>> {
     Ok(answer)
 }
 
-/// Plan the roots with the publisher's own dry run and require the
-/// descriptor the answer plans.
-fn compare_with_preflight(
+/// Why the check refused, and the stop signal that ended it, if any.
+#[derive(Debug, PartialEq, Eq)]
+struct Failure {
+    reason: String,
+    stop: Option<Signal>,
+}
+
+impl From<String> for Failure {
+    fn from(reason: String) -> Self {
+        Self { reason, stop: None }
+    }
+}
+
+/// SIGINT and SIGTERM held pending on this thread while the publisher's
+/// preflight holds GC roots, and read without blocking at each of its stop
+/// checks. The checker runs on one thread, so this is the process's mask.
+struct StopSignals {
+    signals: SignalFd,
+    previous: SigSet,
+    stop: Cell<Option<Signal>>,
+}
+
+impl StopSignals {
+    fn hold() -> io::Result<Self> {
+        let mut set = SigSet::empty();
+        set.add(Signal::SIGINT);
+        set.add(Signal::SIGTERM);
+        let previous = set.thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
+        match SignalFd::with_flags(&set, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC) {
+            Ok(signals) => Ok(Self {
+                signals,
+                previous,
+                stop: Cell::new(None),
+            }),
+            Err(error) => {
+                let _ = previous.thread_set_mask();
+                Err(error.into())
+            }
+        }
+    }
+
+    /// The first stop signal received so far.
+    fn requested(&self) -> io::Result<Option<Signal>> {
+        if self.stop.get().is_none()
+            && let Some(info) = self.signals.read_signal()?
+        {
+            let number = i32::try_from(info.ssi_signo).map_err(io::Error::other)?;
+            self.stop.set(Some(Signal::try_from(number)?));
+        }
+        Ok(self.stop.get())
+    }
+
+    /// Take every pending stop signal, so none is delivered, and restore
+    /// the previous mask. Returns the first stop signal received.
+    fn release(self) -> io::Result<Option<Signal>> {
+        let stop = self.requested();
+        let drained = (|| {
+            while self.signals.read_signal()?.is_some() {}
+            Ok::<_, nix::Error>(())
+        })();
+        self.previous.thread_set_mask()?;
+        drained?;
+        stop
+    }
+}
+
+/// The publisher's Nix host, stopping at the preflight's own stop checks
+/// when a stop signal arrives, as the publisher's host does.
+struct Stoppable<'a, H> {
+    host: H,
+    stops: &'a StopSignals,
+}
+
+impl<H: NixHost> NixHost for Stoppable<'_, H> {
+    fn check_stop(&self) -> io::Result<()> {
+        if self.stops.requested()?.is_some() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stop requested"));
+        }
+        self.host.check_stop()
+    }
+
+    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
+        self.host.run(program, args)
+    }
+
+    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<u64> {
+        self.host.restage(object, dest)
+    }
+
+    fn remove_root(&mut self, link: &Path) -> io::Result<()> {
+        self.host.remove_root(link)
+    }
+}
+
+/// The outcome of one preflight whose roots were all released, or why not.
+fn released<T>(step: &str, report: Report<T>) -> Result<T, String> {
+    let leaked: &[LeakedRoot] = &report.leaked_roots;
+    if !leaked.is_empty() {
+        return Err(format!(
+            "publisher {step} left {} GC root link(s) or directories: {leaked:?}",
+            leaked.len(),
+        ));
+    }
+    report
+        .outcome
+        .map_err(|error| format!("publisher {step}: {error}"))
+}
+
+/// Require the publisher's plan to be the answer's.
+fn same_plan(step: &str, planned: &ClosurePlan, plan: &ClosurePlan) -> Result<(), String> {
+    let (expected, got) = (planned.descriptor_id(), plan.descriptor_id());
+    if expected == got {
+        Ok(())
+    } else {
+        Err(format!(
+            "publisher {step} planned {expected}, the path-info answer plans {got}"
+        ))
+    }
+}
+
+/// Run the publisher's dry run and then its staging step on the roots, as
+/// the publisher runs them before publishing, and require both to plan the
+/// answer's descriptor. Returns that descriptor and the staged object count.
+fn publisher_preflight(
     host: &mut impl NixHost,
-    roots_dir: &Path,
+    preflight: &Preflight,
     roots: &[StoreBasename],
     plan: &ClosurePlan,
-) -> Result<String, String> {
-    let report = preflight::dry_run(host, roots_dir, roots);
-    if !report.leaked_roots.is_empty() {
-        return Err(format!(
-            "publisher dry run left {} GC root link(s) or directories: {:?}",
-            report.leaked_roots.len(),
-            report.leaked_roots
-        ));
-    }
-    let planned = report
-        .outcome
-        .map_err(|error| format!("publisher dry run: {error}"))?;
-    let (expected, got) = (planned.descriptor_id(), plan.descriptor_id());
-    if expected != got {
-        return Err(format!(
-            "publisher dry run planned {expected}, the path-info answer plans {got}"
-        ));
-    }
-    Ok(expected.to_string())
+) -> Result<(String, usize), String> {
+    let planned = released(
+        "dry run",
+        preflight::dry_run(host, &preflight.roots_dir, roots),
+    )?;
+    same_plan("dry run", &planned, plan)?;
+    let staged = released(
+        "staging",
+        preflight::stage(host, &preflight.roots_dir, &preflight.stage_dir, roots),
+    )?;
+    same_plan("staging", &staged.plan, plan)?;
+    Ok((plan.descriptor_id().to_string(), staged.staged.len()))
 }
 
 fn check<H: NixHost>(
     args: &Args,
     publisher_host: impl FnOnce(&Path) -> Result<H, String>,
-) -> Result<Json, String> {
+) -> Result<Json, Failure> {
     let answer = read_answer(&args.path_info)
         .map_err(|error| format!("read {}: {error}", args.path_info.display()))?;
     let plan = preflight::plan_path_info(&args.roots, &answer).map_err(|e| e.to_string())?;
-    let preflight_descriptor = match &args.preflight {
+    let preflight = match &args.preflight {
         Some(preflight) => {
-            let mut host = publisher_host(&preflight.nix_bin)?;
-            Some(compare_with_preflight(
-                &mut host,
-                &preflight.roots_dir,
+            let host = publisher_host(&preflight.nix_bin)?;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&preflight.stage_dir)
+                .map_err(|e| format!("create {}: {e}", preflight.stage_dir.display()))?;
+            let stops = StopSignals::hold().map_err(|e| format!("hold stop signals: {e}"))?;
+            let outcome = publisher_preflight(
+                &mut Stoppable {
+                    host,
+                    stops: &stops,
+                },
+                preflight,
                 &args.roots,
                 &plan,
-            )?)
+            );
+            let stop = stops
+                .release()
+                .map_err(|e| format!("release stop signals: {e}"))?;
+            if let Some(signal) = stop {
+                return Err(Failure {
+                    reason: outcome.err().unwrap_or_else(|| "stop requested".into()),
+                    stop: Some(signal),
+                });
+            }
+            Some(outcome?)
         }
         None => None,
     };
     if args.write_descriptor {
         check_release_root(&args.cache).map_err(|e| e.to_string())?;
-        write_descriptor(&args.cache, &plan)?;
+        finish_nix_copy(&args.cache, &plan)?;
     }
     let report =
         check_release(&args.cache, &plan, &args.trusted_public_keys).map_err(|e| e.to_string())?;
@@ -212,8 +369,9 @@ fn check<H: NixHost>(
         "descriptor_id".into(),
         Json::s(plan.descriptor_id().to_string()),
     )];
-    if let Some(descriptor) = preflight_descriptor {
+    if let Some((descriptor, staged)) = preflight {
         summary.push(("preflight_descriptor_id".into(), Json::s(descriptor)));
+        summary.push(("staged_object_count".into(), Json::UInt(staged as u64)));
     }
     summary.extend([
         (
@@ -240,14 +398,20 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    match Args::parse(args).and_then(|args| check(&args, publisher_host)) {
+    match Args::parse(args)
+        .map_err(Failure::from)
+        .and_then(|args| check(&args, publisher_host))
+    {
         Ok(summary) => {
             print!("{}", summary.to_pretty());
             ExitCode::SUCCESS
         }
-        Err(error) => {
-            eprintln!("granary-artifact-nix-check: {error}");
-            ExitCode::FAILURE
+        Err(Failure { reason, stop }) => {
+            eprintln!("granary-artifact-nix-check: {reason}");
+            // As the publisher reports a stop: 128 plus the signal number.
+            stop.map_or(ExitCode::FAILURE, |signal| {
+                ExitCode::from(u8::try_from(128 + signal as i32).unwrap_or(1))
+            })
         }
     }
 }

@@ -143,10 +143,11 @@ reads each closure with the publisher's
 `nix path-info --json --json-format 2 --recursive` command and stages an
 uncompressed cache with the publisher's `nix copy` command. Before any
 stock-client run, `granary-artifact-nix-check` must accept each cache, and
-the publisher's own dry run on the same candidate must plan the descriptor
-of the lab's answer. The checker must then refuse copies with a missing
+the publisher's own dry run and staging step on the same candidate must
+plan the descriptor of the lab's answer and stage every object. The checker must then refuse copies with a missing
 dependency, a tampered signature, an untrusted key and the other
-candidate's descriptor. Stock Nix must then fetch each cache with
+candidate's descriptor, and refuse in its staging step a signed closure,
+built in the lab, that holds the reserved name `lib/.gran-meta`. Stock Nix must then fetch each cache with
 signatures required and register the closure the publisher planned. The
 lab saves both path-info answers and records the checks, with both
 descriptor IDs, under `nix_checks` in `native-clients.json`. It publishes
