@@ -11,7 +11,7 @@
 
 #![cfg(test)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
 use std::io;
@@ -323,13 +323,36 @@ fn a_stream_starts_at_the_current_directory_offset() {
     let scratch = ScratchDir::new();
     touch(&scratch.0, OsStr::new("file"));
     let held = open_directory(&scratch.0).unwrap();
+    let names = |records: Vec<DirRecord>| -> BTreeSet<Vec<u8>> {
+        records
+            .into_iter()
+            .map(|record| record.name.into_bytes())
+            .collect()
+    };
+
+    // Draining a fresh `.` to EOF while the held description is at its
+    // start must leave the held offset alone: a stream that shared the
+    // caller's description would leave the held listing below empty.
+    let drained = names(
+        DirStream::open_fresh(&held)
+            .unwrap()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap(),
+    );
+    let every_entry = BTreeSet::from([b".".to_vec(), b"..".to_vec(), b"file".to_vec()]);
+    assert_eq!(drained, every_entry);
+
     let duplicate = held.try_clone().unwrap();
     // SAFETY: held is idle until the first stream is collected and dropped.
     let first = unsafe { DirStream::from_owned(duplicate) }
         .unwrap()
         .collect::<io::Result<Vec<_>>>()
         .unwrap();
-    assert!(first.iter().any(|record| record.name.as_bytes() == b"file"));
+    assert_eq!(
+        names(first),
+        every_entry,
+        "the held description still lists every entry from its start"
+    );
 
     // A fresh `.` is a description of its own: it lists from the first
     // entry although the held description is at EOF, and leaves the
@@ -404,7 +427,7 @@ fn a_fresh_open_refused_by_openat_returns_the_error() {
 /// When `fdopendir` refuses the fresh descriptor, that descriptor is
 /// closed and the error is returned. The refusal is injected at the
 /// `fdopendir` call, which records the descriptor number it was handed;
-/// a fresh, writable `O_DIRECTORY` descriptor gives the real call no
+/// a fresh, read-only `O_DIRECTORY` descriptor gives the real call no
 /// reason to fail.
 #[test]
 fn a_fresh_open_refused_by_fdopendir_closes_the_fresh_descriptor() {
