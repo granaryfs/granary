@@ -4,7 +4,7 @@ name: container-smoke
 on:
   pull_request:
     # Run the two native builds when packaging inputs or this smoke change.
-    paths: ['.github/workflows/container-smoke.yml', '.cargo/config.toml', '.dockerignore', 'Containerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/granary-demo.sh', 'scripts/test-container-image.py']
+    paths: ['.github/workflows/container-smoke.yml', '.cargo/config.toml', '.dockerignore', 'Containerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/granary-demo.sh', 'scripts/test-container-image.py', 'scripts/test-container-image-probe.py']
   workflow_dispatch:
 permissions: {}
 jobs:
@@ -15,6 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - run: python3 -I scripts/test-container-image-probe.py
       - run: docker build -f Containerfile -t granary:smoke .
       - run: python3 -I scripts/test-container-image.py docker granary:smoke amd64
       - run: |
