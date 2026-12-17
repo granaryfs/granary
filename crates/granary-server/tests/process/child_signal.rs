@@ -32,7 +32,8 @@ pub(super) fn send(child: &Child, signal: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Wait out `settle` and refuse a child that exited during it. Signal
+/// Wait out `settle` and refuse a child that exited during it, using a
+/// status check made after `settle` has elapsed. Signal
 /// delivery can succeed for an exited, unreaped child, so a delivered signal
 /// alone does not show that the child was running. `exited` words the
 /// refusal.
