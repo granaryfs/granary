@@ -772,7 +772,7 @@ fn ending_once(profile: Profile, ending: Ending, fault: Fault) {
     );
     if ending == Ending::Signal {
         assert_eq!(
-            event_count(&events, "client.gran.mount.received.signal.unmounting"),
+            event_count(&events, "client.mount.signal_unmount"),
             1,
             "SIGTERM was not observed by the production signal path: {events}"
         );

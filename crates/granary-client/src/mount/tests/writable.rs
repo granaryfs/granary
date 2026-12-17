@@ -1645,7 +1645,7 @@ fn writable_shutdown_diagnostic_carries_the_coordination_refusals_own_class() {
     let text = String::from_utf8(events.0.lock().unwrap().clone()).unwrap();
     let line = text
         .lines()
-        .find(|line| line.contains("writable.shutdown.coordination.failed"))
+        .find(|line| line.contains("client.writable.shutdown_coordination_failed"))
         .unwrap_or_else(|| panic!("no shutdown diagnostic: {text}"));
     assert!(
         line.contains("\"coordination\":\"refused\""),
