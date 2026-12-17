@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod concurrency;
 mod sync;
 mod terminal;
 mod view;
@@ -53,10 +54,30 @@ struct TestBackend {
     /// finds nothing to close. There is no real resource to take
     /// here, so this is a plain bool doing the same job.
     disarmed: bool,
+    /// When set, `grain` is a fetch that has started and waits on the
+    /// network: see [`Stall`].
+    stall: Option<Arc<Stall>>,
+}
+
+/// A bounded, releasable fetch gate. `grain` sends on `entered` (buffered,
+/// so it never blocks), then waits until the driver sends on `release` or
+/// drops its sole sender, so a driver that fails or panics still frees it.
+#[derive(Debug)]
+struct Stall {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl GrainFetch for TestBackend {
     fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
+        if let Some(stall) = &self.stall {
+            let _ = stall.entered.send(());
+            let _ = stall
+                .release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+        }
         self.grains
             .get(id)
             .cloned()
@@ -565,6 +586,7 @@ fn fixture_fs() -> (GranaryFs<TestBackend>, Arc<AtomicUsize>) {
         readiness_calls: Arc::default(),
         drop_closes: Arc::new(AtomicUsize::new(0)),
         disarmed: false,
+        stall: None,
     };
     (
         GranaryFs::new(snapshot, backend, 1, crate::MountWritability::ReadOnly)
@@ -1309,6 +1331,7 @@ fn destroy_fixture() -> (GranaryFs<TestBackend>, Arc<AtomicUsize>, Arc<AtomicUsi
         readiness_calls: Arc::default(),
         drop_closes: drop_closes.clone(),
         disarmed: false,
+        stall: None,
     };
     (
         GranaryFs::new(snapshot, backend, 1, crate::MountWritability::ReadOnly)
@@ -1441,6 +1464,7 @@ fn read_fixture() -> (GranaryFs<TestBackend>, INodeNo, Vec<u8>) {
         readiness_calls: Arc::default(),
         drop_closes: Arc::new(AtomicUsize::new(0)),
         disarmed: false,
+        stall: None,
     };
     let fs = GranaryFs::new(snapshot, backend, 1, crate::MountWritability::ReadOnly)
         .expect("fixture snapshot admits the adapter's limits");

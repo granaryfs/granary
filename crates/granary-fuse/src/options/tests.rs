@@ -23,10 +23,14 @@ fn shipped_option_set_is_ro_nosuid_nodev_and_not_noexec() {
     );
 }
 
+/// A read-only mount runs four callbacks at once, so a lookup can answer
+/// while a read waits on the network (#217); a writable one keeps one.
 #[test]
-fn n_threads_is_explicitly_one() {
-    let config = super::session_config(false);
-    assert_eq!(config.n_threads, Some(1));
+fn a_read_only_mount_runs_four_workers_and_a_writable_one_runs_one() {
+    for allow_other in [false, true] {
+        assert_eq!(super::session_config(allow_other).n_threads, Some(4));
+    }
+    assert_eq!(super::writable_session_config().n_threads, Some(1));
 }
 
 // Test BOTH ACL arms, because

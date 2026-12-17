@@ -625,7 +625,7 @@ connected`), and a shutdown that released exits 3, since the cache close never
 ran. A mount namespace cloned while the mount existed can keep a private copy
 and hold the session open the same way, even though the daemon's own unmount
 succeeds. When the daemon stops waiting, it logs
-`client.gran.mount.the.fuse.session.did.not.end.after.its.unmount` with
+`client.mount.session_outlived_unmount` with
 `listed` (`gone`, `listed`, or `unknown`) and `connection` (`alive`, `gone`,
 or `unknown`). Once the kernel has begun tearing the session down, the daemon
 waits for the cache close however long it takes.
@@ -816,23 +816,21 @@ results. Two warm-cache sparse-read slowdowns are tracked in [#247].
 [#246]: https://github.com/granaryfs/granary/issues/246
 [#247]: https://github.com/granaryfs/granary/issues/247
 
-## One request at a time
+## What blocks a mount
 
-The mount is **deliberately serial**: one FUSE worker under one global mutex.
-`n_threads` is pinned to 1 and is not a tuning lever — under a single mutex it
-would buy nothing. Real concurrency is a successor design, not a configuration.
-
-Two consequences worth planning around: a slow read stalls every other reader of
-that mount, and so does a cache compaction (compaction is triggered from a journal
-append, and a disk cache hit appends a touch record, so it runs on the serving path).
+Read-only mounts use four FUSE workers; writable mounts use one. A read-only
+content fetch releases the adapter mutex after planning, so lookups, attributes
+and listings can proceed when a worker and the adapter mutex are free. The
+session mutex still serializes each grain or grain-pair fetch, including cache
+hits. One cold fetch and three reads waiting for that mutex can occupy all four
+workers. A tracked disk-cache hit can trigger journal compaction on the serving
+path; that can delay other reads without holding the read-only adapter mutex.
 
 **How big is that compaction stall?** Measured on a 100,001-entry volume, reading
 every file once: the one read that carried the compaction took **3.63 ms against a
 1.00 ms median for the pass — an excess of 2.6 ms**, with the journal collapsing
-2,685,585 → 7 bytes. So it is a millisecond-scale hiccup once per ~65k cache
-touches, not a pause anyone will notice, and it is the *serial mount* that makes
-it everyone's hiccup
-rather than one reader's.
+2,685,585 → 7 bytes. That is the observed delay on the read that triggered
+compaction; other reads can wait for the session mutex while it runs.
 
 If you want a second mount, **give it its own `--cache-dir`** — this is not a
 performance preference, it is a refusal. A second process on the same cache
@@ -955,7 +953,7 @@ The mount-time figures above are from the 2026-09-08 measurement of the
 resumable cursor. That run repeated the compaction stall above — same read,
 same 2,685,585 → 7 byte collapse — at 3.3 ms against a 1.0 ms median, where
 the figure above is 3.63 ms: the same millisecond-scale hiccup, run to run.
-The lazy validator and real read concurrency are not implemented.
+The lazy validator and parallel content fetching within one session are not implemented.
 
 **For a consumer unit**: `After=gran-mount@<volume>.service` orders you after the
 daemon's `execve`, **not after its mount**. There is no ordering primitive that

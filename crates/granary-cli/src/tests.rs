@@ -3249,24 +3249,12 @@ fn writable_argument_diagnostic_excludes_untrusted_operand_text() {
 #[test]
 fn writable_prefetch_opt_out_keeps_actionable_refusal_in_both_orders() {
     let key = root_key_str();
-    let pin = a_pin();
     for switches in [
         ["--no-manifest-prefetch", "--writable"],
         ["--writable", "--no-manifest-prefetch"],
     ] {
-        let mut args = vec![
-            "v",
-            "mountpoint",
-            "--endpoint",
-            "https://fixture.invalid",
-            "--pin",
-            &pin,
-            "--root-key",
-            &key,
-            "--foreground",
-        ];
-        args.extend(switches);
-        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+        let args =
+            attach::mount_argv(&[&["--root-key", &key, "--foreground"][..], &switches].concat());
         assert!(attach::writable_flag_given(&args), "{switches:?}");
         let (error, output) = mount_argument_refusal(&args);
         assert_eq!(error, "--no-manifest-prefetch is only for read-only mounts");

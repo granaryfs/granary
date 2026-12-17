@@ -4,9 +4,9 @@
 //! Prepared-root recovery and name-granular merging against an authenticated head.
 
 use super::VerifiedBase;
-use crate::{OverlayEntry, OverlayKind, OwnedCandidate};
+use crate::{OverlayEntry, OverlayKind, OwnedCandidate, verified_grains::VerifiedGrains};
 use granary_core::{
-    grainsource::{GrainSource, GrainSourceError},
+    grainsource::GrainSource,
     hash::GrainId,
     manifest::{self, EntryKind, Name},
     root,
@@ -152,18 +152,6 @@ type Entries = BTreeMap<Vec<Name>, OverlayEntry>;
 #[derive(Default)]
 struct ManifestNodes(BTreeMap<GrainId, Vec<u8>>);
 
-impl GrainSource for ManifestNodes {
-    fn has(&self, id: &GrainId) -> bool {
-        self.0.contains_key(id)
-    }
-    fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
-        self.0
-            .get(id)
-            .cloned()
-            .ok_or(GrainSourceError::Missing(*id))
-    }
-}
-
 impl ManifestNodes {
     fn entries(&mut self, root: GrainId, source: &dyn GrainSource) -> Result<Entries, RebaseError> {
         let mut cursor = manifest::TreeCursor::new(root);
@@ -182,10 +170,11 @@ impl ManifestNodes {
                 }
             }
         }
+        let nodes = VerifiedGrains::new(&self.0);
         let mut result = BTreeMap::new();
         let mut work = vec![(root, Vec::new())];
         while let Some((id, prefix)) = work.pop() {
-            for leaf in crate::writable_store::capture::entries(self, id, 1)
+            for leaf in crate::writable_store::capture::entries(&nodes, id, 1)
                 .map_err(|_| RebaseError::InvalidManifest)?
             {
                 let mut path = prefix.clone();

@@ -36,6 +36,7 @@ mod filesystem;
 mod listing;
 mod options;
 mod session_end;
+mod shared;
 mod source;
 #[cfg(test)]
 pub(crate) mod test_cleanup_wait;
@@ -69,11 +70,12 @@ pub use listing::{
 };
 #[cfg(target_os = "linux")]
 pub use options::{BackgroundMount, spawn_session, spawn_writable_session};
-pub use options::{SessionConfig, session_config, writable_session_config};
+pub use options::{READ_ONLY_WORKERS, SessionConfig, session_config, writable_session_config};
 pub use session_end::{
     MountIdentity, MountRow, SessionEnd, SessionEndEvidence, classify_session_end, fuzz_probe,
     mountinfo_rows_at,
 };
+pub use shared::SharedBackend;
 pub use source::{
     BoundaryKind, BoundaryOutcome, CallbackObserver, CallbackScope, DeferredCallbackScope,
     MountBackend, MountError, MountShrinkRequest, MountSyncError, MountSyncJob, MountSyncRequest,

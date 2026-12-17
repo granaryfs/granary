@@ -971,12 +971,15 @@ impl<R> MountSession<R> {
     /// record is what forced the cold metadata-acquisition benchmark's
     /// counted and timed repetitions apart; the content read is ~100,000 grains.
     ///
-    /// **What it is FOR.** It tests whether this path is serial during a
-    /// cold whole-tree read. Each callback fetches one grain or an opt-in
-    /// pair at a time behind `granary-fuse`'s single-threaded loop. Armed
-    /// at the phase boundary in `open`, its `inflight_high_water` should
-    /// therefore print `1`. **If a real mount ever prints more, that hypothesis is wrong**
-    /// and the counter set built on it is aimed at the wrong layer.
+    /// The read-phase `inflight_high_water` measures peak admitted fetch slots,
+    /// not concurrent FUSE callbacks. The read-only daemon runs four workers,
+    /// but `SharedBackend` serializes calls into one session per grain or
+    /// opt-in grain pair. Single wants and merged probes each use at most one
+    /// slot, and exact recovery fetches the two grains in order. After the
+    /// reset at open, expect `1` when a content fetch slot is admitted and `0`
+    /// if none is admitted. A value above `1` warrants checking admission and
+    /// counter accounting; it does not by itself identify a wrong
+    /// instrumentation layer.
     ///
     /// `window` is the LIVE window, not [`crate::fetcher::FETCH_WINDOW`]:
     /// AIMD drives it toward the floor under shed, and a saturated pass

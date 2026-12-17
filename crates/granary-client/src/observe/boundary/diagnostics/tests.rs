@@ -106,7 +106,7 @@ fn only_structure_walk_steps_are_routine_progress() {
     assert_eq!(routine.len(), 109, "every diagnostic reached the writer");
     let teardown = routine
         .iter()
-        .filter(|(line, _)| line.contains("teardown.read.path.counters"))
+        .filter(|(line, _)| line.contains("client.mount.read_counters"))
         .collect::<Vec<_>>();
     assert_eq!(teardown.len(), 1, "the teardown counters premise");
     let mut outcomes = Vec::new();
@@ -122,4 +122,57 @@ fn only_structure_walk_steps_are_routine_progress() {
         }
     }
     assert_eq!(outcomes, [("need", true), ("done", true), ("error", false)]);
+}
+
+/// The name in a migration table cell, which holds one backticked name.
+fn name_cell<'a>(cell: &'a str, line: &str) -> &'a str {
+    cell.trim()
+        .strip_prefix('`')
+        .and_then(|cell| cell.strip_suffix('`'))
+        .filter(|name| !name.is_empty() && !name.contains('`'))
+        .unwrap_or_else(|| panic!("not a name cell: {line:?}"))
+}
+
+/// The operator document publishes core's table of earlier diagnostic names
+/// row for row, every row of it a pair of names, and each current name in it
+/// is a registered diagnostic.
+#[test]
+fn the_operator_document_publishes_the_earlier_diagnostic_names() {
+    let doc = include_str!("../../../../../../docs/operating-client-observability.md");
+    let section = doc
+        .split("### Diagnostic names\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n#").next())
+        .unwrap_or_else(|| panic!("no diagnostic names section"));
+    let table: Vec<&str> = section
+        .lines()
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        section.lines().filter(|line| line.contains('|')).count(),
+        table.len(),
+        "the section has one table"
+    );
+    let mut rows = table.into_iter();
+    assert_eq!(rows.next(), Some("| earlier name | current name |"));
+    assert_eq!(rows.next(), Some("|---|---|"));
+    let mut documented: Vec<(&str, &str)> = rows
+        .map(|line| match line.split('|').collect::<Vec<_>>()[..] {
+            ["", earlier, current, ""] => (name_cell(earlier, line), name_cell(current, line)),
+            _ => panic!("not a two-cell row: {line:?}"),
+        })
+        .collect();
+    let mut core: Vec<(&str, &str)> = granary_core::support::bundle_record_renames().collect();
+    documented.sort_unstable();
+    core.sort_unstable();
+    assert_eq!(core.len(), 105);
+    assert_eq!(documented, core);
+    let registered: Vec<&str> = super::super::registry()
+        .values()
+        .map(|meta| meta.name())
+        .collect();
+    for (_, current) in core {
+        assert!(registered.contains(&current), "{current} is not registered");
+    }
 }

@@ -881,8 +881,7 @@ impl FuseConnection {
     }
 }
 
-const MOUNT_SESSION_DID_NOT_END: &str =
-    "client.gran.mount.the.fuse.session.did.not.end.after.its.unmount";
+const MOUNT_SESSION_DID_NOT_END: &str = "client.mount.session_outlived_unmount";
 
 /// One entry of the vocabulary: an event's name, level and field names.
 #[derive(Clone, Copy, Debug)]

@@ -563,7 +563,10 @@ fn read_only_trust_matrix_keeps_modes_floors_and_zero_writable_calls() {
                 assert!(format!("{:?}", config.mount_options).starts_with(
                     "[RO, NoSuid, NoDev, DefaultPermissions, FSName(\"gran\"), Subtype(\"gran\")]"
                 ));
-                assert_eq!((config.n_threads, config.clone_fd), (Some(1), false));
+                assert_eq!(
+                    (config.n_threads, config.clone_fd),
+                    (Some(granary_fuse::READ_ONLY_WORKERS), false)
+                );
                 assert_eq!(
                     format!("{:?}", config.acl),
                     if options.allow_other { "All" } else { "Owner" }
@@ -1645,7 +1648,7 @@ fn writable_shutdown_diagnostic_carries_the_coordination_refusals_own_class() {
     let text = String::from_utf8(events.0.lock().unwrap().clone()).unwrap();
     let line = text
         .lines()
-        .find(|line| line.contains("writable.shutdown.coordination.failed"))
+        .find(|line| line.contains("client.writable.shutdown_coordination_failed"))
         .unwrap_or_else(|| panic!("no shutdown diagnostic: {text}"));
     assert!(
         line.contains("\"coordination\":\"refused\""),

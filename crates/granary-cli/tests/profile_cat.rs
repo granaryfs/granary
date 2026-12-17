@@ -12,7 +12,11 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use granary_client::{Policy, Store, publish};
+use granary_client::{
+    Policy, Store,
+    mount_test_fixture::{ReadRoutes, serve_read},
+    publish,
+};
 use granary_core::{
     hash::GrainId,
     identity::WriterIdentity,
@@ -34,7 +38,7 @@ use object_store::memory::InMemory;
     reason = "profile cat configures its own commands instead of using run and stdout"
 )]
 mod support;
-use support::publication::{Publication, ReadRoutes, serve_read};
+use support::publication::Publication;
 use support::{Home, assert_refusal, card_fixture};
 
 const SAMPLE: &[u8] = b"Hello from Granary\n";

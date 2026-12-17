@@ -59,17 +59,7 @@ fn writable_mount_refuses_exact_manifest_prefetch_env_opt_out() {
                     "truncate-read",
                 ],
             );
-            let mount = parse_mount(&argv).unwrap();
-            let diagnostic = RefCell::new(String::new());
-            let (outcome, records) = emitted_records(|| {
-                mount_attempt_with_credentials(
-                    &mount,
-                    &process_credentials(),
-                    &mut std::io::sink(),
-                    &|message| *diagnostic.borrow_mut() = message.to_string(),
-                )
-            });
-            let diagnostic = diagnostic.into_inner();
+            let ((outcome, diagnostic), records) = emitted_records(|| native_mount_attempt(&argv));
             if refuses {
                 assert!(
                     matches!(outcome, Err(MountRefusal::Writable)),
@@ -350,8 +340,10 @@ fn assert_read_only_mount(case: &ReadOnlyMountCase) {
     assert_completed_walk(&trace, case.walk);
 }
 
+/// Parse native mount operands and attempt the mount as this process,
+/// returning the outcome and the last diagnostic the attempt reported.
 #[track_caller]
-fn assert_native_mount_reaches_snapshot_refusal(argv: &[OsString]) {
+fn native_mount_attempt(argv: &[OsString]) -> (Result<MountOutcome, MountRefusal>, String) {
     let mount = parse_mount(argv).unwrap();
     let diagnostic = RefCell::new(String::new());
     let outcome = mount_attempt_with_credentials(
@@ -360,7 +352,12 @@ fn assert_native_mount_reaches_snapshot_refusal(argv: &[OsString]) {
         &mut std::io::sink(),
         &|message| *diagnostic.borrow_mut() = message.to_string(),
     );
-    let diagnostic = diagnostic.into_inner();
+    (outcome, diagnostic.into_inner())
+}
+
+#[track_caller]
+fn assert_native_mount_reaches_snapshot_refusal(argv: &[OsString]) {
+    let (outcome, diagnostic) = native_mount_attempt(argv);
     assert!(
         matches!(outcome, Err(MountRefusal::Snapshot)),
         "{outcome:?}: {diagnostic}"
@@ -399,10 +396,7 @@ fn manifest_prefetch_defaults_on_with_exact_read_only_opt_outs() {
 
 #[test]
 fn mount_gran_translates_manifest_prefetch_opt_out_and_refuses_a_value() {
-    let key = root_key_str();
-    let pin = a_pin();
-    let argv =
-        |options: &[&str]| mount_gran_argv(Path::new("/mnt"), "https://h", &pin, &key, options);
+    let argv = fixed_mount_gran_argv;
     for mode in [&[][..], &["ro"]] {
         let default = parse_mount_gran(&argv(mode)).unwrap();
         assert!(read_only_mount_options(&default, |_| None).manifest_prefetch);
@@ -1121,10 +1115,7 @@ fn control_fallback_never_retargets_after_stop() {
 
 #[test]
 fn mount_helper_keeps_writable_operands_unknown() {
-    let key = root_key_str();
-    let pin = a_pin();
-    let argv =
-        |options: &[&str]| mount_gran_argv(Path::new("/mnt"), "https://h", &pin, &key, options);
+    let argv = fixed_mount_gran_argv;
     let mut cases = 0;
     for (unsupported, option) in [
         ("writable", "writable"),
@@ -1258,7 +1249,7 @@ fn shutdown_bound_flag() {
 /// need to add a trust-mode flag: `parse_mount` requires one, and a
 /// shared baseline that already picked one would hide tests of the
 /// exclusivity rule itself.
-fn mount_argv(extra: &[&str]) -> Vec<OsString> {
+pub(crate) fn mount_argv(extra: &[&str]) -> Vec<OsString> {
     let mut argv: Vec<OsString> = ["vol", "/mnt", "--endpoint", "https://h", "--pin"]
         .iter()
         .map(|s| osstr(s))
@@ -1266,6 +1257,18 @@ fn mount_argv(extra: &[&str]) -> Vec<OsString> {
     argv.push(osstr(&a_pin()));
     argv.extend(extra.iter().map(|s| osstr(s)));
     argv
+}
+
+/// `mount.gran` operands for the fixture volume at `/mnt`, with a fixed
+/// endpoint, pin and root key, plus the caller's `-o` options.
+fn fixed_mount_gran_argv(options: &[&str]) -> [OsString; 4] {
+    mount_gran_argv(
+        Path::new("/mnt"),
+        "https://h",
+        &a_pin(),
+        &root_key_str(),
+        options,
+    )
 }
 
 /// The same trio, again, on `gran mount`.
@@ -2976,10 +2979,10 @@ fn emitted_events<R>(run: impl FnOnce() -> R) -> (R, Vec<String>) {
     (result, names)
 }
 
-const RACE_EVENT: &str = "client.gran.mount.the.fuse.session.ended.econnaborted.racing.its.unmount";
-const ERROR_EVENT: &str = "client.gran.mount.the.fuse.session.ended.with.an.error";
-const PANIC_EVENT: &str = "client.gran.mount.the.fuse.session.thread.panicked";
-const NOT_JOINED_EVENT: &str = "client.gran.mount.the.fuse.session.did.not.end.after.its.unmount";
+const RACE_EVENT: &str = "client.mount.session_aborted";
+const ERROR_EVENT: &str = "client.mount.session_error";
+const PANIC_EVENT: &str = "client.mount.session_panic";
+const NOT_JOINED_EVENT: &str = "client.mount.session_outlived_unmount";
 
 fn not_joined_record(listed: &str, connection: &str) -> String {
     format!(
@@ -3246,7 +3249,7 @@ fn unmount_evidence_by_path() {
 /// warned about at startup, is returned as an error without a second warning.
 #[test]
 fn capture_mount_identity_warns_once_and_keeps_the_error() {
-    const CAPTURE_EVENT: &str = "client.gran.mount.could.not.capture.the.mount.identity";
+    const CAPTURE_EVENT: &str = "client.mount.identity_unavailable";
     let scratch = crate::tests::ScratchDir::new();
     let not_a_mount = DetachTarget::Resolved(scratch.0.clone());
     let unavailable = DetachTarget::Unavailable(VerifyRefusal::io("target refused".to_owned()));
@@ -6353,6 +6356,46 @@ fn support_cache_observation_maps_only_a_held_gate_to_timed_out() {
             BundleRefusal::Unavailable,
             BundleRefusal::Unavailable,
         ]
+    );
+}
+
+/// #217: a read-only daemon's session sits behind `SharedBackend`, so the
+/// daemon must pass its content handle through, or every read stays under
+/// the adapter's lock and the extra workers serve nothing.
+#[test]
+fn daemon_backend_passes_a_shared_sessions_content_handle_through() {
+    use granary_fuse::MountBackend as _;
+    let mut shared = DaemonBackend {
+        session: granary_fuse::SharedBackend::new(LiveBackend::default()),
+        cache_close: std::sync::Arc::default(),
+        exit: std::sync::mpsc::channel().0,
+    };
+    assert!(
+        shared.content().is_some(),
+        "shared session's handle dropped"
+    );
+    let mut plain = DaemonBackend {
+        session: LiveBackend::default(),
+        cache_close: std::sync::Arc::default(),
+        exit: std::sync::mpsc::channel().0,
+    };
+    assert!(
+        plain.content().is_none(),
+        "plain session reads under the lock"
+    );
+}
+
+/// #217: the support bundle reads a shared session's cache without
+/// waiting behind a read that holds it, the same refusal a held adapter
+/// gate gives.
+#[test]
+fn support_reads_a_shared_session_only_when_no_read_holds_it() {
+    let shared = granary_fuse::SharedBackend::new(LiveBackend::default());
+    assert_eq!(shared.bundle_cache(), Ok(BundleCache::ReadOnlyDegraded));
+    assert_eq!(
+        shared.try_with(|_| shared.bundle_cache()),
+        Ok(Err(BundleRefusal::TimedOut)),
+        "a held session refuses at once"
     );
 }
 

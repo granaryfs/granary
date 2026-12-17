@@ -11,12 +11,15 @@ use crate::{
     pin::{SpkiPin, spki_digest},
     tls::{ClientAuth, server_tls_config},
 };
-use granary_core::hash::{GrainId, ParseGrainIdError};
+use granary_core::{
+    binfmt::BIN_MAX_BYTES,
+    hash::{GrainId, ParseGrainIdError},
+};
 use http_body_util::Full;
 use hyper::{
-    Request, Response, StatusCode,
+    HeaderMap, Request, Response, StatusCode,
     body::{Bytes, Incoming},
-    header::CONTENT_RANGE,
+    header::{CONTENT_RANGE, RANGE},
     http::response::Builder,
     service::service_fn,
 };
@@ -162,38 +165,59 @@ pub fn bin_id(digest: &str) -> Result<GrainId, ParseGrainIdError> {
     format!("blake3:{digest}").parse()
 }
 
-/// A single inclusive HTTP byte range whose length fits a bin read.
+/// A fixture's refusal of a bin read's `Range` request field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinRangeRefusal {
+    /// Not exactly one well-formed `bytes=start-end` field.
+    Malformed,
+    /// The first byte is at or beyond [`BIN_MAX_BYTES`].
+    OffsetBeyondBin,
+    /// More bytes than the shipped server's declared extent.
+    ExtentTooWide,
+}
+
+impl BinRangeRefusal {
+    /// The status and `granary-error` token the shipped server sends for this refusal.
+    #[must_use]
+    pub const fn status_and_token(self) -> (StatusCode, &'static str) {
+        match self {
+            Self::Malformed => (StatusCode::BAD_REQUEST, "bad-range"),
+            Self::OffsetBeyondBin => (StatusCode::RANGE_NOT_SATISFIABLE, "bad-range"),
+            Self::ExtentTooWide => (StatusCode::BAD_REQUEST, "extent-too-wide"),
+        }
+    }
+}
+
+/// A single HTTP byte range within the bin and extent limits.
 #[derive(Debug, Clone, Copy)]
 pub struct BinRange {
     start: u64,
-    end: u64,
     len: u32,
 }
 
 impl BinRange {
-    /// Parse a `bytes=start-end` fixture request header.
+    /// Read the one `Range` field of a bin request.
+    ///
+    /// The field must be `bytes=start-end` with decimal digits only and an
+    /// end that does not precede the start. An omitted or overflowing end
+    /// asks for more than the declared extent, so it is refused as too wide
+    /// unless the start is already beyond the bin.
     ///
     /// # Errors
-    /// Returns a diagnostic for malformed bounds, a reversed range, or a length
-    /// that exceeds a bin read.
-    pub fn parse(range: &str) -> Result<Self, String> {
-        let (start, end) = range
-            .strip_prefix("bytes=")
-            .ok_or("invalid range unit")?
-            .split_once('-')
-            .ok_or("missing range bounds")?;
-        let start: u64 = start
-            .parse()
-            .map_err(|error| format!("invalid range start: {error}"))?;
-        let end: u64 = end
-            .parse()
-            .map_err(|error| format!("invalid range end: {error}"))?;
-        let width = end
-            .checked_sub(start)
-            .and_then(|width| width.checked_add(1))
-            .ok_or("invalid range length")?;
-        let len = u32::try_from(width).map_err(|error| format!("invalid range length: {error}"))?;
-        Ok(Self { start, end, len })
+    /// Returns [`BinRangeRefusal::Malformed`] for a missing, repeated or
+    /// malformed field, then [`BinRangeRefusal::OffsetBeyondBin`] for a start
+    /// at or beyond [`BIN_MAX_BYTES`], then
+    /// [`BinRangeRefusal::ExtentTooWide`] for a range wider than the shipped
+    /// server's declared extent.
+    pub fn from_headers(headers: &HeaderMap) -> Result<Self, BinRangeRefusal> {
+        let (start, len) = single_bin_range(headers).ok_or(BinRangeRefusal::Malformed)?;
+        if start >= BIN_MAX_BYTES {
+            return Err(BinRangeRefusal::OffsetBeyondBin);
+        }
+        if len > declared_max_extent() {
+            return Err(BinRangeRefusal::ExtentTooWide);
+        }
+        Ok(Self { start, len })
     }
 
     /// Offset and byte count for the bin store.
@@ -202,14 +226,59 @@ impl BinRange {
         (self.start, self.len)
     }
 
-    /// A partial response for this range with the total bin length undisclosed.
+    /// A partial response for the bytes the store returned, with the total
+    /// bin length undisclosed.
+    ///
+    /// The inclusive end comes from the returned length, so a read cut short
+    /// by the end of the bin advertises the bytes it carries. Returns `None`
+    /// when no bytes came back, which a range response cannot describe.
     #[must_use]
-    pub fn response(self) -> Builder {
-        Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(
-                CONTENT_RANGE,
-                format!("bytes {}-{}/*", self.start, self.end),
-            )
+    pub fn response(self, returned: usize) -> Option<Builder> {
+        let end = u64::try_from(returned)
+            .ok()?
+            .checked_sub(1)
+            .and_then(|last| self.start.checked_add(last))?;
+        Some(
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_RANGE, format!("bytes {}-{end}/*", self.start)),
+        )
     }
+}
+
+fn single_bin_range(headers: &HeaderMap) -> Option<(u64, u32)> {
+    let mut ranges = headers.get_all(RANGE).iter();
+    let (Some(range), None) = (ranges.next(), ranges.next()) else {
+        return None;
+    };
+    let (unit, positions) = range.to_str().ok()?.split_once('=')?;
+    let (start, end) = positions.split_once('-')?;
+    if !unit.eq_ignore_ascii_case("bytes")
+        || start.is_empty()
+        || ![start, end]
+            .into_iter()
+            .all(|text| text.as_bytes().iter().all(u8::is_ascii_digit))
+    {
+        return None;
+    }
+    // Validate the order even when neither position fits a u64.
+    let [first, last] = [start, end].map(|text| text.trim_start_matches('0'));
+    if !end.is_empty() && (last.len(), last) < (first.len(), first) {
+        return None;
+    }
+    // An overflowing start reaches the bin ceiling check. An omitted or
+    // overflowing end saturates the width for every start below that ceiling.
+    let start: u64 = start.parse().unwrap_or(u64::MAX);
+    let end: u64 = end.parse().unwrap_or(u64::MAX);
+    let len = end.checked_sub(start)?.saturating_add(1);
+    Some((start, u32::try_from(len).unwrap_or(u32::MAX)))
+}
+
+fn declared_max_extent() -> u32 {
+    // check-protocol-constants.py checks this declaration against the shipped server.
+    include_str!("../../../scripts/protocol-constants.tsv")
+        .lines()
+        .find_map(|line| line.strip_prefix("Limit\tDECLARED_MAX_EXTENT\t"))
+        .and_then(|extent| extent.parse().ok())
+        .unwrap_or_else(|| panic!("missing or invalid DECLARED_MAX_EXTENT protocol row"))
 }

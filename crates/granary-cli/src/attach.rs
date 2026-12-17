@@ -132,7 +132,7 @@ pub(crate) use control::SupportRequestFailure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::MountScratchDir;
+pub(crate) use tests::{MountScratchDir, mount_argv};
 
 /// Mount admission, operator controls, and exit codes.
 pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint <url> --pin \
@@ -461,7 +461,7 @@ pub(crate) const MOUNT_ATTACHED_VALUE_REFUSED: &str = "mount flags do not accept
     clippy::too_many_lines,
     reason = "one flag-by-flag parse table (endpoint, pin, three trust-mode flags, cache-dir, \
               seq, uid, gid, other valueless flags, positionals) plus its cross-flag \
-              refusals is one linear surface, on `crate::parse_publish`'s own \
+              refusals is one linear surface, on `crate::parse_publish_checked`'s own \
               too_many_lines precedent — splitting the table across helpers hides which \
               flags are mutually exclusive, the property the refusals check"
 )]
@@ -852,6 +852,16 @@ fn support_cache_refusal(busy: granary_fuse::SlotBusy) -> BundleRefusal {
 impl<R> SupportBackend for MountSession<R> {
     fn bundle_cache(&self) -> Result<BundleCache, BundleRefusal> {
         MountSession::bundle_cache(self)
+    }
+}
+
+/// A read-only session behind its own lock (#217): the bundle reads its
+/// cache only when no read holds the session, as it does the adapter.
+#[cfg(any(test, target_os = "linux"))]
+impl<B: SupportBackend> SupportBackend for granary_fuse::SharedBackend<B> {
+    fn bundle_cache(&self) -> Result<BundleCache, BundleRefusal> {
+        self.try_with(B::bundle_cache)
+            .unwrap_or_else(|busy| Err(support_cache_refusal(busy)))
     }
 }
 
@@ -2988,8 +2998,11 @@ fn read_only_mount_attempt(
             endpoint: margs.endpoint.clone(),
             pinned_seq: margs.seq,
         };
+        // #217: the read-only session sits behind its own lock, so a read
+        // waiting on the network leaves the adapter free for lookups,
+        // attributes and listings on the other workers.
         Ok(run_fuse_daemon(
-            session,
+            granary_fuse::SharedBackend::new(session),
             snapshot,
             generation,
             granary_fuse::MountWritability::ReadOnly,
@@ -4042,6 +4055,9 @@ impl<B: granary_fuse::MountBackend> granary_fuse::MountBackend for DaemonBackend
     fn mutation_readiness(&mut self) -> Result<(), granary_fuse::MountError> {
         self.session.mutation_readiness()
     }
+    fn content(&mut self) -> Option<Box<dyn granary_vfs::GrainFetch>> {
+        self.session.content()
+    }
     fn shutdown(&mut self) -> Result<(), String> {
         let _ = self.exit.send(Exit::Teardown);
         let result = granary_fuse::MountBackend::shutdown(&mut self.session);
@@ -4460,9 +4476,10 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     let tx_shutdown = tx.clone();
 
     // Producer 1: the session thread, taking the ORIGINAL `tx`.
-    // FACT 1: `run` blocks its calling thread in `thread.join()` even at
-    // `n_threads = 1` (`session_config`'s own `n_threads = Some(1)`), so
-    // it needs its own OS thread or nothing below this point ever runs.
+    // FACT 1: `run` blocks its calling thread in `thread.join()` at any
+    // `n_threads` (a writable mount's 1, a read-only mount's
+    // `READ_ONLY_WORKERS`), so it needs its own OS thread or nothing below
+    // this point ever runs.
     // `tokio::spawn`/`spawn_blocking` are banned workspace-wide;
     // `std::thread::spawn` is not a `tokio` seam.
     //
