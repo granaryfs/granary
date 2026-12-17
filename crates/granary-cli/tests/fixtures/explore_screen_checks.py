@@ -100,3 +100,17 @@ def check_count(root, actual):
 
 check_count(b"/store", b"Findings: 10")
 check_count(b"/store/Findings: 1", b"Findings: 2")
+
+
+def check_picker_count(root, actual):
+    # The folder picker shows the count in its details pane, without a status.
+    with screen_with(
+        b"\x1b[5;1H> store two\x1b[5;61HRoot: " + root + ERASE_LINE_TAIL
+        + b"\x1b[9;61H" + actual + ERASE_LINE_TAIL
+    ) as screen:
+        expect_refusal(screen, None, b"> store two", b"Findings: 1")
+        screen.expect(b"> store two", actual)
+
+
+check_picker_count(b"/store", b"Findings: 10")
+check_picker_count(b"/store/Findings: 1", b"Findings: 2")
