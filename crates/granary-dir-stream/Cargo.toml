@@ -18,9 +18,10 @@ description = "directory records over a held descriptor, read without naming the
 # lock via the permitted `cpufeatures` → `libc` edge, so this direct
 # edge adds no package.
 libc = { workspace = true }
-# Errno handling around the `readdir` call and the `open` wrapper used
-# by the test fixtures. The `fs` feature adds no packages or build-time
-# code, and the package is already in the workspace graph.
+# Errno handling around the `readdir` call, the `openat` of a fresh `.`
+# behind `DirStream::open_fresh`, and the `open` wrapper used by the test
+# fixtures. The `fs` feature adds no packages or build-time code, and the
+# package is already in the workspace graph.
 nix = { workspace = true, features = ["fs"] }
 
 # This crate cannot inherit `[workspace.lints]` verbatim —

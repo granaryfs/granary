@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Unit tests for the directory stream. Out-of-line: the crate's
-//! non-test artifact has consumers (`granary-client` lists through it),
+//! non-test artifact has consumers (`granary-client` and `granary-server`
+//! list through it),
 //! so the tests live at `tests.rs` beside the one module they exercise,
 //! the sibling-directory form.
 //!
@@ -161,9 +162,25 @@ fn libc_entry_types(path: &Path) -> BTreeMap<Vec<u8>, u8> {
     }
 }
 
+/// Plant six hundred ~200-byte names, a directory and a link under
+/// `root`, enough to span several glibc 32 KiB `readdir` fills and many
+/// macOS 4 KiB fills, and return every entry's raw `d_type` as an
+/// independent listing reports it.
+fn plant_refill_sized_listing(root: &Path) -> BTreeMap<Vec<u8>, u8> {
+    for index in 0..600 {
+        let mut name = format!("entry-{index:04}-").into_bytes();
+        name.resize(200, b'x');
+        touch(root, OsStr::from_bytes(&name));
+    }
+    fs::create_dir(root.join("sub")).unwrap();
+    symlink("sub", root.join("link")).unwrap();
+    let expected = libc_entry_types(root);
+    assert_eq!(expected.len(), 604);
+    expected
+}
+
 /// The transferred descriptor must survive multiple readdir buffer
-/// fills and close on drop. Six hundred ~200-byte names span several
-/// glibc 32 KiB fills and many macOS 4 KiB fills.
+/// fills and close on drop.
 #[test]
 #[expect(
     unsafe_code,
@@ -171,15 +188,7 @@ fn libc_entry_types(path: &Path) -> BTreeMap<Vec<u8>, u8> {
 )]
 fn a_listing_keeps_the_fd_across_refills_and_closes_it_on_drop() {
     let scratch = ScratchDir::new();
-    for index in 0..600 {
-        let mut name = format!("entry-{index:04}-").into_bytes();
-        name.resize(200, b'x');
-        touch(&scratch.0, OsStr::from_bytes(&name));
-    }
-    fs::create_dir(scratch.0.join("sub")).unwrap();
-    symlink("sub", scratch.0.join("link")).unwrap();
-    let mut expected = libc_entry_types(&scratch.0);
-    assert_eq!(expected.len(), 604);
+    let mut expected = plant_refill_sized_listing(&scratch.0);
 
     let fd = open_directory(&scratch.0).unwrap();
     let raw = fd.as_raw_fd();
@@ -322,13 +331,109 @@ fn a_stream_starts_at_the_current_directory_offset() {
         .unwrap();
     assert!(first.iter().any(|record| record.name.as_bytes() == b"file"));
 
-    // SAFETY: the first stream was dropped by collect, and held is now
-    // the only descriptor of this description.
+    // A fresh `.` is a description of its own: it lists from the first
+    // entry although the held description is at EOF, and leaves the
+    // held offset where it was.
+    let fresh = DirStream::open_fresh(&held)
+        .unwrap()
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+    assert!(fresh.iter().any(|record| record.name.as_bytes() == b"file"));
+
+    // SAFETY: the first stream was dropped by collect, the fresh stream
+    // read its own description, and held is now the only descriptor of
+    // this description.
     let mut second = unsafe { DirStream::from_owned(held) }.unwrap();
     assert!(
         second.next().is_none(),
         "the directory offset is already at EOF"
     );
+}
+
+/// The safe constructor lists a directory that takes several `readdir`
+/// buffer fills, every record once with the `d_type` an independent
+/// listing reports, and leaves the caller's descriptor open and its own.
+#[test]
+fn a_fresh_stream_lists_a_large_directory_across_refills() {
+    let scratch = ScratchDir::new();
+    let mut expected = plant_refill_sized_listing(&scratch.0);
+
+    let held = open_directory(&scratch.0).unwrap();
+    let original = fd_identity(held.as_raw_fd()).unwrap();
+    for record in DirStream::open_fresh(&held).unwrap() {
+        let record = record.unwrap();
+        let kind = expected
+            .remove(record.name.as_bytes())
+            .unwrap_or_else(|| panic!("unexpected or repeated entry: {:?}", record.name));
+        assert_eq!(record.d_type, kind, "wrong d_type for {:?}", record.name);
+    }
+    assert!(expected.is_empty(), "some entries were skipped");
+    assert_eq!(fd_identity(held.as_raw_fd()).unwrap(), original);
+}
+
+/// A name that is not UTF-8 comes through the safe constructor as the
+/// exact bytes it was created with. Linux only: APFS refuses such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fresh_stream_reports_a_non_utf8_name_as_its_bytes() {
+    let scratch = ScratchDir::new();
+    touch(&scratch.0, OsStr::from_bytes(b"odd-\xff\xfe"));
+    let held = open_directory(&scratch.0).unwrap();
+    let names: Vec<Vec<u8>> = DirStream::open_fresh(&held)
+        .unwrap()
+        .map(|record| record.unwrap().name.into_bytes())
+        .filter(|name| !matches!(name.as_slice(), b"." | b".."))
+        .collect();
+    assert_eq!(names, [b"odd-\xff\xfe".to_vec()]);
+}
+
+/// An `openat` the kernel refuses is returned as its error: a held
+/// descriptor of a regular file has no `.` to open. The caller's
+/// descriptor is borrowed, so it stays open.
+#[test]
+fn a_fresh_open_refused_by_openat_returns_the_error() {
+    let scratch = ScratchDir::new();
+    touch(&scratch.0, OsStr::new("file"));
+    let file = File::open(scratch.0.join("file")).unwrap();
+    let original = fd_identity(file.as_raw_fd()).unwrap();
+    let error = DirStream::open_fresh(&file).expect_err("a regular file has no `.`");
+    assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR));
+    assert_eq!(fd_identity(file.as_raw_fd()).unwrap(), original);
+}
+
+/// When `fdopendir` refuses the fresh descriptor, that descriptor is
+/// closed and the error is returned. The refusal is injected at the
+/// `fdopendir` call, which records the descriptor number it was handed;
+/// a fresh, writable `O_DIRECTORY` descriptor gives the real call no
+/// reason to fail.
+#[test]
+fn a_fresh_open_refused_by_fdopendir_closes_the_fresh_descriptor() {
+    struct DisarmOpenFault;
+
+    impl Drop for DisarmOpenFault {
+        fn drop(&mut self) {
+            fault::NEXT_OPEN_ERROR.set(None);
+            fault::REFUSED_FD.set(None);
+        }
+    }
+
+    let scratch = ScratchDir::new();
+    let held = open_directory(&scratch.0).unwrap();
+    let original = fd_identity(held.as_raw_fd()).unwrap();
+    let _disarm = DisarmOpenFault;
+    fault::arm_open(libc::ENOMEM);
+    let error = DirStream::open_fresh(&held).expect_err("the injected fdopendir refusal");
+    assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+    let refused = fault::REFUSED_FD
+        .take()
+        .unwrap_or_else(|| panic!("the refusal must be delivered at fdopendir"));
+    assert_ne!(
+        refused,
+        held.as_raw_fd(),
+        "fdopendir got a fresh descriptor"
+    );
+    assert_fd_closed(refused, original);
+    assert_eq!(fd_identity(held.as_raw_fd()).unwrap(), original);
 }
 
 /// An injected null return with `errno = EIO`, delivered at the
