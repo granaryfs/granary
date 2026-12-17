@@ -27,10 +27,10 @@ gran publish "$HOME/store" "$HOME/source" example --publish-mode legacy-server \
   --endpoint "$1" --pin "$2" --key-seed "$HOME/seed"
 '''
 # Mount-table probes for READ_MOUNT. A table that cannot be read, reads
-# empty, or has a line that is not a mountinfo row stops the script, and so
-# does a scan that fails: treating any of these as "not mounted" would pass
-# the shutdown check without looking. Only a scan that read every row and
-# found no match answers "not mounted".
+# empty, or has a line that is not a complete mountinfo row stops the script,
+# and so does a scan that fails or does not report every row: treating any of
+# these as "not mounted" would pass the shutdown check without looking. Only a
+# scan that read every row and found no match answers "not mounted".
 MOUNT_PROBE = r'''
 mount_table() {
     if ! table=$(cat "$mountinfo") || test -z "$table"; then
@@ -40,21 +40,40 @@ mount_table() {
 }
 
 # scan_mounts VIEW fuse|ro: 0 when VIEW is listed as a FUSE mount (fuse) or
-# with the ro option (ro), 1 when every row parsed and none matched.
+# with the ro option (ro), 1 when every row parsed and none matched. A row
+# follows the rules of mountinfo_rows (crates/granary-fuse/src/session_end.rs):
+# decimal mount and parent ids and major:minor device, an absolute mount point
+# whose backslashes each open a \ooo escape, at least six fields before the
+# bare "-" separator and three after it. awk reports "scanned ROWS FOUND" and
+# exits 0; any other exit or report, or a row count that differs from the
+# table's, stops the script.
 scan_mounts() {
+    if test -z "$1"; then
+        echo "scan_mounts needs a view" >&2
+        exit 1
+    fi
     mount_table
+    rows=$(( $(printf '%s\n' "$table" | wc -l) ))
     scan=0
-    printf '%s\n' "$table" | awk -v view="$1" -v want="$2" '{
+    result=$(printf '%s\n' "$table" | awk -v view="$1" -v want="$2" '
+    function id(field) { return field ~ /^[0-9]+$/ && field + 0 <= 4294967295 }
+    {
         sep = 0
         for (i = 7; i <= NF; i++) if ($i == "-") { sep = i; break }
-        if ($5 !~ /^\// || sep == 0 || NF < sep + 2) { bad = 1; exit }
+        split($3, device, ":")
+        point = $5
+        gsub(/\\[0-3][0-7][0-7]/, "", point)
+        if (sep == 0 || NF < sep + 3 || !id($1) || !id($2) ||
+            $3 !~ /^[0-9]+:[0-9]+$/ || !id(device[1]) || !id(device[2]) ||
+            $5 !~ /^\// || point ~ /\\/) { bad = 1; exit }
         if ($5 == view && (want == "ro" ? $6 ~ /^ro(,|$)/ : $(sep + 1) ~ /^fuse/)) found = 1
     } END {
         if (bad) exit 3
-        exit !found
-    }' || scan=$?
-    case $scan in
-        0|1) return "$scan" ;;
+        print "scanned", NR, found + 0
+    }') || scan=$?
+    case $scan:$result in
+        "0:scanned $rows 1") return 0 ;;
+        "0:scanned $rows 0") return 1 ;;
     esac
     echo "Could not scan the mount table $mountinfo (awk exited $scan)" >&2
     exit 1

@@ -11,14 +11,10 @@ import unittest
 
 SMOKE = runpy.run_path(str(Path(__file__).with_name("test-container-image.py")))
 VIEW = "/tmp/granary-smoke/view"
-# The shutdown check from READ_MOUNT: a mount that is gone prints "unmounted".
-SHUTDOWN_CHECK = r'''
-if mounted "$view"; then
-    echo "still mounted"
-    exit 1
-fi
-echo unmounted
-'''
+# READ_MOUNT's own shutdown check, everything after its trap is cleared, run
+# as written so a change at that call site reaches these tests. A mount that
+# is gone prints "unmounted".
+SHUTDOWN_CHECK = SMOKE["READ_MOUNT"].split("trap - EXIT\n", 1)[1] + "echo unmounted\n"
 
 
 def mount_line(view, options):
@@ -43,7 +39,7 @@ class MountProbe(unittest.TestCase):
                     tool.chmod(0o755)
                 path = f"{bin_dir}:{path}"
             return subprocess.run(
-                ["sh", "-ec", "mountinfo=$1\nview=$2\n" + SMOKE["MOUNT_PROBE"] + script,
+                ["sh", "-ec", "mountinfo=$1\nview=$2\nscratch=${view%/view}\n" + SMOKE["MOUNT_PROBE"] + script,
                  "sh", str(mountinfo), VIEW],
                 capture_output=True,
                 text=True,
@@ -65,6 +61,28 @@ class MountProbe(unittest.TestCase):
                 self.probe(table, 'mounted_read_only "$view"').returncode, read_only, options
             )
 
+    def test_the_shutdown_check_is_read_mounts_own(self):
+        self.assertEqual(SMOKE["READ_MOUNT"].count("trap - EXIT\n"), 1)
+        self.assertIn('mounted "$scratch/view"', SHUTDOWN_CHECK)
+
+    def test_a_listed_view_stops_the_shutdown_check(self):
+        for options in ("ro", "rw,nosuid"):
+            result = self.probe(mount_line(VIEW, options), SHUTDOWN_CHECK)
+            self.assert_stops(result, "still mounted after shutdown", options)
+
+    def test_a_probe_without_a_view_stops(self):
+        for script in ('mounted ""', 'mounted_read_only ""'):
+            result = self.probe(mount_line(VIEW, "ro"), script)
+            self.assert_stops(result, "scan_mounts needs a view", script)
+
+    def test_complete_rows_with_optional_fields_and_escapes_parse(self):
+        table = (
+            "36 35 0:42 / /else\\040where ro,nosuid shared:1 master:2 - fuse granary rw\n"
+            "4294967295 1 259:3 / /data rw - ext4 /dev/sda1 rw,relatime\n"
+        )
+        result = self.probe(table, SHUTDOWN_CHECK)
+        self.assertEqual((result.returncode, result.stdout), (0, "unmounted\n"), result.stderr)
+
     def test_an_absent_view_reads_as_unmounted(self):
         result = self.probe(mount_line("/elsewhere", "ro"), SHUTDOWN_CHECK)
         self.assertEqual((result.returncode, result.stdout), (0, "unmounted\n"), result.stderr)
@@ -85,16 +103,34 @@ class MountProbe(unittest.TestCase):
             ("garbage", "garbage\n"),
             ("no separator", "36 35 0:42 / /elsewhere ro shared:1\n"),
             ("garbage after a row", mount_line("/elsewhere", "ro") + "garbage\n"),
+            ("no super options", "36 35 0:42 / /elsewhere ro - fuse granary\n"),
+            ("cut at the separator", "36 35 0:42 / /elsewhere ro -\n"),
+            ("separator too early", "36 35 0:42 / /elsewhere - fuse granary rw\n"),
+            ("nonnumeric mount id", "x6 35 0:42 / /elsewhere ro - fuse granary rw\n"),
+            ("nonnumeric parent id", "36 3x 0:42 / /elsewhere ro - fuse granary rw\n"),
+            ("mount id past u32", "4294967296 35 0:42 / /elsewhere ro - fuse granary rw\n"),
+            ("device without minor", "36 35 0: / /elsewhere ro - fuse granary rw\n"),
+            ("device not major:minor", "36 35 0-42 / /elsewhere ro - fuse granary rw\n"),
+            ("device with three parts", "36 35 0:42:1 / /elsewhere ro - fuse granary rw\n"),
+            ("relative mount point", "36 35 0:42 / elsewhere ro - fuse granary rw\n"),
+            ("broken escape", "36 35 0:42 / /else\\9where ro - fuse granary rw\n"),
         ):
             result = self.probe(table, SHUTDOWN_CHECK)
             self.assert_stops(result, "Could not scan the mount table", name)
 
     def test_a_failed_scan_stops_the_shutdown_check(self):
-        # awk reads its input and exits 2, as on a scan error.
-        awk = "cat > /dev/null\nexit 2\n"
-        for script in (SHUTDOWN_CHECK, 'mounted_read_only "$view" || :\necho unmounted\n'):
-            result = self.probe(mount_line("/elsewhere", "ro"), script, {"awk": awk})
-            self.assert_stops(result, "awk exited 2", script)
+        # awk fails with or without reading its input, or exits 0 without the
+        # report of every row that a completed scan prints.
+        for awk, message in (
+            ("cat > /dev/null\nexit 2\n", "awk exited 2"),
+            ("cat > /dev/null\nexit 1\n", "awk exited 1"),
+            ("exit 1\n", "awk exited 1"),
+            ("cat > /dev/null\n", "awk exited 0"),
+            ("cat > /dev/null\necho scanned 0 0\n", "awk exited 0"),
+        ):
+            for script in (SHUTDOWN_CHECK, 'mounted_read_only "$view" || :\necho unmounted\n'):
+                result = self.probe(mount_line("/elsewhere", "ro"), script, {"awk": awk})
+                self.assert_stops(result, message, (awk, script))
 
     def test_read_mount_probes_the_process_mount_table(self):
         self.assertTrue(
