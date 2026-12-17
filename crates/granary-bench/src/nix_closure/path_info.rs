@@ -18,7 +18,9 @@
 //!
 //! Every key is checked against the schema. An unknown key, a missing
 //! required key, an invalid NAR hash or content address, or a second store
-//! directory is invalid command output. Duplicate records are NOT resolved
+//! directory is invalid command output. A content address may be the
+//! `{"hash", "method"}` object the qualified client prints or the string
+//! narinfo uses; both are kept in the string form, so the two compare equal. Duplicate records are NOT resolved
 //! here: they are returned in input order and the planner decides whether
 //! they match or conflict.
 
@@ -233,6 +235,7 @@ fn record(name: StoreBasename, value: &Json) -> Result<ObjectInfo, PathInfoError
     let content_address = match unique_field(Some(&at), fields, "ca")? {
         None | Some(Json::Null) => None,
         Some(Json::Str(text)) => Some(ContentAddress::parse(text).ok_or_else(invalid_ca)?),
+        Some(Json::Obj(ca)) => Some(content_address_object(&at, ca)?),
         Some(_) => return Err(invalid_ca()),
     };
     let Some(refs) = value.get("references").and_then(Json::items) else {
@@ -258,6 +261,22 @@ fn record(name: StoreBasename, value: &Json) -> Result<ObjectInfo, PathInfoError
         content_address,
         references,
     })
+}
+
+/// The `{"hash", "method"}` object `--json-format 2` prints for `ca`,
+/// normalised so it equals the string form of the same address.
+fn content_address_object(
+    at: &str,
+    fields: &[(String, Json)],
+) -> Result<ContentAddress, PathInfoError> {
+    let ca_at = format!("{at} ca");
+    check_keys(Some(&ca_at), fields, &["hash", "method"], &[])?;
+    let text = |key| match unique_field(Some(&ca_at), fields, key)? {
+        Some(Json::Str(s)) => Ok(s.as_str()),
+        _ => Err(schema(Some(&ca_at), &format!("{key} is not a string"))),
+    };
+    ContentAddress::from_method_and_hash(text("method")?, text("hash")?)
+        .map_err(|error| schema(Some(at), &error.to_string()))
 }
 
 fn check_keys(

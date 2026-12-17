@@ -19,8 +19,13 @@ fn observed() -> Vec<Entry> {
 }
 
 fn observed_with_ca(ca: &str) -> Vec<Entry> {
+    observed_with_ca_json(&format!(r#""{ca}""#))
+}
+
+/// The observed closure with `value`, raw JSON, as libgcc's `ca`.
+fn observed_with_ca_json(value: &str) -> Vec<Entry> {
     let field = format!(r#""{LIBGCC}":{{"ca":"#);
-    let text = HELLO_V2.replacen(&format!("{field}null"), &format!(r#"{field}"{ca}""#), 1);
+    let text = HELLO_V2.replacen(&format!("{field}null"), &format!("{field}{value}"), 1);
     path_info::parse(text.as_bytes()).expect("parse with ca")
 }
 
@@ -256,6 +261,31 @@ fn descriptor_binds_present_content_address() {
 fn conflicting_content_addresses_are_refused() {
     let mut entries = observed_with_ca(CA);
     entries.extend(observed());
+    assert_eq!(
+        problems(&[n(HELLO)], entries),
+        [Problem::Conflict(n(LIBGCC))]
+    );
+}
+
+/// An observed `--json-format 2` object and the string form of the same
+/// address, from the `CA:` line Nix 2.34.6 wrote for that path.
+const OBJECT_CA: &str =
+    r#"{"hash":"sha256-ZC9jnmoT/hJWt2mz/0FE9wqQ0718VSOdPlkpQKJXNLg=","method":"nar"}"#;
+const STRING_CA: &str = "fixed:r:sha256:1f1layi40aar7sfj6mbwpp9r02pp8i0zzcv9nxb15zhkdag66bv4";
+
+#[test]
+fn string_and_object_forms_of_one_content_address_merge() {
+    let mut entries = observed_with_ca_json(OBJECT_CA);
+    entries.extend(observed_with_ca(STRING_CA));
+    let merged = plan(&[n(HELLO)], entries).expect("one address in two forms");
+    let from_string = plan(&[n(HELLO)], observed_with_ca(STRING_CA)).expect("string form");
+    assert_eq!(merged.descriptor_bytes(), from_string.descriptor_bytes());
+}
+
+#[test]
+fn string_and_object_forms_that_disagree_are_refused() {
+    let mut entries = observed_with_ca_json(OBJECT_CA);
+    entries.extend(observed_with_ca(CA));
     assert_eq!(
         problems(&[n(HELLO)], entries),
         [Problem::Conflict(n(LIBGCC))]
