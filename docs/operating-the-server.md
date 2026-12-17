@@ -111,11 +111,41 @@ Before readiness, the server emits `origin shield enabled` at INFO with the
 effective configuration. While serving, it emits `origin shield stats` at
 INFO on a 10-second interval that skips missed ticks. Both events are best
 effort because the log filter can suppress them and the lossy stderr sink can
-drop them from the JSON logs. Each `origin shield stats` event reports cumulative
-range requests, origin calls, hits, collapses, fills, verification results,
-evictions, budget bypasses and byte totals, alongside current occupancy and
-peak charges. An origin call is a shield counter that includes cancelled work.
-Storage HTTP attempts may differ because the S3 client has its own retry policy.
+drop them from the JSON logs.
+
+Each `origin shield stats` event carries the fields below. Counters are
+cumulative since startup and wrap at 2^64. Current values are sampled when the
+event is built, and peaks are the largest value since startup. The fields are
+read one at a time, so one event can mix values from slightly different
+moments.
+
+| field | kind | what it reports and when it moves |
+|---|---|---|
+| `requests` | counter | Range reads that reached the shield, counted when each read starts, including reads later cancelled |
+| `origin_reads` | counter | Range reads the shield sent to the origin, counted before the response arrives. Includes bypasses, ineligible ranges, verification retries, waiters that read the origin themselves, and cancelled reads |
+| `hits` | counter | Reads answered from retained frames. Moves only in `retain` mode |
+| `collapsed` | counter | Reads that waited on another read's fill and received its frame |
+| `fills` | counter | Shared fills started, once per fill across verification retries, including fills that are cancelled, fail, or end with a direct origin response |
+| `verified_fills` | counter | Fill responses that passed frame verification |
+| `rejected_fills` | counter | Exact-length fill responses that failed frame verification, once per attempt, including fills later cancelled |
+| `evictions` | counter | Retained frames removed to stay within `GRANARY_SHIELD_RETAIN_BYTES`, the 4,096-entry limit, or the ceiling |
+| `bypass_budget_full` | counter | `fill_reservation_denied` plus `decode_scratch_denied`, as a wrapping sum of the two values in the same event |
+| `fill_reservation_denied` | counter | Fills refused before reading the origin because the frame and its verification scratch could not fit under the ceiling, even after evicting unused retained frames. The request reads the origin directly. Counted even if that read is later cancelled |
+| `decode_scratch_denied` | counter | Admitted fills that received an exact-length response but could not reserve verification scratch under the ceiling. The initiating request gets the unverified origin bytes and waiting requests read the origin themselves. Counted once per fill |
+| `active_fills` | current | Fills in progress |
+| `active_waiters` | current | Requests waiting on those fills |
+| `resident_bytes` | current | Payload bytes of retained frames |
+| `resident_entries` | current | Retained frames |
+| `charged_bytes` | current | Bytes charged to the ceiling by fill reservations, verification scratch and shared frames. A shared frame stays charged after eviction until its last reader releases it |
+| `peak_charged_bytes` | peak | Largest simultaneous charge against the ceiling |
+| `copied_out_bytes` | counter | Bytes copied from shared frames into responses |
+| `delivery_cap_fallback_copies` | counter | Shared responses copied because pinning them would exceed the delivery pin cap. Zero while delivery pins are disabled |
+| `delivery_pinned_bytes` | current | Ceiling bytes held by live delivery pins, counted once per shared frame. Zero while delivery pins are disabled |
+| `peak_delivery_pinned_bytes` | peak | Largest simultaneous charge against the delivery pin cap. Zero while delivery pins are disabled |
+| `native_bytes` | counter | Bytes returned straight from origin responses: bypasses, ineligible ranges, rejected fills, and fills that did not share their frame |
+
+Origin reads count calls from the shield, not storage HTTP attempts, which may
+differ because the S3 client has its own retry policy.
 
 ## Request logging
 
