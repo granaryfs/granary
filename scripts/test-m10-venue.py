@@ -37,7 +37,8 @@ class VenueExecutionProbes(unittest.TestCase):
             self.executable(target / "granary-server", "echo 'startup failed: GRANARY_LISTEN:' >&2; exit 1")
         (self.venue / "scripts").mkdir()
 
-    def executable(self, path, script):
+    @staticmethod
+    def executable(path, script):
         path.write_text('#!/bin/sh\n: > "$0.executed"\n' + script + "\n")
         path.chmod(0o700)
 

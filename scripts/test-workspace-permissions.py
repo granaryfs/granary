@@ -17,18 +17,24 @@ SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 FORK_GUARD = runpy.run_path(str(SCRIPTS / "check-fork-guard.py"))
-GUARD_NAME = "check runner workspace permissions"
+GUARD_NAME = FORK_GUARD["WORKSPACE_GUARD_NAME"]
 FUSE_MOUNT_TABLE_SELF_TEST = "the mount-table helper proves its own controls on this runner"
 FUSE_WORKLOADS = (FUSE_MOUNT_TABLE_SELF_TEST,
                   "stand the stack up, mount, read the sentinel, and run the fuse suite as root",
                   "Pinned POSIX selection and unlink control")
+FUSE_TEARDOWN = FORK_GUARD["FUSE_TEARDOWN"]
 FUSE_TEARDOWN_CHECK = FORK_GUARD["FUSE_MOUNT_GATE"]
 FUSE_OWNERSHIP_CHECK = FORK_GUARD["FUSE_OWNERSHIP_GATE"]
 FUSE_SERVER_CHECK = FORK_GUARD["FUSE_SERVER_GATE"]
 FUSE_TEARDOWN_ACTIONS = (
+    'sudo systemctl stop "$unit-stderr.scope"',
     'sudo systemctl stop "$unit-suite.scope"',
-    'sudo systemctl stop "$unit-convergence.scope"',
+    'sudo systemctl stop "$unit-client.scope"',
     'sudo systemctl stop "$unit-daemon.scope"',
+    'sudo systemctl stop "$unit-bounded-healthy.scope"',
+    'sudo systemctl stop "$unit-bounded-stalled.scope"',
+    'sudo systemctl stop "$unit-bounded-graduated.scope"',
+    'sudo systemctl stop "$unit-convergence.scope"',
     'sudo systemctl stop "$unit-posix-baseline.scope" "$unit-posix-unlink-control.scope" 2>/dev/null',
     'sudo systemctl stop "$unit.service"',
     'sudo journalctl -u "$unit" --no-pager',
@@ -48,7 +54,7 @@ FUSE_UNIT_LOOKUP = '''units="$(systemctl list-units --all --plain --no-legend 'g
 FUSE_OWNER_LOOKUP = 'owned="$(sudo find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -print)"'
 FUSE_ACTION_PREFIX = "FUSE action: "
 FUSE_FINALIZERS = {
-    "teardown": {'set +e', *FUSE_TEARDOWN_ACTIONS},
+    FUSE_TEARDOWN: {'set +e', *FUSE_TEARDOWN_ACTIONS},
     FUSE_TEARDOWN_CHECK: {
         'set -euo pipefail',
         *FUSE_MOUNT_CHECKS.values(),
@@ -121,17 +127,24 @@ sudo() {
 
 
 class WorkspacePermissions(unittest.TestCase):
-    def ci_steps(self, text):
+    @staticmethod
+    def ci_steps(text):
+        """Each worker's steps, read and checked with the shared workflow reader."""
         lines = FORK_GUARD["uncommented"](text)
         jobs = FORK_GUARD["jobs"](lines, WORKFLOW.name)
         workers = runpy.run_path(str(SCRIPTS / "ci-changes.py"))["worker_ids"]()
+        found = []
         for job in (*workers, "ci-green"):
             if job != "candidate-identity":
-                parsed = FORK_GUARD["public_mapping"](jobs[job], 4)
+                parsed = FORK_GUARD["workflow_job"](jobs[job])
+                steps = FORK_GUARD["job_steps"](parsed, f"workspace test steps must be a list of mappings: {job}")
                 if job == "fuse":
-                    header = FORK_GUARD["public_mapping"](FORK_GUARD["workflow_preamble"](lines), 0)
-                    FORK_GUARD["check_fuse_finalizer_working_directory"](header, parsed)
-                yield job, parsed["steps"]
+                    FORK_GUARD["check_fuse_finalizer_working_directory"](lines, parsed, steps)
+                FORK_GUARD["check_job_failure_and_shell"](parsed)
+                found.append((job, steps))
+        # As in the fork guard, the FUSE checkout-root check comes first.
+        FORK_GUARD["check_workflow_shell"](FORK_GUARD["workflow_header"](lines))
+        return found
 
     def edit_named_step(self, text, job, name, edit):
         start, end = FORK_GUARD["job_span"](text, job)
@@ -144,9 +157,10 @@ class WorkspacePermissions(unittest.TestCase):
         return text[:start] + "".join(lines) + text[end:]
 
     def assert_step_omits_fields(self, step, fields, message):
-        self.assertTrue(fields.isdisjoint(key.casefold() for key in step), message)
+        self.assertTrue(fields.isdisjoint(step), message)
 
-    def run_workflow_step(self, step, *, cwd, env, setup=""):
+    @staticmethod
+    def run_workflow_step(step, *, cwd, env, setup=""):
         command = dedent(step["run"].removeprefix("|\n"))
         return subprocess.run(
             ["bash", "-e", "-c", setup + command], cwd=cwd,
@@ -188,13 +202,25 @@ class WorkspacePermissions(unittest.TestCase):
             workers = detector["worker_ids"](order)
             with patch.object(runpy, "run_path", return_value={"worker_ids": lambda: workers}):
                 for job in ("lint", "fuse"):
-                    for field in ("if: ${{ false }}", "If: false", "continue-on-error: true"):
+                    for field, error, diagnostic in (
+                            ("if: ${{ false }}", AssertionError, f"{job}: workspace guard must run and fail closed"),
+                            ("continue-on-error: true", AssertionError,
+                             f"{job}: workspace guard must run and fail closed"),
+                            ("If: false", ValueError, "step keys must be lowercase: If")):
                         with self.subTest(first_worker=workers[0], job=job, field=field):
                             modified = self.edit_named_step(workflow, job, GUARD_NAME,
                                                             lambda line: f"{line}        {field}\n")
-                            diagnostic = f"{job}: workspace guard must run and fail closed"
-                            with self.assertRaisesRegex(AssertionError, diagnostic):
+                            with self.assertRaisesRegex(error, diagnostic):
                                 self.assert_ci_guards_run_immediately_after_checkout(modified)
+
+    def test_ci_steps_refuse_malformed_step_lists(self):
+        workflow = WORKFLOW.read_text()
+        start, end = FORK_GUARD["job_span"](workflow, "fuse")
+        prefix, _, _ = workflow[start:end].partition("    steps:\n")
+        for steps in ("", "    steps: [noop]\n", "    steps: noop\n"):
+            with self.subTest(steps=steps), self.assertRaisesRegex(
+                    ValueError, "workspace test steps must be a list of mappings: fuse"):
+                self.ci_steps(workflow[:start] + prefix + steps + workflow[end:])
 
     def test_fuse_rejects_a_syntax_only_workspace_guard(self):
         modified = self.edit_named_step(WORKFLOW.read_text(), "fuse", GUARD_NAME,
@@ -205,7 +231,8 @@ class WorkspacePermissions(unittest.TestCase):
     def fuse_steps(self, text):
         return dict(self.ci_steps(text))["fuse"]
 
-    def fuse_actions(self, result):
+    @staticmethod
+    def fuse_actions(result):
         return [line.removeprefix(FUSE_ACTION_PREFIX) for line in result.stdout.splitlines()
                 if line.startswith(FUSE_ACTION_PREFIX)]
 
@@ -272,12 +299,12 @@ class WorkspacePermissions(unittest.TestCase):
             if name in FUSE_FAILURES:
                 self.assert_step_omits_fields(step, {"continue-on-error"}, f"FUSE finalizer must fail closed: {name}")
             lines = step.get("run", "").splitlines()
-            if name == "teardown":
+            if name == FUSE_TEARDOWN:
                 # Teardown attempts every action. The later checks enforce success.
                 lines = [line.partition(" || ")[0] for line in lines]
             missing = sorted(required_commands.difference(line.strip() for line in lines))
             self.assertEqual(missing, [], f"FUSE finalizer is missing commands: {name}")
-            if name == "teardown":
+            if name == FUSE_TEARDOWN:
                 self.assert_fuse_teardown_actions(step)
             else:
                 self.assert_fuse_finalizer_statuses(step)
@@ -297,25 +324,33 @@ class WorkspacePermissions(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, f"FUSE finalizer is missing commands: {name}"):
                     self.assert_fuse_teardown_requires_a_trusted_workspace(modified)
 
-    def assert_fuse_rejects_run_edit(self, name, original, replacement, diagnostic):
+    def edit_finalizer_run(self, name, original, replacement):
+        """Replace one command in a FUSE finalizer's run body.
+
+        Returns the job's steps with the edited finalizer, and that finalizer.
+        """
         steps = self.fuse_steps(WORKFLOW.read_text())
-        step, = [item for item in steps if item.get("name") == name]
-        body = step["run"]
+        index, = [index for index, item in enumerate(steps) if item.get("name") == name]
+        body = steps[index]["run"]
         self.assertEqual(body.count(original), 1, name)
-        step["run"] = body.replace(original, replacement)
+        steps[index] = dict(steps[index], run=body.replace(original, replacement))
+        return steps, steps[index]
+
+    def assert_fuse_rejects_run_edit(self, name, original, replacement, diagnostic):
+        steps, _ = self.edit_finalizer_run(name, original, replacement)
         with self.assertRaisesRegex(AssertionError, diagnostic):
             self.assert_fuse_teardown_requires_a_trusted_workspace(steps)
 
     def test_fuse_rejects_skipped_teardown(self):
         command = '          unit="gran-ci-$GRAN_CI_ID"'
         self.assert_fuse_rejects_run_edit(
-            "teardown", command, "          exit 0\n" + command, "FUSE teardown actions",
+            FUSE_TEARDOWN, command, "          exit 0\n" + command, "FUSE teardown actions",
         )
 
     def test_fuse_rejects_teardown_that_exits_after_a_failed_action(self):
         command = f"          {FUSE_TEARDOWN_ACTIONS[0]} || "
         self.assert_fuse_rejects_run_edit(
-            "teardown", command + "true", command + "exit 0", "FUSE teardown actions",
+            FUSE_TEARDOWN, command + "true", command + "exit 0", "FUSE teardown actions",
         )
 
     def test_fuse_rejects_exit_before_ownership_repair(self):
@@ -335,16 +370,12 @@ class WorkspacePermissions(unittest.TestCase):
                 )
 
     def test_fuse_lookup_failures_are_fatal_without_errexit(self):
-        steps = self.fuse_steps(WORKFLOW.read_text())
         for name, lookup, failure in (
                 (FUSE_TEARDOWN_CHECK, FUSE_UNIT_LOOKUP, "systemctl"),
                 (FUSE_OWNERSHIP_CHECK, FUSE_OWNER_LOOKUP, "find")):
             with self.subTest(lookup=failure):
-                step, = [item for item in steps if item.get("name") == name]
                 command = f"          {lookup}"
-                body = step["run"]
-                self.assertEqual(body.count(command), 1, name)
-                modified = dict(step, run=body.replace(command, "          set +e\n" + command))
+                _, modified = self.edit_finalizer_run(name, command, "          set +e\n" + command)
                 result = self.run_fuse_finalizer(modified, failure)
                 self.assertEqual(result.returncode, 47, f"{name}: {result.stdout}{result.stderr}")
 
@@ -402,17 +433,34 @@ class WorkspacePermissions(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, message):
                             self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(modified))
 
-    def test_fuse_rejects_syntax_only_finalizers(self):
+    def assert_finalizer_field_refused(self, finalizers, field, value, diagnostic):
+        """Insert the field in each finalizer under its canonical and capitalized keys.
+
+        The canonical key fails the finalizer check with the diagnostic. The
+        workflow reader refuses the capitalized key before that check runs.
+        """
         workflow = WORKFLOW.read_text()
-        for name in FUSE_FINALIZERS:
-            for field in ("shell", "Shell"):
-                with self.subTest(step=name, field=field):
+        capitalized = field.capitalize()
+        for name in finalizers:
+            for key, error, message in ((field, AssertionError, diagnostic),
+                                        (capitalized, ValueError, f"step keys must be lowercase: {capitalized}")):
+                with self.subTest(step=name, field=key):
                     modified = self.edit_named_step(workflow, "fuse", name,
-                                                    lambda line: f"{line}        {field}: bash -n {{0}}\n")
-                    with self.assertRaisesRegex(AssertionError, "FUSE finalizer must use the default shell"):
+                                                    lambda line: f"{line}        {key}: {value}\n")
+                    with self.assertRaisesRegex(error, message):
                         self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(modified))
 
+    def test_fuse_rejects_syntax_only_finalizers(self):
+        self.assert_finalizer_field_refused(FUSE_FINALIZERS, "shell", "bash -n {0}",
+                                            "FUSE finalizer must use the default shell")
+
     def assert_fuse_workflow_checks(self, variants):
+        """Run each variant through every gate that reads the FUSE job.
+
+        A variant's diagnostic is None for acceptance, one pattern for every
+        gate, or a pattern for each gate; a gate left out of that mapping is
+        not run for the variant.
+        """
         process = runpy.run_path(str(SCRIPTS / "check-server-processes.py"))
         freshness = runpy.run_path(str(SCRIPTS / "check-ci-freshness.py"))
         workers = freshness["_declared_workers"](freshness["DETECTOR"])
@@ -426,64 +474,94 @@ class WorkspacePermissions(unittest.TestCase):
                         ("process", lambda: process["workflow_wiring"](modified, public=True)),
                         ("freshness", lambda: freshness["inventory"](fixture, workers, public=True)),
                         ("fork", lambda: FORK_GUARD["check_workflow"](WORKFLOW.name, modified, public=True))):
+                    expected = diagnostic.get(gate, False) if isinstance(diagnostic, dict) else diagnostic
+                    if expected is False:
+                        continue
                     with self.subTest(variant=label, gate=gate):
-                        if diagnostic is None:
+                        if expected is None:
                             check()
                         else:
-                            with self.assertRaisesRegex(ValueError, diagnostic):
+                            with self.assertRaisesRegex(ValueError, expected):
                                 check()
 
     def test_fuse_rejects_posix_workload_inside_finalizer_sequence(self):
         workflow = WORKFLOW.read_text()
         posix = "      - name: Additional POSIX workload\n        run: bash scripts/ci-posix.sh\n"
         variants = []
-        for name in ("teardown", FUSE_TEARDOWN_CHECK, FUSE_OWNERSHIP_CHECK, FUSE_SERVER_CHECK):
+        for name in FORK_GUARD["FUSE_FINALIZERS"]:
             modified = self.edit_named_step(workflow, "fuse", name, lambda line: posix + line)
-            diagnostic = None if name == "teardown" else "FUSE finalizers must follow all workloads in order"
+            diagnostic = None if name == FUSE_TEARDOWN else "FUSE finalizers must follow all workloads in order"
             variants.append((name, modified, diagnostic))
         self.assert_fuse_workflow_checks(variants)
 
     def test_fuse_rejects_finalizer_working_directory_overrides(self):
         workflow = WORKFLOW.read_text()
-        overrides = {
-            "workflow defaults": workflow.replace(
-                "\njobs:\n", "\nDefaults:\n  run:\n    working-directory: .github\njobs:\n", 1,
-            ),
-            "job defaults": workflow.replace(
-                "\n  fuse:\n", "\n  fuse:\n    Defaults:\n      run:\n        working-directory: .github\n", 1,
-            ),
-        }
-        for name in ("teardown", FUSE_TEARDOWN_CHECK, FUSE_SERVER_CHECK):
-            for field in ("working-directory", "Working-Directory"):
-                overrides[f"{name} {field}"] = self.edit_named_step(
-                    workflow, "fuse", name, lambda line: f"{line}        {field}: .github\n",
-                )
         diagnostic = "FUSE finalizers must run from the checkout root"
-        for label, modified in overrides.items():
+        variants = []
+        for defaults_key, run_key, field, expected in (
+                ("defaults", "run", "working-directory", diagnostic),
+                ("Defaults", "run", "working-directory", "workflow keys must be lowercase: Defaults"),
+                ("defaults", "Run", "working-directory", "workflow defaults keys must be lowercase: Run"),
+                ("defaults", "run", "Working-Directory",
+                 "workflow run defaults keys must be lowercase: Working-Directory")):
+            defaults = f"{defaults_key}:\n  {run_key}:\n    {field}: .github\n"
+            variants.append((f"workflow {defaults_key} {run_key} {field}",
+                             workflow.replace("\njobs:\n", "\n" + defaults + "jobs:\n", 1), expected))
+            # Workflow-level keys after the jobs block are still workflow keys.
+            # The freshness inventory refuses them too: a lowercase `run:` line
+            # reads as one more job, and any other key as a top-level key.
+            variants.append((f"workflow {defaults_key} {run_key} {field} after jobs", workflow + defaults,
+                             {"workspace": expected, "process": expected, "fork": expected,
+                              "freshness": "worker inventory differs from ci.yml"
+                                           "|ci.yml must not declare top-level keys after jobs"}))
+        for defaults_key, expected in (("defaults", diagnostic),
+                                       ("Defaults", "job keys must be lowercase: Defaults")):
+            variants.append((f"job {defaults_key}", workflow.replace(
+                "\n  fuse:\n", f"\n  fuse:\n    {defaults_key}:\n      run:\n        working-directory: .github\n", 1,
+            ), expected))
+        for name in (FUSE_TEARDOWN, FUSE_TEARDOWN_CHECK, FUSE_SERVER_CHECK):
+            for field, expected in (("working-directory", diagnostic),
+                                    ("Working-Directory", "step keys must be lowercase: Working-Directory")):
+                variants.append((f"{name} {field}", self.edit_named_step(
+                    workflow, "fuse", name, lambda line: f"{line}        {field}: .github\n",
+                ), expected))
+        for label, modified, _ in variants:
             self.assertNotEqual(modified, workflow, label)
-        self.assert_fuse_workflow_checks((label, modified, diagnostic) for label, modified in overrides.items())
+        self.assert_fuse_workflow_checks(variants)
+
+    def test_fuse_rejects_inherited_shell_and_job_level_softening(self):
+        workflow = WORKFLOW.read_text()
+        job = "public jobs cannot soften failures or override the shell"
+        variants = []
+        for defaults_key, run_key, field, expected in (
+                ("defaults", "run", "shell", "public workflows cannot override the shell"),
+                ("Defaults", "run", "shell", "workflow keys must be lowercase: Defaults"),
+                ("defaults", "run", "Shell", "workflow run defaults keys must be lowercase: Shell")):
+            defaults = f"{defaults_key}:\n  {run_key}:\n    {field}: bash -n {{0}}\n"
+            for place, modified in (("before jobs", workflow.replace("\njobs:\n", "\n" + defaults + "jobs:\n", 1)),
+                                    ("after jobs", workflow + defaults)):
+                variants.append((f"workflow {defaults_key} {field} {place}", modified,
+                                 {"workspace": expected, "fork": expected}))
+        for setting, expected in (
+                ("defaults:\n      run:\n        shell: bash -n {0}", job),
+                ("Defaults:\n      run:\n        shell: bash -n {0}", "job keys must be lowercase: Defaults"),
+                ("defaults:\n      run:\n        Shell: bash -n {0}", "job run defaults keys must be lowercase: Shell"),
+                ("continue-on-error: true", job),
+                ("Continue-on-error: true", "job keys must be lowercase: Continue-on-error")):
+            modified = workflow.replace("\n  fuse:\n", f"\n  fuse:\n    {setting}\n", 1)
+            variants.append((f"job {setting.splitlines()[-1].strip()}", modified,
+                             {"workspace": expected, "fork": expected}))
+        for label, modified, _ in variants:
+            self.assertNotEqual(modified, workflow, label)
+        self.assert_fuse_workflow_checks(variants)
 
     def test_fuse_rejects_finalizer_environment_overrides(self):
-        workflow = WORKFLOW.read_text()
-        for name in FUSE_FINALIZERS:
-            for field in ("env", "Env"):
-                with self.subTest(step=name, field=field):
-                    modified = self.edit_named_step(
-                        workflow, "fuse", name,
-                        lambda line: f"{line}        {field}: {{ GRAN_CI_POSIX: /var/tmp/other }}\n",
-                    )
-                    with self.assertRaisesRegex(AssertionError, "FUSE finalizer must inherit the job environment"):
-                        self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(modified))
+        self.assert_finalizer_field_refused(FUSE_FINALIZERS, "env", "{ GRAN_CI_POSIX: /var/tmp/other }",
+                                            "FUSE finalizer must inherit the job environment")
 
     def test_fuse_rejects_softened_hard_finalizers(self):
-        workflow = WORKFLOW.read_text()
-        for name in (FUSE_TEARDOWN_CHECK, FUSE_OWNERSHIP_CHECK):
-            for field in ("continue-on-error", "Continue-on-error"):
-                with self.subTest(step=name, field=field):
-                    modified = self.edit_named_step(workflow, "fuse", name,
-                                                    lambda line: f"{line}        {field}: true\n")
-                    with self.assertRaisesRegex(AssertionError, "FUSE finalizer must fail closed"):
-                        self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(modified))
+        self.assert_finalizer_field_refused(FUSE_FAILURES, "continue-on-error", "true",
+                                            "FUSE finalizer must fail closed")
 
     def test_ci_guards_refuse_malformed_permission_readings(self):
         setup = """\

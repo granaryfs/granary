@@ -89,7 +89,7 @@ exec sleep 60
 
 
 class DemoShutdown(unittest.TestCase):
-    def run_demo(self, exit_after, server_script="ready\n", *, readback_status=0):
+    def run_demo(self, exit_after, server_script="ready\n", *, readback_status=0, removal_status=0):
         with TemporaryDirectory() as directory:
             commands = {
                 "openssl": ":\n",
@@ -109,13 +109,23 @@ esac
     echo '"addr":"127.0.0.1:8443"'
 }
 """ + server_script,
+                # Record the directory the demo removes, then remove it or fail.
+                "rm": r"""for work; do :; done
+printf '%s\n' "$work" > "$TMPDIR/demo-removed"
+if [ "$GRANARY_SELFTEST_DEMO_REMOVAL_STATUS" -ne 0 ]; then
+    echo 'fixture removal failed' >&2
+    exit "$GRANARY_SELFTEST_DEMO_REMOVAL_STATUS"
+fi
+exec /bin/rm "$@"
+""",
             }
             for name, body in commands.items():
                 command = Path(directory) / name
                 command.write_text("#!/bin/sh\n" + body)
                 command.chmod(0o700)
             fixture_env = {"PATH": f"{directory}:/usr/bin:/bin", "TMPDIR": directory,
-                           "GRANARY_SELFTEST_DEMO_READBACK_STATUS": str(readback_status)}
+                           "GRANARY_SELFTEST_DEMO_READBACK_STATUS": str(readback_status),
+                           "GRANARY_SELFTEST_DEMO_REMOVAL_STATUS": str(removal_status)}
             if exit_after not in ("real", "real-resistant"):
                 # Inject simulated signals and sleeps at Bash startup.
                 fixture = Path(directory) / "shutdown-fixture"
@@ -137,10 +147,15 @@ esac
                         child = int((Path(directory) / "server-pid").read_text())
                         with self.assertRaises(ProcessLookupError, msg="TERM-resistant child survived demo exit"):
                             os.kill(child, 0)
+                    work = Path((Path(directory) / "demo-removed").read_text().strip())
+                    if removal_status:
+                        self.assertIn("fixture removal failed", stderr)
+                        self.assertIn(f"Could not remove the demo work directory: {work}", stderr)
+                    else:
+                        self.assertFalse(work.exists(), f"demo work directory survived exit: {work}")
                     if readback_status:
                         self.assertEqual(demo.returncode, readback_status, stderr)
-                        work = Path((Path(directory) / "demo-work").read_text().strip())
-                        self.assertFalse(work.exists(), f"demo work directory survived exit: {work}")
+                        self.assertEqual(Path((Path(directory) / "demo-work").read_text().strip()), work)
                 except subprocess.TimeoutExpired:
                     self.fail("demo did not exit within 25 seconds")
                 finally:
@@ -173,20 +188,18 @@ esac
                 self.assertNotIn("Published a signed sample.", result.stdout)
 
     def assert_reaps_after_sigkill(self, exit_after):
-        result, waits, _ = self.run_demo(exit_after)
+        result, waits, sleeps = self.run_demo(exit_after)
         self.assertEqual(waits, ["reaped after kill"])
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertNotIn("Published a signed sample.", result.stdout)
+        return result, sleeps
 
     def test_reaps_child_that_exits_before_sigkill_delivery(self):
-        result, waits, sleeps = self.run_demo("exit-during-kill")
-        self.assertEqual(waits, ["reaped after kill"])
-        self.assertEqual(result.returncode, 1, result.stderr)
+        result, sleeps = self.assert_reaps_after_sigkill("exit-during-kill")
         self.assertTrue(sleeps)
         self.assertTrue(all(call.startswith("term ") for call in sleeps), sleeps)
         self.assertIn("did not shut down cleanly", result.stderr)
         self.assertNotIn("Could not send SIGKILL", result.stderr)
-        self.assertNotIn("Published a signed sample.", result.stdout)
 
     def test_shutdown_confirms_exit_even_if_a_signal_probe_would_fail(self):
         for exit_after in ("term-probe-refused", "kill-probe-refused"):
@@ -226,10 +239,20 @@ sleep 5
         self.assertNotIn("Published a signed sample.", result.stdout)
 
     def test_failed_readback_preserves_status_and_stops_live_server(self):
-        result, _, _ = self.run_demo("real-resistant", TERM_RESISTANT_SERVER, readback_status=47)
-        self.assertIn("fixture readback failed", result.stderr)
-        self.assertIn("did not shut down cleanly", result.stderr)
-        self.assertNotIn("Published a signed sample.", result.stdout)
+        # run_demo checks the readback status, the stopped server and the removal.
+        for removal_status in (0, 53):
+            with self.subTest(removal_status=removal_status):
+                result, _, _ = self.run_demo("real-resistant", TERM_RESISTANT_SERVER,
+                                             readback_status=47, removal_status=removal_status)
+                self.assertIn("fixture readback failed", result.stderr)
+                self.assertIn("did not shut down cleanly", result.stderr)
+                self.assertNotIn("Published a signed sample.", result.stdout)
+
+    def test_removal_failure_alone_fails_the_demo(self):
+        result, waits, _ = self.run_demo("term", removal_status=53)
+        self.assertEqual(result.returncode, 53, result.stderr)
+        self.assertEqual(waits, ["reaped after term"])
+        self.assertIn("Published a signed sample.", result.stdout)
 
 
 if __name__ == "__main__":

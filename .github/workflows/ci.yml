@@ -1796,7 +1796,9 @@ jobs:
           name: fuse-convergence-suite-log
           path: ${{ runner.temp }}/fuse-convergence-suite.log
           if-no-files-found: warn
-      # Teardown, in the order that works: the suite scope (test daemons),
+      # Teardown, in the order that works: every workload scope started for
+      # this run, in start order (the blocked-stderr probe, the suites, the
+      # bounded-unmount runs, the convergence suite and the POSIX passes),
       # the daemon, its journal for the record, the stack (its own verified
       # stop, then the scope that held it), every mount under this run's
       # directory and any mount elsewhere with source `gran` and filesystem
@@ -1812,9 +1814,14 @@ jobs:
           set +e
           set -uo pipefail
           unit="gran-ci-$GRAN_CI_ID"
+          sudo systemctl stop "$unit-stderr.scope" || true
           sudo systemctl stop "$unit-suite.scope" || true
-          sudo systemctl stop "$unit-convergence.scope" || true
+          sudo systemctl stop "$unit-client.scope" || true
           sudo systemctl stop "$unit-daemon.scope" || true
+          sudo systemctl stop "$unit-bounded-healthy.scope" || true
+          sudo systemctl stop "$unit-bounded-stalled.scope" || true
+          sudo systemctl stop "$unit-bounded-graduated.scope" || true
+          sudo systemctl stop "$unit-convergence.scope" || true
           sudo systemctl stop "$unit-posix-baseline.scope" "$unit-posix-unlink-control.scope" 2>/dev/null || true
           sudo systemctl stop "$unit.service" || true
           echo "== daemon journal"
