@@ -56,19 +56,30 @@ What the rows show:
   folder is split into leaves of at most 256 entries, as even as
   possible, under interior nodes of at most 256 children, so a folder of
   n entries is ceil(n / 256) leaves plus one interior node up to 65,536
-  entries. The publisher picks the fewest shards, a power of two, that
-  keep each shard at or under 1 MiB at 49 bytes per binmap entry, and the
-  binmap has one entry per distinct file content plus one per structure
-  node; that is one shard per about 21,400 entries, rounded up. The
-  4-shard and 64-shard rows asked the publisher for that many.
+  entries. A fresh binmap has one entry per distinct ID in the union of
+  file data grains and manifest structure nodes. Each sweep file fits in
+  one grain; the probe's 8 MiB blob spans multiple grains. On a full
+  build with E total entries, the publisher chooses the smallest
+  permitted prefix width b for which integer division of 49 × E by 2^b
+  gives at most 1 MiB. It respects the existing and configured minimum
+  widths and uses at most 12 bits even if the target is unmet. Partial
+  builds retain the existing width. Entries are routed to the 2^b shards
+  by digest prefix, so individual shards can exceed the 1 MiB target;
+  the encoded shard cap is 8 MiB. The 4- and 64-shard rows set minimum
+  widths of 2 and 6 bits. Sweep totals reconcile as 4 + shards +
+  structure nodes, and the mount rows below as 3 + shards for metadata
+  objects and shards.
 - So the file count changes the calls through folders, through folders
   of more than 256 entries, and through shards: 10,000 files cost 51
   calls in four folders of 2,500 and 11,116 calls in a deep tree of
   one-file folders, and the 800,000-file tree needs 64 shards.
 - At most 9 or 10 calls were in flight at once in every delayed row, so
   with a per-call delay the open time grows with the calls. At 20 ms per
-  call the 100,000-file tree took 43 seconds: the sweep counted about
-  2,145 rounds of waiting one after another, about 5 calls per round.
+  call, the 100,000-file tree took 43 seconds. Subtracting the undelayed
+  wall time and dividing by 20 ms gives about 2,145 delay equivalents, or
+  about 5 calls per equivalent. This is a wall-time estimate, which
+  includes any extra timer and execution overhead, not a count of
+  scheduling rounds.
 - Splitting the binmap into 4 or 64 shards (10,000 files) added 3 or 63
   calls and raised the open at 20 ms per call from 4.4 s to 4.5 s and
   5.7 s.
@@ -79,8 +90,8 @@ What the rows show:
   64 shards, 33 nodes for the top folder of 8,000 entries (32 leaves and
   one interior node), 8,000 top-level folders and 80,000 folders below
   them. It opened in 9.0 s with no delay. At 20 ms per call it took
-  352 s, of which about 342 s was about 17,100 rounds of waiting one
-  after another, again about 5 calls per round.
+  352 s; the same calculation gives about 17,100 delay equivalents,
+  again about 5 calls per equivalent.
 - The 800,000-file tree opened under the 256 MiB metadata budget that
   `gran mount`, `gran cat` and Explore share. A larger tree of the same
   shape can be refused by that budget before it opens.

@@ -9,6 +9,7 @@
 # GRANARY_PROBE_FILES=N (default 0) adds N 64-byte files, 100 per directory,
 # to measure mount startup and peak RSS on a larger tree.
 # Requires bash: shutdown reads its job table, as scripts/granary-demo.sh does.
+# scripts/test-mount-capability-probe.py tests its shutdown, bounds and log reading.
 set -eu
 unset JAVA_TOOL_OPTIONS
 umask 077
@@ -17,6 +18,10 @@ bin=$(cd "$1" && pwd)
 gran=$bin/gran server=$bin/granary-server
 for b in "$gran" "$server"; do [ -f "$b" ] && [ -x "$b" ] || { echo "not an executable file: $b" >&2; exit 2; }; done
 work=$(mktemp -d)
+# Kernel mount paths are physical, so compare and detach through the
+# physical path of the work directory.
+physical=$(CDPATH='' cd -P -- "$work" && pwd -P) || { rmdir -- "$work"; exit 1; }
+work=$physical
 view=$work/view
 server_pid='' mount_pid='' holder_pid='' failures=0
 
@@ -37,13 +42,35 @@ wait_gone() {
         n=$((n + 1)); sleep 0.1
     done
 }
-# SIGTERM, then SIGKILL after $2 tenths of a second; returns the exit status.
+# SIGKILL, then wait up to 5 s for job $1 to leave the job table, as
+# stop_server in scripts/granary-demo.sh does. The job is reaped only once it
+# has gone, so a job that survives never blocks this script. Fails if it is
+# still listed.
+kill_job() {
+    local budget=50
+    # A job can exit between the last poll and this attempt.
+    kill -KILL "$1" 2>/dev/null || budget=0
+    if wait_gone "$1" "$budget"; then
+        wait "$1" || :
+        return 0
+    fi
+    if [ "$budget" -eq 0 ]; then
+        echo "could not send SIGKILL to pid $1" >&2
+    else
+        echo "could not verify that pid $1 exited after SIGKILL" >&2
+    fi
+    return 1
+}
+# SIGTERM, then SIGKILL after $2 tenths of a second. Returns the exit status
+# of a job that exited by the deadline, and 1 otherwise, also when SIGKILL
+# ended it. Callers clear a pid only once job_gone reports it.
 stop_job() {
     local status=0
     kill -TERM "$1" 2>/dev/null || :
     if ! wait_gone "$1" "$2"; then
         echo "pid $1 did not exit after SIGTERM; sending SIGKILL" >&2
-        kill -KILL "$1" 2>/dev/null || :
+        kill_job "$1" || :
+        return 1
     fi
     wait "$1" || status=$?
     return "$status"
@@ -70,27 +97,68 @@ with open("/proc/self/mountinfo", "rb") as f:
 sys.exit(1)
 PY
 }
+# Every step runs even if an earlier one fails; a failed step makes the exit
+# status nonzero. The work directory is removed only once nothing is
+# mounted on the view.
 cleanup() {
-    if [ -n "$holder_pid" ]; then stop_job "$holder_pid" 20 || :; fi
+    local status=$? kept=''
+    if [ -n "$holder_pid" ]; then stop_job "$holder_pid" 20 || status=1; fi
     # --shutdown-bound defaults to 30 s.
-    if [ -n "$mount_pid" ]; then stop_job "$mount_pid" 350 || :; fi
-    if mount_options "$view" >/dev/null 2>&1; then umount -l -- "$view" || :; fi
-    if [ -n "$server_pid" ]; then stop_job "$server_pid" 100 || :; fi
-    rm -rf -- "$work"
+    if [ -n "$mount_pid" ]; then stop_job "$mount_pid" 350 || status=1; fi
+    if mount_options "$view" >/dev/null 2>&1; then
+        # As scripts/blocked-stderr.sh does, bound the lazy detach.
+        timeout -s KILL 5 umount -l -- "$view" || echo "cleanup could not detach $view" >&2
+        if mount_options "$view" >/dev/null 2>&1; then
+            echo "cleanup left a mount on $view; keeping $work" >&2
+            kept=1 status=1
+        fi
+    fi
+    if [ -n "$server_pid" ]; then stop_job "$server_pid" 100 || status=1; fi
+    if [ -z "$kept" ]; then rm -rf -- "$work"; fi
+    exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 result() { printf '%-34s %s\n' "$1" "$2"; }
 fail() { result "$1" "FAILED: $2"; failures=$((failures + 1)); }
-check() { local name=$1 out; shift; if out=$("$@" 2>&1); then result "$name" "ok: $out"; else fail "$name" "$out"; fi; }
+# Runs check $1 as the command after it, bounded as run_bounded in
+# scripts/unit-check.sh bounds its checks; the output goes to
+# $work/check.out. A stall ends the probe, since the mount no longer answers.
+bounded() {
+    local name=$1 status=0
+    shift
+    timeout -k 5 30 "$@" >"$work/check.out" 2>&1 || status=$?
+    case $status in
+        124 | 137)
+            fail "$name" "no answer within 30 s (timeout status $status)"
+            echo "$name stalled; stopping the probe" >&2
+            exit 1
+            ;;
+    esac
+    return "$status"
+}
+check() {
+    local name=$1
+    shift
+    if bounded "$name" "$@"; then result "$name" "ok: $(cat "$work/check.out")"; else fail "$name" "$(cat "$work/check.out")"; fi
+}
 expect() { if [ "$2" = "$3" ]; then result "$1" "$2"; else fail "$1" "${2:-nothing} (expected $3)"; fi; }
-generation() { case $(sha256sum < "$1" | cut -d' ' -f1) in "$gen1") echo gen1 ;; "${gen2:-}") echo gen2 ;; *) echo neither ;; esac; }
-# Prints the errno of creating ($1 = create) or of stat on ($1 = stat) the
-# path $2, or 0 on success. The create is the probe scripts/unit-check.sh
-# runs against its read-only mount.
+# Sets gen to the generation of the file at $2, read as check $1.
+generation() {
+    # The child shell expands its own $1: the file is its standard input.
+    local hash_stdin="exec sha256sum < \"\$1\""
+    if bounded "$1" bash -c "$hash_stdin" _ "$2"; then
+        case $(cut -d' ' -f1 "$work/check.out") in "$gen1") gen=gen1 ;; "${gen2:-}") gen=gen2 ;; *) gen=neither ;; esac
+    else
+        gen="read failed: $(cat "$work/check.out")"
+    fi
+}
+# Sets errno to the errno of creating ($2 = create) or of stat on ($2 =
+# stat) the path $3, or 0 on success, run as check $1. The create is the
+# probe scripts/unit-check.sh runs against its read-only mount.
 errno_of() {
-    python3 -I - "$1" "$2" <<'PY'
+    bounded "$1" python3 -I - "$2" "$3" <<'PY' || :
 import os, sys
 op, path = sys.argv[1:]
 try:
@@ -102,6 +170,7 @@ try:
 except OSError as e:
     print(e.errno)
 PY
+    errno=$(cat "$work/check.out")
 }
 now_ms() { date +%s%3N; }
 
@@ -143,6 +212,8 @@ gen1=$(sha256sum < "$src/data/blob" | cut -d' ' -f1)
 python3 - "$src/tree" "${GRANARY_PROBE_FILES:-0}" <<'PY'
 import os, sys
 root, count = sys.argv[1], int(sys.argv[2])
+if count < 0:
+    raise SystemExit("GRANARY_PROBE_FILES must be a nonnegative integer")
 for i in range(count):
     d = os.path.join(root, f"d{i // 100:05}")
     os.makedirs(d, exist_ok=True)
@@ -162,7 +233,10 @@ key=$(sed -n 's/^generated publishing key: \([0-9a-f]\{64\}\)$/\1/p' "$work/publ
 mkdir "$view" "$work/cache"
 start_mount() {
     local t0 n; t0=$(now_ms)
-    "$gran" --log-filter warn,granary_client::event=info mount example "$view" --endpoint "$endpoint" --pin "$pin" \
+    # Text logs on stdout whatever the environment asks, so the startup
+    # counters are in mount.log in the form stop_mount reads.
+    env -u GRANARY_LOG_FILE -u GRANARY_LOG_CONFIG "$gran" --log-format text \
+        --log-filter warn,granary_client::event=info mount example "$view" --endpoint "$endpoint" --pin "$pin" \
         --root-key "ed25519:$key" --cache-dir "$work/cache" --foreground > "$work/mount.log" 2>&1 &
     mount_pid=$!
     for _ in $(seq 300); do
@@ -174,18 +248,44 @@ start_mount() {
     result "mount ready" "$(( $(now_ms) - t0 )) ms from launch"
     result "mount options" "$(cat "$work/options")"
     rm -f -- "$work/options"
-    # Store requests during open, from the mount's own startup counters.
-    result "mount startup requests" "$(awk '/preamble counters before the read phase/ {
-        for (i = 1; i <= NF; i++) if ($i ~ /^(head_root_requests|head_max_seq_requests|wants_meta|wants_bin|cache_hits|origin_requests)=/) printf "%s ", $i
-    }' "$work/mount.log")"
+}
+# The six store-request counters from the mount's startup event, all on one
+# record; the last complete record wins. Fails if there is none.
+startup_counters() {
+    awk '
+        index($0, "event=\"client.mount.startup.preamble.counters.before.the.read.phase\"") {
+            split("", seen); out = ""; n = 0
+            for (i = 1; i <= NF; i++)
+                if ($i ~ /^(head_root_requests|head_max_seq_requests|origin_requests|wants_bin|wants_meta|cache_hits)=[0-9]+$/) {
+                    split($i, kv, "=")
+                    if (!(kv[1] in seen)) { seen[kv[1]] = 1; out = out (n ? " " : "") $i; n++ }
+                }
+            if (n == 6) line = out
+        }
+        END { if (line == "") exit 1; print line }' "$work/mount.log"
 }
 stop_mount() {
-    local status=0
-    result "gran mount peak RSS" "$(awk '/^VmHWM/ {print $2, $3}' "/proc/$mount_pid/status")"
+    local status=0 rss counters
+    if rss=$(awk '$1 == "VmHWM:" && $2 ~ /^[0-9]+$/ && $3 == "kB" {print $2, $3}' "/proc/$mount_pid/status") && [ -n "$rss" ]; then
+        result "gran mount peak RSS" "$rss"
+    else
+        fail "gran mount peak RSS" "VmHWM missing or unreadable"
+    fi
     stop_job "$mount_pid" 350 || status=$?
-    mount_pid=
+    if job_gone "$mount_pid"; then mount_pid=; fi
     # 0 is a clean shutdown; see mount_exit_code in crates/granary-cli/src/attach.rs.
     expect "gran mount exit status" "$status" 0
+    if [ "$status" -ne 0 ]; then
+        echo "gran mount did not shut down cleanly; stopping the probe" >&2
+        exit 1
+    fi
+    # Store requests during open, read once the mount has exited, so its log
+    # is complete.
+    if counters=$(startup_counters) && [ -n "$counters" ]; then
+        result "mount startup requests" "$counters"
+    else
+        fail "mount startup requests" "startup counters missing or incomplete in the mount log"
+    fi
 }
 
 start_mount
@@ -197,7 +297,8 @@ check "JVM class path" java -cp "$view/java" Hello
 check "JVM jar" java -jar "$view/java/hello.jar"
 check "mmap read (8 MiB)" python3 -I -c 'import hashlib, mmap, sys; f = open(sys.argv[1], "rb"); m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ); sys.exit("MISMATCH") if hashlib.sha256(m).hexdigest() != sys.argv[2] else print("sha256 matches")' "$view/data/blob" "$gen1"
 # 30 is EROFS, the errno scripts/unit-check.sh expects.
-expect "create refused with EROFS" "$(errno_of create "$view/written")" 30
+errno_of "create refused with EROFS" create "$view/written"
+expect "create refused with EROFS" "$errno" 30
 
 # Hold a descriptor and a mapping across a second publication. Both sides
 # wait with a deadline, and this script stops waiting if the holder exits.
@@ -223,20 +324,28 @@ gen2=$(sha256sum < "$src/data/blob" | cut -d' ' -f1)
 publish
 : > "$work/go"
 holder_status=0
-if ! wait_gone "$holder_pid" 600; then kill -KILL "$holder_pid" 2>/dev/null || :; fi
+if ! wait_gone "$holder_pid" 600; then
+    echo "the holder did not exit within 60 s of the go signal" >&2
+    if kill_job "$holder_pid"; then holder_pid=; fi
+    exit 1
+fi
 wait "$holder_pid" || holder_status=$?
 holder_pid=
 expect "holder exit status" "$holder_status" 0
 expect "held descriptor after publish" "$(sed -n 's/^held fd //p' "$work/holder.out")" gen1
 expect "held mapping after publish" "$(sed -n 's/^held mapping //p' "$work/holder.out")" gen1
 # A read-only mount serves the revision it resolved at startup.
-expect "new open after publish" "$(generation "$view/data/blob")" gen1
+generation "new open after publish" "$view/data/blob"
+expect "new open after publish" "$gen" gen1
 # 2 is ENOENT; any other errno is a failure, not "not visible".
-expect "new name after publish (errno)" "$(errno_of stat "$view/data/new-in-gen2")" 2
+errno_of "new name after publish (errno)" stat "$view/data/new-in-gen2"
+expect "new name after publish (errno)" "$errno" 2
 stop_mount
 start_mount
-expect "after remount" "$(generation "$view/data/blob")" gen2
-expect "new name after remount" "$(cat "$view/data/new-in-gen2" 2>&1)" second
+generation "after remount" "$view/data/blob"
+expect "after remount" "$gen" gen2
+bounded "new name after remount" cat -- "$view/data/new-in-gen2" || :
+expect "new name after remount" "$(cat "$work/check.out")" second
 check "exec after remount" "$view/bin/hello"
 stop_mount
 [ "$failures" -eq 0 ] || { echo "$failures check(s) FAILED" >&2; exit 1; }
