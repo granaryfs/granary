@@ -33,9 +33,13 @@
 #     refusal has never fired and this comment says so instead of letting a
 #     reader count it as an exercised gate;
 #   * a binary that does not EXECUTE on the guest. `+x` is a mode bit; a
-#     wrong-architecture file keeps it and fails at exec(2). Both probes
-#     demand a diagnostic only that binary emits, the same way
-#     stack.sh:344-382 does.
+#     wrong-architecture file keeps it and fails at exec(2). The client probe
+#     accepts `gran --version` exiting 0 with stdout exactly one
+#     `gran <SemVer>` line, or the usage banner that older binaries print with
+#     exit status 2. The server probe runs granary-server without
+#     GRANARY_LISTEN and requires its `startup failed: GRANARY_LISTEN:`
+#     refusal. These are the probes in stack.sh's `start_stack`, whose client
+#     acceptance is `gran_version_accepted`.
 #
 # Refusal checks recorded on 2026-09-09:
 #   * unreachable venue -- EXERCISED. `provision ... nobody@10.255.255.1` →
@@ -43,9 +47,6 @@
 #     the guest". This check exists BECAUSE its absence was a fail-open: the
 #     dnf probe alone reported "the venue has no dnf" when the real cause was
 #     a mangled ssh option.
-#   * wrong-architecture binary -- EXERCISED. A macOS Mach-O `gran` planted at
-#     target/release/gran on an aarch64 guest → rc 1, "did not print gran's
-#     usage banner: ... cannot execute binary file: Exec format error".
 #   * no dnf -- NOT EXERCISED, and said here rather than left to be assumed.
 #     No reachable RHEL-family-less venue was available to point it at; Fedora
 #     CoreOS, the obvious candidate, ships dnf and instead failed at the

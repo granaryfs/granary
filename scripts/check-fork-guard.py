@@ -274,6 +274,12 @@ def check_job(job, body, name):
                      f" ({runner or 'no runs-on'}) without the fork guard `if: {GUARD}`")
 
 
+def check_quoted_key(name, line):
+    """Refuse a quoted or explicit key, whose name this reader cannot judge."""
+    if QUOTED_KEY.search(line):
+        raise ValueError(f"{name}: a quoted or explicit key, which this reader cannot judge: {line.strip()}")
+
+
 def check_workflow(name, text, public=False, path=None, raw=None):
     """Refuse a rule breach with ValueError; return (jobs, own-runner jobs)."""
     lines = uncommented(text)
@@ -285,8 +291,7 @@ def check_workflow(name, text, public=False, path=None, raw=None):
             raise ValueError(f"{name}: an expression does not close on its own line: {line.strip()}")
         if re.search(r"\bgithub\s*\[", line) or any(INDEXED.search(inner) for inner in expressions):
             raise ValueError(f"{name}: indexes a context, which this reader cannot judge: {line.strip()}")
-        if QUOTED_KEY.search(line):
-            raise ValueError(f"{name}: a quoted or explicit key, which this reader cannot judge: {line.strip()}")
+        check_quoted_key(name, line)
         if BLOCK_CHECKOUT.search(line):
             raise ValueError(f"{name}: a block scalar on `ref:` or `repository:`,"
                              f" which this reader cannot judge: {line.strip()}")
@@ -351,12 +356,10 @@ REVIEWED_WORKFLOW_PINS = {
 
 def public_permissions(body, indent, reviewed_fields=()):
     prefix = " " * indent + "permissions:"
-    declarations = [i for i, line in enumerate(body) if line.casefold().startswith(prefix)]
+    declarations = [i for i, line in enumerate(body) if line.startswith(prefix)]
     if len(declarations) != 1:
         raise ValueError("public permissions must be explicit and read-only")
     index, = declarations
-    if not body[index].startswith(prefix):
-        raise ValueError("public permissions must be explicit and read-only")
     raw = value(body[index])
     if raw.startswith("{") and raw.endswith("}"):
         fields = [field.strip() for field in raw[1:-1].split(",")] if raw != "{}" else []
@@ -485,6 +488,64 @@ def public_sequence(lines, indent):
     return result
 
 
+def check_lowercase_keys(mapping, scope):
+    """Refuse workflow syntax keys at one scope that are not canonical lowercase.
+
+    The checks here compare canonical spellings, so any other capitalization is
+    refused rather than read. Quoted keys never reach this point: the mapping
+    reader refuses them. Run defaults are checked with their scope.
+    """
+    for key in mapping:
+        if key != key.lower():
+            raise ValueError(f"{scope} keys must be lowercase: {key}")
+    defaults = mapping.get("defaults")
+    if isinstance(defaults, dict):
+        check_lowercase_keys(defaults, f"{scope} defaults")
+        if isinstance(defaults.get("run"), dict):
+            check_lowercase_keys(defaults["run"], f"{scope} run defaults")
+
+
+def workflow_header(lines):
+    """The workflow's root mapping, read on both sides of the jobs block."""
+    header = public_mapping(workflow_root(lines), 0)
+    check_lowercase_keys(header, "workflow")
+    return header
+
+
+def workflow_job(body):
+    """One job's mapping from its uncommented body lines."""
+    job = public_mapping(body, 4)
+    check_lowercase_keys(job, "job")
+    return job
+
+
+def job_steps(job, diagnostic):
+    """The job's steps: a nonempty list of mappings, else the caller's diagnostic."""
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not steps or any(not isinstance(step, dict) for step in steps):
+        raise ValueError(diagnostic)
+    for step in steps:
+        check_lowercase_keys(step, "step")
+    return steps
+
+
+def check_canonical_keys(name, text):
+    """Refuse quoted, explicit and non-lowercase keys anywhere in a workflow.
+
+    For readers that pin only part of a workflow: workflow, job and step keys
+    they do not read are still refused, in every mode, as the guard refuses them.
+    """
+    lines = uncommented(text)
+    for line in lines:
+        check_quoted_key(name, line)
+    workflow_header(lines)
+    for body in jobs(lines, name).values():
+        steps = workflow_job(body).get("steps")
+        for step in steps if isinstance(steps, list) else ():
+            if isinstance(step, dict):
+                check_lowercase_keys(step, "step")
+
+
 def public_expression(expression):
     """Recognize context roots lexically; do not evaluate GitHub expressions."""
     if "\\" in expression:
@@ -550,26 +611,41 @@ FUSE_TEARDOWN = "teardown"
 FUSE_MOUNT_GATE = "no mount or unit may survive this job"
 FUSE_OWNERSHIP_GATE = "nothing root-owned may survive in the workspace"
 FUSE_SERVER_GATE = "no server may survive this job"
+FUSE_FINALIZERS = (FUSE_TEARDOWN, FUSE_MOUNT_GATE, FUSE_OWNERSHIP_GATE, FUSE_SERVER_GATE)
+WORKSPACE_GUARD_NAME = "check runner workspace permissions"
 
 
 def check_fuse_finalizer_order(steps):
     # A later workload could create resources after their teardown or check.
-    finalizers = (FUSE_TEARDOWN, FUSE_MOUNT_GATE, FUSE_OWNERSHIP_GATE, FUSE_SERVER_GATE)
-    if tuple(step.get("name") for step in steps[-len(finalizers):]) != finalizers:
+    if tuple(step.get("name") for step in steps[-len(FUSE_FINALIZERS):]) != FUSE_FINALIZERS:
         raise ValueError("FUSE finalizers must follow all workloads in order")
 
 
-def check_fuse_finalizer_working_directory(header, job):
-    # These finalizers invoke scripts relative to the checkout root.
+def check_fuse_finalizer_working_directory(lines, job, steps):
+    """Refuse a working directory that the finalizers set or inherit.
+
+    The run defaults are read from the workflow root on both sides of the jobs
+    block, and from the FUSE job. These finalizers invoke scripts relative to
+    the checkout root.
+    """
     checkout_steps = (FUSE_TEARDOWN, FUSE_MOUNT_GATE, FUSE_SERVER_GATE)
-    run_settings = [step for step in job["steps"] if step.get("name") in checkout_steps]
-    for scope in (header, job):
-        for key, defaults in scope.items():
-            if key.casefold() == "defaults" and isinstance(defaults, dict):
-                run_settings.extend(run for key, run in defaults.items()
-                                    if key.casefold() == "run" and isinstance(run, dict))
-    if any(key.casefold() == "working-directory" for settings in run_settings for key in settings):
+    run_settings = [step for step in steps if step.get("name") in checkout_steps]
+    for scope in (workflow_header(lines), job):
+        defaults = scope.get("defaults")
+        if isinstance(defaults, dict) and isinstance(defaults.get("run"), dict):
+            run_settings.append(defaults["run"])
+    if any("working-directory" in settings for settings in run_settings):
         raise ValueError("FUSE finalizers must run from the checkout root")
+
+
+def check_job_failure_and_shell(job):
+    if {"continue-on-error", "defaults"} & job.keys():
+        raise ValueError("public jobs cannot soften failures or override the shell")
+
+
+def check_workflow_shell(header):
+    if "defaults" in header:
+        raise ValueError("public workflows cannot override the shell")
 
 
 def check_pr_metadata_triggers(header, on):
@@ -591,8 +667,12 @@ def workspace_checkout(step, ref):
 
 
 def matching_keys(mapping, *keys):
-    """Return the original spellings of keys matching lowercase names."""
-    return {key for key in mapping if key.casefold() in keys}
+    """Return which of the named keys the mapping declares.
+
+    The readers refuse workflow keys that are not canonical lowercase before
+    these checks run, so only exact spellings are compared.
+    """
+    return {key for key in mapping if key in keys}
 
 
 def unconditional_step(step):
@@ -689,8 +769,6 @@ def check_pr_metadata_job(job_id, job, steps):
 def public_job_name(workflow, job, parsed):
     # A check name must be readable without evaluating expressions or folding YAML.
     diagnostic = f"{workflow}: job {job} requires a canonical literal job name"
-    if matching_keys(parsed, "name") - {"name"}:
-        raise ValueError(diagnostic)
     if "name" not in parsed:
         return ""
     raw = parsed["name"]
@@ -701,7 +779,7 @@ def public_job_name(workflow, job, parsed):
 
 
 def check_public(name, root, on, blocks, lines, reviewed=None):
-    header = public_mapping(root, 0)
+    header = workflow_header(lines)
     ci = name == "ci.yml"
     metadata = name == PR_METADATA_WORKFLOW
     label_workflow = reviewed == LABEL_SYNC_WORKFLOW
@@ -728,15 +806,13 @@ def check_public(name, root, on, blocks, lines, reviewed=None):
                 public_expression(expression)
     if not on <= TRIGGERS | {"workflow_call"}:
         raise ValueError("unsupported public workflow trigger")
-    if [line for line in root if line.casefold().startswith("permissions:")] != ["permissions: {}"]:
+    if [line for line in root if line.startswith("permissions:")] != ["permissions: {}"]:
         raise ValueError("public workflow permissions must be empty")
     if any(re.search(r"\bsecrets\b", line, re.IGNORECASE)
            or re.match(r" *[^#]*\b(?:environment|container|services):", line) for line in lines):
         raise ValueError("public workflows cannot use secrets, environments, containers or services")
     for job, body in blocks.items():
-        parsed = public_mapping(body, 4)
-        if matching_keys(parsed, "if") - {"if"}:
-            raise ValueError(f"{name}: {job}: job-level condition key must be lowercase `if:`")
+        parsed = workflow_job(body)
         job_name = public_job_name(name, job, parsed)
         if (not (metadata and job == PR_METADATA_JOB)
                 and PR_METADATA_JOB in (job.casefold(), job_name)):
@@ -770,14 +846,11 @@ def check_public(name, root, on, blocks, lines, reviewed=None):
             raise ValueError("public workers must be unconditional and ci-green must always run")
         if len([line for line in body if line.startswith("    timeout-minutes:")]) != 1:
             raise ValueError("public jobs require an explicit timeout")
-        steps = parsed.get("steps")
-        if not isinstance(steps, list) or not steps or any(not isinstance(step, dict) for step in steps):
-            raise ValueError("public jobs require a nonempty canonical steps sequence")
+        steps = job_steps(parsed, "public jobs require a nonempty canonical steps sequence")
         if ci and job == "fuse":
-            check_fuse_finalizer_working_directory(header, parsed)
+            check_fuse_finalizer_working_directory(lines, parsed, steps)
             check_fuse_finalizer_order(steps)
-        if matching_keys(parsed, "continue-on-error", "defaults"):
-            raise ValueError("public jobs cannot soften failures or override the shell")
+        check_job_failure_and_shell(parsed)
         if metadata:
             check_pr_metadata_job(job, parsed, steps)
         elif label_workflow and job == "check-ref":
@@ -813,8 +886,7 @@ def check_public(name, root, on, blocks, lines, reviewed=None):
         if label_sync:
             check_label_sync_job(name, parsed, steps)
     # Give the FUSE checkout-root check precedence over the defaults refusal.
-    if matching_keys(header, "defaults"):
-        raise ValueError("public workflows cannot override the shell")
+    check_workflow_shell(header)
     if name == "public-ci-candidate.yml":
         body = blocks.get("verify", [])
         if (on != {"workflow_call"} or set(blocks) != {"verify"}
@@ -867,15 +939,15 @@ jobs:
     case("missing job permissions", fixture.replace("    permissions: { contents: read }\n", ""), "explicit and read-only")
     case("workflow write permission", fixture.replace("permissions: {}", "permissions: write-all"), "workflow permissions must be empty")
     case("noncanonical workflow permissions key", fixture.replace("permissions: {}", "Permissions: {}", 1),
-         "workflow permissions must be empty")
+         "workflow keys must be lowercase: Permissions")
     case("mixed-case duplicate workflow permissions key after jobs", fixture + "Permissions: {}\n",
-         "workflow permissions must be empty")
+         "workflow keys must be lowercase: Permissions")
     case("noncanonical job permissions key", fixture.replace("    permissions:", "    Permissions:", 1),
-         "explicit and read-only")
+         "job keys must be lowercase: Permissions")
     case("mixed-case duplicate job permissions key",
          fixture.replace("    permissions: { contents: read }\n",
                          "    permissions: { contents: read }\n    Permissions: {}\n", 1),
-         "explicit and read-only")
+         "job keys must be lowercase: Permissions")
     case("persist credentials", fixture.replace("persist-credentials: false", "persist-credentials: true"), "disable persisted")
     case("default credentials", fixture.replace("        with: { persist-credentials: false }\n", ""), "disable persisted")
     case("action tag", fixture.replace("@" + "0" * 40, "@v7"), "full commit pin")
@@ -945,6 +1017,7 @@ jobs:
     case("flow job", fixture.replace("  build:\n", "  build: { runs-on: ubuntu-24.04 }\n"), "unreadable job declaration")
     case("mapping steps", fixture.replace("    steps:\n      - run: true\n", "    steps: {}\n"), "canonical steps sequence")
     case("scalar steps", fixture.replace("    steps:\n      - run: true\n", "    steps: [echo]\n"), "canonical steps sequence")
+    case("empty steps", fixture.replace("    steps:\n      - run: true\n", "    steps: []\n"), "canonical steps sequence")
     case("continued action", fixture.replace("uses: actions/checkout@", "uses: >-\n          actions/checkout@"), "full commit pin")
     named = fixture.replace(checkout, "      - name: checkout\n        uses: actions/checkout@" + "0" * 40 + "\n        with:\n          persist-credentials: false\n")
     case("named checkout with block inputs", named)
@@ -1002,24 +1075,50 @@ jobs:
          "expected a gates job", name=ci.name)
     case("CI gates job case-variant condition",
          text.replace("  gates:\n", "  gates:\n    If: false\n", 1),
-         "job-level condition key must be lowercase", name=ci.name)
+         "job keys must be lowercase: If", name=ci.name)
+    gates_step = f"      - run: '{METADATA_PYTHON} -I scripts/test-labels.py'\n"
+    case("CI gates step case-variant condition",
+         text.replace(gates_step, gates_step + "        If: false\n", 1),
+         "step keys must be lowercase: If", name=ci.name)
+    case("CI gates step quoted condition key",
+         text.replace(gates_step, gates_step + "        'if': false\n", 1),
+         "a quoted or explicit key", name=ci.name)
+    for scope, defaults in (("workflow", "Defaults:\n  run:\n    shell: sh\n"),
+                            ("workflow defaults", "defaults:\n  Run:\n    shell: sh\n"),
+                            ("workflow run defaults", "defaults:\n  run:\n    Shell: sh\n")):
+        for place, changed in (("before jobs", text.replace("jobs:\n", defaults + "jobs:\n", 1)),
+                               ("after jobs", text + defaults)):
+            case(f"CI {scope} case-variant shell {place}", changed,
+                 f"{scope} keys must be lowercase", name=ci.name)
     case("FUSE working directory from workflow defaults",
          text.replace("jobs:\n", "defaults:\n  run:\n    working-directory: .github\njobs:\n", 1),
          "FUSE finalizers must run from the checkout root", name=ci.name)
     case("FUSE working directory from job defaults",
          text.replace("  fuse:\n", "  fuse:\n    defaults:\n      run:\n        working-directory: .github\n", 1),
          "FUSE finalizers must run from the checkout root", name=ci.name)
-    case("CI workflow case-variant defaults",
-         text.replace("jobs:\n", "Defaults:\n  run:\n    shell: sh\njobs:\n", 1),
+    case("CI workflow default shell", text.replace("jobs:\n", "defaults:\n  run:\n    shell: sh\njobs:\n", 1),
          "public workflows cannot override the shell", name=ci.name)
     case("CI workflow default shell after jobs", text + "defaults:\n  run:\n    shell: sh\n",
          "public workflows cannot override the shell", name=ci.name)
     case("FUSE workflow default working directory after jobs",
          text + "defaults:\n  run:\n    working-directory: .github\n",
          "FUSE finalizers must run from the checkout root", name=ci.name)
-    case("CI gates job case-variant defaults",
-         text.replace("  gates:\n", "  gates:\n    Defaults:\n      run:\n        shell: sh\n", 1),
-         "public jobs cannot soften failures or override the shell", name=ci.name)
+    for job in ("gates", "fuse"):
+        case(f"CI {job} job default shell",
+             text.replace(f"  {job}:\n", f"  {job}:\n    defaults:\n      run:\n        shell: sh\n", 1),
+             "public jobs cannot soften failures or override the shell", name=ci.name)
+        case(f"CI {job} job case-variant defaults",
+             text.replace(f"  {job}:\n", f"  {job}:\n    Defaults:\n      run:\n        shell: sh\n", 1),
+             "job keys must be lowercase: Defaults", name=ci.name)
+        case(f"CI {job} job case-variant run defaults",
+             text.replace(f"  {job}:\n", f"  {job}:\n    defaults:\n      run:\n        Shell: sh\n", 1),
+             "job run defaults keys must be lowercase: Shell", name=ci.name)
+        case(f"CI {job} job soft failure",
+             text.replace(f"  {job}:\n", f"  {job}:\n    continue-on-error: true\n", 1),
+             "public jobs cannot soften failures or override the shell", name=ci.name)
+        case(f"CI {job} job case-variant soft failure",
+             text.replace(f"  {job}:\n", f"  {job}:\n    Continue-on-error: true\n", 1),
+             "job keys must be lowercase: Continue-on-error", name=ci.name)
     for suite in ("test-pr-message.py", "test-labels.py", "test-landing-evidence.py"):
         step = f"      - run: '{METADATA_PYTHON} -I scripts/{suite}'\n"
         diagnostic = f"gates job must run {suite} unconditionally"
@@ -1031,10 +1130,13 @@ jobs:
         case(f"CI gates override the working directory for {suite}",
              text.replace(step, step + "        working-directory: .github\n", 1),
              f"{diagnostic} with the default shell and working directory", name=ci.name)
+        case(f"CI gates soften {suite}",
+             text.replace(step, step + "        continue-on-error: true\n", 1),
+             "required public steps cannot soften failures", name=ci.name)
         case(f"CI gates soften {suite} with a case-variant key",
              text.replace(step, step + "        Continue-on-error: true\n", 1),
-             "required public steps cannot soften failures", name=ci.name)
-    if cases != 137:
+             "step keys must be lowercase: Continue-on-error", name=ci.name)
+    if cases != 158:
         raise RuntimeError(f"public guard controls missing: {cases}")
     print(f"public fork guard self-test: {cases}/{cases} fixture controls passed")
     witness_self_test()
