@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod concurrency;
 mod sync;
 mod terminal;
 mod view;
@@ -53,10 +54,17 @@ struct TestBackend {
     /// finds nothing to close. There is no real resource to take
     /// here, so this is a plain bool doing the same job.
     disarmed: bool,
+    /// When set, `grain` waits at both barriers: a fetch that has started
+    /// and waits on the network.
+    stall: Option<Arc<(std::sync::Barrier, std::sync::Barrier)>>,
 }
 
 impl GrainFetch for TestBackend {
     fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
+        if let Some(stall) = &self.stall {
+            stall.0.wait();
+            stall.1.wait();
+        }
         self.grains
             .get(id)
             .cloned()
@@ -565,6 +573,7 @@ fn fixture_fs() -> (GranaryFs<TestBackend>, Arc<AtomicUsize>) {
         readiness_calls: Arc::default(),
         drop_closes: Arc::new(AtomicUsize::new(0)),
         disarmed: false,
+        stall: None,
     };
     (
         GranaryFs::new(snapshot, backend, 1, crate::MountWritability::ReadOnly)
@@ -1309,6 +1318,7 @@ fn destroy_fixture() -> (GranaryFs<TestBackend>, Arc<AtomicUsize>, Arc<AtomicUsi
         readiness_calls: Arc::default(),
         drop_closes: drop_closes.clone(),
         disarmed: false,
+        stall: None,
     };
     (
         GranaryFs::new(snapshot, backend, 1, crate::MountWritability::ReadOnly)
@@ -1441,6 +1451,7 @@ fn read_fixture() -> (GranaryFs<TestBackend>, INodeNo, Vec<u8>) {
         readiness_calls: Arc::default(),
         drop_closes: Arc::new(AtomicUsize::new(0)),
         disarmed: false,
+        stall: None,
     };
     let fs = GranaryFs::new(snapshot, backend, 1, crate::MountWritability::ReadOnly)
         .expect("fixture snapshot admits the adapter's limits");

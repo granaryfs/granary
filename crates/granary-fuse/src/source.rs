@@ -398,6 +398,14 @@ pub trait MountBackend: GrainFetch + 'static {
         request: MountShrinkRequest,
     ) -> Result<Box<dyn MountSyncJob>, MountSyncError>;
 
+    /// A content handle the adapter may fetch through after it releases its
+    /// own lock, so lookups, attributes and listings answer while a read
+    /// waits on the network. `None`, the default, keeps every read under the
+    /// adapter's lock. Only a read-only mount asks for it.
+    fn content(&mut self) -> Option<Box<dyn GrainFetch>> {
+        None
+    }
+
     /// Independent reporting handle, called only outside adapter/mediator gates.
     fn callback_observer(&self) -> Option<Arc<dyn CallbackObserver>> {
         None

@@ -6,6 +6,11 @@
 pub use fuser::Config as SessionConfig;
 use fuser::{Config, MountOption, SessionACL};
 
+/// How many FUSE callbacks a read-only mount runs at once (#217). More
+/// than one only helps while a read waits on the network, so this stays
+/// small: a lookup or a cached answer needs one free worker, not many.
+pub const READ_ONLY_WORKERS: usize = 4;
+
 /// Builds the FUSE session configuration for a `GranaryFS` mount.
 ///
 /// `allow_other` is the already-decided boolean the caller supplies;
@@ -71,9 +76,12 @@ pub fn session_config(allow_other: bool) -> Config {
     // before this crate's caller may ever pass `allow_other: true` in, and why
     // `MOUNT_HELP` states that consequence in an operator's own words rather
     // than only in a comment here.
-    // Explicit, not the fuser default: the mount serves one request
-    // at a time, and real read concurrency is not implemented.
-    config.n_threads = Some(1);
+    // Explicit, not the fuser default. A read-only mount runs
+    // READ_ONLY_WORKERS callbacks at once: a backend that offers a content
+    // handle fetches after the adapter's lock is released, so lookups,
+    // attributes and listings answer while a read waits on the network
+    // (#217). Callbacks still share that lock for everything else.
+    config.n_threads = Some(READ_ONLY_WORKERS);
     config.clone_fd = false;
     config
 }
@@ -82,6 +90,8 @@ pub fn session_config(allow_other: bool) -> Config {
 #[must_use]
 pub fn writable_session_config() -> Config {
     let mut config = session_config(false);
+    // A writable mount serves one request at a time.
+    config.n_threads = Some(1);
     config
         .mount_options
         .retain(|option| *option != MountOption::RO);

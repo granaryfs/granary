@@ -1306,10 +1306,10 @@ struct ReferenceFs<B: MountBackend> {
     /// (`offset > 0`) call it sees — not one per continuation call, which
     /// is what a per-call-only arm would produce across a listing that
     /// needs several continuations (row 3's 300-entry, small-buffer
-    /// fixture always needs several). Read/written only from the FUSE
-    /// event-loop thread (`session_config`'s `n_threads = 1`), so a
-    /// plain bool would do; `AtomicBool` costs nothing and does not rest
-    /// on that single-threading fact.
+    /// fixture always needs several). Read/written only under `inner`'s
+    /// lock (`readdirplus_dispatch` takes `&mut RefInner`), so a plain
+    /// bool would do even on `session_config`'s several workers;
+    /// `AtomicBool` costs nothing and does not rest on that lock.
     cursor_skip_fired: AtomicBool,
 }
 

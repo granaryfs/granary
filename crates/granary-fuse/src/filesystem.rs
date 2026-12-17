@@ -49,8 +49,8 @@ use crate::{
     list_dir_plus, negotiate,
 };
 use granary_vfs::{
-    Attr, Entry, HandleKind, HandleTable, InodeTable, NodeKind, PathKey, ReaderError, Snapshot,
-    dir_and_parent,
+    Attr, Entry, GrainFetch, HandleKind, HandleTable, InodeTable, NodeKind, PathKey, ReaderError,
+    Snapshot, dir_and_parent,
 };
 
 /// The snapshot is immutable for the whole life of the mount,
@@ -111,6 +111,12 @@ pub struct GranaryFs<B: MountBackend> {
     /// without `--breakage`, before it ever reaches this field).
     #[cfg(feature = "conformance-breakage")]
     breakage: Option<crate::Breakage>,
+}
+
+/// A read either done under the adapter's lock or planned to run after it.
+enum PlannedRead {
+    Done(Vec<u8>),
+    Released(Box<dyn GrainFetch>, granary_core::manifest::FileGrains),
 }
 
 #[derive(Debug)]
@@ -1050,6 +1056,10 @@ impl<B: MountBackend> GranaryFs<B> {
     /// sends whatever comes back unchanged, so there is no truncation
     /// left for this layer to get wrong. An empty `Ok` is EOF, which is
     /// not a short read.
+    /// A backend that offers a content handle is read after this adapter's
+    /// lock is released, so lookups, attributes and listings answer while
+    /// the read waits on the network (#217). One without a handle is read
+    /// under the lock.
     fn read_bytes(&self, ino: INodeNo, offset: u64, size: u32) -> Result<Vec<u8>, ReplyError> {
         self.with_inner(|inner| {
             let entry = self.resolve_own_entry(&inner.inodes, u64::from(ino))?;
@@ -1057,14 +1067,30 @@ impl<B: MountBackend> GranaryFs<B> {
                 size: declared_size,
                 grains,
                 ..
-            } = &entry.kind
+            } = entry.kind
             else {
                 return Err(ReaderError::Inconsistent);
             };
-            let declared_size = *declared_size;
-            let bytes =
-                self.snapshot
-                    .read_at(&mut inner.backend, grains, declared_size, offset, size)?;
+            let read = match inner.backend.content() {
+                Some(content) => PlannedRead::Released(content, grains),
+                None => PlannedRead::Done(self.snapshot.read_at(
+                    &mut inner.backend,
+                    &grains,
+                    declared_size,
+                    offset,
+                    size,
+                )?),
+            };
+            Ok((read, declared_size))
+        })
+        .and_then(|(read, declared_size)| {
+            let bytes = match read {
+                PlannedRead::Done(bytes) => bytes,
+                PlannedRead::Released(mut content, grains) => {
+                    self.snapshot
+                        .read_at(&mut *content, &grains, declared_size, offset, size)?
+                }
+            };
             // `TruncateRead`: final-byte coverage is computed from the REQUESTED range,
             // not `bytes.len()` — see `truncate_read_if_armed`'s doc.
             let covers_final_byte = offset.saturating_add(u64::from(size)) >= declared_size;

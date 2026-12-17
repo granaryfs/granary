@@ -6359,6 +6359,46 @@ fn support_cache_observation_maps_only_a_held_gate_to_timed_out() {
     );
 }
 
+/// #217: a read-only daemon's session sits behind `SharedBackend`, so the
+/// daemon must pass its content handle through, or every read stays under
+/// the adapter's lock and the extra workers serve nothing.
+#[test]
+fn daemon_backend_passes_a_shared_sessions_content_handle_through() {
+    use granary_fuse::MountBackend as _;
+    let mut shared = DaemonBackend {
+        session: granary_fuse::SharedBackend::new(LiveBackend::default()),
+        cache_close: std::sync::Arc::default(),
+        exit: std::sync::mpsc::channel().0,
+    };
+    assert!(
+        shared.content().is_some(),
+        "shared session's handle dropped"
+    );
+    let mut plain = DaemonBackend {
+        session: LiveBackend::default(),
+        cache_close: std::sync::Arc::default(),
+        exit: std::sync::mpsc::channel().0,
+    };
+    assert!(
+        plain.content().is_none(),
+        "plain session reads under the lock"
+    );
+}
+
+/// #217: the support bundle reads a shared session's cache without
+/// waiting behind a read that holds it, the same refusal a held adapter
+/// gate gives.
+#[test]
+fn support_reads_a_shared_session_only_when_no_read_holds_it() {
+    let shared = granary_fuse::SharedBackend::new(LiveBackend::default());
+    assert_eq!(shared.bundle_cache(), Ok(BundleCache::ReadOnlyDegraded));
+    assert_eq!(
+        shared.try_with(|_| shared.bundle_cache()),
+        Ok(Err(BundleRefusal::TimedOut)),
+        "a held session refuses at once"
+    );
+}
+
 #[test]
 fn support_collection_observes_the_backend_without_waiting_for_its_gate() {
     let snapshot = empty_mount_snapshot(true, 0).unwrap();

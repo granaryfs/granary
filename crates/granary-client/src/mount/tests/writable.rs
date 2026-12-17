@@ -563,7 +563,10 @@ fn read_only_trust_matrix_keeps_modes_floors_and_zero_writable_calls() {
                 assert!(format!("{:?}", config.mount_options).starts_with(
                     "[RO, NoSuid, NoDev, DefaultPermissions, FSName(\"gran\"), Subtype(\"gran\")]"
                 ));
-                assert_eq!((config.n_threads, config.clone_fd), (Some(1), false));
+                assert_eq!(
+                    (config.n_threads, config.clone_fd),
+                    (Some(granary_fuse::READ_ONLY_WORKERS), false)
+                );
                 assert_eq!(
                     format!("{:?}", config.acl),
                     if options.allow_other { "All" } else { "Owner" }
