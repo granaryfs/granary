@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -118,12 +119,9 @@ BASE = {
 }
 
 
-def scrubbed(**extra):
-    """The environment without any inherited `GIT_*`, as scripts/check-citations.py's git_at
-    builds it: a caller's GIT_DIR or GIT_INDEX_FILE must not redirect the fixture or the checker."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(extra)
-    return env
+# One copy of the scrub: the checker's own, which runs its git with it.
+CONSISTENCY = runpy.run_path(str(CHECK))
+scrubbed = CONSISTENCY["git_environment"]
 
 
 class Fixture(unittest.TestCase):
@@ -540,6 +538,124 @@ impl<T> Foo for Bar<T> where T: Fn() -> u32 {
                                 check=False)
         self.assertIn("each commit on the first-parent chain of A..B", " ".join(result.stdout.split()))
         self.assertNotIn("against its first parent", " ".join(result.stdout.split()))
+
+
+class Round2(Fixture):
+    """Review round 2 of #295: one test per item."""
+
+    def test_1_a_parenthesised_decorator_is_read(self):
+        status, report = self.compare({
+            "tools/deco.py": "@(\n    staticmethod\n)\ndef handler():\n    pass\n",
+            # In a class the chunk from the expression's line began indented inside the
+            # parentheses, and its second tokenization raised.
+            "tools/klass.py": "class K:\n    @(\n        staticmethod\n    )\n    def handler():\n        pass\n",
+        })
+        self.assertIn(("added", "def", "handler", "1-5", ""), items_of(report, "tools/deco.py"))
+        self.assertIn(("added", "def", "K.handler", "2-6", ""), items_of(report, "tools/klass.py"))
+
+    def test_2_a_relative_diff_setting_does_not_hide_paths_outside_the_directory(self):
+        self.git("config", "diff.relative", "true")
+        self.write({"src/sum.rs": CHECKSUM.replace("17;", "19;") + SCALE,
+                    "tools/tool.py": TOOL.replace("result = 0", "result = 1")})
+        status, report = self.report("--base", "HEAD", cwd=self.directory / "tools")
+        self.assertEqual(sorted(r["path"] for r in report["paths"]), ["src/sum.rs", "tools/tool.py"])
+
+    def test_3_an_exported_git_dir_does_not_redirect_the_checker(self):
+        head = self.commit({"src/sum.rs": CHECKSUM.replace("17;", "19;") + SCALE}, "tune")
+        with tempfile.TemporaryDirectory() as other:
+            subprocess.run(["git", "init", "-q", other], check=True, env=scrubbed(), capture_output=True)
+            env = dict(scrubbed(), GIT_DIR=str(Path(other) / ".git"), GIT_WORK_TREE=other,
+                       GIT_INDEX_FILE=str(Path(other) / "elsewhere-index"))
+            result = subprocess.run([sys.executable, "-I", str(CHECK), "-C", str(self.directory), "--json",
+                                     "--base", self.base, "--head", head],
+                                    capture_output=True, text=True, check=False, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["path"] for r in json.loads(result.stdout)["paths"]], ["src/sum.rs"])
+
+    def test_3_the_suite_and_the_checker_share_one_scrub(self):
+        self.assertIs(scrubbed, CONSISTENCY["git_environment"])
+
+    def test_4_an_unchanged_helper_inside_a_new_body_is_a_match(self):
+        body = "\n".join(CHECKSUM.split("\n")[1:-3])
+        big = ("\npub fn bigger(data: &[u8]) -> u32 {\n"
+               + "".join(f"    let v{k} = data.len() as u32 * {k} + {k * 7};\n" for k in range(14))
+               + body + "\n    total.rotate_left(5) ^ (data.len() as u32)\n}\n")
+        status, report = self.compare({"src/sum.rs": CHECKSUM + SCALE + big})
+        rows = [(r["item"], r["match"], r["strength"], r["shape"]) for r in report["copies"]
+                if "bigger" in r["item"]]
+        self.assertEqual(rows, [("src/sum.rs:16 fn bigger", "src/sum.rs:1 fn checksum", "strong",
+                                 "contains the match")])
+
+    def test_5_a_renamed_helper_that_lost_its_only_caller_is_reported(self):
+        helper = "\npub fn old_helper() -> u32 {\n    41\n}\n"
+        main = MAIN.replace('    println!("{}", other', '    println!("{}", sum::old_helper());\n    println!("{}", other')
+        self.base = self.commit({"src/sum.rs": CHECKSUM + SCALE + helper, "src/main.rs": main}, "helper")
+        status, report = self.compare({"src/sum.rs": CHECKSUM + SCALE + helper.replace("old_helper", "new_helper"),
+                                       "src/main.rs": MAIN})
+        self.assertEqual(report["lost_callers"], [{"item": "src/sum.rs:16 fn new_helper", "last_seen": ["src/main.rs"]}])
+
+    def test_6_an_edited_cfg_variant_is_compared_with_its_sibling(self):
+        body = "\n".join(CHECKSUM.split("\n")[1:-2])
+        twins = ('#[cfg(unix)]\npub fn guard(data: &[u8]) -> u32 {\n' + body + "\n}\n\n"
+                 '#[cfg(not(unix))]\npub fn guard(data: &[u8]) -> u32 {\n' + body + "\n}\n")
+        self.base = self.commit({"src/guard.rs": twins}, "twins")
+        status, report = self.compare({"src/guard.rs": twins.replace("17;", "19;", 1)})
+        self.assertIn(("src/guard.rs:1 fn guard", "src/guard.rs:13 fn guard", "strong"),
+                      [(r["item"], r["match"], r["strength"]) for r in report["copies"]])
+
+    def test_7_a_removed_call_to_a_private_helper_does_not_charge_another_file_s_helper(self):
+        self.base = self.commit({"src/main.rs": MAIN.replace('    println!("{}", sum::scale(2));\n', "")},
+                                "sum::scale unused")
+        status, report = self.compare({"src/other.rs": OTHER.replace("    scale(4)\n", "    4\n")})
+        self.assertEqual(report["lost_callers"], [{"item": "src/other.rs:1 fn scale", "last_seen": ["src/other.rs"]}])
+
+    def test_8_an_equal_score_prefers_the_same_name(self):
+        self.base = self.commit({"src/keep.rs": "fn keep() {}\n"}, "keep")
+        status, report = self.compare({"src/keep.rs": None, "src/moved.rs": "fn spare() {}\nfn keep() {}\n"})
+        self.assertEqual(items_of(report, "src/moved.rs"),
+                         [("added", "fn", "spare", "1-1", ""), ("moved", "fn", "keep", "2-2", "moved from src/keep.rs:1 keep")])
+
+    def test_9_a_range_end_call_is_a_caller(self):
+        helper = "\npub fn count_items() -> u32 {\n    3\n}\n"
+        main = MAIN.replace("fn main() {\n", "fn main() {\n    for _ in 0..count_items() {}\n")
+        self.base = self.commit({"src/sum.rs": CHECKSUM + SCALE + helper, "src/main.rs": main}, "range")
+        status, report = self.compare({"src/main.rs": MAIN})
+        self.assertEqual(report["lost_callers"], [{"item": "src/sum.rs:16 fn count_items", "last_seen": ["src/main.rs"]}])
+
+    def test_10_an_edited_standalone_comment_is_listed_for_manual_review(self):
+        self.base = self.commit({"src/sum.rs": CHECKSUM + "\n// tuned by hand\n" + SCALE,
+                                 "tools/tool.py": TOOL.replace("\n\nif __name__", "\n\n# tuned by hand\n\nif __name__")},
+                                "comments")
+        status, report = self.compare({"src/sum.rs": CHECKSUM + "\n// tuned by measurement\n" + SCALE,
+                                       "tools/tool.py": TOOL.replace("\n\nif __name__",
+                                                                     "\n\n# tuned by measurement\n\nif __name__")})
+        self.assertEqual(status, 1)
+        self.assertEqual(sorted((r["path"], r["reason"]) for r in report["manual"]),
+                         [("src/sum.rs", "changed lines outside any recognised item: 12"),
+                          ("src/sum.rs", "changed lines outside any recognised item: 12 (base)"),
+                          ("tools/tool.py", "changed lines outside any recognised item: 14"),
+                          ("tools/tool.py", "changed lines outside any recognised item: 14 (base)")])
+
+    def test_11_impl_generics_with_an_arrow_and_impls_without_for(self):
+        status, report = self.compare({"src/sum.rs": CHECKSUM + SCALE + """
+pub trait Trait {}
+
+pub struct Bar<F>(F);
+
+impl<F: Fn() -> u32> Trait for Bar<F> {}
+
+impl<F: Fn() -> u32> Bar<F> {}
+
+impl<T> Bar<T> where T: for<'a> Fn(&'a u8) {}
+"""})
+        impls = [i for i in items_of(report, "src/sum.rs") if i[1].startswith("impl")]
+        self.assertEqual(impls, [("added", "impl-for", "Bar", "20-20", ""), ("added", "impl", "Bar", "22-22", ""),
+                                 ("added", "impl", "Bar", "24-24", "")])
+
+    def test_12_the_help_names_the_markdown_reader(self):
+        result = subprocess.run([sys.executable, "-I", str(CHECK), "--help"], capture_output=True, text=True,
+                                check=False)
+        self.assertIn("Markdown by its headings", " ".join(result.stdout.split()))
 
 
 if __name__ == "__main__":

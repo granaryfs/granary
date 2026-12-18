@@ -15,8 +15,8 @@ tree (scored 0-100, shown from 50, strong from 85), other callers of changed
 helpers, new definitions nothing calls, helpers that lost their last caller,
 and comments or documents that name a changed item.
 
-Rust and shell are read by a conservative text parser and Python by the
-standard library. Every changed path is accounted for: a change the parser
+Rust and shell are read by a conservative text parser, Python by the
+standard library and Markdown by its headings. Every changed path is accounted for: a change the parser
 cannot place in an item, a file type with no reader, a binary, a symlink or a
 submodule goes on the manual-review list instead of being dropped. Callers are
 matched by name only, so calls made through macros, dynamic dispatch or a
@@ -29,10 +29,12 @@ is advisory: no gate runs it.
 """
 import argparse
 import ast
+import bisect
 from dataclasses import dataclass, field, replace
 import difflib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -40,6 +42,15 @@ import shutil
 import sys
 import tempfile
 import tokenize
+
+def git_environment(**extra):
+    """This process's environment without Git's variables (GIT_DIR, GIT_WORK_TREE,
+    GIT_INDEX_FILE and the rest), so an exported one cannot point Git at another
+    repository, index or object store; then `extra`."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(extra)
+    return env
+
 
 # The Git runner and raw diff reader that CI's change classifier uses.
 CHANGES = runpy.run_path(str(Path(__file__).with_name("ci-changes.py")))
@@ -115,7 +126,7 @@ RUST_TOKEN = re.compile(r"""
   | (?P<char>b?'(?:[^'\\\n]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.))')
   | (?P<lifetime>'[A-Za-z_][A-Za-z0-9_]*)
   | (?P<ident>(?:r\#)?[A-Za-z_][A-Za-z0-9_]*)
-  | (?P<number>[0-9][0-9A-Za-z_.]*)
+  | (?P<number>[0-9](?:[0-9A-Za-z_]|\.(?![.A-Za-z_]))*)
   | (?P<space>\s+)
   | (?P<punct>.)
 """, re.VERBOSE | re.DOTALL)
@@ -337,16 +348,27 @@ def python_items(path, text):
         raise Unreadable(f"{path}: {error}") from error
     lines = text.split("\n")
     items = []
+    # A decorator starts at its `@`, which is above the expression's own line when
+    # the expression is wrapped in parentheses.
+    at_lines = sorted(tok.start[0] for tok in tokens if tok.type == tokenize.OP and tok.string == "@"
+                      and not tok.line[:tok.start[1]].strip())
+
+    def decorator_start(line):
+        k = bisect.bisect_right(at_lines, line)
+        return at_lines[k - 1] if k else line
 
     def walk(body, prefix, in_class):
         for node in body:
-            start = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+            start = min([node.lineno] + [decorator_start(d.lineno) for d in getattr(node, "decorator_list", [])])
             end = node.end_lineno
             chunk = "\n".join(lines[start - 1:end])
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 item = Item(path, "def", prefix + node.name, start, end, chunk,
                             bool(PY_ENTRY.match(node.name)), head=node.lineno)
-                item.tokens = normalise_python(node, chunk)
+                try:
+                    item.tokens = normalise_python(node, chunk)
+                except (SyntaxError, tokenize.TokenError) as error:
+                    raise Unreadable(f"{path}:{start}: {error}") from error
                 items.append(item)
             elif isinstance(node, ast.ClassDef):
                 items.append(Item(path, "class", prefix + node.name, start, end, chunk, head=node.lineno))
@@ -511,10 +533,11 @@ def parse(path, data):
         stripped = line.strip()
         if number in covered or not stripped:
             continue
-        if path.endswith(".rs") and (stripped.startswith(("//", "use ", "pub use ", "#!", "#[", "pub(crate) use "))
+        # A standalone comment counts: a reviewer reads an edited one. A shebang does not.
+        if path.endswith(".rs") and (stripped.startswith(("use ", "pub use ", "#!", "#[", "pub(crate) use "))
                                      or stripped in {"}", "{"}):
             continue
-        if path.endswith((".sh", ".py")) and stripped.startswith("#"):
+        if path.endswith((".sh", ".py")) and number == 1 and stripped.startswith("#!"):
             continue
         parsed.free_lines.add(number)
     return parsed
@@ -680,8 +703,12 @@ def report(base, target, cwd):
             for word, lines in before.code_words.items():
                 # A use, not the definition's own line, is what a former caller removed.
                 own = before.defined.get(word, set())
-                if any(line in gone and line not in own for line in lines):
-                    removed_words.setdefault((language(path), word), set()).add(path)
+                for line in lines:
+                    if line in gone and line not in own:
+                        # Where the use could resolve, by calls_of's rule: a qualified use
+                        # anywhere, an unqualified one only where its file had no definition.
+                        removed_words.setdefault((language(path), word), set()).add(
+                            (path, line in before.qualified.get(word, ()), word in before.defined))
     pair_moves(added, removed, report)
     return finish(report, new, added, edited, removed, removed_words, touched)
 
@@ -739,7 +766,8 @@ def pair_moves(added, removed, report):
                 candidate = max(similarity(gone.tokens, came.tokens), similarity(gone.text.split(), came.text.split()))
             else:
                 candidate = similarity(gone.tokens, came.tokens) if gone.tokens else 0
-            if candidate > score:
+            if candidate > score or candidate == score and best is not None \
+                    and short(came.name) == short(gone.name) != short(best.name):
                 best, score = came, candidate
         if best is not None and score >= STRONG:
             removed.remove(gone)
@@ -809,8 +837,8 @@ def finish(report, new, added, edited, removed, removed_words, touched):
                 theirs = shingles(item.tokens)
                 for sh in theirs:
                     for probe in wanted.get(sh, ()):
-                        if probe.path == item.path and probe.name == item.name:
-                            continue
+                        if probe.path == item.path and probe.start == item.start:
+                            continue  # the probe itself; a same-named twin is compared
                         overlap.setdefault((id(probe), id(item)), [probe, item, 0, len(theirs)])[2] += 1
         # Score every orientation, then keep one row per unordered pair: the higher
         # score, then the earlier labels, so neither visiting order nor hash seed decides.
@@ -818,7 +846,7 @@ def finish(report, new, added, edited, removed, removed_words, touched):
         for probe, item, shared, theirs in overlap.values():
             forward = shared / max(1, len(own[id(probe)]))
             backward = shared / max(1, theirs)
-            score = round(100 * max(forward, backward if theirs >= 2 * MIN_TOKENS else 0))
+            score = round(100 * max(forward, backward))
             if score < SHOW:
                 continue
             row = {"item": probe.label(), "match": item.label(), "score": score,
@@ -860,12 +888,22 @@ def finish(report, new, added, edited, removed, removed_words, touched):
             report["manual"].append({"path": item.path, "reason": f"{item.kind} {item.name}: its callers are "
                                      f"matched by name only and {sharing} definitions share it"})
 
-    # Helpers that lost their last caller.
-    for (lang, word), paths in sorted(removed_words.items()):
-        for item in definitions.get((lang, word), []):
-            if item.kind not in {"fn", "def", "function"} or item.entry:
+    # Helpers that lost their last caller, under the name the removed call used:
+    # a renamed helper is found by its old one.
+    renamed = {}
+    for record in report["paths"]:
+        for verb, item in record["items"]:
+            if verb in MOVES:
+                renamed.setdefault((language(item.origin.path), short(item.origin.name)), []).append(item)
+    for (lang, word), uses in sorted(removed_words.items()):
+        seen = set()
+        for item in definitions.get((lang, word), []) + renamed.get((lang, word), []):
+            if item.kind not in {"fn", "def", "function"} or item.entry or (item.path, item.start) in seen:
                 continue
-            if not calls_of(item) and not any(item is a for a in added):
+            seen.add((item.path, item.start))
+            home = item.origin.path if item.origin is not None and short(item.origin.name) == word else item.path
+            paths = {path for path, qualified, local in uses if path == home or qualified or not local}
+            if paths and not calls_of(item) and not any(item is a for a in added):
                 report["lost_callers"].append({"item": item.label(), "last_seen": sorted(paths)})
 
     # Comments and documents that name a changed item.
@@ -944,6 +982,15 @@ def render(report, out):
     write(f"result: {'findings' if outcome(report) else 'clean'} ({counts})\n")
 
 
+def top_level(cwd):
+    """The work tree's top directory, so that paths are whole even where the
+    repository sets diff.relative; a bare repository stays where it is."""
+    try:
+        return git("rev-parse", "--show-toplevel", cwd=cwd).stdout.decode().strip()
+    except ValueError:
+        return cwd
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -954,8 +1001,12 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("-C", dest="cwd", default=".", help="repository directory")
     args = parser.parse_args(argv)
+    # The shared runner starts from this process's environment.
+    clean = git_environment()
+    os.environ.clear()
+    os.environ.update(clean)
     try:
-        cwd = args.cwd
+        cwd = top_level(args.cwd)
         if args.span:
             if args.base or args.head or ".." not in args.span:
                 parser.error("--range takes A..B and no --base or --head")
