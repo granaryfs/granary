@@ -71,9 +71,21 @@ On the client, a read-only mount has no credential at all.
   `crates/granary-client/src/mount.rs:1627-1646`).
 - One disk cache serves the whole mount, in the operator's trust domain
   (`crates/granary-client/src/cache.rs:47-53`).
-- One session lock covers every request, and the grain fetch interface
-  has no caller parameter (`crates/granary-fuse/src/filesystem.rs:103`,
-  `crates/granary-vfs/src/source.rs:55`).
+- One session lock covers reads, lookups and handle changes
+  (`crates/granary-fuse/src/filesystem.rs:103`). A read-only mount answers
+  `statfs` and extended-attribute queries without it
+  (`crates/granary-fuse/src/filesystem.rs:1382-1384`,
+  `crates/granary-fuse/src/filesystem.rs:452-487`).
+- Separately, the mount runs one FUSE callback worker, so it serves one
+  request at a time (`crates/granary-fuse/src/options.rs:74-77`).
+- The grain fetch interface has no caller parameter
+  (`crates/granary-vfs/src/source.rs:55`).
+- Besides the disk cache, a read-only mount keeps up to 8 verified grains
+  (4 MiB) in memory when the disk cache refuses them for space, and serves
+  later reads of those grains from memory with no caller check
+  (`crates/granary-client/src/mount/ram.rs:9-10`,
+  `crates/granary-client/src/mount/ram.rs:38-69`,
+  `crates/granary-client/src/mount.rs:1933-1948`).
 
 ## Constraints
 
@@ -167,12 +179,24 @@ Costs and risks:
 
 - It answers #242 with a no-go for a shared mount rather than a binding
   for one. #243 and #244 test callers on the same mount.
-- Each mount holds its own verified structure and cache. As an estimate,
-  the metadata budget charges 128 bytes per entry
-  (`crates/granary-client/src/resolve/budget.rs:43`). A tree of 800,000
-  entries charges 800,000 × 128 = 102,400,000 bytes, about 98 MiB, at
-  open. Ten callers would charge about 10 × 98 = 980 MiB on one host,
-  before caches.
+- Each mount holds its own verified structure and cache, and each runs
+  its own open under the metadata budget
+  (`crates/granary-client/src/mount.rs:1382-1395`). The budget charges the
+  metadata bytes fetched, 128 bytes per binmap entry (every grain and
+  structure node the binmap maps, not tree entries) and 512 bytes per
+  structure node, against 256 MiB
+  (`crates/granary-client/src/resolve.rs:1882-1907`,
+  `crates/granary-client/src/resolve/budget.rs:151-161`). As an estimate,
+  assume a tree of 800,000 entries with 720,000 files of 1.25 grains on
+  average, 80,000 directories of one leaf node each and 20-byte names.
+  That is 980,000 binmap entries: 125,440,000 bytes of entry charge,
+  48,020,000 bytes of shards, 40,960,000 bytes of node charge and about
+  63,300,000 bytes of node data, about 277,848,000 bytes in all. That is
+  over the 268,435,456-byte budget, so such a tree does not open. The
+  largest charge an open admits is about 262,000,000 bytes (250 MiB), a
+  tree of about 755,000 entries under the same assumptions. Ten callers
+  would then charge up to 10 × 250 = 2,500 MiB on one host, before caches.
+  The SMB sizing note for #225 shows the arithmetic.
 - Each caller still needs an enrolled credential, as in option A.
 
 ## Route by route
@@ -193,10 +217,13 @@ disposable fixtures. "Refuse" means a typed refusal and no bytes.
 | --- | --- |
 | Lookup, list and stat by the denied caller | Refuse, or hide the entry, for that caller only |
 | Cold read by the allowed caller, then the same file by the denied caller | Second read refused, including from warm disk and kernel caches |
-| `mmap` by the allowed caller, then a fault by the denied caller | Refused, or shown that the kernel never shares the page |
+| Cold read by the allowed caller while the disk cache is below its free-space reserve, then the same file by the denied caller | Second read refused, including from the in-memory fallback (`crates/granary-client/src/mount/tests/ram.rs:188-235` shows such grains served from memory) |
+| Two cold reads by the allowed caller that fill the in-memory fallback past 8 grains, then the denied caller | Refused for grains still held and for grains evicted and fetched again |
+| `mmap` by the allowed caller, then a fault by the denied caller | The denied caller gets no bytes. A page the kernel serves without calling the daemon fails the case: the read path has no caller to check (`crates/granary-fuse/src/filesystem.rs:1053-1067`, `crates/granary-client/src/mount.rs:1933-1945`) |
 | Kernel read-ahead and delayed reads | Attributed to the caller whose read caused them |
 | A handle opened by one caller and passed to the other | A stated rule, tested both ways |
-| Revoke the allowed caller while the other keeps reading | Next admission refused within #238's ceilings; the other caller unaffected |
+| Revoke the allowed caller, then a new read by that caller on the same session | The next protected admission is refused. Today a read on the same connection is still served after a revoke (`crates/granary-server/src/principal/tests.rs:602-623`) |
+| Revoke the allowed caller during a read in flight, and with its file warm in each cache | In-flight delivery and cached access stop within #238's two five-second ceilings; the other caller unaffected |
 | Stale session after expiry or a server restart | Refuse until a fresh verified session exists |
 | Reconnect after a network break | The same caller is re-verified before any read |
 | Audit | Each admitted and refused read names the caller and scope |
