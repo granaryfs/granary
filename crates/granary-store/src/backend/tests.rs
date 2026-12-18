@@ -102,6 +102,8 @@ fn listed_root_seq_accepts_only_a_canonical_name_one_level_below_the_prefix() {
     assert_eq!(seq("root/vol/CURRENT"), None);
     // Deeper than one component, the prefix itself, and another prefix.
     assert_eq!(seq("root/vol/junk/00000000000000000099"), None);
+    // A canonical first component does not admit a second one below it.
+    assert_eq!(seq("root/vol/00000000000000000099/junk"), None);
     assert_eq!(seq("root/vol"), None);
     assert_eq!(seq("root/volume/00000000000000000001"), None);
     assert_eq!(seq("root/other/00000000000000000001"), None);
