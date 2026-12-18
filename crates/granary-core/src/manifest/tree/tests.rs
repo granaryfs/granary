@@ -4779,3 +4779,91 @@ fn a_seeded_spill_claim_is_not_walked_again_and_nothing_else_is_skipped() {
         );
     }
 }
+
+// ---------------------------------------------- structure_children
+
+/// A leaf names its subdirectory roots and its files' spill roots, in
+/// entry order, and nothing for an inline file or a special entry.
+#[test]
+fn structure_children_of_a_leaf_names_dirs_and_spill_roots_only() {
+    let entries = vec![
+        DirEntry {
+            name: name("a-dir"),
+            kind: EntryKind::Dir {
+                child: gid("child"),
+            },
+        },
+        DirEntry {
+            name: name("b-fifo"),
+            kind: EntryKind::Fifo,
+        },
+        DirEntry {
+            name: name("c-inline"),
+            kind: EntryKind::File {
+                exec: false,
+                size: 7,
+                grains: FileGrains::Inline(vec![gref("inline", 7)]),
+            },
+        },
+        DirEntry {
+            name: name("d-spill"),
+            kind: EntryKind::File {
+                exec: false,
+                size: 9,
+                grains: FileGrains::Spill {
+                    grain_count: FILE_INLINE_MAX_REFS + 1,
+                    root: gid("spill"),
+                },
+            },
+        },
+    ];
+    let bytes = node::encode_dir_leaf(&entries).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        structure_children(&GrainId::of(&bytes), &bytes),
+        vec![gid("child"), gid("spill")]
+    );
+}
+
+#[test]
+fn structure_children_of_interior_and_index_names_every_child() {
+    let built =
+        build_dir(&fifo_entries(DIR_LEAF_MAX_ENTRIES + 1)).unwrap_or_else(|e| panic!("{e}"));
+    let interior = built
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == built.root)
+        .unwrap_or_else(|| panic!("root node"));
+    let leaves: Vec<GrainId> = dir_leaves(&built.nodes).iter().map(|(id, _)| *id).collect();
+    assert_eq!(structure_children(&interior.0, &interior.1), leaves);
+
+    let leaf = gid("grain-list-leaf");
+    let (index_id, index) = repeated_leaf_index(leaf, 2);
+    assert_eq!(structure_children(&index_id, &index), vec![leaf, leaf]);
+}
+
+/// The hash check and the decode each make a node name nothing, as does
+/// a node type with no structure children.
+#[test]
+fn structure_children_of_a_refused_node_is_empty() {
+    let (id, bytes) = dir_of_repeated_child(2, gid("child"));
+    assert_eq!(structure_children(&id, &bytes).len(), 2, "control");
+
+    assert!(
+        structure_children(&gid("other"), &bytes).is_empty(),
+        "id mismatch"
+    );
+
+    let mut truncated = bytes;
+    truncated.pop();
+    assert!(
+        structure_children(&GrainId::of(&truncated), &truncated).is_empty(),
+        "undecodable body"
+    );
+
+    let refs: Vec<GrainRef> = (0..2).map(|i| gref(&format!("r{i}"), 1)).collect();
+    let grain_leaf = node::encode_grain_list_leaf(&refs).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        structure_children(&GrainId::of(&grain_leaf), &grain_leaf).is_empty(),
+        "a grain-list leaf names no structure node"
+    );
+}

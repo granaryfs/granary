@@ -2264,3 +2264,52 @@ fn decision_sequence_decode_boundary() {
         }
     }
 }
+
+// ================================================================
+// Grammar::apply leaves the state unchanged on a refusal
+// ================================================================
+
+/// A refused record changes nothing, at every point of an entry's life:
+/// the state compares equal to the one before, and the record the
+/// refusal stood in front of still applies.
+#[test]
+fn grammar_apply_refusal_leaves_the_state_unchanged() {
+    let envelope = test_envelope();
+    let (decision, candidate) = standard_decision(&envelope, 1);
+    let mut grammar = Grammar::new();
+
+    let (early, _) = standard_decision(&envelope, 2);
+    let before = grammar.clone();
+    assert_eq!(
+        grammar.apply(&early),
+        Err(GrammarRule::Rule1SequencePosition)
+    );
+    assert_eq!(grammar, before, "refused first record");
+    assert_eq!(grammar.apply(&decision), Ok(()));
+
+    let landed_early = standard_landed(1, &candidate);
+    let before = grammar.clone();
+    assert_eq!(
+        grammar.apply(&landed_early),
+        Err(GrammarRule::Rule4OutcomePreconditions)
+    );
+    assert_eq!(grammar, before, "refused outcome on an unattested entry");
+    assert_eq!(grammar.apply(&standard_attestation(1, &candidate)), Ok(()));
+
+    let (concurrent, _) = standard_decision(&envelope, 2);
+    let before = grammar.clone();
+    assert_eq!(
+        grammar.apply(&concurrent),
+        Err(GrammarRule::Rule2ConcurrentEntry)
+    );
+    assert_eq!(grammar, before, "refused decision over an open entry");
+    assert_eq!(grammar.apply(&standard_landed(1, &candidate)), Ok(()));
+
+    let (replay, _) = standard_decision(&envelope, 2);
+    let before = grammar.clone();
+    assert_eq!(
+        grammar.apply(&replay),
+        Err(GrammarRule::Rule6LandedOperationReplay)
+    );
+    assert_eq!(grammar, before, "refused replay");
+}

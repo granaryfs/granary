@@ -46,3 +46,24 @@ fn v1_selection_and_text_vectors() {
     assert!(Row::parse(text.trim_end().as_bytes()).is_err());
     assert!(Row::parse(text.replace("\t3\t", "\t03\t").as_bytes()).is_err());
 }
+
+/// `parse_hex` takes only exact-width lowercase hex, the form `hex`
+/// writes; every other spelling of the same bytes is refused.
+#[test]
+fn parse_hex_accepts_only_exact_width_lowercase() {
+    let bytes = [0x00, 0x9a, 0xff];
+    let text = hex(&bytes);
+    assert_eq!(text, "009aff");
+    assert_eq!(parse_hex::<3>(&text), Ok(bytes));
+    for bad in [
+        "009AFF",     // uppercase
+        "009af",      // one digit short
+        "009aff0",    // one digit long
+        "",           // empty
+        "009agf",     // not a hex digit
+        "+09aff",     // sign accepted by from_str_radix
+        "009a\u{e9}", // non-ASCII with the right byte length
+    ] {
+        assert_eq!(parse_hex::<3>(bad), Err(InvalidDiscard), "{bad:?}");
+    }
+}

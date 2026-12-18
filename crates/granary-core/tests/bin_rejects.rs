@@ -10,7 +10,7 @@
 
 use granary_core::binfmt::{
     BIN_FIXED_HEADER_LEN, BIN_INDEX_ENTRY_LEN, BIN_MAX_BYTES, FRAME_COMP_MAX, MAX_GRAINS_PER_BIN,
-    PackedFrame, decode_bin, encode_bin, encode_frame_header,
+    PackedFrame, decode_bin, decode_bin_index, encode_bin, encode_frame_header,
 };
 use granary_core::encoding::{self, DecodeError, ObjectType};
 use granary_core::hash::{GRAIN_ID_BINARY_LEN, GrainId};
@@ -239,4 +239,114 @@ fn unknown_version_in_envelope_is_refused() {
         decode_bin(&bin),
         Err(DecodeError::UnknownVersion { version: 0x02 })
     ));
+}
+
+/// The index prefix of `valid_bin()`: header and two index entries, no
+/// frames.
+fn valid_index_prefix() -> Vec<u8> {
+    let mut bin = valid_bin();
+    bin.truncate(BIN_FIXED_HEADER_LEN + 2 * BIN_INDEX_ENTRY_LEN);
+    bin
+}
+
+#[test]
+fn index_prefix_decodes_to_the_full_bins_entries() {
+    let full = decode_bin(&valid_bin()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(decode_bin_index(&valid_index_prefix()), Ok(full));
+}
+
+/// The prefix must end where the index ends: the frames that follow it
+/// in a whole bin are trailing bytes here, and a byte short is truncated.
+#[test]
+fn index_prefix_short_and_long_are_refused_by_name() {
+    let bin = valid_bin();
+    let prefix = valid_index_prefix();
+    assert_eq!(
+        decode_bin_index(&bin),
+        Err(DecodeError::TrailingBytes {
+            remaining: bin.len() - prefix.len()
+        })
+    );
+    let mut short = prefix;
+    short.pop();
+    assert_eq!(decode_bin_index(&short), Err(DecodeError::Truncated));
+}
+
+/// Every index rule of the full decode also applies to the prefix alone.
+#[test]
+fn index_prefix_enforces_every_index_rule() {
+    let prefix = valid_index_prefix();
+    let id_pos = BIN_FIXED_HEADER_LEN;
+    let off_pos = id_pos + GRAIN_ID_BINARY_LEN;
+    let len_pos = off_pos + 8;
+    let second = BIN_FIXED_HEADER_LEN + BIN_INDEX_ENTRY_LEN;
+    let patch = |at: usize, with: &[u8]| {
+        let mut bad = prefix.clone();
+        bad[at..at + with.len()].copy_from_slice(with);
+        bad
+    };
+    let mut duplicate = prefix.clone();
+    duplicate.copy_within(id_pos..id_pos + GRAIN_ID_BINARY_LEN, second);
+    let cases: [(&str, Vec<u8>, DecodeError); 7] = [
+        (
+            "wrong type",
+            {
+                let mut bad = encoding::envelope(ObjectType::DirLeaf);
+                bad.extend_from_slice(&prefix[bad.len()..]);
+                bad
+            },
+            DecodeError::Invalid {
+                what: "object type (want bin)",
+            },
+        ),
+        (
+            "zero count",
+            patch(10, &0u32.to_be_bytes()),
+            DecodeError::Invalid {
+                what: "bin grain_count zero",
+            },
+        ),
+        (
+            "count over cap",
+            patch(10, &(MAX_GRAINS_PER_BIN + 1).to_be_bytes()),
+            DecodeError::CapExceeded {
+                what: "bin grain_count",
+                got: u64::from(MAX_GRAINS_PER_BIN + 1),
+                cap: u64::from(MAX_GRAINS_PER_BIN),
+            },
+        ),
+        (
+            "extent gap",
+            patch(off_pos + 7, &[prefix[off_pos + 7] + 1]),
+            DecodeError::Invalid {
+                what: "bin extent contiguity",
+            },
+        ),
+        (
+            "comp_len under header",
+            patch(len_pos, &9u32.to_be_bytes()),
+            DecodeError::Invalid {
+                what: "frame comp_len under header",
+            },
+        ),
+        (
+            "comp_len over cap",
+            patch(len_pos, &(FRAME_COMP_MAX + 1).to_be_bytes()),
+            DecodeError::CapExceeded {
+                what: "frame comp_len",
+                got: u64::from(FRAME_COMP_MAX + 1),
+                cap: u64::from(FRAME_COMP_MAX),
+            },
+        ),
+        (
+            "duplicate id",
+            duplicate,
+            DecodeError::Invalid {
+                what: "duplicate grain id in bin",
+            },
+        ),
+    ];
+    for (label, bytes, want) in cases {
+        assert_eq!(decode_bin_index(&bytes), Err(want), "{label}");
+    }
 }
