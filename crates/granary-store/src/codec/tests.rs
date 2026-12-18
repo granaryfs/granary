@@ -378,6 +378,86 @@ fn over_cap_declared_length_is_refused_before_decompression() {
     ));
 }
 
+/// Law 3 holds through a REUSED buffer: the destination zstd writes to
+/// is the frame's declaration, not whatever length the caller's buffer
+/// already has. A 100-byte grain under-declared as 99 is refused with
+/// the opaque `FrameInvalid` exact capacity gives, even when the buffer
+/// a previous, larger frame left behind has room for all 100 bytes.
+/// Handing zstd the whole buffer would let it write the 100 and answer
+/// `DeclaredLengthMismatch` instead.
+#[test]
+fn a_reused_buffer_does_not_widen_the_destination_past_the_declaration() {
+    let mut c = codec();
+    let mut under = c
+        .compress_grain(&testkit::fill(14, 100))
+        .unwrap_or_else(|e| panic!("{e}"));
+    under[5..9].copy_from_slice(&99u32.to_be_bytes());
+    let mut out = vec![0xAA_u8; 4096];
+    assert!(
+        matches!(
+            c.decompress_frame_into(&under, &mut out),
+            Err(CodecError::FrameInvalid)
+        ),
+        "an under-declared frame must be refused at its declaration's capacity"
+    );
+}
+
+/// The slice `decompress_frame_into` returns is exactly the grain, the
+/// caller's buffer is grown to fit and never shrunk, and a header the
+/// codec refuses through `decompress_frame` is refused the same way
+/// through the buffer-reusing form.
+#[test]
+fn decompress_frame_into_returns_exactly_the_grain_and_keeps_the_buffer() {
+    let mut c = codec();
+    let large = testkit::fill(15, 5000);
+    let small = testkit::fill(16, 300);
+    let large_frame = c.compress_grain(&large).unwrap_or_else(|e| panic!("{e}"));
+    let small_frame = c.compress_grain(&small).unwrap_or_else(|e| panic!("{e}"));
+
+    let mut out = Vec::new();
+    let got = c
+        .decompress_frame_into(&large_frame, &mut out)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(got, large.as_slice());
+    assert_eq!(out.len(), large.len(), "an empty buffer grows to the grain");
+
+    let got = c
+        .decompress_frame_into(&small_frame, &mut out)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        got,
+        small.as_slice(),
+        "the slice is the smaller grain alone, not the larger grain's tail"
+    );
+    assert_eq!(
+        out.len(),
+        large.len(),
+        "the buffer keeps its length for the next frame"
+    );
+
+    let truncated_header = &small_frame[..FRAME_HEADER_LEN - 1];
+    assert!(matches!(
+        c.decompress_frame_into(truncated_header, &mut out),
+        Err(CodecError::Header(_))
+    ));
+    let mut nonzero_framing = small_frame;
+    nonzero_framing[0] = 1;
+    assert!(matches!(
+        (
+            c.decompress_frame(&nonzero_framing),
+            c.decompress_frame_into(&nonzero_framing, &mut out)
+        ),
+        (
+            Err(CodecError::Header(DecodeError::UnsupportedFraming {
+                framing: 1
+            })),
+            Err(CodecError::Header(DecodeError::UnsupportedFraming {
+                framing: 1
+            }))
+        )
+    ));
+}
+
 /// zstd Ok is NOT integrity — measured: ~99% of mid-frame
 /// corruptions decompress silently. This test
 /// documents the contract the caller must honour: a corrupted

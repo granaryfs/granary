@@ -203,3 +203,43 @@ fn ambient_proxy_variables_are_reported_by_name_only() {
     assert_eq!(ambient_proxy_variables(&env), ["HTTPS_PROXY", "http_proxy"]);
     assert!(ambient_proxy_variables(&|_| None).is_empty());
 }
+
+/// The two boolean options the connector applies accept only `true` and
+/// `false`. Any other value is refused naming the key, never read as
+/// `false`: an `AllowHttp` the connector misread as `false` would turn a
+/// plain-HTTP endpoint into a connect failure, and a misread `true` would
+/// let it through.
+#[test]
+fn a_boolean_option_that_is_not_true_or_false_is_refused_by_name() {
+    for key in [ClientConfigKey::AllowHttp, ClientConfigKey::Http1Only] {
+        for value in ["yes", "1", "TRUE", ""] {
+            let options = ClientOptions::default().with_config(key, value);
+            let reason = client(&options).expect_err("a non-boolean flag must refuse");
+            assert!(
+                reason.contains(&format!("{key:?}")) && reason.contains("not a boolean"),
+                "{key:?} = {value:?}: {reason}"
+            );
+        }
+        for value in ["true", "false"] {
+            let options = ClientOptions::default().with_config(key, value);
+            assert!(
+                client(&options).is_ok(),
+                "{key:?} = {value:?}: {:?}",
+                client(&options).err()
+            );
+        }
+    }
+}
+
+/// A `Timeout` or `ConnectTimeout` the duration parser refuses refuses the
+/// whole client, rather than leaving reqwest's default in place.
+#[test]
+fn an_unreadable_timeout_option_refuses_the_client() {
+    for key in [ClientConfigKey::Timeout, ClientConfigKey::ConnectTimeout] {
+        let options = ClientOptions::default().with_config(key, "ten seconds");
+        assert!(
+            client(&options).is_err(),
+            "{key:?} with an unreadable duration was accepted"
+        );
+    }
+}

@@ -588,6 +588,184 @@ async fn get_bin_refuses_over_the_cap_and_accepts_exactly_at_it() {
     }
 }
 
+// ------------------------------------------- caller-provided caps
+
+/// A read refused by the cap it was handed: `OverCap`, naming that cap.
+/// Naming the cap is what tells a caller's cap from the kind's format
+/// ceiling when both would refuse.
+#[track_caller]
+fn assert_over_cap(got: &Result<usize, RootStoreError>, cap: u64, what: &str) {
+    match got {
+        Err(RootStoreError::RefusedResponse {
+            reason,
+            kind: RefusalKind::OverCap,
+        }) => assert!(
+            reason.contains(&format!("the {cap}-byte cap")),
+            "{what} must be refused by the {cap}-byte cap: {reason}"
+        ),
+        other => panic!("{what} must be refused as over the cap, got {other:?}"),
+    }
+}
+
+/// `get_bin_bounded` reads under the SMALLER of the caller's cap and
+/// `BIN_MAX_BYTES`. The caller's cap binds one byte under the body and
+/// admits the body exactly at it; a caller's cap above the bin ceiling
+/// does not lift it, so a bin advertising one byte past the ceiling is
+/// refused at the ceiling even under `u64::MAX`.
+#[tokio::test]
+async fn get_bin_bounded_reads_under_the_smaller_of_the_callers_cap_and_the_bin_ceiling() {
+    let digest = *GrainId::of(b"a bin read under a caller's cap").digest();
+    let key = format!("bins/{}", fanout_hex(&digest));
+
+    let (mem, store) = fresh();
+    plant(&mem, &key, 100).await;
+    assert_over_cap(
+        &store.get_bin_bounded(&digest, 99).await.map(|v| v.len()),
+        99,
+        "a 100-byte bin under a 99-byte caller cap",
+    );
+    assert_over_cap(
+        &store.get_bin_bounded(&digest, 0).await.map(|v| v.len()),
+        0,
+        "a 100-byte bin under a zero caller cap",
+    );
+    assert_eq!(
+        store.get_bin_bounded(&digest, 100).await.map(|v| v.len()),
+        Ok(100),
+        "a bin exactly at the caller's cap is returned whole"
+    );
+
+    let h = hostile(Hostility {
+        lie_size: Some(BIN_MAX_BYTES + 1),
+        chunk: READ_BUFFER,
+        ..Hostility::default()
+    });
+    plant(&h.mem, &key, 64).await;
+    assert_over_cap(
+        &h.store
+            .get_bin_bounded(&digest, u64::MAX)
+            .await
+            .map(|v| v.len()),
+        BIN_MAX_BYTES,
+        "a bin advertising one byte past the bin ceiling under an unbounded caller cap",
+    );
+
+    let missing = *GrainId::of(b"a bin nobody stored").digest();
+    assert_eq!(
+        store.get_bin_bounded(&missing, 100).await,
+        Err(RootStoreError::NotFound)
+    );
+}
+
+/// `get_meta_bounded` reads under the smaller of the caller's cap and
+/// `META_MAX_BYTES`, and validates the volume name before it builds a
+/// key, as every other volume-taking method does.
+#[tokio::test]
+async fn get_meta_bounded_reads_under_the_smaller_of_the_callers_cap_and_the_meta_ceiling() {
+    let id = GrainId::of(b"a meta object read under a caller's cap");
+    let key = format!("meta/vol-cap/{}", fanout_hex(id.digest()));
+
+    let (mem, store) = fresh();
+    plant(&mem, &key, 100).await;
+    assert_over_cap(
+        &store
+            .get_meta_bounded("vol-cap", &id, 99)
+            .await
+            .map(|v| v.len()),
+        99,
+        "a 100-byte meta object under a 99-byte caller cap",
+    );
+    assert_eq!(
+        store
+            .get_meta_bounded("vol-cap", &id, 100)
+            .await
+            .map(|v| v.len()),
+        Ok(100),
+        "a meta object exactly at the caller's cap is returned whole"
+    );
+
+    let h = hostile(Hostility {
+        lie_size: Some(META_MAX_BYTES + 1),
+        chunk: READ_BUFFER,
+        ..Hostility::default()
+    });
+    plant(&h.mem, &key, 64).await;
+    assert_over_cap(
+        &h.store
+            .get_meta_bounded("vol-cap", &id, u64::MAX)
+            .await
+            .map(|v| v.len()),
+        META_MAX_BYTES,
+        "a meta object advertising one byte past the meta ceiling under an unbounded caller cap",
+    );
+
+    for bad in ["a/b", "../escape", "", "UPPER"] {
+        assert!(
+            matches!(
+                store.get_meta_bounded(bad, &id, 100).await,
+                Err(RootStoreError::InvalidVolume { .. })
+            ),
+            "get_meta_bounded({bad:?}) must refuse the name"
+        );
+    }
+}
+
+/// `get_root_bounded` reads under the smaller of the caller's cap and
+/// `ROOT_MAX_BYTES`, answers `NotFound` for an absent seq, and validates
+/// the volume name before it builds a key.
+#[tokio::test]
+async fn get_root_bounded_reads_under_the_smaller_of_the_callers_cap_and_the_root_ceiling() {
+    let key = "root/vol-cap/00000000000000000001";
+
+    let (mem, store) = fresh();
+    plant(&mem, key, 100).await;
+    assert_over_cap(
+        &store
+            .get_root_bounded("vol-cap", 1, 99)
+            .await
+            .map(|v| v.len()),
+        99,
+        "a 100-byte root under a 99-byte caller cap",
+    );
+    assert_eq!(
+        store
+            .get_root_bounded("vol-cap", 1, 100)
+            .await
+            .map(|v| v.len()),
+        Ok(100),
+        "a root exactly at the caller's cap is returned whole"
+    );
+    assert_eq!(
+        store.get_root_bounded("vol-cap", 2, 100).await,
+        Err(RootStoreError::NotFound)
+    );
+
+    let h = hostile(Hostility {
+        lie_size: Some(ROOT_MAX_BYTES + 1),
+        chunk: READ_BUFFER,
+        ..Hostility::default()
+    });
+    plant(&h.mem, key, 64).await;
+    assert_over_cap(
+        &h.store
+            .get_root_bounded("vol-cap", 1, u64::MAX)
+            .await
+            .map(|v| v.len()),
+        ROOT_MAX_BYTES,
+        "a root advertising one byte past the root ceiling under an unbounded caller cap",
+    );
+
+    for bad in ["a/b", "../escape", "", "UPPER"] {
+        assert!(
+            matches!(
+                store.get_root_bounded(bad, 1, 100).await,
+                Err(RootStoreError::InvalidVolume { .. })
+            ),
+            "get_root_bounded({bad:?}) must refuse the name"
+        );
+    }
+}
+
 // ------------------------------------- get_bin_range: the extent gate
 //
 // **WHAT THESE FOUR CHECKS ARE DEFENDING, stated accurately rather than
