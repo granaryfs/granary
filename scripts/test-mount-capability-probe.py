@@ -36,9 +36,12 @@ FIXTURE = r'''
 case $0 in *mount-capability-probe.sh) ;; *) return 0 ;; esac
 selftest=$GRANARY_SELFTEST_DIR
 mode=${GRANARY_SELFTEST_MODE:-}
+real_grep=$GRANARY_SELFTEST_REAL_GREP
 arm() { : > "$selftest/armed"; }
 # Once a fault is armed, the probe's polling runs about 50 times faster.
+# grep-error arms once the holder's go file exists.
 sleep() {
+    if [ "$mode" = grep-error ] && compgen -G "$TMPDIR/tmp.*/go" >/dev/null; then arm; fi
     if [ -e "$selftest/armed" ]; then command sleep 0.002; else command sleep "$@"; fi
 }
 # holder-stuck: once the go file exists, the holder ($!) stays listed.
@@ -52,7 +55,7 @@ jobs() {
     builtin jobs "$@" || return
     if [ "${1:-}" = -p ] && [ -e "$selftest/ghost" ]; then
         ghost=$(cat "$selftest/ghost")
-        builtin jobs -p | grep -qx -- "$ghost" || printf '%s\n' "$ghost"
+        builtin jobs -p | "$real_grep" -qx -- "$ghost" || printf '%s\n' "$ghost"
     fi
 }
 # Records each wait; waiting on a job that is still listed would block, so
@@ -61,7 +64,7 @@ wait() {
     local listing
     builtin jobs >/dev/null
     listing=$(jobs -p)
-    if printf '%s\n' "$listing" | grep -qx -- "$1"; then
+    if printf '%s\n' "$listing" | "$real_grep" -qx -- "$1"; then
         printf 'blocked %s\n' "$1" >> "$selftest/waits"
         return 1
     fi
@@ -77,13 +80,19 @@ kill() {
         kill-race:-KILL)
             # The job exits just before the SIGKILL attempt, which then fails.
             builtin kill -KILL "$2" 2>/dev/null || return 1
-            while builtin jobs >/dev/null && builtin jobs -p | grep -qx -- "$2"; do
+            while builtin jobs >/dev/null && builtin jobs -p | "$real_grep" -qx -- "$2"; do
                 n=$((n + 1)); [ "$n" -lt 500 ] || break
                 command sleep 0.01
             done
             return 1
             ;;
-        *:-TERM) [ "$mode" != stall ] || arm ;;
+        *:-TERM)
+            case $mode in
+                stall | grep-error) arm ;;
+                # From the first shutdown on, the mount table cannot be read.
+                mountinfo-error) : > "$selftest/stopping" ;;
+            esac
+            ;;
     esac
     builtin kill "$@"
 }
@@ -100,6 +109,7 @@ for ((i = 0; i < ${#args[@]}; i++)); do
     if [ "${args[i]}" = mount ]; then view=${args[i + 2]}; break; fi
 done
 [ -n "$view" ] || exec "$real" "$@"
+printf 'prefetch-env=%s\n' "${GRANARY_NO_MANIFEST_PREFETCH-unset}" >> "$selftest/gran-env"
 n=$(grep -c ' mount example ' "$selftest/gran-calls")
 case "${GRANARY_SELFTEST_GRAN:-}:$n" in
     stall-first:1 | stall-second:2)
@@ -156,6 +166,63 @@ exec "$GRANARY_SELFTEST_REAL_AWK" "$@"
 '''
 
 
+# Stand-ins on PATH for tools the probe runs, each faulty in one mode of
+# GRANARY_SELFTEST_TOOL and otherwise the real tool.
+TOOLS = {
+    # errno-exit: the errno probe prints its errno, then exits 1.
+    # mountinfo-error: once shutdown starts, reading the mount table fails.
+    "python3": r'''#!/bin/bash
+real=$GRANARY_SELFTEST_REAL_PYTHON3
+case "${GRANARY_SELFTEST_TOOL:-}" in
+    errno-exit)
+        op=${*: -2:1}
+        if [ "$#" -ge 3 ] && { [ "$op" = create ] || [ "$op" = stat ]; }; then
+            "$real" "$@"
+            exit 1
+        fi
+        ;;
+    mountinfo-error)
+        if [ -e "$GRANARY_SELFTEST_DIR/stopping" ] && [ "$#" -eq 3 ] && [ "$2" = - ] &&
+            [ "${3##*/}" = view ]; then
+            echo "simulated failure reading /proc/self/mountinfo" >&2
+            exit 1
+        fi
+        ;;
+esac
+exec "$real" "$@"
+''',
+    # cat-exit: reading the remount's new name prints it, then exits 1.
+    "cat": r'''#!/bin/bash
+if [ "${GRANARY_SELFTEST_TOOL:-}" = cat-exit ] && [ "${!###*/}" = new-in-gen2 ]; then
+    "$GRANARY_SELFTEST_REAL_CAT" "$@"
+    exit 1
+fi
+exec "$GRANARY_SELFTEST_REAL_CAT" "$@"
+''',
+    # grep-error: the job-table lookup's grep fails with status 2.
+    "grep": r'''#!/bin/bash
+if [ "${GRANARY_SELFTEST_TOOL:-}" = grep-error ] && [ "${1:-}" = -qx ]; then exit 2; fi
+exec "$GRANARY_SELFTEST_REAL_GREP" "$@"
+''',
+    # find-fail: find lists the tree, then exits 1.
+    "find": r'''#!/bin/bash
+if [ "${GRANARY_SELFTEST_TOOL:-}" = find-fail ]; then
+    "$GRANARY_SELFTEST_REAL_FIND" "$@"
+    exit 1
+fi
+exec "$GRANARY_SELFTEST_REAL_FIND" "$@"
+''',
+    # newline-name: javac also leaves a file whose name holds a newline.
+    "javac": r'''#!/bin/bash
+"$GRANARY_SELFTEST_REAL_JAVAC" "$@" || exit
+if [ "${GRANARY_SELFTEST_TOOL:-}" = newline-name ] && [ "${1:-}" = -d ]; then
+    printf 'x\n' > "$2/odd
+name"
+fi
+''',
+}
+
+
 def unescape(field):
     return re.sub(rb"\\([0-3][0-7][0-7])", lambda m: bytes([int(m.group(1), 8)]), field)
 
@@ -208,6 +275,8 @@ class Run:
         self.waits = (root / "waits").read_text().split() if (root / "waits").exists() else []
         self.gran_calls = ((root / "gran-calls").read_text().splitlines()
                            if (root / "gran-calls").exists() else [])
+        self.gran_env = ((root / "gran-env").read_text().splitlines()
+                         if (root / "gran-env").exists() else [])
         self.mounts_left = []
         self.session_left = False
         self.processes = ""
@@ -233,10 +302,11 @@ class ProbeTest(unittest.TestCase):
             raise RuntimeError("set GRANARY_PROBE_BIN to a directory holding gran and granary-server")
         cls.real = os.path.realpath(real)
         cls.real_awk = shutil.which("awk")
+        cls.real_tools = {name: shutil.which(name) for name in TOOLS}
         if PROBE.name != "mount-capability-probe.sh":
             raise RuntimeError("GRANARY_PROBE_SCRIPT must keep the probe's file name")
 
-    def run_probe(self, *, mode="", gran="", awk="", files=None, tmpdir="plain",
+    def run_probe(self, *, mode="", gran="", awk="", tool="", files=None, tmpdir="plain",
                   env=None, timeout=150):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(os.path.realpath(raw))
@@ -248,6 +318,9 @@ class ProbeTest(unittest.TestCase):
             (bin_dir / "granary-server").symlink_to(Path(self.real) / "granary-server")
             (tools / "awk").write_text(AWK)
             (tools / "awk").chmod(0o755)
+            for name, text in TOOLS.items():
+                (tools / name).write_text(text)
+                (tools / name).chmod(0o755)
             (root / "filter.py").write_text(FILTER)
             (root / "fixture.sh").write_text(FIXTURE)
             (root / "real").mkdir()
@@ -263,8 +336,10 @@ class ProbeTest(unittest.TestCase):
             child_env.update(
                 PATH=f"{tools}:{os.environ['PATH']}", TMPDIR=tmp, BASH_ENV=str(root / "fixture.sh"),
                 GRANARY_SELFTEST_DIR=str(root), GRANARY_SELFTEST_MODE=mode,
-                GRANARY_SELFTEST_GRAN=gran, GRANARY_SELFTEST_AWK=awk,
+                GRANARY_SELFTEST_GRAN=gran, GRANARY_SELFTEST_AWK=awk, GRANARY_SELFTEST_TOOL=tool,
                 GRANARY_SELFTEST_REAL=self.real, GRANARY_SELFTEST_REAL_AWK=self.real_awk)
+            child_env.update({f"GRANARY_SELFTEST_REAL_{name.upper()}": path
+                              for name, path in self.real_tools.items()})
             if files is not None:
                 child_env["GRANARY_PROBE_FILES"] = str(files)
             child_env.update(env or {})
@@ -426,6 +501,49 @@ class ProbeTest(unittest.TestCase):
                 run = self.run_probe(files=files)
                 self.assert_clean_pass(run)
                 self.assertEqual(run.results("files published"), [published], run)
+
+
+    # Round 3.
+
+    def test_r3_1_errno_checks_fail_on_a_nonzero_exit(self):
+        run = self.run_probe(tool="errno-exit")
+        self.assertNotEqual(run.rc, 0, run)
+        self.assertEqual(run.results("create refused with EROFS"), ["FAILED: exit status 1: 30"], run)
+        self.assertEqual(run.results("new name after publish (errno)"),
+                         ["FAILED: exit status 1: 2"], run)
+
+    def test_r3_1_remount_read_fails_on_a_nonzero_exit(self):
+        run = self.run_probe(tool="cat-exit")
+        self.assertNotEqual(run.rc, 0, run)
+        self.assertEqual(run.results("new name after remount"), ["FAILED: exit status 1: second"], run)
+
+    def test_r3_2_grep_error_does_not_count_as_gone(self):
+        run = self.run_probe(mode="grep-error", tool="grep-error")
+        self.assertNotEqual(run.rc, 0, run)
+        self.assertIn("job_gone: grep failed with status 2", run.err, run)
+        self.assertNotIn("blocked", run.waits, run)
+        self.assertEqual(run.mounts_left, [], run)
+
+    def test_r3_3_unreadable_mount_table_is_reported(self):
+        run = self.run_probe(mode="mountinfo-error", tool="mountinfo-error")
+        self.assertNotEqual(run.rc, 0, run)
+        self.assertIn("simulated failure reading /proc/self/mountinfo", run.err, run)
+        self.assertIn("cleanup could not read the mount table (status 1)", run.err, run)
+        self.assertEqual(run.mounts_left, [], run)
+
+    def test_r3_4_failed_find_fails_the_file_count(self):
+        run = self.run_probe(tool="find-fail")
+        self.assertNotEqual(run.rc, 0, run)
+        self.assertEqual(run.results("files published"), ["FAILED: find failed"], run)
+
+    def test_r3_4_a_name_with_a_newline_counts_once(self):
+        run = self.run_probe(tool="newline-name")
+        self.assertEqual(run.results("files published"), ["7"], run)
+
+    def test_r3_5_prefetch_opt_out_is_not_inherited(self):
+        run = self.run_probe(env={"GRANARY_NO_MANIFEST_PREFETCH": "1"})
+        self.assert_clean_pass(run)
+        self.assertEqual(run.gran_env, ["prefetch-env=unset"] * 2, run)
 
 
 if __name__ == "__main__":

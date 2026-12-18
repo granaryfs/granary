@@ -28,11 +28,17 @@ server_pid='' mount_pid='' holder_pid='' failures=0
 # Shutdown follows stop_server in scripts/granary-demo.sh: a child counts as
 # gone once it has left this shell's job table, since kill -0 still succeeds
 # on an unreaped child.
+# Fails, and never reports the job gone, when the job table or grep fails.
 job_gone() {
-    local listing
-    jobs >/dev/null || return 1
-    listing=$(jobs -p) || return 1
-    ! printf '%s\n' "$listing" | grep -qx -- "$1"
+    local listing status=0
+    jobs >/dev/null || return 2
+    listing=$(jobs -p) || return 2
+    printf '%s\n' "$listing" | grep -qx -- "$1" || status=$?
+    case $status in
+        0) return 1 ;;
+        1) return 0 ;;
+        *) echo "job_gone: grep failed with status $status for pid $1" >&2; return 2 ;;
+    esac
 }
 # Wait up to $2 tenths of a second for job $1 to exit.
 wait_gone() {
@@ -75,7 +81,8 @@ stop_job() {
     wait "$1" || status=$?
     return "$status"
 }
-# Prints the options of the FUSE mount at $1, or fails if there is none.
+# Prints the options of the FUSE mount at $1. Exits 3 if no row matches;
+# any other failure means the mount table could not be read.
 # Field 5 of mountinfo is decoded as mountinfo_unescape in
 # crates/granary-cli/src/attach/mount_table.rs decodes it (\ooo with a first
 # digit 0-3 becomes that byte) and compared with the path as bytes.
@@ -94,24 +101,31 @@ with open("/proc/self/mountinfo", "rb") as f:
                 and (fstype == b"fuse" or fstype.startswith(b"fuse.")):
             print(fields[5].decode(), fstype.decode(), rest[2].decode())
             sys.exit(0)
-sys.exit(1)
+sys.exit(3)
 PY
 }
 # Every step runs even if an earlier one fails; a failed step makes the exit
 # status nonzero. The work directory is removed only once nothing is
 # mounted on the view.
 cleanup() {
-    local status=$? kept=''
+    local status=$? kept='' listed=0
     if [ -n "$holder_pid" ]; then stop_job "$holder_pid" 20 || status=1; fi
     # --shutdown-bound defaults to 30 s.
     if [ -n "$mount_pid" ]; then stop_job "$mount_pid" 350 || status=1; fi
-    if mount_options "$view" >/dev/null 2>&1; then
+    mount_options "$view" >/dev/null || listed=$?
+    if [ "$listed" -eq 0 ]; then
         # As scripts/blocked-stderr.sh does, bound the lazy detach.
         timeout -s KILL 5 umount -l -- "$view" || echo "cleanup could not detach $view" >&2
-        if mount_options "$view" >/dev/null 2>&1; then
+        listed=0
+        mount_options "$view" >/dev/null || listed=$?
+        if [ "$listed" -eq 0 ]; then
             echo "cleanup left a mount on $view; keeping $work" >&2
             kept=1 status=1
         fi
+    fi
+    if [ "$listed" -ne 0 ] && [ "$listed" -ne 3 ]; then
+        echo "cleanup could not read the mount table (status $listed); keeping $work" >&2
+        kept=1 status=1
     fi
     if [ -n "$server_pid" ]; then stop_job "$server_pid" 100 || status=1; fi
     if [ -z "$kept" ]; then rm -rf -- "$work"; fi
@@ -154,11 +168,22 @@ generation() {
         gen="read failed: $(cat "$work/check.out")"
     fi
 }
-# Sets errno to the errno of creating ($2 = create) or of stat on ($2 =
-# stat) the path $3, or 0 on success, run as check $1. The create is the
-# probe scripts/unit-check.sh runs against its read-only mount.
-errno_of() {
-    bounded "$1" python3 -I - "$2" "$3" <<'PY' || :
+# Check $1 passes when the command after $2 exits 0 and prints $2; a
+# nonzero status fails it whatever the command printed.
+expect_output() {
+    local name=$1 want=$2 status=0
+    shift 2
+    bounded "$name" "$@" || status=$?
+    if [ "$status" -ne 0 ]; then
+        fail "$name" "exit status $status: $(cat "$work/check.out")"
+    else
+        expect "$name" "$(cat "$work/check.out")" "$want"
+    fi
+}
+# Prints the errno of creating (argument create) or of stat on (argument
+# stat) a path, or 0 on success. The create is the probe
+# scripts/unit-check.sh runs against its read-only mount.
+errno_py='
 import os, sys
 op, path = sys.argv[1:]
 try:
@@ -169,9 +194,7 @@ try:
     print(0)
 except OSError as e:
     print(e.errno)
-PY
-    errno=$(cat "$work/check.out")
-}
+'
 now_ms() { date +%s%3N; }
 
 HOME=$work/home; export HOME; mkdir "$HOME"
@@ -220,7 +243,12 @@ for i in range(count):
     with open(os.path.join(d, f"f{i % 100:02}"), "wb") as f:
         f.write(i.to_bytes(8, "big") * 8)
 PY
-result "files published" "$(find "$src" -type f | wc -l)"
+# One byte per file, so a name with a newline counts once.
+if find "$src" -type f -printf . > "$work/file-count"; then
+    result "files published" "$(wc -c < "$work/file-count")"
+else
+    fail "files published" "find failed"
+fi
 
 publish() {
     "$gran" publish "$work/store" "$src" example --publish-mode legacy-server \
@@ -233,9 +261,12 @@ key=$(sed -n 's/^generated publishing key: \([0-9a-f]\{64\}\)$/\1/p' "$work/publ
 mkdir "$view" "$work/cache"
 start_mount() {
     local t0 n; t0=$(now_ms)
-    # Text logs on stdout whatever the environment asks, so the startup
-    # counters are in mount.log in the form stop_mount reads.
-    env -u GRANARY_LOG_FILE -u GRANARY_LOG_CONFIG "$gran" --log-format text \
+    # Telemetry goes to stderr unless a log file is configured (see
+    # crates/granary-cli/src/main.rs), so with no log file or log
+    # configuration and text format the startup counters reach mount.log in
+    # the form stop_mount reads. GRANARY_NO_MANIFEST_PREFETCH is unset so the
+    # mount keeps the default startup prefetch the profile measures.
+    env -u GRANARY_LOG_FILE -u GRANARY_LOG_CONFIG -u GRANARY_NO_MANIFEST_PREFETCH "$gran" --log-format text \
         --log-filter warn,granary_client::event=info mount example "$view" --endpoint "$endpoint" --pin "$pin" \
         --root-key "ed25519:$key" --cache-dir "$work/cache" --foreground > "$work/mount.log" 2>&1 &
     mount_pid=$!
@@ -297,8 +328,7 @@ check "JVM class path" java -cp "$view/java" Hello
 check "JVM jar" java -jar "$view/java/hello.jar"
 check "mmap read (8 MiB)" python3 -I -c 'import hashlib, mmap, sys; f = open(sys.argv[1], "rb"); m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ); sys.exit("MISMATCH") if hashlib.sha256(m).hexdigest() != sys.argv[2] else print("sha256 matches")' "$view/data/blob" "$gen1"
 # 30 is EROFS, the errno scripts/unit-check.sh expects.
-errno_of "create refused with EROFS" create "$view/written"
-expect "create refused with EROFS" "$errno" 30
+expect_output "create refused with EROFS" 30 python3 -I -c "$errno_py" create "$view/written"
 
 # Hold a descriptor and a mapping across a second publication. Both sides
 # wait with a deadline, and this script stops waiting if the holder exits.
@@ -338,14 +368,12 @@ expect "held mapping after publish" "$(sed -n 's/^held mapping //p' "$work/holde
 generation "new open after publish" "$view/data/blob"
 expect "new open after publish" "$gen" gen1
 # 2 is ENOENT; any other errno is a failure, not "not visible".
-errno_of "new name after publish (errno)" stat "$view/data/new-in-gen2"
-expect "new name after publish (errno)" "$errno" 2
+expect_output "new name after publish (errno)" 2 python3 -I -c "$errno_py" stat "$view/data/new-in-gen2"
 stop_mount
 start_mount
 generation "after remount" "$view/data/blob"
 expect "after remount" "$gen" gen2
-bounded "new name after remount" cat -- "$view/data/new-in-gen2" || :
-expect "new name after remount" "$(cat "$work/check.out")" second
+expect_output "new name after remount" second cat -- "$view/data/new-in-gen2"
 check "exec after remount" "$view/bin/hello"
 stop_mount
 [ "$failures" -eq 0 ] || { echo "$failures check(s) FAILED" >&2; exit 1; }

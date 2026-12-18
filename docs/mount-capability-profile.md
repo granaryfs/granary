@@ -198,8 +198,10 @@ probe's few files. At 300,006 files the second mount, which opens the
 second revision, took more than twice as long as the first; the cause was
 not investigated. The server ran on the same host, so these times
 include HTTP and TLS but almost no network delay. The mounts used the
-default startup manifest prefetch, and the second mount reused the first
-mount's cache directory.
+default startup manifest prefetch: the probe unsets
+`GRANARY_NO_MANIFEST_PREFETCH` for each mount, so a caller's opt-out
+cannot turn it off. The second mount reused the first mount's cache
+directory.
 
 The probe also prints the mount's own startup counters, which count the
 objects the open asked for whether or not the cache had them. On the
