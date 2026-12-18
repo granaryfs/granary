@@ -25,6 +25,81 @@ guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
 
 
+CUSTODY = "          GRANARY_REQUIRE_DISCARD_CUSTODY: '1'"
+
+
+def job_block(lines, job):
+    """The lines of `job` in ci.yml, comments removed, up to the next job."""
+    start = lines.index(f"  {job}:")
+    end = next(
+        (index for index in range(start + 1, len(lines))
+         if lines[index].startswith("  ") and not lines[index].startswith("    ")),
+        len(lines),
+    )
+    return lines[start + 1 : end]
+
+
+def custody_steps(ci, job):
+    """The first line of each step in `job` whose own `env:` sets the custody flag.
+
+    A step starts at its `- ` marker, as in check-ci-freshness.py's `steps`.
+    Its `env:` may be a later key (`        env:`) or its first key
+    (`      - env:`), as check-fork-guard.py's `public_sequence` accepts.
+    A flag at job level, on another step or outside an `env:` mapping is not
+    on the lane step, so it is not counted.
+    """
+    lines = [line.partition("#")[0].rstrip() for line in ci.splitlines()]
+    found = []
+    step = []
+    for line in [*job_block(lines, job), "      - end"]:
+        if line.startswith("      - "):
+            if step:
+                env = next((index for index, text in enumerate(step)
+                            if text in ("        env:", "      - env:")), None)
+                mapping = []
+                for text in step[env + 1 :] if env is not None else []:
+                    if text and not text.startswith("          "):
+                        break
+                    mapping.append(text)
+                if CUSTODY in mapping:
+                    found.append(step[0].strip())
+            step = [line]
+        elif step:
+            step.append(line)
+    return found
+
+
+def custody_problems(ci):
+    """For each overlay job whose custody wiring is wrong, the reasons.
+
+    "spelling": a line names the flag but is not exactly CUSTODY.
+    "unattributed": the job has more lines naming the flag than custody_steps
+    attributes to a step's own `env:` (a `with:` paste, a `- Env:` key).
+    "steps": the flagged steps are not exactly the client part's lane step.
+    """
+    lines = [line.partition("#")[0].rstrip() for line in ci.splitlines()]
+    problems = {}
+    for part, job, custody in (("client", "overlay-faults", True), ("server", "overlay-faults-server", False)):
+        lane = f"- run: ./scripts/check-overlay-faults.sh --part {part}"
+        named = [line for line in job_block(lines, job) if "GRANARY_REQUIRE_DISCARD_CUSTODY" in line]
+        steps = custody_steps(ci, job)
+        reasons = []
+        if any(line != CUSTODY for line in named):
+            reasons.append("spelling")
+        if len(named) != len(steps):
+            reasons.append("unattributed")
+        if steps != ([lane] if custody else []):
+            reasons.append("steps")
+        if reasons:
+            problems[job] = reasons
+    return problems
+
+
+def custody_wiring(ci):
+    """The overlay jobs whose custody flag is not exactly the client lane step's."""
+    return list(custody_problems(ci))
+
+
 class Exclusion(unittest.TestCase):
     def test_accessor_gate_valid_and_malformed_controls(self):
         valid = '''
@@ -100,21 +175,11 @@ class Exclusion(unittest.TestCase):
         ci = (root / ".github/workflows/ci.yml").read_text()
         lines = [line.partition("#")[0].rstrip() for line in ci.splitlines()]
 
-        def job_block(job):
-            start = lines.index(f"  {job}:")
-            end = next(
-                (index for index in range(start + 1, len(lines))
-                 if lines[index].startswith("  ") and not lines[index].startswith("    ")),
-                len(lines),
-            )
-            return lines[start + 1 : end]
-
-        for part, job, custody in (("client", "overlay-faults", True), ("server", "overlay-faults-server", False)):
-            block = job_block(job)
-            self.assertEqual([line.strip() for line in block if "check-overlay-faults.sh" in line],
-                             [f"- run: ./scripts/check-overlay-faults.sh --part {part}"], job)
-            self.assertEqual(any("GRANARY_REQUIRE_DISCARD_CUSTODY: '1'" in line for line in block), custody, job)
-        _, needs_line = next(line.split(":", 1) for line in job_block("ci-green") if line.startswith("    needs: ["))
+        for part, job in (("client", "overlay-faults"), ("server", "overlay-faults-server")):
+            lane = f"- run: ./scripts/check-overlay-faults.sh --part {part}"
+            self.assertEqual([line.strip() for line in job_block(lines, job) if "check-overlay-faults.sh" in line], [lane], job)
+        self.assertEqual(custody_wiring(ci), [])
+        _, needs_line = next(line.split(":", 1) for line in job_block(lines, "ci-green") if line.startswith("    needs: ["))
         needs = needs_line.strip().removeprefix("[").removesuffix("]").split(", ")
         self.assertIn("overlay-faults", needs)
         self.assertIn("overlay-faults-server", needs)
@@ -132,6 +197,83 @@ class Exclusion(unittest.TestCase):
             "overlay-fault-tests must not compile into a release artifact",
         ]:
             self.assertTrue(command in lane, command)
+
+    def test_custody_flag_counts_only_on_the_client_lane_step(self):
+        root = Path(__file__).resolve().parent.parent
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        lane = "      - run: ./scripts/check-overlay-faults.sh --part client\n"
+        flag = "        env:\n          GRANARY_REQUIRE_DISCARD_CUSTODY: '1'\n"
+        self.assertEqual(ci.count(lane + flag), 1)
+        unflagged = ci.replace(lane + flag, lane + "        env:\n")
+        install = "      - uses: taiki-e/install-action@"
+        start = unflagged.index(install, unflagged.index("\n  overlay-faults:\n"))
+        end = unflagged.index("\n", unflagged.index("\n", start) + 1) + 1
+        install_step = unflagged[start : unflagged.index("\n", start)].partition("#")[0].strip()
+        # Each case moves the flag off the lane step's env mapping; the value
+        # is every step custody_steps must report for the changed file.
+        moved = {
+            "job env": (unflagged.replace("\n  overlay-faults:\n", "\n  overlay-faults:\n    env:\n      GRANARY_REQUIRE_DISCARD_CUSTODY: '1'\n", 1), []),
+            "another step": (unflagged[:end] + flag + unflagged[end:], [install_step]),
+            "run text": (ci.replace(lane + flag, lane.rstrip("\n") + " GRANARY_REQUIRE_DISCARD_CUSTODY: '1'\n        env:\n"), []),
+            "other mapping": (ci.replace(lane + flag, lane + "        with:\n" + CUSTODY + "\n        env:\n"), []),
+        }
+        cases = 0
+        for case, (text, steps) in moved.items():
+            cases += 1
+            with self.subTest(case=case):
+                self.assertIn("GRANARY_REQUIRE_DISCARD_CUSTODY: '1'", text)
+                self.assertNotEqual(text, ci)
+                self.assertEqual(custody_steps(text, "overlay-faults"), steps, case)
+        self.assertEqual(cases, 4)
+        self.assertEqual(custody_steps(ci, "overlay-faults"), [lane.strip()])
+
+    def test_custody_flag_on_a_step_whose_first_key_is_env_is_counted(self):
+        root = Path(__file__).resolve().parent.parent
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        step = "      - env:\n" + CUSTODY + "\n        run: echo ok\n"
+        cases = 0
+        for part, job in (("server", "overlay-faults-server"), ("client", "overlay-faults")):
+            cases += 1
+            lane = f"      - run: ./scripts/check-overlay-faults.sh --part {part}\n"
+            self.assertEqual(ci.count(lane), 1)
+            added = ci.replace(lane, step + lane)
+            with self.subTest(job=job):
+                self.assertIn("- env:", custody_steps(added, job), job)
+                self.assertEqual(custody_wiring(added), [job])
+        self.assertEqual(cases, 2)
+
+    def test_custody_flag_outside_a_step_env_or_misspelled_is_refused(self):
+        root = Path(__file__).resolve().parent.parent
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        self.assertEqual(custody_problems(ci), {})
+        server_lane = "      - run: ./scripts/check-overlay-faults.sh --part server\n"
+        client_flag = "      - run: ./scripts/check-overlay-faults.sh --part client\n        env:\n" + CUSTODY + "\n"
+        cache = '        with:\n          cache-bin: "false"\n'
+        server_start = ci.index("\n  overlay-faults-server:\n")
+        cache_at = ci.index(cache, server_start)
+        for text in (server_lane, client_flag):
+            self.assertEqual(ci.count(text), 1)
+        # Each case adds or changes one line naming the flag; the value is
+        # every job custody_problems must refuse, with its reasons.
+        cases = {
+            "with: paste": (ci[:cache_at] + "        with:\n" + CUSTODY + "\n" + ci[cache_at + len("        with:\n"):],
+                            {"overlay-faults-server": ["unattributed"]}),
+            "- Env: step": (ci.replace(server_lane, "      - Env:\n" + CUSTODY + "\n        run: echo ok\n" + server_lane),
+                            {"overlay-faults-server": ["unattributed"]}),
+            'quoted "1"': (ci.replace(client_flag, client_flag.replace("'1'", '"1"')),
+                           {"overlay-faults": ["spelling", "unattributed", "steps"]}),
+            "6-space job env": (ci.replace("\n  overlay-faults:\n", "\n  overlay-faults:\n    env:\n      GRANARY_REQUIRE_DISCARD_CUSTODY: '1'\n", 1),
+                                {"overlay-faults": ["spelling", "unattributed"]}),
+        }
+        count = 0
+        for case, (text, wanted) in cases.items():
+            count += 1
+            with self.subTest(case=case):
+                self.assertNotEqual(text, ci)
+                self.assertEqual(text.count("GRANARY_REQUIRE_DISCARD_CUSTODY"), ci.count("GRANARY_REQUIRE_DISCARD_CUSTODY") + (0 if case == 'quoted "1"' else 1))
+                self.assertEqual(custody_wiring(text), list(wanted), case)
+                self.assertEqual(custody_problems(text), wanted, case)
+        self.assertEqual(count, 4)
 
     def test_lane_paired_refusals(self):
         root = Path(__file__).resolve().parent.parent
