@@ -33,12 +33,19 @@ struct CountingFetch {
     calls: usize,
 }
 
-impl GrainFetch for MapFetch {
-    fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
+impl MapFetch {
+    /// The bytes held for `id`, or the refusal a grain missing from the map gets.
+    fn serve(&self, id: &GrainId) -> Result<Vec<u8>, GrainUnavailable> {
         self.grains
             .get(id)
             .cloned()
             .ok_or_else(|| GrainUnavailable::new(format!("missing test grain {id}")))
+    }
+}
+
+impl GrainFetch for MapFetch {
+    fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
+        self.serve(id)
     }
 }
 
@@ -65,27 +72,18 @@ enum Call {
     Pair(GrainId, GrainId),
 }
 
-/// Serves grains from a map and records every single and paired fetch.
+/// Serves grains through a `MapFetch` and records every single and paired fetch.
 struct PairFetch {
-    grains: BTreeMap<GrainId, Vec<u8>>,
+    map: MapFetch,
     pairing: fn(usize) -> Pairing,
     calls: Vec<Call>,
     offers: usize,
 }
 
-impl PairFetch {
-    fn serve(&self, id: &GrainId) -> Result<Vec<u8>, GrainUnavailable> {
-        self.grains
-            .get(id)
-            .cloned()
-            .ok_or_else(|| GrainUnavailable::new(format!("missing test grain {id}")))
-    }
-}
-
 impl GrainFetch for PairFetch {
     fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
         self.calls.push(Call::One(*id));
-        self.serve(id)
+        self.map.serve(id)
     }
 
     fn grain_pair(
@@ -99,10 +97,11 @@ impl GrainFetch for PairFetch {
             Pairing::Decline => return None,
             Pairing::Fail => Err(GrainUnavailable::new("test pair unavailable")),
             Pairing::Accept => self
+                .map
                 .serve(&first.id)
-                .and_then(|left| Ok([left, self.serve(&second.id)?])),
-            Pairing::ShortSecond => self.serve(&first.id).and_then(|left| {
-                let mut right = self.serve(&second.id)?;
+                .and_then(|left| Ok([left, self.map.serve(&second.id)?])),
+            Pairing::ShortSecond => self.map.serve(&first.id).and_then(|left| {
+                let mut right = self.map.serve(&second.id)?;
                 right.pop();
                 Ok([left, right])
             }),
@@ -462,7 +461,7 @@ fn pair_fixture(
     };
     let ids = [refs[0].id, refs[1].id, refs[2].id];
     let fetch = PairFetch {
-        grains: fetch.grains,
+        map: fetch,
         pairing,
         calls: Vec::new(),
         offers: 0,
