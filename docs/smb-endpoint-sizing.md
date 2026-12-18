@@ -80,7 +80,7 @@ measurements below replace it.
 | Grains per file | g | 1.25 | Assumption: most files are below one average grain. |
 | Structure nodes | S | 80,000 | Assumption: one leaf per directory, no directory over 256 entries, no file over 128 grains. |
 | Bins in the volume | — | 4,000 | Assumption. |
-| Compressed grain size | — | Equal to the grain | Assumption: incompressible data, the worst case for deadlines and memory. |
+| Compressed grain size | — | Equal to the grain | Assumption: an honest workload of incompressible data. A malformed frame can be larger (see Memory per client). |
 
 ## Connections
 
@@ -120,9 +120,12 @@ One resolve keeps one running charge with three terms
 (`crates/granary-client/src/resolve/budget.rs:151-161`):
 
 - The bytes of every metadata object it fetched: binmap index, bin table,
-  binmap shards, sheaf, commit record and manifest structure nodes
+  binmap shards, the sheaf and manifest structure nodes
   (`crates/granary-client/src/resolve/budget.rs:75-79`,
-  `crates/granary-client/src/resolve.rs:2190-2192`).
+  `crates/granary-client/src/resolve.rs:2190-2192`). The sheaf is the
+  commit record, fetched once, not a second object
+  (`crates/granary-core/src/sheaf.rs:6`,
+  `crates/granary-client/src/resolve.rs:1909-1921`).
 - 128 bytes per binmap entry. The count grows by each decoded shard's
   entry count (`crates/granary-client/src/resolve.rs:1882-1907`), so it
   counts every grain and structure node the volume's binmap maps, not tree
@@ -130,13 +133,23 @@ One resolve keeps one running charge with three terms
 - 512 bytes per retained structure node
   (`crates/granary-client/src/resolve/budget.rs:184-186`).
 
-Before each fetch, the charge plus that fetch's worst case must fit in
-256 MiB: 16 MiB for a metadata object, and 6,422,542 + 512 bytes for a
-structure node (`crates/granary-client/src/resolve/budget.rs:116-120`,
-`crates/granary-client/src/resolve/budget.rs:169-176`).
+Before each metadata object fetch, the charge plus 16 MiB must fit in
+256 MiB (`crates/granary-client/src/resolve/budget.rs:116-120`). A
+structure node is charged 6,422,542 + 512 bytes when it enters the
+snapshot (`crates/granary-client/src/resolve/budget.rs:169-176`). A node
+fetched on demand is charged before its fetch
+(`crates/granary-client/src/resolve/structure.rs:601-602`). A node fetched
+speculatively goes first to a separate 64 MiB pool and is charged only
+when it is promoted from it
+(`crates/granary-client/src/resolve/structure.rs:250-256`,
+`crates/granary-client/src/resolve/structure.rs:286-288`,
+`crates/granary-client/src/resolve/structure.rs:655`,
+`crates/granary-client/src/resolve/structure.rs:811-849`,
+`crates/granary-client/src/resolve/structure.rs:858-864`).
 
-With the inputs above, and a binmap that maps only this revision's
-objects:
+With the inputs above, a binmap that maps only this revision's objects,
+and no shared content, so that every grain reference and every structure
+node is a distinct content ID:
 
 - Binmap entries: 720,000 × 1.25 = 900,000 grains, plus 80,000 structure
   nodes, is 980,000.
@@ -150,11 +163,20 @@ objects:
   `crates/granary-core/src/manifest/node.rs:194-222`,
   `crates/granary-core/src/manifest/node.rs:234-262`). 720,000 × 80.25 +
   80,000 × 55 + 80,000 × 14 = 63,300,000 bytes, about 60.4 MiB.
-- Bin table: 4,000 × 32 = 128,000 bytes. The index, sheaf and commit
-  record are small and left out.
+- Bin table: 4,000 × 32 = 128,000 bytes. The index and the sheaf are
+  small and left out.
 - Total: 277,848,000 bytes, about 265 MiB. That is over the
   268,435,456-byte budget, so under these assumptions the open is refused
   with `MetadataBudgetExceeded`.
+
+The no-sharing assumption matters. The binmap holds one entry per distinct
+ID and refuses a repeated one
+(`crates/granary-client/src/resolve.rs:1882-1906`), and the publisher
+emits each ID once however many files reference it
+(`crates/granary-client/src/publish.rs:925-939`,
+`crates/granary-client/src/publish.rs:1010-1014`). Files that share
+content therefore add grain references but no binmap entries or shard
+bytes, so 900,000 is the most grain entries this tree can need.
 
 That is about 277,848,000 / 800,000 = 347 bytes per tree entry. The last
 structure node needs 6,423,054 bytes of headroom, so the largest tree that
@@ -199,19 +221,37 @@ makes a new call with a new deadline
 `crates/granary-client/src/fetcher.rs:479-486`,
 `crates/granary-client/src/fetcher.rs:1387-1402`). A call that runs out its
 deadline fails the grain, and the read stops there
-(`crates/granary-vfs/src/read.rs:516-519`). So one grain can hold the lock
-for up to 49 + 0.5 + 49 = 98.5 s.
+(`crates/granary-vfs/src/read.rs:516-519`). So the HTTP deadlines and the
+backoff of one grain add up to at most 49 + 0.5 + 49 = 98.5 s. A `503`
+that arrives just inside the first deadline leaves 0.5 + 49 = 49.5 s of
+nominal wait from that response.
 
-For a 1 MiB read of 5 incompressible average grains:
+These are HTTP time budgets, not a limit on how long the lock is held.
+The lock is taken around the whole read
+(`crates/granary-fuse/src/filesystem.rs:803-809`,
+`crates/granary-fuse/src/filesystem.rs:1053-1072`), while each deadline
+ends when `get_bin_range` returns
+(`crates/granary-client/src/http_store.rs:1733-1781`). After that, still
+under the lock, the fetcher decompresses and hashes the grain and inserts
+it into the disk cache synchronously, with staging, eviction and a rename
+(`crates/granary-client/src/fetcher.rs:574-594`,
+`crates/granary-client/src/cache.rs:1203-1252`). No deadline covers that
+work.
+
+For a 1 MiB read of 5 incompressible average grains, the HTTP time alone
+is:
 
 - Each grain answers just inside its deadline: 5 × 49 = 245 s.
 - Each grain first gets a `503` just inside its deadline, then answers
   just inside the second one: 5 × 98.5 = 492.5 s.
 - The origin stops answering: the first call that runs out fails the read,
-  49 s after it started, or 98.5 s after a `503`.
+  49 s after it started, or 49.5 s after a `503` that came just inside the
+  first deadline.
 
-So one read that succeeds can hold the lock for up to 492.5 s, and every
-other client on that session waits for that time. This is the main sizing
+So one read that succeeds can hold the lock for 492.5 s of HTTP time plus
+five verifications and five cache inserts, and every other client on that
+session waits for all of it. 492.5 s is the sum of the time budgets in
+this example, not a ceiling on the hold. This is the main sizing
 risk. A shared endpoint should not put several SMB clients behind one
 current session. It needs the bounded workers and independent
 cancellation that #217 is qualifying, and the FUSE-free reader from #233.
@@ -220,14 +260,24 @@ On the server, 8 read permits bound concurrent store reads per process,
 and bin reads and metadata reads share them
 (`crates/granary-server/src/adapter.rs:622`,
 `crates/granary-server/src/adapter.rs:3643-3647`). A request that finds no
-free permit waits up to 5 s. If one frees in that time it proceeds; only
+free permit waits up to 5 s. If one frees in that time it proceeds, and
 the timeout or a drain answers `503`
 (`crates/granary-server/src/adapter.rs:498`,
-`crates/granary-server/src/adapter.rs:3063-3085`). A charged response
+`crates/granary-server/src/adapter.rs:3063-3085`). Those are the queue's
+exits, not the only `503`s. After a request holds a permit, its store
+dispatch has a 30 s deadline, and a dispatch that runs past it answers
+`503` (`crates/granary-server/src/adapter.rs:3094-3103`,
+`crates/granary-server/src/adapter.rs:3583-3609`,
+`crates/granary-server/src/config.rs:125`). A response body the read
+budget cannot charge is also shed with `503`
+(`crates/granary-server/src/adapter.rs:3131-3138`,
+`crates/granary-server/src/wire.rs:1421-1425`). A charged response
 returns its permit before its body is sent
 (`crates/granary-server/src/adapter.rs:3131-3134`). So a ninth cold session
-is not refused for being ninth. Clients see `503` only when all 8 permits
-stay busy for 5 s, which takes slow store reads. The client then re-polls
+is not refused for being ninth. But a client can see `503` from a single
+stalled range request while every other permit is free
+(`crates/granary-server/src/adapter/tests.rs:3890-3918`), from a full read
+budget, or when all 8 permits stay busy for 5 s. The client then re-polls
 once after 500 ms (`crates/granary-client/src/fetcher.rs:149`). M3 counts
 how often this happens.
 
@@ -249,19 +299,38 @@ needs about R + 2 × Gmax:
   it is 16 + 8 + 8 = 32 MiB.
 
 The frame header and zstd block overhead add a little more and are rounded
-away. The merged read that holds two grains at once is a benchmark switch,
+away.
+
+These figures use the workload approximation of the inputs, a compressed
+extent as long as the grain. They are not the worst case for malformed
+input. The fetcher refuses a compressed extent only above the format's own
+cap of 8,421,385 bytes, a 9-byte header plus 8 MiB plus 32 KiB
+(`crates/granary-core/src/binfmt.rs:60-75`,
+`crates/granary-client/src/fetcher.rs:651-668`). The codec allocates its
+output from the frame header's declared length, up to 8 MiB, before the
+fetcher compares the decoded size with the manifest
+(`crates/granary-store/src/codec.rs:236-261`,
+`crates/granary-client/src/fetcher.rs:517-540`). So a malformed frame can
+make one in-flight read hold R + 8,421,385 + 8,388,608 bytes: at R = 1 MiB
+that is 17,858,569 bytes, about 17.0 MiB. The merged read that holds two grains at once is a benchmark switch,
 off in mounts (`crates/granary-client/src/mount.rs:570-573`,
 `crates/granary-client/src/mount.rs:1764`).
 
-With today's single lock only one read is in flight per session. If each
-client had one read in flight, with the snapshot at the largest charge an
-open admits (268,435,456 − 6,423,054 = 262,012,402 bytes, about 250 MiB):
+With today's single lock only one read is in flight per session. The
+largest snapshot charge an open admits is the whole budget. The last node
+is admitted when the charge before it is at most 268,435,456 − 6,423,054 =
+262,012,402 bytes. Its actual bytes and 512 are then added, so a node of
+the largest size brings the charge to 268,435,456 bytes, 256 MiB
+(`crates/granary-client/src/resolve/budget.rs:169-186`,
+`crates/granary-client/src/resolve/structure.rs:601-602`,
+`crates/granary-client/src/resolve/structure.rs:644`). If each client had
+one read in flight:
 
-| C | In-flight reads at 5 MiB | Shared snapshot charge, at most | Total estimate |
-| --- | --- | --- | --- |
-| 1 | 5 MiB | 250 MiB | 255 MiB |
-| 2 | 10 MiB | 250 MiB | 260 MiB |
-| 32 | 160 MiB | 250 MiB | 410 MiB |
+| C | In-flight reads at 5 MiB | Shared snapshot charge, at most | Total estimate | Total if every frame is malformed (17.0 MiB per read) |
+| --- | --- | --- | --- | --- |
+| 1 | 5 MiB | 256 MiB | 261 MiB | 273 MiB |
+| 2 | 10 MiB | 256 MiB | 266 MiB | 290 MiB |
+| 32 | 160 MiB | 256 MiB | 416 MiB | 801 MiB |
 
 The E = 800,000 tree of the inputs does not open (see Metadata requests),
 so the table uses that ceiling instead. These totals exclude SMB session,
@@ -311,18 +380,25 @@ each result.
   create, 14 for query-directory and 16 for query-info.
 - **M3 on the server:** count `served` events with operation
   `get_bin_range` per second from their timestamps
-  (`crates/granary-server/src/adapter.rs:2805-2813`). Count all of them as
-  bin requests and only those with a 2xx status as successful reads. The
-  operation is set before the permit wait, so a `503` also logs a
-  `served` event with that operation
+  (`crates/granary-server/src/adapter.rs:2805-2813`). A `served` event is
+  logged after `answer` returns
+  (`crates/granary-server/src/adapter.rs:2619-2636`,
+  `crates/granary-server/src/adapter.rs:2672-2673`), so this counts
+  rendered responses by when they finished, not bin requests by when they
+  arrived. A request whose peer goes away before it is answered logs no
+  `served` event (`crates/granary-server/src/adapter.rs:171-176`), so the
+  count is a lower bound on incoming requests. Count those with a 2xx
+  status as successful reads. The operation is set before the permit
+  wait, so a `503` also logs a `served` event with that operation
   (`crates/granary-server/src/adapter.rs:2924-2927`,
-  `crates/granary-server/src/adapter.rs:3077-3084`,
-  `crates/granary-server/src/adapter.rs:2672`). The production stderr sink
-  drops lines under backpressure and reports how many in a later
-  `[lossy log sink: N line(s) dropped under backpressure]` line
+  `crates/granary-server/src/adapter.rs:3077-3084`). The production stderr
+  sink drops lines under backpressure and reports how many in a
+  `[lossy log sink: N line(s) dropped under backpressure]` notice that it
+  puts in front of the next line it manages to queue
   (`crates/granary-server/src/main.rs:366-374`,
-  `crates/granary-server/src/sink.rs:130-147`). Treat a count as a lower
-  bound when such a line falls in its window.
+  `crates/granary-server/src/sink.rs:130-147`). The notice does not say
+  when the lines were lost, only that it was after the previous line that
+  got through. Treat every window in that span as a lower bound.
 - **M4 memory:** record the endpoint's peak resident memory with
   `/usr/bin/time -v` or `VmHWM` in `/proc/<pid>/status`, at C = 1 and C = 2,
   for a tree with a known E.
