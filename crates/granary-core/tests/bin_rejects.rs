@@ -287,7 +287,7 @@ fn index_prefix_enforces_every_index_rule() {
     };
     let mut duplicate = prefix.clone();
     duplicate.copy_within(id_pos..id_pos + GRAIN_ID_BINARY_LEN, second);
-    let cases: [(&str, Vec<u8>, DecodeError); 7] = [
+    let cases: [(&str, Vec<u8>, DecodeError); 8] = [
         (
             "wrong type",
             {
@@ -337,6 +337,11 @@ fn index_prefix_enforces_every_index_rule() {
                 got: u64::from(FRAME_COMP_MAX + 1),
                 cap: u64::from(FRAME_COMP_MAX),
             },
+        ),
+        (
+            "unknown algorithm tag",
+            patch(id_pos, &[0]),
+            DecodeError::Invalid { what: "grain id" },
         ),
         (
             "duplicate id",
