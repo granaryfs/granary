@@ -200,7 +200,11 @@ fn address_and_peer_profile() {
         "[::1%3]:9900",
         "[2001:db8::1]:9900",
     ] {
-        assert!(denied.parse::<Endpoint>().is_err(), "{denied}");
+        assert_eq!(
+            denied.parse::<Endpoint>(),
+            Err(ConfigurationError::Address),
+            "{denied}"
+        );
         if let Ok(addr) = denied.parse::<SocketAddr>()
             && addr.port() == 9900
         {
@@ -222,6 +226,64 @@ fn address_and_peer_profile() {
         "[0:0:0:0:0:0:0:1]"
     ));
     assert!(!matching_host(v4, "127.0.0.1"));
+}
+
+/// The bearer must be exactly 64 lowercase hex digits. Every other token,
+/// a file's trailing newline included, is refused as `Token`, and before
+/// any TLS material is read.
+#[test]
+fn configuration_refuses_a_noncanonical_token_by_name() {
+    let fixture = fixture();
+    let cert = fixture.cert.cert.pem();
+    let key = fixture.cert.signing_key.serialize_pem();
+    let mut newline = TOKEN.to_vec();
+    newline.push(b'\n');
+    let cases: [(&str, &[u8]); 7] = [
+        ("empty", b""),
+        ("63 digits", &TOKEN[..63]),
+        ("65 digits", &[b'a'; 65]),
+        ("trailing newline", &newline),
+        ("uppercase", &[b'A'; 64]),
+        ("not hex", &[b'g'; 64]),
+        ("not UTF-8", &[0xff; 64]),
+    ];
+    for (label, token) in cases {
+        let result = Configuration::new(fixture.endpoint, token, cert.as_bytes(), key.as_bytes());
+        assert_eq!(result.err(), Some(ConfigurationError::Token), "{label}");
+    }
+    assert_eq!(
+        Configuration::new(fixture.endpoint, b"", b"", b"").err(),
+        Some(ConfigurationError::Token),
+        "token is checked first"
+    );
+}
+
+/// Unusable certificate or key PEM is refused as `Tls`, including a key
+/// that belongs to a different certificate.
+#[test]
+fn configuration_refuses_unusable_tls_material_by_name() {
+    let fixture = fixture();
+    let other = Fixture::new("127.0.0.1:9900", "127.0.0.1");
+    let cert = fixture.cert.cert.pem();
+    let key = fixture.cert.signing_key.serialize_pem();
+    let other_key = other.cert.signing_key.serialize_pem();
+    let broken_cert = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+    let cases: [(&str, &str, &str); 5] = [
+        ("no certificate", "", &key),
+        ("malformed certificate", broken_cert, &key),
+        ("no key", &cert, ""),
+        ("certificate as key", &cert, &cert),
+        ("key of another certificate", &cert, &other_key),
+    ];
+    for (label, certificate, private_key) in cases {
+        let result = Configuration::new(
+            fixture.endpoint,
+            &TOKEN,
+            certificate.as_bytes(),
+            private_key.as_bytes(),
+        );
+        assert_eq!(result.err(), Some(ConfigurationError::Tls), "{label}");
+    }
 }
 
 #[test]
