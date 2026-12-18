@@ -146,11 +146,17 @@ The issue depends on #132 (pilot versioned read-only mounts) and #231
 - **Replay.** A reachable server can replay an old, validly signed head
   without limit. #132 records that a signed freshness lease is a
   prerequisite for leaving the pilot.
-- **One generation per mount.** A snapshot is immutable for the life of
-  the mount (`crates/granary-vfs/src/snapshot.rs:30-36`). The mount builds
-  one snapshot (`crates/granary-client/src/mount.rs:2024-2040`). Held
-  generations arrive with #132, which bounds resident generations,
-  including those held by the kernel.
+- **One generation per read-only mount.** A snapshot is immutable for the
+  life of the mount (`crates/granary-vfs/src/snapshot.rs:30-36`). A
+  read-only mount builds one snapshot
+  (`crates/granary-client/src/mount.rs:2024-2040`). A writable mount
+  differs: when its view switches, each held clean object keeps the
+  outgoing pin's material
+  (`crates/granary-client/src/writable_start/sync.rs:2171-2189`), so a held
+  handle reads the old bytes while a fresh open reads the new ones
+  (`crates/granary-client/src/mount/tests/writable/commit_lane/view_install.rs:3021-3049`).
+  Held generations on read-only mounts arrive with #132, which bounds
+  resident generations, including those held by the kernel.
 - **Hint TTL.** The persisted head hint is trusted for 48 s to 72 s
   before a wire check (`crates/granary-client/src/head.rs:105-113`).
 
@@ -233,8 +239,11 @@ root at the same seq, would still pass.
   (`crates/granary-client/src/cache/marker.rs:102-115`,
   `crates/granary-client/src/cache/marker.rs:171-176`). Changing the
   configured key therefore makes the old cache dir incompatible, and a new
-  cache dir starts with no floors. R1 needs a marker that names a key set,
-  or a migration that carries the floors across.
+  cache dir starts with no floors. A marker that only names a key set
+  does not fix this while it is compared byte for byte: a change from
+  {K1, K2} to {K2} is again a mismatch. R1 needs a marker rule that keeps
+  the cache across a key-set change, or a migration that carries both
+  floors across.
 - **R2, rotation in the chain.** A root or a new object names the next key
   set, signed by the current one. Readers follow it from one configured
   key. This is a format change and needs a version decision.
@@ -267,13 +276,13 @@ does on main.
 | Case | Today | Evidence to record |
 | --- | --- | --- |
 | Authentic pin | No mount mode proves one. `--manifest-root` and `--trust-server` serve bytes from a forged root (`crates/granary-client/src/mount/tests.rs:1977-2016`, `crates/granary-client/src/mount/tests.rs:2032-2060`). The exact-root pin of a full resolve checks the stored root bytes (`crates/granary-client/src/resolve.rs:2072-2078`) | Served root id and manifest id per read, for #237 binding |
-| Held generation | One per mount (`crates/granary-vfs/src/snapshot.rs:30-36`) | #132: which seq each open handle reads after adoption |
+| Held generation | One per read-only mount (`crates/granary-vfs/src/snapshot.rs:30-36`). A writable mount keeps the outgoing pin's material for held clean handles after a view switch (`crates/granary-client/src/writable_start/sync.rs:2171-2189`) | #132: which seq each open handle reads after adoption |
 | Forged root | Refused only under `--root-key`: `BadSignature` or `NoTrustedSlot` (`crates/granary-store/src/crypto/root_check.rs:175-193`). The keyed reader reports `NoTrustedSlot` as `UnknownSigner` and drops the key id (`crates/granary-client/src/resolve.rs:1094-1099`). The keyless modes accept it (rows above) | Refusal with key id, no bytes served |
 | Stale root | `StaleHead` for a discovered head (`crates/granary-client/src/mount.rs:188-204`); an explicit `--seq` skips the floor | Both floors and trust mode in the refusal |
 | Replayed head | Accepted if at or above floor | Under C only: refusal without an unexpired statement matching the served root id |
 | Equivocation | `CachedRootEquivocation` under `--root-key` when a differing cached copy also verifies; a warning otherwise (`crates/granary-client/src/mount.rs:1435-1480`) | Both root ids |
 | Key rotation | Reader config edit, which also makes the mount cache dir incompatible | Overlap window with two slots; old key removal refuses old-only roots; floors kept across the cache origin change |
-| Restored state | Floors and the root ids beside them go back together; not detected | Detected only with evidence outside the restored state (C's statement); else operator note |
+| Restored state | Floors go back with the backup; not detected. A floor file holds only a seq, plus an optional hint line in the shared floor (`crates/granary-client/src/cache/anchor.rs:200-214`); the mount floor is written with no hint (`crates/granary-client/src/cache.rs:1578`). A root id beside the seq is F2, not today's format | Detected only with evidence outside the restored state (C's statement); else operator note |
 
 ## Evidence that would decide
 
@@ -281,7 +290,10 @@ No measurements were run for this paper.
 
 1. **Reader population.** Count readers that cannot run Granary code
    (SMB, NFS) against native mounts in the pilot plan (#225, #242). A
-   large share favours B or C.
+   large share favours B over A and C. It does not favour C over A: C's
+   reader still runs A's publisher and floor checks and also verifies the
+   statement, and a gateway that does this for such clients is the reader
+   just as under A.
 2. **Restore drill.** Restore a cache dir from a backup taken at seq N
    after the reader accepted N+1, then have a test server answer `max-seq`
    with N. Mount with `--root-key` and record whether seq N is accepted.
@@ -292,9 +304,11 @@ No measurements were run for this paper.
    result is acceptance, since the floor file goes back with the backup.
 3. **Rotation drill.** Publish with key K1, then with K1 and K2 in both
    slots, then with K2 only. Record which readers accept each root under
-   R1, and whether each reader's mount cache dir stays usable after its
-   key configuration changes. This shows whether the second slot is enough
-   without R2.
+   R1. Before and after each change of a reader's key configuration,
+   record its shared floor and its mount floor, then serve it a root
+   below each recorded floor and record that it is refused. Acceptance of
+   the new roots and a usable cache dir do not show that the floors
+   survived. This shows whether the second slot is enough without R2.
 4. **Replay drill.** Serve an old signed head from a test server to a
    reader whose floor is below it. Record that it is accepted today, as
    #132 documents. This is the baseline that C would change. Under C,
