@@ -6,8 +6,8 @@
   scripts/check-consistency.py [--base REV]          base against HEAD plus
                                                      staged, unstaged and new files
   scripts/check-consistency.py --base REV --head REV two commits
-  scripts/check-consistency.py --range A..B          each commit in A..B against
-                                                     its first parent
+  scripts/check-consistency.py --range A..B          each commit on the first-parent
+                                                     chain of A..B against its parent
 
 The report lists every item each change adds, edits, moves, renames or removes,
 then the evidence a reviewer weighs: likely copies anywhere in the resulting
@@ -29,7 +29,7 @@ is advisory: no gate runs it.
 """
 import argparse
 import ast
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import difflib
 import io
 import json
@@ -82,6 +82,7 @@ class Item:
     tokens: list = field(default_factory=list, repr=False)
     header: str = ""
     head: int = 0
+    origin: object = field(default=None, repr=False, compare=False)
 
     @property
     def key(self):
@@ -166,19 +167,6 @@ def rust_items(path, text):
     items, attrs = [], []
     containers = []  # (closing depth, kind, name)
     depth, i = 0, 0
-
-    def matching(index):
-        """Index of the brace closing the one at `index`."""
-        level = 0
-        for j in range(index, len(code)):
-            if code[j][1] == "{":
-                level += 1
-            elif code[j][1] == "}":
-                level -= 1
-                if not level:
-                    return j
-        raise Unreadable(f"{path}: unbalanced braces")
-
     while i < len(code):
         kind, value, line = code[i]
         if value == "#" and i + 1 < len(code) and code[i + 1][1] in {"[", "!"}:
@@ -238,7 +226,7 @@ def rust_items(path, text):
             if code[j][1] == ";":
                 end, body_at = code[j][2], None
             else:
-                close = matching(j) if code[j][1] == "{" else bracket_match(code, j, path)
+                close = bracket_match(code, j, path)
                 end, body_at = code[close][2], j
             qual = "::".join([c[2] for c in containers] + [name])
             outer = containers[-1][1] if containers else ""
@@ -281,30 +269,36 @@ def bracket_match(code, index, path):
             level -= 1
             if not level:
                 return j
-    raise Unreadable(f"{path}: unbalanced macro body")
+    raise Unreadable(f"{path}: unbalanced braces" if code[index][1] == "{" else f"{path}: unbalanced macro body")
+
+
+def impl_header(code, start, stop=None):
+    """The tokens of `impl ... {` up to its body or its `where` clause."""
+    end = start
+    while end < len(code) and code[end][1] not in {"{", ";"} and end != stop \
+            and not (code[end][0] == "ident" and code[end][1] == "where"):
+        end += 1
+    return code[start:end]
 
 
 def impl_is_for(code, start, stop):
-    return any(t[1] == "for" for t in code[start:stop])
+    return any(t[1] == "for" for t in impl_header(code, start, stop))
 
 
 def impl_name(code, start):
     """The implementing type's name: after `for` if present, else after `impl<...>`."""
     j, level = start + 1, 0
-    end = start
-    while end < len(code) and code[end][1] not in {"{", ";"}:
-        end += 1
-    header = code[start:end]
+    header = impl_header(code, start)
     for k, token in enumerate(header):
         if token[1] == "for" and k:
             header = header[k + 1:]
             break
     else:
         header = header[1:]
-    for token in header:
+    for k, token in enumerate(header):
         if token[1] == "<":
             level += 1
-        elif token[1] == ">":
+        elif token[1] == ">" and not (k and header[k - 1][1] == "-"):
             level -= 1
         elif level == 0 and token[0] == "ident" and token[1] not in {"dyn", "mut", "crate", "self", "super"}:
             j = token
@@ -389,13 +383,21 @@ def normalise_python(node, chunk):
     for sub in ast.walk(node):
         if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
             local.add(sub.id)
-    out = []
+    out, body, depth, in_header = [], 0, 0, False
     for tok in tokenize.generate_tokens(io.StringIO(chunk).readline):
         if tok.type == tokenize.NAME:
+            if tok.string == "def" and not body:
+                in_header = True
             out.append("$" if tok.string in local else tok.string)
         elif tok.type in {tokenize.STRING, tokenize.NUMBER, tokenize.OP}:
+            if in_header and tok.string in {"(", "[", "{"}:
+                depth += 1
+            elif in_header and tok.string in {")", "]", "}"}:
+                depth -= 1
+            elif in_header and tok.string == ":" and not depth:
+                # The def header's own colon, not one in an annotation or decorator.
+                in_header, body = False, len(out) + 1
             out.append(tok.string)
-    body = out.index(":") + 1 if ":" in out else 0
     return out[body:]
 
 
@@ -521,7 +523,10 @@ def parse(path, data):
 # --- Trees ------------------------------------------------------------------
 
 class Tree:
-    """Every regular file of one Git tree, parsed on demand and cached by blob."""
+    """Every regular file of one Git tree, parsed on demand and cached by path and blob.
+
+    The path is part of the key because the reader and every item's label come
+    from it: an exact copy or a rename shares the blob but not the items."""
 
     cache = {}
 
@@ -563,11 +568,11 @@ class Tree:
         return self.blobs[oid]
 
     def parsed(self, path):
-        oid = self.entries[path][2]
-        if oid not in Tree.cache:
+        key = (path, self.entries[path][2])
+        if key not in Tree.cache:
             data = self.data(path)
-            Tree.cache[oid] = parse(path, data) if data is not None else Parsed([], "not a regular file")
-        return Tree.cache[oid]
+            Tree.cache[key] = parse(path, data) if data is not None else Parsed([], "not a regular file")
+        return Tree.cache[key]
 
     def readable(self):
         return [p for p, (mode, _, _) in self.entries.items() if mode in REGULAR and reader_for(p)]
@@ -581,7 +586,7 @@ def worktree_tree(cwd):
         if index.exists():
             shutil.copyfile(index, copy)
         env = {"GIT_INDEX_FILE": str(copy)}
-        git("add", "-A", "--", ".", cwd=cwd, env=env)
+        git("add", "-A", "--", ":/", cwd=cwd, env=env)
         return git("write-tree", cwd=cwd, env=env).stdout.decode().strip()
 
 
@@ -595,7 +600,8 @@ def resolve(rev, cwd):
 # --- Comparison -------------------------------------------------------------
 
 def shingles(tokens):
-    return {hash(tuple(tokens[k:k + SHINGLE])) for k in range(len(tokens) - SHINGLE + 1)}
+    """The token runs themselves, not their built-in hash, which differs between processes."""
+    return {tuple(tokens[k:k + SHINGLE]) for k in range(len(tokens) - SHINGLE + 1)}
 
 
 def changed_lines(old, new):
@@ -606,10 +612,6 @@ def changed_lines(old, new):
         if tag != "equal":
             gone.update(range(a1 + 1, a2 + 1))
             came.update(range(b1 + 1, b2 + 1))
-            if a1 == a2:
-                gone.add(a1)
-            if b1 == b2:
-                came.add(b1)
     return gone, came
 
 
@@ -638,37 +640,35 @@ def report(base, target, cwd):
     for path, old_mode, new_mode, status in paths:
         record = {"path": path, "status": status, "items": []}
         report["paths"].append(record)
-        sides = []
+        sides, reasons = [], []
         for tree, mode in ((old, old_mode), (new, new_mode)):
             if mode == EMPTY_MODE:
                 sides.append(None)
             elif mode not in REGULAR:
-                report["manual"].append({"path": path, "reason": f"mode {mode.decode()} is not a regular file"})
-                sides.append(Parsed([], "not a regular file"))
+                reason = f"mode {mode.decode()} is not a regular file"
+                if reason not in reasons:
+                    reasons.append(reason)
+                sides.append(None)
             else:
                 sides.append(tree.parsed(path))
+                if sides[-1].error and sides[-1].error not in reasons:
+                    reasons.append(sides[-1].error)
         before, after = sides
-        unread = next((side.error for side in sides if side is not None and side.error), "")
-        if unread:
-            report["manual"].append({"path": path, "reason": unread})
+        if reasons:
+            report["manual"].append({"path": path, "reason": "; ".join(reasons)})
             continue
         old_text = text_lines(old.data(path)) if before is not None else []
         new_text = text_lines(new.data(path)) if after is not None else []
         gone, came = changed_lines(old_text, new_text)
         touched[path] = came
-        old_items = {i.key: i for i in (before.items if before else [])}
-        new_items = {i.key: i for i in (after.items if after else [])}
-        for key, item in new_items.items():
-            if key not in old_items:
-                added.append(item)
-                record["items"].append(("added", item))
-            elif item.text != old_items[key].text:
-                edited.append((old_items[key], item))
-                record["items"].append(("edited", item))
-        for key, item in old_items.items():
-            if key not in new_items:
-                removed.append(item)
-                record["items"].append(("removed", item))
+        for verb, pair in match_items(before.items if before else [], after.items if after else []):
+            if verb == "added":
+                added.append(pair[1])
+            elif verb == "edited":
+                edited.append(pair)
+            else:
+                removed.append(pair[0])
+            record["items"].append((verb, pair[1] if verb != "removed" else pair[0]))
         for side, lines_changed in ((before, gone), (after, came)):
             if side is None:
                 continue
@@ -678,10 +678,35 @@ def report(base, target, cwd):
                                          + spans(loose) + (" (base)" if side is before else "")})
         if before is not None:
             for word, lines in before.code_words.items():
-                if any(line in gone for line in lines):
+                # A use, not the definition's own line, is what a former caller removed.
+                own = before.defined.get(word, set())
+                if any(line in gone and line not in own for line in lines):
                     removed_words.setdefault((language(path), word), set()).add(path)
     pair_moves(added, removed, report)
     return finish(report, new, added, edited, removed, removed_words, touched)
+
+
+def match_items(old, new):
+    """("added" | "edited" | "removed", (old, new)) for two sides' items. Items that
+    share a kind and name (cfg-gated twins, a file's imports) are all kept: an
+    unchanged text pairs first, the rest pair in order."""
+    groups = {}
+    for side, items in ((0, old), (1, new)):
+        for item in items:
+            groups.setdefault(item.key, ([], []))[side].append(item)
+    out = []
+    for before, after in groups.values():
+        before, after = list(before), list(after)
+        for item in list(after):
+            twin = next((b for b in before if b.text == item.text), None)
+            if twin is not None:
+                before.remove(twin)
+                after.remove(item)
+        for gone, came in zip(before, after):
+            out.append(("edited", (gone, came)))
+        out.extend(("added", (None, came)) for came in after[len(before):])
+        out.extend(("removed", (gone, None)) for gone in before[len(after):])
+    return out
 
 
 def spans(numbers):
@@ -699,14 +724,18 @@ def spans(numbers):
     return ", ".join(out)
 
 
+MOVES = ("moved", "renamed", "moved and renamed")
+
+
 def pair_moves(added, removed, report):
-    """A removed item that reappears (same body, same or new name) is a move or rename."""
+    """A removed item that reappears (same body, same or new name) is a move, a
+    rename, or both. The pairing is recorded on a copy: parsed items are shared."""
     for gone in list(removed):
         best, score = None, 0
         for came in added:
             if came.kind != gone.kind or came.kind in {"imports", "section", "docstring", "main-block"}:
                 continue
-            if came.name.rsplit("::", 1)[-1].rsplit(".", 1)[-1] == gone.name.rsplit("::", 1)[-1].rsplit(".", 1)[-1]:
+            if short(came.name) == short(gone.name):
                 candidate = max(similarity(gone.tokens, came.tokens), similarity(gone.text.split(), came.text.split()))
             else:
                 candidate = similarity(gone.tokens, came.tokens) if gone.tokens else 0
@@ -715,13 +744,14 @@ def pair_moves(added, removed, report):
         if best is not None and score >= STRONG:
             removed.remove(gone)
             added.remove(best)
-            how = "moved" if gone.path != best.path or gone.name.split("::")[-1] == best.name.split("::")[-1] \
+            renamed = short(gone.name) != short(best.name)
+            how = ("moved and renamed" if renamed else "moved") if gone.path != best.path or not renamed \
                 else "renamed"
+            moved = replace(best, header=f"{how} from {gone.path}:{gone.start} {gone.name}", origin=gone)
             for record in report["paths"]:
-                record["items"] = [(verb, it) for verb, it in record["items"] if it not in (gone, best)]
+                record["items"] = [(verb, it) for verb, it in record["items"] if it is not gone and it is not best]
                 if record["path"] == best.path:
-                    record["items"].append((how, best))
-            best.header = f"{how} from {gone.path}:{gone.start} {gone.name}"
+                    record["items"].append((how, moved))
 
 
 def finish(report, new, added, edited, removed, removed_words, touched):
@@ -764,12 +794,12 @@ def finish(report, new, added, edited, removed, removed_words, touched):
     # Likely copies: each new or edited body against every body in the tree.
     probes = [i for i in added + [pair[1] for pair in edited] if len(i.tokens) >= MIN_TOKENS]
     probes += [i for record in report["paths"] for verb, i in record["items"]
-               if verb in {"moved", "renamed"} and len(i.tokens) >= MIN_TOKENS]
+               if verb in MOVES and len(i.tokens) >= MIN_TOKENS]
     if probes:
-        wanted = {}
+        wanted, own = {}, {}
         for probe in probes:
-            probe.shingle_set = shingles(probe.tokens)
-            for sh in probe.shingle_set:
+            own[id(probe)] = shingles(probe.tokens)
+            for sh in own[id(probe)]:
                 wanted.setdefault(sh, []).append(probe)
         overlap = {}
         for path, parsed in trees:
@@ -782,13 +812,11 @@ def finish(report, new, added, edited, removed, removed_words, touched):
                         if probe.path == item.path and probe.name == item.name:
                             continue
                         overlap.setdefault((id(probe), id(item)), [probe, item, 0, len(theirs)])[2] += 1
-        best, seen = {}, set()
+        # Score every orientation, then keep one row per unordered pair: the higher
+        # score, then the earlier labels, so neither visiting order nor hash seed decides.
+        pairs = {}
         for probe, item, shared, theirs in overlap.values():
-            pair = frozenset((probe.label(), item.label()))
-            if pair in seen:
-                continue
-            seen.add(pair)
-            forward = shared / max(1, len(probe.shingle_set))
+            forward = shared / max(1, len(own[id(probe)]))
             backward = shared / max(1, theirs)
             score = round(100 * max(forward, backward if theirs >= 2 * MIN_TOKENS else 0))
             if score < SHOW:
@@ -797,9 +825,15 @@ def finish(report, new, added, edited, removed, removed_words, touched):
                    "strength": "strong" if score >= STRONG else "possible",
                    "shape": "partial copy" if forward >= backward and len(probe.tokens) < 0.8 * len(item.tokens)
                    else "contains the match" if backward > forward else "copy"}
-            best.setdefault(probe.label(), []).append(row)
-        for rows in best.values():
-            rows.sort(key=lambda r: -r["score"])
+            rank = (-score, row["item"], row["match"], row["shape"])
+            pair = frozenset((row["item"], row["match"]))
+            if pair not in pairs or rank < pairs[pair][0]:
+                pairs[pair] = (rank, probe, row)
+        best = {}
+        for _, probe, row in pairs.values():
+            best.setdefault(id(probe), (probe, []))[1].append(row)
+        for probe, rows in sorted(best.values(), key=lambda g: (g[0].path, g[0].start, g[0].kind, g[0].name)):
+            rows.sort(key=lambda r: (-r["score"], r["match"], r["shape"]))
             report["copies"].extend(rows[:MAX_LISTED])
 
     # Other callers of edited helpers.
@@ -807,7 +841,7 @@ def finish(report, new, added, edited, removed, removed_words, touched):
         if after.kind not in {"fn", "def", "function"} or (after.entry and short(after.name) == "main"):
             continue
         name, lang = short(after.name), language(after.path)
-        hits = [h for h in references(name, lang) if h[0] != after.path or h[1] not in touched.get(h[0], ())]
+        hits = [h for h in calls_of(after) if h[0] != after.path or h[1] not in touched.get(h[0], ())]
         if hits:
             report["callers"].append({"item": after.label(), "count": len(hits),
                                       "ambiguous": len(definitions.get((lang, name), [])) > 1,
@@ -836,13 +870,12 @@ def finish(report, new, added, edited, removed, removed_words, touched):
 
     # Comments and documents that name a changed item.
     named = [(i, "removed") for i in removed] + [(pair[1], "edited") for pair in edited]
-    named += [(i, verb) for record in report["paths"] for verb, i in record["items"] if verb in {"moved", "renamed"}]
+    named += [(i, verb) for record in report["paths"] for verb, i in record["items"] if verb in MOVES]
     for item, verb in named:
         if item.kind in {"imports", "section", "docstring", "main-block", "impl", "impl-for"}:
             continue
         name, lang = short(item.name), language(item.path)
-        old_name = item.header.rsplit(" ", 1)[-1] if verb in {"moved", "renamed"} else name
-        look = short(old_name) if verb == "renamed" else name
+        look = short(item.origin.name) if item.origin is not None else name
         if not IDENTIFIER_LIKE.search(look) or len(definitions.get((lang, look), [])) > 3:
             continue
         hits = []
@@ -855,11 +888,11 @@ def finish(report, new, added, edited, removed, removed_words, touched):
         if not hits:
             continue
         row = {"item": item.label(), "change": verb, "name": look, "sites": hits[:MAX_LISTED], "count": len(hits)}
-        stale = verb == "removed" and not definitions.get((lang, look)) or verb == "renamed"
+        stale = verb == "removed" and not definitions.get((lang, look)) or look != name
         report["stale_references" if stale else "references"].append(row)
     report["paths"] = [{"path": r["path"], "status": r["status"],
                         "items": [{"change": verb, "kind": it.kind, "name": it.name,
-                                   "lines": f"{it.start}-{it.end}", "note": it.header if verb in {"moved", "renamed"} else ""}
+                                   "lines": f"{it.start}-{it.end}", "note": it.header if verb in MOVES else ""}
                                   for verb, it in sorted(r["items"], key=lambda v: (v[1].start, v[0]))]}
                        for r in report["paths"]]
     return report
@@ -917,7 +950,7 @@ def main(argv=None):
                                      epilog=__doc__.split("\n\n", 1)[1])
     parser.add_argument("--base", help="base revision (default: merge base of HEAD and origin/main)")
     parser.add_argument("--head", help="compare with this commit instead of the working copy")
-    parser.add_argument("--range", dest="span", help="report each commit of A..B against its first parent")
+    parser.add_argument("--range", dest="span", help="report each commit on the first-parent chain of A..B against its parent")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("-C", dest="cwd", default=".", help="repository directory")
     args = parser.parse_args(argv)
@@ -945,17 +978,24 @@ def main(argv=None):
             reports = [report(base_tree, target, cwd)]
             reports[0]["base"] = base
     except (Unreadable, ValueError, OSError, UnicodeDecodeError) as error:
-        print(f"check-consistency: could not obtain evidence: {error}", file=sys.stderr)
+        sys.stderr.write(printable(f"check-consistency: could not obtain evidence: {error}\n"))
         return 2
+    out = io.StringIO()
     if args.json:
-        json.dump(reports if args.span else reports[0], sys.stdout, indent=1)
-        sys.stdout.write("\n")
+        json.dump(reports if args.span else reports[0], out, indent=1)
+        out.write("\n")
     else:
         for one in reports:
             if "commit" in one:
-                sys.stdout.write(f"\ncommit {one['commit'][:12]}\n")
-            render(one, sys.stdout)
+                out.write(f"\ncommit {one['commit'][:12]}\n")
+            render(one, out)
+    sys.stdout.write(printable(out.getvalue()))
     return max(outcome(one) for one in reports) if reports else 0
+
+
+def printable(text):
+    """Text whose non-UTF-8 path bytes (kept by surrogateescape) print as \\xNN escapes."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
 if __name__ == "__main__":
