@@ -33,12 +33,19 @@ struct CountingFetch {
     calls: usize,
 }
 
-impl GrainFetch for MapFetch {
-    fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
+impl MapFetch {
+    /// The bytes held for `id`, or the refusal a grain missing from the map gets.
+    fn serve(&self, id: &GrainId) -> Result<Vec<u8>, GrainUnavailable> {
         self.grains
             .get(id)
             .cloned()
             .ok_or_else(|| GrainUnavailable::new(format!("missing test grain {id}")))
+    }
+}
+
+impl GrainFetch for MapFetch {
+    fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
+        self.serve(id)
     }
 }
 
@@ -47,6 +54,60 @@ impl GrainFetch for CountingFetch {
         assert_eq!(*id, self.id, "fixture only serves its repeated id");
         self.calls = self.calls.saturating_add(1);
         Ok(self.bytes.clone())
+    }
+}
+
+/// How `PairFetch` answers the `n`th pair the reader offers it.
+#[derive(Clone, Copy)]
+enum Pairing {
+    Accept,
+    Decline,
+    Fail,
+    ShortSecond,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Call {
+    One(GrainId),
+    Pair(GrainId, GrainId),
+}
+
+/// Serves grains through a `MapFetch` and records every single and paired fetch.
+struct PairFetch {
+    map: MapFetch,
+    pairing: fn(usize) -> Pairing,
+    calls: Vec<Call>,
+    offers: usize,
+}
+
+impl GrainFetch for PairFetch {
+    fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
+        self.calls.push(Call::One(*id));
+        self.map.serve(id)
+    }
+
+    fn grain_pair(
+        &mut self,
+        first: super::GrainSlice,
+        second: super::GrainSlice,
+    ) -> Option<Result<[Vec<u8>; 2], GrainUnavailable>> {
+        let offer = self.offers;
+        self.offers = self.offers.saturating_add(1);
+        let answer = match (self.pairing)(offer) {
+            Pairing::Decline => return None,
+            Pairing::Fail => Err(GrainUnavailable::new("test pair unavailable")),
+            Pairing::Accept => self
+                .map
+                .serve(&first.id)
+                .and_then(|left| Ok([left, self.map.serve(&second.id)?])),
+            Pairing::ShortSecond => self.map.serve(&first.id).and_then(|left| {
+                let mut right = self.map.serve(&second.id)?;
+                right.pop();
+                Ok([left, right])
+            }),
+        };
+        self.calls.push(Call::Pair(first.id, second.id));
+        Some(answer)
     }
 }
 
@@ -388,6 +449,112 @@ fn spilled_cumulative_overflow_and_narrowing_are_refused() {
         super::checked_u32(u64::from(u32::MAX) + 1),
         Err(crate::ReaderError::Inconsistent),
         "offset narrowing must be checked"
+    );
+}
+
+fn pair_fixture(
+    pairing: fn(usize) -> Pairing,
+) -> (Snapshot, FileGrains, PairFetch, Vec<u8>, [GrainId; 3]) {
+    let (snapshot, grains, fetch, expected) = inline_fixture();
+    let FileGrains::Inline(refs) = &grains else {
+        unreachable!("inline_fixture builds an inline list")
+    };
+    let ids = [refs[0].id, refs[1].id, refs[2].id];
+    let fetch = PairFetch {
+        map: fetch,
+        pairing,
+        calls: Vec::new(),
+        offers: 0,
+    };
+    (snapshot, grains, fetch, expected, ids)
+}
+
+#[test]
+fn paired_read_sweep_matches_concatenation() {
+    let (snapshot, grains, mut fetch, expected, _ids) = pair_fixture(|_| Pairing::Accept);
+
+    for offset in 0_u64..=60 {
+        for size in 0_u32..=61 {
+            let got = snapshot
+                .read_at(&mut fetch, &grains, 60, offset, size)
+                .unwrap_or_else(|error| {
+                    panic!("offset={offset}, size={size}: unexpected {error:?}")
+                });
+            let start = usize::try_from(offset).expect("fixture offset fits");
+            let end = start
+                .saturating_add(usize::try_from(size).expect("fixture size fits"))
+                .min(expected.len());
+            assert_eq!(got, expected[start..end], "offset={offset}, size={size}");
+        }
+    }
+}
+
+#[test]
+fn paired_read_past_eof_pairs_the_trimmed_tail() {
+    let (snapshot, grains, mut fetch, expected, [_, second, third]) =
+        pair_fixture(|_| Pairing::Accept);
+
+    let got = snapshot.read_at(&mut fetch, &grains, 60, 25, 4096);
+    assert_eq!(got, Ok(expected[25..].to_vec()));
+    assert_eq!(fetch.calls, vec![Call::Pair(second, third)]);
+}
+
+#[test]
+fn declined_pair_fetches_first_alone_and_offers_second_with_next() {
+    let (snapshot, grains, mut fetch, expected, [first, second, third]) = pair_fixture(|offer| {
+        if offer == 0 {
+            Pairing::Decline
+        } else {
+            Pairing::Accept
+        }
+    });
+
+    let got = snapshot.read_at(&mut fetch, &grains, 60, 0, 60);
+    assert_eq!(got, Ok(expected));
+    assert_eq!(
+        fetch.calls,
+        vec![Call::One(first), Call::Pair(second, third)]
+    );
+    assert_eq!(fetch.offers, 2);
+}
+
+#[test]
+fn accepted_pair_is_not_refetched_and_the_last_entry_is_fetched_alone() {
+    let (snapshot, grains, mut fetch, expected, [first, second, third]) =
+        pair_fixture(|_| Pairing::Accept);
+
+    let got = snapshot.read_at(&mut fetch, &grains, 60, 0, 60);
+    assert_eq!(got, Ok(expected));
+    assert_eq!(
+        fetch.calls,
+        vec![Call::Pair(first, second), Call::One(third)]
+    );
+    assert_eq!(
+        fetch.offers, 1,
+        "a single trailing entry has no pair to offer"
+    );
+}
+
+#[test]
+fn failed_pair_aborts_the_read_without_exact_fallback() {
+    let (snapshot, grains, mut fetch, _expected, [first, second, _]) =
+        pair_fixture(|_| Pairing::Fail);
+
+    assert_eq!(
+        snapshot.read_at(&mut fetch, &grains, 60, 0, 60),
+        Err(crate::ReaderError::GrainUnavailable)
+    );
+    assert_eq!(fetch.calls, vec![Call::Pair(first, second)]);
+}
+
+#[test]
+fn short_paired_grain_is_inconsistent() {
+    let (snapshot, grains, mut fetch, _expected, _ids) = pair_fixture(|_| Pairing::ShortSecond);
+
+    assert_eq!(
+        snapshot.read_at(&mut fetch, &grains, 60, 0, 15),
+        Err(crate::ReaderError::Inconsistent),
+        "a pair grain shorter than declared must be refused even when the read takes only its head"
     );
 }
 
