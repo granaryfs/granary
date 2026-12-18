@@ -38,7 +38,11 @@ This paper sets out the choices and what would decide between them.
   (`crates/granary-server/src/enrollment/reader.rs:22-31`,
   `crates/granary-server/src/enrollment/reader.rs:50`).
 - **No read rights.** Reads are served anonymously, with no enrollment
-  lookup (`crates/granary-server/src/principal.rs:28-29`). Writes check
+  lookup, with one exception
+  (`crates/granary-server/src/principal.rs:28-29`). The intent control
+  read, `GET {base}/volume/{volume}/intent`, resolves the enrolled
+  principal before it answers
+  (`crates/granary-server/src/adapter.rs:2979-3025`). Writes check
   enrollment and per-principal controls, but no per-volume grant. Any
   enrolled principal passes the same checks on any authority volume
   (`crates/granary-server/src/adapter.rs:3194-3234`).
@@ -94,9 +98,13 @@ A grant names a subject (a principal or a group) and a volume. It gives
 all four rights on the whole volume. There are no paths, no inheritance
 and no deny. This is the debug grant's scope shape, applied to access.
 
-- **Strengths:** the smallest model. Evaluation is one set lookup. A range
-  read only needs to be bound to a volume, not a path. The test matrix is
-  small.
+- **Strengths:** the smallest model. Evaluation is one set lookup. The
+  test matrix is small.
+- **Grant scope and fetch evidence are separate.** A volume grant decides
+  whether a principal may read the volume at all. It does not remove the
+  per-fetch evidence the constraints above require: each fetch is still
+  bound to a verified path, pin, policy revision and range (#237). Option A
+  makes the rights check cheaper, not the binding.
 - **Costs:** it does not separate the four rights or support deny, which
   #235 asks for. A deployment that needs partial access must split content
   across volumes. Content shared between volumes still needs a rule for
@@ -114,9 +122,14 @@ there is no explicit deny.
   Evaluation along a path is a union of at most one lookup per path
   component.
 - **Costs:** it cannot express "this tree except one subtree" without a
-  separate grant on each sibling. #235 asks for deny precedence, which
-  this option replaces with deny-by-absence. Every range read must be bound
-  to a path.
+  separate grant on each sibling. Even sibling grants do not work for
+  traverse: a principal must traverse the parent directory to reach the
+  siblings, and a traverse grant on the parent applies to everything below
+  it, including the excepted subtree. The exception can only be expressed
+  if traverse does not inherit (each directory on a path needs its own
+  traverse grant), or with an explicit deny as in option C. #235 asks for
+  deny precedence, which this option replaces with deny-by-absence. Every
+  range read must be bound to a path.
 
 ## Option C: path grants with deny
 
@@ -152,10 +165,18 @@ check and its audit record can name the policy it used (#237).
 | Choice | How | Trade-off |
 | --- | --- | --- |
 | E1: every admission | Each check uses a policy refresh that began after the request arrived, as enrollment lookups do today | Meets the next-admission rule directly. Adds one refresh wait per request, bounded at 2 s today for enrollment. |
-| E2: pinned per operation | A directory listing, or a read through one handle, keeps the revision it started with, within the five-second ceilings | Gives stable listing pages. Needs a bound on how long a pinned revision may serve after a change. |
+| E2: pinned per operation | A directory listing, or a read through one handle, keeps the revision it started with, within the five-second ceilings | Gives stable listing pages. Needs a bound on how long a pinned revision may serve after a change. As stated, it conflicts with the next-admission rule above (#238): a read admitted after a revoke would still use the older revision. |
 
-Missing or stale membership has to refuse in either choice. A principal in
-no group gets no rights. A grant to a retired principal grants nothing. An
+E2 meets the constraints only if every admission also checks the current
+revision and refuses when the pinned revision granted something the
+current one does not. The pin then fixes only which entries and cursor a
+listing uses, not whether the principal may still read. Whether that extra
+check is acceptable, or E2 is dropped, is open question 6.
+
+Missing or stale membership has to refuse in either choice. A principal
+gets the union of its direct grants and the grants of its groups; a
+principal with neither gets no rights. A grant to a retired principal
+grants nothing. An
 unreadable or oversized policy answers unavailable, as enrollment does,
 and refuses protected reads.
 
@@ -171,6 +192,14 @@ operation, the right it needs:
 | Attributes, symlink target | volume grant | traverse on ancestors, metadata on the entry |
 | Byte-range read | volume grant | traverse on ancestors, data on the file |
 | Head reads (`max-seq`, root, hint) | to decide | to decide |
+| Volume status (`GET /volume/{volume}/status`) | to decide | to decide |
+
+Volume status answers anonymously today. It returns the volume's epoch,
+its head sequence and root id, and its next sequence
+(`crates/granary-server/src/adapter.rs:2929-2935`,
+`crates/granary-server/src/adapter/status.rs:27-35`,
+`crates/granary-server/src/authority/observation.rs:43-53`), so it reveals
+what the head reads reveal.
 
 ## Evidence with two principals
 
@@ -216,17 +245,21 @@ revision, and confirm with a refused and an allowed read.
 - Whether any pilot policy needs an exception inside a granted tree. This
   decides B against C.
 - The design for binding a range read to a path in #237, and its cost.
-  B and C depend on it; A needs only a volume binding.
+  Every option needs it for fetch evidence. B and C also evaluate rights
+  along that path; A checks one volume grant.
 - Whether #231 will change the enrollment format anyway. This decides S1
   against S2.
 
 ## Open questions
 
-1. Are head reads (`max-seq`, root and hint) protected, or may any
-   enrolled principal learn that a volume exists and its latest sequence?
+1. Are head reads (`max-seq`, root and hint) and volume status protected,
+   or may any enrolled principal learn that a volume exists and its latest
+   sequence?
 2. Does the one enforced publisher also need a write right in this model,
    or do the publisher keys alone stay the write control?
 3. Should a tenant label scope grants? Today it only scopes operation keys
    (`crates/granary-server/src/authority/state.rs:112-121`).
 4. Is a retired principal's grant removed automatically or left inert?
 5. Does a group grant need an expiry, as debug grants have?
+6. Under E2, does every admission check the current revision as well as
+   the pinned one, or is E2 dropped in favour of E1?
