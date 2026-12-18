@@ -27,7 +27,7 @@ use granary_core::enrollment::ClientSpkiDigest;
 use granary_core::sheaf::Timestamp;
 use granary_net::accept::{AcceptConfig, ShutdownOutcome, serve};
 use granary_net::alpn::{ALPN_H2, ALPN_HTTP11};
-use granary_net::identity::ConnectionIdentity;
+use granary_net::identity::{ConnectionIdentity, client_spki_digest};
 use granary_net::pin::{PinnedServerVerifier, spki_digest};
 use granary_net::tls::{ClientAuth, server_tls_config};
 use http_body_util::{BodyExt, Empty, Full};
@@ -497,4 +497,34 @@ async fn concurrent_connections_keep_distinct_identities_across_interleaved_stre
     }
     drop((a, b));
     running.stop().await;
+}
+
+/// `client_spki_digest` is the digest of the certificate's whole
+/// `SubjectPublicKeyInfo`, the same one a verified connection reports,
+/// and refuses bytes that are not an X.509 certificate.
+#[test]
+fn client_spki_digest_hashes_the_spki_and_refuses_non_certificates() {
+    let ca = mint_ca();
+    let leaf = client_leaf(&ca);
+    assert_eq!(
+        client_spki_digest(&leaf.cert).unwrap_or_else(|e| panic!("digest: {e}")),
+        ClientSpkiDigest::from_spki_der(&leaf.key.subject_public_key_info())
+    );
+    assert_ne!(
+        client_spki_digest(&leaf.cert).unwrap_or_else(|e| panic!("digest: {e}")),
+        client_spki_digest(&ca.cert).unwrap_or_else(|e| panic!("digest: {e}")),
+        "another key, another digest"
+    );
+
+    let mut truncated = leaf.cert.to_vec();
+    truncated.pop();
+    for (label, bytes) in [("empty", Vec::new()), ("truncated", truncated)] {
+        assert_eq!(
+            client_spki_digest(&CertificateDer::from(bytes)),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding
+            )),
+            "{label}"
+        );
+    }
 }
