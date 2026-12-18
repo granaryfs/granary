@@ -78,3 +78,31 @@ fn conditional_token_treats_empty_as_absent() {
         Some("etag-1")
     );
 }
+
+/// `listed_root_seq` reads a LISTED key, which comes from the bucket and
+/// so from whoever can write it. It answers a seq only for a canonical
+/// 20-digit name directly below the prefix, and never 0 or `u64::MAX`.
+#[test]
+fn listed_root_seq_accepts_only_a_canonical_name_one_level_below_the_prefix() {
+    let prefix = StorePath::from("root/vol");
+    let seq = |location: &str| listed_root_seq(&prefix, &StorePath::from(location));
+
+    assert_eq!(seq("root/vol/00000000000000000001"), Some(1));
+    assert_eq!(seq("root/vol/18446744073709551614"), Some(u64::MAX - 1));
+
+    // Seq 0 cannot decode as a root, and u64::MAX is reserved.
+    assert_eq!(seq("root/vol/00000000000000000000"), None);
+    assert_eq!(seq("root/vol/18446744073709551615"), None);
+    // Twenty nines overflow a u64.
+    assert_eq!(seq("root/vol/99999999999999999999"), None);
+    // Not 20 digits, or not digits at all.
+    assert_eq!(seq("root/vol/1"), None);
+    assert_eq!(seq("root/vol/000000000000000000001"), None);
+    assert_eq!(seq("root/vol/+0000000000000000001"), None);
+    assert_eq!(seq("root/vol/CURRENT"), None);
+    // Deeper than one component, the prefix itself, and another prefix.
+    assert_eq!(seq("root/vol/junk/00000000000000000099"), None);
+    assert_eq!(seq("root/vol"), None);
+    assert_eq!(seq("root/volume/00000000000000000001"), None);
+    assert_eq!(seq("root/other/00000000000000000001"), None);
+}
