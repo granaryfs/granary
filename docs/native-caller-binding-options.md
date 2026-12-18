@@ -50,8 +50,16 @@ On the client, a read-only mount has no credential at all.
   (`crates/granary-cli/src/attach.rs:2872`). Client certificate operands
   are refused without `--writable`
   (`crates/granary-cli/src/attach.rs:675-688`).
-- A store's credential belongs to the store, and every connection it makes
-  presents it (`crates/granary-client/src/http_store.rs:680-687`).
+- A store's credential belongs to the store. It sits in the TLS
+  configuration of every connection the store makes, but is presented
+  only when the server asks for it with a `CertificateRequest`
+  (`crates/granary-client/src/http_store.rs:680-687`,
+  `crates/granary-net/src/tls.rs:370-377`). A server with no authority
+  configured uses `ClientAuth::None` and sends no request
+  (`crates/granary-server/src/main.rs:389-402`,
+  `crates/granary-net/src/tls.rs:198-205`,
+  `crates/granary-net/src/tls.rs:249-255`), so the client connects to it
+  without presenting the credential.
 - FUSE callbacks ignore the request's caller, for example `lookup`, `open`
   and `read` (`crates/granary-fuse/src/filesystem.rs:1544`,
   `crates/granary-fuse/src/filesystem.rs:1586`,
@@ -188,8 +196,15 @@ Costs and risks:
   (`crates/granary-client/src/resolve.rs:1882-1907`,
   `crates/granary-client/src/resolve/budget.rs:151-161`). As an estimate,
   assume a tree of 800,000 entries with 720,000 files of 1.25 grains on
-  average, 80,000 directories of one leaf node each and 20-byte names.
-  That is 980,000 binmap entries: 125,440,000 bytes of entry charge,
+  average, 80,000 directories of one leaf node each and 20-byte names,
+  with no shared content, so every grain reference is a distinct mapped
+  content ID. The binmap refuses a repeated ID
+  (`crates/granary-client/src/resolve.rs:1882-1906`), a reference only
+  needs its ID to be mapped
+  (`crates/granary-client/src/resolve.rs:2393-2405`), and repeated
+  references are valid (`crates/granary-vfs/src/read/tests.rs:246-264`).
+  Shared content adds references but no entries, so this is the most such
+  a tree needs. That is 980,000 binmap entries: 125,440,000 bytes of entry charge,
   48,020,000 bytes of shards, 40,960,000 bytes of node charge and about
   63,300,000 bytes of node data, about 277,848,000 bytes in all. That is
   over the 268,435,456-byte budget, so such a tree does not open. The
@@ -219,9 +234,9 @@ disposable fixtures. "Refuse" means a typed refusal and no bytes.
 | Cold read by the allowed caller, then the same file by the denied caller | Second read refused, including from warm disk and kernel caches |
 | Cold read by the allowed caller while the disk cache is below its free-space reserve, then the same file by the denied caller | Second read refused, including from the in-memory fallback (`crates/granary-client/src/mount/tests/ram.rs:188-235` shows such grains served from memory) |
 | Two cold reads by the allowed caller that fill the in-memory fallback past 8 grains, then the denied caller | Refused for grains still held and for grains evicted and fetched again |
-| `mmap` by the allowed caller, then a fault by the denied caller | The denied caller gets no bytes. A page the kernel serves without calling the daemon fails the case: the read path has no caller to check (`crates/granary-fuse/src/filesystem.rs:1053-1067`, `crates/granary-client/src/mount.rs:1933-1945`) |
+| `mmap` by the allowed caller, then a fault by the denied caller | The denied caller gets the typed refusal and no bytes. A page the kernel serves without calling the daemon fails the case: the read path has no caller to check (`crates/granary-fuse/src/filesystem.rs:1053-1067`, `crates/granary-client/src/mount.rs:1933-1945`). A fault that reaches the daemon and fails to fetch a grain also returns no bytes, as `EIO` with no authorization decision, and fails the case too (`crates/granary-vfs/src/read.rs:507-519`, `crates/granary-fuse/src/errno.rs:31-41`) |
 | Kernel read-ahead and delayed reads | Attributed to the caller whose read caused them |
-| A handle opened by one caller and passed to the other | A stated rule, tested both ways |
+| A handle opened by one caller and passed to the other | Every read through the handle is admitted for the caller who makes it, or refused, tested both ways. A read admitted on the opener's rights alone fails the case, because then the mount owner's session authorizes the second caller. Today the read callback ignores the request's caller and reads by inode and handle only (`crates/granary-fuse/src/filesystem.rs:1594-1609`, `crates/granary-fuse/src/filesystem/write.rs:203-211`, `crates/granary-fuse/src/filesystem/write.rs:248`) |
 | Revoke the allowed caller, then a new read by that caller on the same session | The next protected admission is refused. Today a read on the same connection is still served after a revoke (`crates/granary-server/src/principal/tests.rs:602-623`) |
 | Revoke the allowed caller during a read in flight, and with its file warm in each cache | In-flight delivery and cached access stop within #238's two five-second ceilings; the other caller unaffected |
 | Stale session after expiry or a server restart | Refuse until a fresh verified session exists |
@@ -248,8 +263,10 @@ disposable fixtures. "Refuse" means a typed refusal and no bytes.
 
 1. Is a host principal that asserts callers (option B) acceptable for any
    route, or only where the host is the authority's own endpoint?
-2. Should a handle passed between users keep the opener's rights, take the
-   current caller's, or be refused?
+2. Should a read through a handle passed between users be checked
+   against the current caller's rights, or refused? Keeping the opener's
+   rights alone is ruled out by #242's rule that the mount owner's session
+   cannot authorize a second caller.
 3. What is the rule for user namespaces and containers that share a uid?
 4. May protected files keep kernel caching when the mode bits already
    deny other callers, or must caching be off for them?
