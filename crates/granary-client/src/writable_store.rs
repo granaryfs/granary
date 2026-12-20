@@ -43,6 +43,8 @@ mod recovery;
 pub use recovery::{AcknowledgedRecovery, RecoveryRule, SelectedRecovery};
 mod report_custody;
 mod shared;
+#[cfg(test)]
+mod tests;
 pub(crate) use shared::AdmittedSync;
 pub use shared::SharedWritableStore;
 #[cfg(test)]
@@ -702,23 +704,25 @@ impl<P: OverlayIo> WritableStore<P> {
         &mut self,
         local: impl FnOnce(&mut PublicationStore<'_>) -> Result<R, PublicationStoreError>,
     ) -> Result<R, CoordinationError> {
-        self.check()?;
-        if self.engine_attached && self.commit_lane.is_none() {
-            return Err(refused("SyncCommitLaneRequired"));
-        }
+        self.check_publication_admission()?;
         Ok(local(&mut self.store.publications(self.config.euid)?)?)
     }
     fn publication_read_transaction<R>(
         &mut self,
         local: impl FnOnce(&mut PublicationStore<'_>) -> Result<R, PublicationStoreError>,
     ) -> Result<R, CoordinationError> {
+        self.check_publication_admission()?;
+        Ok(local(
+            &mut self.store.publications_read_only(self.config.euid)?,
+        )?)
+    }
+    /// Checks store health and requires a commit lane when an engine is attached.
+    fn check_publication_admission(&self) -> Result<(), CoordinationError> {
         self.check()?;
         if self.engine_attached && self.commit_lane.is_none() {
             return Err(refused("SyncCommitLaneRequired"));
         }
-        Ok(local(
-            &mut self.store.publications_read_only(self.config.euid)?,
-        )?)
+        Ok(())
     }
     /// The base of the overlay journal when it holds work, or leftovers
     /// only a replay on that base removes, read from the area's files before
