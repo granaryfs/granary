@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::{Arc, Mutex};
 
@@ -99,6 +100,29 @@ fn debug_grant_show_is_lock_free_and_missing_is_explicit() {
 }
 
 #[test]
+fn debug_grant_retries_partial_fill_and_eof_probe() {
+    let fx = Fx::new();
+    let grant = base(GrantScope::Volume(volume("data")));
+    fx.put(&grant);
+    let size = fx.bytes().unwrap().len();
+    let rec = Recorder::with_read_script([
+        Ok(2),
+        Err(ErrorKind::Interrupted.into()),
+        Ok(size - 2),
+        Err(ErrorKind::Interrupted.into()),
+    ]);
+    assert_eq!(show_on(&rec, &fx.dir, OPTIONS).unwrap(), Some(grant));
+    let fill = (2, size - 2);
+    let probe = (size as u64, 1);
+    assert_eq!(rec.read_calls(), [(0, size), fill, fill, probe, probe]);
+
+    fx.put_bytes(b"");
+    let rec = Recorder::new();
+    refused(show_on(&rec, &fx.dir, OPTIONS), "grant-corrupt");
+    assert_eq!(rec.read_calls(), [(0, 1)]);
+}
+
+#[test]
 fn debug_grant_directory_checks_and_replaced_directory_refuse_publication() {
     let fx = Fx::new();
     chmod(&fx.dir, 0o750);
@@ -145,12 +169,22 @@ fn debug_grant_directory_checks_and_replaced_directory_refuse_publication() {
 
 #[test]
 fn debug_grant_failed_or_inconsistent_reads_never_overwrite() {
-    for case in ["open", "stat", "read", "short", "changed"] {
+    for case in ["open", "stat", "read", "short", "grown", "probe", "changed"] {
         let fx = Fx::new();
         fx.put(&base(GrantScope::Volume(volume("data"))));
-        let before = fx.bytes();
-        let rec = Recorder::new();
+        let mut expected_bytes = fx.bytes().unwrap();
+        let size = expected_bytes.len();
+        let end = size as u64;
+        let rec = if case == "probe" {
+            Recorder::with_read_script([
+                Ok(size),
+                Err(io::Error::new(ErrorKind::PermissionDenied, "injected")),
+            ])
+        } else {
+            Recorder::new()
+        };
         let path = fx.dir.join(NAME);
+        let inode = std::fs::metadata(&path).unwrap().ino();
         let steering = rec.clone();
         let opened = Arc::new(Mutex::new(false));
         let open = Arc::clone(&opened);
@@ -167,14 +201,18 @@ fn debug_grant_failed_or_inconsistent_reads_never_overwrite() {
                 {
                     return Err(std::io::Error::other("injected"));
                 }
-                if case == "short" && *call == Call::ReadAt {
+                if matches!(case, "short" | "grown") && *call == Call::ReadAt {
                     std::fs::OpenOptions::new()
                         .write(true)
                         .open(&path)?
-                        .set_len(0)?;
+                        .set_len(if case == "short" { 0 } else { end + 1 })?;
                 }
             }
-            if case == "changed" && *call == Call::ReadAt && phase == Phase::After {
+            if case == "changed"
+                && *call == Call::ReadAt
+                && phase == Phase::After
+                && steering.read_calls().last() == Some(&(end, 1))
+            {
                 steering.set_ctime_skew(1);
             }
             Ok(())
@@ -191,13 +229,35 @@ fn debug_grant_failed_or_inconsistent_reads_never_overwrite() {
         if case == "changed" {
             assert!(matches!(e, Error::Refused("grant-changed")));
         } else {
-            assert!(matches!(e, Error::Unwritten { .. }));
+            let Error::Unwritten { during, source } = &e else {
+                panic!("expected unwritten grant for {case}, got {e:?}");
+            };
+            assert_eq!(*during, "reading DEBUG-GRANT");
+            match case {
+                "short" => {
+                    assert_eq!(source.kind(), ErrorKind::UnexpectedEof);
+                    assert!(source.get_ref().is_none(), "expected plain EOF");
+                    expected_bytes.clear();
+                }
+                "grown" => {
+                    assert_eq!(source.kind(), ErrorKind::Other);
+                    assert_eq!(source.to_string(), "file grew during read");
+                    expected_bytes.push(0);
+                }
+                "probe" => {
+                    assert_eq!(source.kind(), ErrorKind::PermissionDenied);
+                    assert_eq!(source.to_string(), "injected");
+                }
+                _ => {
+                    assert_eq!(source.kind(), ErrorKind::Other);
+                    assert_eq!(source.to_string(), "injected");
+                }
+            }
         }
         assert_eq!(error_exit(&e), 65);
         assert!(!rec.calls().contains(&Call::CreateExclAt(TEMP.to_owned())));
-        if case != "short" {
-            assert_eq!(fx.bytes(), before);
-        }
+        assert_eq!(fx.bytes(), Some(expected_bytes));
+        assert_eq!(std::fs::metadata(fx.dir.join(NAME)).unwrap().ino(), inode);
     }
 }
 

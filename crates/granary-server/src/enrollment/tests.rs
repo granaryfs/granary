@@ -17,6 +17,7 @@ mod verbs;
 
 use std::collections::VecDeque;
 use std::fs::File;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,9 +27,9 @@ use granary_core::enrollment::{
 use granary_core::secure_random::{EntropyUnavailable, SecureRandom};
 
 use super::reader::ReaderOn;
-use super::verbs::VerbOptions;
-use super::{SET_NAME, TEMP_NAME};
-use crate::protected_dir::tests::{Recorder, chmod, scratch};
+use super::verbs::{ListReport, VerbError, VerbOptions, list_on, revoke_on};
+use super::{SET_NAME, TEMP_NAME, UnavailableReason};
+use crate::protected_dir::tests::{Call, Phase, Recorder, chmod, scratch};
 
 /// A scratch base holding the enrollment directory `enroll`, mode 0o700.
 struct Fx {
@@ -157,4 +158,81 @@ fn ino(path: &Path) -> u64 {
 /// Open `path` for an in-place rewrite.
 fn open_rw(path: &Path) -> File {
     std::fs::OpenOptions::new().write(true).open(path).unwrap()
+}
+
+#[test]
+fn enrollment_retries_partial_fill_and_eof_probe() {
+    let fx = Fx::new("enrollment-exact-read");
+    let set = one(1, "acme", 1);
+    fx.put(&set);
+    let size = fx.bytes().unwrap().len();
+    let rec = Recorder::with_read_script([
+        Ok(2),
+        Err(ErrorKind::Interrupted.into()),
+        Ok(size - 2),
+        Err(ErrorKind::Interrupted.into()),
+    ]);
+    assert_eq!(list_on(&rec, &fx.dir, OPTS).unwrap(), ListReport::Ok(set));
+    let fill = (2, size - 2);
+    let probe = (size as u64, 1);
+    assert_eq!(rec.read_calls(), [(0, size), fill, fill, probe, probe]);
+
+    fx.put_bytes(b"");
+    let rec = Recorder::new();
+    assert!(matches!(
+        list_on(&rec, &fx.dir, OPTS).unwrap(),
+        ListReport::Unavailable {
+            reason: UnavailableReason::Corrupt,
+            ..
+        }
+    ));
+    assert_eq!(rec.read_calls(), [(0, 1)]);
+}
+
+#[test]
+fn enrollment_read_failures_are_unwritten() {
+    let denied = io::Error::new(ErrorKind::PermissionDenied, "injected probe failure");
+    for (script, grow, kind, message) in [
+        (
+            vec![Ok(2), Ok(0)],
+            false,
+            ErrorKind::UnexpectedEof,
+            "the file ended at 2 of the 4 bytes its size gave",
+        ),
+        (
+            vec![],
+            true,
+            ErrorKind::Other,
+            "the file is longer than the 4 bytes its size gave",
+        ),
+        (
+            vec![Ok(4), Err(denied)],
+            false,
+            ErrorKind::PermissionDenied,
+            "injected probe failure",
+        ),
+    ] {
+        let fx = Fx::new("enrollment-read-failures");
+        fx.put_bytes(b"data");
+        let rec = Recorder::with_read_script(script);
+        let path = fx.set_path();
+        if grow {
+            rec.set_hook(move |call, phase| {
+                if *call == Call::ReadAt && phase == Phase::Before {
+                    open_rw(&path).set_len(5)?;
+                }
+                Ok(())
+            });
+        }
+        let error = revoke_on(&rec, &fx.dir, OPTS, digest(1)).unwrap_err();
+        let VerbError::Unwritten { during, source } = error else {
+            panic!("expected unwritten enrollment, got {error:?}");
+        };
+        assert_eq!(during, "reading ENROLLMENT");
+        assert_eq!(source.kind(), kind);
+        assert_eq!(source.to_string(), message);
+        assert!(!rec.calls().contains(&Call::CreateExclAt(temp())));
+        let expected: &[u8] = if grow { b"data\0" } else { b"data" };
+        assert_eq!(fx.bytes().as_deref(), Some(expected));
+    }
 }
