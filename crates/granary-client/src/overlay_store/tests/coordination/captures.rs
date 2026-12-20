@@ -67,6 +67,77 @@ pub(super) fn capture(client: &mut WritableStore<SimIo>, stage: u64) -> CaptureT
 }
 
 #[test]
+fn capture_flush_orders_barriers_before_marking_capture() {
+    for (point, phase, steps, fails) in [
+        ("overlay.stage.sync", "before", 1, true),
+        ("overlay.stage.sync", "after", 2, true),
+        ("overlay.stage.dir_sync", "before", 2, true),
+        ("overlay.stage.dir_sync", "after", 3, true),
+        ("overlay.journal.pre_sync", "before", 4, false),
+        ("overlay.journal.pre_sync", "after", 4, false),
+        ("journal I/O", "", 4, true),
+    ] {
+        let mut f = Fixture::new();
+        let stage = f.create();
+        f.write(stage, b"captured");
+        let token = f.overlay.capture(&mut f.store, &f.owner, stage).unwrap();
+        f.write(stage, b"later");
+        assert!(token.through_seq() < f.overlay.journal.lock().unwrap().state.next_seq() - 1);
+
+        let stage_path = f.overlay.stage_path(stage);
+        let journal = f.overlay.journal_path();
+        let expected = [
+            ("read".into(), stage_path.clone()),
+            ("sync".into(), stage_path),
+            ("dir_sync".into(), f.overlay.area.join("staging")),
+            ("sync".into(), journal.clone()),
+        ];
+        let faults = f.overlay.fault_control();
+        let expected_faults = if point == "journal I/O" {
+            let mut model = f.io.0.lock().unwrap();
+            model.fail = Some("sync");
+            model.fail_path = Some(journal);
+            vec![]
+        } else {
+            faults.arm(point, phase, 1, FaultAction::Fail);
+            if fails {
+                vec![FaultEvent {
+                    name: point,
+                    phase,
+                    occurrence: 1,
+                    record_index: token.through_seq(),
+                }]
+            } else {
+                vec![]
+            }
+        };
+
+        let start = f.io.0.lock().unwrap().trace.len();
+        let result = f.overlay.flush_boundary(&mut f.store, &f.owner, &token);
+        assert_eq!(
+            f.flush_trace_since(start),
+            expected[..steps],
+            "{point} {phase}"
+        );
+        assert_eq!(faults.fired(), expected_faults, "{point} {phase}");
+        if fails {
+            assert!(matches!(result, Err(OverlayError::Io(_))), "{result:?}");
+            assert!(f.overlay.flushed.is_empty());
+            assert_eq!(f.overlay.readiness(), OverlayReadiness::Poisoned);
+            let start = f.io.0.lock().unwrap().trace.len();
+            assert!(matches!(
+                f.overlay.flush_boundary(&mut f.store, &f.owner, &token),
+                Err(OverlayError::Poisoned)
+            ));
+            assert_eq!(f.io.0.lock().unwrap().trace.len(), start);
+        } else {
+            result.unwrap();
+            assert_eq!(f.overlay.flushed, BTreeSet::from([token.id]));
+        }
+    }
+}
+
+#[test]
 fn exact_prefix_disposal_remains_available_after_fence_or_poison() {
     let mut count = 0;
     for poison in [false, true] {

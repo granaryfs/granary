@@ -93,7 +93,8 @@ fn durable(f: &Fixture, path: &str, byte: u8, boundary: u64) -> DurableFile {
         content_boundary: boundary,
     }
 }
-fn seal(f: &mut Fixture) -> SyncBoundary {
+/// Seals the fixture's root directory.
+pub(super) fn seal(f: &mut Fixture) -> SyncBoundary {
     f.overlay
         .seal_sync(&mut f.store, &f.owner, SyncTarget::Directory(None))
         .unwrap()
@@ -774,7 +775,8 @@ fn bound_rows(entries: &[OverlayEntry]) -> Vec<(String, Option<GrainId>, u64, Op
     out.sort();
     out
 }
-fn create_at(f: &mut Fixture, path: &str, bytes: &[u8]) -> u64 {
+/// Creates a named staged file with the given bytes and returns its stage ID.
+pub(super) fn create_at(f: &mut Fixture, path: &str, bytes: &[u8]) -> u64 {
     let stage = f
         .overlay
         .create_file(&mut f.store, &f.owner, at(path), false)

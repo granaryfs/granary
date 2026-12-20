@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::overlay_store::tests::projection;
 use crate::{DurableFile, SyncBoundary, SyncTarget};
 
 struct NoBase;
@@ -155,6 +156,124 @@ fn marks(io: &SimIo) -> Vec<(u64, u64, GrainId)> {
     })
     .unwrap();
     marks
+}
+
+#[test]
+fn tree_flush_orders_barriers_before_marking_captures() {
+    for (fault, steps) in [
+        (None, 6),
+        (Some(("overlay.stage.sync", "before", 2)), 3),
+        (Some(("overlay.stage.sync", "after", 2)), 4),
+        (Some(("overlay.stage.dir_sync", "before", 1)), 4),
+        (Some(("overlay.stage.dir_sync", "after", 1)), 5),
+        (Some(("overlay.journal.pre_sync", "before", 1)), 5),
+        (Some(("overlay.journal.pre_sync", "after", 1)), 6),
+    ] {
+        let mut f = Fixture::new();
+        let later_name = f.create();
+        f.write(later_name, b"file f");
+        let earlier_name = projection::create_at(&mut f, "a", b"file a");
+        let boundary = f
+            .overlay
+            .seal_sync(&mut f.store, &f.owner, SyncTarget::Tree)
+            .unwrap();
+        let tokens: Vec<_> = boundary
+            .files()
+            .iter()
+            .map(|file| file.capture_token().unwrap())
+            .collect();
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| token.stage_id)
+                .collect::<Vec<_>>(),
+            [earlier_name, later_name]
+        );
+        f.write(later_name, b"later write");
+        assert!(boundary.through_seq() < f.overlay.journal.lock().unwrap().state.next_seq() - 1);
+
+        let a = f.overlay.stage_path(earlier_name);
+        let f_path = f.overlay.stage_path(later_name);
+        let expected = [
+            ("read".into(), a.clone()),
+            ("sync".into(), a),
+            ("read".into(), f_path.clone()),
+            ("sync".into(), f_path),
+            ("dir_sync".into(), f.overlay.area.join("staging")),
+            ("sync".into(), f.overlay.journal_path()),
+        ];
+        let faults = f.overlay.fault_control();
+        if let Some((name, phase, occurrence)) = fault {
+            faults.arm(name, phase, occurrence, FaultAction::Fail);
+        }
+        let start = f.io.0.lock().unwrap().trace.len();
+        let result = f
+            .overlay
+            .flush_sync_boundary(&mut f.store, &f.owner, &boundary);
+        assert_eq!(f.flush_trace_since(start), expected[..steps], "{fault:?}");
+        let flushed = f.overlay.validate_flushed_sync_boundary(&boundary);
+        if let Some((name, phase, occurrence)) = fault {
+            assert!(matches!(result, Err(OverlayError::Io(_))), "{result:?}");
+            assert_eq!(
+                faults.fired(),
+                [FaultEvent {
+                    name,
+                    phase,
+                    occurrence,
+                    record_index: boundary.through_seq(),
+                }]
+            );
+            assert_eq!(f.overlay.readiness(), OverlayReadiness::Poisoned);
+            assert!(f.overlay.flushed.is_empty(), "partially marked {fault:?}");
+            assert!(matches!(
+                flushed,
+                Err(OverlayError::Refused("sync boundary was not flushed"))
+            ));
+            let start = f.io.0.lock().unwrap().trace.len();
+            assert!(
+                matches!(
+                    f.overlay
+                        .flush_sync_boundary(&mut f.store, &f.owner, &boundary),
+                    Err(OverlayError::Poisoned)
+                ),
+                "{fault:?}"
+            );
+            assert_eq!(
+                f.io.0.lock().unwrap().trace.len(),
+                start,
+                "poisoned retry performed I/O after {fault:?}"
+            );
+        } else {
+            result.unwrap();
+            flushed.unwrap();
+            assert_eq!(
+                f.overlay.flushed,
+                tokens.iter().map(|token| token.id).collect()
+            );
+        }
+    }
+}
+
+#[test]
+fn directory_flush_orders_barriers_without_marking_captures() {
+    let mut f = Fixture::new();
+    let stage = f.create();
+    f.write(stage, b"unselected");
+    let boundary = projection::seal(&mut f);
+    assert!(boundary.files().is_empty());
+    let start = f.io.0.lock().unwrap().trace.len();
+    f.overlay
+        .flush_sync_boundary(&mut f.store, &f.owner, &boundary)
+        .unwrap();
+    assert_eq!(
+        f.flush_trace_since(start),
+        [
+            ("dir_sync".into(), f.overlay.area.join("staging")),
+            ("sync".into(), f.overlay.journal_path()),
+        ]
+    );
+    f.overlay.validate_flushed_sync_boundary(&boundary).unwrap();
+    assert!(f.overlay.flushed.is_empty());
 }
 
 #[test]
