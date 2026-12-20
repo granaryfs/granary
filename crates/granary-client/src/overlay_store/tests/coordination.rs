@@ -341,7 +341,8 @@ fn acquire(client: &mut WritableStore<SimIo>, authority: &mut Authority) {
     let request = client.prepare_acquire(authority.cursor, &Tick(1)).unwrap();
     exchange(client, authority, &request, 1).unwrap();
 }
-fn start(scratch: &Scratch, io: &SimIo, entropy: u8) -> WritableStore<SimIo> {
+/// Opens a writable store with the coordination fixture's overlay configuration.
+pub(super) fn start(scratch: &Scratch, io: &SimIo, entropy: u8) -> WritableStore<SimIo> {
     try_start(scratch, io, entropy).unwrap()
 }
 

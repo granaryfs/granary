@@ -427,7 +427,8 @@ impl OverlayIo for SimIo {
     }
 }
 
-struct Scratch(PathBuf);
+/// Owns the canonical scratch directory for an overlay store test.
+pub(crate) struct Scratch(PathBuf);
 impl Scratch {
     #[expect(
         clippy::disallowed_methods,
@@ -467,6 +468,14 @@ impl Drop for Scratch {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
+
+/// Opens a writable store on a fresh scratch directory with simulated overlay I/O.
+pub(crate) fn writable_store_fixture() -> (Scratch, crate::WritableStore<SimIo>) {
+    let scratch = Scratch::new();
+    let store = coordination::start(&scratch, &SimIo::default(), 30);
+    (scratch, store)
+}
+
 struct Fixed;
 impl granary_core::secure_random::SecureRandom for Fixed {
     fn fill(
