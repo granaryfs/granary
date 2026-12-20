@@ -243,6 +243,50 @@ fn mountinfo_lists_target_matches_a_non_utf8_target_byte_for_byte() {
     assert!(mountinfo_lists_target(&text, target));
 }
 
+#[test]
+fn mountinfo_escape_policies_differ_only_on_malformed_fields() {
+    // A valid mountinfo row decodes alike in this module's permissive decoder
+    // and the strict `granary_fuse::mountinfo_rows_at` used by control observation.
+    let valid: [(&[u8], &[u8]); 2] = [
+        (br"/m\040\011\012\134\377", b"/m \t\n\\\xff"),
+        (b"/m\xff", b"/m\xff"),
+    ];
+    for (field, decoded) in valid {
+        let line = mountinfo_line_bytes(field);
+        let target = Path::new(OsStr::from_bytes(decoded));
+        assert_eq!(mountinfo_unescape(field), decoded);
+        assert!(mountinfo_lists_target(&line, target));
+        let rows = granary_fuse::mountinfo_rows_at(&line, target).expect("a valid mountinfo row");
+        assert_eq!(rows.len(), 1);
+    }
+    // Malformed: strict refuses the row at the backslash's byte; permissive
+    // keeps that backslash as a literal byte and resumes at the next byte.
+    let malformed: [(&[u8], &[u8], usize); 9] = [
+        (br"/m\", br"/m\", 2),
+        (br"/m\04", br"/m\04", 2),
+        (br"/m\048", br"/m\048", 2),
+        (br"/m\080\040", b"/m\\080 ", 2),
+        (br"/m\x20", br"/m\x20", 2),
+        (br"/m\400\011", b"/m\\400\t", 2),
+        (br"/m\777", br"/m\777", 2),
+        (br"/m\040\", b"/m \\", 6),
+        (br"/m\\040", b"/m\\ ", 2),
+    ];
+    for (field, literal, at) in malformed {
+        let line = mountinfo_line_bytes(field);
+        let target = Path::new(OsStr::from_bytes(literal));
+        assert_eq!(mountinfo_unescape(field), literal);
+        assert!(mountinfo_lists_target(&line, target));
+        let error = granary_fuse::mountinfo_rows_at(&line, target)
+            .expect_err("strict parsing refuses a malformed escape");
+        let shown = String::from_utf8_lossy(field);
+        let expected =
+            format!("malformed escape at byte {at} of mountinfo mount-point field {shown:?}");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
 // -------------------------------------------------- the findmnt door
 
 fn findmnt_line(target: &str, fstype: &str, source: &str) -> String {

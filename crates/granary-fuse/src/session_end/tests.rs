@@ -571,6 +571,37 @@ fn mount_state_refuses_a_malformed_escape_rather_than_guessing() {
 }
 
 #[test]
+fn mount_state_pins_the_escape_boundary_and_each_malformed_escape() {
+    // The strict half of granary-cli's paired escape-policy test.
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let ff = Path::new(OsStr::from_bytes(b"/tmp/b\xff"));
+    for field in [&br"/tmp/b\377"[..], b"/tmp/b\xff"] {
+        assert!(mountinfo_lists(&mountinfo_row(field), ff).expect("a valid row parses"));
+    }
+    let malformed: [(&[u8], usize); 9] = [
+        (br"/tmp/b\", 6),
+        (br"/tmp/b\0", 6),
+        (br"/tmp/b\04", 6),
+        (br"/tmp/b\048", 6),
+        (br"/tmp/b\080", 6),
+        (br"/tmp/b\x20", 6),
+        (br"/tmp/b\777", 6),
+        (br"/tmp/b\040\400", 10),
+        (b"/tmp/\xff\\9", 6),
+    ];
+    for (field, at) in malformed {
+        let error = mountinfo_lists(&mountinfo_row(field), Path::new("/tmp/b"))
+            .expect_err("a malformed escape is not a row the kernel writes");
+        let shown = String::from_utf8_lossy(field);
+        let expected =
+            format!("malformed escape at byte {at} of mountinfo mount-point field {shown:?}");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[test]
 fn mount_state_tolerates_a_non_utf8_byte_in_another_mount_point() {
     let mut body = mountinfo_row(b"/tmp/other\xff");
     body.extend(mountinfo_row(b"/tmp/mine"));
