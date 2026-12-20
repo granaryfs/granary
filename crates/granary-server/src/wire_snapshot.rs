@@ -110,8 +110,8 @@ pub(crate) struct ServerTotals {
 /// relative filename (`"snapshot.json"`, no directory component) has a
 /// real parent — the process's current working directory — and
 /// [`temp_path_for`] builds a real temp file beside it there, so the
-/// write-then-rename hygiene this module documents still holds; the only
-/// difference from an absolute path is WHICH directory, an operator
+/// staged write-then-publish hygiene this module documents still holds;
+/// the only difference from an absolute path is WHICH directory, an operator
 /// choice this function has no basis to second-guess. It is the empty
 /// string specifically that has no parent at all and no real name to
 /// resolve, which is the mechanism behind every symptom `EmptyPath`'s
@@ -206,11 +206,11 @@ fn render(run_id: &str, role: &str, listen_addr: &str, totals: ServerTotals) -> 
     out
 }
 
-/// The temporary path this write publishes through before the atomic
-/// rename — `dest` with a `.tmp` suffix appended to its whole file
-/// name, so it sits beside `dest` on the same filesystem (a rename
-/// across filesystems is not atomic) and cannot collide with a
-/// differently-named destination.
+/// The temporary path this write stages into before the atomic,
+/// non-replacing hard-link publish — `dest` with a `.tmp` suffix
+/// appended to its whole file name, so it sits beside `dest` on the
+/// same filesystem (`hard_link` fails across filesystems), and distinct
+/// destination names produce distinct temporary names.
 fn temp_path_for(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
     name.push(".tmp");
@@ -257,8 +257,11 @@ fn confirmed_absent(
 /// and refusing a symlink at its own name (see
 /// [`create_temp_exclusive`]), and only then published onto `dest`
 /// by a mechanism that REFUSES rather than replaces if something now
-/// occupies that name (see
-/// [`publish_no_replace`]).
+/// occupies that name (see [`publish_no_replace`]). Publication makes
+/// a complete, byte-exact snapshot visible at `dest` through an atomic,
+/// non-replacing hard link; neither the staged file nor its parent
+/// directory is fsynced, so this writer provides no crash-durability
+/// guarantee.
 ///
 /// # Errors
 /// [`SnapshotError`], naming which of the above failed.
@@ -324,6 +327,13 @@ fn write_body_and_publish(
     result
 }
 
+// Apache-2.0 section 4 attribution for the ported helpers below
+// (`create_temp_exclusive`'s exclusive-create mode discipline,
+// `refuse_non_sole_regular`, `same_identity`, `verify_published_body`,
+// `publish_no_replace`, `PublishOutcome`, and `publish_outcome`):
+// Ported and adapted from `crates/granary-client/src/fsguard.rs`
+// (Apache-2.0) to use `SnapshotError` and server tracing diagnostics.
+// Copyright 2026 Adrian Ana <adrian@adrianana.com>
 /// Create `tmp` as a NEW regular file, opened for writing with
 /// exclusive creation and refusing a symlink at that name rather than
 /// following it, before the wire-snapshot body is ever written to it.
@@ -337,7 +347,7 @@ fn write_body_and_publish(
 /// pre-existing name outright, symlink or otherwise, before
 /// `O_NOFOLLOW`'s own refusal would ever get a chance to matter — the
 /// same two flags `granary-client`'s `fsguard::create_regular_exclusive`
-/// already uses for its own temp-then-rename writer (this crate has no
+/// already uses for its own staged write-then-publish writer (this crate has no
 /// `fsguard`: `granary-core` stays I/O-free and this AGPL crate does not
 /// share code with the Apache client, so the same two-flag discipline is
 /// applied directly here instead of imported).
@@ -509,16 +519,20 @@ fn verify_published_body(
 /// of two, fully exercised by this crate's own test suite on every
 /// platform CI runs it on.
 ///
-/// **Residual:** between `hard_link` succeeding and `remove_file`
+/// **Publication guarantee and residual:** `publish_no_replace` makes a
+/// complete, byte-exact snapshot visible at `dest` through an atomic,
+/// non-replacing `hard_link`. Neither the staged file nor its parent
+/// directory is fsynced, so this writer provides no crash-durability
+/// guarantee. Between `hard_link` succeeding and `remove_file`
 /// running, `dest` and `tmp` are momentarily two names for the SAME
-/// inode — `dest` is already published with the correct bytes at that
-/// point, so this is cleanup debt, not a correctness gap. **The
-/// function must not report `Io` if `remove_file` itself fails after
-/// `hard_link` succeeds** — `dest` by then holds the right
-/// content, durably, so a failing cleanup of the now-redundant `tmp`
-/// name must not turn that durable success into a reported failure.
-/// [`PublishOutcome::LeftoverTemp`] carries the cleanup error for an
-/// advisory log while preserving the successful publish outcome.
+/// inode — `dest` is already published and visible with the complete,
+/// byte-exact bytes at that point, so this is cleanup debt, not a
+/// correctness gap. **The function must not report `Io` if
+/// `remove_file` itself fails after `hard_link` succeeds** — `dest` is
+/// already published by then, so a failing cleanup of the now-redundant
+/// `tmp` name must not turn a successful publish into a reported
+/// failure. [`PublishOutcome::LeftoverTemp`] carries the cleanup error
+/// for an advisory log while preserving the successful publish outcome.
 ///
 /// **`tmp` is RE-VERIFIED by pathname
 /// immediately before the link, not trusted because this process wrote
@@ -710,16 +724,17 @@ fn publish_no_replace(tmp: &Path, dest: &Path, expected_body: &[u8]) -> Result<(
 /// for an unrelated check in this same file.
 ///
 /// **The decision itself:** once `hard_link` succeeds, `dest` is
-/// published — durable and byte-correct, at that instant. A failing
-/// `remove_file` of `tmp` afterward is cleanup debt, not a publish
-/// failure: [`PublishOutcome::LeftoverTemp`] carries the removal error
-/// for an advisory log only, and [`publish_no_replace`] still returns
-/// `Ok(())`. Returning the `remove_file` error directly as
-/// `SnapshotError::Io` would conflate the two: it would
-/// turn a durable success into a reported failure, and the ONE caller
-/// of this function (`write_wire_snapshot` in `serve.rs`) would map that Err
-/// to "wire-snapshot not written", misreporting a publish that in fact
-/// succeeded.
+/// published — atomically visible with the complete, byte-exact
+/// snapshot at that instant (with no `fsync`-backed crash-durability
+/// guarantee). A failing `remove_file` of `tmp` afterward is cleanup
+/// debt, not a publish failure: [`PublishOutcome::LeftoverTemp`]
+/// carries the removal error for an advisory log only, and
+/// [`publish_no_replace`] still returns `Ok(())`. Returning the
+/// `remove_file` error directly as `SnapshotError::Io` would conflate
+/// the two: it would turn a successful publish into a reported failure,
+/// and `write_wire_snapshot` in `serve.rs`, which receives the
+/// propagated error, would map that Err to "wire-snapshot not written",
+/// misreporting a publish that in fact succeeded.
 #[derive(Debug)]
 enum PublishOutcome {
     /// `hard_link` succeeded and the temp name is gone too.

@@ -338,8 +338,8 @@ pub(crate) fn open_regular_append(path: &Path) -> io::Result<File> {
     refuse_non_sole_regular(f, path, "a writable structural file")
 }
 
-/// Create `path` as a NEW regular file — write, create, EXCLUSIVE — for
-/// a write-then-rename publish (the wire-byte snapshot writers).
+/// Create `path` as a new regular file with exclusive creation for
+/// staged write-then-publish writes (the wire-byte snapshot writers).
 /// `O_EXCL` refuses a pre-existing name outright, symlink or otherwise,
 /// before `O_NOFOLLOW`'s own refusal would ever get a chance to matter.
 ///
@@ -391,16 +391,23 @@ pub(crate) fn open_regular_update(path: &Path) -> io::Result<File> {
     refuse_non_sole_regular(file, path, "control state")
 }
 
-/// Publish `from` onto `to` after re-verifying `from` is still
-/// the sole-linked regular file this process itself just created
-/// via [`create_regular_exclusive`] — AND that the PATHNAME `from`
-/// still names that SAME verified
-/// file at the moment of publish, not merely at the moment of the
-/// open above. `to` must not already exist; `hard_link` makes the
-/// publish itself the final authority on that (a caller's own
-/// earlier `std::fs::symlink_metadata` check, the lstat-backed
-/// SAFE half of this module's own banned class — see the module
-/// doc — is a fail-fast convenience, not the guarantee).
+/// Publish `from` onto `to` through an atomic, non-replacing hard link
+/// after verifying `from` is a sole-linked regular file holding
+/// `expected_body`.
+///
+/// Re-verifies that `from` is a sole-linked regular file whose bytes
+/// match `expected_body`, and that the pathname `from` still names that
+/// same verified file immediately before [`std::fs::hard_link`]. A
+/// sole-linked regular file replanted at `from` with exactly
+/// `expected_body` is indistinguishable to these checks from the one
+/// [`create_regular_exclusive`] created, and is accepted. `to`
+/// must not already exist; `hard_link` makes the publish itself the
+/// atomic final authority on that (a caller's earlier
+/// `std::fs::symlink_metadata` check is a fail-fast convenience, not
+/// the guarantee). Publication makes a complete, byte-exact snapshot
+/// visible at `to` without replacing an existing file; neither the
+/// file nor its parent directory is fsynced, so this function provides
+/// no crash-durability guarantee.
 ///
 /// **Nothing here is anchored to an `fstat` taken at create time and
 /// compared by `(dev, ino)`: THAT ANCHOR IS UNSOUND — see
@@ -427,9 +434,10 @@ pub(crate) fn open_regular_update(path: &Path) -> io::Result<File> {
 /// [`io::ErrorKind::AlreadyExists`] means `to` already existed at
 /// the moment of publish. **A failing `remove_file` of `from` AFTER
 /// a successful `hard_link` is NOT an error here** (the outcome
-/// is explained by [`PublishOutcome`]): `to` is durably
-/// published by that point, and a leftover temp name is cleanup
-/// debt, logged via typed warning, not a reported failure.
+/// is explained by [`PublishOutcome`]): `to` is already published
+/// and visible with the complete, byte-exact bytes by that point
+/// (with no crash-durability guarantee), and a leftover temp name is
+/// cleanup debt, logged via typed warning, not a reported failure.
 #[expect(
     clippy::disallowed_methods,
     reason = "the guarded PUBLISH primitive: `from` is re-opened and fstatted sole-regular immediately \
@@ -533,14 +541,16 @@ pub(crate) fn publish_regular(from: &Path, to: &Path, expected_body: &[u8]) -> i
 /// documents for an unrelated check.
 ///
 /// **The decision itself:** once `hard_link` succeeds, `to` is
-/// published — durable and byte-correct, at that instant. A failing
-/// `remove_file` of `from` afterward is cleanup debt, not a publish
-/// failure: [`PublishOutcome::LeftoverTemp`] is advisory only, and [`publish_regular`] still returns
-/// `Ok(())`. Conflating the two — returning the `remove_file` error
-/// directly — would turn a durable success into a reported failure,
-/// and a caller that maps that to "not written" would then refuse a
-/// RETRY at `to` with `AlreadyExists`, compounding a misreport of a
-/// publish that in fact succeeded.
+/// published — atomically visible with the complete, byte-exact
+/// snapshot at that instant (with no `fsync`-backed crash-durability
+/// guarantee). A failing `remove_file` of `from` afterward is cleanup
+/// debt, not a publish failure: [`PublishOutcome::LeftoverTemp`] is
+/// advisory only, and [`publish_regular`] still returns `Ok(())`.
+/// Conflating the two — returning the `remove_file` error directly —
+/// would turn a successful publish into a reported failure, and a
+/// caller that maps that to "not written" would then refuse a RETRY at
+/// `to` with `AlreadyExists`, compounding a misreport of a publish
+/// that in fact succeeded.
 #[derive(Debug)]
 enum PublishOutcome {
     /// `hard_link` succeeded and the temp name is gone too.
