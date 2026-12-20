@@ -175,6 +175,18 @@ and ADR identifiers are append-only.
     checks. No speculative abstraction: a trait or generic earns its place with
     a second implementation or a test double that needs it.
 
+    Shared logic belongs to the narrowest existing subject that owns its
+    invariant. Put domain-independent pure logic in `granary-core` and
+    domain-specific helpers in the crate that owns the domain. The planned
+    `granary-os` crate will be the home for operating-system calls and OS-level
+    primitives used by more than one crate when no narrower subject owns them.
+    When created, it must expose safe interfaces under Apache-2.0, with one
+    module per subject, and use only the standard library and, if needed, the
+    workspace-pinned `libc`. Keep caller-specific policy and error translation
+    local. Extract another crate only when the existing crates cannot
+    accommodate the boundary described above. Document deliberate duplication
+    under rule 20.
+
 19. **Comments and docs describe the code as it is now.** A comment states
     what the code cannot say for itself: intent, an invariant, a non-obvious
     mechanism, a limitation, or the reason a plausible alternative was not
@@ -193,6 +205,14 @@ and ADR identifiers are append-only.
       obvious from the code, say what carries it — a type that cannot hold the
       bad state, a mechanism, a gate or a test. Where nothing enforces it, say
       so. This is not a call for a citation beside every sentence.
+    - **A reusable helper's doc comment starts with a plain summary.**
+      Apply this rule when adding or changing a helper another module could
+      reuse, including `pub`, crate-visible and test helpers. Its first
+      sentence says what the item does and stands on its own.
+      For example, "Checks whether a directory entry is a symlink." Keep
+      detailed reasoning at the item that owns it. Use intra-doc links where
+      the target is visible to the documentation's readers. Otherwise, refer
+      to the item by name.
     - **Cite code by item name, not line number.** Line numbers go stale with
       the next edit above them.
     - **A change that falsifies a comment fixes the comment in the same
