@@ -324,12 +324,19 @@ fn unshielded_startup_checks_the_store_before_wire_settings() -> std::io::Result
 fn unshielded_startup_checks_the_s3_endpoint_before_wire_settings() -> std::io::Result<()> {
     let dir = scratch_dir("shipped-wire-snapshot-endpoint-precedence");
     let (chain, key) = mint_into(dir.path());
-    assert_startup_refusal(
+    let endpoint = "file://127.0.0.1:9/fixture-path?token=fixture-query-token";
+    let stderr = startup_refusal(
         server_command(&chain, &key)
-            .envs(s3_env::settings("file://127.0.0.1:9"))
+            .envs(s3_env::settings(endpoint))
             .env("GRANARY_WIRE_RUN_ID", "incomplete-wire-trio"),
-        "startup failed: GRANARY_STORE_ENDPOINT=\"file://127.0.0.1:9\" carries no scheme this build can open; it must begin \"http://\" or \"https://\", in any case (RFC 3986 §3.1)",
-    )
+    )?;
+    for marker in ["127.0.0.1:9", "fixture-path", "fixture-query-token"] {
+        assert!(!stderr.contains(marker), "endpoint echoed at startup");
+    }
+    let reason = "startup failed: GRANARY_STORE_ENDPOINT carries no scheme this build can open";
+    let reported = stderr.lines().any(|line| line.starts_with(reason));
+    assert!(reported, "{stderr}");
+    Ok(())
 }
 
 #[test]

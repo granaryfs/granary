@@ -175,72 +175,88 @@ fn the_endpoint_scheme_decides_allow_http_and_the_client_clock_is_set() {
     }
 }
 
-/// **The endpoint's SCHEME is validated at startup, and the same
-/// comparison decides `allow_http`.**
-///
-/// `starts_with("http://")` is case-SENSITIVE and matches nothing
-/// else, so `HTTP://host`, `hTTp://host` and a schemeless
-/// `host:9000` all started a server that then failed every request
-/// `500` + `granary-error: internal` — this module's whole contract
-/// is that a misconfiguration is refused at startup naming the
-/// variable at fault, and those three values got no refusal at all.
-///
-/// **It failed CLOSED, which is why it is a diagnosis defect rather
-/// than a security one**: an unrecognised scheme left `allow_http`
-/// off, so a plaintext endpoint was refused by the store rather than
-/// silently downgraded. The refusal just arrived per-request, from
-/// the wrong layer, without naming anything.
-///
-/// **Case-insensitive because a URL scheme is** (RFC 3986 §3.1: the
-/// scheme is case-insensitive and should be normalised to
-/// lowercase). `Url` lowercases it for the store underneath, so
-/// `HTTP://` IS a plaintext endpoint there and a case-sensitive
-/// derivation here disagreed with the layer that acts on it.
-///
-/// **The flag is read back OFF THE BUILDER**, for the reason
-/// `the_endpoint_scheme_decides_allow_http_and_the_client_clock_is_set`
-/// gives: a source scan cannot see which value a call site bound.
 #[test]
-fn an_endpoint_scheme_is_refused_unless_it_is_http_or_https() {
-    // 1 — REFUSED, naming the variable and the value it carried.
-    // The wrong-case pair is the defect; the schemeless and unknown
-    // forms are the class it belongs to.
-    for bad in [
-        "s3.example.invalid:9000",
-        "ftp://s3.example.invalid",
-        "httpx://s3.example.invalid",
-        "//s3.example.invalid",
-        "http:/s3.example.invalid",
-        "https:s3.example.invalid",
-    ] {
-        let reason = s3_builder(&from(&s3_env(bad)))
+fn an_unsupported_endpoint_scheme_is_refused_without_echoing_the_value() {
+    // The final two rows put an HTTP or HTTPS prefix length inside `é`.
+    for prefix in ["", "ftp://", "httpx://", "//", "http:/", "https:"]
+        .into_iter()
+        .chain(["sampleé", "exampleé"])
+    {
+        let endpoint = format!("{prefix}s3.example.invalid:9000/path?token=fixture-query-token");
+        let reason = s3_builder(&from(&s3_env(&endpoint)))
             .err()
-            .unwrap_or_else(|| panic!("{bad:?} carries no scheme this build can open"));
-        assert!(
-            reason.contains(ENV_STORE_ENDPOINT),
-            "a refusal names the variable at fault: {reason}"
-        );
-        assert!(
-            reason.contains(bad),
-            "and the value it carried, or an operator cannot see which \
-             of their endpoints is wrong: {reason}"
-        );
+            .unwrap_or_else(|| panic!("unsupported endpoint scheme reached the builder"));
+        for marker in ["s3.example.invalid", "fixture-query-token"] {
+            assert!(!reason.contains(marker), "endpoint value in refusal");
+        }
+        assert!(reason.contains(ENV_STORE_ENDPOINT), "{reason}");
+        assert!(reason.contains("carries no scheme"), "{reason}");
     }
+}
 
-    // 2 — ACCEPTED in either case, and the SAME comparison decides
-    // the flag. `HTTP://` reaching `allow_http == false` is the
-    // shipped defect: the store lowercases the scheme, sees `http`,
-    // and refuses every request against a flag this file left off.
+#[test]
+fn endpoint_userinfo_is_refused_without_echoing_the_value() {
+    let reason = s3_builder(&from(&s3_env(
+        "HtTpS://fixture-user:fixture-password@s3.example.invalid:9000",
+    )))
+    .err()
+    .unwrap_or_else(|| panic!("endpoint userinfo reached the builder"));
+    for marker in ["fixture-user", "fixture-password", "s3.example.invalid"] {
+        assert!(!reason.contains(marker), "endpoint value in refusal");
+    }
+    assert!(reason.contains(ENV_STORE_ENDPOINT), "{reason}");
+    assert!(reason.contains("userinfo is not permitted"), "{reason}");
+}
+
+#[test]
+fn an_empty_endpoint_authority_is_refused() {
+    for suffix in [
+        "",
+        "/fixture-path",
+        "?token=fixture-query",
+        "#fixture-fragment",
+    ] {
+        let endpoint = format!("http://{suffix}");
+        let reason = s3_builder(&from(&s3_env(&endpoint)))
+            .err()
+            .unwrap_or_else(|| panic!("empty endpoint authority reached the builder"));
+        assert!(
+            !reason.contains("fixture-"),
+            "endpoint value in refusal: {reason}"
+        );
+        assert!(reason.contains(ENV_STORE_ENDPOINT), "{reason}");
+        assert!(reason.contains("must name a host"), "{reason}");
+    }
+}
+
+#[test]
+fn ascii_whitespace_or_control_in_endpoint_authority_is_refused() {
+    for byte in [' ', '\t', '\n', '\0', '\x7f'] {
+        let endpoint = format!("https://s3{byte}fixture.invalid/path");
+        let reason = s3_builder(&from(&s3_env(&endpoint)))
+            .err()
+            .unwrap_or_else(|| panic!("invalid endpoint authority reached the builder"));
+        assert!(!reason.contains("fixture.invalid"));
+        assert!(reason.contains(ENV_STORE_ENDPOINT), "{reason}");
+        assert!(reason.contains("ASCII whitespace or control"), "{reason}");
+    }
+}
+
+#[test]
+fn http_and_https_endpoint_schemes_are_case_insensitive() {
     for (endpoint, allow_http) in [
         ("http://s3.example.invalid", "true"),
         ("HTTP://s3.example.invalid", "true"),
-        ("hTTp://s3.example.invalid", "true"),
+        ("hTTp://s3.example.invalid:9000/path @fixture", "true"),
         ("https://s3.example.invalid", "false"),
         ("HTTPS://s3.example.invalid", "false"),
-        ("HtTpS://s3.example.invalid", "false"),
+        ("HtTpS://s3.example.invalid:9443?query=@fixture ", "false"),
+        ("HtTpS://s3.example.invalid:9443#@fixture\t", "false"),
     ] {
         let builder = s3_builder(&from(&s3_env(endpoint)))
             .unwrap_or_else(|reason| panic!("{endpoint:?}: {reason}"));
+        let configured = builder.get_config_value(&AmazonS3ConfigKey::Endpoint);
+        assert_eq!(configured.as_deref(), Some(endpoint));
         assert_eq!(
             client_option(&builder, ClientConfigKey::AllowHttp),
             allow_http,
