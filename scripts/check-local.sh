@@ -34,4 +34,5 @@ if ! command -v cargo >/dev/null 2>&1; then
     printf '%s\n' 'cargo is required. Install Rust with rustup and add Cargo to PATH.' >&2
     exit 127
 fi
+"$BASH" scripts/check-fsguard-sites.sh --check-fuzz-lints
 exec cargo run --quiet --locked --package xtask -- check

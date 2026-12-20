@@ -802,6 +802,75 @@ class DriverTests(ProbeCase):
 
 @unittest.skipUnless(os.name == 'posix' and BASH is not None, 'requires Bash')
 class ShimTests(ProbeCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        (cls.bin / 'python3').symlink_to(sys.executable)
+
+    fuzz_manifests = tuple(
+        f'crates/granary-{crate}/fuzz/Cargo.toml' for crate in ('client', 'core', 'fuse', 'store')
+    )
+
+    def stage_fuzz_lint_checkout(self, checkout):
+        paths = (
+            'Cargo.toml',
+            'scripts/check-local.sh',
+            'scripts/check-fsguard-sites.sh',
+            *self.fuzz_manifests,
+        )
+        for path in paths:
+            target = checkout / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(CHECK if path == 'scripts/check-local.sh' else ROOT / path, target)
+        return checkout / 'scripts/check-local.sh'
+
+    def assert_fuzz_lint_refusal(self, checkout, shortcut, path, drifted):
+        self.log.unlink(missing_ok=True)
+        manifest = checkout / path
+        original = manifest.read_bytes()
+        manifest.write_text(drifted, encoding='utf-8')
+        try:
+            result = self.invoke([BASH, shortcut], self.scratch, FAIL_STEP='run')
+        finally:
+            manifest.write_bytes(original)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, f'fsguard-sites: {path}: [lints] differs from '
+                         'Cargo.toml [workspace.lints]\n')
+        self.assert_calls([], checkout)
+
+    def test_fuzz_lint_drift_stops_before_cargo(self):
+        checkout = self.scratch / 'checkout'
+        shortcut = self.stage_fuzz_lint_checkout(checkout)
+        result = self.invoke([BASH, shortcut], self.scratch, FAIL_STEP='run')
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assert_calls([XTASK + ['check']], checkout, check_warnings=False)
+
+        fuse_path = 'crates/granary-fuse/fuzz/Cargo.toml'
+        fuse_text = (checkout / fuse_path).read_text(encoding='utf-8')
+        self.assertEqual(fuse_text.count('priority = -1'), 1)
+        for priority in ('-2', '-1.0'):
+            with self.subTest(priority=priority):
+                drifted = fuse_text.replace('priority = -1', f'priority = {priority}')
+                self.assert_fuzz_lint_refusal(checkout, shortcut, fuse_path, drifted)
+
+        store_without_lints = (
+            '[package]\nname = "granary-store-fuzz"\nversion = "0.0.0"\nedition = "2024"\n'
+        )
+        self.assert_fuzz_lint_refusal(
+            checkout, shortcut, 'crates/granary-store/fuzz/Cargo.toml', store_without_lints
+        )
+
+    def test_fuzz_check_cfg_drift_stops_before_cargo(self):
+        checkout = self.scratch / 'checkout'
+        shortcut = self.stage_fuzz_lint_checkout(checkout)
+        original = 'check-cfg = ["cfg(granary_sim)"]'
+        changed = 'check-cfg = ["cfg(fuzz_lint_probe)"]'
+        for path in self.fuzz_manifests:
+            with self.subTest(manifest=path):
+                text = (checkout / path).read_text(encoding='utf-8')
+                self.assertEqual(text.count(original), 1)
+                self.assert_fuzz_lint_refusal(checkout, shortcut, path, text.replace(original, changed))
+
     def test_dash_prefixed_relative_symlink_uses_target_checkout(self):
         shortcut_dir = self.scratch / '-tools'
         shortcut_dir.mkdir()
@@ -876,11 +945,10 @@ class ShimTests(ProbeCase):
     def test_relative_path_cargo_available_after_cd(self):
         checkout = self.scratch / 'checkout'
         outside = self.scratch / 'outside'
-        (checkout / 'scripts').mkdir(parents=True)
+        script = self.stage_fuzz_lint_checkout(checkout)
         (checkout / 'toolbin').mkdir()
+        (checkout / 'toolbin' / 'python3').symlink_to(sys.executable)
         outside.mkdir()
-        script = checkout / 'scripts' / 'check-local.sh'
-        shutil.copyfile(CHECK, script)
         cargo = checkout / 'toolbin' / 'cargo'
         cargo.write_text('#!/bin/sh\nexec "$CHECK_PYTHON" -I "$CHECK_RECORDER" "$@"\n',
                          encoding='utf-8')
