@@ -34,11 +34,10 @@ fn file(name: &[u8]) -> DirEntry {
     }
 }
 
-fn build(entries: &[DirEntry]) -> (super::super::Snapshot, GrainId) {
-    let built = build_dir(entries).expect("fixture builds");
-    let root = built.root;
-    let nodes = built.nodes.into_iter().collect::<BTreeMap<_, _>>();
-    let snap = super::super::Snapshot::new(
+/// Indexes `nodes` under `root` with this module's fixed timestamp,
+/// attribute policy and unbounded serve limits.
+fn snapshot_from_nodes(nodes: BTreeMap<GrainId, Vec<u8>>, root: GrainId) -> super::super::Snapshot {
+    super::super::Snapshot::new(
         nodes,
         root,
         Timestamp { secs: 1, nanos: 2 },
@@ -46,8 +45,14 @@ fn build(entries: &[DirEntry]) -> (super::super::Snapshot, GrainId) {
         super::super::AttrPolicy { uid: 3, gid: 4 },
         super::super::ServeLimits::UNBOUNDED,
     )
-    .expect("fixture indexes");
-    (snap, root)
+    .expect("fixture indexes")
+}
+
+fn build(entries: &[DirEntry]) -> (super::super::Snapshot, GrainId) {
+    let built = build_dir(entries).expect("fixture builds");
+    let root = built.root;
+    let nodes = built.nodes.into_iter().collect::<BTreeMap<_, _>>();
+    (snapshot_from_nodes(nodes, root), root)
 }
 
 /// P1: resuming deep into a large directory decodes O(depth) nodes, not O(i).
@@ -77,17 +82,35 @@ fn resume_cost_is_depth_not_index() {
         max <= 4 && min >= 1,
         "seek must cost O(depth) (<= DEPTH_MAX), got {samples:?}"
     );
-    // and the whole-directory sweep for comparison
+    assert!(
+        samples.iter().all(|(_, decodes)| *decodes == 3),
+        "the sweep below needs a three-level tree, got {samples:?}"
+    );
+    // and the whole-directory sweep for comparison. The tree is three
+    // levels tall, so the sweep also crosses from the last leaf under the
+    // first interior, whose frame is then exhausted, into the root's next
+    // child; it must list every entry, in order, across that step.
     super::super::DECODES.with(|c| c.set(0));
-    let mut all = 0_u32;
-    snap.readdir(&root, &root, 2, |_e| {
-        all += 1;
+    let mut listed = Vec::new();
+    snap.readdir(&root, &root, 2, |e| {
+        listed.push(e.name);
         false
     })
     .expect("full sweep");
     println!(
-        "P1 full sweep: {all} entries, {} decodes",
+        "P1 full sweep: {} entries, {} decodes",
+        listed.len(),
         super::super::DECODES.with(std::cell::Cell::get)
+    );
+    let expected = entries
+        .iter()
+        .map(|entry| entry.name.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    assert!(
+        listed == expected,
+        "the sweep must list all {} entries in order, got {}",
+        expected.len(),
+        listed.len()
     );
 }
 
@@ -760,4 +783,62 @@ fn hostile_byte_names_round_trip() {
         assert!(listed.contains(raw), "readdir dropped {raw:?}");
     }
     println!("P7 round-tripped {} hostile names", raws.len());
+}
+
+/// P13: a listing that advances across TWO exhausted frames. The full
+/// sweep in P1 crosses one: its three-level tree leaves the root with a
+/// child to give as soon as the first interior runs out. Here the leaf
+/// holding `c` is the last child of an interior that is itself the last
+/// child of its parent, so `advance_leaf` pops both frames before the
+/// root steps into the leaf holding `d`. An advance that pops one
+/// exhausted frame and then reports the end ends this listing at `c`.
+#[test]
+fn a_readdir_advancing_across_exhausted_frames_reaches_the_next_sibling() {
+    // root -> [outer -> [{a}, inner -> [{b}, {c}]], {d}]
+    let names: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+    let leaves = names
+        .iter()
+        .map(|name| {
+            let bytes = encode_dir_leaf(&[file(name)]).expect("leaf encodes");
+            (GrainId::of(&bytes), bytes)
+        })
+        .collect::<Vec<_>>();
+    let id = |n: usize| leaves.get(n).expect("four leaves").0;
+    let child = |name: &[u8], child: GrainId, count: u64| InteriorChild {
+        first_key: Name::new(name.to_vec()).expect("valid"),
+        child,
+        subtree_entry_count: count,
+    };
+    let inner = encode_dir_interior(&[child(b"b", id(1), 1), child(b"c", id(2), 1)])
+        .expect("inner encodes");
+    let inner_id = GrainId::of(&inner);
+    let outer = encode_dir_interior(&[child(b"a", id(0), 1), child(b"b", inner_id, 2)])
+        .expect("outer encodes");
+    let outer_id = GrainId::of(&outer);
+    let root_bytes = encode_dir_interior(&[child(b"a", outer_id, 3), child(b"d", id(3), 1)])
+        .expect("root encodes");
+    let root = GrainId::of(&root_bytes);
+    let mut nodes = leaves.into_iter().collect::<BTreeMap<_, _>>();
+    nodes.extend([(inner_id, inner), (outer_id, outer), (root, root_bytes)]);
+    let snap = snapshot_from_nodes(nodes, root);
+
+    // Every manifest-entry starting offset, so each transition is reached
+    // by advancing.
+    for (skip, _) in names.iter().enumerate() {
+        let from = 2 + u64::try_from(skip).expect("fits");
+        let mut listed = Vec::new();
+        snap.readdir(&root, &root, from, |e| {
+            listed.push(e.name);
+            false
+        })
+        .expect("listing succeeds");
+        println!("P13 readdir(from={from}) -> {listed:?}");
+        let expected = names
+            .get(skip..)
+            .expect("in range")
+            .iter()
+            .map(|name| name.to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(listed, expected, "from={from}");
+    }
 }
