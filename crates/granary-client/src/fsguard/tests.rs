@@ -43,14 +43,10 @@ impl ScratchDir {
         #[expect(
             clippy::disallowed_methods,
             reason = "the lint row this licenses bans `std::process::id` as AMBIENT INPUT, because the preimage of a \
-            hashed or signed value must take a `WriterIdentity` instead. Here it is a SCRATCH-DIRECTORY NAME \
-            and nothing else (`granary-fsguard-test-<pid>-<counter>` under the temp dir, created and removed by \
-            this fixture), and it is load-bearing for correctness there: the counter beside it is \
-            per-process, and every test binary runs in its own process, so without the pid two concurrent \
-            runs generate the same name and share one directory. It reaches no hashed or signed value, and \
-            nothing this module asserts is derived from it: every row here checks a syscall's own outcome \
-            — the error a guarded primitive returns, the shape it refuses — against a directory this \
-            fixture made and will delete, and the directory NAME is an input to none of those checks"
+            hashed or signed value must take a `WriterIdentity` instead. Here the PID keeps scratch-directory \
+            names unique across processes because the counter is per-process. The name also appears in \
+            expected path diagnostics. The PID contributes only to that uniqueness and those diagnostics. \
+            It reaches no hashed or signed value"
         )]
         let dir = std::env::temp_dir().join(format!(
             "granary-fsguard-test-{}-{}",
@@ -355,15 +351,54 @@ fn re_creating_an_existing_lock_still_truncates_it() {
 
 #[test]
 fn create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call() {
+    use nix::fcntl::{FcntlArg, fcntl};
+    use nix::sys::stat::{Mode, umask};
+
+    const CHILD: &str = "GRANARY_CLIENT_SNAPSHOT_UMASK_CHILD";
+    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        // Only the child changes its process-wide umask.
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "fsguard::tests::create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("run isolated create test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let dir = ScratchDir::new();
     let p = dir.0.join("snapshot.tmp");
-    let f = create_regular_exclusive(&p).unwrap_or_else(|e| panic!("{e}"));
-    assert!(f.metadata().unwrap_or_else(|e| panic!("{e}")).is_file());
-    drop(f);
-    assert!(
-        create_regular_exclusive(&p).is_err(),
-        "O_EXCL must refuse a name that already exists"
+    let previous = umask(Mode::empty());
+    let created = create_regular_exclusive(&p);
+    umask(previous);
+    let mut f = created.expect("create temp");
+    let meta = f.metadata().expect("stat temp");
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+    assert_ne!(
+        fcntl(&f, FcntlArg::F_GETFL).expect("get flags") & libc::O_NONBLOCK,
+        0
     );
+    std::io::Write::write_all(&mut f, b"snapshot body").expect("write temp");
+    drop(f);
+    assert_eq!(
+        create_regular_exclusive(&p)
+            .expect_err("refuse an existing name")
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&p).expect("read temp"), b"snapshot body");
 }
 
 /// A symlink planted at the target name must be refused, not
@@ -377,6 +412,67 @@ fn create_regular_exclusive_refuses_a_symlink_at_the_target_name() {
     let link = dir.0.join("link");
     std::os::unix::fs::symlink(&victim, &link).unwrap_or_else(|e| panic!("{e}"));
     assert!(create_regular_exclusive(&link).is_err());
+}
+
+#[test]
+fn verify_published_body_requires_exact_bytes() {
+    use std::io::Seek as _;
+
+    let dir = ScratchDir::new();
+    let tmp = dir.0.join("snapshot.tmp");
+    for (case, body, exact, bytes_read) in [
+        ("exact", b"body".as_slice(), true, 4),
+        ("one extra byte", b"body!", false, 5),
+        ("two extra bytes", b"body!!", false, 5),
+        ("short", b"bod", false, 3),
+        ("same length, different bytes", b"b0dy", false, 4),
+    ] {
+        std::fs::write(&tmp, body).expect("stage body");
+        let mut file = open_sole_regular_read(&tmp, "snapshot test").expect("reopen temp");
+        let result = verify_published_body(&file, &tmp, b"body");
+        if exact {
+            result.expect("accept the exact body");
+        } else {
+            let err = result.expect_err(case);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{} does not hold the bytes this process wrote; refusing to publish",
+                    tmp.display()
+                ),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            file.stream_position().expect("read-back offset"),
+            bytes_read,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn verify_published_body_reads_from_the_current_offset() {
+    use std::io::{Seek as _, SeekFrom};
+
+    let dir = ScratchDir::new();
+    let tmp = dir.0.join("snapshot.tmp");
+    std::fs::write(&tmp, b"body").expect("stage body");
+    let mut file = open_sole_regular_read(&tmp, "snapshot test").expect("reopen temp");
+    file.seek(SeekFrom::Start(1))
+        .expect("advance past first byte");
+    verify_published_body(&file, &tmp, b"ody").expect("read back from offset one");
+}
+
+#[test]
+fn verify_published_body_preserves_the_read_error() {
+    let dir = ScratchDir::new();
+    let tmp = dir.0.join("snapshot.tmp");
+    let file = create_regular_exclusive(&tmp).expect("create write-only descriptor");
+    let err = verify_published_body(&file, &tmp, b"body")
+        .expect_err("reading a write-only descriptor must fail");
+    assert_eq!(err.raw_os_error(), Some(libc::EBADF));
 }
 
 #[test]
@@ -612,10 +708,12 @@ fn publish_outcome_into_result_is_ok_for_leftover_temp_and_err_only_for_failed()
         PublishOutcome::LeftoverTemp.into_result().is_ok(),
         "a leftover temp is cleanup debt, not a reported failure"
     );
-    assert!(
+    assert_eq!(
         PublishOutcome::Failed(io::Error::from(io::ErrorKind::AlreadyExists))
             .into_result()
-            .is_err(),
+            .expect_err("return the link failure")
+            .kind(),
+        io::ErrorKind::AlreadyExists,
         "hard_link itself failing must still be reported"
     );
 }

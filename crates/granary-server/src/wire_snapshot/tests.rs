@@ -153,16 +153,127 @@ fn create_temp_exclusive_refuses_a_symlink_at_the_temp_name() {
 /// a stale `.tmp` from a previous run is exactly this shape.
 #[test]
 fn create_temp_exclusive_refuses_a_pre_existing_temp_file_rather_than_truncating_it() {
+    use nix::fcntl::{FcntlArg, fcntl};
+    use nix::sys::stat::{Mode, umask};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const CHILD: &str = "GRANARY_SERVER_SNAPSHOT_UMASK_CHILD";
+    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        // Only the child changes its process-wide umask.
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "wire_snapshot::tests::create_temp_exclusive_refuses_a_pre_existing_temp_file_rather_than_truncating_it",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("run isolated create test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let dir = tempdir();
     let tmp = dir.join("server.json.tmp");
-    std::fs::write(&tmp, b"a stray temp file from a previous run").expect("plant");
+    let previous = umask(Mode::empty());
+    let created = create_temp_exclusive(&tmp);
+    umask(previous);
+    let mut file = created.expect("create temp");
+    let meta = file.metadata().expect("stat temp");
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(
+        fcntl(&file, FcntlArg::F_GETFL).expect("get flags") & libc::O_NONBLOCK,
+        0
+    );
+    file.write_all(b"a stray temp file from a previous run")
+        .expect("write temp");
+    drop(file);
     let before = std::fs::read(&tmp).expect("read");
-    assert!(
-        create_temp_exclusive(&tmp).is_err(),
-        "a pre-existing temp file must be refused, not truncated"
+    assert_eq!(
+        create_temp_exclusive(&tmp).expect_err("refuse an existing name"),
+        SnapshotError::Io(format!(
+            "{}: {}",
+            tmp.display(),
+            std::io::Error::from_raw_os_error(libc::EEXIST)
+        ))
     );
     let after = std::fs::read(&tmp).expect("read");
     assert_eq!(before, after, "a refused create must not touch the file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_published_body_requires_exact_bytes() {
+    use std::io::Seek as _;
+
+    let dir = tempdir();
+    let tmp = dir.join("snapshot.tmp");
+    for (case, body, exact, bytes_read) in [
+        ("exact", b"body".as_slice(), true, 4),
+        ("one extra byte", b"body!", false, 5),
+        ("two extra bytes", b"body!!", false, 5),
+        ("short", b"bod", false, 3),
+        ("same length, different bytes", b"b0dy", false, 4),
+    ] {
+        std::fs::write(&tmp, body).expect("stage body");
+        let mut file = std::fs::File::open(&tmp).expect("reopen temp");
+        let result = verify_published_body(&file, &tmp, b"body");
+        if exact {
+            result.expect("accept the exact body");
+        } else {
+            assert_eq!(
+                result,
+                Err(SnapshotError::Io(format!(
+                    "{} does not hold the bytes this process wrote; refusing to publish",
+                    tmp.display()
+                ))),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            file.stream_position().expect("read-back offset"),
+            bytes_read,
+            "{case}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_published_body_reads_from_the_current_offset() {
+    use std::io::{Seek as _, SeekFrom};
+
+    let dir = tempdir();
+    let tmp = dir.join("snapshot.tmp");
+    std::fs::write(&tmp, b"body").expect("stage body");
+    let mut file = std::fs::File::open(&tmp).expect("reopen temp");
+    file.seek(SeekFrom::Start(1))
+        .expect("advance past first byte");
+    verify_published_body(&file, &tmp, b"ody").expect("read back from offset one");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_published_body_maps_read_errors_to_temp_path_io() {
+    let dir = tempdir();
+    let tmp = dir.join("snapshot.tmp");
+    let file = create_temp_exclusive(&tmp).expect("create write-only descriptor");
+    assert_eq!(
+        verify_published_body(&file, &tmp, b"body"),
+        Err(SnapshotError::Io(format!(
+            "{}: {}",
+            tmp.display(),
+            std::io::Error::from_raw_os_error(libc::EBADF)
+        )))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -475,21 +586,18 @@ fn publish_outcome_into_result_is_ok_for_leftover_temp_and_err_only_for_failed()
             .is_ok(),
         "a leftover temp is cleanup debt, not a reported failure"
     );
-    assert!(
+    assert_eq!(
         PublishOutcome::Failed(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
             .into_result()
-            .is_err(),
+            .expect_err("return the link failure")
+            .kind(),
+        std::io::ErrorKind::AlreadyExists,
         "hard_link itself failing must still be reported"
     );
 }
 
-/// A calibration row, not a discriminating one: confirms
-/// `PublishOutcome::LeftoverTemp`'s synthetic row above is reachable
-/// with a REAL `io::Error` of the SAME shape `remove_file` would
-/// produce in practice (EACCES/EROFS are not portably constructible
-/// here, but "the name now holds a directory" is, and `remove_file`
-/// — unlike `remove_dir` — always refuses that) — so the branch is
-/// pinned against a real error value, not only a hand-built one.
+/// Verifies that `PublishOutcome::LeftoverTemp` retains the cleanup errno.
+/// Calling `remove_file` on a directory supplies a real cleanup error.
 #[test]
 fn publish_outcome_leftover_temp_is_reachable_with_a_real_remove_file_error() {
     let dir = tempdir();
@@ -497,9 +605,10 @@ fn publish_outcome_leftover_temp_is_reachable_with_a_real_remove_file_error() {
     std::fs::create_dir(&occupied).expect("create dir");
     let real_remove_err = std::fs::remove_file(&occupied)
         .expect_err("remove_file on a directory must fail on every platform this ships for");
+    let raw_os_error = real_remove_err.raw_os_error();
     assert!(matches!(
         publish_outcome(Ok(()), Err(real_remove_err)),
-        PublishOutcome::LeftoverTemp(_)
+        PublishOutcome::LeftoverTemp(err) if err.raw_os_error() == raw_os_error
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -574,11 +683,25 @@ fn confirmed_absent_refuses_on_anything_but_a_definite_not_found() {
         &dest,
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
     );
-    assert!(
-        matches!(ambiguous, Err(SnapshotError::Io(_))),
-        "an ambiguous stat error (here: PermissionDenied) must refuse \
-         as Io — treating it as confirmed absent is the fail-open \
-         direction this row exists to close: {ambiguous:?}"
+    assert_eq!(
+        ambiguous,
+        Err(SnapshotError::Io(format!(
+            "{}: cannot confirm absent: {}",
+            dest.display(),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        )))
+    );
+}
+
+#[test]
+fn temp_path_for_appends_to_the_sibling_name_byte_for_byte() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dest = Path::new(OsStr::from_bytes(b"nested/snapshot\xff.json"));
+    assert_eq!(
+        temp_path_for(dest).as_os_str().as_bytes(),
+        b"nested/snapshot\xff.json.tmp"
     );
 }
 
@@ -619,10 +742,10 @@ fn tempdir() -> PathBuf {
     #[expect(
         clippy::disallowed_methods,
         reason = "`std::process::id` is banned as AMBIENT INPUT because the preimage of a hashed or signed \
-                  value must take a WriterIdentity instead. Here it is a SCRATCH-DIRECTORY NAME and nothing \
-                  else, load-bearing only for not colliding with a concurrently-running test binary's own \
-                  scratch directory of the same counter value — it reaches no hashed or signed value and \
-                  nothing under test reads it"
+                  value must take a WriterIdentity instead. Here it is part of a SCRATCH-DIRECTORY NAME, \
+                  load-bearing only for not colliding with a concurrently-running test binary's own \
+                  scratch directory of the same counter value, and appearing in expected path diagnostics — \
+                  it reaches no hashed or signed value"
     )]
     let pid = std::process::id();
     let mut dir = std::env::temp_dir();

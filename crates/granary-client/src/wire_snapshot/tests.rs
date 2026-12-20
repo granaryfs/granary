@@ -219,11 +219,25 @@ fn confirmed_absent_refuses_on_anything_but_a_definite_not_found() {
         &dest,
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
     );
-    assert!(
-        matches!(ambiguous, Err(SnapshotError::Io(_))),
-        "an ambiguous stat error (here: PermissionDenied) must refuse \
-         as Io — treating it as confirmed absent is the fail-open \
-         direction this row exists to close: {ambiguous:?}"
+    assert_eq!(
+        ambiguous,
+        Err(SnapshotError::Io(format!(
+            "{}: cannot confirm absent: {}",
+            dest.display(),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        )))
+    );
+}
+
+#[test]
+fn temp_path_for_appends_to_the_sibling_name_byte_for_byte() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dest = Path::new(OsStr::from_bytes(b"nested/snapshot\xff.json"));
+    assert_eq!(
+        temp_path_for(dest).as_os_str().as_bytes(),
+        b"nested/snapshot\xff.json.tmp"
     );
 }
 
