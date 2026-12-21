@@ -299,8 +299,17 @@ class ReadyCanaryTests(unittest.TestCase):
         first = drafts(range(200, 100, -1))
         replies = {None: listing(first, more=True, total=150),
                    "cursor1": listing(drafts(range(100, 51, -1)) + first[:1], cursor="cursor2", total=150)}
+        numbers = [node["number"] for reply in replies.values()
+                   for node in reply["data"]["repository"]["pullRequests"]["nodes"]]
+        self.assertEqual((len(numbers), len(set(numbers))), (150, 149))
+        def query(_name, variables):
+            return replies[variables["after"]]
         with self.assertRaises(CANARY.Unavailable):
-            CANARY.fetch_listing(lambda _name, variables: replies[variables["after"]], "granaryfs/granary")
+            CANARY.fetch_listing(query, "granaryfs/granary")
+        output = io.StringIO()
+        self.assertEqual(CANARY.run(query, "granaryfs/granary", output), 3)
+        row = json.loads(output.getvalue())
+        self.assertEqual((row["number"], row["status"], row["reason"]), (None, "UNAVAILABLE", "LISTING"))
 
     def test_listing_refuses_omitted_pull_requests(self):
         first = drafts(range(200, 100, -1))
