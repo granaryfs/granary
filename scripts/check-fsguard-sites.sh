@@ -940,7 +940,9 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # written under another publication ID beside the fixture's own archive in its
 # private publication directory, with the archive mode. Thus 234 + 1 = 235.
 # Store open, structural creation and transaction sweep use descriptor-relative primitives.
-EXPECTED_LICENSED_SITES=232
+# The wire-snapshot tests reuse the shared writable support's `ScratchDir`, so
+# their own pid licence for a scratch-directory name goes: 232 - 1 = 231.
+EXPECTED_LICENSED_SITES=231
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's
 # checked directory creation, lock open and inode-owned cleanup. The recovery

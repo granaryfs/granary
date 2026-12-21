@@ -18,6 +18,7 @@
 )]
 
 use super::*;
+use crate::overlay_test_support::ScratchDir;
 
 fn totals() -> ClientTotals {
     ClientTotals {
@@ -111,8 +112,9 @@ fn poisoned_and_absent_fields_render_null() {
 /// (f) and (g).**
 #[test]
 fn the_writer_refuses_empty_run_id_empty_role_and_an_unknown_role() {
-    let dir = tempdir();
-    let dest = dir.join("client.json");
+    let scratch = ScratchDir::new();
+    let dest = scratch.0.join("client.json");
+    assert_absent(&dest);
     assert_eq!(
         write_client_snapshot(&dest, "", "client-1", &totals()),
         Err(SnapshotError::EmptyRunId)
@@ -126,7 +128,6 @@ fn the_writer_refuses_empty_run_id_empty_role_and_an_unknown_role() {
         Err(SnapshotError::UnknownRole)
     );
     assert!(!dest.exists(), "a refused write must create nothing");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **The client's `validate` must refuse an empty path.**
@@ -176,8 +177,9 @@ fn validate_refuses_only_the_empty_string_not_a_bare_relative_name() {
 /// **Row (n): a pre-existing destination is refused.**
 #[test]
 fn a_pre_existing_destination_is_refused() {
-    let dir = tempdir();
-    let dest = dir.join("client.json");
+    let scratch = ScratchDir::new();
+    let dest = scratch.0.join("client.json");
+    assert_absent(&dest);
     std::fs::write(&dest, b"leftover from a previous run").expect("plant");
     let before = std::fs::read(&dest).expect("read");
     assert_eq!(
@@ -186,7 +188,6 @@ fn a_pre_existing_destination_is_refused() {
     );
     let after = std::fs::read(&dest).expect("read");
     assert_eq!(before, after, "a refused write must not touch the file");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// [`confirmed_absent`]'s three branches, driven
@@ -244,8 +245,10 @@ fn temp_path_for_appends_to_the_sibling_name_byte_for_byte() {
 /// A legitimate write lands atomically and leaves no temp file.
 #[test]
 fn a_legitimate_write_lands_atomically_with_no_temp_file_left_behind() {
-    let dir = tempdir();
-    let dest = dir.join("client.json");
+    let scratch = ScratchDir::new();
+    let dest = scratch.0.join("client.json");
+    assert_absent(&dest);
+    assert_absent(&temp_path_for(&dest));
     write_client_snapshot(&dest, "run-1", "client-1", &totals())
         .expect("a valid write must succeed");
     let written = std::fs::read_to_string(&dest).expect("read");
@@ -254,7 +257,6 @@ fn a_legitimate_write_lands_atomically_with_no_temp_file_left_behind() {
         !temp_path_for(&dest).exists(),
         "the temp file must be gone after the rename"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed publish must not
@@ -272,13 +274,21 @@ fn a_legitimate_write_lands_atomically_with_no_temp_file_left_behind() {
 /// `confirmed_absent`-to-publish race would also produce.
 #[test]
 fn a_failed_publish_does_not_leave_the_temp_behind() {
-    let dir = tempdir();
-    let dest = dir.join("client.json");
+    const PLANTED: &[u8] = b"a concurrent writer got here first";
+    let scratch = ScratchDir::new();
+    let dest = scratch.0.join("client.json");
     let tmp = temp_path_for(&dest);
-    std::fs::write(&dest, b"a concurrent writer got here first").expect("plant dest");
+    assert_absent(&dest);
+    assert_absent(&tmp);
+    std::fs::write(&dest, PLANTED).expect("plant dest");
 
     let result = write_body_and_publish(&dest, "run-1", "client-1", &totals());
     assert_eq!(result, Err(SnapshotError::AlreadyExists));
+    assert_eq!(
+        std::fs::read(&dest).expect("reread the planted dest"),
+        PLANTED,
+        "a failed publish must leave the destination's bytes as they were"
+    );
     assert!(
         !tmp.exists(),
         "the temp must not survive a failed publish — a stale temp at this \
@@ -293,30 +303,88 @@ fn a_failed_publish_does_not_leave_the_temp_behind() {
     std::fs::remove_file(&dest).expect("remove the planted dest");
     write_client_snapshot(&dest, "run-1", "client-1", &totals())
         .expect("a retry at the same destination must not be wedged by a leftover temp");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A fresh, process-unique scratch directory — the same shape
-/// `granary-server`'s own writer test uses.
-fn tempdir() -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the lint bans `std::process::id` as AMBIENT INPUT because the preimage of a hashed or signed \
-                  value must take a WriterIdentity instead. Here it is a SCRATCH-DIRECTORY NAME and nothing \
-                  else, load-bearing only for not colliding with a concurrently-running test binary's own \
-                  scratch directory of the same counter value — it reaches no hashed or signed value and \
-                  nothing under test reads it"
-    )]
-    let pid = std::process::id();
-    let mut dir = std::env::temp_dir();
-    dir.push(format!(
-        "granary-wire-snapshot-test-{pid}-{}",
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+/// Asserts that nothing, not even a dangling symlink, is at `path`: only a
+/// definite `NotFound` from `symlink_metadata` passes.
+#[track_caller]
+fn assert_absent(path: &Path) {
+    assert_eq!(
+        std::fs::symlink_metadata(path)
+            .map(|_| ())
+            .map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::NotFound),
+        "{} must be absent before the row plants or writes it",
+        path.display()
+    );
+}
+
+/// [`ScratchDir`], the guard each filesystem row here holds, claims a
+/// fresh, empty, owner-only directory on every call and removes only its
+/// own directory, whether its owner drops it or unwinds.
+///
+/// `ScratchDir::new` chooses the name itself and creates it with a
+/// non-recursive `DirBuilder::create`, which refuses an existing name
+/// instead of adopting it, so two guards never share a directory.
+#[test]
+fn scratch_dirs_are_independent_and_removed_on_drop_and_unwind() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let kept = ScratchDir::new();
+    let sentinel = kept.0.join("sentinel");
+    std::fs::write(&sentinel, b"keep").expect("plant sentinel");
+
+    let dropped = ScratchDir::new();
+    assert_ne!(dropped.0, kept.0, "each guard claims its own directory");
+    let meta = std::fs::symlink_metadata(&dropped.0).expect("stat the claimed directory");
+    assert!(meta.is_dir());
+    assert_eq!(
+        meta.permissions().mode() & 0o077,
+        0,
+        "the claim is owner-only"
+    );
+    assert!(
+        std::fs::read_dir(&dropped.0)
+            .expect("list the claimed directory")
+            .next()
+            .is_none(),
+        "a fresh claim is empty"
+    );
+    std::fs::write(dropped.0.join("fixture"), b"owned").expect("write fixture");
+    let dropped_path = dropped.0.clone();
+    drop(dropped);
+
+    let unwound_path = std::panic::catch_unwind(|| {
+        let unwound = ScratchDir::new();
+        std::fs::write(unwound.0.join("fixture"), b"owned").expect("write fixture");
+        std::panic::panic_any(unwound.0.clone())
+    })
+    .expect_err("the closure unwinds")
+    .downcast::<PathBuf>()
+    .expect("the payload names the claimed directory");
+
+    // A surviving claim is removed before the assertion, so a guard whose
+    // cleanup regressed fails this row without leaving its directory behind.
+    let mut survivors = Vec::new();
+    for path in [dropped_path, *unwound_path] {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                std::fs::remove_dir_all(&path).expect("remove the surviving claim");
+                survivors.push(path);
+            }
+            Err(e) => panic!("cannot confirm {} absent: {e}", path.display()),
+        }
+    }
+    assert!(
+        survivors.is_empty(),
+        "a guard's directory survived its drop or unwind: {survivors:?}"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        b"keep",
+        "dropping one guard leaves another guard's bytes"
+    );
 }
 
 #[test]

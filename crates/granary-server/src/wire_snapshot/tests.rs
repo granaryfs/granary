@@ -12,6 +12,7 @@
 //! mod tests;` — the sibling-directory form.
 
 use super::*;
+use scratch::scratch;
 
 fn totals() -> ServerTotals {
     ServerTotals {
@@ -73,8 +74,10 @@ fn a_poisoned_total_renders_null_and_poisoned_true() {
 /// refused — by variant, so a caller can tell which.
 #[test]
 fn the_writer_refuses_empty_run_id_empty_role_and_an_unknown_role() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let dest = dir.join("server.json");
+    assert_absent(&dest);
     assert_eq!(
         write_server_snapshot(&dest, "", "server", "a", totals()),
         Err(SnapshotError::EmptyRunId)
@@ -88,14 +91,15 @@ fn the_writer_refuses_empty_run_id_empty_role_and_an_unknown_role() {
         Err(SnapshotError::UnknownRole)
     );
     assert!(!dest.exists(), "a refused write must create nothing");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **Row (f): a pre-existing destination is refused.**
 #[test]
 fn a_pre_existing_destination_is_refused() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let dest = dir.join("server.json");
+    assert_absent(&dest);
     std::fs::write(&dest, b"leftover from a previous run").expect("plant");
     let before = std::fs::read(&dest).expect("read");
     assert_eq!(
@@ -104,7 +108,6 @@ fn a_pre_existing_destination_is_refused() {
     );
     let after = std::fs::read(&dest).expect("read");
     assert_eq!(before, after, "a refused write must not touch the file");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An empty destination path is refused —
@@ -132,10 +135,13 @@ fn the_writer_refuses_an_empty_destination_path() {
 /// `victim`, with this process's own privileges.
 #[test]
 fn create_temp_exclusive_refuses_a_symlink_at_the_temp_name() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let victim = dir.join("victim");
-    std::fs::write(&victim, b"outside").expect("plant victim");
     let tmp = dir.join("server.json.tmp");
+    assert_absent(&victim);
+    assert_absent(&tmp);
+    std::fs::write(&victim, b"outside").expect("plant victim");
     std::os::unix::fs::symlink(&victim, &tmp).expect("plant symlink");
     let before = std::fs::read(&victim).expect("read");
     assert!(
@@ -144,7 +150,6 @@ fn create_temp_exclusive_refuses_a_symlink_at_the_temp_name() {
     );
     let after = std::fs::read(&victim).expect("read");
     assert_eq!(before, after, "the symlink's target must be untouched");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **A pre-existing REGULAR file at `<dest>.tmp` is
@@ -180,8 +185,10 @@ fn create_temp_exclusive_refuses_a_pre_existing_temp_file_rather_than_truncating
         return;
     }
 
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("server.json.tmp");
+    assert_absent(&tmp);
     let previous = umask(Mode::empty());
     let created = create_temp_exclusive(&tmp);
     umask(previous);
@@ -207,14 +214,14 @@ fn create_temp_exclusive_refuses_a_pre_existing_temp_file_rather_than_truncating
     );
     let after = std::fs::read(&tmp).expect("read");
     assert_eq!(before, after, "a refused create must not touch the file");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn verify_published_body_requires_exact_bytes() {
     use std::io::Seek as _;
 
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("snapshot.tmp");
     for (case, body, exact, bytes_read) in [
         ("exact", b"body".as_slice(), true, 4),
@@ -244,27 +251,28 @@ fn verify_published_body_requires_exact_bytes() {
             "{case}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn verify_published_body_reads_from_the_current_offset() {
     use std::io::{Seek as _, SeekFrom};
 
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("snapshot.tmp");
     std::fs::write(&tmp, b"body").expect("stage body");
     let mut file = std::fs::File::open(&tmp).expect("reopen temp");
     file.seek(SeekFrom::Start(1))
         .expect("advance past first byte");
     verify_published_body(&file, &tmp, b"ody").expect("read back from offset one");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn verify_published_body_maps_read_errors_to_temp_path_io() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("snapshot.tmp");
+    assert_absent(&tmp);
     let file = create_temp_exclusive(&tmp).expect("create write-only descriptor");
     assert_eq!(
         verify_published_body(&file, &tmp, b"body"),
@@ -274,7 +282,6 @@ fn verify_published_body_maps_read_errors_to_temp_path_io() {
             std::io::Error::from_raw_os_error(libc::EBADF)
         )))
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **A destination that appeared AFTER the caller's own
@@ -284,9 +291,12 @@ fn verify_published_body_maps_read_errors_to_temp_path_io() {
 /// on Unix REPLACES an existing destination rather than refusing.
 #[test]
 fn publish_no_replace_refuses_a_destination_that_appeared_after_the_check() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("server.json.tmp");
     let dest = dir.join("server.json");
+    assert_absent(&tmp);
+    assert_absent(&dest);
     std::fs::write(&tmp, b"the real snapshot body").expect("plant tmp");
     // Simulates a destination a concurrent writer (or a stale run)
     // created in the window between `confirmed_absent`'s check and
@@ -307,7 +317,6 @@ fn publish_no_replace_refuses_a_destination_that_appeared_after_the_check() {
         tmp.exists(),
         "a refused publish must leave the temp file alone"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **A symlink swapped in at the temp pathname between the body
@@ -322,10 +331,14 @@ fn publish_no_replace_refuses_a_destination_that_appeared_after_the_check() {
 /// CONTENT, unauthenticated, as this server's own snapshot.
 #[test]
 fn publish_no_replace_refuses_a_symlink_swapped_in_at_the_temp_name() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("server.json.tmp");
     let dest = dir.join("server.json");
     let victim = dir.join("victim");
+    for path in [&tmp, &dest, &victim] {
+        assert_absent(path);
+    }
     std::fs::write(&victim, b"not this server's snapshot").expect("plant victim");
     // The real write happens first, exactly as `write_body_and_publish`
     // does it ...
@@ -345,7 +358,6 @@ fn publish_no_replace_refuses_a_symlink_swapped_in_at_the_temp_name() {
         "a symlink at the temp name must be refused, not published: {result:?}"
     );
     assert!(!dest.exists(), "a refused publish must create nothing");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **A hard link to a file this process never wrote, planted at the
@@ -357,10 +369,14 @@ fn publish_no_replace_refuses_a_symlink_swapped_in_at_the_temp_name() {
 /// created itself always has exactly one.
 #[test]
 fn publish_no_replace_refuses_a_hard_link_to_another_file_planted_at_the_temp_name() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("server.json.tmp");
     let dest = dir.join("server.json");
     let victim = dir.join("victim");
+    for path in [&tmp, &dest, &victim] {
+        assert_absent(path);
+    }
     std::fs::write(&victim, b"not this server's snapshot").expect("plant victim");
     std::fs::write(&tmp, b"the real snapshot body").expect("plant tmp");
     std::fs::remove_file(&tmp).expect("remove the real temp");
@@ -373,7 +389,6 @@ fn publish_no_replace_refuses_a_hard_link_to_another_file_planted_at_the_temp_na
         "a hard-linked-elsewhere file at the temp name must be refused: {result:?}"
     );
     assert!(!dest.exists(), "a refused publish must create nothing");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **A fresh, solitary-linked regular file replanted at the temp
@@ -400,9 +415,12 @@ fn publish_no_replace_refuses_a_hard_link_to_another_file_planted_at_the_temp_na
 /// replant, which this check does not and need not refuse.
 #[test]
 fn publish_no_replace_refuses_a_fresh_regular_file_replanted_at_the_temp_name() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("server.json.tmp");
     let dest = dir.join("server.json");
+    assert_absent(&tmp);
+    assert_absent(&dest);
     // Exactly `write_body_and_publish`'s own sequence: exclusive
     // create, then write the body.
     let mut file = create_temp_exclusive(&tmp).expect("create tmp");
@@ -424,7 +442,6 @@ fn publish_no_replace_refuses_a_fresh_regular_file_replanted_at_the_temp_name() 
          different from what this process wrote, must be refused: {result:?}"
     );
     assert!(!dest.exists(), "a refused publish must create nothing");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **An identical-content replant must be accepted.** The same
@@ -448,9 +465,12 @@ fn publish_no_replace_refuses_a_fresh_regular_file_replanted_at_the_temp_name() 
 #[test]
 fn publish_no_replace_allows_a_fresh_regular_file_replanted_at_the_temp_name_with_identical_content()
  {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("server.json.tmp");
     let dest = dir.join("server.json");
+    assert_absent(&tmp);
+    assert_absent(&dest);
     let mut file = create_temp_exclusive(&tmp).expect("create tmp");
     file.write_all(b"the real snapshot body")
         .expect("write body");
@@ -472,7 +492,6 @@ fn publish_no_replace_allows_a_fresh_regular_file_replanted_at_the_temp_name_wit
         std::fs::read(&dest).expect("read dest"),
         b"the real snapshot body"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **The reopen must include `O_NONBLOCK`.** A FIFO planted at the
@@ -481,9 +500,12 @@ fn publish_no_replace_allows_a_fresh_regular_file_replanted_at_the_temp_name_wit
 /// `within_deadline` turns a blocking regression into a failed test.
 #[test]
 fn publish_no_replace_does_not_block_on_a_fifo_swapped_in_at_the_temp_name() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let tmp = dir.join("server.json.tmp");
     let dest = dir.join("server.json");
+    assert_absent(&tmp);
+    assert_absent(&dest);
     // The FIFO plant must be refused (`O_NONBLOCK` at the reopen)
     // before the content anchor is ever compared, so any bytes do
     // for this row.
@@ -501,7 +523,6 @@ fn publish_no_replace_does_not_block_on_a_fifo_swapped_in_at_the_temp_name() {
         !dest_check.exists(),
         "a refused publish must create nothing"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **The pure identity decision `publish_no_replace` makes** (the
@@ -511,7 +532,8 @@ fn publish_no_replace_does_not_block_on_a_fifo_swapped_in_at_the_temp_name() {
 /// compare equal, and a file compared against its OWN re-stat does.
 #[test]
 fn same_identity_is_false_for_two_different_real_files_and_true_for_a_re_stat() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let a = dir.join("a");
     let b = dir.join("b");
     std::fs::write(&a, b"a").expect("write a");
@@ -527,7 +549,6 @@ fn same_identity_is_false_for_two_different_real_files_and_true_for_a_re_stat() 
         same_identity(&meta_a, &meta_a_again),
         "the same file, re-stat, must compare equal"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// [`publish_outcome`]'s three branches are tested directly over
@@ -600,7 +621,8 @@ fn publish_outcome_into_result_is_ok_for_leftover_temp_and_err_only_for_failed()
 /// Calling `remove_file` on a directory supplies a real cleanup error.
 #[test]
 fn publish_outcome_leftover_temp_is_reachable_with_a_real_remove_file_error() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let occupied = dir.join("occupied");
     std::fs::create_dir(&occupied).expect("create dir");
     let real_remove_err = std::fs::remove_file(&occupied)
@@ -610,7 +632,6 @@ fn publish_outcome_leftover_temp_is_reachable_with_a_real_remove_file_error() {
         publish_outcome(Ok(()), Err(real_remove_err)),
         PublishOutcome::LeftoverTemp(err) if err.raw_os_error() == raw_os_error
     ));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed publish must remove its temp before returning — a stale
@@ -628,13 +649,22 @@ fn publish_outcome_leftover_temp_is_reachable_with_a_real_remove_file_error() {
 /// `confirmed_absent`-to-publish race would also produce.
 #[test]
 fn a_failed_publish_does_not_leave_the_temp_behind() {
-    let dir = tempdir();
+    const PLANTED: &[u8] = b"a concurrent writer got here first";
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let dest = dir.join("server.json");
     let tmp = temp_path_for(&dest);
-    std::fs::write(&dest, b"a concurrent writer got here first").expect("plant dest");
+    assert_absent(&dest);
+    assert_absent(&tmp);
+    std::fs::write(&dest, PLANTED).expect("plant dest");
 
     let result = write_body_and_publish(&dest, "run-1", "server", "127.0.0.1:4242", totals());
     assert_eq!(result, Err(SnapshotError::AlreadyExists));
+    assert_eq!(
+        std::fs::read(&dest).expect("reread the planted dest"),
+        PLANTED,
+        "a failed publish must leave the destination's bytes as they were"
+    );
     assert!(
         !tmp.exists(),
         "the temp must not survive a failed publish — a stale temp at this \
@@ -649,7 +679,6 @@ fn a_failed_publish_does_not_leave_the_temp_behind() {
     std::fs::remove_file(&dest).expect("remove the planted dest");
     write_server_snapshot(&dest, "run-1", "server", "127.0.0.1:4242", totals())
         .expect("a retry at the same destination must not be wedged by a leftover temp");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// [`confirmed_absent`]'s three branches are driven
@@ -710,8 +739,11 @@ fn temp_path_for_appends_to_the_sibling_name_byte_for_byte() {
 /// [`render`]'s own output.
 #[test]
 fn a_legitimate_write_lands_atomically_with_no_temp_file_left_behind() {
-    let dir = tempdir();
+    let scratch_dir = scratch("granary-wire-snapshot-test");
+    let dir = scratch_dir.path();
     let dest = dir.join("server.json");
+    assert_absent(&dest);
+    assert_absent(&temp_path_for(&dest));
     write_server_snapshot(&dest, "run-1", "server", "127.0.0.1:4242", totals())
         .expect("a valid write must succeed");
     let written = std::fs::read_to_string(&dest).expect("read");
@@ -723,39 +755,27 @@ fn a_legitimate_write_lands_atomically_with_no_temp_file_left_behind() {
         !temp_path_for(&dest).exists(),
         "the temp file must be gone after the rename"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A fresh, process-unique scratch directory — this module's tests
-/// touch the real filesystem (the atomicity and pre-existence
-/// properties are only real when a real rename is exercised) and
-/// must not collide with a parallel test's own directory of the
-/// same name.
-///
-/// `granary-wire-snapshot-test-<pid>-<counter>`, the same shape
-/// `harvest.rs`'s own `ScratchDir` uses and for the same reason: the
-/// counter alone is per-process, so two concurrent test binaries
-/// need the pid too or they collide on the same directory name.
-fn tempdir() -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "`std::process::id` is banned as AMBIENT INPUT because the preimage of a hashed or signed \
-                  value must take a WriterIdentity instead. Here it is part of a SCRATCH-DIRECTORY NAME, \
-                  load-bearing only for not colliding with a concurrently-running test binary's own \
-                  scratch directory of the same counter value, and appearing in expected path diagnostics — \
-                  it reaches no hashed or signed value"
-    )]
-    let pid = std::process::id();
-    let mut dir = std::env::temp_dir();
-    dir.push(format!(
-        "granary-wire-snapshot-test-{pid}-{}",
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+/// Asserts that nothing, not even a dangling symlink, is at `path`: only a
+/// definite `NotFound` from `symlink_metadata` passes.
+#[track_caller]
+fn assert_absent(path: &Path) {
+    assert_eq!(
+        std::fs::symlink_metadata(path)
+            .map(|_| ())
+            .map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::NotFound),
+        "{} must be absent before the row plants or writes it",
+        path.display()
+    );
 }
+
+/// The integration tests' exclusive scratch guard: `scratch` claims a fresh
+/// directory with `mkdtemp`, and the guard removes only that directory when
+/// dropped, including on unwind. `tests/scratch_guard.rs` tests the guard.
+#[path = "../../tests/support/scratch.rs"]
+mod scratch;
 
 mod testutil;
 
