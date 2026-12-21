@@ -368,13 +368,17 @@ mod mounted {
 
     use super::super::{Fixture, Server, roomy};
     use super::*;
+    use granary_client::overlay_test_support::{
+        FinishedSession, UnjoinedSession, finish_detached_session, mount_connection,
+        open_fuse_abort,
+    };
     use granary_client::{
         BundleHistory, CacheOrigin, FaultAction, FaultControl, LocalRecord, LocalRecordWriter,
         LogFormat, LogPaths, MetricsError, MetricsSnapshot, MountOptions, MountSession,
         SyncProfile, ViewMode, WritableProcess, WritableStart, WritableSyncRuntime, start_writable,
     };
     use granary_core::rootstore::RootStore as _;
-    use granary_fuse::{MountIdentity, SessionEndEvidence, classify_session_end};
+    use granary_fuse::MountIdentity;
     use granary_net::secure_random::OsSecureRandom;
     use granary_sim::secure_random::SeededSecureRandom;
     use granary_store::crypto::{SigningKey, TrustedKeys};
@@ -566,40 +570,6 @@ mod mounted {
         root && fuse
     }
 
-    fn mount_connection(path: &Path) -> io::Result<Option<u64>> {
-        let mut escaped = Vec::new();
-        for &byte in path.as_os_str().as_bytes() {
-            match byte {
-                b' ' => escaped.extend_from_slice(b"\\040"),
-                b'\t' => escaped.extend_from_slice(b"\\011"),
-                b'\n' => escaped.extend_from_slice(b"\\012"),
-                b'\\' => escaped.extend_from_slice(b"\\134"),
-                _ => escaped.push(byte),
-            }
-        }
-        let mountinfo = std::fs::read("/proc/self/mountinfo")?;
-        for line in mountinfo.split(|&byte| byte == b'\n') {
-            let mut fields = line.split(|&byte| byte == b' ');
-            let device = fields.nth(2);
-            if fields.nth(1) != Some(escaped.as_slice()) {
-                continue;
-            }
-            let kind = fields.skip_while(|field| *field != b"-").nth(1);
-            if !kind.is_some_and(|field| field == b"fuse" || field.starts_with(b"fuse.")) {
-                return Err(io::Error::other("integration mount is not FUSE"));
-            }
-            let minor = device
-                .and_then(|value| value.strip_prefix(b"0:"))
-                .and_then(|value| std::str::from_utf8(value).ok())
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| {
-                    io::Error::other("integration FUSE mount has no anonymous device number")
-                })?;
-            return Ok(Some(minor));
-        }
-        Ok(None)
-    }
-
     fn wait_for_session(session: &granary_fuse::BackgroundMount, bound: Duration) -> bool {
         let started = Instant::now();
         while !session.guard.is_finished() && started.elapsed() < bound {
@@ -622,10 +592,7 @@ mod mounted {
                 .ok()
                 .and_then(|connection| *connection)
                 .and_then(|connection| {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(format!("/sys/fs/fuse/connections/{connection}/abort"))
-                        .ok()
+                    open_fuse_abort(Path::new("/sys/fs/fuse/connections"), connection).ok()
                 });
             if abort.is_none() {
                 write_direct(
@@ -657,42 +624,52 @@ mod mounted {
                 .write_all(b"1")
         }
 
-        fn finish(mut self, session: granary_fuse::BackgroundMount) -> io::Result<()> {
+        fn finish(self, session: granary_fuse::BackgroundMount) -> io::Result<()> {
+            let Self {
+                mountpoint,
+                identity,
+                mut abort,
+                join_bound,
+            } = self;
             let detached = umount2(
-                &self.mountpoint,
+                &mountpoint,
                 MntFlags::MNT_DETACH | MntFlags::UMOUNT_NOFOLLOW,
             )
             .map_err(io::Error::from);
-            let mut forced = false;
-            if !wait_for_session(&session, self.join_bound) {
-                self.abort()?;
-                forced = true;
-                if !wait_for_session(&session, ABORT_JOIN_BOUND) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "integration FUSE worker did not exit after abort",
-                    ));
-                }
-            }
-            let joined = session.join();
             let was_detached = detached.is_ok();
-            let was_joined = joined.is_ok();
             // A pending FUSE read can return ECONNABORTED during teardown.
             // Verify that the captured mount left this fixture's path.
-            let listed = self
-                .identity
-                .and_then(|identity| identity.listed_at(&self.mountpoint));
-            let end = classify_session_end(SessionEndEvidence {
-                unmount: detached,
-                joined,
+            let FinishedSession {
                 forced,
-                listed,
-            });
+                joined: was_joined,
+                end,
+            } = finish_detached_session(
+                session,
+                &mountpoint,
+                identity,
+                detached,
+                abort.as_mut(),
+                |session, forced| {
+                    wait_for_session(session, if forced { ABORT_JOIN_BOUND } else { join_bound })
+                },
+                |_| {},
+            )
+            .map_err(|unjoined| match unjoined {
+                UnjoinedSession::AbortUnavailable => io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "integration FUSE connection abort unavailable",
+                ),
+                UnjoinedSession::Abort(error) => error,
+                UnjoinedSession::RunningAfterAbort => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "integration FUSE worker did not exit after abort",
+                ),
+            })?;
             let verdict = format!("{end:?}");
             write_direct(
                 format!(
                     "{{\"event\":\"integration.fuse_cleanup\",\"mount\":{:?},\"forced\":{forced},\"detached\":{was_detached},\"joined\":{was_joined},\"end\":{verdict:?}}}\n",
-                    self.mountpoint.display().to_string()
+                    mountpoint.display().to_string()
                 )
                 .as_bytes(),
             );

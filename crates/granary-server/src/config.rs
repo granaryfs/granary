@@ -274,9 +274,11 @@ fn s3_builder(get: &dyn Fn(&str) -> Option<String>) -> Result<AmazonS3Builder, S
     let bucket = required(get, ENV_STORE_BUCKET)?;
     let endpoint = required(get, ENV_STORE_ENDPOINT)?;
     let region = required(get, ENV_STORE_REGION)?;
-    // BEFORE the builder is touched: an endpoint this build cannot open
-    // is a startup refusal naming the variable, not a server that comes
-    // up and then answers `500` to everything.
+    // BEFORE the builder is touched: refuse an endpoint that carries
+    // userinfo, has an empty authority or one with ASCII whitespace or
+    // control bytes, or does not begin `http://` or `https://` in any case.
+    // The error names the variable, not its value. This does not check that
+    // the endpoint is reachable or otherwise a valid URL.
     let allow_http = scheme_allows_http(&endpoint)?;
 
     // `AmazonS3Builder::with_client_options` replaces the entire

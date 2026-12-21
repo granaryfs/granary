@@ -8,15 +8,8 @@
 
 use granary_store::crypto::HeadError;
 
+use super::publication::verified;
 use super::*;
-
-/// The verified head at `seq` holding `bytes`.
-fn head_at(seq: u64, bytes: &[u8]) -> VerifiedHead {
-    VerifiedHead::new(Some(HeadRef {
-        head_seq: seq,
-        head_id: GrainId::of(bytes),
-    }))
-}
 
 fn receipt(position: u64, seq: u64, bytes: &[u8]) -> Receipt {
     Receipt {
@@ -252,7 +245,7 @@ fn the_same_operation_and_candidate_gets_its_recorded_answer() {
     );
     let landed = Answer::Landed {
         receipt: receipt(1, 1, &c1),
-        head: Some(head_at(1, &c1)),
+        head: Some(verified(1, &c1)),
     };
     assert_eq!(settled, landed);
     assert_eq!(again, landed);
@@ -290,7 +283,7 @@ fn a_stale_answer_leaves_the_binding_none_and_records_nothing() {
     });
     assert_eq!(end, RunEnd::Stopped);
     let refused = Answer::StaleBase {
-        head: head_at(1, &chain[0]),
+        head: verified(1, &chain[0]),
     };
     assert_eq!(answers[0], refused);
     assert_eq!(answers[1], refused, "judged afresh, the same answer");
@@ -306,7 +299,7 @@ fn a_stale_answer_leaves_the_binding_none_and_records_nothing() {
         answers[3],
         Answer::Landed {
             receipt: receipt(1, 2, &rebase),
-            head: Some(head_at(2, &rebase)),
+            head: Some(verified(2, &rebase)),
         }
     );
     assert_eq!(
@@ -496,13 +489,13 @@ fn a_lost_binding_takes_a_rebase_and_a_stale_answer_never_moves_a_binding() {
             position: World::position(1),
             candidate_id: GrainId::of(&c1),
             occupant: GrainId::of(&foreign),
-            head: Some(head_at(1, &foreign)),
+            head: Some(verified(1, &foreign)),
         }
     );
     assert_eq!(
         answers[1],
         Answer::StaleBase {
-            head: head_at(1, &foreign),
+            head: verified(1, &foreign),
         }
     );
     assert_eq!(
@@ -516,7 +509,7 @@ fn a_lost_binding_takes_a_rebase_and_a_stale_answer_never_moves_a_binding() {
         answers[3],
         Answer::Landed {
             receipt: receipt(2, 2, &rebase),
-            head: Some(head_at(2, &rebase)),
+            head: Some(verified(2, &rebase)),
         }
     );
     assert_eq!(
@@ -648,11 +641,11 @@ fn a_stale_candidate_is_refused_with_the_head_and_nothing_is_written() {
         assert_eq!(
             *answer,
             Answer::StaleBase {
-                head: head_at(2, &chain[1]),
+                head: verified(2, &chain[1]),
             }
         );
     }
-    assert_eq!(head_at(2, &chain[1]).next_seq, Some(3));
+    assert_eq!(verified(2, &chain[1]).next_seq, Some(3));
     assert_eq!(read_log(&world.log, &a()), before, "nothing written");
     assert!(calls(&world.sim, "append").is_empty());
     assert_eq!(world.log.violations(), []);
@@ -669,7 +662,7 @@ fn a_stale_candidate_answered_twice_leaves_the_log_and_the_state_unchanged() {
     let sub = submission(&a(), 1, &stale);
     let (answers, state_before, state_after) = admit_each(&world, vec![sub.clone(), sub]);
     let refused = Answer::StaleBase {
-        head: head_at(2, &chain[1]),
+        head: verified(2, &chain[1]),
     };
     assert_eq!(answers, vec![refused.clone(), refused]);
     assert_eq!(state_after, state_before, "the state is unchanged");
@@ -706,7 +699,7 @@ fn malleated_old_roots_pass_rule_2_are_refused_stale_and_write_nothing() {
         .collect();
     let (answers, state_before, state_after) = admit_each(&world, subs);
     let refused = Answer::StaleBase {
-        head: head_at(2, &chain[1]),
+        head: verified(2, &chain[1]),
     };
     assert_eq!(answers, vec![refused; usize::from(MALLEATIONS)]);
     assert_eq!(state_after, state_before, "the state is unchanged");
@@ -736,7 +729,7 @@ fn the_same_stale_bytes_under_two_tenants_get_the_same_answer_and_change_nothing
     let subs = vec![under(0x11), under(0x99), under(0x11), under(0x99)];
     let (answers, state_before, state_after) = admit_each(&world, subs);
     let refused = Answer::StaleBase {
-        head: head_at(2, &chain[1]),
+        head: verified(2, &chain[1]),
     };
     assert_eq!(answers, vec![refused; 4]);
     assert_eq!(state_after, state_before);
@@ -768,7 +761,7 @@ fn a_candidate_ahead_of_the_head_is_refused_then_accepted_once_its_parent_lands(
     assert_eq!(
         answers[0],
         Answer::StaleBase {
-            head: head_at(1, &chain[0]),
+            head: verified(1, &chain[0]),
         }
     );
     assert_eq!(
@@ -795,7 +788,7 @@ fn a_candidate_ahead_of_the_head_is_refused_then_accepted_once_its_parent_lands(
         answers[4],
         Answer::Landed {
             receipt: receipt(2, 3, &ahead),
-            head: Some(head_at(3, &ahead)),
+            head: Some(verified(3, &ahead)),
         }
     );
     assert_eq!(world.log.violations(), []);
@@ -988,7 +981,7 @@ fn concurrent_submissions_decide_exactly_one() {
 fn bounded_listing_fallback_can_admit_a_restored_head() {
     use super::publication::{
         ScriptedVolume, await_closed, epoch_reply, list_above, list_roots, mismatched, read_root,
-        verified, write_root,
+        write_root,
     };
 
     for warm in [false, true] {

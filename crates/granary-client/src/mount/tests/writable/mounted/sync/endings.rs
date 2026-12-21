@@ -5,6 +5,7 @@
 //! the mount serves, a lazy unmount that flushes at the last close, and an
 //! expiry that cuts a stalled shutdown at once.
 
+use super::super::super::commit_lane::shutdown::wait_fired;
 use super::*;
 use crate::sync::{Cause, Cut, Outcome, ShutdownReport, Trigger};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -20,19 +21,6 @@ fn begin_on_thread(fixture: &SyncMount, trigger: Trigger) -> mpsc::Receiver<Shut
         let _ = send.send(shutdown.begin(trigger));
     });
     receive
-}
-
-/// Wait until `name`/`phase` has fired, or name the hang.
-fn wait_fired(faults: &crate::FaultControl, name: &str, phase: &str) {
-    let started = std::time::Instant::now();
-    while !faults
-        .sync_fired()
-        .iter()
-        .any(|event| event.name == name && event.phase == phase)
-    {
-        assert!(started.elapsed() < HANG, "{name}/{phase} never fired");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
 }
 
 /// Wait until the mount's session has ended, or name the hang.

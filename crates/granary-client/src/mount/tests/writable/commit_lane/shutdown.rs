@@ -493,8 +493,9 @@ fn shutdown_observes_configured_workspace() {
     }
 }
 
-/// A fixture in `profile`, its engine driven by two workers.
-fn fixture_with(profile: crate::SyncProfile) -> EngineMount {
+/// Builds the engine fixture in `profile`, with its engine driven by two
+/// workers.
+pub(super) fn fixture_with(profile: crate::SyncProfile) -> EngineMount {
     EngineMount::with_profile(
         Paths::new(),
         mounted_operation_tree(),
@@ -552,8 +553,13 @@ impl Drop for ResumeOnDrop {
     }
 }
 
-/// Wait until `name`/`phase` has fired, or name the hang.
-pub(super) fn wait_fired(faults: &crate::FaultControl, name: &str, phase: &str) {
+/// Waits until fault point `name` has fired at `phase` on `faults`, or
+/// panics naming the hang once `HANG` has passed.
+pub(in crate::mount::tests::writable) fn wait_fired(
+    faults: &crate::FaultControl,
+    name: &str,
+    phase: &str,
+) {
     let started = std::time::Instant::now();
     while !faults
         .sync_fired()

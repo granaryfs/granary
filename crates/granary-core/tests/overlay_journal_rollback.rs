@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod common;
+mod overlay_journal_support;
 use granary_core::{
     hash::GrainId,
     manifest::Name,
@@ -11,6 +12,7 @@ use granary_core::{
         encode_record, extent_check, scan_journal, scan_journal_with,
     },
 };
+use overlay_journal_support::build_raw_journal_frame;
 use std::fmt::Write as _;
 
 const LICENSE: &str = "# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>\n# SPDX-License-Identifier: Apache-2.0\n";
@@ -23,22 +25,6 @@ fn hex(bytes: &[u8]) -> String {
             .unwrap_or_else(|error| panic!("fixture hex formatting: {error}"));
     }
     text
-}
-
-fn raw_frame(h: &JournalHeader, seq: u64, payload: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(41 + payload.len())
-        .unwrap_or_else(|error| panic!("fixture frame length: {error}"));
-    let mut frame = Vec::new();
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.push(KIND);
-    frame.extend_from_slice(&seq.to_be_bytes());
-    frame.extend_from_slice(payload);
-    let check = blake3::derive_key(
-        "granary overlay journal record v1",
-        &[h.check().as_slice(), &frame].concat(),
-    );
-    frame.extend_from_slice(&check);
-    frame
 }
 
 fn header() -> JournalHeader {
@@ -164,13 +150,22 @@ fn rollback_journal_vectors_pin_bytes_size_and_generation() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table pins malformed rollback bytes, refusal reasons and matching fuzz seeds"
+)]
 fn malformed_rollback_vectors_fence_at_a_check_valid_frame() {
     use RecordError as E;
     let h = header();
     let prefix = encode_journal(&h, &[file(), extent(0, b"longer")]).unwrap();
     let control = [
         prefix.clone(),
-        raw_frame(&h, 3, &payload(1, 6, 1, &anchor().content.to_bytes(), 3)),
+        build_raw_journal_frame(
+            &h,
+            KIND,
+            3,
+            &payload(1, 6, 1, &anchor().content.to_bytes(), 3),
+        ),
     ]
     .concat();
     assert_eq!(scan_journal(&control).unwrap().state.next_seq(), 4);
@@ -243,7 +238,11 @@ fn malformed_rollback_vectors_fence_at_a_check_valid_frame() {
             FenceReason::Value(ValueError::UnknownStage { stage_id: 2 }),
         )))
     {
-        let bytes = [prefix.clone(), raw_frame(&h, 3, &payload)].concat();
+        let bytes = [
+            prefix.clone(),
+            build_raw_journal_frame(&h, KIND, 3, &payload),
+        ]
+        .concat();
         let error = scan_journal(&bytes).unwrap_err();
         assert_eq!(
             (error.offset, error.reason),

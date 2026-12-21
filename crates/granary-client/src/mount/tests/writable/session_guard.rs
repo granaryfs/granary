@@ -7,10 +7,12 @@
 
 use super::{BackgroundSession, abort, detach_unmount};
 use crate::SyncRuntime as _;
-use crate::overlay_test_support::{arm_fuse_abort, mount_connection};
-use granary_fuse::{MountIdentity, SessionEndEvidence, classify_session_end};
+use crate::overlay_test_support::{
+    UnjoinedSession, arm_fuse_abort, finish_detached_session, mount_connection,
+};
+use granary_fuse::MountIdentity;
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -88,53 +90,50 @@ fn cleanup(
     join: Duration,
 ) -> io::Result<()> {
     let detached = detach_unmount(path).map_err(io::Error::other);
-    let mut forced = false;
-    let started = crate::TokioSyncRuntime.now();
-    let ended = wait_for_session(&session, stop, join);
-    let waited = crate::TokioSyncRuntime
-        .now()
-        .saturating_duration_since(started);
-    if ended && waited > JOIN_BOUND {
-        eprintln!(
-            "mount test cleanup: the session took {} ms to end after its detach",
-            waited.as_millis()
-        );
+    let finished = finish_detached_session(
+        session,
+        path,
+        identity,
+        detached,
+        abort.as_mut(),
+        |session, forced| {
+            if forced {
+                return wait_for_session(session, stop, join);
+            }
+            let started = crate::TokioSyncRuntime.now();
+            let ended = wait_for_session(session, stop, join);
+            let waited = crate::TokioSyncRuntime
+                .now()
+                .saturating_duration_since(started);
+            if ended && waited > JOIN_BOUND {
+                eprintln!(
+                    "mount test cleanup: the session took {} ms to end after its detach",
+                    waited.as_millis()
+                );
+            }
+            ended
+        },
+        |joined| {
+            if let Err(error) = joined {
+                eprintln!(
+                    "mount test cleanup: FUSE session ended with {:?}: {error}",
+                    error.kind()
+                );
+            }
+        },
+    );
+    match finished {
+        Ok(finished) => finished.end.into_result(),
+        Err(UnjoinedSession::AbortUnavailable) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "test FUSE worker did not exit; connection abort unavailable",
+        )),
+        Err(UnjoinedSession::Abort(error)) => Err(error),
+        Err(UnjoinedSession::RunningAfterAbort) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "test FUSE worker did not exit after abort",
+        )),
     }
-    if !ended {
-        let Some(abort) = abort.as_mut() else {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "test FUSE worker did not exit; connection abort unavailable",
-            ));
-        };
-        forced = true;
-        abort.write_all(b"1")?;
-        if !wait_for_session(&session, stop, join) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "test FUSE worker did not exit after abort",
-            ));
-        }
-    }
-    let joined = session.join();
-    if let Err(error) = &joined {
-        eprintln!(
-            "mount test cleanup: FUSE session ended with {:?}: {error}",
-            error.kind()
-        );
-    }
-    // The device captured at mount time, at this fixture's own path, through
-    // the strict parser: a row the parser cannot read never reads as gone,
-    // and a parallel test's mount that took over the freed device number
-    // sits at its own path, so it never reads as this one still listed.
-    let listed = identity.and_then(|identity| identity.listed_at(path));
-    classify_session_end(SessionEndEvidence {
-        unmount: detached,
-        joined,
-        forced,
-        listed,
-    })
-    .into_result()
 }
 
 impl SessionGuard {

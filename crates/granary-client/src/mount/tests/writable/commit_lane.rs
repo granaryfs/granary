@@ -10,7 +10,7 @@
 mod carry_forward;
 pub(super) mod finish;
 mod refresh;
-mod shutdown;
+pub(super) mod shutdown;
 pub(super) mod view_install;
 use super::*;
 use crate::{PublicationOutcome, RecoveryDelay, RecoveryIntent};
@@ -644,7 +644,7 @@ fn engine_mount_counts_only_valid_registrations_for_its_volume() {
 
 #[test]
 fn judged_ordinary_backend_fails_live_sync_and_clears_its_capture() {
-    let mut fixture = finish::fixture_with(crate::SyncProfile::DurablePrepared);
+    let mut fixture = shutdown::fixture_with(crate::SyncProfile::DurablePrepared);
     dirty(&mut fixture);
     fixture.state.lock().unwrap().backend_registration_once = true;
     let before = fixture.registrations();
