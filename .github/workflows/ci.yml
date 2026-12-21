@@ -106,6 +106,16 @@ jobs:
             crates/granary-fuse/fuzz -> target
       - run: cargo fmt --check
         timeout-minutes: 5
+      # Each fuzz crate is its own workspace, so the root fmt check above
+      # never reads its targets.
+      - run: cargo fmt --check --manifest-path crates/granary-core/fuzz/Cargo.toml
+        timeout-minutes: 5
+      - run: cargo fmt --check --manifest-path crates/granary-store/fuzz/Cargo.toml
+        timeout-minutes: 5
+      - run: cargo fmt --check --manifest-path crates/granary-client/fuzz/Cargo.toml
+        timeout-minutes: 5
+      - run: cargo fmt --check --manifest-path crates/granary-fuse/fuzz/Cargo.toml
+        timeout-minutes: 5
       # NOT --all-features: that would build the fips tree (cmake+go+perl)
       # on every merge — the fips LANE covers that feature
       - run: cargo clippy --workspace --all-targets
