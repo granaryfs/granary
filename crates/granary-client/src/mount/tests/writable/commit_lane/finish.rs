@@ -4,7 +4,9 @@
 //! The next start finishes what an interrupted shutdown left: each ending a
 //! shutdown or a crash can leave, restarted on the same store and cache.
 
-use super::shutdown::{HANG, PROFILES, controller, create, unmount_lines, wait_until};
+use super::shutdown::{
+    HANG, PROFILES, controller, create, fixture_with, unmount_lines, wait_until,
+};
 use super::*;
 use crate::overlay_test_support::{current_thread_runtime as runtime, within_wall_bound};
 use crate::sync::{Cause, Cut, MountShutdown as _, Outcome, Trigger};
@@ -249,20 +251,6 @@ fn root_at(stopped: &Stopped, runtime: &tokio::runtime::Runtime, seq: u64) -> Op
         .block_on(remote_handle(&stopped.tree.mem).get_root(stopped.tree.volume.as_str(), seq))
         .unwrap()
         .map(|bytes| GrainId::of(&bytes))
-}
-
-/// The engine fixture in `profile`, its engine driven by two workers.
-pub(super) fn fixture_with(profile: crate::SyncProfile) -> EngineMount {
-    EngineMount::with_profile(
-        Paths::new(),
-        mounted_operation_tree(),
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap(),
-        profile,
-    )
 }
 
 /// Stop the fixture's process as a crash or an ended shutdown would leave

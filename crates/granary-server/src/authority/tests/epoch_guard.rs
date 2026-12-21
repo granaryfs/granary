@@ -7,6 +7,7 @@ use std::future::poll_fn;
 use std::pin::pin;
 use std::task::Poll;
 
+use super::publication::verified;
 use super::*;
 
 fn old_epoch() -> Epoch {
@@ -18,13 +19,6 @@ fn mismatch(head: Option<VerifiedHead>) -> Answer {
         epoch: World::position(1).epoch,
         head,
     }
-}
-
-fn head(seq: u64, bytes: &[u8]) -> VerifiedHead {
-    VerifiedHead::new(Some(HeadRef {
-        head_seq: seq,
-        head_id: GrainId::of(bytes),
-    }))
 }
 
 #[test]
@@ -62,7 +56,7 @@ fn epoch_guard_precedes_all_candidate_and_binding_checks() {
             assert_eq!(sub.epoch(), old_epoch());
             assert_eq!(
                 handle.submit(sub).await,
-                mismatch(Some(head(2, &foreign))),
+                mismatch(Some(verified(2, &foreign))),
                 "epoch guard must precede candidate and binding checks"
             );
         }
@@ -70,7 +64,7 @@ fn epoch_guard_precedes_all_candidate_and_binding_checks() {
         assert!(admin.delete_root(&a(), 2));
         assert_eq!(
             handle.submit(sub.clone()).await,
-            mismatch(Some(head(1, &c1))),
+            mismatch(Some(verified(1, &c1))),
             "head must be resolved afresh after an out-of-band change"
         );
         store.set_read_fault(&a(), 1, Some(ReadFault::Transport));
@@ -139,14 +133,14 @@ fn epoch_guard_covers_open_publication() {
                 handle
                     .submit(submission_at(old_epoch(), &a(), operation, candidate))
                     .await,
-                mismatch(Some(head(1, &c1))),
+                mismatch(Some(verified(1, &c1))),
                 "epoch guard must run while publication is open"
             );
             assert_eq!(
                 handle.volume_view(&a()),
                 Some(VolumeView::Log {
                     epoch: World::position(1).epoch,
-                    head: Some(head(1, &c1)),
+                    head: Some(verified(1, &c1)),
                     open: Some(OpenPosition {
                         entry_seq: 1,
                         candidate_id: GrainId::of(&c1)
@@ -384,7 +378,7 @@ fn in_flight_epoch_answer_finishes_before_wedge_clears_memo() {
         pause.wait(1).await;
         store.set(a().as_str(), 5, Some(occupant.clone()));
         let sub = submission_at(old_epoch(), &a(), 1, b"epoch probe");
-        let prior = Some(head(5, &occupant));
+        let prior = Some(verified(5, &occupant));
         assert_eq!(handle.submit(sub.clone()).await, mismatch(prior));
         let open = OpenPosition {
             entry_seq: 1,
@@ -414,7 +408,7 @@ fn in_flight_epoch_answer_finishes_before_wedge_clears_memo() {
         assert_verified_status(&handle, prior, open);
         held_read.release();
 
-        let after = Some(head(6, &newer));
+        let after = Some(verified(6, &newer));
         assert_eq!(reply.await, mismatch(after));
         assert_verified_status(&handle, after, open);
         pause.wait(2).await;
