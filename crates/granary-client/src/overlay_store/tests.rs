@@ -676,6 +676,20 @@ impl Fixture {
             .cloned()
             .collect()
     }
+    /// Returns staging reads and all sync barriers recorded since the cursor.
+    ///
+    /// Reads in this trace are identified by operation and path.
+    fn flush_trace_since(&self, cursor: usize) -> Vec<(String, PathBuf)> {
+        let staging = self.overlay.area.join("staging");
+        self.io.0.lock().unwrap().trace[cursor..]
+            .iter()
+            .filter(|(op, path)| {
+                matches!(op.as_str(), "sync" | "dir_sync")
+                    || (op == "read" && path.parent() == Some(&staging))
+            })
+            .cloned()
+            .collect()
+    }
     fn open_barriers(&self) -> [(String, PathBuf); 3] {
         [
             ("dir_sync".into(), self.overlay.area.clone()),
