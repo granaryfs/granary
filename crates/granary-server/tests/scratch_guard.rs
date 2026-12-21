@@ -36,3 +36,25 @@ fn scratch_directories_with_the_same_name_are_independent() {
     assert_ne!(first.path(), second.path());
     assert!(std::fs::read_dir(second.path()).unwrap().next().is_none());
 }
+
+#[test]
+fn scratch_is_removed_when_its_owner_unwinds() {
+    let path = std::panic::catch_unwind(|| {
+        let dir = scratch("scratch-unwind");
+        std::fs::write(dir.path().join("fixture"), b"owned contents").unwrap();
+        std::panic::panic_any(dir.path().to_path_buf())
+    })
+    .expect_err("the closure unwinds")
+    .downcast::<std::path::PathBuf>()
+    .expect("the payload names the scratch directory");
+    let remaining = std::fs::symlink_metadata(&*path);
+    if remaining.is_ok() {
+        std::fs::remove_dir_all(&*path).unwrap();
+    }
+    assert_eq!(
+        remaining
+            .expect_err("the scratch directory survived its owner's unwind")
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
