@@ -48,10 +48,31 @@ def rendered(body):
     )
 
 
-def listing(nodes, more=False):
+def listing(nodes, more=False, cursor="cursor1", total=None):
     return {"data": {"repository": {"nameWithOwner": "granaryfs/granary",
-                                    "pullRequests": {"pageInfo": {"hasNextPage": more},
+                                    "pullRequests": {"totalCount": len(nodes) if total is None else total,
+                                                     "pageInfo": {"hasNextPage": more, "endCursor": cursor},
                                                      "nodes": nodes}}}}
+
+
+def drafts(numbers):
+    return [{"number": number, "isDraft": True} for number in numbers]
+
+
+def paged(numbers, total=None, size=100):
+    """Serve open draft PRs as cursor pages and record each listing request's cursor."""
+    numbers = list(numbers)
+    pages = [numbers[start:start + size] for start in range(0, len(numbers), size)] or [[]]
+    afters = []
+    def query(name, variables):
+        if name != "list":
+            raise AssertionError("pair reached")
+        after = variables.get("after")
+        afters.append(after)
+        index = 0 if after is None else int(after.removeprefix("cursor"))
+        return listing(drafts(pages[index]), more=index + 1 < len(pages), cursor=f"cursor{index + 1}",
+                       total=len(numbers) if total is None else total)
+    return query, afters
 
 
 def pair(number, body=VALID, state="OPEN", draft=False):
@@ -239,19 +260,129 @@ class ReadyCanaryTests(unittest.TestCase):
             CANARY.fetch(CANARY.LIST_QUERY, {"owner": "granaryfs", "name": "granary"}, "synthetic-token")
 
     def test_listing_must_be_complete_and_distinct(self):
-        self.assertEqual(CANARY.parse_listing(listing([]), "granaryfs/granary"), ())
+        def census(reply):
+            return CANARY.fetch_listing(lambda _name, _vars: reply, "granaryfs/granary")
+        self.assertEqual(census(listing([], cursor=None)), ())
         nodes = [{"number": 1, "isDraft": True}, {"number": 2, "isDraft": False}]
-        self.assertEqual(CANARY.parse_listing(listing(nodes), "granaryfs/granary"), ((1, True), (2, False)))
+        self.assertEqual(census(listing(nodes)), ((1, True), (2, False)))
+        query, afters = paged(range(56, 0, -1))
+        self.assertEqual(CANARY.fetch_listing(query, "granaryfs/granary"),
+                         tuple((number, True) for number in range(56, 0, -1)))
+        self.assertEqual(afters, [None])
+        query, afters = paged(range(500, 0, -1))
+        self.assertEqual(len(CANARY.fetch_listing(query, "granaryfs/granary")), CANARY.MAX_PRS)
+        self.assertEqual(afters, [None, "cursor1", "cursor2", "cursor3", "cursor4"])
         for value in (
             listing(nodes, more=True), listing(nodes + nodes[:1]),
             listing([{"number": True, "isDraft": False}]),
             listing([{"number": 1, "isDraft": 0}]),
             listing([{"number": 0, "isDraft": False}]),
-            listing([{"number": n, "isDraft": False} for n in range(1, 22)]),
+            listing(drafts(range(1, 102))),
+            listing(nodes, total=3), listing(nodes, total=True), listing(nodes, total=-1),
             {"data": {"repository": None}},
         ):
             with self.subTest(value=value), self.assertRaises(CANARY.Unavailable):
-                CANARY.parse_listing(value, "granaryfs/granary")
+                census(value)
+        for total in (None, CANARY.MAX_PRS):
+            query, afters = paged(range(501, 0, -1), total=total)
+            with self.subTest(total=total), self.assertRaises(CANARY.Unavailable):
+                CANARY.fetch_listing(query, "granaryfs/granary")
+            self.assertEqual(afters, [None, "cursor1", "cursor2", "cursor3", "cursor4"])
+
+    def test_listing_pages_assemble_in_order(self):
+        query, afters = paged(range(300, 150, -1))
+        rows = CANARY.fetch_listing(query, "granaryfs/granary")
+        self.assertEqual(rows, tuple((number, True) for number in range(300, 150, -1)))
+        self.assertEqual(afters, [None, "cursor1"])
+
+    def test_listing_refuses_a_duplicate_across_pages(self):
+        first = drafts(range(200, 100, -1))
+        replies = {None: listing(first, more=True, total=150),
+                   "cursor1": listing(drafts(range(100, 51, -1)) + first[:1], cursor="cursor2", total=150)}
+        with self.assertRaises(CANARY.Unavailable):
+            CANARY.fetch_listing(lambda _name, variables: replies[variables["after"]], "granaryfs/granary")
+
+    def test_listing_refuses_omitted_pull_requests(self):
+        first = drafts(range(200, 100, -1))
+        short = {None: listing(first[:99], more=True, total=149),
+                 "cursor1": listing(drafts(range(100, 50, -1)), cursor="cursor2", total=149)}
+        moved = {None: listing(first, more=True, total=150),
+                 "cursor1": listing(drafts(range(100, 50, -1)), cursor="cursor2", total=151)}
+        missing = {None: listing(first, more=True, total=151),
+                   "cursor1": listing(drafts(range(100, 50, -1)), cursor="cursor2", total=151)}
+        for replies in (short, moved, missing):
+            with self.subTest(replies=sorted(replies, key=str)), self.assertRaises(CANARY.Unavailable):
+                CANARY.fetch_listing(lambda _name, variables, r=replies: r[variables["after"]],
+                                     "granaryfs/granary")
+
+    def test_listing_refuses_a_missing_or_malformed_cursor(self):
+        for cursor in (None, "", 7, True, "has space", "line\nbreak", "x" * 257):
+            calls = []
+            def query(_name, variables, cursor=cursor):
+                calls.append(variables["after"])
+                return listing(drafts(range(200, 100, -1)), more=True, cursor=cursor, total=150)
+            with self.subTest(cursor=cursor), self.assertRaises(CANARY.Unavailable):
+                CANARY.fetch_listing(query, "granaryfs/granary")
+            self.assertEqual(calls, [None])
+
+    def test_run_scans_a_multi_page_census_and_refuses_past_the_cap(self):
+        query, _afters = paged(range(56, 0, -1))
+        output = io.StringIO()
+        self.assertEqual(CANARY.run(query, "granaryfs/granary", output), 0)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([(row["number"], row["reason"]) for row in rows],
+                         [(number, "DRAFT") for number in range(56, 0, -1)])
+        query, _afters = paged(range(501, 0, -1))
+        output = io.StringIO()
+        self.assertEqual(CANARY.run(query, "granaryfs/granary", output), 3)
+        row = json.loads(output.getvalue())
+        self.assertEqual((row["number"], row["status"], row["reason"]), (None, "UNAVAILABLE", "LISTING"))
+
+    def test_run_refuses_a_repeated_cursor(self):
+        afters = []
+        pages = iter((listing(drafts(range(200, 100, -1)), more=True, cursor="A", total=201),
+                      listing(drafts([1]), total=201)))
+        def query(_name, variables):
+            afters.append(variables["after"])
+            if variables["after"] is None:
+                return listing(drafts(range(300, 200, -1)), more=True, cursor="A", total=201)
+            return next(pages)
+        output = io.StringIO()
+        self.assertEqual(CANARY.run(query, "granaryfs/granary", output), 3)
+        row = json.loads(output.getvalue())
+        self.assertEqual((row["status"], row["reason"]), ("UNAVAILABLE", "LISTING"))
+        self.assertEqual(afters, [None, "A"])
+
+    def test_run_refuses_a_contradictory_continuation(self):
+        replies = {None: listing(drafts(range(100, 0, -1)), more=True, cursor="cursor1", total=100),
+                   "cursor1": listing([], cursor=None, total=100)}
+        output = io.StringIO()
+        self.assertEqual(CANARY.run(lambda _name, variables: replies[variables["after"]],
+                                    "granaryfs/granary", output), 3)
+        row = json.loads(output.getvalue())
+        self.assertEqual((row["status"], row["reason"]), ("UNAVAILABLE", "LISTING"))
+
+    def test_run_refuses_a_page_without_an_end_cursor_key(self):
+        reply = listing(drafts(range(200, 100, -1)), more=True, total=150)
+        del reply["data"]["repository"]["pullRequests"]["pageInfo"]["endCursor"]
+        afters = []
+        def query(_name, variables):
+            afters.append(variables["after"])
+            return reply
+        output = io.StringIO()
+        self.assertEqual(CANARY.run(query, "granaryfs/granary", output), 3)
+        row = json.loads(output.getvalue())
+        self.assertEqual((row["status"], row["reason"]), ("UNAVAILABLE", "LISTING"))
+        self.assertEqual(afters, [None])
+
+    def test_run_scans_a_two_page_census(self):
+        query, afters = paged(range(150, 0, -1))
+        output = io.StringIO()
+        self.assertEqual(CANARY.run(query, "granaryfs/granary", output), 0)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([(row["number"], row["reason"]) for row in rows],
+                         [(number, "DRAFT") for number in range(150, 0, -1)])
+        self.assertEqual(afters, [None, "cursor1"])
 
     def test_pair_requires_one_current_body_and_html(self):
         self.assertEqual(CANARY.parse_pair(pair(7), "granaryfs/granary", 7), (VALID, rendered(VALID)))
