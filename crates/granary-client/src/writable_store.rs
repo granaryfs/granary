@@ -205,7 +205,8 @@ fn landed_journal_error(error: OverlayError) -> CoordinationError {
     }
 }
 
-pub(crate) fn landed_replay_wait(
+/// Returns the optional delay in milliseconds before landed replay can proceed.
+pub(crate) fn landed_replay_delay_ms(
     now: u64,
     eligible: u64,
     deadline: u64,
