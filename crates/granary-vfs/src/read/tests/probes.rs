@@ -21,18 +21,22 @@ use granary_core::manifest::{
 use granary_core::sheaf::Timestamp;
 use std::collections::BTreeMap;
 
+/// Serves grains through the parent module's `MapFetch` and records the
+/// address of each buffer a successful lookup returns.
+///
+/// The parent map only fails on a missing id, and that miss is answered here
+/// with this module's own refusal and no recorded address.
 struct MapFetch {
-    grains: BTreeMap<GrainId, Vec<u8>>,
+    map: super::MapFetch,
     pointers: Vec<usize>,
 }
 
 impl GrainFetch for MapFetch {
-    fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
+    fn grain(&mut self, id: &GrainId, unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
         let out = self
-            .grains
-            .get(id)
-            .cloned()
-            .ok_or_else(|| GrainUnavailable::new("missing"))?;
+            .map
+            .grain(id, unpacked_len)
+            .map_err(|_| GrainUnavailable::new("missing"))?;
         self.pointers.push(out.as_ptr() as usize);
         Ok(out)
     }
@@ -86,10 +90,12 @@ fn one_byte_refs(bytes: &[u8]) -> Vec<GrainRef> {
 
 fn one_byte_fetch(bytes: &[u8]) -> MapFetch {
     MapFetch {
-        grains: bytes
-            .iter()
-            .map(|b| (GrainId::of(&[*b]), vec![*b]))
-            .collect(),
+        map: super::MapFetch {
+            grains: bytes
+                .iter()
+                .map(|b| (GrainId::of(&[*b]), vec![*b]))
+                .collect(),
+        },
         pointers: Vec::new(),
     }
 }
@@ -111,7 +117,9 @@ fn oversized_read_is_refused_before_allocating() {
         unpacked_len: 10,
     }]);
     let mut fetch = MapFetch {
-        grains: [(id, b"0123456789".to_vec())].into_iter().collect(),
+        map: super::MapFetch {
+            grains: [(id, b"0123456789".to_vec())].into_iter().collect(),
+        },
         pointers: Vec::new(),
     };
 
@@ -698,7 +706,7 @@ fn at_most_one_grain_is_resident() {
         })
         .collect::<BTreeMap<_, _>>();
     let mut fetch = MapFetch {
-        grains: fetched,
+        map: super::MapFetch { grains: fetched },
         pointers: Vec::new(),
     };
     let total = u64::from(grain_len) * 16;
@@ -823,4 +831,25 @@ fn shipped_spill_fixture_versus_validate_dir_tree() {
         verdict.is_err(),
         "MEASURED: the fixture is decoder-valid but NOT validator-valid"
     );
+}
+
+/// The address-recording map answers a grain its parent map does not hold
+/// with its own refusal and records no address, and for a grain it does hold
+/// records exactly the address of the buffer it returns.
+#[test]
+fn a_missing_grain_is_refused_without_recording_an_address() {
+    let mut fetch = one_byte_fetch(b"a");
+    assert_eq!(
+        fetch.grain(&GrainId::of(b"b"), 1),
+        Err(GrainUnavailable::new("missing")),
+        "a grain absent from the map gets this module's refusal"
+    );
+    assert!(
+        fetch.pointers.is_empty(),
+        "a refused lookup records no address, got {}",
+        fetch.pointers.len()
+    );
+    let out = fetch.grain(&GrainId::of(b"a"), 1).expect("held grain");
+    assert_eq!(out.as_slice(), b"a");
+    assert_eq!(fetch.pointers, [out.as_ptr() as usize]);
 }
