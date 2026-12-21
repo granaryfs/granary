@@ -213,6 +213,35 @@ pub(crate) fn overlay_base_entries(
     Ok(result)
 }
 
+/// One decoded node of a spilled file's grain list.
+enum GrainListNode {
+    Leaf(Vec<GrainRef>),
+    Index(Vec<manifest::GrainListIndexChild>),
+}
+
+/// Fetches the grain-list node `id` from `source` and decodes it.
+///
+/// Every failure is [`lost`]: a missing object, bytes that do not hash to
+/// `id`, an undecodable node or an object that is not a grain-list leaf or
+/// index. It neither checks depth nor reports `id` to a visitor, so callers
+/// that bound depth or visit before fetching do so before calling it.
+fn load_grain_list_node(
+    source: &dyn GrainSource,
+    id: GrainId,
+) -> Result<GrainListNode, CoordinationError> {
+    let bytes = object(source, id)?;
+    let (kind, cursor) = open_envelope(&bytes).map_err(|_| lost())?;
+    match kind {
+        ObjectType::GrainListLeaf => manifest::decode_grain_list_leaf(cursor)
+            .map(GrainListNode::Leaf)
+            .map_err(|_| lost()),
+        ObjectType::GrainListIndex => manifest::decode_grain_list_index(cursor)
+            .map(GrainListNode::Index)
+            .map_err(|_| lost()),
+        _ => Err(lost()),
+    }
+}
+
 /// Report the id of every object a file's payload names: each inline grain, or
 /// the spill root, every grain-list node beneath it and every grain they list.
 pub(crate) fn file_object_ids(
@@ -230,22 +259,11 @@ pub(crate) fn file_object_ids(
             return Err(lost());
         }
         visit(&id)?;
-        let bytes = object(source, id)?;
-        let (kind, cursor) = open_envelope(&bytes).map_err(|_| lost())?;
-        match kind {
-            ObjectType::GrainListLeaf => {
-                for r in manifest::decode_grain_list_leaf(cursor).map_err(|_| lost())? {
-                    visit(&r.id)?;
-                }
-                Ok(())
-            }
-            ObjectType::GrainListIndex => {
-                for child in manifest::decode_grain_list_index(cursor).map_err(|_| lost())? {
-                    walk(source, child.child, depth + 1, visit)?;
-                }
-                Ok(())
-            }
-            _ => Err(lost()),
+        match load_grain_list_node(source, id)? {
+            GrainListNode::Leaf(refs) => refs.iter().try_for_each(|r| visit(&r.id)),
+            GrainListNode::Index(children) => children
+                .iter()
+                .try_for_each(|child| walk(source, child.child, depth + 1, visit)),
         }
     }
     match grains {
@@ -294,20 +312,15 @@ fn refs(source: &dyn GrainSource, grains: &FileGrains) -> Result<Vec<GrainRef>, 
         if depth > manifest::DEPTH_MAX {
             return Err(lost());
         }
-        let bytes = object(source, id)?;
-        let (kind, cursor) = open_envelope(&bytes).map_err(|_| lost())?;
-        match kind {
-            ObjectType::GrainListLeaf => {
-                manifest::decode_grain_list_leaf(cursor).map_err(|_| lost())
-            }
-            ObjectType::GrainListIndex => {
+        match load_grain_list_node(source, id)? {
+            GrainListNode::Leaf(refs) => Ok(refs),
+            GrainListNode::Index(children) => {
                 let mut out = Vec::new();
-                for child in manifest::decode_grain_list_index(cursor).map_err(|_| lost())? {
+                for child in children {
                     out.extend(walk(source, child.child, depth + 1)?);
                 }
                 Ok(out)
             }
-            _ => Err(lost()),
         }
     }
     match grains {
@@ -1023,3 +1036,6 @@ impl<P: OverlayIo> WritableStore<P> {
         Ok(completions)
     }
 }
+
+#[cfg(test)]
+mod tests;
