@@ -35,11 +35,62 @@ Run these from the repository root. See [development setup](docs/dev-environment
 - For focused tests, select a crate and a test name, as in `cargo nextest run --profile ci --locked --no-tests fail -p granary-core empty_shard_id_is_pinned`.
 - Format just the Rust files you touched with `rustfmt --edition 2024 --config skip_children=true path/to/file.rs`, substituting their paths.
 
+## Before you write a helper
+
+Implementers follow [rule 20](docs/coding-standards.md#must). Search before adding a function, type, trait or test helper.
+
+- Use `rg` to search `crates/` and `xtask/`, including tests. Start with an exact phrase
+  that describes the operation, as in `rg -n -F 'regular file' crates/ xtask/`.
+  Try verb and object terms and split identifiers. Search for a function or method definition
+  by name with `rg -n '\bfn\s+open_regular_read\b' crates/ xtask/`. Read every result.
+  Browse a crate's public API with `cargo doc --locked --no-deps -p granary-client`,
+  substituting the package. Read the generated documentation, or add `--open` where a browser
+  is available.
+- For each relevant trait, list all its implementations. Search for forms such as
+  `rg -n '\bimpl\b.*\bDisplay\b.*\bfor\b' crates/ xtask/` and
+  `rg -n '\bimpl\b.*\bDefault\b.*\bfor\b' crates/ xtask/`. Search for the trait name to catch
+  multiline forms and follow any aliases. Use rust-analyzer's Go to Implementations where available.
+  Before consolidating helpers or changing a contract, list all callers. Search for the item
+  with `rg -n -w 'open_regular_read' crates/ xtask/` and follow imports and re-exports.
+  Use rust-analyzer's Find All References where available and check the results against text
+  matches, including tests and other crates. Substitute the relevant names in the examples.
+  Read every result and record the queries in the change report.
+- Read the candidate's definition and doc comment in a bounded line range. Check its contract,
+  visibility, licence and whether it is available to the destination.
+- Record any failed or incomplete search in the change report. Say which tool or scope was
+  missing and what the fallback covered. Recover missing coverage before claiming no match.
+- Call an existing helper when its contract fits and its licence and availability permit reuse.
+  Widen visibility only as far as the new caller needs. Reuse test-only helpers in tests that can
+  access them. Keep test-only helpers out of production code.
+- Follow the [licence split](LICENSING.md). Apache-2.0 crates may call Apache-2.0 shared code.
+  AGPL-3.0-or-later code may call or incorporate Apache-2.0 code. When you copy Apache-2.0 code
+  into `granary-server`, keep its copyright notices and put the Apache-2.0 attribution in a plain
+  comment. The file keeps `SPDX-License-Identifier: AGPL-3.0-or-later` as its only licence
+  identifier; add no `REUSE.toml` override. Apache-2.0 crates must never call
+  `granary-server` or copy code from it. Quarantine cross-licence duplicates and
+  report their git provenance to the owner. Keep them out of reuse and consolidation until
+  provenance is established and every contributor to the affected implementation has consented.
+  When provenance shows AGPL origin without that consent, remove or independently rewrite the
+  Apache-2.0 copy in a dedicated change.
+  The [DCO](CONTRIBUTING.md#which-licence-your-contribution-lands-under) grants no relicensing
+  right.
+- Name each intentional copy and its reason in the change report under rule 20.
+
+### Known places to look first
+
+| Need | Existing helper |
+| --- | --- |
+| Refuse userinfo in an endpoint authority | `granary_net::endpoint::check_endpoint_userinfo` |
+| Open a guarded regular file in `granary-client` | `crate::fsguard::open_regular_read` or `crate::fsguard::open_sole_regular_read` when the contract requires a single link |
+| Check a name relative to an open directory for a symlink in `granary-client` | `crate::fsguard::at::is_symlink` |
+| Verify and publish staged bytes without replacing the destination in `granary-client` | `crate::fsguard::publish_regular` |
+| Select Linux mountinfo rows for a decoded target path with strict parsing | `granary_fuse::mountinfo_rows_at` |
+
 ## Before you finish a change
 
 Add a test for each behaviour change and show that it fails against the old behaviour and passes with the change. Run the local check and report any checks you could not run.
 
-Check your diff against [rules 18–20](docs/coding-standards.md#must). Put code with the invariant it maintains. Call existing helpers and look for partial copies that skip a required step. Check comments against current behaviour and follow the surrounding code's conventions.
+Check your diff against [rules 18–20](docs/coding-standards.md#must). Put code with the invariant it maintains. Look for partial copies that skip a required step and follow the [helper reuse rules](#before-you-write-a-helper). Check comments against current behaviour and follow the surrounding code's conventions.
 
 The CI-enforced consistency pass is being built in [issue #204](https://github.com/granaryfs/granary/issues/204). This file will point to its steps when it lands.
 
