@@ -22,13 +22,16 @@ try:
     SPEC.loader.exec_module(CHECKER)
 except Exception:
     CHECKER = None
-MAX_PRS = 20
+MAX_PRS = 500
+PAGE_SIZE = 100
+CURSOR = re.compile(r"[A-Za-z0-9+/=_-]{1,256}")
 PAIR_STATES = ("OPEN", "CLOSED", "MERGED")
-LIST_QUERY = """query ReadyCanary($owner: String!, $name: String!) {
+LIST_QUERY = """query ReadyCanary($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     nameWithOwner
-    pullRequests(first: 20, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      pageInfo { hasNextPage }
+    pullRequests(first: 100, after: $after, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
       nodes { number isDraft }
     }
   }
@@ -54,28 +57,67 @@ class ChangedState(RuntimeError):
 
 
 def parse_listing(reply, repository):
-    """Refuse an incomplete or malformed one-page open-PR census."""
+    """Parse one open-PR listing page into its rows, total count and next cursor.
+
+    The cursor is None on the last page. A page that is malformed, larger than
+    PAGE_SIZE, or short while more pages follow is refused.
+    """
     try:
         node = reply["data"]["repository"]
         if node["nameWithOwner"] != repository:
             raise Unavailable("listing")
         connection = node["pullRequests"]
-        if connection["pageInfo"]["hasNextPage"] is not False:
+        total, more = connection["totalCount"], connection["pageInfo"]["hasNextPage"]
+        if type(total) is not int or total < 0 or type(more) is not bool:
+            raise Unavailable("listing")
+        cursor = connection["pageInfo"]["endCursor"] if more else None
+        if more and (type(cursor) is not str or not CURSOR.fullmatch(cursor)):
             raise Unavailable("listing")
         entries = connection["nodes"]
-        if not isinstance(entries, list) or len(entries) > MAX_PRS:
+        if not isinstance(entries, list) or len(entries) > PAGE_SIZE or (more and len(entries) != PAGE_SIZE):
             raise Unavailable("listing")
-        seen = set()
         rows = []
         for entry in entries:
             number, draft = entry["number"], entry["isDraft"]
-            if type(number) is not int or not 1 <= number < 2**31 or type(draft) is not bool or number in seen:
+            if type(number) is not int or not 1 <= number < 2**31 or type(draft) is not bool:
+                raise Unavailable("listing")
+            rows.append((number, draft))
+        return tuple(rows), total, cursor
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Unavailable("listing") from exc
+
+
+def fetch_listing(query, repository):
+    """Fetch the complete open-PR census, following cursors up to MAX_PRS.
+
+    Every page must report the same total count, no PR may repeat across
+    pages, and the combined rows must match that count. A repeated cursor, or
+    more pages after the rows reach the total or MAX_PRS, refuses the census.
+    """
+    owner, name = repository.split("/", 1)
+    rows, seen, total, cursor = [], set(), None, None
+    seen_cursors = set()
+    while True:
+        page, page_total, cursor = parse_listing(
+            query("list", {"owner": owner, "name": name, "after": cursor}), repository)
+        if total is None:
+            total = page_total
+        if page_total != total:
+            raise Unavailable("listing")
+        for number, draft in page:
+            if number in seen:
                 raise Unavailable("listing")
             seen.add(number)
             rows.append((number, draft))
-        return tuple(rows)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise Unavailable("listing") from exc
+        if cursor is None:
+            break
+        if (cursor in seen_cursors or len(rows) >= total
+                or len(rows) >= MAX_PRS):
+            raise Unavailable("listing")
+        seen_cursors.add(cursor)
+    if len(rows) != total:
+        raise Unavailable("listing")
+    return tuple(rows)
 
 
 def validate_pair_html(html):
@@ -150,7 +192,7 @@ def run(query, repository, output):
     """
     owner, name = repository.split("/", 1)
     try:
-        rows = parse_listing(query("list", {"owner": owner, "name": name}), repository)
+        rows = fetch_listing(query, repository)
     except Unavailable:
         emit(output, None, "UNAVAILABLE", "LISTING")
         return 3
