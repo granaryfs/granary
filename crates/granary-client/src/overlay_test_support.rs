@@ -89,8 +89,15 @@ impl Drop for ScratchDir {
 }
 
 /// Read a mounted FUSE connection's anonymous minor without issuing a request.
+///
+/// `Ok(None)` when no mountinfo row is at `path`.
+///
+/// # Errors
+///
+/// Reading mountinfo fails, or the row at `path` is not a FUSE mount or has
+/// no anonymous device number.
 #[cfg(target_os = "linux")]
-pub(crate) fn mount_connection(path: &Path) -> std::io::Result<Option<u64>> {
+pub fn mount_connection(path: &Path) -> std::io::Result<Option<u64>> {
     let mut escaped = Vec::new();
     for &byte in path.as_os_str().as_bytes() {
         match byte {
@@ -141,14 +148,7 @@ pub(crate) fn arm_fuse_abort(
             return (None, None);
         }
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "pin this test mount's fusectl abort descriptor before device-number reuse"
-    )]
-    let abort = match std::fs::OpenOptions::new()
-        .write(true)
-        .open(connections.join(connection.to_string()).join("abort"))
-    {
+    let abort = match open_fuse_abort(connections, connection) {
         Ok(abort) => Some(abort),
         Err(error) => {
             eprintln!("mount test cleanup: connection abort unavailable: {error}");
@@ -156,6 +156,29 @@ pub(crate) fn arm_fuse_abort(
         }
     };
     (Some(connection), abort)
+}
+
+/// Opens the fusectl abort descriptor of FUSE connection `connection` under
+/// `connections` for writing.
+///
+/// Open it while the fixture still owns its device number: the open
+/// descriptor keeps writing to the directory it was opened in after a new
+/// connection takes the number, as the client's
+/// `available_connections_directory_pins_only_own_abort` test shows.
+///
+/// # Errors
+///
+/// The open's error, which this function does not log: `arm_fuse_abort`
+/// logs it, and other callers report it their own way.
+#[cfg(any(test, target_os = "linux"))]
+pub fn open_fuse_abort(connections: &Path, connection: u64) -> std::io::Result<std::fs::File> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "pin this test mount's fusectl abort descriptor before device-number reuse"
+    )]
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(connections.join(connection.to_string()).join("abort"))
 }
 
 /// A fusectl abort descriptor pinned to one mounted fixture.
@@ -182,6 +205,90 @@ impl ArmedFuseAbort {
 
         self.0.write_all(b"1").is_ok()
     }
+}
+
+/// Why [`finish_detached_session`] could not join a detached FUSE session.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub enum UnjoinedSession {
+    /// The worker still ran after the first wait and no abort descriptor was
+    /// pinned.
+    AbortUnavailable,
+    /// Writing the pinned abort descriptor failed.
+    Abort(std::io::Error),
+    /// The worker still ran after the wait that followed its abort.
+    RunningAfterAbort,
+}
+
+/// The end of a detached FUSE session, as [`finish_detached_session`] saw it.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct FinishedSession {
+    /// Whether the worker finished only after its connection was aborted.
+    pub forced: bool,
+    /// Whether joining the worker returned `Ok`.
+    pub joined: bool,
+    /// The verdict from [`granary_fuse::classify_session_end`].
+    pub end: granary_fuse::SessionEnd,
+}
+
+/// Joins a detached FUSE session's worker, aborting its connection once if
+/// the worker outlives the first wait, and classifies the session's end.
+///
+/// `wait(session, forced)` waits within the caller's bound and reports
+/// whether the worker finished. It runs first with `forced` false. If the
+/// worker still runs, `"1"` is written to `abort` and `wait` runs once more
+/// with `forced` true. `inspect_join` sees the join's result before it is
+/// classified.
+///
+/// The end is classified from `unmount`, the join, whether the abort was
+/// needed, and whether `identity` is still listed at `mountpoint`. The
+/// identity is the device captured at mount time, read at this mount's own
+/// path through the strict parser: a row the parser cannot read never reads
+/// as gone, and a parallel test's mount that took over the freed device
+/// number sits at its own path, so it never reads as this one still listed.
+///
+/// # Errors
+///
+/// [`UnjoinedSession`] when the worker still runs after the first wait and
+/// `abort` is `None`, when writing `abort` fails, or when the worker still
+/// runs after the second wait.
+#[cfg(target_os = "linux")]
+pub fn finish_detached_session(
+    session: granary_fuse::BackgroundMount,
+    mountpoint: &Path,
+    identity: std::io::Result<granary_fuse::MountIdentity>,
+    unmount: std::io::Result<()>,
+    abort: Option<&mut std::fs::File>,
+    mut wait: impl FnMut(&granary_fuse::BackgroundMount, bool) -> bool,
+    inspect_join: impl FnOnce(&std::io::Result<()>),
+) -> Result<FinishedSession, UnjoinedSession> {
+    use std::io::Write as _;
+
+    let mut forced = false;
+    if !wait(&session, false) {
+        let abort = abort.ok_or(UnjoinedSession::AbortUnavailable)?;
+        forced = true;
+        abort.write_all(b"1").map_err(UnjoinedSession::Abort)?;
+        if !wait(&session, true) {
+            return Err(UnjoinedSession::RunningAfterAbort);
+        }
+    }
+    let joined = session.join();
+    inspect_join(&joined);
+    let was_joined = joined.is_ok();
+    let listed = identity.and_then(|identity| identity.listed_at(mountpoint));
+    let end = granary_fuse::classify_session_end(granary_fuse::SessionEndEvidence {
+        unmount,
+        joined,
+        forced,
+        listed,
+    });
+    Ok(FinishedSession {
+        forced,
+        joined: was_joined,
+        end,
+    })
 }
 
 /// Content used by the shared one-file publication fixture.

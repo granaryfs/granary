@@ -789,6 +789,7 @@ pub(super) fn write_root(seq: u64, bytes: &[u8]) -> Call {
     Call::Put(a().as_str().to_owned(), seq, bytes.to_vec())
 }
 
+/// Builds the verified head at `seq` holding `bytes`.
 pub(super) fn verified(seq: u64, bytes: &[u8]) -> VerifiedHead {
     VerifiedHead::new(Some(HeadRef {
         head_seq: seq,
