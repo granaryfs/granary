@@ -12,6 +12,7 @@
 //! Arms that need another owner run only as root, and return early
 //! otherwise; their names end in `_as_root`.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -114,6 +115,8 @@ pub(crate) type Hook = Arc<dyn Fn(&Call, Phase) -> io::Result<()> + Send + Sync>
 pub(crate) struct Recorder {
     log: Arc<Mutex<Vec<Call>>>,
     hook: Arc<Mutex<Option<Hook>>>,
+    read_calls: Arc<Mutex<Vec<(u64, usize)>>>,
+    read_script: Arc<Mutex<VecDeque<io::Result<usize>>>>,
     euid: Option<u32>,
     /// Model a different trusted owner without changing kernel ownership.
     ownership: Option<(u32, u32)>,
@@ -143,6 +146,8 @@ impl Recorder {
         Self {
             log: Arc::default(),
             hook: Arc::default(),
+            read_calls: Arc::default(),
+            read_script: Arc::default(),
             euid: None,
             ownership: None,
             create_mode: None,
@@ -237,8 +242,24 @@ impl Recorder {
         self.log.lock().unwrap().clone()
     }
 
+    /// Returns the offsets and buffer lengths of positional read attempts.
+    pub(crate) fn read_calls(&self) -> Vec<(u64, usize)> {
+        self.read_calls.lock().unwrap().clone()
+    }
+
+    /// Creates a recorder with per-read length limits or injected errors.
+    /// Reads after the script is exhausted use the full requested buffer.
+    pub(crate) fn with_read_script(script: impl IntoIterator<Item = io::Result<usize>>) -> Self {
+        Self {
+            read_script: Arc::new(Mutex::new(script.into_iter().collect())),
+            ..Self::new()
+        }
+    }
+
+    /// Clears both call logs without resetting the remaining read script.
     pub(crate) fn clear_calls(&self) {
         self.log.lock().unwrap().clear();
+        self.read_calls.lock().unwrap().clear();
     }
 
     fn run<T>(&self, call: Call, real: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -301,7 +322,12 @@ impl DirOps for Recorder {
         })
     }
     fn read_at(&self, file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        self.run(Call::ReadAt, || NixOps.read_at(file, buf, offset))
+        self.read_calls.lock().unwrap().push((offset, buf.len()));
+        self.run(Call::ReadAt, || {
+            let limit = self.read_script.lock().unwrap().pop_front().transpose()?;
+            let len = limit.unwrap_or(buf.len()).min(buf.len());
+            NixOps.read_at(file, &mut buf[..len], offset)
+        })
     }
     fn create_excl_at(&self, dir: &File, name: &str) -> io::Result<File> {
         self.run(Call::CreateExclAt(name.to_owned()), || {
