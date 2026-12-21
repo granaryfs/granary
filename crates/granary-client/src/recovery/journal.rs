@@ -128,7 +128,7 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         }
         let volume = self.store.snapshot().volume.clone();
         let (bytes, state) = self
-            .root_at(&volume, header.base_seq, header.base_root)
+            .load_verified_root_state(&volume, header.base_seq, header.base_root)
             .await?;
         let doc = root::decode_root(&bytes)
             .map_err(|_| RecoveryError::RemoteIntegrity("recovery root"))?;
@@ -159,8 +159,8 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         Ok(())
     }
 
-    /// The root at `seq`, which must be `id`, with its signed binmap.
-    pub(crate) async fn root_at(
+    /// Loads the root at `seq` and its signed binmap if the root matches `id`.
+    pub(crate) async fn load_verified_root_state(
         &self,
         volume: &VolumeName,
         seq: u64,
@@ -241,7 +241,7 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             return Err(CoordinationError::Refused("WritableRecoveryRequired"));
         }
         let (bytes, state) = self
-            .root_at(&volume, seq, id)
+            .load_verified_root_state(&volume, seq, id)
             .await
             .map_err(CoordinationError::Recovery)?;
         let doc = root::decode_root(&bytes).map_err(|_| {
@@ -406,7 +406,9 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         let grains =
             preparation::load_structure(transport, self, &prepared_state, prepared.manifest_root)
                 .await?;
-        let (base_bytes, base_state) = self.root_at(&volume, parent_seq, own_parent).await?;
+        let (base_bytes, base_state) = self
+            .load_verified_root_state(&volume, parent_seq, own_parent)
+            .await?;
         let base = root::decode_root(&base_bytes)
             .map_err(|_| RecoveryError::RemoteIntegrity("recovery root"))?;
         preparation::load_structure(transport, self, &base_state, base.manifest_root).await?;
@@ -420,7 +422,9 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             workspace,
         )
         .await?;
-        let (head_bytes, head_state) = self.root_at(&volume, head_seq, head_id).await?;
+        let (head_bytes, head_state) = self
+            .load_verified_root_state(&volume, head_seq, head_id)
+            .await?;
         let head_doc = root::decode_root(&head_bytes)
             .map_err(|_| RecoveryError::RemoteIntegrity("recovery root"))?;
         let head_manifest = head_doc.manifest_root;
@@ -432,7 +436,9 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         let mut previous = head_doc.parent;
         for ancestor_seq in (prepared.seq..head_seq).rev() {
             let id = previous.ok_or(RecoveryError::RemoteIntegrity("recovery ancestry"))?;
-            let (bytes, state) = self.root_at(&volume, ancestor_seq, id).await?;
+            let (bytes, state) = self
+                .load_verified_root_state(&volume, ancestor_seq, id)
+                .await?;
             let doc = root::decode_root(&bytes)
                 .map_err(|_| RecoveryError::RemoteIntegrity("recovery ancestor"))?;
             preparation::load_structure(transport, self, &state, doc.manifest_root).await?;
