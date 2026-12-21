@@ -404,11 +404,9 @@ fn a_nested_index_that_overstates_its_child_index_is_refused() {
     assert_eq!(got, Err(ReaderError::Inconsistent));
 }
 
-/// Q9 — a lie in a leaf reached by ADVANCING, not by seeking. Every
-/// other negative in this file dies inside `seek`; nothing exercised
-/// `descend_first`'s leaf comparison, so neutering it left the whole
-/// suite green. The first leaf is honest, the read starts inside it and
-/// runs past its end, and the SECOND leaf is the one that lies.
+/// Q9 — a lie in a leaf reached by ADVANCING, not by seeking. The first
+/// leaf is honest. The read crosses into a second leaf whose declared
+/// extent disagrees with its contents.
 #[test]
 fn a_lying_leaf_reached_by_advancing_is_refused() {
     let a = b"AAAAAAAAAA".to_vec(); // 10 real
@@ -548,6 +546,90 @@ fn a_spill_root_that_disagrees_with_the_declared_file_size_is_refused() {
         Ok(b"AAAA".to_vec()),
         "the anchor must not refuse a truthful root"
     );
+}
+
+/// Q12 — a VALID read that advances across EXHAUSTED frames. Every
+/// advancing probe above crosses one boundary under the root, where the
+/// frame on top of the stack still has a child to give. Here the leaf
+/// the read starts in is the last child of an index that is itself the
+/// last child of its parent, so `advance_leaf` pops TWO exhausted frames
+/// before the root steps into its next child, which is a nested index
+/// that `descend_first` opens. An advance that reports exhaustion when
+/// the top frame runs out, instead of popping it, answers this read
+/// `Inconsistent`, though the tree is honest.
+///
+/// The second half is the control for the extent checks on that path:
+/// the same shape with one lying leaf beyond the popped frames is still
+/// refused.
+#[test]
+fn a_read_advancing_across_exhausted_frames_reaches_the_next_sibling() {
+    // root -> [outer -> [l1, inner -> [l2, l3]], tail -> [l4, l5]]
+    let content = (0_u8..25).collect::<Vec<_>>();
+    let parts = content.chunks(5).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let leaves = parts
+        .iter()
+        .map(|part| leaf(&one_byte_refs(part)))
+        .collect::<Vec<_>>();
+    let id = |n: usize| leaves.get(n).expect("five leaves").0;
+    let child = |child: GrainId, cum: u64| GrainListIndexChild {
+        child,
+        cum_unpacked_len: cum,
+        cum_ref_count: cum,
+    };
+    let (inner, inner_bytes) = index(&[child(id(1), 5), child(id(2), 10)]);
+    let (outer, outer_bytes) = index(&[child(id(0), 5), child(inner, 15)]);
+    let build = |l4_cum: u64| {
+        // l4's ref count stays 5 whatever its byte extent, so the control
+        // below also tells the two cumulative fields apart.
+        let l4 = GrainListIndexChild {
+            cum_unpacked_len: l4_cum,
+            ..child(id(3), 5)
+        };
+        let (tail, tail_bytes) = index(&[l4, child(id(4), 10)]);
+        let (root, root_bytes) = index(&[child(outer, 15), child(tail, 25)]);
+        let mut nodes = leaves.clone();
+        nodes.extend([
+            (inner, inner_bytes.clone()),
+            (outer, outer_bytes.clone()),
+            (tail, tail_bytes),
+            (root, root_bytes),
+        ]);
+        let grains = FileGrains::Spill {
+            grain_count: 25,
+            root,
+        };
+        (snap(nodes), grains)
+    };
+
+    let (s, grains) = build(5);
+    let mut fetch = one_byte_fetch(&content);
+    // Starts in l3, the last leaf under `inner` and `outer`, and ends in
+    // l5, so the read pops both frames and then advances inside `tail`.
+    let got = s.read_at(&mut fetch, &grains, 25, 12, 13);
+    println!("Q12 read(offset=12,size=13) across two exhausted frames -> {got:?}");
+    assert_eq!(got, Ok(content.get(12..).expect("in range").to_vec()));
+    for offset in 0_u64..25 {
+        for size in 0_u32..=25 {
+            let got = s
+                .read_at(&mut fetch, &grains, 25, offset, size)
+                .unwrap_or_else(|error| panic!("offset={offset}, size={size}: {error:?}"));
+            let start = usize::try_from(offset).expect("fits");
+            let end = start
+                .saturating_add(usize::try_from(size).expect("fits"))
+                .min(content.len());
+            assert_eq!(got, content[start..end], "offset={offset}, size={size}");
+        }
+    }
+
+    // CONTROL: `tail` declares l4 to end at 6 though it holds 5 bytes, and
+    // its own total stays honest, so only the leaf's extent check fires.
+    // l4's `cum_ref_count` is still 5, so a cursor that took the byte
+    // extent from the ref count would read this lie back as success.
+    let (s, grains) = build(6);
+    let mut fetch = one_byte_fetch(&content);
+    let got = s.read_at(&mut fetch, &grains, 25, 12, 5);
+    println!("Q12 lying leaf past the popped frames, read(offset=12,size=5) -> {got:?}");
+    assert_eq!(got, Err(ReaderError::Inconsistent));
 }
 
 /// Q5 — the UNDERSTATED direction. The descent compares declared and
