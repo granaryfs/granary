@@ -120,8 +120,8 @@ pub struct ClientTotals {
 /// reason `granary-server`'s own `validate` states: a bare relative
 /// filename (`"snapshot.json"`, no directory component) has a real
 /// parent, the process's own current working directory, so the
-/// write-then-rename hygiene this module documents still holds: the
-/// only difference from an absolute path is WHICH directory, an
+/// staged write-then-publish hygiene this module documents still holds:
+/// the only difference from an absolute path is WHICH directory, an
 /// operator choice this function has no basis to second-guess.
 fn validate(dest: &Path, run_id: &str, role: &str) -> Result<(), SnapshotError> {
     if dest.as_os_str().is_empty() {
@@ -253,8 +253,9 @@ fn render(run_id: &str, role: &str, totals: &ClientTotals) -> String {
     out
 }
 
-/// The temporary path this write publishes through before the atomic
-/// rename — the same shape `granary-server`'s own writer uses.
+/// The temporary path this write stages into before the atomic,
+/// non-replacing hard-link publish — the same shape `granary-server`'s
+/// own writer uses.
 fn temp_path_for(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
     name.push(".tmp");
@@ -293,8 +294,17 @@ fn confirmed_absent(
 ///
 /// Same hygiene as `granary-server`'s own writer:
 /// `dest`/`run_id`/`role` validated first, the destination
-/// required absent (`confirmed_absent`), the body written to a
-/// temporary file and only then renamed onto `dest`.
+/// required absent (`confirmed_absent`), the body written to an
+/// exclusively created temporary file (`temp_path_for`), read back
+/// byte-for-byte, and published onto `dest` through an atomic,
+/// non-replacing hard link (`fsguard::publish_regular`).
+///
+/// Publication makes a complete, byte-exact snapshot visible at `dest`
+/// without replacing an existing file. A failed cleanup of the
+/// temporary name after `hard_link` succeeds is logged as an advisory
+/// warning and still returns `Ok(())`. Neither the staged file nor its
+/// parent directory is fsynced, so this writer provides no
+/// crash-durability guarantee.
 ///
 /// # Errors
 /// [`SnapshotError`], naming which of the above failed.
