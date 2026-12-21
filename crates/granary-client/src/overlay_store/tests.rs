@@ -436,12 +436,9 @@ impl Scratch {
     )]
     fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let current = std::env::current_dir().unwrap();
-        let workspace = current
-            .ancestors()
-            .find(|path| path.join("Cargo.lock").is_file() && path.join("crates").is_dir())
-            .unwrap_or_else(|| panic!("workspace not found from {}", current.display()));
-        let parent = workspace.join("target").canonicalize().unwrap();
+        let parent = crate::overlay_test_support::runtime_workspace_scratch()
+            .unwrap_or_else(|| panic!("test binary has no build directory"));
+        std::fs::create_dir_all(&parent).unwrap();
         loop {
             let path = parent.join(format!(
                 "overlay-test-{}",

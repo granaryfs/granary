@@ -2940,7 +2940,7 @@ fn writable_objects_first_copy_up_shares_backing_and_rename_rebinds_names() {
 fn writable_readlink_copies_only_the_addressed_entry() {
     use granary_fuse::{MountBackend as _, OverlayMutation as M};
     let tree = PublishedTree::publish("v");
-    let paths = Paths::with_store_base(&runtime_workspace_scratch().unwrap());
+    let paths = queries::query_paths();
     let input = input(&tree, &paths);
     let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
     let mut proof = result.unwrap();
@@ -2994,7 +2994,7 @@ fn writable_owned_query_seam_matches_whole_tree_projection_without_namespace_cop
     use granary_fuse::{MountBackend as _, OverlayMutation as M};
     use granary_vfs::NodeKind;
     let tree = PublishedTree::publish("v");
-    let paths = Paths::with_store_base(&runtime_workspace_scratch().unwrap());
+    let paths = queries::query_paths();
     let input = input(&tree, &paths);
     let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
     let mut proof = result.unwrap();

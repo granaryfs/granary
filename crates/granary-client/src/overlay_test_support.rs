@@ -65,11 +65,14 @@ impl ScratchDir {
     )]
     pub(crate) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "granary-mount-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("{error}"))
+            .join(format!(
+                "granary-mount-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -459,19 +462,23 @@ impl Drop for Paths {
     }
 }
 
+/// Returns the `test-scratch` directory inside the running test binary's build directory.
+///
+/// Cargo places a test binary at `<build directory>/<profile>/deps/<binary>`,
+/// so the build directory is the executable's third ancestor. Deriving it from
+/// the executable rather than from the workspace follows `CARGO_TARGET_DIR`
+/// wherever it points. The build directory is canonicalized, so no ancestor of
+/// the returned path is a symlink. The caller creates the directory.
+/// Returns `None` when the executable path cannot be read or canonicalized, or
+/// has fewer than three ancestors.
 #[expect(
     clippy::disallowed_methods,
-    reason = "locate the fixture's workspace-owned scratch root"
-)]
-#[expect(
-    clippy::unwrap_used,
-    reason = "the fixture process starts from a valid current directory"
+    reason = "resolve the running test binary's own build directory for fixture scratch"
 )]
 pub(crate) fn runtime_workspace_scratch() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().unwrap();
-    cwd.ancestors()
-        .find(|path| path.join("Cargo.lock").is_file() && path.join("crates").is_dir())
-        .map(|workspace| workspace.join("target/test-scratch"))
+    let executable = std::env::current_exe().ok()?;
+    let build = executable.parent()?.parent()?.parent()?;
+    Some(build.canonicalize().ok()?.join("test-scratch"))
 }
 
 #[cfg(test)]

@@ -71,11 +71,14 @@ impl ScratchDir {
     )]
     fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "granary-publish-it-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .join(format!(
+                "granary-publish-it-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         Self(dir)
     }

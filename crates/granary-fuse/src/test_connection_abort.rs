@@ -19,12 +19,15 @@ impl Scratch {
     )]
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let cwd = std::env::current_dir().unwrap();
-        let workspace = cwd
+        // The test binary sits at `<build directory>/<profile>/deps/<binary>`,
+        // so its third ancestor is the build directory wherever
+        // `CARGO_TARGET_DIR` puts it.
+        let executable = std::env::current_exe().unwrap();
+        let build = executable
             .ancestors()
-            .find(|path| path.join("Cargo.lock").is_file() && path.join("crates").is_dir())
-            .expect("test must run inside the workspace");
-        let root = workspace.join("target/test-scratch");
+            .nth(3)
+            .expect("test binary has a build directory");
+        let root = build.canonicalize().unwrap().join("test-scratch");
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join(format!(
             "abort-{}-{}",

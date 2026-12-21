@@ -256,7 +256,7 @@ fn writable_object_refresh_copies_only_the_addressed_held_entry() {
     assert_eq!(cases, 2, "nonempty held-object cases: {cases}");
 }
 
-fn query_paths() -> Paths {
+pub(super) fn query_paths() -> Paths {
     let base = runtime_workspace_scratch().unwrap();
     std::fs::create_dir_all(&base).unwrap();
     Paths::with_store_base(&base)

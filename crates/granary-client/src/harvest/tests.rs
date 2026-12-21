@@ -36,11 +36,14 @@ impl ScratchDir {
             nothing under test reads it: the rows here assert what the harvest walk found and what it wrote, \
             against a tree this fixture built, and the scratch NAME is an input to neither"
         )]
-        let dir = std::env::temp_dir().join(format!(
-            "granary-harvest-test-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .join(format!(
+                "granary-harvest-test-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         Self(dir)
     }

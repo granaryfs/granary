@@ -55,11 +55,14 @@ impl ScratchDir {
                       nothing this file compares is derived from it: the row asserts a harvested root's shape, which \
                       is content-addressed and carries no path"
         )]
-        let dir = std::env::temp_dir().join(format!(
-            "granary-harvest-it-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .join(format!(
+                "granary-harvest-it-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         Self(dir)
     }

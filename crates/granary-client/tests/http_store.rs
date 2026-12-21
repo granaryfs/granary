@@ -2404,11 +2404,14 @@ impl Scratch {
     )]
     fn new() -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "granary-deadline-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .join(format!(
+                "granary-deadline-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         std::fs::create_dir_all(dir.join("source")).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(dir.join("source/a.txt"), b"d-42 fixture\n")
             .unwrap_or_else(|e| panic!("{e}"));

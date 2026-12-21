@@ -989,11 +989,18 @@ fn an_unacknowledged_run_on_a_missing_store_creates_nothing() {
 fn the_overlay_io_shares_the_root_a_leading_parent_store_resolves() {
     use granary_client::OverlayIo;
     // The overlay io refuses a symlinked ancestor, as the temporary
-    // directory has on macOS, so the store sits in the workspace's target
-    // directory, reached from this crate's directory through `..`.
+    // directory has on macOS, so the store sits in the test binary's build
+    // directory, reached from this crate's directory through leading `..`
+    // components up to the filesystem root.
     let name = crate::tests::ScratchDir::new();
-    let scratch =
-        crate::tests::ScratchDir(PathBuf::from("../../target").join(name.0.file_name().unwrap()));
+    let root = crate::tests::runtime_workspace_scratch();
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+    let scratch = crate::tests::ScratchDir(
+        up.join(root.strip_prefix("/").unwrap())
+            .join(name.0.file_name().unwrap()),
+    );
     let mut args = parse(&arguments(), &|_| None).unwrap();
     args.store_dir = scratch.0.join("store");
     args.acknowledge_takeover = Some(args.writer);

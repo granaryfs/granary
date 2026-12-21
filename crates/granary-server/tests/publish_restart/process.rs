@@ -27,7 +27,7 @@ impl Scratch {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_os = "macos")]
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         #[cfg(not(target_os = "macos"))]
         let root = std::env::temp_dir();
         let dir = prepare_root(&root)

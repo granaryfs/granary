@@ -84,7 +84,10 @@ impl Home {
         OsSecureRandom::new()
             .fill(&mut suffix)
             .unwrap_or_else(|error| panic!("choose scratch directory: {error}"));
-        let path = std::env::temp_dir().join(format!("gran-profile-test-{}", hex(&suffix)));
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical temp dir: {error}"))
+            .join(format!("gran-profile-test-{}", hex(&suffix)));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)

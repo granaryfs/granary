@@ -10,8 +10,10 @@
 )]
 fn recovery_dispatch_uses_checked_flags_and_redacts_signing_paths() {
     let pin = granary_net::config::render_tls_pin(&[1; 32]);
-    let scratch =
-        std::env::temp_dir().join(format!("gran-recover-dispatch-{}", std::process::id()));
+    let scratch = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("gran-recover-dispatch-{}", std::process::id()));
     let store = scratch.join("store");
     drop(granary_client::Store::open(&store).unwrap());
     let seed = store.join("txn/PRIVATE_SEED_SENTINEL");

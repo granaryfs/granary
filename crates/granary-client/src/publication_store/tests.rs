@@ -18,22 +18,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(not(target_os = "linux"))]
-fn workspace_root() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
-    cwd.ancestors()
-        .find(|root| {
-            root.join("Cargo.lock").is_file() && root.join("crates/granary-client").is_dir()
-        })
-        .expect("physical workspace root")
-        .to_owned()
-}
-
 fn scratch_base() -> PathBuf {
     #[cfg(target_os = "linux")]
     let base = std::env::temp_dir().canonicalize().unwrap();
     #[cfg(not(target_os = "linux"))]
-    let base = workspace_root().join("target");
+    let base = {
+        let base = crate::overlay_test_support::runtime_workspace_scratch().unwrap();
+        fs::create_dir_all(&base).unwrap();
+        base
+    };
     base
 }
 
@@ -1736,11 +1729,8 @@ fn filesystem_root_syncs_itself_as_parent() {
 }
 
 fn relative_root(scratch: &Scratch) -> PathBuf {
-    #[cfg(target_os = "linux")]
     let base = PathBuf::from("/");
-    #[cfg(not(target_os = "linux"))]
-    let base = workspace_root();
-    let cwd = std::env::current_dir().unwrap();
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
     let mut given = PathBuf::new();
     for _ in cwd.strip_prefix(&base).unwrap().components() {
         given.push("..");

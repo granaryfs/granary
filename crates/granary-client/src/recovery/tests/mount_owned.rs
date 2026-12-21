@@ -15,14 +15,9 @@ impl Scratch {
     fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let cwd = std::env::current_dir().unwrap();
-        let root = cwd
-            .ancestors()
-            .find(|p| p.join("Cargo.lock").is_file())
-            .unwrap();
-        let path = root
-            .join("target")
-            .join(format!("mount-resume-{}-{n}", std::process::id()));
+        let root = crate::overlay_test_support::runtime_workspace_scratch().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(format!("mount-resume-{}-{n}", std::process::id()));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
