@@ -20,11 +20,14 @@ use object_store::aws::AmazonS3ConfigKey;
 use object_store::{ClientConfigKey, ClientOptions};
 use std::time::Duration;
 
+#[path = "../../tests/support/http_head.rs"]
+mod http_head;
 #[path = "../../tests/fixtures/publisher_key.rs"]
 mod publisher_key;
 #[path = "../../tests/fixtures/s3_env.rs"]
 mod s3_env;
 
+use http_head::read_http_head;
 pub(super) use publisher_key::repeated_publisher_key;
 use s3_env::settings as s3_env;
 
@@ -564,18 +567,92 @@ async fn both<L: std::future::Future, R: std::future::Future>(
 const WITNESS_BOUND: Duration = Duration::from_secs(20);
 
 /// Reads one HTTP/1.1 request head (bounded), lowercased for header matching.
+///
+/// It stops at 64 KiB, at end of stream or at a read error, and returns what
+/// arrived: the exchange's own assertions judge an incomplete head.
 async fn request_head(stream: &mut tokio::net::TcpStream) -> String {
-    use tokio::io::AsyncReadExt;
     let mut head = Vec::new();
-    let mut byte = [0_u8; 1];
-    while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
-        let n = stream.read(&mut byte).await.unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        head.extend_from_slice(&byte);
-    }
+    let _stop = read_http_head(stream, &mut head, Some(64 * 1024)).await;
     String::from_utf8_lossy(&head).to_lowercase()
+}
+
+/// Connects a client to a fresh loopback listener and returns both ends.
+async fn connected_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let (server, _) = listener.accept().await.expect("accept");
+    (client, server)
+}
+
+/// An unterminated head stops at the 64 KiB cap while the peer keeps the
+/// connection open, so a flood cannot stall a fixture, and the bytes after the
+/// cap stay unread on the connection.
+#[tokio::test]
+async fn request_head_stops_at_its_byte_cap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const SENTINEL: &[u8; 16] = b"0123456789abcdef";
+    let (mut client, mut server) = connected_pair().await;
+    let mut flood = vec![b'A'; 64 * 1024];
+    flood.extend_from_slice(SENTINEL);
+    let exchange = async {
+        let write = async { client.write_all(&flood).await.expect("write the flood") };
+        let ((), head) = both(write, request_head(&mut server)).await;
+        client
+            .shutdown()
+            .await
+            .expect("shut down the client's write half");
+        let mut rest = Vec::new();
+        server
+            .read_to_end(&mut rest)
+            .await
+            .expect("read the bytes after the cap");
+        (head, rest)
+    };
+    let (head, rest) = tokio::time::timeout(WITNESS_BOUND, exchange)
+        .await
+        .unwrap_or_else(|_| panic!("the capped exchange did not finish in {WITNESS_BOUND:?}"));
+    assert_eq!(head.len(), 64 * 1024);
+    assert!(head.bytes().all(|byte| byte == b'a'), "{head:?}");
+    assert_eq!(rest, SENTINEL);
+}
+
+/// End of stream before the blank line returns the partial head, lowercased.
+#[tokio::test]
+async fn request_head_returns_a_partial_head_at_end_of_stream() {
+    use tokio::io::AsyncWriteExt;
+    let (mut client, mut server) = connected_pair().await;
+    client
+        .write_all(b"GET /X HTTP/1.1\r\nHost: Example\r\n")
+        .await
+        .expect("write");
+    client.shutdown().await.expect("shutdown");
+    let head = tokio::time::timeout(WITNESS_BOUND, request_head(&mut server))
+        .await
+        .expect("request_head did not return at end of stream");
+    assert_eq!(head, "get /x http/1.1\r\nhost: example\r\n");
+}
+
+/// A terminated head stops at its blank line and leaves the body on the
+/// connection.
+#[tokio::test]
+async fn request_head_leaves_the_body_unread() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut client, mut server) = connected_pair().await;
+    client
+        .write_all(b"PUT /X HTTP/1.1\r\nContent-Length: 4\r\n\r\nBODY")
+        .await
+        .expect("write");
+    client.shutdown().await.expect("shutdown");
+    let head = tokio::time::timeout(WITNESS_BOUND, request_head(&mut server))
+        .await
+        .expect("request_head did not return at the blank line");
+    assert_eq!(head, "put /x http/1.1\r\ncontent-length: 4\r\n\r\n");
+    let mut body = Vec::new();
+    server.read_to_end(&mut body).await.expect("read the body");
+    assert_eq!(body, b"BODY");
 }
 
 #[derive(Debug, PartialEq, Eq)]

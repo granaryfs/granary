@@ -76,6 +76,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/http_head.rs"]
+mod http_head;
 #[path = "process/output.rs"]
 mod output;
 mod process;
@@ -115,6 +117,7 @@ use granary_server::config::{
     ENV_STORE, ENV_STORE_BUCKET, ENV_STORE_ENDPOINT, STORE_DISPATCH_DEADLINE, STORE_MEMORY,
 };
 use granary_store::codec::GrainCodec;
+use http_head::{HeadEnd, read_http_head};
 use output::CommandExt as _;
 use process::ChildGuard;
 use readiness_event::{READY_KEY, listening_address};
@@ -123,7 +126,7 @@ use server_command::{memory_server_command, server_command};
 use signal::send_signal;
 use stderr::captured;
 use tls::{HOST, connector as tls_connector, mint_into};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncBufRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use wire_snapshot::{assert_drained_server_snapshot, request_server_snapshot};
@@ -1324,16 +1327,12 @@ async fn send_tls_request(
 /// Require the terminating blank line and leave any buffered body unread.
 async fn read_response_head(stream: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::new();
-    loop {
-        if stream.read_until(b'\n', &mut head).await? == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "incomplete response headers",
-            ));
-        }
-        if head.ends_with(b"\r\n\r\n") {
-            return Ok(head);
-        }
+    match read_http_head(stream, &mut head, None).await? {
+        HeadEnd::Terminated => Ok(head),
+        HeadEnd::Eof | HeadEnd::Limit => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "incomplete response headers",
+        )),
     }
 }
 
