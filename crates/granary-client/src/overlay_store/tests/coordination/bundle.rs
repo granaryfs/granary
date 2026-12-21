@@ -147,7 +147,7 @@ fn bundle_collection_refuses_absence_poison_and_busy_without_wait_or_io() {
     assert_eq!(shared.try_overlay_bundle().map(|s| s.readiness), Ok(3));
     let expected = shared.try_overlay_bundle().unwrap();
     let trace = io.0.lock().unwrap().trace.len();
-    let owner = shared.as_arc();
+    let owner = shared.clone_arc();
     let held = owner.lock().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {

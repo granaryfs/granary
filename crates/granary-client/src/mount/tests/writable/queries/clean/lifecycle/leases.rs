@@ -1161,7 +1161,7 @@ fn sync_lease_cancellation_releases_hold_without_custody_io() {
         let mut wake = std::pin::pin!(floors.notified());
         wake.as_mut().enable();
         if poison {
-            let shared = mediator.as_arc();
+            let shared = mediator.clone_arc();
             let injected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _guard = shared.lock().unwrap();
                 panic!("injected mediator poison");
@@ -1191,7 +1191,7 @@ fn sync_lease_cancellation_releases_hold_without_custody_io() {
             );
         }
         let after = if poison {
-            let shared = mediator.as_arc();
+            let shared = mediator.clone_arc();
             let mut owner = shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

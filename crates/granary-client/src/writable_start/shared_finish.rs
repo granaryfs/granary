@@ -283,7 +283,7 @@ where
                     runtime,
                     Some(deadline),
                     SyncEngine::attach_with_runtime(
-                        shared.as_arc(),
+                        shared.clone_arc(),
                         remote.clone(),
                         Arc::new(content.clone()),
                         clock.clone(),
@@ -542,7 +542,7 @@ where
             ..defaults
         };
         let (engine, _) = SyncEngine::attach_with_runtime(
-            shared.as_arc(),
+            shared.clone_arc(),
             engine_remote.clone(),
             Arc::new(content.clone()),
             clock.clone(),
@@ -657,14 +657,14 @@ where
     };
     #[cfg(test)]
     if super::finish::poison_before_report_for_test() {
-        let shared = shared.as_arc();
+        let shared = shared.clone_arc();
         let _ = std::thread::spawn(move || {
             let _store = shared.lock().unwrap();
             panic!("poison the finish reporter's mediator");
         })
         .join();
     }
-    let reporting = shared.as_arc();
+    let reporting = shared.clone_arc();
     let store = reporting
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

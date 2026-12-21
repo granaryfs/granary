@@ -18,7 +18,7 @@ pub struct SharedWritableStore<P: OverlayIo = crate::OverlayDisk>(Arc<Mutex<Writ
 
 impl<P: OverlayIo> Clone for SharedWritableStore<P> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(self.clone_arc())
     }
 }
 
@@ -48,8 +48,14 @@ impl<P: OverlayIo> SharedWritableStore<P> {
 
     /// Return a clone of the underlying `Arc<Mutex<WritableStore<P>>>`.
     #[must_use]
-    pub fn as_arc(&self) -> Arc<Mutex<WritableStore<P>>> {
+    pub fn clone_arc(&self) -> Arc<Mutex<WritableStore<P>>> {
         Arc::clone(&self.0)
+    }
+
+    /// Compatibility alias for [`Self::clone_arc`].
+    #[must_use]
+    pub fn as_arc(&self) -> Arc<Mutex<WritableStore<P>>> {
+        self.clone_arc()
     }
 
     /// Execute one synchronous local transaction under the mediator lock.
@@ -314,3 +320,6 @@ pub(super) fn record_transaction() {
         }
     });
 }
+
+#[cfg(test)]
+mod tests;
