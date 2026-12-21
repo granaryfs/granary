@@ -1233,22 +1233,12 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.ready(store, ownership)?;
         self.validate_sync_captures(boundary)?;
         let result = (|| {
-            for file in &boundary.files {
-                if let Some(token) = &file.token {
-                    self.header(token.stage_id)?;
-                    let path = self.stage_path(token.stage_id);
-                    super::sync_step(
-                        &mut self.io,
-                        &self.faults,
-                        "overlay.stage.sync",
-                        &path,
-                        boundary.through_seq,
-                    )?;
-                }
-            }
-            self.point("overlay.stage.dir_sync", "before", boundary.through_seq)?;
-            self.io.sync_directory(&self.area.join("staging"))?;
-            self.point("overlay.stage.dir_sync", "after", boundary.through_seq)?;
+            let stages = boundary
+                .files
+                .iter()
+                .filter_map(CapturedFile::capture_token)
+                .map(|token| token.stage_id);
+            self.flush_staging(stages, boundary.through_seq)?;
             let path = self.journal_path();
             super::sync_step(
                 &mut self.io,

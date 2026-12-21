@@ -2468,6 +2468,23 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.summary.captured_bytes = self.capture_charge()?;
         Ok(())
     }
+
+    /// Checks each stage header and syncs its file in order, then syncs the staging directory.
+    fn flush_staging(
+        &mut self,
+        stages: impl IntoIterator<Item = u64>,
+        seq: u64,
+    ) -> Result<(), OverlayError> {
+        for stage in stages {
+            self.header(stage)?;
+            let path = self.stage_path(stage);
+            sync_step(&mut self.io, &self.faults, "overlay.stage.sync", &path, seq)?;
+        }
+        self.point("overlay.stage.dir_sync", "before", seq)?;
+        self.io.sync_directory(&self.area.join("staging"))?;
+        self.point("overlay.stage.dir_sync", "after", seq)
+    }
+
     /// # Errors
     /// Refuses invalid context, pending readiness, custody or persistence failures,
     /// and admission beyond the configured bounds. Evidence is preserved.
@@ -2479,29 +2496,8 @@ impl<P: OverlayIo> OverlayStore<P> {
     ) -> Result<(), OverlayError> {
         self.ready(store, ownership)?;
         self.validate_capture(token)?;
-        let path = self.stage_path(token.stage_id);
         let result = (|| {
-            self.header(token.stage_id)?;
-            sync_step(
-                &mut self.io,
-                &self.faults,
-                "overlay.stage.sync",
-                &path,
-                token.through_seq,
-            )?;
-            point(
-                &self.faults,
-                "overlay.stage.dir_sync",
-                "before",
-                token.through_seq,
-            )?;
-            self.io.sync_directory(&self.area.join("staging"))?;
-            point(
-                &self.faults,
-                "overlay.stage.dir_sync",
-                "after",
-                token.through_seq,
-            )?;
+            self.flush_staging([token.stage_id], token.through_seq)?;
             let _journal = self.journal.lock().map_err(Self::lock_error)?;
             self.io.sync(&self.journal_path())?;
             Ok(())
