@@ -53,6 +53,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use granary_net::config::{SIGNING_KEY_LEN, parse_key_set};
+use granary_net::endpoint::check_endpoint_userinfo;
 use granary_store::http_client::NoRedirectConnector;
 use object_store::ClientOptions;
 use object_store::aws::AmazonS3Builder;
@@ -319,7 +320,9 @@ fn s3_builder(get: &dyn Fn(&str) -> Option<String>) -> Result<AmazonS3Builder, S
 }
 
 /// The endpoint's scheme, as the one bit `allow_http` records — or a
-/// refusal naming [`ENV_STORE_ENDPOINT`].
+/// refusal naming [`ENV_STORE_ENDPOINT`] when the endpoint carries
+/// userinfo, has an empty authority or one with ASCII whitespace or
+/// control bytes, or names a scheme other than HTTP or HTTPS.
 ///
 /// **VALIDATION and DERIVATION in one comparison**, which is the whole
 /// design: a `starts_with` for the flag and a separate check for the
@@ -337,12 +340,24 @@ fn s3_builder(get: &dyn Fn(&str) -> Option<String>) -> Result<AmazonS3Builder, S
 /// came back `500` + `internal` from a server that had started
 /// cleanly.
 ///
-/// **Not a URL parse, and deliberately not.** The module docs give the
-/// reason a URL is not the configuration surface in the first place;
-/// what this needs is the leading token and nothing else, and
-/// hand-rolling the rest of RFC 3986 to get it would be the parser this
-/// file exists to avoid.
+/// This intentionally duplicates the client's `route::scheme_allows_http`
+/// in `granary-client`; keep the two in step.
 fn scheme_allows_http(endpoint: &str) -> Result<bool, String> {
+    check_endpoint_userinfo(endpoint).map_err(|error| format!("{ENV_STORE_ENDPOINT}: {error}"))?;
+    // Authority check adapted from crates/granary-client/src/route.rs (Apache-2.0).
+    // Copyright 2026 Adrian Ana <adrian@adrianana.com>
+    if endpoint.split_once("://").is_some_and(|(_, rest)| {
+        rest.split(['/', '?', '#']).next().is_some_and(|authority| {
+            authority.is_empty()
+                || authority
+                    .bytes()
+                    .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        })
+    }) {
+        return Err(format!(
+            "{ENV_STORE_ENDPOINT} must name a host without ASCII whitespace or control bytes"
+        ));
+    }
     for (scheme, plaintext) in [(SCHEME_HTTP, true), (SCHEME_HTTPS, false)] {
         // `get` rather than a slice: an index is denied workspace-wide,
         // and a prefix length that lands mid-character is `None` here
@@ -355,7 +370,7 @@ fn scheme_allows_http(endpoint: &str) -> Result<bool, String> {
         }
     }
     Err(format!(
-        "{ENV_STORE_ENDPOINT}={endpoint:?} carries no scheme this build can \
+        "{ENV_STORE_ENDPOINT} carries no scheme this build can \
          open; it must begin {SCHEME_HTTP:?} or {SCHEME_HTTPS:?}, in any case \
          (RFC 3986 §3.1)"
     ))
