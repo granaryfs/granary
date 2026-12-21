@@ -69,9 +69,9 @@
 #      diagnostic anywhere: the same class as the inner
 #      `#![allow(clippy::all)]` check 4 refuses. This check parses that
 #      manifest and refuses (a) a `[lints]` table of the inherited
-#      `workspace = true` form — it puts the ban's level in a file this
-#      gate does not read, and a crate whose lint table is the
-#      workspace's is not the crate this gate audits; (b)
+#      `workspace = true` form. `check_lint_level` does not resolve
+#      inherited lint levels from `[workspace.lints]`. It audits the
+#      crate's own lint table; (b)
 #      `lints.clippy.disallowed_methods` at anything but `deny` —
 #      ABSENT included, since clippy's default is `warn` and a local
 #      `cargo clippy` without `CARGO_BUILD_WARNINGS=deny` would then
@@ -223,31 +223,102 @@
 #
 #   scripts/check-fsguard-sites.sh              run the gate
 #   scripts/check-fsguard-sites.sh --self-test  prove it can fail
+#   scripts/check-fsguard-sites.sh --check-fuzz-lints  check only lint-table equality
 set -euo pipefail
 
-# ARGUMENT VALIDATION happens before
-# top-level setup. Only no argument or
-# exactly `--self-test` is accepted. A
-# misspelled self-test flag must not
-# silently run the ordinary gate and report
-# success after running no self-test
-# controls. Refusing unknown instructions
-# also keeps setup failures from obscuring
-# the argument error: the diagnostic names
-# the instruction the caller actually
-# supplied. The guard checks both arity
-# and the single permitted spelling.
-#
-# This argv guard is local to the script.
-# The vfs gates exercise their corresponding
-# guards with `selftest_argv_guard`; the
-# repeated guard code does not require adding
-# another sourced helper to each gate.
-if [[ $# -gt 1 || ( $# -eq 1 && "${1:-}" != "--self-test" ) ]]; then
-  echo "fsguard-sites: unrecognised argument(s): $* — the only accepted form is '--self-test' (or no argument, to run the gate). Refused rather than silently running the gate and reporting green." >&2
+# Refuse unknown arguments before setting up any checks.
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--self-test" && "$1" != "--check-fuzz-lints" ) ]]; then
+  echo "fsguard-sites: unrecognised argument(s): $* — expected no arguments, --self-test or --check-fuzz-lints" >&2
   exit 2
 fi
 
+# These standalone workspaces each carry their own copy of the root lint table.
+FUZZ_MANIFESTS=(
+  "crates/granary-core/fuzz/Cargo.toml"
+  "crates/granary-store/fuzz/Cargo.toml"
+  "crates/granary-client/fuzz/Cargo.toml"
+  "crates/granary-fuse/fuzz/Cargo.toml"
+)
+
+check_fuzz_lints() {
+  local root="${1:-Cargo.toml}"
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+  if [[ $# -eq 0 ]]; then
+    set -- "${FUZZ_MANIFESTS[@]}"
+  fi
+  python3 -I - "$root" "$@" <<'PYEOF'
+import sys
+
+if sys.version_info < (3, 11):
+    print("HARNESS: fsguard-sites requires Python 3.11 or newer with tomllib", file=sys.stderr)
+    sys.exit(2)
+
+import tomllib
+
+
+def same_toml(actual, expected):
+    # Python considers an integer equal to a float with the same value.
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            same_toml(actual[key], value) for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            same_toml(left, right) for left, right in zip(actual, expected)
+        )
+    return actual == expected
+
+
+def harness_error(message):
+    print(f"HARNESS: {message}", file=sys.stderr)
+    sys.exit(3)
+
+
+def read_toml(path):
+    try:
+        with open(path, "rb") as source:
+            return tomllib.load(source)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
+        harness_error(f"could not read {path}: {error}")
+
+
+root, *manifests = sys.argv[1:]
+if not manifests:
+    harness_error("no fuzz manifests registered")
+
+workspace = read_toml(root).get("workspace")
+if not isinstance(workspace, dict):
+    harness_error(f"{root}: expected a [workspace] table")
+expected = workspace.get("lints")
+if not isinstance(expected, dict) or not expected:
+    harness_error(f"{root}: expected a nonempty [workspace.lints] table")
+
+matched = []
+drifted = []
+for path in manifests:
+    actual = read_toml(path).get("lints")
+    if same_toml(actual, expected):
+        matched.append(path)
+    else:
+        drifted.append(path)
+
+if drifted:
+    for path in drifted:
+        print(f"fsguard-sites: {path}: [lints] differs from {root} [workspace.lints]", file=sys.stderr)
+    sys.exit(1)
+
+print(f"fsguard-sites: fuzz lint tables match {root} [workspace.lints]: " + ", ".join(matched))
+PYEOF
+}
+
+if [[ "${1:-}" == "--check-fuzz-lints" ]]; then
+  check_fuzz_lints
+  exit 0
+fi
 
 ROOT_CLIPPY="clippy.toml"
 CLIENT_CLIPPY="crates/granary-client/clippy.toml"
@@ -438,9 +509,8 @@ CLI_MANIFEST="crates/granary-cli/Cargo.toml"
 # what LEVEL, and a `deny` turned `allow` in the manifest makes a
 # perfectly identical config decoration.
 #
-# The fuzz workspaces are NOT here. They are `secondary`: absence of a
-# [lints] table is the sanctioned state there, so they have their own
-# loop with its own mode, below.
+# The fuzz workspaces have their own loop below. It checks equality with
+# the root lint table and audits their Cargo config overrides.
 PRIMARY_LINT_MANIFESTS=(
   "$CLIENT_MANIFEST"
   "$CLI_MANIFEST"
@@ -1251,16 +1321,9 @@ PYEOF
 #                  MUST exist, MUST set disallowed_methods to deny, and
 #                  MUST carry the two MUST-1 keys. Absence is a finding,
 #                  because this is the file that decides the level.
-# mode = secondary a manifest cargo also clippys — the four fuzz
-#                  WORKSPACES. Each is its own workspace with its own
-#                  lockfile, and the client's is governed by the same
-#                  nested clippy.toml, so a [lints.clippy] table added to
-#                  one of them switches the ban off for code CI really
-#                  compiles. None of the three has such a table today,
-#                  and clippy's default warn plus the lanes'
-#                  CARGO_BUILD_WARNINGS=deny is what makes the ban bite
-#                  there — so ABSENCE is the sanctioned state and only a
-#                  table that WEAKENS the ban is refused.
+# mode = secondary checks the effective filesystem-lint level in a fuzz
+#                  workspace and its Cargo configs. Full table equality
+#                  with the root is enforced by check_fuzz_lints.
 check_lint_level() {
   local mode="$1" manifest="$2"
   shift 2
@@ -1379,9 +1442,8 @@ if not isinstance(lints, dict):
 elif has_key(lints, "workspace"):
     errors.append(
         f"LEVEL: {manifest_path}'s [lints] is the inherited form "
-        f"(workspace = {str(get_table(lints, 'workspace')).lower()}). The ban's level then lives "
-        "in a [workspace.lints] table this gate does not read, so the level it audits and the "
-        "level cargo applies are two different things."
+        f"(workspace = {str(get_table(lints, 'workspace')).lower()}). "
+        "check_lint_level does not resolve inherited lint levels from [workspace.lints]."
     )
 else:
     table = get_table(lints, "clippy")
@@ -3076,22 +3138,6 @@ CLIENT_DEPS_AUDITED="granary-core granary-dir-stream granary-fuse granary-net gr
 CLIENT_FUZZ_MANIFEST="crates/granary-client/fuzz/Cargo.toml"
 CLIENT_FUZZ_DEPS_AUDITED="granary-client libfuzzer-sys"
 
-# The four fuzz workspaces CI clippys by manifest path. Each is its own
-# workspace with its own lockfile, so none of them inherits the
-# workspace [lints] table this gate audits, and the client's is governed
-# by the same nested clippy.toml as the crate itself. A [lints.clippy]
-# table added to any of them therefore decides the ban's level for code
-# that really gets compiled, so these manifests are audited too.
-# Their `.cargo/config*` files are read the same way when present —
-# check 5b refuses a nested cargo config outright, and reading it is the
-# fail-closed half of that: two answers, not one.
-FUZZ_MANIFESTS=(
-  "crates/granary-core/fuzz/Cargo.toml"
-  "crates/granary-store/fuzz/Cargo.toml"
-  "crates/granary-client/fuzz/Cargo.toml"
-  "crates/granary-fuse/fuzz/Cargo.toml"
-)
-
 # The cargo-config arguments for a fuzz workspace: its own `.cargo/`
 # spellings when they exist, and the literal "none" when they do not —
 # the same distinction the repo-root arguments draw, so "absent" and
@@ -3628,6 +3674,75 @@ if [[ "${1:-}" == "--self-test" ]]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   fail=0
+
+  # Use relative fixture names from the scratch directory so diagnostics
+  # can be compared exactly without depending on the temp path.
+  fuzz_lint_fixtures="$tmp/fuzz-lints"
+  mkdir "$fuzz_lint_fixtures"
+  cp Cargo.toml "$fuzz_lint_fixtures/workspace.toml"
+  cp "${FUZZ_MANIFESTS[0]}" "$fuzz_lint_fixtures/clean.toml"
+  python3 -I - "$fuzz_lint_fixtures" <<'PYEOF'
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+clean = (directory / "clean.toml").read_text(encoding="utf-8")
+
+
+def broken_fixture(message):
+    print(f"self-test BROKEN: {message}", file=sys.stderr)
+    sys.exit(3)
+
+
+def write_change(name, old, new):
+    if clean.count(old) != 1:
+        broken_fixture(f"{name} fixture expected one occurrence of {old!r}")
+    (directory / name).write_text(clean.replace(old, new), encoding="utf-8")
+
+
+write_change("priority-integer.toml", "priority = -1", "priority = -2")
+write_change("priority-float.toml", "priority = -1", "priority = -1.0")
+write_change("unsafe-code-deny.toml", 'unsafe_code = "forbid"', 'unsafe_code = "deny"')
+write_change("extra-key.toml", "[lints.rust]\n", '[lints.rust]\nmissing_docs = "warn"\n')
+
+before, start, lints_and_rest = clean.partition("[lints.rust]\n")
+_, end, after = lints_and_rest.partition("[package.metadata]\n")
+if not start or not end:
+    broken_fixture("missing-lints fixture could not locate the lint tables")
+(directory / "missing-lints.toml").write_text(before + end + after, encoding="utf-8")
+PYEOF
+  if ! out="$(cd "$fuzz_lint_fixtures" && check_fuzz_lints workspace.toml clean.toml 2>&1)"; then
+    echo "self-test FAILED: unchanged fuzz lint fixture refused: $out" >&2
+    fail=1
+  fi
+  for fixture in priority-integer.toml priority-float.toml missing-lints.toml unsafe-code-deny.toml extra-key.toml; do
+    rc=0
+    out="$(cd "$fuzz_lint_fixtures" && check_fuzz_lints workspace.toml clean.toml "$fixture" 2>&1)" || rc=$?
+    expected="fsguard-sites: $fixture: [lints] differs from workspace.toml [workspace.lints]"
+    if [[ "$rc" -ne 1 || "$out" != "$expected" ]]; then
+      echo "self-test FAILED: $fixture expected lint drift with exit 1, got exit $rc: $out" >&2
+      fail=1
+    else
+      echo "self-test: $out"
+    fi
+  done
+
+  printf 'workspace = 1\n' > "$fuzz_lint_fixtures/workspace-scalar.toml"
+  printf '[workspace]\nlints = 1\n' > "$fuzz_lint_fixtures/lints-scalar.toml"
+  for fixture in workspace-scalar.toml lints-scalar.toml; do
+    rc=0
+    out="$(cd "$fuzz_lint_fixtures" && check_fuzz_lints "$fixture" clean.toml 2>&1)" || rc=$?
+    case "$fixture" in
+      workspace-scalar.toml) expected="HARNESS: $fixture: expected a [workspace] table" ;;
+      lints-scalar.toml) expected="HARNESS: $fixture: expected a nonempty [workspace.lints] table" ;;
+    esac
+    if [[ "$rc" -ne 3 || "$out" != "$expected" ]]; then
+      echo "self-test FAILED: $fixture expected a harness refusal with exit 3, got exit $rc: $out" >&2
+      fail=1
+    else
+      echo "self-test: $out"
+    fi
+  done
 
   # A fixture-mutation step that cannot find its target text means the
   # real clippy.toml changed shape — report THAT distinctly (exit 3) so
@@ -6711,10 +6826,8 @@ p.write_text(text.replace(needle, needle + "all = { level = \"allow\", priority 
   fi
 
   # M4: the whole table replaced by the inherited `workspace = true`
-  # form. Every level this check reads then lives in the workspace
-  # manifest instead, which this gate does not read — and the crate
-  # would not compile under the workspace's `unsafe_code = "forbid"`
-  # anyway, so the shape is wrong for this crate on its own terms.
+  # form. check_lint_level does not resolve inherited lint levels from
+  # [workspace.lints]. This crate also requires its own unsafe_code level.
   cp "$CLIENT_MANIFEST" "$tmp/manifest_workspace_lints.toml"
   mutate_or_die "M4" '
 import pathlib
@@ -7048,24 +7161,22 @@ p.write_text(text.replace(needle, needle + "\ndisallowed-methods = \"allow\"", 1
     echo "self-test: control M10 (lints.clippy.disallowed-methods = \"allow\" beside the deny) — FAILED naming the dash spelling, as expected"
   fi
 
-  # ---- controls P1-P3: the four fuzz WORKSPACES. Each is its own
-  # workspace with its own lockfile, so none inherits the [lints] table
-  # check 5 audits, and the client's is governed by the same nested
-  # clippy.toml as the crate. Absence of a [lints] table there is the
-  # sanctioned state — clippy's default warn plus the lanes'
-  # CARGO_BUILD_WARNINGS=deny is what makes the ban bite — so the
-  # POSITIVE control runs first, on the real manifests.
+  # ---- controls P1-P3: check the effective level in the real fuzz
+  # manifests, then exercise two overrides in focused fixtures.
+  p1_ok=true
   for fuzz_manifest in "${FUZZ_MANIFESTS[@]}"; do
     if ! out="$(check_lint_level secondary "$fuzz_manifest" "$(fuzz_config_args "$fuzz_manifest")" 2>&1)"; then
-      echo "self-test FAILED: control P1 (the REAL $fuzz_manifest, no [lints] table) did not pass:" >&2
+      echo "self-test FAILED: control P1 (the real $fuzz_manifest) did not pass:" >&2
       echo "$out" >&2
+      p1_ok=false
       fail=1
     fi
   done
-  echo "self-test: control P1 (the four REAL fuzz manifests, no [lints] table at all) — pass, as expected"
+  if [[ "$p1_ok" == true ]]; then
+    echo "self-test: control P1 (the four fuzz manifests) — pass, as expected"
+  fi
 
-  cp "crates/granary-client/fuzz/Cargo.toml" "$tmp/fuzz_lints_allow.toml"
-  printf '\n[lints.clippy]\ndisallowed_methods = "allow"\n' >> "$tmp/fuzz_lints_allow.toml"
+  printf '\n[lints.clippy]\ndisallowed_methods = "allow"\n' > "$tmp/fuzz_lints_allow.toml"
   if out="$(check_lint_level secondary "$tmp/fuzz_lints_allow.toml" none 2>&1)"; then
     echo "self-test FAILED: control P2 (a fuzz workspace's [lints.clippy] disallowed_methods = \"allow\") did not fail" >&2
     fail=1
@@ -7077,8 +7188,7 @@ p.write_text(text.replace(needle, needle + "\ndisallowed-methods = \"allow\"", 1
     echo "self-test: control P2 (a fuzz workspace switching the ban off in its own [lints.clippy]) — FAILED naming the key, as expected"
   fi
 
-  cp "crates/granary-client/fuzz/Cargo.toml" "$tmp/fuzz_group_all.toml"
-  printf '\n[lints.clippy]\nall = "allow"\n' >> "$tmp/fuzz_group_all.toml"
+  printf '\n[lints.clippy]\nall = "allow"\n' > "$tmp/fuzz_group_all.toml"
   if out="$(check_lint_level secondary "$tmp/fuzz_group_all.toml" none 2>&1)"; then
     echo "self-test FAILED: control P3 (a fuzz workspace's lints.clippy.all = \"allow\") did not fail" >&2
     fail=1
@@ -7686,9 +7796,9 @@ EVIL_PROC_MACRO = "1"
     p5_out="$(bash "${BASH_SOURCE[0]}" 2>&1)" || p5_rc=$?
   fi
   if [[ "$p5_rc" -eq 0 ]]; then
-    # CI is an independent inventory: reading only FUZZ_MANIFESTS would
-    # miss a workspace omitted from that same array.
-    if ! out="$(python3 - "${FUZZ_MANIFESTS[@]}" 2>&1 <<'PYTHON'
+    # CI is an independent inventory for the paths the comparison reported.
+    p5_compared="$(sed -n 's/^fsguard-sites: fuzz lint tables match Cargo.toml \[workspace.lints\]: //p' <<<"$p5_out")"
+    if ! out="$(python3 -I - "$p5_compared" "${FUZZ_MANIFESTS[@]}" 2>&1 <<'PYTHON'
 import pathlib
 import shlex
 import sys
@@ -7701,15 +7811,19 @@ for line in pathlib.Path(".github/workflows/ci.yml").read_text().splitlines():
             manifests.add(args[args.index("--manifest-path") + 1])
 if not manifests:
     sys.exit("no CI clippy --manifest-path commands found; coverage is unverified")
-missing = manifests - set(sys.argv[1:])
+missing = manifests - set(sys.argv[2:])
 if missing:
     sys.exit("FUZZ_MANIFESTS omits CI clippy manifests: " + " ".join(sorted(missing)))
+compared = sys.argv[1].split(", ") if sys.argv[1] else []
+if sorted(compared) != sorted(manifests):
+    sys.exit("fuzz lint-table equality inventory differs from CI; expected "
+             + ", ".join(sorted(manifests)) + "; reported " + (sys.argv[1] or "(none)"))
 PYTHON
 )"; then
       echo "self-test FAILED: control P5 — $out" >&2
       fail=1
     else
-      echo "self-test: control P5 (CI clippy manifests are all in FUZZ_MANIFESTS) — as expected"
+      echo "self-test: control P5 (fuzz lint-table equality compared every CI clippy manifest) — as expected"
     fi
     p5_missing=""
     for fuzz_manifest in "${FUZZ_MANIFESTS[@]}"; do
@@ -8554,11 +8668,9 @@ for primary_manifest in "${PRIMARY_LINT_MANIFESTS[@]}"; do
 done
 primary_lints_read="PRIMARY-LINTS-READ: $(IFS=', '; echo "${primary_read[*]}")"
 
-# The same level question for the four fuzz workspaces CI clippys by
-# manifest path. `secondary`: absence of a [lints] table is the
-# sanctioned state there (clippy's default warn plus the lanes'
-# CARGO_BUILD_WARNINGS=deny is what makes the ban bite), so only a table
-# that WEAKENS it is refused.
+# Check full lint-table equality and then audit the effective level,
+# including any overrides from each fuzz workspace's Cargo configs.
+check_fuzz_lints
 # The manifests actually read are NAMED in the summary line, and control
 # P5 asserts all four appear there. Without that, deleting this loop
 # leaves every P control green — they call check_lint_level directly, so

@@ -17,6 +17,9 @@ and ADR identifiers are append-only.
    denies `clippy::allow_attributes` (`granary-artifact-distribution`, `granary-client`, `granary-cli` and
    `granary-dir-stream` do);
    the other crates rely on review until the workspace table carries it.
+   The four standalone fuzz workspaces declare their own `[lints]` tables.
+   `scripts/check-fsguard-sites.sh` requires those parsed tables to match
+   the root `[workspace.lints]` table.
 2. `unsafe_code = "forbid"` in every crate except explicitly named
    FFI-bearing crates (`granary-fuse`), which will run at `deny` once FFI
    lands with:

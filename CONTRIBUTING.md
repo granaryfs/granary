@@ -19,7 +19,8 @@ cargo run --quiet --locked --package xtask -- check
 
 This checks workspace formatting and Clippy lints, then runs the portable
 `granary-core` and `granary-vfs` test suites. From the root,
-`./scripts/check-local.sh` remains a no-argument shortcut for this check.
+`./scripts/check-local.sh` also checks that the standalone fuzz lint tables
+match the workspace table. This shortcut requires Python 3.11 or newer.
 For the same formatting and lint checks followed by workspace tests and
 documentation tests, run:
 
