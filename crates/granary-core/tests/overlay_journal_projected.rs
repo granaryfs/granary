@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod common;
+mod overlay_journal_support;
 use granary_core::{
     hash::GrainId,
     manifest::Name,
@@ -10,6 +11,7 @@ use granary_core::{
         RecordError, ValueError, encode_journal, scan_journal, scan_journal_with,
     },
 };
+use overlay_journal_support::build_raw_journal_frame;
 use std::fmt::Write as _;
 
 const LICENSE: &str = "# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>\n# SPDX-License-Identifier: Apache-2.0\n";
@@ -67,22 +69,6 @@ fn payload(tag: u8, stage: u64, content: &[u8], size: u64) -> Vec<u8> {
     out.extend_from_slice(content);
     out.extend_from_slice(&size.to_be_bytes());
     out
-}
-fn raw_frame(h: &JournalHeader, kind: u8, seq: u64, payload: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(41 + payload.len())
-        .unwrap_or_else(|error| panic!("fixture frame length: {error}"));
-    let mut covered = h.check().to_vec();
-    covered.extend_from_slice(&len.to_be_bytes());
-    covered.push(kind);
-    covered.extend_from_slice(&seq.to_be_bytes());
-    covered.extend_from_slice(payload);
-    let check = blake3::derive_key("granary overlay journal record v1", &covered);
-    let mut frame = covered
-        .get(32..)
-        .unwrap_or_else(|| panic!("fixture frame header"))
-        .to_vec();
-    frame.extend_from_slice(&check);
-    frame
 }
 
 #[test]
@@ -272,7 +258,12 @@ fn journal_projected_boundary_goldens_rejects_and_fuzz_seeds() {
     ] {
         let mut bytes = encode_journal(&h, &prefix).unwrap();
         assert!(scan_journal(&bytes).is_ok(), "{label}: valid prefix");
-        bytes.extend_from_slice(&raw_frame(&h, kind, prefix.len() as u64 + 1, &payload));
+        bytes.extend_from_slice(&build_raw_journal_frame(
+            &h,
+            kind,
+            prefix.len() as u64 + 1,
+            &payload,
+        ));
         let error = scan_journal(&bytes).unwrap_err();
         assert_eq!(error.reason, expected, "{label}: {error:?}");
         writeln!(rejects, "{label}\t{}\t{expected:?}", hex(&bytes)).unwrap();
