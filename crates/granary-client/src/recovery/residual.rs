@@ -258,7 +258,7 @@ pub(crate) async fn authenticate_residual_sources<
         root.bytes().to_vec()
     };
     let (base, _) = RecoveryJournal::new(store, remote, keys)
-        .root_at(&volume, header.base_seq, header.base_root)
+        .load_verified_root_state(&volume, header.base_seq, header.base_root)
         .await
         .map_err(|error| source_error(error, "RecoveryResidualClosure"))?;
     let budget = Budget::new(&(), workspace_bytes, None);

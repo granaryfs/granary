@@ -245,18 +245,22 @@ where
                     .seq;
                 let id = GrainId::of(selected);
                 let journal = crate::RecoveryJournal::new(store, transport, &keys);
-                super::run_before(runtime, Some(deadline), journal.root_at(&volume, seq, id))
-                    .and_then(|result| {
-                        result
-                            .map(|(published, _)| published)
-                            .map_err(|error| match error {
-                                crate::RecoveryError::RemoteIntegrity(
-                                    "recovery root missing" | "recovery root mismatch",
-                                ) => refused("WritableRecoveryRequired").into(),
-                                error => CoordinationError::Recovery(error).into(),
-                            })
-                    })
-                    .map_err(|error| proof_failure(store, error))
+                super::run_before(
+                    runtime,
+                    Some(deadline),
+                    journal.load_verified_root_state(&volume, seq, id),
+                )
+                .and_then(|result| {
+                    result
+                        .map(|(published, _)| published)
+                        .map_err(|error| match error {
+                            crate::RecoveryError::RemoteIntegrity(
+                                "recovery root missing" | "recovery root mismatch",
+                            ) => refused("WritableRecoveryRequired").into(),
+                            error => CoordinationError::Recovery(error).into(),
+                        })
+                })
+                .map_err(|error| proof_failure(store, error))
             };
             let selected_handoff = (selected_evidence && foreign)
                 .then(|| prove_selected(&mut mediator))
