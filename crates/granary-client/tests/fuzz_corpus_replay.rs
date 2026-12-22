@@ -29,6 +29,24 @@ fn contains_uncommented(body: &str, needle: &str) -> bool {
         .any(|l| l.contains(needle))
 }
 
+/// Returns the lines of `ci.yml`'s `lint` job that follow its header,
+/// each cut at its first `#` so an inline comment cannot satisfy a match.
+/// The job ends at the first non-blank line indented less than four spaces,
+/// so a step in a later job is never part of the result. A missing header
+/// fails the test rather than yielding an empty job.
+fn lint_job(ci: &str) -> String {
+    let mut lines = ci.lines().skip_while(|l| *l != "  lint:");
+    assert!(
+        lines.next().is_some(),
+        "ci.yml has no `  lint:` job header, so the lint job's steps cannot be read"
+    );
+    lines
+        .take_while(|l| l.trim().is_empty() || l.starts_with("    "))
+        .map(|l| l.split_once('#').map_or(l, |(code, _)| code))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Every fuzz target this workspace registers, with the probe its libFuzzer
 /// target calls. The lane row holds this list equal to the `[[bin]]` names,
 /// the target files, the corpus directories and `fuzz.yml`'s run lines, and
@@ -106,10 +124,13 @@ fn the_fuzz_target_and_manifest_still_name_the_probe() {
     }
 }
 
-/// PR CI lints the independent fuzz workspace using its own Clippy configuration.
+/// PR CI lints the independent fuzz workspace using its own Clippy configuration,
+/// and a live `run:` step of the `lint` job checks its formatting. The root
+/// `cargo fmt --check` does not read a standalone fuzz workspace.
 #[test]
 fn the_client_fuzz_workspace_is_wired_into_ci() {
     let ci = read(".github/workflows/ci.yml");
+    let lint = lint_job(&ci);
     for workspace in ["granary-core", "granary-client"] {
         let command = format!(
             "cargo clippy --manifest-path crates/{workspace}/fuzz/Cargo.toml --all-targets --locked"
@@ -117,6 +138,12 @@ fn the_client_fuzz_workspace_is_wired_into_ci() {
         assert!(
             contains_uncommented(&ci, &command),
             "ci.yml is missing the fuzz lint command for {workspace}: {command}"
+        );
+        let manifest = format!("crates/{workspace}/fuzz/Cargo.toml");
+        let step = format!("- run: cargo fmt --check --manifest-path {manifest}");
+        assert!(
+            contains_uncommented(&lint, &step),
+            "ci.yml's lint job has no live fmt step for {manifest}: {step}"
         );
     }
 }

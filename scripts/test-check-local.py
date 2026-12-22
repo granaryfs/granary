@@ -18,11 +18,15 @@ ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / 'scripts' / 'check-local.sh'
 XTASK = ['run', '--quiet', '--locked', '--package', 'xtask', '--']
 FMT = ['fmt', '--check']
+# The root fmt check does not read the standalone fuzz workspaces.
+FUZZ_FMT = [FMT + ['--manifest-path', f'crates/granary-{crate}/fuzz/Cargo.toml']
+            for crate in ('core', 'store', 'client', 'fuse')]
+FORMAT = [FMT, *FUZZ_FMT]
 CLIPPY = ['clippy', '--workspace', '--all-targets', '--locked']
 NEXTEST = ['nextest', 'run', '--profile', 'ci', '--locked', '--retries', '0',
            '--no-tests', 'fail']
-QUICK = [FMT, CLIPPY, NEXTEST + ['-p', 'granary-core', '-p', 'granary-vfs']]
-FULL = [FMT, CLIPPY, NEXTEST + ['--workspace'],
+QUICK = [*FORMAT, CLIPPY, NEXTEST + ['-p', 'granary-core', '-p', 'granary-vfs']]
+FULL = [*FORMAT, CLIPPY, NEXTEST + ['--workspace'],
         ['test', '--doc', '--locked', '--workspace']]
 BASH = shutil.which('bash', path=os.environ.get('PATH', os.defpath))
 if BASH is not None:
@@ -338,13 +342,13 @@ class CargoRunTests(ProbeCase):
     def test_real_cargo_failure_code(self):
         result = self.invoke_task('check', FAIL_STEP='clippy')
         self.assertEqual(result.returncode, 23, result.stderr)
-        self.assert_calls(QUICK[:2], ROOT)
+        self.assert_calls(QUICK[:len(FORMAT) + 1], ROOT)
 
     @unittest.skipUnless(os.name == 'posix', 'Unix child termination')
     def test_real_cargo_signalled_child(self):
         result = self.invoke_task('check-full', SIGNAL_STEP='clippy')
         self.assertEqual(result.returncode, 143, result.stderr)
-        self.assert_calls(FULL[:2], ROOT)
+        self.assert_calls(FULL[:len(FORMAT) + 1], ROOT)
 
 
 def stage_driver_checkout(checkout):
@@ -480,7 +484,7 @@ class DriverTests(ProbeCase):
     def test_failure_code(self):
         result = self.invoke([self.driver, 'check'], ROOT, FAIL_STEP='clippy')
         self.assertEqual(result.returncode, 23, result.stderr)
-        self.assert_calls(QUICK[:2], ROOT)
+        self.assert_calls(QUICK[:len(FORMAT) + 1], ROOT)
 
     def test_child_status_overlap_is_distinguished_by_diagnostic(self):
         for code in (1, 127):
@@ -497,7 +501,7 @@ class DriverTests(ProbeCase):
         result = self.invoke([self.driver, 'check-full'], ROOT, MISSING_STEP='nextest')
         self.assertEqual(result.returncode, 101, result.stderr)
         self.assertIn('no such command: nextest', result.stderr)
-        self.assert_calls(FULL[:3], ROOT)
+        self.assert_calls(FULL[:len(FORMAT) + 2], ROOT)
 
     def test_missing_cargo(self):
         result = self.invoke([self.driver, 'check'], ROOT, PATH=str(self.scratch))
@@ -797,7 +801,7 @@ class DriverTests(ProbeCase):
     def test_signalled_child(self):
         result = self.invoke([self.driver, 'check-full'], ROOT, SIGNAL_STEP='clippy')
         self.assertEqual(result.returncode, 143, result.stderr)
-        self.assert_calls(FULL[:2], ROOT)
+        self.assert_calls(FULL[:len(FORMAT) + 1], ROOT)
 
 
 @unittest.skipUnless(os.name == 'posix' and BASH is not None, 'requires Bash')

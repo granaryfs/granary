@@ -680,6 +680,24 @@ fn contains_uncommented(body: &str, needle: &str) -> bool {
         .any(|l| l.contains(needle))
 }
 
+/// Returns the lines of `ci.yml`'s `lint` job that follow its header,
+/// each cut at its first `#` so an inline comment cannot satisfy a match.
+/// The job ends at the first non-blank line indented less than four spaces,
+/// so a step in a later job is never part of the result. A missing header
+/// fails the test rather than yielding an empty job.
+fn lint_job(ci: &str) -> String {
+    let mut lines = ci.lines().skip_while(|l| *l != "  lint:");
+    assert!(
+        lines.next().is_some(),
+        "ci.yml has no `  lint:` job header, so the lint job's steps cannot be read"
+    );
+    lines
+        .take_while(|l| l.trim().is_empty() || l.starts_with("    "))
+        .map(|l| l.split_once('#').map_or(l, |(code, _)| code))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The files outside this crate that a store crash's evidence
 /// depends on. Each assertion carries the granary-CORE counterpart as
 /// its positive control: if the core form is missing too, the pattern
@@ -688,6 +706,7 @@ fn contains_uncommented(body: &str, needle: &str) -> bool {
 fn the_store_fuzz_workspace_is_wired_into_ci_the_lane_and_reuse() {
     let fuzz_yml = read(".github/workflows/fuzz.yml");
     let ci_yml = read(".github/workflows/ci.yml");
+    let lint = lint_job(&ci_yml);
     let reuse = read("REUSE.toml");
 
     for (file, body, core_form, store_form, why) in [
@@ -717,6 +736,14 @@ fn the_store_fuzz_workspace_is_wired_into_ci_the_lane_and_reuse() {
              silently until the weekly lane runs — and it is CLIPPY, not `check`: a fuzz \
              crate compiling was never the question, and the nested clippy config that \
              governs granary-client's fuzz workspace only fires under the lint",
+        ),
+        (
+            "ci.yml's lint job",
+            &lint,
+            "- run: cargo fmt --check --manifest-path crates/granary-core/fuzz/Cargo.toml",
+            "- run: cargo fmt --check --manifest-path crates/granary-store/fuzz/Cargo.toml",
+            "the root `cargo fmt --check` does not read a standalone fuzz workspace, so \
+             this live lint-job step is the only PR check of its formatting",
         ),
         (
             "REUSE.toml",

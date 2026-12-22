@@ -15,6 +15,15 @@ const REQUIRED_MEMBERS: &[(&str, &str)] = &[
     ("crates/granary-core/Cargo.toml", "granary-core"),
     ("crates/granary-vfs/Cargo.toml", "granary-vfs"),
 ];
+/// The standalone fuzz workspaces, relative to the workspace root that
+/// `cargo` runs in. Each is its own Cargo workspace, so the root
+/// `cargo fmt --check` does not read their targets.
+const FUZZ_MANIFESTS: [&str; 4] = [
+    "crates/granary-core/fuzz/Cargo.toml",
+    "crates/granary-store/fuzz/Cargo.toml",
+    "crates/granary-client/fuzz/Cargo.toml",
+    "crates/granary-fuse/fuzz/Cargo.toml",
+];
 
 fn cargo_executable() -> PathBuf {
     // Cargo sets CARGO to its absolute executable path for `cargo run`. Reuse it
@@ -197,6 +206,13 @@ fn main() {
     }
 
     cargo(root, &["fmt", "--check"], &cargo_executable);
+    for fuzz_manifest in FUZZ_MANIFESTS {
+        cargo(
+            root,
+            &["fmt", "--check", "--manifest-path", fuzz_manifest],
+            &cargo_executable,
+        );
+    }
     cargo(
         root,
         &["clippy", "--workspace", "--all-targets", "--locked"],
