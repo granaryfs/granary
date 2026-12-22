@@ -41,6 +41,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use granary_core::hash::GrainId;
 
+#[expect(
+    dead_code,
+    reason = "the determinism suite only uses gran_command from shared test support"
+)]
+mod support;
+use support::gran_command;
+
 /// The committed fixture tar's content hash — a tar-bytes pin. Guards
 /// against silent regeneration drift: if `determinism_v1.tar` is ever
 /// regenerated (even byte-identically in intent), this must still
@@ -113,7 +120,7 @@ fn parse_manifest_root_line(stdout: &str) -> &str {
 }
 
 fn run_harvest(source: &Path, store: &Path) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_gran"))
+    let out = gran_command()
         .arg("harvest")
         .arg(source)
         .arg(store)
@@ -237,4 +244,27 @@ fn field_after(stdout: &str, label: &str, occurrence: usize) -> u64 {
         .unwrap_or_else(|| panic!("field {label:?} has no value in {stdout:?}"))
         .parse()
         .unwrap_or_else(|e| panic!("field {label:?} not a number in {stdout:?}: {e}"))
+}
+
+/// The golden-root test also passes when it inherits an invalid log
+/// format. Rerun it with `GRANARY_LOG_FORMAT=bogus`, which `gran harvest`
+/// refuses if the variable reaches it.
+#[test]
+fn golden_root_test_ignores_an_inherited_log_format() {
+    let output = Command::new(
+        std::env::current_exe().unwrap_or_else(|e| panic!("locate test executable: {e}")),
+    )
+    .args([
+        "--exact",
+        "fixture_tar_extracts_and_harvests_to_the_golden_root",
+    ])
+    .env("GRANARY_LOG_FORMAT", "bogus")
+    .output()
+    .unwrap_or_else(|e| panic!("rerun the golden-root test: {e}"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
