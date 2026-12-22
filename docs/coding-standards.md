@@ -235,10 +235,83 @@ and ADR identifiers are append-only.
     far as the new caller needs. New code follows the module around it: its
     naming, error and refusal style, fault points, lock and transaction
     order, doc-comment style and test layout. A deliberate departure is named
-    with its reason in the change's description (an implementer names it in
-    its report, and the controller carries it there). Someone other than the
-    author checks this (the `rust-review` skill's consistency pass), because
-    an author's own check misses it.
+    with its reason in the change's description. A reviewer other than the
+    author checks helper reuse, consistency with the surrounding code and the
+    reasons for deliberate departures.
+
+### Cross-crate naming glossary
+
+21. **Name new Rust items for the contract the caller sees.** Reuse the
+    established name for the same operation across crates (rule 20). For
+    each new public or crate-visible name, show the closest existing names
+    and explain any difference in the change report. Reviewers check the
+    comparison against this glossary and the
+    [Rust API Guidelines for naming](https://rust-lang.github.io/api-guidelines/naming.html).
+
+    - **Input.** `read` performs source or stream I/O and may decode the
+      named record. `get` retrieves by key, even when that requires I/O.
+      `load` materializes domain state. `fetch` retrieves data for a
+      requester and may satisfy the request from a cache.
+    - **Selection.** `resolve` follows an indirection. `lookup` queries an
+      index. `find` searches for a match. Name any registration or other
+      mutation the caller must account for.
+    - **Output.** `write` emits bytes. `put` stores by key. Document what
+      happens when the key already exists.
+    - **Construction and removal.** `create` acquires or creates a resource.
+      `build` assembles a value from parts. `new` constructs a value of the
+      type. `remove` unlinks a name or removes a member from a collection.
+      `delete` erases a stored record.
+    - **Checks.** `validate` tests input invariants. `check` guards a
+      precondition or asserts a property. `verify` compares against evidence.
+    - **Time.** Use `timeout` or `budget` for a duration, `deadline` or
+      `cutoff` for an absolute limit, and `delay_ms` for a returned interval
+      in milliseconds. Reserve `wait` for an operation that waits.
+    - **Case and accessors (C-CASE, C-GETTER).** Use `UpperCamelCase` for
+      types, traits and variants, `snake_case` for modules, functions and
+      methods, and `SCREAMING_SNAKE_CASE` for constants. Treat acronyms as
+      words. Use the property name alone for a simple accessor. Make scalar
+      counts explicit, for example with `_count`.
+    - **Conversions (C-CONV).** Use `as_` for a cheap borrowed view, `to_`
+      for a costly borrowed conversion, a borrowed-to-owned conversion or
+      conversion of a `Copy` value, and `into_` when consuming a non-`Copy`
+      value. Use `clone_` when the operation explicitly clones a handle.
+    - **Iteration (C-ITER).** Use `iter`, `iter_mut` and `into_iter` for
+      shared, mutable and consuming iteration over a collection. Name a
+      projection for what it yields, such as `keys`.
+
+    The [naming audit](naming-audit.md) gives examples and the criteria for
+    reviewing existing names. This rule alone authorizes no renames.
+
+### Function contracts
+
+22. **Choose the function whose contract fits.** Before calling or writing
+    a function, compare its documented contract with what the caller needs.
+    Check whether it can panic, how it reports errors, how it handles
+    overflow (rule 4), whether it blocks and what happens on cancellation
+    (rule 7). Check what it borrows, takes ownership of or allocates, and
+    what ordering and durability it guarantees.
+
+    - **Choice.** Use the first option that meets those needs. Look for a
+      project helper the crate may use (rule 20), then a standard library
+      function, then a function in one of the crate's direct dependencies.
+      Do not write your own version of an operation when one of them meets
+      those needs. For a new dependency, follow the
+      [dependency policy](dependency-policy.md).
+    - **Versions.** Check the documentation for the pinned Rust toolchain
+      and the dependency versions in `Cargo.lock`. Do not rely on memory
+      or use deprecated items. Do not choose an API just because it is newer.
+    - **Signatures.** Follow the Rust API Guidelines for new functions.
+      Take small `Copy` values by value, and borrow other arguments the
+      function does not keep or consume. Return a typed error when callers
+      must distinguish failures (rule 5). Use types that make invalid
+      states hard to express.
+
+    The workspace denies `clippy::disallowed_methods`, which flags calls
+    to the functions listed in `clippy.toml`. CI denies warnings (rule 6),
+    including rustc warnings about deprecated items. When the choice is not obvious, name
+    the closest alternative in the change report and explain the choice.
+    Reviewers check that the contract fits the call site. This rule alone
+    authorizes no rewrite of existing code.
 
 ## SHOULD
 
