@@ -597,3 +597,5 @@ fn is_fresh(hint: &PersistedHint, ctx: &HeadContext) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::at;

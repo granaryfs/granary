@@ -36,6 +36,8 @@ use crate::fetcher::FETCH_INFLIGHT_BYTES;
 use granary_core::manifest::DEPTH_MAX;
 use granary_core::root;
 
+use crate::head::at;
+
 /// The body of the fn whose signature begins with `opens`: from its first
 /// `{` to the brace that closes it, found by counting braces outside string
 /// literals, char literals and line comments, so the slice ends at the item's
@@ -845,21 +847,6 @@ fn scratch_cache(name: &str) -> Cache {
     Cache::open(&cache_dir, 1024 * 1024 * 1024, &origin).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// A fixed reading — every test that needs "now" pins it
-/// explicitly rather than reading the wall clock, matching
-/// `head.rs`'s own test idiom.
-struct FixedClock(Timestamp);
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        self.0
-    }
-}
-
-fn at(secs: i64) -> Box<dyn Clock> {
-    Box::new(FixedClock(Timestamp { secs, nanos: 0 }))
-}
-
 fn seeded(seed: u64) -> Box<dyn Rng + Send> {
     Box::new(SeededRng::new(seed))
 }
@@ -1079,6 +1066,12 @@ async fn the_hint_stamp_is_the_wire_confirmation_time() {
         hint.stamp_secs, 1_000,
         "the persisted stamp must be the WIRE-confirmation reading (1_000), not a later \
          one taken after the resolve proper had already started (9_000)"
+    );
+    let live = ctx.now();
+    assert_eq!(
+        (live.secs, live.nanos),
+        (9_000, 0),
+        "the first metadata fetch must have advanced the clock the resolve reads"
     );
 }
 
