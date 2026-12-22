@@ -170,8 +170,7 @@ fn tree_flush_orders_barriers_before_marking_captures() {
         (Some(("overlay.journal.pre_sync", "after", 1)), 6),
     ] {
         let mut f = Fixture::new();
-        let later_name = f.create();
-        f.write(later_name, b"file f");
+        let later_name = projection::create_at(&mut f, "f", b"file f");
         let earlier_name = projection::create_at(&mut f, "a", b"file a");
         let boundary = f
             .overlay
@@ -257,8 +256,7 @@ fn tree_flush_orders_barriers_before_marking_captures() {
 #[test]
 fn directory_flush_orders_barriers_without_marking_captures() {
     let mut f = Fixture::new();
-    let stage = f.create();
-    f.write(stage, b"unselected");
+    projection::create_at(&mut f, "f", b"unselected");
     let boundary = projection::seal(&mut f);
     assert!(boundary.files().is_empty());
     let start = f.io.0.lock().unwrap().trace.len();
@@ -360,13 +358,7 @@ fn shared_receipt_completes_all_files_and_retains_post_seal_dirtiness() {
 #[test]
 fn clean_staged_file_and_directory_register_without_new_file_marks() {
     let (_scratch, io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"durable")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"durable");
     let mut objects = Objects::default();
     let mut known = BTreeMap::new();
     let first = seal(&mut client, SyncTarget::Stage(stage));
@@ -404,14 +396,8 @@ fn clean_staged_file_and_directory_register_without_new_file_marks() {
 #[test]
 fn orphan_receipt_releases_floor_without_a_root_entry_or_file_mark() {
     let (_scratch, io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("gone"), false)?;
-            t.write(stage, 0, b"orphan")?;
-            // Keep the stage accessible through an open handle after unlink.
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "gone", b"orphan");
+    // Keep the stage accessible through an open handle after unlink.
     client
         .overlay_transaction(|t| t.open_stage(&[name("gone")]))
         .unwrap();
@@ -451,13 +437,7 @@ fn orphan_receipt_releases_floor_without_a_root_entry_or_file_mark() {
 #[test]
 fn payload_binding_rejects_newer_bytes_and_registration_before_flush() {
     let (_scratch, _io, mut client, _authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"old")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"old");
     let boundary = seal(&mut client, SyncTarget::Stage(stage));
     client
         .overlay_transaction(|t| t.write(stage, 0, b"new"))
@@ -493,13 +473,7 @@ fn payload_binding_rejects_newer_bytes_and_registration_before_flush() {
 #[test]
 fn same_size_overtake_fails_older_shared_seal_and_preserves_winner() {
     let (_scratch, io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let mut objects = Objects::default();
     let mut known = BTreeMap::new();
     let low_boundary = seal(&mut client, SyncTarget::Stage(stage));
@@ -660,13 +634,7 @@ fn shared_payload_set_rejects_missing_duplicate_and_foreign_files() {
 #[test]
 fn dirty_checkpoint_ranges_cover_gap_extension_truncation_and_same_value_write() {
     let (_scratch, _io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let mut objects = Objects::default();
     let mut known = BTreeMap::new();
     let first = seal(&mut client, SyncTarget::Stage(stage));
@@ -715,13 +683,7 @@ fn dirty_checkpoint_ranges_cover_gap_extension_truncation_and_same_value_write()
 fn incremental_verifier_allows_writes_and_rejects_missing_or_foreign_ranges() {
     let (_scratch, _io, mut client, _authority) = serving();
     let bytes = vec![b'a'; 65_537];
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, &bytes)?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", &bytes);
     let boundary = seal(&mut client, SyncTarget::Stage(stage));
     let other = seal(&mut client, SyncTarget::Stage(stage));
     let mut objects = Objects::default();
@@ -774,13 +736,7 @@ fn incremental_verifier_allows_writes_and_rejects_missing_or_foreign_ranges() {
 #[test]
 fn owned_completion_allows_writes_and_rejects_a_second_application() {
     let (_scratch, io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let boundary = seal(&mut client, SyncTarget::Stage(stage));
     let mut objects = Objects::default();
     let (request, _, input) = prepare(
@@ -818,13 +774,7 @@ fn owned_completion_allows_writes_and_rejects_a_second_application() {
 #[test]
 fn unsynced_replacement_preserves_detached_checkpoint_and_excludes_dependants() {
     let (_scratch, io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("target"), false)?;
-            t.write(stage, 0, b"durable")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "target", b"durable");
     let first = seal(&mut client, SyncTarget::Stage(stage));
     let mut objects = Objects::default();
     let mut known = BTreeMap::new();
@@ -869,13 +819,7 @@ fn unsynced_replacement_preserves_detached_checkpoint_and_excludes_dependants() 
 fn checkpoint_ranges_reuse_immutable_content_and_pin_only_later_edits() {
     let (_scratch, _io, mut client, mut authority) = serving();
     let bytes = vec![b'a'; 65_536 * 3];
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, &bytes)?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", &bytes);
     let first = seal(&mut client, SyncTarget::Stage(stage));
     let mut objects = Objects::default();
     let mut known = BTreeMap::new();
@@ -912,13 +856,7 @@ fn checkpoint_ranges_reuse_immutable_content_and_pin_only_later_edits() {
 #[test]
 fn prepare_sync_registration_refreshes_retained_bundle() {
     let (_scratch, _io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"durable")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"durable");
     let mut objects = Objects::default();
     let mut known = BTreeMap::new();
     for round in 0..3 {
@@ -948,13 +886,7 @@ fn prepare_sync_registration_refreshes_retained_bundle() {
 #[test]
 fn failed_sync_registration_releases_and_refreshes_retained_bundle() {
     let (_scratch, _io, mut client, _authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"durable")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"durable");
     let boundary = seal(&mut client, SyncTarget::Stage(stage));
     let mut objects = Objects::default();
     let (root, grains) = prepared(client.writer_uuid(), "file", b"durable", &mut objects);

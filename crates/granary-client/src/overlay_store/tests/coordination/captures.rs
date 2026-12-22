@@ -56,6 +56,18 @@ fn prepared(
     doc.manifest_root = tree.root;
     (granary_core::root::encode_root(&doc).unwrap(), grains)
 }
+/// Creates a non-executable file at the volume root and writes its bytes in one transaction.
+///
+/// The returned stage is not captured, sealed or flushed.
+fn create_staged_file(client: &mut WritableStore<SimIo>, name: &str, bytes: &[u8]) -> u64 {
+    client
+        .overlay_transaction(|t| {
+            let stage = t.create_file(at(name), false)?;
+            t.write(stage, 0, bytes)?;
+            Ok(stage)
+        })
+        .unwrap()
+}
 pub(super) fn capture(client: &mut WritableStore<SimIo>, stage: u64) -> CaptureToken {
     client
         .overlay_transaction(|t| {
@@ -78,8 +90,7 @@ fn capture_flush_orders_barriers_before_marking_capture() {
         ("journal I/O", "", 4, true),
     ] {
         let mut f = Fixture::new();
-        let stage = f.create();
-        f.write(stage, b"captured");
+        let stage = projection::create_at(&mut f, "f", b"captured");
         let token = f.overlay.capture(&mut f.store, &f.owner, stage).unwrap();
         f.write(stage, b"later");
         assert!(token.through_seq() < f.overlay.journal.lock().unwrap().state.next_seq() - 1);
@@ -211,13 +222,7 @@ fn exact_prefix_disposal_remains_available_after_fence_or_poison() {
 )]
 fn overtake(change: &str) {
     let (_scratch, io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let id = t.create_file(at("old"), false)?;
-            t.write(id, 0, b"abc")?;
-            Ok(id)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "old", b"abc");
     let old = capture(&mut client, stage);
     let mut objects = Objects::default();
     let (low_root, low_grains) = prepared(client.writer_uuid(), "old", b"abc", &mut objects);
@@ -596,13 +601,7 @@ fn covering_grain_length_must_match_authenticated_bytes() {
 fn spill_list_is_authenticated_and_failure_requires_a_separate_recapture() {
     let (_scratch, io, mut client, mut authority) = serving();
     let bytes = vec![b'a'; 129];
-    let stage = client
-        .overlay_transaction(|t| {
-            let id = t.create_file(at("spill"), false)?;
-            t.write(id, 0, &bytes)?;
-            Ok(id)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "spill", &bytes);
     let mut objects = Objects::default();
     let data = GrainId::of(b"a");
     objects.0.insert(data, b"a".to_vec());
@@ -763,13 +762,7 @@ fn covering_answer_rejects_late_lower_receipt() {
     for seed in 2..5 {
         register(&mut client, &mut authority, seed);
     }
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let captured = capture(&mut client, stage);
     let mut objects = Objects::default();
     let (root, grains) = prepared(client.writer_uuid(), "file", b"abc", &mut objects);
@@ -829,13 +822,7 @@ fn missing_covering_root_fails_one_capture_and_drains_follower() {
     for seed in 2..5 {
         register(&mut client, &mut authority, seed);
     }
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let captured = capture(&mut client, stage);
     let mut objects = Objects::default();
     let (low_root, grains) = prepared(client.writer_uuid(), "file", b"abc", &mut objects);
@@ -904,13 +891,7 @@ fn missing_covering_root_fails_one_capture_and_drains_follower() {
 #[test]
 fn larger_exact_prefix_without_latest_mark_requires_recapture() {
     let (_s, io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let first = capture(&mut client, stage);
     let mut objects = Objects::default();
     let (small_root, grains) = prepared(client.writer_uuid(), "file", b"abc", &mut objects);
@@ -991,13 +972,7 @@ fn larger_exact_prefix_without_latest_mark_requires_recapture() {
 #[test]
 fn reopened_nonempty_capture_has_no_live_snapshot_charge() {
     let (scratch, io, mut client, _authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let captured = capture(&mut client, stage);
     let mut objects = Objects::default();
     let (root, grains) = prepared(client.writer_uuid(), "file", b"abc", &mut objects);
@@ -1040,13 +1015,7 @@ fn reopened_nonempty_capture_has_no_live_snapshot_charge() {
 )]
 fn exact_answer_retained_but_same_size_loser_fails() {
     let (_s, _io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let low_capture = capture(&mut client, stage);
     let mut objects = Objects::default();
     let (low_root, low_grains) = prepared(client.writer_uuid(), "file", b"abc", &mut objects);
@@ -1152,13 +1121,7 @@ fn exact_answer_retained_but_same_size_loser_fails() {
 #[test]
 fn coordination_round1_terminal_capture_refusal_drains_followers_and_release() {
     let (_s, _io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let low_capture = capture(&mut client, stage);
     let mut objects = Objects::default();
     let (root, grains) = prepared(client.writer_uuid(), "file", b"abc", &mut objects);
@@ -1576,14 +1539,9 @@ fn coordination_round1_only_refused_capture_has_no_intent_mark() {
 #[test]
 fn overlay_base_content_equals_sealed_capture() {
     let (_scratch, _io, mut client, mut authority) = serving();
-    let stage = client
-        .overlay_transaction(|t| {
-            let stage = t.create_file(at("file"), false)?;
-            t.write(stage, 0, b"abc")?;
-            Ok(stage)
-        })
-        .unwrap();
+    let stage = create_staged_file(&mut client, "file", b"abc");
     let captured = capture(&mut client, stage);
+    assert_eq!(captured.chunks.concat(), b"abc");
     let mut objects = Objects::default();
     let (root, grains) = prepared(client.writer_uuid(), "file", b"abc", &mut objects);
     let request = client
