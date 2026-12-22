@@ -1694,34 +1694,14 @@ fn render_charged(
 
 // ------------------------------------------------------ the head, extracted
 
-/// Build the request head from what the request carried.
-///
-/// **Everything the request carried is handed over.** Values that are
-/// not UTF-8 are lossy-decoded, and for these uses lossy is the TOTAL
-/// form rather than a repair: `U+FFFD` is outside §7.1's `Range` grammar
-/// and outside every §4.3 alphabet, so a lossy-decoded line is refused
-/// at the same ordered step that would have refused it as bytes, never
-/// accepted. Rejecting non-UTF-8 here instead would move a refusal
-/// decision — and its ORDER, which §5a.6 makes normative — out of the
-/// gate.
-///
-/// `If-None-Match` is the one exception and it collapses to `None`
-/// instead of decoding: `etagc` admits obs-text, so a lossy-decoded
-/// attacker value would pass the entity-tag grammar and reach the seam
-/// as a cached validator. Two field lines collapse the same way. §5a.6
-/// makes both "a value this server cannot match", whose answer is
-/// whatever the unconditional request would have produced.
-///
-/// The borrowed pieces are the caller's locals, which is why this hands
-/// them back rather than owning them: an `Admitted` borrows from the
-/// head, and the head borrows from these.
-struct HeadParts {
-    range_values: Vec<String>,
-    field_names: Vec<String>,
+/// Holds the Range lines and field names borrowed for admission.
+struct HeadParts<'a> {
+    range_values: Vec<&'a str>,
+    field_names: Vec<&'a str>,
 }
 
-impl HeadParts {
-    fn of(headers: &HeaderMap) -> Self {
+impl<'a> HeadParts<'a> {
+    fn of(headers: &'a HeaderMap) -> Self {
         Self {
             // EVERY `Range` field line, in order. `get_all`, never
             // `get`: two attacker lines are two elements, and `admit`
@@ -1729,17 +1709,17 @@ impl HeadParts {
             range_values: headers
                 .get_all(RANGE)
                 .iter()
-                .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+                // Keep invalid UTF-8 as a line. Both it and the empty
+                // string are outside §7.1's grammar, so admission still
+                // decides whether to refuse or ignore Range.
+                .map(|value| std::str::from_utf8(value.as_bytes()).unwrap_or(""))
                 .collect(),
             // EVERY received field NAME, unfiltered. `keys()` yields
             // each DISTINCT name once, which is sufficient and is not a
             // filter: `admit` reads these for set membership only, no
             // value is read through them, and a duplicate name cannot
             // hide a name.
-            field_names: headers
-                .keys()
-                .map(|name| name.as_str().to_owned())
-                .collect(),
+            field_names: headers.keys().map(HeaderName::as_str).collect(),
         }
     }
 }
@@ -2868,10 +2848,9 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let parts = HeadParts::of(headers);
-    let range: Vec<&str> = parts.range_values.iter().map(String::as_str).collect();
-    let fields: Vec<&str> = parts.field_names.iter().map(String::as_str).collect();
 
-    // Exactly one field line AND valid UTF-8; anything else is `None`.
+    // §5a.6 treats duplicate or non-UTF-8 If-None-Match lines as
+    // unmatchable. A lossy replacement could itself pass the tag grammar.
     let mut lines = headers.get_all(IF_NONE_MATCH).iter();
     let if_none_match = match (lines.next(), lines.next()) {
         (Some(only), None) => std::str::from_utf8(only.as_bytes()).ok(),
@@ -2895,10 +2874,10 @@ where
             .path_and_query()
             .map_or(uri.path(), |target| target.as_str()),
         base,
-        range: &range,
+        range: &parts.range_values,
         conditionals: Conditionals {
             if_none_match,
-            fields: &fields,
+            fields: &parts.field_names,
         },
         // Advisory, carried, never consulted by the gate (§5a.2).
         declared_len,

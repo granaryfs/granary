@@ -15,7 +15,7 @@
 
 use super::{
     Accepted, BodyCap, Bounds, DRAIN_BUDGET_BYTES, DRAIN_MAX_WAIT, Drain, GRANARY_ERROR,
-    GrainService, OTHER_METHOD, OverCap, PERMITTED_READ_TRANSIENT_CEILING_BYTES,
+    GrainService, HeadParts, OTHER_METHOD, OverCap, PERMITTED_READ_TRANSIENT_CEILING_BYTES,
     READ_BODY_BUDGET_BYTES, READ_PERMITS, READ_TRANSIENT_PEAK_BYTES, ReadBudget, SHUTDOWN_DEADLINE,
     TEST_WORKER_THREADS, VERIFY_PERMIT_MAX_WAIT, VERIFY_PERMITS_MAX, WRITE_ACCEPT_MAX_WAIT,
     WRITE_ACCEPT_MAX_WAIT_SHIPPED, WRITE_BODY_BUDGET_BYTES, WRITE_BUDGET_GRANULE_BYTES,
@@ -86,6 +86,72 @@ fn field(response: &Response<Full<Bytes>>, name: &HeaderName) -> Option<String> 
 
 fn token(response: &Response<Full<Bytes>>) -> Option<String> {
     field(response, &GRANARY_ERROR)
+}
+
+#[test]
+fn head_parts_borrow_range_values_and_field_names() {
+    let mut headers = HeaderMap::new();
+    headers.append(RANGE, HeaderValue::from_static("bytes=0-1"));
+    headers.append(RANGE, HeaderValue::from_static("bytes=2-3"));
+    headers.insert(
+        HeaderName::from_bytes(b"custom-field").unwrap(),
+        HeaderValue::from_static("unused"),
+    );
+
+    let parts = HeadParts::of(&headers);
+    assert_eq!(parts.range_values.len(), 2);
+    assert_eq!(parts.field_names.len(), 2);
+    let borrowed_ranges = parts.range_values.iter().zip(headers.get_all(RANGE));
+    let borrowed_names = parts.field_names.iter().zip(headers.keys());
+    assert_eq!(
+        (
+            borrowed_ranges
+                .map(|(part, value)| {
+                    let part: &str = part;
+                    std::ptr::eq(part, value.to_str().unwrap())
+                })
+                .collect::<Vec<_>>(),
+            borrowed_names
+                .map(|(part, name)| {
+                    let part: &str = part;
+                    std::ptr::eq(part, name.as_str())
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (vec![true, true], vec![true, true]),
+        "Range values and field names must use the header map's storage"
+    );
+}
+
+#[tokio::test]
+async fn invalid_range_lines_preserve_admission_precedence() {
+    let service = GrainService::new(Arc::new(FakeSeam::default()), "", TEST_WORKER_THREADS);
+    for (lines, conditional, expected) in [
+        (&[b"bytes=0-\xff".as_slice()][..], false, "bad-range"),
+        (
+            &[b"bytes=0-1".as_slice(), b"bytes=2-3"][..],
+            false,
+            "bad-range",
+        ),
+        (
+            &[b"bytes=0-1".as_slice(), b"bytes=2-\xff"][..],
+            false,
+            "bad-range",
+        ),
+        (&[b"bytes=0-\xff".as_slice()][..], true, "bad-request"),
+    ] {
+        let mut builder = Request::get(BIN_TARGET);
+        for line in lines {
+            builder = builder.header(RANGE, HeaderValue::from_bytes(line).unwrap());
+        }
+        if conditional {
+            builder = builder.header(hyper::header::IF_RANGE, "unused");
+        }
+        let request = builder.body(Full::new(Bytes::new())).unwrap();
+        let response = service.request_for_test(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(token(&response).as_deref(), Some(expected));
+    }
 }
 
 #[tokio::test]
