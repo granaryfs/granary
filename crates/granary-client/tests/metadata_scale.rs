@@ -38,7 +38,10 @@
 //! ```
 //!
 //! `GRANARY_SCALE_ROWS` is `default` or a `;`-separated list of rows,
-//! each `name,groups,depth,branch,files_per_dir,file_bytes,dup_permille,prefix_bits`.
+//! each `name,groups,depth,branch,files_per_dir,file_bytes,dup_permille,prefix_bits`
+//! with an optional ninth field, `name_len`, that pads every generated
+//! directory and file name to at least that many bytes (0, the default,
+//! leaves them unpadded; at most `NAME_MAX`).
 //! `GRANARY_SCALE_SOURCE=<dir>` publishes an existing directory instead
 //! (one row; groups are its top-level entries). `GRANARY_SCALE_DELAY_MS`
 //! (default 2) sets the emulated per-call delay, `GRANARY_SCALE_TOUCH`
@@ -63,6 +66,7 @@ use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
 use granary_core::identity::WriterIdentity;
 use granary_core::manifest::Name;
+use granary_core::manifest::name::NAME_MAX;
 use granary_core::root::{Timestamp, VolumeName};
 use granary_core::rootstore::{HintRead, HintToken, RootStore, RootStoreError};
 use granary_store::backend::GranaryStore;
@@ -455,8 +459,10 @@ impl BinStore for Remote {
 /// One generated tree. `groups` top-level directories stand in for store
 /// objects; each holds a directory tree `depth` levels deep with
 /// `branch` children per level and `files_per_dir` files in each leaf
-/// directory. File contents are unique unless `dup_permille` of them
-/// are drawn from 16 shared bodies.
+/// directory. `dup_permille` of the files are drawn from 16 shared bodies.
+/// Unshared bodies begin with the unpadded path, truncated if necessary to
+/// `file_bytes.max(1)` bytes. Every generated name is padded to at least
+/// `name_len` bytes.
 #[derive(Clone, Debug)]
 struct Shape {
     name: String,
@@ -467,6 +473,7 @@ struct Shape {
     file_bytes: u32,
     dup_permille: u32,
     prefix_bits: u8,
+    name_len: u32,
 }
 
 impl Shape {
@@ -487,6 +494,14 @@ impl Shape {
             file_bytes: n(5),
             dup_permille: n(6),
             prefix_bits: u8::try_from(n(7)).unwrap_or_else(|e| panic!("{e}")),
+            name_len: f.get(8).map_or(0, |_| {
+                let len = n(8);
+                assert!(
+                    len as usize <= NAME_MAX,
+                    "row {row:?}: name_len {len} is above NAME_MAX ({NAME_MAX})"
+                );
+                len
+            }),
         }
     }
 
@@ -507,6 +522,21 @@ const fn mix(mut x: u64) -> u64 {
     x ^= x >> 33;
     x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     x ^ (x >> 33)
+}
+
+/// Appends deterministic lowercase filler before the suffix to reach at
+/// least `len` bytes. Every stem ends in a digit and the filler has none, so
+/// padded names stay distinct.
+fn padded(stem: &str, suffix: &str, len: u32) -> String {
+    let fill = (len as usize).saturating_sub(stem.len() + suffix.len());
+    let mut x = stem.bytes().fold(0x6e61_6d65, |h, b| mix(h ^ u64::from(b)));
+    let filler: String = (0..fill)
+        .map(|_| {
+            x = mix(x);
+            char::from(b'a' + u8::try_from(x % 26).unwrap_or(0))
+        })
+        .collect();
+    format!("{stem}{filler}{suffix}")
 }
 
 fn body(shape: &Shape, index: u64, label: &str) -> Vec<u8> {
@@ -541,20 +571,27 @@ fn build_tree(root: &Path, shape: &Shape) -> Vec<Vec<String>> {
     for g in 0..shape.groups {
         let group = format!("{:032x}-pkg{g}", u128::from(mix(u64::from(g))));
         for leaf in 0..shape.leaf_dirs_per_group() {
-            let mut rel = vec![group.clone()];
+            // `plain` is the unpadded path. It labels each body, so file
+            // contents do not depend on `name_len`.
+            let mut plain = vec![group.clone()];
+            let mut rel = vec![padded(&group, "", shape.name_len)];
             let mut rest = leaf;
             for _ in 0..shape.depth {
-                rel.push(format!("d{}", rest % u64::from(shape.branch)));
+                let stem = format!("d{}", rest % u64::from(shape.branch));
+                rel.push(padded(&stem, "", shape.name_len));
+                plain.push(stem);
                 rest /= u64::from(shape.branch);
             }
             let dir = rel.iter().fold(root.to_path_buf(), |p, c| p.join(c));
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
             for i in 0..shape.files_per_dir {
-                let name = format!("m{i}.py");
-                let mut path = rel.clone();
-                path.push(name.clone());
-                std::fs::write(dir.join(&name), body(shape, index, &path.join("/")))
+                let name = padded(&format!("m{i}"), ".py", shape.name_len);
+                let mut label = plain.clone();
+                label.push(format!("m{i}.py"));
+                std::fs::write(dir.join(&name), body(shape, index, &label.join("/")))
                     .unwrap_or_else(|e| panic!("{e}"));
+                let mut path = rel.clone();
+                path.push(name);
                 files.push(path);
                 index += 1;
             }
@@ -926,8 +963,8 @@ fn measure(
         || "null".to_owned(),
         |s| {
             format!(
-                "{{\"groups\":{},\"depth\":{},\"branch\":{},\"files_per_dir\":{},\"file_bytes\":{},\"dup_permille\":{},\"prefix_bits_min\":{}}}",
-                s.groups, s.depth, s.branch, s.files_per_dir, s.file_bytes, s.dup_permille, s.prefix_bits
+                "{{\"groups\":{},\"depth\":{},\"branch\":{},\"files_per_dir\":{},\"file_bytes\":{},\"dup_permille\":{},\"prefix_bits_min\":{},\"name_len\":{}}}",
+                s.groups, s.depth, s.branch, s.files_per_dir, s.file_bytes, s.dup_permille, s.prefix_bits, s.name_len
             )
         },
     );
@@ -1067,6 +1104,108 @@ fn open_fetches_whole_namespace_metadata_before_first_use() {
     assert!(b.open_calls > a.open_calls);
     println!("SCALE-ROW {}", a.json);
     println!("SCALE-ROW {}", b.json);
+}
+
+/// A row's ninth field pads every generated name, so a long-name tree
+/// can be repeated with the sweep; without it, names keep their length.
+#[test]
+fn row_name_length_pads_every_generated_name() {
+    for (row, name_len) in [
+        ("names,3,2,2,2,40,0,0,120", 120),
+        ("names-plain,3,2,2,2,40,0,0", 0),
+        ("names-zero,3,2,2,2,40,0,0,0", 0),
+        ("names-short,1,1,11,11,40,0,0,10", 10),
+        ("names-max,1,1,11,11,40,0,0,255", 255),
+    ] {
+        let shape = &Shape::parse(row);
+        let scratch = ScratchDir::new("names");
+        let source = scratch.path("source");
+        let files = build_tree(&source, shape);
+        assert_eq!(files.len() as u64, shape.files());
+        let mut written = list_files(&source);
+        written.sort();
+        let mut expected = files.clone();
+        expected.sort();
+        assert_eq!(written, expected, "{row}: names collide");
+
+        let unpadded = Shape {
+            name_len: 0,
+            ..shape.clone()
+        };
+        let originals = build_tree(&scratch.path("unpadded"), &unpadded);
+        let group = format!("{:032x}-pkg0", u128::from(mix(0)));
+        if shape.depth == 2 {
+            assert_eq!(originals[0], [group.as_str(), "d0", "d0", "m0.py"]);
+        } else {
+            let last = originals
+                .last()
+                .unwrap_or_else(|| panic!("{row}: no files"));
+            assert_eq!(*last, [group.as_str(), "d10", "m10.py"]);
+        }
+        assert_eq!(files.len(), originals.len());
+        for (path, original) in files.iter().zip(&originals) {
+            assert_eq!(path.len(), original.len());
+            for (component, original) in path.iter().zip(original) {
+                assert_eq!(
+                    component.len(),
+                    original.len().max(name_len),
+                    "{row}: {component}"
+                );
+                let (padded, original) = (Path::new(component), Path::new(original));
+                assert_eq!(padded.extension(), original.extension(), "{row}");
+                let stem = original.file_stem().and_then(std::ffi::OsStr::to_str);
+                let stem = stem.unwrap_or_else(|| panic!("{row}: {}", original.display()));
+                assert!(component.starts_with(stem), "{row}: {component}");
+            }
+        }
+    }
+}
+
+/// Padding preserves file contents. The digest pins the unpadded fixture's
+/// bytes.
+#[test]
+fn row_name_length_keeps_file_contents() {
+    let contents = |row: &str| -> Vec<Vec<u8>> {
+        let shape = Shape::parse(row);
+        let scratch = ScratchDir::new("contents");
+        let source = scratch.path("source");
+        build_tree(&source, &shape)
+            .iter()
+            .map(|f| {
+                let path = f.iter().fold(source.clone(), |p, c| p.join(c));
+                std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            })
+            .collect()
+    };
+    let plain = contents("contents,2,1,2,3,100,0,0");
+    for name_len in [0, 10, 120, 255] {
+        let padded = contents(&format!("contents,2,1,2,3,100,0,0,{name_len}"));
+        let mut distinct = padded.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), padded.len(), "padded files share contents");
+        assert!(
+            padded == plain,
+            "padding to {name_len} changed file contents"
+        );
+    }
+    assert_eq!(
+        GrainId::of(&plain.concat()).to_string(),
+        "blake3:82f76bd945f83475d6d2caeef464a46e65e0bf89edb5de60901665293f51af93",
+        "unpadded contents changed"
+    );
+}
+
+#[test]
+#[should_panic(expected = "name_len 256 is above NAME_MAX")]
+fn row_name_length_above_name_max_is_refused() {
+    Shape::parse("names,1,0,1,1,40,0,0,256");
+}
+
+#[test]
+#[should_panic(expected = "field 8: invalid digit found in string")]
+fn row_name_length_must_be_a_number() {
+    Shape::parse("names,1,0,1,1,40,0,0,long");
 }
 
 #[test]
