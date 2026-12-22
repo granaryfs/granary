@@ -321,6 +321,37 @@ fn support_export_linux_symlink_components() {
     );
 }
 #[test]
+fn support_export_required_retries_interrupted_reads() {
+    let f = Fixture::new();
+    let interrupted = io::ErrorKind::Interrupted;
+    let ops = Recorder::with_read_script([Err(interrupted.into()), Ok(2), Err(interrupted.into())]);
+    let held = walk(&ops, &f.s, true).unwrap();
+    assert_eq!(
+        read_required(&ops, &held, "SUPPORT-SNAPSHOT", support::SNAPSHOT_MAX),
+        Ok(f.snapshot.encode().unwrap())
+    );
+    assert_eq!(
+        &ops.read_calls()[..4],
+        &[(0, 8192), (0, 8192), (2, 8192), (2, 8192)]
+    );
+}
+#[test]
+fn support_export_envelope_retries_interrupted_reads() {
+    let f = Fixture::new();
+    let interrupted = io::ErrorKind::Interrupted;
+    let ops = Recorder::with_read_script([Err(interrupted.into()), Ok(2), Err(interrupted.into())]);
+    let held = walk(&ops, &f.d, true).unwrap();
+    let volume = VolumeName::new("alpha".into()).unwrap();
+    assert_eq!(
+        read_log(&ops, &held, &volume),
+        read_log(&NixOps, &held, &volume)
+    );
+    assert_eq!(
+        &ops.read_calls()[..4],
+        &[(0, 12), (0, 12), (2, 10), (2, 10)]
+    );
+}
+#[test]
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)] // Keep the paired source-size controls in one row.
 fn support_export_linux_oversize_sources() {
@@ -350,26 +381,31 @@ fn support_export_linux_oversize_sources() {
         ops.clear_calls();
     }
     // The cap-plus-one read must detect growth, rather than truncate to fstat.
-    let source = f.s.join("SUPPORT-CONFIGURATION");
-    let ready = Arc::new(AtomicBool::new(false));
-    let ready_hook = ready.clone();
-    ops.set_hook(move |call, phase| {
-        if *call == Call::ReadAt
-            && phase == Phase::Before
-            && !ready_hook.swap(true, Ordering::SeqCst)
-        {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&source)?
-                .set_len(32769)?;
-        }
-        Ok(())
-    });
-    assert_eq!(
-        read_required(&ops, &held, "SUPPORT-CONFIGURATION", 32768),
-        Err(ExportRefusal::Oversize)
-    );
-    f.write_pair();
+    for (size, reason) in [
+        (32768, ExportRefusal::ChangedDuringRead),
+        (32769, ExportRefusal::Oversize),
+    ] {
+        let source = f.s.join("SUPPORT-CONFIGURATION");
+        let ready = AtomicBool::new(false);
+        ops.set_hook(move |call, phase| {
+            if *call == Call::ReadAt
+                && phase == Phase::Before
+                && !ready.swap(true, Ordering::SeqCst)
+            {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&source)?
+                    .set_len(size)?;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+        assert_eq!(
+            read_required(&ops, &held, "SUPPORT-CONFIGURATION", 32768),
+            Err(reason)
+        );
+        f.write_pair();
+    }
     let v = VolumeName::new("alpha".into()).unwrap();
     let prefix = encode_envelope(&Envelope::new(v.clone(), Epoch::from_bytes([7; 16])))
         .as_bytes()
@@ -946,6 +982,24 @@ fn support_export_temporary_removed_once() {
             "successful unlink disarms cleanup, second sync fault: {fail_second_sync}; {result:?}"
         );
     }
+}
+
+#[test]
+fn support_export_publish_retries_interrupted_writes() {
+    use crate::support::publish::{self, PathLinks};
+    let f = Fixture::new();
+    let interrupted = io::ErrorKind::Interrupted;
+    let ops =
+        Recorder::with_write_script([Err(interrupted.into()), Ok(2), Err(interrupted.into())]);
+    let (bytes, s, d) = collect(&ops, f.request(), &f.clock()).unwrap();
+    let dest = f.out.join("archive");
+    publish::publish(&ops, &PathLinks, f.request(), &dest, &s, &d, &bytes).unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), bytes);
+    let (whole, rest) = (bytes.len(), bytes.len() - 2);
+    assert_eq!(
+        ops.write_calls(),
+        [(0, whole), (0, whole), (2, rest), (2, rest)]
+    );
 }
 
 #[test]

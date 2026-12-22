@@ -567,6 +567,41 @@ fn intent_retention_clock_replay_and_zero_row_h_are_non_regressing() {
     );
 }
 #[test]
+fn intent_snapshot_retries_interrupted_trailing_probe() {
+    use std::io::{self, Read};
+
+    struct Probe {
+        interruption: Option<io::ErrorKind>,
+        result: Result<&'static [u8], io::ErrorKind>,
+    }
+    impl Read for Probe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(kind) = self.interruption.take() {
+                return Err(kind.into());
+            }
+            self.result.map_err(io::Error::from)?.read(buf)
+        }
+    }
+
+    let s = snapshot(owned(1));
+    let bytes = encoded(&s);
+    let decode = |result| {
+        let input = bytes.as_slice().chain(Probe {
+            interruption: Some(io::ErrorKind::Interrupted),
+            result,
+        });
+        codec::decode(input, &s.volume, Some(s.epoch), &keys())
+    };
+    assert_eq!(decode(Ok(b"")).unwrap(), s);
+    assert_eq!(decode(Ok(b"x")).unwrap_err().to_string(), "trailing-bytes");
+    assert_eq!(
+        decode(Err(io::ErrorKind::UnexpectedEof))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+#[test]
 fn intent_snapshot_roundtrip_canonical_every_cut_and_bit_flip() {
     let mut p = owned(1);
     let reg = register(&p, 1, 10, 3);

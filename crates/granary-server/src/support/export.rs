@@ -293,16 +293,16 @@ fn read_required(
             .saturating_sub(bytes.len())
             .min(buffer.len());
         let chunk = buffer.get_mut(..remaining).ok_or(ExportRefusal::Oversize)?;
-        let n = ops
-            .read_at(
-                &file,
-                chunk,
-                u64::try_from(bytes.len()).map_err(|_| ExportRefusal::Oversize)?,
-            )
-            .map_err(|e| io_reason(&e))?;
-        if n == 0 {
-            break;
-        }
+        let n = match ops.read_at(
+            &file,
+            chunk,
+            u64::try_from(bytes.len()).map_err(|_| ExportRefusal::Oversize)?,
+        ) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_reason(&e)),
+        };
         bytes.extend_from_slice(chunk.get(..n).ok_or(ExportRefusal::Unreadable)?);
     }
     if bytes.len() > cap {
@@ -327,9 +327,11 @@ fn read_exact_at(
             .and_then(|n| u64::try_from(n).ok())
             .ok_or(ExportRefusal::Corrupt)?;
         let chunk = bytes.get_mut(consumed..).ok_or(ExportRefusal::Corrupt)?;
-        let n = ops
-            .read_at(file, chunk, position)
-            .map_err(|e| io_reason(&e))?;
+        let n = match ops.read_at(file, chunk, position) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_reason(&e)),
+        };
         if n == 0 || n > chunk.len() {
             return Err(ExportRefusal::Corrupt);
         }
