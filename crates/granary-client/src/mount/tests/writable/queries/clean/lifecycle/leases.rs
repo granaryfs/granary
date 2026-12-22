@@ -212,7 +212,8 @@ fn sync_leases_already_staged_two_handles_release_each_hold_once() {
     }
 }
 
-struct ResumeOnDrop(crate::FaultControl);
+/// Resumes blocked fault points when the guard drops.
+pub(super) struct ResumeOnDrop(pub(super) crate::FaultControl);
 impl Drop for ResumeOnDrop {
     fn drop(&mut self) {
         self.0.resume();

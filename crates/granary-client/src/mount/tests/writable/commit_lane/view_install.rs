@@ -83,6 +83,27 @@ impl Drop for ReleaseOnDrop<'_> {
     }
 }
 
+/// Closes mutations and wakes the live driver during unwind.
+struct LatchLiveOnUnwind<'a>(&'a HookedMount);
+impl Drop for LatchLiveOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mount = self
+                .0
+                .mount
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mediator = mount.shared_mediator().clone_arc();
+            drop(mount);
+            mediator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close_mutations();
+            self.0.engine.floor_changed_for_test().notify_waiters();
+        }
+    }
+}
+
 struct PausedClock {
     frozen: AtomicBool,
     notify: tokio::sync::Notify,
@@ -878,6 +899,7 @@ fn live_driver_resumes_a_transient_install_refusal() {
     std::fs::create_dir(&anchor).unwrap();
     let before = fixture.pin();
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&fixture);
         let engine = fixture.engine.clone();
         let driver = threads.spawn(|| {
             fixture
@@ -1374,6 +1396,7 @@ fn live_driver_waits_when_another_driver_wins_after_construction() {
         113,
         Events::default(),
     );
+    let _release_drive = ReleaseOnDrop(&before_drive);
     assert!(
         before_drive.entered(),
         "premise: the live loop constructed before its drive"
@@ -1384,7 +1407,6 @@ fn live_driver_waits_when_another_driver_wins_after_construction() {
         .unwrap();
     fixture.hooked.before_install.arm();
     std::thread::scope(|threads| {
-        let _release_drive = ReleaseOnDrop(&before_drive);
         let _release_install = ReleaseOnDrop(&fixture.hooked.before_install);
         let winner = threads.spawn(|| fixture.drive(&lane, 114));
         assert!(
@@ -1455,6 +1477,7 @@ fn live_driver_clears_an_answer_immediately_before_a_constructed_drive() {
         115,
         Events::default(),
     );
+    let _release_pass = ReleaseOnDrop(&before_pass);
     assert!(
         before_pass.entered(),
         "premise: the pass cleared its old answer before the drive"
@@ -1537,6 +1560,7 @@ fn live_driver_clears_an_answer_immediately_before_a_resumed_drive() {
         119,
         Events::default(),
     );
+    let _release_pass = ReleaseOnDrop(&before_pass);
     assert!(
         before_pass.entered(),
         "premise: the pass began before takeover resumed the lane"
@@ -1711,6 +1735,10 @@ fn live_driver_starts_with_a_retained_lane() {
 /// Every live wait observes the shutdown latch and returns without beginning
 /// another drive. Case count 4.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test covers the latch and scoped cleanup in all four wait states"
+)]
 fn live_driver_ends_at_the_latch_from_every_wait() {
     let mut cases = 0;
     let fixture = HookedMount::new();
@@ -1719,6 +1747,7 @@ fn live_driver_ends_at_the_latch_from_every_wait() {
         .engine
         .before_live_drive_for_test(move || started.send(()).unwrap());
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&fixture);
         let engine = fixture.engine.clone();
         let driver = threads.spawn(|| {
             fixture
@@ -1741,6 +1770,7 @@ fn live_driver_ends_at_the_latch_from_every_wait() {
         .engine
         .before_live_drive_for_test(move || started.send(()).unwrap());
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&timer);
         let engine = timer.engine.clone();
         let driver = threads.spawn(|| {
             timer
@@ -1764,6 +1794,7 @@ fn live_driver_ends_at_the_latch_from_every_wait() {
     std::fs::remove_file(&anchor).unwrap();
     std::fs::create_dir(&anchor).unwrap();
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&retry);
         let engine = retry.engine.clone();
         let driver = threads.spawn(|| {
             retry
@@ -1787,8 +1818,9 @@ fn live_driver_ends_at_the_latch_from_every_wait() {
     resume
         .faults
         .arm("sync.commit", "before_submit", 1, crate::FaultAction::Block);
-    let _release = ResumeOnDrop(&resume.faults);
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&resume);
+        let _release = ResumeOnDrop(&resume.faults);
         let external = threads.spawn(|| resume.drive(&lane, 71));
         assert!(
             eventually(|| {
@@ -1845,6 +1877,7 @@ fn live_driver_drives_a_lane_a_cancelled_fsync_left() {
         "premise: the caller was cancelled with a retained, uninstalled lane"
     );
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&fixture);
         let engine = fixture.engine.clone();
         let driver = threads.spawn(|| {
             fixture
@@ -1871,8 +1904,9 @@ fn live_driver_waits_for_another_driver_then_coalesces() {
     fixture
         .faults
         .arm("sync.commit", "before_submit", 1, crate::FaultAction::Block);
-    let _release = ResumeOnDrop(&fixture.faults);
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&fixture);
+        let _release = ResumeOnDrop(&fixture.faults);
         let external = threads.spawn(|| fixture.drive(&lane, 71));
         assert!(
             eventually(|| {
@@ -1923,6 +1957,7 @@ fn shutdown_drains_a_live_drivers_lane() {
         ..crate::SyncOptions::default()
     };
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&fixture);
         let engine = fixture.engine.clone();
         let driver = threads.spawn(|| {
             fixture
@@ -1953,6 +1988,7 @@ fn live_driver_pauses_after_a_refused_construction() {
         ..crate::SyncOptions::default()
     };
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&capacity);
         let engine = capacity.engine.clone();
         let driver = threads.spawn(|| {
             capacity
@@ -2010,6 +2046,7 @@ fn live_driver_lands_within_the_coalesce_delay_and_installs() {
     let object = fixture.dirty();
     fixture.close(object);
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&fixture);
         let engine = fixture.engine.clone();
         let driver = threads.spawn(|| {
             fixture
@@ -2036,6 +2073,7 @@ fn live_driver_lands_within_the_coalesce_delay_and_installs() {
     let held = HookedMount::new();
     let object = held.dirty();
     std::thread::scope(|threads| {
+        let _latch = LatchLiveOnUnwind(&held);
         let engine = held.engine.clone();
         let driver = threads.spawn(|| {
             held.runtime.block_on(engine.drive_live(
@@ -2538,6 +2576,7 @@ fn live_driver_stops_constructing_at_the_shutdown_latch() {
         .before_close_for_construction_for_test(move || held.hold());
     let events = Events::default();
     let result = std::thread::scope(|threads| {
+        let _release = ReleaseOnDrop(&latch);
         let observed = events.clone();
         let constructing_fixture = &fixture;
         let constructing = threads.spawn(move || {
@@ -3222,8 +3261,8 @@ fn a_written_object_with_a_pending_boundary_is_never_replaced() {
         fixture
             .faults
             .arm("sync.upload", "before", 1, crate::FaultAction::Block);
-        let _resume = ResumeOnDrop(&fixture.faults);
         let (pending, captured, synced, lane) = std::thread::scope(|threads| {
+            let _resume = ResumeOnDrop(&fixture.faults);
             let syncing = threads.spawn(|| sync(&fixture, object));
             let pending = eventually(|| !fixture.faults.sync_fired().is_empty());
             let constructing = threads.spawn(|| fixture.construct(70));
@@ -3593,6 +3632,7 @@ fn install_survives_a_cancelled_caller() {
                     1,
                     crate::FaultAction::Block,
                 );
+                let _resume = ResumeOnDrop(&fixture.faults);
                 let second = threads.spawn(|| fixture.drive(&lane, 81));
                 let settled = eventually(|| second.is_finished() || !fixture.fired().is_empty());
                 let refreshing = fixture
