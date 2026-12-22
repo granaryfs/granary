@@ -37,8 +37,15 @@ Run these from the repository root. See [development setup](docs/dev-environment
 
 ## Before you write a helper
 
-Implementers follow [rules 20–22](docs/coding-standards.md#must): reuse existing code, name new items for their contract and choose the function whose contract fits. Search before adding a function, type, trait or test helper.
+Implementers follow [rules 20–22](docs/coding-standards.md#must): reuse existing code, name new items for their contract and choose the function whose contract fits. Search before adding a function, type, trait or test helper. Search even for inline code in a function or test that builds a struct, maps an enum to names, or parses or formats a value. Those few lines are a helper too.
 
+- Search by the types the code takes or returns, not only by the name you would choose. Find
+  candidate signatures with `rg -n -U '\bfn\s+\w+[^{;]*\bRequestHead\b' crates/ xtask/`. For a
+  common type, add the result, as in
+  `rg -n -U '\bfn\s+\w+[^{;]*\bRecord\b[^{;]*->[^{;]*\bstr\b' crates/ xtask/`. Methods may say only
+  `self` or `Self`, so also read the type's `impl` blocks, found with
+  `rg -n '\bimpl\b.*\bRecord\b' crates/ xtask/`. Check aliases, and check each match's `use` lines,
+  because two types can share a name.
 - Use `rg` to search `crates/` and `xtask/`, including tests. Start with an exact phrase
   that describes the operation, as in `rg -n -F 'regular file' crates/ xtask/`.
   Try verb and object terms and split identifiers. Search for a function or method definition
