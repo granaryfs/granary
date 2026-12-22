@@ -109,6 +109,8 @@ and ADR identifiers are append-only.
     everywhere except `granary-server` (AGPL-3.0-or-later). Server logic
     never migrates into Apache crates.
 
+<!-- This comment ends the list above, so GitHub shows the next rule as 16. -->
+
 16. **A check reports PASS only from observed evidence of the successful
     outcome — never from the absence of a detected failure, and never from a
     count or a status that stands in for the thing itself.** Corollaries, each
