@@ -34,7 +34,7 @@ use granary_core::binfmt::{
 };
 use granary_core::hash::GrainId;
 use granary_core::manifest::GRAIN_UNPACKED_MAX;
-use granary_core::testkit;
+use granary_core::testkit::{self, contains_uncommented};
 use granary_store::fuzz_probe::{
     HeaderWalk, PROBE_SUM_MAX, bin_ingest_probe, walk_declared_headers,
 };
@@ -666,19 +666,6 @@ fn the_probes_header_walk_finds_the_crossing_frame() {
 }
 
 // ------------------------------------------- the wiring around the lane
-
-/// Does `needle` appear on a line that is not commented out?
-///
-/// `body.contains(needle)` is the fail-open form and this file has
-/// already been bitten by it once: a `#` line creates no annotation, no
-/// workflow step and no gate command, so a gate that reads a
-/// commented-out command as "present" reports green over a lane that
-/// stopped running. Both files scanned here use `#` for comments.
-fn contains_uncommented(body: &str, needle: &str) -> bool {
-    body.lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .any(|l| l.contains(needle))
-}
 
 /// Returns the lines of `ci.yml`'s `lint` job that follow its header,
 /// each cut at its first `#` so an inline comment cannot satisfy a match.

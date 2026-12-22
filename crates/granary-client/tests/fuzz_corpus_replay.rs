@@ -12,6 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
+use granary_core::testkit::contains_uncommented;
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
@@ -19,14 +21,6 @@ fn repo_root() -> PathBuf {
 fn read(rel: &str) -> String {
     let path = repo_root().join(rel);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
-/// A commented-out line satisfies a plain `contains` while doing
-/// nothing, so check workflow commands on live lines.
-fn contains_uncommented(body: &str, needle: &str) -> bool {
-    body.lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .any(|l| l.contains(needle))
 }
 
 /// Returns the lines of `ci.yml`'s `lint` job that follow its header,
