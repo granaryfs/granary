@@ -9,9 +9,11 @@
 //! caller that anchors a root once and descends one component at a time
 //! keeps reading the opened directory after a rename. A replacement at
 //! its old path is outside that walk. Every open carries
-//! `O_CLOEXEC`. Opens carry `O_NOFOLLOW` except for `anchor(path, true)`,
-//! which follows a final symlink to its directory target. Regular-file
-//! opens also carry `O_NONBLOCK`, so a FIFO fails promptly.
+//! `O_CLOEXEC`. Opens of caller-supplied names carry `O_NOFOLLOW` except
+//! for `anchor(path, true)`, which follows a final symlink to its directory
+//! target. [`DirStream::open_fresh`] opens only `.`, which cannot be a
+//! symlink. Regular-file opens also carry `O_NONBLOCK`, so a FIFO fails
+//! promptly.
 //!
 //! [`regular_read`] reports `NotFound` for an absent leaf and `InvalidData`
 //! naming `display` for an opened non-regular file. On Linux and macOS a
@@ -281,18 +283,6 @@ pub(super) fn stat(parent: &File, name: &OsStr) -> io::Result<FileStat> {
     })?)
 }
 
-/// Open a fresh stream of the pinned directory without sharing its offset.
-#[expect(
-    unsafe_code,
-    reason = "the stream owns a freshly opened, unaliased directory descriptor"
-)]
-fn fresh_directory_stream(parent: &File) -> io::Result<DirStream> {
-    let reader = directory(parent, OsStr::new("."))?;
-    // SAFETY: opening "." created an independent open file description.
-    // Its only descriptor is transferred to the stream.
-    unsafe { DirStream::from_owned(reader.into()) }
-}
-
 /// Wait for a Linux rename holding this directory's inode lock to finish.
 #[cfg(target_os = "linux")]
 pub(super) fn wait_for_rename(parent: &File) -> io::Result<()> {
@@ -300,7 +290,7 @@ pub(super) fn wait_for_rename(parent: &File) -> io::Result<()> {
     // iteration takes the inode lock shared. Rename holds it exclusively
     // through the dcache update. One raw read suffices, even at end of stream.
     loop {
-        let mut entries = fresh_directory_stream(parent)?;
+        let mut entries = DirStream::open_fresh(parent)?;
         match entries.next().transpose() {
             // DirStream ends after an error, so retry with a fresh stream.
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -337,7 +327,7 @@ pub(crate) fn is_symlink(parent: &File, name: &OsStr) -> io::Result<bool> {
 /// Iterate names through a fresh reader of the pinned directory.
 /// Its independent open file description leaves the held handle's offset alone.
 pub(crate) fn entry_names(parent: &File) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
-    Ok(stream::entries(fresh_directory_stream(parent)?).map(|entry| entry.map(|entry| entry.name)))
+    Ok(stream::entries(DirStream::open_fresh(parent)?).map(|entry| entry.map(|entry| entry.name)))
 }
 
 /// Collect the entries of a pinned directory without their metadata.

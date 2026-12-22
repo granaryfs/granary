@@ -25,7 +25,16 @@
 //! transfers ownership on success. POSIX and Darwin leave the stream's
 //! behavior undefined if a caller changes the state of the open file
 //! description through an alias. The constructor requires the caller
-//! to preserve that state while the stream is live.
+//! to preserve that state while the stream is live, so it is `unsafe`.
+//!
+//! [`DirStream::open_fresh`] is the safe constructor: it opens `.`
+//! relative to a directory descriptor the caller holds, which creates a
+//! new open file description, and hands that description to the same
+//! `fdopendir` path. No other descriptor shares the new description, so
+//! the caller cannot change the stream's offset or status flags, and the
+//! listing starts at the first entry whatever the held descriptor's own
+//! offset is. A crate that keeps `unsafe_code = "forbid"` lists a held
+//! directory through it.
 //!
 //! The stream ends at its first failure, as std's `ReadDir` does: a
 //! caller that keeps polling after an `Err` gets `None`, never another
@@ -52,10 +61,12 @@ pub use libc_stream::{DirRecord, DirStream};
 mod libc_stream {
     use std::ffi::{CStr, CString};
     use std::io;
-    use std::os::fd::{AsRawFd as _, IntoRawFd as _, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd as _, IntoRawFd as _, OwnedFd};
     use std::ptr::NonNull;
 
     use nix::errno::Errno;
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
 
     // The same selection as Rust std's sys/fs/unix.rs: glibc Linux reads
     // `dirent64` records through `readdir64`; musl and other targets read
@@ -118,6 +129,10 @@ mod libc_stream {
         /// `openat` with it as the dirfd, are permitted.
         pub unsafe fn from_owned(fd: OwnedFd) -> io::Result<Self> {
             let dir = retrying(|| {
+                #[cfg(test)]
+                if let Some(error) = fault::take_open_error(fd.as_raw_fd()) {
+                    return Err(io::Error::from_raw_os_error(error));
+                }
                 // SAFETY: fd is open and owned here, and the caller
                 // preserves the shared offset and status flags. On
                 // failure fdopendir leaves the descriptor with fd.
@@ -127,6 +142,38 @@ mod libc_stream {
             // Transfer ownership only once fdopendir succeeds.
             let _owned_by_stream = fd.into_raw_fd();
             Ok(Self { dir, ended: false })
+        }
+
+        /// Open a stream over a fresh `.` relative to `dir`: a new open
+        /// file description of the same directory, read from its first
+        /// entry. `dir` stays the caller's, and its offset is neither
+        /// read nor moved.
+        ///
+        /// The open is `openat(dir, ".", O_RDONLY | O_DIRECTORY |
+        /// O_CLOEXEC)`; `.` is the directory itself and never a symbolic
+        /// link, so `O_NOFOLLOW` would change nothing.
+        ///
+        /// # Errors
+        /// Retries `openat` and `fdopendir` on `EINTR` and returns the first other error.
+        /// Returns the error from `openat`, for example `ENOTDIR` when
+        /// `dir` is not a directory or `EACCES` when it cannot be read,
+        /// or the error from `fdopendir`. On an `fdopendir` failure the
+        /// fresh descriptor is closed before the error is returned.
+        pub fn open_fresh(dir: &impl AsFd) -> io::Result<Self> {
+            let fresh = retrying(|| {
+                openat(
+                    dir.as_fd(),
+                    ".",
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(io::Error::from)
+            })?;
+            // SAFETY: `fresh` is the only descriptor of the open file
+            // description this `openat` just created, and it moves into
+            // the stream here, so nothing outside the stream can change
+            // that description's offset or status flags while it lives.
+            unsafe { Self::from_owned(fresh) }
         }
     }
 
@@ -229,11 +276,13 @@ mod libc_stream {
         }
     }
 
-    /// The fault seam `read` and the errno accessors consult in test
-    /// builds: a one-shot null return with the armed errno, delivered
-    /// at the call boundary, and the two counts a test asserts on to
-    /// prove the production path calls neither `readdir` nor the errno
-    /// accessor after a failure.
+    /// The fault seam `read`, the errno accessors and `from_owned`
+    /// consult in test builds: a one-shot null return with the armed
+    /// errno, delivered at the call boundary, and the two counts a test
+    /// asserts on to prove the production path calls neither `readdir`
+    /// nor the errno accessor after a failure; and a one-shot
+    /// `fdopendir` refusal, so a test can watch the refused descriptor
+    /// close.
     #[cfg(test)]
     pub(crate) mod fault {
         use std::cell::Cell;
@@ -246,6 +295,26 @@ mod libc_stream {
             /// How many times the production path touched errno through
             /// `clear_errno` and `last_error`.
             pub(crate) static ERRNO_CALLS: Cell<u64> = const { Cell::new(0) };
+            /// The errno the next `fdopendir` fails with, if any.
+            pub(crate) static NEXT_OPEN_ERROR: Cell<Option<i32>> = const { Cell::new(None) };
+            /// The descriptor number the armed `fdopendir` failure was
+            /// handed, for the test to probe once the constructor returns.
+            pub(crate) static REFUSED_FD: Cell<Option<i32>> = const { Cell::new(None) };
+        }
+
+        /// Arm the next `fdopendir` to fail with `errno`, once, before it
+        /// is called: the constructor's failure path then runs unchanged,
+        /// with the descriptor still owned by the caller's `OwnedFd`.
+        pub(crate) fn arm_open(errno: i32) {
+            NEXT_OPEN_ERROR.set(Some(errno));
+        }
+
+        /// The armed `fdopendir` failure, if any, recording the
+        /// descriptor it refused.
+        pub(super) fn take_open_error(fd: i32) -> Option<i32> {
+            let error = NEXT_OPEN_ERROR.take()?;
+            REFUSED_FD.set(Some(fd));
+            Some(error)
         }
 
         /// Arm the next `read` to fail with `errno`, once.
