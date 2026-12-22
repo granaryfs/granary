@@ -382,13 +382,26 @@ fn mount_sync_content_commit_verification_uses_deadline() {
         let mediator = ready.backend_for_test().shared_mediator().clone();
         let record = record(&mediator);
         let root = granary_core::root::decode_root(&record.frozen.initial_root).unwrap().manifest_root;
-        let capture = engine.begin_commit(crate::SyncOptions { resolution_bound: Duration::from_millis(100), ..Default::default() }).await.unwrap();
+        let bound = Duration::from_millis(100);
+        tokio::time::pause();
+        let started = TokioSyncRuntime.now();
+        let capture = engine.begin_commit(crate::SyncOptions { resolution_bound: bound, ..Default::default() }).await.unwrap();
         damage_query_grain(&paths, root, false);
         pause.arm();
         let (done, watch) = watchdog(pause.clone());
+        let entry = pause.clone();
+        // Tokio does not auto-advance a paused clock while blocking work runs,
+        // so this wait keeps the deadline from passing before the range read.
+        let expire = TokioSyncRuntime.spawn(async move {
+            assert!(TokioSyncRuntime.blocking(move || entry.wait_entered()).await.unwrap(),
+                "premise: the range read is entered before the clock advances");
+            assert_eq!(TokioSyncRuntime.now(), started, "premise: no time passes before the range read");
+            tokio::time::advance(bound * 2).await;
+        });
         let result = engine.retain_commit(capture, &record).await;
         finish(&done);
         let overdue = watch.join().unwrap();
+        expire.await.unwrap();
         let entered = *pause.entered.0.lock().unwrap();
         let present = mediator.with(|local| Ok(local.immutable_content()?.has(&root))).unwrap();
         assert_eq!((entered, overdue, result.is_err(), present), (true, false, true, false),

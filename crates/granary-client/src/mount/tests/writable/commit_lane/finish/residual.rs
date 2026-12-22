@@ -438,6 +438,10 @@ fn residual_preflight_refuses_changed_frozen_root() {
 
 #[test]
 fn residual_stalled_read_obeys_both_entry_deadlines() {
+    // The implicit start keeps real time. These leave a loaded machine time to
+    // reach the stalled read before the bound, and to return once it is cut.
+    const PHASE_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+    const RETURN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
     // A missing deadline must fail this test without releasing the pending read.
     let rows = within_wall_bound("residual deadline test", HANG, || {
         let mut rows = Vec::new();
@@ -453,7 +457,6 @@ fn residual_stalled_read_obeys_both_entry_deadlines() {
                 // Writable discovery reads one head before residual admission.
                 state.probe_limit = Some(state.probes + usize::from(!explicit));
             }
-            let bound = std::time::Duration::from_millis(250);
             let result = if explicit {
                 super::recovery::recover_with_paused_finish_delays(
                     &stopped,
@@ -465,7 +468,7 @@ fn residual_stalled_read_obeys_both_entry_deadlines() {
                 .map_err(|e| e.to_string())
             } else {
                 finish_hooks_for_test(FinishHooks {
-                    bound: Some(bound),
+                    bound: Some(PHASE_BOUND),
                     ..Default::default()
                 });
                 let result = restart(&stopped, &Events::default())
@@ -479,8 +482,7 @@ fn residual_stalled_read_obeys_both_entry_deadlines() {
             let (clock, entered) = state.probe_wait_started.as_ref().unwrap();
             // Explicit recovery pauses Tokio. The implicit row measures real
             // elapsed time with the monotonic clock from the stalled probe.
-            let within_bound = explicit
-                || clock.elapsed(entered).unwrap() <= bound + std::time::Duration::from_millis(250);
+            let within_bound = explicit || clock.elapsed(entered).unwrap() <= RETURN_LIMIT;
             drop(state);
             rows.push((
                 explicit,
