@@ -137,3 +137,74 @@ fn file_ctime_survives_reset_mtime() {
         "observed {times:?}; file {stat:?}"
     );
 }
+
+/// A name in the state directory that the listing reports for these
+/// tests: not UTF-8 on Linux, where the kernel takes any bytes; ASCII
+/// elsewhere, because APFS refuses such names.
+fn listed_name(stem: &str) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut name = stem.as_bytes().to_vec();
+    if cfg!(target_os = "linux") {
+        name.extend_from_slice(b"-\xff\xfe");
+    }
+    std::ffi::OsString::from_vec(name)
+}
+
+/// The empty-or-occupied check skips `.` and `..` and nothing else: any
+/// other entry occupies the directory, whatever its type and whether
+/// or not its name is UTF-8, and is never opened or statted.
+#[test]
+fn dir_state_skips_only_the_dot_entries() {
+    let state = super::super::tests::state_dir();
+    let ops = StdFileOps::for_verb(&state, true).unwrap();
+    assert_eq!(ops.dir_state().unwrap(), DirState::Empty);
+
+    std::fs::write(state.join(listed_name("file")), b"").unwrap();
+    assert_eq!(ops.dir_state().unwrap(), DirState::Occupied);
+
+    let state = super::super::tests::state_dir();
+    let ops = StdFileOps::for_verb(&state, true).unwrap();
+    std::os::unix::fs::symlink("nowhere", state.join(listed_name("dangling"))).unwrap();
+    assert_eq!(ops.dir_state().unwrap(), DirState::Occupied);
+
+    let state = super::super::tests::state_dir();
+    let ops = StdFileOps::for_verb(&state, true).unwrap();
+    std::fs::create_dir(state.join(listed_name("dir"))).unwrap();
+    assert_eq!(ops.dir_state().unwrap(), DirState::Occupied);
+}
+
+/// The unfence timestamp walk lists every directory under the state
+/// directory and skips each one's `.` and `..`: a file in a
+/// subdirectory and a file whose name is not UTF-8 are both observed,
+/// and only the two directories under the state root are recorded.
+#[test]
+fn state_times_walks_every_directory_and_skips_the_dot_entries() {
+    let state = super::super::tests::state_dir();
+    let sub = state.join(listed_name("sub"));
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("inner"), b"inner").unwrap();
+    std::fs::write(state.join(listed_name("outer")), b"outer").unwrap();
+    let ops = StdFileOps::for_verb(&state, true).unwrap();
+    let times = ops.state_times().unwrap();
+    assert_eq!(
+        (times.directories.len(), times.files.len()),
+        (2, 2),
+        "observed {times:?}"
+    );
+}
+
+/// An entry the walk lists that is neither a regular file nor a
+/// directory refuses the walk, named by its lossy rendering.
+#[test]
+fn state_times_refuses_a_listed_symlink_by_name() {
+    let state = super::super::tests::state_dir();
+    let name = listed_name("link");
+    std::os::unix::fs::symlink("nowhere", state.join(&name)).unwrap();
+    let ops = StdFileOps::for_verb(&state, true).unwrap();
+    let error = ops.state_times().unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("`{}`", name.to_string_lossy()))
+            && error.contains("not a regular file or directory"),
+        "{error}"
+    );
+}

@@ -27,14 +27,13 @@ and ADR identifiers are append-only.
    deny, and a `// SAFETY:` comment on every block naming the invariant
    it upholds. `granary-client`'s own in-crate copy of the workspace lint
    table denies `unsafe_op_in_unsafe_fn` and sets
-   `unsafe_code = "deny"`, scoped to exactly sixteen named
+   `unsafe_code = "deny"`, scoped to exactly fifteen named
    `#[expect(unsafe_code, reason = "…")]` sites (the client cache's
    `statfs`/`statvfs` free-space seam and its macOS plain-`fsync` call,
    the macOS extended-ACL probe, Linux/macOS native no-replace
    archive renames, the transfer of a rewound directory descriptor to
-   `granary-dir-stream`, the unmerged scan's directory stream, the fresh
-   reader shared by name listings and the Linux rename barrier, the
-   two unsafe listing functions, and their five call sites that uphold
+   `granary-dir-stream`, the unmerged scan's directory stream, the two
+   unsafe listing functions, and their five call sites that uphold
    the shared-description safety contract).
    The raw directory reader is in
    `granary-dir-stream`, whose own in-crate copy of the workspace lint

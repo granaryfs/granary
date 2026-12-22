@@ -511,7 +511,9 @@ Checklist run and owners retrieved 2026-08-30.
   The other direct edges are `granary-client` for descriptor-relative
   overlay custody, `granary-conformance` for the dump walker's
   `nix::dir::Dir`, and `granary-dir-stream` (`fs`) for `readdir` errno
-  access and test fixture opens.
+  access, the `openat` of a fresh `.` behind its safe constructor, and
+  test fixture opens. `granary-server` lists its held directories through
+  that safe constructor, not through `nix::dir::Dir`.
 
 **`log` — NOT a direct edge, and no GranaryFS-owned `log::Log` bridge.** Neither a
 direct `log 0.4.33` edge nor a `granary-fuse` module installing a

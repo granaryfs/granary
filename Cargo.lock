@@ -885,6 +885,7 @@ dependencies = [
  "futures-core",
  "granary-client",
  "granary-core",
+ "granary-dir-stream",
  "granary-fuse",
  "granary-net",
  "granary-sim",

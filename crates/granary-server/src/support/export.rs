@@ -18,7 +18,7 @@ use granary_core::{
         SupportConfiguration, SupportLogMetadata, SupportManifest, SupportSnapshot,
     },
 };
-use nix::{fcntl::OFlag, sys::stat::Mode};
+use granary_dir_stream::DirStream;
 use std::{collections::BTreeMap, fs::File, io, path::Path};
 
 /// Failure before publication, or uncertainty after a complete artifact links.
@@ -445,17 +445,10 @@ fn scan(
     config: &SupportConfiguration,
     entries: &mut Vec<ExportEntry>,
 ) -> Result<bool, SupportExportError> {
-    let mut dir = nix::dir::Dir::openat(
-        &root.dir,
-        ".",
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
     let mut examined = 0;
-    for entry in dir.iter() {
-        let entry = entry.map_err(io::Error::from)?;
-        let name = entry.file_name().to_bytes();
+    for record in DirStream::open_fresh(&root.dir)? {
+        let record = record?;
+        let name = record.name.as_bytes();
         if name == b"." || name == b".." {
             continue;
         }
