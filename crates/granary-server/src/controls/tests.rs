@@ -10,6 +10,11 @@ impl TestClock {
     pub(crate) fn set(&self, nanos: i128) {
         *self.0.lock().unwrap() = nanos;
     }
+
+    /// Sets the clock to a whole number of seconds.
+    pub(crate) fn set_secs(&self, secs: i128) {
+        self.set(secs * 1_000_000_000);
+    }
 }
 
 impl Clock for TestClock {

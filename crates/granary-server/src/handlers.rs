@@ -1036,7 +1036,7 @@ pub(crate) async fn dispatch_with_reader<R: RootStore + BinStore>(
     match admitted.operation() {
         // Authority dispatch requires private write-gate evidence in the adapter.
         Operation::Intent { .. } | Operation::Publish { .. } | Operation::VolumeStatus { .. } => {
-            Outcome::unknown_target()
+            Outcome::unknown_target().refused_on(admitted.resource())
         }
         Operation::PutBin { digest } => put_bin(store, digest, body, policy).await,
         Operation::GetBinRange {

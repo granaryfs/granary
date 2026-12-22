@@ -253,11 +253,11 @@ use tracing::Instrument as _;
 
 use crate::admission::{
     AdmissionMode, Admitted, Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead,
-    admit_service, is_intent_target, is_publish_target, is_status_target,
+    admit_service, is_authority_target, is_intent_target, is_publish_target, is_status_target,
 };
 use crate::handlers::{RangeFuture, RangeReader, dispatch_with_reader};
 use crate::policy::VerifyPolicy;
-use crate::wire::{Outcome, ResponseBody, Status};
+use crate::wire::{Outcome, Resource, ResponseBody, Status};
 
 // ------------------------------------------------------------- the drain
 
@@ -2607,16 +2607,8 @@ where
                     .map_or(parts.uri.path(), |p| p.as_str()),
                 base,
             );
-        let status_target = authority.and_then(|a| a.handle.as_ref()).is_some()
-            && is_status_target(
-                parts
-                    .uri
-                    .path_and_query()
-                    .map_or(parts.uri.path(), |p| p.as_str()),
-                base,
-            );
         let mut principal = None;
-        let mut response = answer(
+        let response = answer(
             store,
             range_reader,
             base,
@@ -2642,11 +2634,20 @@ where
                     .map_or(parts.uri.path(), |p| p.as_str()),
                 base,
             );
-        if publish_target || status_target || intent_target {
-            response
-                .headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        }
+        // Publish, status and intent responses take `no-store` from their
+        // `Outcome` (§6), and this transport adds no directive of its own.
+        // Debug builds check that the field is there.
+        debug_assert!(
+            !is_authority_target(
+                parts
+                    .uri
+                    .path_and_query()
+                    .map_or(parts.uri.path(), |p| p.as_str()),
+                base,
+            ) || response.headers().get(CACHE_CONTROL)
+                == Some(&HeaderValue::from_static("no-store")),
+            "an authority response reached the wire without no-store"
+        );
         if let Some(authority) = authority
             && let Some(reason) = response.extensions().get::<crate::wire::ErrorToken>()
         {
@@ -2931,7 +2932,10 @@ where
             return status::answer(handle, volume, body, &bounds).await;
         }
         let drain = drain_to_budget(body, bounds.budget).await;
-        return render(Outcome::unknown_target(), drain);
+        return render(
+            Outcome::unknown_target().refused_on(admitted.resource()),
+            drain,
+        );
     }
 
     answer_intent_or_other(
@@ -2982,7 +2986,10 @@ where
     } = admitted.operation()
     {
         let Some(authority) = bounds.authority else {
-            return render(Outcome::unknown_target(), Drain::Drained);
+            return render(
+                Outcome::unknown_target().refused_on(Resource::Intent),
+                Drain::Drained,
+            );
         };
         // Enrollment refresh is readback work too: the shared pool and
         // permit-wait bound it before any principal lookup or intent access.
@@ -2993,13 +3000,13 @@ where
         .await
         else {
             let drain = drain_to_budget(body, bounds.budget).await;
-            return render(Outcome::unavailable(), drain);
+            return render(Outcome::unavailable().refused_on(Resource::Intent), drain);
         };
         let principal = match resolve_write_principal(extensions, &authority.reader).await {
             Ok(principal) => principal,
             Err(error) => {
                 return render(
-                    error.outcome(),
+                    error.outcome().refused_on(Resource::Intent),
                     if declared_len == Some(0) {
                         Drain::Drained
                     } else {
@@ -3013,7 +3020,10 @@ where
             capture.authenticated_request(principal.principal, admitted.operation());
         }
         let Some(handle) = authority.handle.as_ref() else {
-            return render(Outcome::unknown_target(), Drain::Drained);
+            return render(
+                Outcome::unknown_target().refused_on(Resource::Intent),
+                Drain::Drained,
+            );
         };
         let outcome = match intent_within(
             bounds.reply_deadline(),
@@ -3031,7 +3041,8 @@ where
         {
             Some(outcome) => outcome,
             None => Outcome::unavailable(),
-        };
+        }
+        .refused_on(Resource::Intent);
         let resident = u64::try_from(outcome.body_capacity()).unwrap_or(u64::MAX);
         if let Some(charge) = bounds.read_budget.take(resident) {
             drop(read_permit);
@@ -3039,7 +3050,7 @@ where
             return render_charged(outcome, drain, Some(charge));
         }
         let drain = shed_then_drain(outcome, Some(read_permit), body, bounds.budget).await;
-        return render(Outcome::unavailable(), drain);
+        return render(Outcome::unavailable().refused_on(Resource::Intent), drain);
     }
 
     match write_cap(admitted.operation()) {
@@ -3138,6 +3149,7 @@ where
             }
         }
         Some(cap) => {
+            let resource = admitted.resource();
             let write = match admit_write(
                 bounds.authority,
                 bounds.capture,
@@ -3157,7 +3169,7 @@ where
                     } else {
                         Drain::Overflowed
                     };
-                    return render(outcome, drain);
+                    return render(outcome.refused_on(resource), drain);
                 }
             };
             accept_and_dispatch(
@@ -3339,9 +3351,15 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let admitted = &write.admitted;
+    // Every refusal below is answered on this resource; for an authority
+    // resource that carries its directive (§6).
+    let resource = admitted.resource();
     let publish_fields = if matches!(admitted.operation(), Operation::Publish { .. }) {
         let Some(fields) = publish::fields(headers) else {
-            return render(Outcome::bad_request(), Drain::Overflowed);
+            return render(
+                Outcome::bad_request().refused_on(resource),
+                Drain::Overflowed,
+            );
         };
         Some(fields)
     } else {
@@ -3352,7 +3370,7 @@ where
     // arm contributes NOTHING to either counter, stated here and at the
     // process-wide counter's own call site.
     if declared_len.is_some_and(|declared| declared > cap.limit) {
-        return render(cap.refusal(), Drain::Overflowed);
+        return render(cap.refusal().refused_on(resource), Drain::Overflowed);
     }
 
     // 2 — an empty claim on the process budget. It holds nothing until
@@ -3379,30 +3397,48 @@ where
     )
     .await
     else {
-        return render(Outcome::unavailable(), Drain::Overflowed);
+        return render(
+            Outcome::unavailable().refused_on(resource),
+            Drain::Overflowed,
+        );
     };
     // `accept_body` ran to one of its five outcomes below, so this
     // request's counted total is known regardless of which.
     *request_bytes = Some(counted);
     let content = match accepted {
         Accepted::Body(content) => content,
-        Accepted::TooLarge => return render(cap.refusal(), Drain::Overflowed),
-        Accepted::RateLimited(refusal) => return render(refusal.outcome(), Drain::Overflowed),
-        Accepted::BudgetExhausted => return render(Outcome::unavailable(), Drain::Overflowed),
+        Accepted::TooLarge => return render(cap.refusal().refused_on(resource), Drain::Overflowed),
+        Accepted::RateLimited(refusal) => {
+            return render(refusal.outcome().refused_on(resource), Drain::Overflowed);
+        }
+        Accepted::BudgetExhausted => {
+            return render(
+                Outcome::unavailable().refused_on(resource),
+                Drain::Overflowed,
+            );
+        }
         // The peer broke its own message. There is nothing conforming to
         // say about a request that never arrived, and on h1 hyper has
         // already failed the connection, so this response is a value the
         // peer will not read — written rather than left to a panic or an
         // `Infallible` this layer does not have.
-        Accepted::TransportRejected => return render(Outcome::bad_request(), Drain::Overflowed),
+        Accepted::TransportRejected => {
+            return render(
+                Outcome::bad_request().refused_on(resource),
+                Drain::Overflowed,
+            );
+        }
     };
 
     if let Operation::Intent { volume, operation } = admitted.operation() {
         let Some((principal, _)) = &write.authority else {
-            return render(Outcome::internal(), Drain::Drained);
+            return render(Outcome::internal().refused_on(resource), Drain::Drained);
         };
         let Some(handle) = bounds.authority.and_then(|a| a.handle.as_ref()) else {
-            return render(Outcome::unknown_target(), Drain::Drained);
+            return render(
+                Outcome::unknown_target().refused_on(resource),
+                Drain::Drained,
+            );
         };
         let outcome = match intent_within(
             bounds.reply_deadline(),
@@ -3416,18 +3452,18 @@ where
             Some(outcome) => outcome,
             None => Outcome::unavailable(),
         };
-        return render(outcome, Drain::Drained);
+        return render(outcome.refused_on(resource), Drain::Drained);
     }
 
     if let Operation::Publish { volume } = admitted.operation() {
         let Some((principal, _)) = &write.authority else {
-            return render(Outcome::internal(), Drain::Drained);
+            return render(Outcome::internal().refused_on(resource), Drain::Drained);
         };
         let Some(handle) = bounds.authority.and_then(|a| a.handle.as_ref()) else {
-            return render(Outcome::internal(), Drain::Drained);
+            return render(Outcome::internal().refused_on(resource), Drain::Drained);
         };
         let Some((epoch, operation)) = publish_fields else {
-            return render(Outcome::internal(), Drain::Drained);
+            return render(Outcome::internal().refused_on(resource), Drain::Drained);
         };
         let submission = Submission::new(
             principal.tenant.to_tenant(),
@@ -3442,7 +3478,7 @@ where
         let outcome = answer
             .as_ref()
             .map_or_else(Outcome::unavailable, publish::outcome);
-        return render(outcome, Drain::Drained);
+        return render(outcome.refused_on(resource), Drain::Drained);
     }
 
     // 5 — the verify permit, on exactly the requests that verify.

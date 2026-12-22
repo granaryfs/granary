@@ -444,7 +444,7 @@ impl Fx {
         .unwrap()
     }
     pub(super) fn refill(&self, n: i128) {
-        self.clock.set(n * 1_000_000_000);
+        self.clock.set_secs(n);
     }
     pub(super) async fn bytes(&self) -> Vec<Option<Vec<u8>>> {
         let mut out = Vec::new();
