@@ -1739,7 +1739,7 @@ async fn landed_classifier_barrier_sync_failure_is_io_and_writes_nothing() {
 }
 
 #[tokio::test]
-async fn landed_replay_wait_loop_writes_nothing_per_pass() {
+async fn landed_replay_classification_writes_nothing_per_pass() {
     let (scratch, landed, mut local) = landed_replay_store().await;
     let passes = crate::DEFAULT_RESOLUTION_BOUND.as_secs();
     let mut states = vec![publication_files(&scratch.0)];
@@ -2327,11 +2327,11 @@ async fn live_landing_mints_beyond_same_root_ordinary_and_later_send() {
 }
 
 #[test]
-fn landed_replay_wait_accepts_past_and_equal_eligibility_without_panicking() {
+fn landed_replay_delay_ms_accepts_past_and_equal_eligibility_without_panicking() {
     let mut cases = 0;
     for (eligible, expected) in [(900, None), (1_000, None), (1_100, Some(100))] {
         let observed = std::panic::catch_unwind(|| {
-            crate::writable_store::landed_replay_wait(1_000, eligible, 31_000)
+            crate::writable_store::landed_replay_delay_ms(1_000, eligible, 31_000)
         })
         .map_err(|_| "wait panicked")
         .map(|result| result.map_err(|error| error.to_string()));
@@ -2346,10 +2346,10 @@ fn landed_replay_wait_accepts_past_and_equal_eligibility_without_panicking() {
 }
 
 #[test]
-fn landed_replay_wait_refuses_a_retry_beyond_the_start_bound() {
-    let near = crate::writable_store::landed_replay_wait(1_000, 1_100, 31_000)
+fn landed_replay_delay_ms_refuses_a_retry_beyond_the_start_bound() {
+    let near = crate::writable_store::landed_replay_delay_ms(1_000, 1_100, 31_000)
         .map_err(|error| error.to_string());
-    let hostile = crate::writable_store::landed_replay_wait(1_000, 86_400_000, 31_000)
+    let hostile = crate::writable_store::landed_replay_delay_ms(1_000, 86_400_000, 31_000)
         .map_err(|error| error.to_string());
     assert_eq!(
         ((near, hostile), 2),

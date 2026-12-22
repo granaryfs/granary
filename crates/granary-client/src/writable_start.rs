@@ -2446,7 +2446,7 @@ pub(crate) fn drive_inner<R: WritableAuthority, P: OverlayIo>(
         }
         if let Some(replay_deadline) = replay_deadline {
             if let Some(wait) =
-                crate::writable_store::landed_replay_wait(now, eligible, replay_deadline)?
+                crate::writable_store::landed_replay_delay_ms(now, eligible, replay_deadline)?
             {
                 run_before(runtime, deadline, remote.writable_wait(wait))?;
                 continue;
