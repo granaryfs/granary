@@ -88,15 +88,31 @@ check_eof_at_deadline(False)
 check_eof_at_deadline(True)
 
 
-def check_count(root, actual):
-    with screen_with(
+def direct_frame(root, actual):
+    return (
         b"\x1b[2;1HFindings\x1b[K"
         + b"\x1b[3;1HRoot: " + root + ERASE_LINE_TAIL
         + b"\x1b[4;1H" + actual + ERASE_LINE_TAIL
-    ) as screen:
-        expect_refusal(screen, b"Findings", b"Findings: 1")
-        screen.expect(actual, status=b"Findings")
+    )
 
 
-check_count(b"/store", b"Findings: 10")
-check_count(b"/store/Findings: 1", b"Findings: 2")
+def picker_frame(root, actual):
+    # The folder picker shows the count in its details pane, without a status.
+    return (
+        b"\x1b[5;1H> store two\x1b[5;61HRoot: " + root + ERASE_LINE_TAIL
+        + b"\x1b[9;61H" + actual + ERASE_LINE_TAIL
+    )
+
+
+def check_count(frame, status, *context):
+    for root, actual in (
+        (b"/store", b"Findings: 10"),
+        (b"/store/Findings: 1", b"Findings: 2"),
+    ):
+        with screen_with(frame(root, actual)) as screen:
+            expect_refusal(screen, status, *context, b"Findings: 1")
+            screen.expect(*context, actual, status=status)
+
+
+check_count(direct_frame, b"Findings")
+check_count(picker_frame, None, b"> store two")
