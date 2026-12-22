@@ -72,7 +72,10 @@ class Terminal(Screen):
                 modes = list(original)
                 modes[3] &= ~termios.ECHO
                 termios.tcsetattr(0, termios.TCSANOW, modes)
-                # As the kernel holds them (macOS adds PENDIN).
+                # macOS sets PENDIN when canonical mode returns, and a later
+                # poll for input can clear it. Clear it before recording the
+                # modes, so that is not mistaken for a change by the console.
+                termios.tcflush(0, termios.TCIFLUSH)
                 owner["modes"] = termios.tcgetattr(0)
 
             signal.signal(signal.SIGUSR1, take_terminal_now)
