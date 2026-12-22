@@ -40,12 +40,14 @@ pub(crate) struct Snapshot {
 }
 
 #[cfg(test)]
-pub(crate) static SNAPSHOT_CLONES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    /// How many snapshots this thread has cloned.
+    pub(crate) static SNAPSHOT_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 #[cfg(test)]
 impl Clone for Snapshot {
     fn clone(&self) -> Self {
-        SNAPSHOT_CLONES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SNAPSHOT_CLONES.set(SNAPSHOT_CLONES.get() + 1);
         Self {
             volume: self.volume.clone(),
             epoch: self.epoch,
