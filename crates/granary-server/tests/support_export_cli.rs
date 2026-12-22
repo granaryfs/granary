@@ -245,13 +245,36 @@ fn support_export_usage_and_help() {
             (
                 output.status.code(),
                 String::from_utf8_lossy(&output.stderr)
-                    .contains("support-export --support-dir S --state-dir D --out A")
+                    .contains("support-export --support-dir S --state-dir D --out A"),
+                String::from_utf8_lossy(&output.stderr).contains("--output is an alias of --out")
             ),
-            (Some(64), true),
+            (Some(64), true, true),
             "{}",
             diagnostic(&output)
         );
     }
+}
+
+#[test]
+fn support_export_output_alias_publishes_the_same_archive() {
+    let fx = Fixture::new();
+    let expected = fx.positive();
+    let output = Command::new(env!("CARGO_BIN_EXE_granary-server"))
+        .env_clear()
+        .args(["support-export", "--support-dir"])
+        .arg(&fx.support)
+        .arg("--state-dir")
+        .arg(&fx.state)
+        .arg("--output")
+        .arg(&fx.out)
+        .arg("--accept-unsupported-filesystem")
+        .guarded_output()
+        .unwrap();
+    outcome(&output, 0, "", true, &fx.out);
+    let archive = SupportArchive::decode(&std::fs::read(&fx.out).unwrap())
+        .unwrap_or_else(|e| panic!("{e}: {}", diagnostic(&output)));
+    // The manifest records when each export ran, so only the members match.
+    assert_eq!(archive.members, expected.members, "{}", diagnostic(&output));
 }
 
 #[test]
@@ -277,8 +300,16 @@ fn support_export_duplicate_flags() {
             vec!["--accept-unsupported-filesystem".into()],
             "repeated filesystem acknowledgement",
         ),
+        (
+            vec!["--out".into(), fx.out.as_os_str().to_owned()],
+            "repeated flag",
+        ),
+        (
+            vec!["--output".into(), fx.out.as_os_str().to_owned()],
+            "repeated flag",
+        ),
     ];
-    assert_eq!(cases.len(), 3);
+    assert_eq!(cases.len(), 5);
     for (args, reason) in cases {
         let output = fx.command().args(args).guarded_output().unwrap();
         assert_eq!(

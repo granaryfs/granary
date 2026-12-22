@@ -15,6 +15,7 @@ sudo -u granary granary-server initialise \
   --state-dir /var/lib/granary/authority --volume software
 ```
 
+`init` and `initialize` are aliases of `initialise` and run the same command.
 `--state-dir` must be absolute. The descriptor walk refuses symbolic links,
 untrusted writable ancestors, incorrect ownership and a state directory with
 any group or other access. The command holds the same exclusive, nonblocking

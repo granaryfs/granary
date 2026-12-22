@@ -866,7 +866,7 @@ fn command_line_code(
                 Some(String::from_utf8_lossy(&diagnostic).into_owned()),
             )
         }
-        Some("initialise" | "unfence") => (
+        Some("initialise" | "init" | "initialize" | "unfence") => (
             granary_server::run_lifecycle_command_line(
                 args,
                 &mut OsSecureRandom::new(),
