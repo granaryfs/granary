@@ -101,7 +101,7 @@ impl BoundMount {
         use granary_fuse::MountBackend as _;
         self.with_mount(|mount| mount.overlay_close(object).unwrap());
     }
-    fn read(&self, path: &[u8]) -> Option<Result<Vec<u8>, granary_fuse::WriteError>> {
+    pub(super) fn read(&self, path: &[u8]) -> Option<Result<Vec<u8>, granary_fuse::WriteError>> {
         use granary_fuse::MountBackend as _;
         self.with_mount(|mount| {
             let object = mount
@@ -246,6 +246,72 @@ fn adoption_checks_every_precondition_before_the_floor_moves() {
     }
     assert_eq!(observed, expected, "(case, outcome, nothing moved)");
     assert_eq!(observed.len(), 15);
+}
+
+/// A first write refused after its copy-up leaves the copy-up alone, which
+/// defers a newer head. The driver commits it alone, the mount moves past the
+/// head, and the file keeps its bytes.
+#[test]
+fn a_refused_first_write_does_not_hold_the_mount_behind_a_head() {
+    use granary_fuse::{MountBackend as _, OverlayMutation as M};
+    let fixture = BoundMount::new();
+    disjoint_head(&fixture.tree, &fixture.runtime);
+    let head = fixture.tree.seq + 1;
+    let refused = fixture.with_mount(|mount| {
+        let object = mount.overlay_open(&path_names(b"f.txt")).unwrap().unwrap();
+        mount.prepare_object(object).unwrap();
+        // Past the overlay's whole capacity.
+        let refused = mount.overlay_mutate(M::BoundWrite {
+            object,
+            offset: 1 << 40,
+            bytes: b"refused",
+            append: false,
+        });
+        mount.overlay_close(object).unwrap();
+        refused
+    });
+    let deferred = outcome(&fixture.adopt(head));
+    let pinned = fixture.pin_seq();
+    std::thread::scope(|threads| {
+        let engine = fixture.engine.clone();
+        let driver = threads.spawn(|| {
+            fixture
+                .runtime
+                .block_on(engine.drive_live(crate::SyncOptions::default(), Entropy(93)))
+        });
+        let moved = eventually(|| fixture.pin_seq() == Some(head + 1));
+        fixture
+            .mediator()
+            .with(|store| {
+                store.close_mutations();
+                Ok(())
+            })
+            .unwrap();
+        fixture.engine.floor_changed_for_test().notify_waiters();
+        assert_eq!(
+            (moved, driver.join().unwrap()),
+            (true, crate::LiveEnd::Latched)
+        );
+    });
+    assert_eq!(
+        (
+            refused,
+            deferred,
+            pinned,
+            fixture.engine.live_constructions_for_test(),
+            fixture.read(b"f.txt"),
+        ),
+        (
+            Some(Err(granary_fuse::WriteError::Backend(
+                granary_fuse::MountError::NoSpace
+            ))),
+            outcome(&Ok(Adopted::Deferred)),
+            Some(fixture.tree.seq),
+            1,
+            Some(Ok(FILE_CONTENT.to_vec())),
+        ),
+        "(the write, the adoption, the pin while the copy-up stood, constructions, the file)"
+    );
 }
 
 /// A head whose time the kernel cannot hold is refused, and the view stays

@@ -1364,28 +1364,33 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
         if size.is_some_and(|size| size > granary_core::overlay_journal::SIZE_MAX) {
             return Err(E::TooBig);
         }
-        let truncation = if let Some(size) = size {
+        if size.is_some() {
             self.materialize(&mut node)?;
             if node.path != path {
                 return Err(E::Missing);
             }
-            Some((self.staged(&node)?, size))
-        } else {
-            None
-        };
+        }
         let exec = exec.filter(|exec| *exec != node.exec);
         let change = exec
             .map(|exec| journal_location(&node.path).map(|at| (exec, at)))
             .transpose()?;
-        let (truncated, result) = set_size_and_exec(&self.mediator, truncation, change);
-        if let (Some((stage, size)), true) = (truncation, truncated) {
-            node.stage_id = Some(stage);
-            node.size = size;
-            if let Some(held) = self.objects.get_mut(&node.inode) {
-                held.node.size = size;
+        let result = if let Some(size) = size {
+            let mut truncated = false;
+            let (stage, result) = self.change_staged(&node, |overlay, stage| {
+                set_size_and_exec(overlay, stage, size, change, &mut truncated)
+            });
+            if truncated {
+                node.stage_id = stage;
+                node.size = size;
+                if let Some(held) = self.objects.get_mut(&node.inode) {
+                    held.node.size = size;
+                }
             }
-        }
-        result.map_err(|error| write_error(&error))?;
+            result
+        } else {
+            set_exec(&self.mediator, change)
+        };
+        result?;
         if let Some(exec) = exec {
             node.exec = exec;
             if let Some(held) = self.objects.get_mut(&node.inode) {
@@ -2686,33 +2691,109 @@ fn overlay_node(entry: OverlayEntry) -> granary_fuse::OverlayNode {
     }
 }
 
-/// Truncate a stage and record an exec change in one transaction, so a
-/// shutdown's latch finds neither or both, and say whether the truncate
-/// landed beside the transaction's result. Nothing to do runs no
-/// transaction.
-fn set_size_and_exec<P: OverlayIo>(
+/// Where [`change_staged`] finds a file's stage.
+enum StageSource {
+    Stage(u64),
+    CopyUp(granary_core::overlay_journal::Location),
+}
+
+/// Give `node` a stage and run `change` on it in one acquisition of the
+/// mediator. When `change` succeeds, a seal or a shutdown's latch, which take
+/// the mediator too, finds the copy-up together with the change, or neither.
+/// A file with no stage is copied up from content that is already local.
+/// `handles` moves that many open handles, and the holds of any lease, onto
+/// the stage first; `None` leaves the holds as they are.
+///
+/// Nothing is rolled back. The stage comes back beside the result once the
+/// file is staged and held, even when `change` then refuses: the copy-up, the
+/// holds and whatever `change` had already journaled stay. The copy-up and
+/// the change are separate journal appends, so a crash can fall between them
+/// and leave the first alone.
+fn change_staged<P: OverlayIo, T>(
     mediator: &SharedWritableStore<P>,
-    truncation: Option<(u64, u64)>,
-    exec: Option<(bool, granary_core::overlay_journal::Location)>,
-) -> (bool, Result<(), CoordinationError>) {
-    if truncation.is_none() && exec.is_none() {
-        return (false, Ok(()));
-    }
-    let mut truncated = false;
-    let result = mediator.overlay_transaction(|overlay| {
-        if let Some((stage, size)) = truncation {
-            overlay.truncate(stage, size)?;
-            truncated = true;
+    completions: &mut CompletionTokens,
+    node: &OverlayEntry,
+    handles: Option<u64>,
+    change: impl FnOnce(&mut crate::WritableOverlay<'_, P>, u64) -> Result<T, OverlayError>,
+) -> (Option<u64>, Result<T, granary_fuse::WriteError>) {
+    let source = match node.stage_id {
+        Some(stage) => StageSource::Stage(stage),
+        None => match journal_location(&node.path) {
+            Ok(at) => StageSource::CopyUp(at),
+            Err(error) => return (None, Err(error)),
+        },
+    };
+    let mut copying = false;
+    let mut staged = None;
+    let result = mediator.with(|store| {
+        store.guard_view()?;
+        let stage = match source {
+            StageSource::Stage(stage) => stage,
+            StageSource::CopyUp(at) => {
+                copying = true;
+                let stage = store.overlay_transaction(|overlay| overlay.copy_up(at))?;
+                copying = false;
+                stage
+            }
+        };
+        if let Some(handles) = handles {
+            store.promote_holds(node, handles)?;
         }
-        if let Some((exec, at)) = exec {
-            overlay.namespace_record(granary_core::overlay_journal::Record::SetattrExec {
-                at,
-                exec,
-            })?;
-        }
-        Ok(())
+        staged = Some(stage);
+        store.overlay_transaction(|overlay| change(overlay, stage))
     });
-    (truncated, result)
+    if copying
+        && matches!(
+            result,
+            Err(CoordinationError::Overlay(
+                OverlayError::ContentUnavailable | OverlayError::ContentCorrupt
+            ))
+        )
+        && let OverlayKind::File {
+            content: Some(content),
+        } = node.kind
+    {
+        completions.remove(content);
+    }
+    (staged, result.map_err(|error| write_error(&error)))
+}
+
+/// Truncate a stage and record an exec change, if there is one, in the
+/// caller's transaction. When both succeed, a shutdown's latch finds neither
+/// or both. Nothing is rolled back: `truncated` is set once the truncate
+/// lands, and the truncate stays when the exec change then refuses. The two
+/// are separate journal appends, so a crash can fall between them.
+fn set_size_and_exec<P: OverlayIo>(
+    overlay: &mut crate::WritableOverlay<'_, P>,
+    stage: u64,
+    size: u64,
+    exec: Option<(bool, granary_core::overlay_journal::Location)>,
+    truncated: &mut bool,
+) -> Result<(), OverlayError> {
+    overlay.truncate(stage, size)?;
+    *truncated = true;
+    if let Some((exec, at)) = exec {
+        overlay
+            .namespace_record(granary_core::overlay_journal::Record::SetattrExec { at, exec })?;
+    }
+    Ok(())
+}
+
+/// Record an exec change on its own. Nothing to do runs no transaction.
+fn set_exec<P: OverlayIo>(
+    mediator: &SharedWritableStore<P>,
+    exec: Option<(bool, granary_core::overlay_journal::Location)>,
+) -> Result<(), granary_fuse::WriteError> {
+    let Some((exec, at)) = exec else {
+        return Ok(());
+    };
+    mediator
+        .overlay_transaction(|overlay| {
+            overlay
+                .namespace_record(granary_core::overlay_journal::Record::SetattrExec { at, exec })
+                .map(|_| ())
+        })
+        .map_err(|error| write_error(&error))
 }
 
 fn journal_location(
@@ -2895,28 +2976,25 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         result
     }
 
-    fn bound_stage(
+    /// [`change_staged`] for an open object, which keeps the stage and its
+    /// holds even when `change` refuses.
+    fn bound_change<T>(
         mediator: &SharedWritableStore<P>,
         completions: &mut CompletionTokens,
         held: &mut OpenObject,
-    ) -> Result<u64, granary_fuse::WriteError> {
-        let stage = if let Some(stage) = held.node.stage_id {
-            stage
-        } else if held.attached {
-            let at = journal_location(&held.node.path)?;
-            Self::copy_up(mediator, completions, &held.node, at)?
-        } else {
+        change: impl FnOnce(&mut crate::WritableOverlay<'_, P>, u64) -> Result<T, OverlayError>,
+    ) -> Result<T, granary_fuse::WriteError> {
+        if !held.attached && held.node.stage_id.is_none() {
             return Err(granary_fuse::WriteError::Invalid);
-        };
-        if held.attached && !held.stage_holds {
-            // Every handle keeps its hold on the single shared stage.
-            mediator
-                .promote_holds(&held.node, held.handles)
-                .map_err(|error| write_error(&error))?;
-            held.node.stage_id = Some(stage);
+        }
+        // Every handle keeps its hold on the single shared stage.
+        let handles = (held.attached && !held.stage_holds).then_some(held.handles);
+        let (staged, result) = change_staged(mediator, completions, &held.node, handles, change);
+        if handles.is_some() && staged.is_some() {
+            held.node.stage_id = staged;
             held.stage_holds = true;
         }
-        Ok(stage)
+        result
     }
 
     fn bound_file_effect(
@@ -2957,32 +3035,34 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
             if held.attached && bytes.is_empty() {
                 return Ok(());
             }
-            let stage = Self::bound_stage(mediator, completions, held)?;
-            mediator
-                .overlay_transaction(|overlay| overlay.write(stage, offset, bytes))
-                .map_err(|error| write_error(&error))?;
+            Self::bound_change(mediator, completions, held, |overlay, stage| {
+                overlay.write(stage, offset, bytes)
+            })?;
             if !bytes.is_empty() {
                 new_size = new_size.max(end);
             }
         }
-        let truncation = if let Some(size) = size {
-            if size > granary_core::overlay_journal::SIZE_MAX {
-                return Err(E::TooBig);
-            }
-            Some((Self::bound_stage(mediator, completions, held)?, size))
-        } else {
-            None
-        };
+        if size.is_some_and(|size| size > granary_core::overlay_journal::SIZE_MAX) {
+            return Err(E::TooBig);
+        }
         let exec = exec.filter(|exec| held.attached && *exec != held.node.exec);
         let change = exec
             .map(|exec| journal_location(&held.node.path).map(|at| (exec, at)))
             .transpose()?;
-        let (truncated, result) = set_size_and_exec(mediator, truncation, change);
-        if let (Some((_, size)), true) = (truncation, truncated) {
-            new_size = size;
-        }
+        let result = if let Some(size) = size {
+            let mut truncated = false;
+            let result = Self::bound_change(mediator, completions, held, |overlay, stage| {
+                set_size_and_exec(overlay, stage, size, change, &mut truncated)
+            });
+            if truncated {
+                new_size = size;
+            }
+            result
+        } else {
+            set_exec(mediator, change)
+        };
         held.node.size = new_size;
-        result.map_err(|error| write_error(&error))?;
+        result?;
         if let Some(exec) = exec {
             held.node.exec = exec;
         }
@@ -3253,47 +3333,43 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         Ok(())
     }
 
-    fn copy_up(
-        mediator: &SharedWritableStore<P>,
-        completions: &mut CompletionTokens,
-        node: &OverlayEntry,
-        at: granary_core::overlay_journal::Location,
-    ) -> Result<u64, granary_fuse::WriteError> {
-        let result = mediator.overlay_transaction(|overlay| overlay.copy_up(at));
-        if matches!(
-            result,
-            Err(CoordinationError::Overlay(
-                OverlayError::ContentUnavailable | OverlayError::ContentCorrupt
-            ))
-        ) && let OverlayKind::File {
-            content: Some(content),
-        } = node.kind
-        {
-            completions.remove(content);
+    /// Whether an open object or a sync's lease still needs the file at
+    /// `inode` once its name is gone.
+    fn open_or_leased(&self, inode: u64) -> Result<bool, granary_fuse::WriteError> {
+        if self.objects.contains_key(&inode) {
+            return Ok(true);
         }
-        result.map_err(|error| write_error(&error))
+        self.mediator
+            .leased(inode)
+            .map_err(|error| write_error(&error))
     }
 
-    fn staged(&mut self, node: &OverlayEntry) -> Result<u64, granary_fuse::WriteError> {
-        let stage = if let Some(stage) = node.stage_id {
-            stage
-        } else {
-            let at = journal_location(&node.path)?;
-            Self::copy_up(&self.mediator, &mut self.completion_tokens, node, at)?
-        };
+    /// [`change_staged`] for the file at `node`, whose open object, if it has
+    /// one, keeps the stage and its holds even when `change` refuses.
+    fn change_staged<T>(
+        &mut self,
+        node: &OverlayEntry,
+        change: impl FnOnce(&mut crate::WritableOverlay<'_, P>, u64) -> Result<T, OverlayError>,
+    ) -> (Option<u64>, Result<T, granary_fuse::WriteError>) {
         let handles = self
             .objects
             .get(&node.inode)
             .filter(|object| !object.stage_holds)
             .map_or(0, |object| object.handles);
-        self.mediator
-            .promote_holds(node, handles)
-            .map_err(|error| write_error(&error))?;
-        if let Some(object) = self.objects.get_mut(&node.inode) {
-            object.node.stage_id = Some(stage);
+        let (staged, result) = change_staged(
+            &self.mediator,
+            &mut self.completion_tokens,
+            node,
+            Some(handles),
+            change,
+        );
+        if staged.is_some()
+            && let Some(object) = self.objects.get_mut(&node.inode)
+        {
+            object.node.stage_id = staged;
             object.stage_holds = true;
         }
-        Ok(stage)
+        (staged, result)
     }
 
     #[expect(
@@ -3383,10 +3459,8 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
                 if bytes.is_empty() {
                     return Ok(());
                 }
-                let stage = self.staged(&node)?;
-                self.mediator
-                    .overlay_transaction(|overlay| overlay.write(stage, offset, bytes).map(|_| ()))
-                    .map_err(|error| write_error(&error))?;
+                self.change_staged(&node, |overlay, stage| overlay.write(stage, offset, bytes))
+                    .1?;
             }
             M::Setattr { path, size, exec } => {
                 let node = self.path_entry(path)?;
@@ -3396,16 +3470,18 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
                 if size.is_some_and(|size| size > SIZE_MAX) {
                     return Err(E::TooBig);
                 }
-                let truncation = size
-                    .map(|size| self.staged(&node).map(|stage| (stage, size)))
-                    .transpose()?;
                 let change = exec
                     .filter(|exec| *exec != node.exec)
                     .map(|exec| journal_location(path).map(|at| (exec, at)))
                     .transpose()?;
-                set_size_and_exec(&self.mediator, truncation, change)
-                    .1
-                    .map_err(|error| write_error(&error))?;
+                if let Some(size) = size {
+                    self.change_staged(&node, |overlay, stage| {
+                        set_size_and_exec(overlay, stage, size, change, &mut false)
+                    })
+                    .1?;
+                } else {
+                    set_exec(&self.mediator, change)?;
+                }
             }
             M::Remove { path, directory } => {
                 let (at, node) = self.child_entry(path)?;
@@ -3419,18 +3495,23 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
                     }
                     (OverlayKind::Directory, false) => return Err(E::IsDirectory),
                     (_, true) => return Err(E::NotDirectory),
-                    (OverlayKind::File { .. }, false) => DeleteKind::File {
-                        stage_id: if self.objects.contains_key(&node.inode)
-                            || self
-                                .mediator
-                                .leased(node.inode)
-                                .map_err(|error| write_error(&error))?
-                        {
-                            Some(self.staged(&node)?)
-                        } else {
-                            node.stage_id
-                        },
-                    },
+                    (OverlayKind::File { .. }, false) => {
+                        if self.open_or_leased(node.inode)? {
+                            return self
+                                .change_staged(&node, |overlay, stage| {
+                                    let kind = DeleteKind::File {
+                                        stage_id: Some(stage),
+                                    };
+                                    overlay
+                                        .namespace_record(Record::Delete { at, kind })
+                                        .map(|_| ())
+                                })
+                                .1;
+                        }
+                        DeleteKind::File {
+                            stage_id: node.stage_id,
+                        }
+                    }
                     (OverlayKind::Symlink { .. }, false) => DeleteKind::Symlink,
                 };
                 self.mediator
@@ -3472,13 +3553,18 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
                 }
                 if let Some(target) = &target
                     && matches!(target.kind, OverlayKind::File { .. })
-                    && (self.objects.contains_key(&target.inode)
-                        || self
-                            .mediator
-                            .leased(target.inode)
-                            .map_err(|error| write_error(&error))?)
+                    && self.open_or_leased(target.inode)?
                 {
-                    self.staged(target)?;
+                    return self
+                        .change_staged(target, |overlay, _| {
+                            overlay
+                                .namespace_record(Record::Replace {
+                                    from: from_at,
+                                    to: to_at,
+                                })
+                                .map(|_| ())
+                        })
+                        .1;
                 }
                 let record = if target.is_some() {
                     Record::Replace {
