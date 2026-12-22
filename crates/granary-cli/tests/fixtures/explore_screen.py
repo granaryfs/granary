@@ -19,18 +19,22 @@ UPDATE = re.compile(re.escape(BEGIN_FRAME) + rb"(.*?)" + re.escape(END_FRAME), r
 POSITION = re.compile(rb"\x1b\[(\d+);\d+H")
 ERASE_LINE_TAIL = b"\x1b[K"
 CLEAR = b"\x1b[2J"
-FINDINGS_ROW = re.compile(rb"\x1b\[\d+;1H(Findings: \d+)" + re.escape(ERASE_LINE_TAIL))
+# The count is a whole cell: the direct verify view prints it at column 1,
+# the folder picker in its details pane.
+FINDINGS_CELL = re.compile(rb"\x1b\[\d+;\d+H(Findings: \d+)" + re.escape(ERASE_LINE_TAIL))
 
 
 def resize(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def verify_contains(frame, needle):
+def verify_contains(frame, needle, wrapped=True):
     if needle.startswith(b"Findings: "):
         # The count follows the root, which can itself wrap across rows.
-        counts = FINDINGS_ROW.findall(frame)
+        counts = FINDINGS_CELL.findall(frame)
         return bool(counts) and counts[-1] == needle
+    if not wrapped:
+        return needle in frame
     # A diagnostic may wrap at any column depending on TMPDIR.
     return needle in POSITION.sub(b"", frame).replace(ERASE_LINE_TAIL, b"")
 
@@ -102,8 +106,10 @@ class Screen:
     def expect(self, *needles, status=None, absent=(), entered=0, raw_update=False):
         """Match a fresh frame and return its displayed rows or raw update.
 
-        Direct verify puts its status on row two. After a suspend, require
-        the requested number of alternate screen entries before matching.
+        Direct verify puts its status on row two. A findings count must be
+        a whole cell, so Findings: 10 does not satisfy Findings: 1. After a
+        suspend, require the requested number of alternate screen entries
+        before matching.
         """
         def matches(frame, update, end):
             if end <= self.seen or self.screen.count(ENTER) < entered:
@@ -115,7 +121,7 @@ class Screen:
                     return
                 if not all(verify_contains(frame, needle) for needle in needles):
                     return
-            elif not all(needle in frame for needle in needles):
+            elif not all(verify_contains(frame, needle, wrapped=False) for needle in needles):
                 return
             self.seen = end
             return update if raw_update else frame
