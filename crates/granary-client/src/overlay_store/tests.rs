@@ -1502,8 +1502,7 @@ fn the_flush_makes_the_stage_bind_durable_before_its_mark() {
     let mut outcomes = Vec::new();
     for flushed in [true, false] {
         let mut f = Fixture::new();
-        let id = f.create();
-        f.write(id, b"synced bytes");
+        let id = projection::create_at(&mut f, "f", b"synced bytes");
         let token = f.overlay.capture(&mut f.store, &f.owner, id).unwrap();
         if flushed {
             f.overlay
