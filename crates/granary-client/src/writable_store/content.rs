@@ -304,6 +304,34 @@ impl<P: OverlayIo> WritableStore<P> {
         Ok(())
     }
 
+    /// Move `handles` open handles and the holds of any lease onto the stage
+    /// at `node`'s path, under a lock the caller already holds.
+    ///
+    /// # Errors
+    /// [`Self::guard_view`]'s refusals, `SyncLeaseExhausted` when the holds
+    /// overflow, or the overlay's own refusal of the stage.
+    pub(crate) fn promote_holds(
+        &mut self,
+        node: &crate::OverlayEntry,
+        handles: u64,
+    ) -> Result<(), CoordinationError> {
+        self.guard_view()?;
+        let leases = self.object_leases.get(&node.inode).copied();
+        let holds = handles
+            .checked_add(
+                leases
+                    .filter(|(_, stage)| stage.is_none())
+                    .map_or(0, |(count, _)| count),
+            )
+            .ok_or_else(|| crate::sync::refused("SyncLeaseExhausted"))?;
+        let stage =
+            self.overlay_transaction(|overlay| overlay.open_stage_holds(&node.path, holds))?;
+        if let Some(lease) = self.object_leases.get_mut(&node.inode) {
+            lease.1 = Some(stage);
+        }
+        Ok(())
+    }
+
     /// Seal the object a lease holds, under a lock the caller already holds;
     /// `None` when a landing replaced the object after the lease was taken.
     pub(crate) fn seal_lease(

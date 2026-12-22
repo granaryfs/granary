@@ -24,7 +24,7 @@ impl std::fmt::Debug for Coverage {
     }
 }
 
-fn record_kind(record: &Record) -> &'static str {
+pub(crate) fn record_kind(record: &Record) -> &'static str {
     match record {
         Record::Create {
             kind: codec::CreateKind::Dir,

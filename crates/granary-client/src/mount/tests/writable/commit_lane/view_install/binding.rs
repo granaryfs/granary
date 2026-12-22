@@ -403,6 +403,93 @@ fn live_driver_starts_only_from_the_production_binding() {
     );
 }
 
+/// The driver never seals a first write's copy-up without the write. The
+/// writer is held right after the acquisition that journals the copy-up,
+/// until the driver has sealed: the seal holds the write too, and one commit
+/// publishes it.
+#[test]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "the lifetime-holding adapter supplies the independent production view handle"
+)]
+fn live_driver_seals_a_first_write_with_its_copy_up() {
+    use super::super::shutdown::{journal_records, once_journaled};
+    use crate::writable_store::sync_engine::LiveState;
+    use granary_core::overlay_journal::Record;
+
+    let (mount, binding) = BoundMount::unbound_live(multi_thread());
+    binding
+        .bind(mount._fs.view_handle(), |mount| mount)
+        .unwrap();
+    let mediator = mount.mediator();
+    let journal = overlay_area(&mount.paths, &input(&mount.tree, &mount.paths)).join("journal");
+    let sealed = Arc::new(Mutex::new(None));
+    {
+        let (sealed, sealing) = (sealed.clone(), journal.clone());
+        once_journaled(
+            journal,
+            Arc::new(|record| matches!(record, Record::StageBind { .. })),
+            Box::new(move || {
+                let boundary = |records: &[(u64, Record)]| {
+                    records.iter().find_map(|(_, record)| match record {
+                        Record::CommitBoundary { through_seq, .. } => Some(*through_seq),
+                        _ => None,
+                    })
+                };
+                eventually(|| boundary(&journal_records(&sealing)).is_some());
+                let records = journal_records(&sealing);
+                let write = records.iter().find_map(|(seq, record)| {
+                    matches!(record, Record::WriteExtent { .. }).then_some(*seq)
+                });
+                *sealed.lock().unwrap() = Some((
+                    write.is_some(),
+                    boundary(&records)
+                        .zip(write)
+                        .is_some_and(|(through, written)| through >= written),
+                ));
+            }),
+        );
+    }
+    mount.write_path(b"f.txt", b"production", false);
+    crate::writable_store::track_acquisitions_for_test(None);
+    let settled = eventually(|| {
+        mount.pin_seq() != Some(1)
+            && matches!(
+                mediator.with(|store| {
+                    store.live_state(
+                        &crate::SyncOptions::default(),
+                        crate::TokioSyncRuntime.now(),
+                    )
+                }),
+                Ok(LiveState::Clean)
+            )
+    });
+    let published: Vec<_> = mount
+        .state
+        .lock()
+        .unwrap()
+        .publications
+        .iter()
+        .map(|bytes| {
+            let root = granary_core::root::decode_root(bytes).unwrap();
+            (root.seq, root.manifest_root != mount.tree.manifest_root)
+        })
+        .collect();
+    assert_eq!(
+        (
+            settled,
+            *sealed.lock().unwrap(),
+            mount.engine.live_constructions_for_test(),
+            published,
+            mount
+                .read(b"f.txt")
+                .map(|read| read.unwrap().starts_with(b"production")),
+        ),
+        (true, Some((true, true)), 1, vec![(2, true)], Some(true)),
+        "(settled, sealed with the write journaled and covered, constructions, published roots with their trees changed, the write served)"
+    );
+}
+
 /// While the install waits for a gate another holder has, the sync runtime
 /// keeps running other work and the engine's state lock stays free: the
 /// gate is taken on the blocking seam, and the state lock only inside it.

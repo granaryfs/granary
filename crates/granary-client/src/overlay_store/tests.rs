@@ -9,7 +9,7 @@ mod bundle;
 mod carry_forward;
 mod commit;
 mod incremental;
-mod indexes;
+pub(crate) mod indexes;
 mod projection;
 pub(crate) mod publish_hold;
 mod queries;

@@ -113,30 +113,6 @@ impl<P: OverlayIo> SharedWritableStore<P> {
         self.with(|store| Ok(store.object_leases.contains_key(&inode)))
     }
 
-    pub(crate) fn promote_holds(
-        &self,
-        node: &crate::OverlayEntry,
-        handles: u64,
-    ) -> Result<(), CoordinationError> {
-        self.with(|store| {
-            store.guard_view()?;
-            let leases = store.object_leases.get(&node.inode).copied();
-            let holds = handles
-                .checked_add(
-                    leases
-                        .filter(|(_, stage)| stage.is_none())
-                        .map_or(0, |(count, _)| count),
-                )
-                .ok_or_else(|| refused("SyncLeaseExhausted"))?;
-            let stage =
-                store.overlay_transaction(|overlay| overlay.open_stage_holds(&node.path, holds))?;
-            if let Some(lease) = store.object_leases.get_mut(&node.inode) {
-                lease.1 = Some(stage);
-            }
-            Ok(())
-        })
-    }
-
     /// Release one object lease hold.
     ///
     /// Drop-only contract: called only on [`ObjectLease`] drop. Poison still

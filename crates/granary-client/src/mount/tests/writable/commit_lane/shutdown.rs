@@ -10,6 +10,8 @@ use crate::sync::{Cause, Cut, MountShutdown as _, Outcome, Shutdown, ShutdownRep
 use granary_core::overlay_ownership::Phase;
 use granary_fuse::{MountBackend as _, OverlayMutation as M};
 
+mod first_change;
+
 /// Entropy a controller draws from, as a mount's one source.
 #[derive(Clone)]
 pub(super) struct SharedEntropy(Arc<Mutex<Entropy>>);
@@ -1675,15 +1677,37 @@ impl SizeAndExec {
     }
 }
 
-/// The records of the journal at `journal`.
-fn journal_records(journal: &Path) -> Vec<granary_core::overlay_journal::Record> {
+/// The records of the journal at `journal`, each with its seq.
+pub(super) fn journal_records(journal: &Path) -> Vec<(u64, granary_core::overlay_journal::Record)> {
     let bytes = std::fs::read(journal).unwrap();
     let mut records = Vec::new();
-    granary_core::overlay_journal::scan_journal_with(&bytes, |_, record| {
-        records.push(record.clone());
+    granary_core::overlay_journal::scan_journal_with(&bytes, |seq, record| {
+        records.push((seq, record.clone()));
     })
     .unwrap();
     records
+}
+
+/// Run `then` right after the first acquisition on this thread that leaves a
+/// record `landed` names in the journal at `journal`.
+pub(super) fn once_journaled(
+    journal: std::path::PathBuf,
+    landed: Arc<dyn Fn(&granary_core::overlay_journal::Record) -> bool>,
+    then: Box<dyn FnOnce()>,
+) {
+    crate::writable_store::track_acquisitions_for_test(Some((
+        1,
+        Box::new(move || {
+            if journal_records(&journal)
+                .iter()
+                .any(|(_, record)| landed(record))
+            {
+                then();
+            } else {
+                once_journaled(journal, landed, then);
+            }
+        }),
+    )));
 }
 
 /// Close `mediator` to mutations right after the first acquisition on this
@@ -1693,24 +1717,18 @@ fn latch_once_journaled(
     journal: std::path::PathBuf,
     landed: Arc<dyn Fn(&granary_core::overlay_journal::Record) -> bool>,
 ) {
-    crate::writable_store::track_acquisitions_for_test(Some((
-        1,
+    once_journaled(
+        journal,
+        landed,
         Box::new(move || {
-            if journal_records(&journal)
-                .iter()
-                .any(|record| landed(record))
-            {
-                mediator
-                    .with(|store| {
-                        store.close_mutations();
-                        Ok(())
-                    })
-                    .unwrap();
-            } else {
-                latch_once_journaled(mediator, journal, landed);
-            }
+            mediator
+                .with(|store| {
+                    store.close_mutations();
+                    Ok(())
+                })
+                .unwrap();
         }),
-    )));
+    );
 }
 
 impl EngineMount {
@@ -1764,9 +1782,10 @@ fn a_size_and_exec_setattr_is_one_transaction() {
     assert_eq!(cases, 3);
 }
 
-/// A latch set right after a write's copy-up refuses the write itself: the
-/// stage the copy-up made holds the base's bytes and nothing else, so the
-/// commit carries the file as it was.
+/// A latch set after a copy-up and before any write, here with a truncate to
+/// the file's own size as the change that needed the copy-up, refuses the
+/// write that follows. No write is journaled, and the commit publishes the
+/// base's tree, whose `f.txt` holds `FILE_CONTENT`.
 #[test]
 fn a_latch_after_a_copy_up_refuses_the_write() {
     use granary_core::overlay_journal::Record;
@@ -1778,18 +1797,28 @@ fn a_latch_after_a_copy_up_refuses_the_write() {
         .prepare_overlay(&file)
         .unwrap();
     let staged = fixture.staging().len();
-    latch_once_journaled(
-        fixture.mediator(),
-        fixture.journal(),
-        Arc::new(|record| matches!(record, Record::StageBind { .. })),
-    );
+    fixture
+        .ready
+        .backend_for_test()
+        .overlay_mutate(M::Setattr {
+            path: &file,
+            size: Some(FILE_CONTENT.len() as u64),
+            exec: None,
+        })
+        .unwrap();
+    fixture
+        .mediator()
+        .with(|store| {
+            store.close_mutations();
+            Ok(())
+        })
+        .unwrap();
     let refused = fixture.ready.backend_for_test().overlay_mutate(M::Write {
         path: &file,
         offset: 0,
         bytes: b"refused",
         append: false,
     });
-    crate::writable_store::track_acquisitions_for_test(None);
     let made = fixture.staging().len() - staged;
     let written = fixture
         .records()
@@ -1798,6 +1827,17 @@ fn a_latch_after_a_copy_up_refuses_the_write() {
     let before = fixture.registration_count();
     let outcome = fixture.shut_down();
     let registered = fixture.registered(before);
+    let published = fixture
+        .state
+        .lock()
+        .unwrap()
+        .publications
+        .last()
+        .map(|bytes| {
+            granary_core::root::decode_root(bytes)
+                .unwrap()
+                .manifest_root
+        });
     assert_eq!(
         (
             refused,
@@ -1807,13 +1847,15 @@ fn a_latch_after_a_copy_up_refuses_the_write() {
             registered
                 .last()
                 .and_then(|files| files.get(b"f.txt".as_slice()).copied()),
+            published,
         ),
         (
             Err(CLOSING),
             1,
             false,
             Outcome::Committed(2),
-            Some(FILE_CONTENT.len() as u64)
+            Some(FILE_CONTENT.len() as u64),
+            Some(fixture.tree.manifest_root),
         )
     );
 }

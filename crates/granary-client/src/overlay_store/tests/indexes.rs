@@ -3,7 +3,7 @@
 
 use super::*;
 
-mod corpus;
+pub(crate) mod corpus;
 mod oracle;
 mod publication;
 mod rebuild;
