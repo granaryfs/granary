@@ -226,6 +226,60 @@ fn head_checks_identity_before_it_reads_a_signature() {
     ));
 }
 
+// --------------------------------------------- the signature rule alone
+
+/// `check_signatures` applied directly, to a caller's own decode: it
+/// accepts the root its trusted key signed and gives the same two
+/// refusals `check_head` does.
+#[test]
+fn signatures_alone_accept_a_trusted_slot_and_refuse_as_the_head_check_does() {
+    let (trusted, stranger) = (key(1), key(9));
+    let bytes = first_root(&[&trusted]);
+    let doc = root::decode_root(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        check_signatures(&doc, &bytes, &keys_of(&[&trusted])),
+        Ok(())
+    );
+    assert_eq!(
+        check_signatures(&doc, &bytes, &keys_of(&[&stranger])),
+        Err(HeadError::NoTrustedSlot)
+    );
+
+    let mut tampered = bytes.clone();
+    let last_prefix_byte = root::signed_prefix(&bytes)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .len()
+        - 1;
+    tampered[last_prefix_byte] ^= 0x01;
+    assert_eq!(
+        check_signatures(&doc, &tampered, &keys_of(&[&trusted])),
+        Err(HeadError::BadSignature {
+            key_id: trusted.key_id()
+        }),
+        "the signature is checked over the bytes passed in, not over the decoded document"
+    );
+}
+
+/// The one `Identity` refusal `check_signatures` can give: bytes with no
+/// signed prefix, which a caller holding a strict decode never passes but
+/// a caller passing the wrong buffer can.
+#[test]
+fn signatures_alone_refuse_bytes_with_no_signed_prefix() {
+    let k = key(1);
+    let bytes = first_root(&[&k]);
+    let doc = root::decode_root(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    for short in [&bytes[..0], &bytes[..3]] {
+        assert!(
+            matches!(
+                check_signatures(&doc, short, &keys_of(&[&k])),
+                Err(HeadError::Identity(RootIdentityError::Decode(_)))
+            ),
+            "{} bytes with no signed prefix must be refused",
+            short.len()
+        );
+    }
+}
+
 // ------------------------------------------------------- source scan
 
 /// The body of the fn whose signature begins with `opens`: from its first
