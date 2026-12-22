@@ -71,6 +71,28 @@ fn complete(s: &mut Submission) {
 }
 
 #[test]
+fn bounded_read_refuses_growth_past_the_sampled_length_limit() {
+    let bytes = vec![0; codec::MAX_BYTES + 1];
+    let (at_limit, _) = bytes.split_at(codec::MAX_BYTES);
+    let length = codec::MAX_BYTES as u64;
+    assert_eq!(
+        read_bounded(at_limit, length).unwrap().len(),
+        at_limit.len()
+    );
+
+    let Err(error) = read_bounded(bytes.as_slice(), length) else {
+        panic!("read past the publication record limit succeeded");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(matches!(
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<codec::Error>()),
+        Some(codec::Error::TooLarge)
+    ));
+}
+
+#[test]
 fn retained_read_io_is_distinct_from_malformed_input() {
     let path = Path::new("retained.sub");
     let transient = retained_read_error(path, &io::Error::other("injected read failure"));

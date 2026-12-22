@@ -679,16 +679,17 @@ impl granary_core::grainsource::GrainSource for PublicationStore<'_> {
 }
 
 fn read_bounded(reader: impl Read, length: u64) -> io::Result<Vec<u8>> {
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, codec::Error::TooLarge);
     if length > codec::MAX_BYTES as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            codec::Error::TooLarge,
-        ));
+        return Err(too_large());
     }
     let mut bytes = Vec::new();
     reader
         .take(codec::MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.len() > codec::MAX_BYTES {
+        return Err(too_large());
+    }
     Ok(bytes)
 }
 
