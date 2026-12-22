@@ -73,12 +73,15 @@ where
         }
     }
 
+    /// Verifies the retained candidates and checks the outgoing rebase
+    /// against any supplied residual anchors.
     pub(super) async fn verify_commit_record(
         self: &Arc<Self>,
         record: &Submission,
         entries: &[crate::OverlayEntry],
         deadline: tokio::time::Instant,
         conflict: &Conflict,
+        mut anchors: Option<crate::overlay_store::ResidualAnchors>,
     ) -> Result<(), CoordinationError> {
         granary_core::retained_submission::validate(record)
             .map_err(|_| refused("SyncCommitRecord"))?;
@@ -122,7 +125,15 @@ where
                         doc.parent,
                         doc.seq,
                         deadline,
-                        MergePurpose::Verification(conflict.clone()),
+                        // New work can touch a remote path after the rebase
+                        // was retained. Check only the candidate being sent.
+                        if matches!(record.phase, granary_core::retained_submission::Phase::AwaitingAnswer { candidate: number, .. } if number == candidate.number)
+                            && anchors.is_some()
+                        {
+                            MergePurpose::Attempt(conflict.clone(), anchors.take())
+                        } else {
+                            MergePurpose::Verification(conflict.clone())
+                        },
                     )
                     .await?;
                 if doc.manifest_root != manifest {

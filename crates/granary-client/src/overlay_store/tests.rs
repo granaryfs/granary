@@ -2408,6 +2408,7 @@ fn every_sync_fault_point_the_engine_fires_emits_through_the_facade() {
         ("sync.reply", "before", "none"),
         ("sync.commit", "captured", "none"),
         ("sync.commit", "boundary_recorded", "none"),
+        ("sync.commit", "after_residual", "none"),
         ("sync.commit", "before_rebase", "none"),
         ("sync.commit", "after_rebase", "none"),
         ("sync.commit", "before_replace", "none"),

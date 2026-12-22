@@ -116,7 +116,8 @@ pub(super) fn base(path: &str, byte: u8) -> OverlayEntry {
         exec: false,
     }
 }
-fn rows(entries: &[OverlayEntry]) -> Vec<(String, Option<GrainId>)> {
+/// Returns projected paths and regular-file content IDs in entry order.
+pub(super) fn rows(entries: &[OverlayEntry]) -> Vec<(String, Option<GrainId>)> {
     entries
         .iter()
         .map(|entry| {
@@ -1048,4 +1049,68 @@ fn complete_snapshot_refuses_missing_or_inconsistent_clean_payloads() {
         cases += 1;
     }
     assert_eq!(cases, 3);
+}
+
+/// Seal with nothing newly synced and return the projected rows.
+fn projected_rows(f: &mut Fixture) -> Vec<(String, Option<GrainId>)> {
+    let b = seal(f);
+    let projected = rows(b.project(&[]).unwrap().entries());
+    f.overlay.release_sync_boundary(&b).unwrap();
+    projected
+}
+
+/// `mv f x` is excluded because it reuses the name an unsynced file freed, so
+/// the projection still holds the base f there. `mv g f` must not remove it:
+/// the user renamed that file and never deleted it.
+#[test]
+fn a_replace_never_removes_a_renamed_file_the_user_still_has() {
+    let mut actual = Vec::new();
+    for reuse_a_freed_name in [false, true] {
+        let mut f = Fixture::with_base(vec![base("f", 1), base("g", 2)], Source::default());
+        if reuse_a_freed_name {
+            let x = create_at(&mut f, "x", b"");
+            super::residual::unlink(&mut f, "x", x);
+        }
+        ns(
+            &mut f,
+            Record::Move {
+                from: at("f"),
+                to: at("x"),
+            },
+        );
+        create_at(&mut f, "f", b"");
+        ns(
+            &mut f,
+            Record::Replace {
+                from: at("g"),
+                to: at("f"),
+            },
+        );
+        actual.push(projected_rows(&mut f));
+    }
+    assert_eq!(
+        actual,
+        vec![
+            vec![("f".into(), Some(grain(2))), ("x".into(), Some(grain(1)))],
+            vec![("f".into(), Some(grain(1))), ("g".into(), Some(grain(2)))],
+        ]
+    );
+}
+
+/// An unsynced save over f is excluded, so the projection still holds the base
+/// f when g replaces it. The user overwrote that file, so g takes its name.
+#[test]
+fn a_replace_still_removes_a_file_an_excluded_save_overwrote() {
+    let mut f = Fixture::with_base(vec![base("f", 1), base("g", 2)], Source::default());
+    create_at(&mut f, "t", b"");
+    for from in ["t", "g"] {
+        ns(
+            &mut f,
+            Record::Replace {
+                from: at(from),
+                to: at("f"),
+            },
+        );
+    }
+    assert_eq!(projected_rows(&mut f), vec![("f".into(), Some(grain(2)))]);
 }

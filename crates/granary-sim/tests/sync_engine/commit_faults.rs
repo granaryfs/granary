@@ -16,11 +16,12 @@ const LATER: &[u8] = b"after the boundary";
 /// Each point with the intent a restart's recovery needs once the fault has
 /// stopped the commit there: a loaded rebase wants an explicit recovery, while
 /// a rebased candidate resumes as it is.
-const POINTS: [(&str, &str, RecoveryIntent); 9] = [
+const POINTS: [(&str, &str, RecoveryIntent); 10] = [
     ("sync.commit_wait", "before", RecoveryIntent::Continue),
     ("sync.commit", "captured", RecoveryIntent::Continue),
     ("sync.commit", "boundary_recorded", RecoveryIntent::Continue),
     ("sync.commit", "before_submit", RecoveryIntent::Continue),
+    ("sync.commit", "after_residual", RecoveryIntent::Continue),
     (
         "sync.commit",
         "before_rebase",
@@ -80,11 +81,12 @@ point_tests! {
     captured_fault_pairs_converge_at_every_seed: 1,
     boundary_recorded_fault_pairs_converge_at_every_seed: 2,
     before_submit_fault_pairs_converge_at_every_seed: 3,
-    before_rebase_fault_pairs_converge_at_every_seed: 4,
-    after_rebase_fault_pairs_converge_at_every_seed: 5,
-    landed_readback_fault_pairs_converge_at_every_seed: 6,
-    landed_refresh_fault_pairs_converge_at_every_seed: 7,
-    before_replace_fault_pairs_converge_at_every_seed: 8,
+    after_residual_fault_pairs_converge_at_every_seed: 4,
+    before_rebase_fault_pairs_converge_at_every_seed: 5,
+    after_rebase_fault_pairs_converge_at_every_seed: 6,
+    landed_readback_fault_pairs_converge_at_every_seed: 7,
+    landed_refresh_fault_pairs_converge_at_every_seed: 8,
+    before_replace_fault_pairs_converge_at_every_seed: 9,
 }
 
 /// A rebasing commit reaches each rebase point twice: once for the head moved
@@ -109,8 +111,8 @@ macro_rules! second_occurrence_tests {
     };
 }
 second_occurrence_tests! {
-    before_rebase_second_occurrence_converges_at_every_seed: 4,
-    after_rebase_second_occurrence_converges_at_every_seed: 5,
+    before_rebase_second_occurrence_converges_at_every_seed: 5,
+    after_rebase_second_occurrence_converges_at_every_seed: 6,
 }
 
 /// One point's `occurrence` at one seed. Armed, the fault stops the commit,

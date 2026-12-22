@@ -2365,6 +2365,7 @@ fn writable_linux_commit_captured_readback_refresh_and_replace_faults() {
             ("sync.commit", "captured"),
             ("sync.commit", "boundary_recorded"),
             ("sync.commit", "before_submit"),
+            ("sync.commit", "after_residual"),
             ("sync.commit", "before_rebase"),
             ("sync.commit", "after_rebase"),
             ("sync.commit", "landed_readback"),

@@ -651,6 +651,7 @@ where
                 capture.capture.entries(),
                 capture.deadline,
                 &reporting::Conflict::default(),
+                None,
             )
             .await;
         let Ok(retained) = self
@@ -1026,6 +1027,7 @@ where
             &captured,
             deadline,
             &reporting::Conflict::default(),
+            None,
         )
         .await
         .map_err(|error| self.commit_error(error, &lane))?;
@@ -1128,6 +1130,7 @@ where
             &lane.entries,
             deadline,
             &reporting::Conflict::default(),
+            None,
         )
         .await
         .map_err(|error| self.commit_error(error, lane))?;

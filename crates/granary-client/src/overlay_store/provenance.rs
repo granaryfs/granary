@@ -77,6 +77,8 @@ pub struct NamespaceEffect {
     pub(crate) record: Record,
     pub(crate) source: Option<u64>,
     pub(crate) result: Option<u64>,
+    /// The identity removed by a replacement in the complete replay.
+    pub(super) displaced: Option<u64>,
     pub(crate) parents: Vec<u64>,
     pub(crate) dependencies: BTreeSet<u64>,
     pub(crate) regular_source: bool,
@@ -141,6 +143,7 @@ impl History {
             record: record.clone(),
             source: None,
             result: None,
+            displaced: None,
             parents: Vec::new(),
             dependencies: BTreeSet::new(),
             regular_source: false,
@@ -200,6 +203,8 @@ impl History {
         if let Some(path) = &destination {
             if vacancy {
                 self.consume_name(path, &mut effect);
+            } else {
+                effect.displaced = before.get(path).map(|entry| entry.inode);
             }
             effect.result = after.entries.get(path).map(|entry| entry.inode);
         }
@@ -356,6 +361,7 @@ impl History {
                     .source
                     .into_iter()
                     .chain(effect.result)
+                    .chain(effect.displaced)
                     .chain(effect.parents.iter().copied())
             }))
             .collect();
@@ -377,6 +383,7 @@ impl History {
             let effect = Arc::make_mut(effect);
             effect.source = effect.source.map(map).transpose()?;
             effect.result = effect.result.map(map).transpose()?;
+            effect.displaced = effect.displaced.map(map).transpose()?;
             effect.parents = effect
                 .parents
                 .iter()

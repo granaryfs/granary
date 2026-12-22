@@ -470,7 +470,7 @@ pub(super) struct CommitFaultRoute {
     pub(super) rebases: bool,
 }
 
-pub(super) const COMMIT_FAULT_ROUTES: [CommitFaultRoute; 9] = [
+pub(super) const COMMIT_FAULT_ROUTES: [CommitFaultRoute; 10] = [
     CommitFaultRoute {
         name: "sync.commit_wait",
         phase: "before",
@@ -498,6 +498,14 @@ pub(super) const COMMIT_FAULT_ROUTES: [CommitFaultRoute; 9] = [
     CommitFaultRoute {
         name: "sync.commit",
         phase: "before_submit",
+        remote_seq: 1,
+        serving: true,
+        retry_lands: true,
+        rebases: false,
+    },
+    CommitFaultRoute {
+        name: "sync.commit",
+        phase: "after_residual",
         remote_seq: 1,
         serving: true,
         retry_lands: true,
@@ -874,7 +882,7 @@ fn commit_fault_coverage_refuses_missing_points_order_and_unreadable_sources() {
         cases += 1;
     }
     assert_eq!(cases, 6);
-    assert_eq!(executed.len(), 9);
+    assert_eq!(executed.len(), 10);
 }
 
 #[test]

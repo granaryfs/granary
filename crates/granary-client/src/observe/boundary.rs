@@ -1088,6 +1088,8 @@ pub enum SyncFaultPhase {
     BoundaryRecorded,
     /// Before the retained publication attempt is charged and saved.
     BeforeSubmit,
+    /// After verifying the candidate and any projected residual, before charging the attempt.
+    AfterResidual,
     /// Before a retained commit is merged onto a newer head.
     BeforeRebase,
     /// After a retained commit's rebased candidate was saved durably.
@@ -1123,6 +1125,7 @@ impl SyncFaultPhase {
         Self::Captured,
         Self::BoundaryRecorded,
         Self::BeforeSubmit,
+        Self::AfterResidual,
         Self::BeforeRebase,
         Self::AfterRebase,
         Self::BeforeReplace,
@@ -1156,6 +1159,7 @@ impl SyncFaultPhase {
             Self::Captured => "captured",
             Self::BoundaryRecorded => "boundary_recorded",
             Self::BeforeSubmit => "before_submit",
+            Self::AfterResidual => "after_residual",
             Self::BeforeRebase => "before_rebase",
             Self::AfterRebase => "after_rebase",
             Self::BeforeReplace => "before_replace",

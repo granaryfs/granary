@@ -574,7 +574,7 @@ fn commit_lane_fault_routes_fail_once_then_land_and_close_the_view() {
             .unwrap();
         cases += 1;
     }
-    assert_eq!(cases, 7);
+    assert_eq!(cases, 8);
 }
 
 #[test]

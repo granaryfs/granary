@@ -56,7 +56,8 @@ fn create_at(f: &mut Fixture, at: codec::Location, bytes: &[u8]) -> u64 {
 fn hold(f: &mut Fixture, path: &[Name]) {
     f.overlay.open_stage(&mut f.store, &f.owner, path).unwrap();
 }
-fn unlink(f: &mut Fixture, path: &str, stage: u64) {
+/// Unlinks a staged file at the root of the fixture.
+pub(super) fn unlink(f: &mut Fixture, path: &str, stage: u64) {
     ns(
         f,
         Record::Delete {
@@ -636,10 +637,8 @@ fn reference_of(record: &Record) -> Option<u64> {
     }
 }
 
-/// Create unsynced u, replace durable f with it, move it to g, then replace g
-/// with another durable file: the projection keeps f, and dropping dead u
-/// cannot remove it, so the residual refuses before anything is sent and the
-/// journal is untouched.
+/// Moving u through f would displace the durable s already projected
+/// there. The lift must refuse without changing the journal.
 #[test]
 fn an_unrepresentable_residual_refuses_before_publication() {
     let mut f = with_files(&[("f", b"durable"), ("s", b"source")]);
@@ -653,13 +652,17 @@ fn an_unrepresentable_residual_refuses_before_publication() {
             from: at("f"),
             to: at("g"),
         },
-        Record::Replace {
-            from: at("s"),
-            to: at("g"),
-        },
     ] {
         ns(&mut f, record);
     }
+    create_at(&mut f, at("f"), b"temporary");
+    ns(
+        &mut f,
+        Record::Replace {
+            from: at("s"),
+            to: at("f"),
+        },
+    );
     let x = create_at(&mut f, at("x"), b"x");
     let boundary = publish(&mut f, Some(x), 1);
     let journal = f.io.bytes(&f.overlay.journal_path());
@@ -2466,4 +2469,130 @@ fn residual_inventory_and_installation_agree_across_supported_shapes() {
         (84, 32, 26, 6, 4, 152),
         "{outcomes:?}"
     );
+}
+
+/// Sync h, publish and install. Returns the projected entries and whether the
+/// landing installed.
+fn publish_h(f: &mut Fixture, generation: u64) -> (Vec<OverlayEntry>, Result<(), String>) {
+    let h = f
+        .overlay
+        .copy_up(&mut f.store, &f.owner, at("h"), &mut f.source)
+        .unwrap();
+    f.write(h, b"H");
+    let boundary = publish(f, Some(h), generation);
+    let published = f
+        .overlay
+        .projected_commit_entries(boundary, PUBLICATION)
+        .unwrap();
+    let installed = install(f, boundary).map(drop).map_err(|e| e.to_string());
+    (published, installed)
+}
+
+/// `mv f x` is excluded because x reuses the name an unsynced file freed, so
+/// the publication keeps f and g where they were while the mount still has the
+/// renamed file. Once the user deletes that file, k may take its name.
+#[test]
+fn a_publication_installs_around_an_excluded_rename() {
+    for delete_the_renamed_file in [false, true] {
+        let mut f = with_files(&[("f", b"F"), ("g", b"G"), ("h", b"h"), ("k", b"K")]);
+        let x = create_at(&mut f, at("x"), b"");
+        unlink(&mut f, "x", x);
+        ns(
+            &mut f,
+            Record::Move {
+                from: at("f"),
+                to: at("x"),
+            },
+        );
+        create_at(&mut f, at("f"), b"");
+        ns(
+            &mut f,
+            Record::Replace {
+                from: at("g"),
+                to: at("f"),
+            },
+        );
+        if delete_the_renamed_file {
+            ns(
+                &mut f,
+                Record::Delete {
+                    at: at("x"),
+                    kind: codec::DeleteKind::File { stage_id: None },
+                },
+            );
+            ns(
+                &mut f,
+                Record::Replace {
+                    from: at("k"),
+                    to: at("f"),
+                },
+            );
+        }
+        let (entries, installed) = publish_h(&mut f, 1);
+        let published = (
+            entries
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect::<Vec<_>>(),
+            installed,
+        );
+        let mut left = Vec::new();
+        for path in ["f", "g", "k", "x"] {
+            if f.overlay.namespace.entries.contains_key(&vec![name(path)]) {
+                left.push((path, bytes_at(&mut f, path)));
+            }
+        }
+        let expected: (&[&str], Vec<(&str, Vec<u8>)>) = if delete_the_renamed_file {
+            (&["f", "h"], vec![("f", b"K".to_vec())])
+        } else {
+            (
+                &["f", "g", "h", "k"],
+                vec![
+                    ("f", b"G".to_vec()),
+                    ("k", b"K".to_vec()),
+                    ("x", b"F".to_vec()),
+                ],
+            )
+        };
+        assert_eq!(
+            (published, left),
+            (
+                (
+                    expected.0.iter().map(|path| vec![name(path)]).collect(),
+                    Ok(())
+                ),
+                expected.1
+            ),
+            "delete_the_renamed_file={delete_the_renamed_file}"
+        );
+    }
+}
+
+/// An excluded create does not shift the identities of later files: two synced
+/// saves over f still reach the publication beside the unsynced u.
+#[test]
+fn synced_saves_beside_an_unsynced_file_are_published() {
+    let mut f = with_files(&[("f", b"F"), ("h", b"h")]);
+    create_at(&mut f, at("u"), b"u");
+    for (path, byte) in [("t1", 1u8), ("t2", 2)] {
+        let stage = create_at(&mut f, at(path), &[byte]);
+        f.sync(stage, u64::from(byte));
+        ns(
+            &mut f,
+            Record::Replace {
+                from: at(path),
+                to: at("f"),
+            },
+        );
+    }
+    let (entries, installed) = publish_h(&mut f, 3);
+    assert_eq!(
+        super::projection::rows(&entries),
+        vec![
+            ("f".into(), Some(grain(2))),
+            ("h".into(), Some(grain(b'H')))
+        ]
+    );
+    installed.unwrap();
+    assert_eq!(bytes_at(&mut f, "f"), vec![2]);
 }
