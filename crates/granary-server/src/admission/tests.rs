@@ -35,7 +35,7 @@ const NON_ENFORCING: Option<u32> = None;
 const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const GRAIN_ID: &str = "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-fn req<'a>(method: &'a str, path: &'a str) -> RequestHead<'a> {
+pub(crate) fn req<'a>(method: &'a str, path: &'a str) -> RequestHead<'a> {
     RequestHead {
         method,
         path,
@@ -1536,10 +1536,8 @@ fn the_configured_base_is_stripped_and_nothing_else_is() {
     }
 }
 
-/// A server with no authority configured is Phase 1 byte for byte
-/// (§1, §4.2): both authority targets fail the target grammar and
-/// answer `404` + `unknown-target` on every method, `POST` included,
-/// before any method check.
+/// With no authority configured, the publish and status targets answer
+/// `404` + `unknown-target` with no `Allow`, on every method listed.
 #[test]
 fn without_an_authority_both_authority_targets_are_unknown() {
     for path in ["/volume/vol/publish", "/volume/vol/status"] {

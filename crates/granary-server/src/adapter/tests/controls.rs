@@ -886,6 +886,7 @@ async fn full_allowance_accepts_maximum_body() {
     }
 }
 
+mod cache_directives;
 mod cold_resolve;
 
 #[derive(Debug, Clone, Copy)]
@@ -1630,7 +1631,7 @@ async fn request_id_shapes_preserve_authority_endpoints_and_refusals() {
             req
         };
 
-        venue.fx.clock.set(i128::from(req_idx) * 10_000_000_000);
+        venue.fx.clock.set_secs(i128::from(req_idx) * 10);
         let control_send = build_req(None);
         let control_reply = through(&venue.fx.service, control_send).await;
         let control_tuple = response_tuple_controls(control_reply).await;
@@ -1644,9 +1645,8 @@ async fn request_id_shapes_preserve_authority_endpoints_and_refusals() {
         assert_eq!(control_tuple.0, expected_status);
 
         for (shape_idx, shape) in shapes.iter().enumerate() {
-            let clock_tick = i128::from(req_idx) * 10_000_000_000
-                + (i128::try_from(shape_idx).unwrap() + 1) * 1_000_000_000;
-            venue.fx.clock.set(clock_tick);
+            let clock_secs = i128::from(req_idx) * 10 + i128::try_from(shape_idx).unwrap() + 1;
+            venue.fx.clock.set_secs(clock_secs);
 
             let test_send = build_req(Some(shape));
             let test_reply = through(&venue.fx.service, test_send).await;
