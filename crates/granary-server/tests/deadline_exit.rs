@@ -54,6 +54,8 @@
 
 #![cfg(unix)]
 
+#[path = "process/exit.rs"]
+mod exit;
 mod process;
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -70,7 +72,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -337,7 +339,15 @@ fn parent() {
     });
 
     drop(stdin);
-    let status = wait_within(&mut child, WALL_BOUND, &log);
+    let status = child.require_exit(
+        WALL_BOUND,
+        &format!(
+            "the child was still alive {WALL_BOUND:?} after shutdown — a `serve_and_exit` that \
+             returns from `main` or drops the runtime hangs exactly here\n\
+             --- child stderr ---"
+        ),
+        || captured(&log),
+    );
 
     assert_eq!(
         status.code(),
@@ -368,22 +378,6 @@ async fn tls_connect(addr: SocketAddr, trust: &Path) -> tokio_rustls::client::Tl
     connect_tls(&connector, tcp)
         .await
         .unwrap_or_else(|error| panic!("tls: {error}"))
-}
-
-/// Wait for exit. The caller's guard kills and reaps a timed-out wedge on unwind.
-fn wait_within(child: &mut ChildGuard, bound: Duration, log: &Arc<Mutex<String>>) -> ExitStatus {
-    match child.wait_within(bound) {
-        Ok(Some(status)) => status,
-        Err(error) => panic!("waiting for the child: {error}"),
-        Ok(None) => {
-            panic!(
-                "the child was still alive {bound:?} after shutdown — a `serve_and_exit` that \
-                 returns from `main` or drops the runtime hangs exactly here\n\
-                 --- child stderr ---\n{}",
-                captured(log)
-            );
-        }
-    }
 }
 
 // ------------------------------------------------------------- fixtures

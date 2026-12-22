@@ -15,6 +15,8 @@ use super::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::verified_grains::VerifiedGrains;
+
 use granary_core::hash::GRAIN_ID_BINARY_LEN;
 use granary_core::manifest::{
     BuiltTree, DirEntry, GrainListIndexChild, GrainRef, Name, SymlinkTarget, build_dir,
@@ -230,11 +232,11 @@ fn writer_uuid_derivation_matches_the_frozen_domain_separator_and_field_order() 
 
 // -------------------------------- the publish emission ORDER
 
-/// A minimal in-memory [`GrainSource`]: an ORDERED map keyed by the
-/// id its bytes hash to. Ordered and not hashed on purpose — the
-/// property under test is a SEQUENCE, and a fixture whose own
-/// backing store could reorder anything would weaken the row it
-/// feeds.
+/// A minimal in-memory store read through [`VerifiedGrains`]: an
+/// ORDERED map keyed by the id its bytes hash to. Ordered and not
+/// hashed on purpose — the property under test is a SEQUENCE, and a
+/// fixture whose own backing store could reorder anything would
+/// weaken the row it feeds.
 #[derive(Debug, Default)]
 struct MapSource {
     objects: BTreeMap<GrainId, Vec<u8>>,
@@ -258,18 +260,10 @@ impl MapSource {
             .map(|(_, bytes)| self.put(bytes))
             .collect()
     }
-}
 
-impl GrainSource for MapSource {
-    fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
-        self.objects
-            .get(id)
-            .cloned()
-            .ok_or(GrainSourceError::Missing(*id))
-    }
-
-    fn has(&self, id: &GrainId) -> bool {
-        self.objects.contains_key(id)
+    /// Read the stored nodes, each keyed by its own hash.
+    fn source(&self) -> VerifiedGrains<'_> {
+        VerifiedGrains::new(&self.objects)
     }
 }
 
@@ -285,7 +279,7 @@ fn gref(seed: &str, len: u32) -> GrainRef {
 }
 
 fn object_type(src: &MapSource, id: &GrainId) -> ObjectType {
-    let bytes = src.get(id).unwrap_or_else(|e| panic!("{e}"));
+    let bytes = src.source().get(id).unwrap_or_else(|e| panic!("{e}"));
     let (ty, _) = encoding::open_envelope(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
     ty
 }
@@ -471,7 +465,7 @@ fn four_arm_publish_fixture() -> (MapSource, GrainId, Vec<GrainId>) {
 #[test]
 fn collect_objects_emission_order_matches_its_pinned_digest() {
     let (src, root, expected) = four_arm_publish_fixture();
-    let emitted = collect_objects(&src, &root).unwrap_or_else(|e| panic!("{e}"));
+    let emitted = collect_objects(&src.source(), &root).unwrap_or_else(|e| panic!("{e}"));
 
     assert_eq!(
         emitted, expected,
@@ -643,7 +637,7 @@ fn colliding_id_publish_fixture() -> (MapSource, GrainId, Vec<GrainId>) {
 #[test]
 fn collect_objects_emission_order_on_a_colliding_id_matches_its_pinned_digest() {
     let (src, root, expected) = colliding_id_publish_fixture();
-    let emitted = collect_objects(&src, &root).unwrap_or_else(|e| panic!("{e}"));
+    let emitted = collect_objects(&src.source(), &root).unwrap_or_else(|e| panic!("{e}"));
 
     assert_eq!(
         emitted, expected,
@@ -690,11 +684,11 @@ impl CountingSource {
 impl GrainSource for CountingSource {
     fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
         self.gets.fetch_add(1, Ordering::Relaxed);
-        self.inner.get(id)
+        self.inner.source().get(id)
     }
 
     fn has(&self, id: &GrainId) -> bool {
-        self.inner.has(id)
+        self.inner.source().has(id)
     }
 }
 
@@ -773,7 +767,7 @@ fn collect_objects_opens_each_shared_node_exactly_once() {
     // the shape at each step rather than at a sampled one.
     let mut level = root;
     for depth in 0..levels_below_root {
-        let items = expand(&src, &level).unwrap_or_else(|e| panic!("{e}"));
+        let items = expand(&src.source(), &level).unwrap_or_else(|e| panic!("{e}"));
         let kids: Vec<GrainId> = items
             .iter()
             .filter_map(|item| match item {
