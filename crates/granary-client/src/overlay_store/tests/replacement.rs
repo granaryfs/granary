@@ -1714,3 +1714,50 @@ fn a_crash_at_the_carried_mark_clear_reopens_the_old_journal_and_reinstalls() {
         "(phase, crashed, old journal, M1 reopened, reinstall, stage still named)"
     );
 }
+
+/// A file opened after a replacement is prepared and before it is installed
+/// keeps its stage: install carries the held stage, which an identical plan
+/// retires when nothing holds it.
+#[test]
+fn a_stage_opened_between_prepare_and_install_is_not_retired() {
+    for hold in [false, true] {
+        let mut f = Fixture::new();
+        let id = f.create();
+        f.write(id, b"landed");
+        f.sync(id, 1);
+        let proof = f.boundary_proof();
+        let proof = f.landing(proof);
+        let plan = f
+            .overlay
+            .prepare_replacement(&mut f.store, &f.owner, proof)
+            .unwrap();
+        let path = f.overlay.stage_path(id);
+        let before = f.io.bytes(&path);
+        if hold {
+            let held = f
+                .overlay
+                .open_stage(&mut f.store, &f.owner, &[name("f")])
+                .unwrap();
+            assert_eq!(held, id, "the open reuses the landed stage");
+        }
+        f.overlay
+            .install_replacement(&mut f.store, &f.owner, plan)
+            .unwrap();
+        assert_eq!(
+            f.overlay.namespace.stages.contains_key(&id),
+            hold,
+            "stage kept only while held (hold={hold})"
+        );
+        if hold {
+            assert_eq!(f.io.bytes(&path), before);
+            assert_eq!(
+                f.overlay
+                    .read_stage(&mut f.store, &f.owner, id, 0, 6)
+                    .unwrap(),
+                b"landed"
+            );
+        } else {
+            assert_eq!(f.io.length(&path).unwrap(), None, "the stage is unlinked");
+        }
+    }
+}
