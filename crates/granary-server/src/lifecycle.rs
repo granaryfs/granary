@@ -276,7 +276,7 @@ fn epoch_text(epoch: granary_core::authlog::Epoch) -> String {
     text
 }
 
-const USAGE: &str = "usage: granary-server initialise --state-dir D --volume V\n       granary-server unfence --state-dir D\n  D must be absolute. Both accept --accept-unsupported-filesystem.\n";
+const USAGE: &str = "usage: granary-server initialise --state-dir D --volume V\n       granary-server unfence --state-dir D\n  D must be absolute. Both accept --accept-unsupported-filesystem.\n  init and initialize are aliases of initialise.\n";
 
 struct Args {
     initialise: bool,
@@ -288,9 +288,13 @@ struct Args {
 fn parse(args: &[OsString]) -> Result<Args, String> {
     let mut words = args.iter();
     let initialise = match words.next().and_then(|word| word.to_str()) {
-        Some("initialise") => true,
+        Some("initialise" | "init" | "initialize") => true,
         Some("unfence") => false,
-        _ => return Err("expected initialise or unfence".into()),
+        _ => {
+            return Err(
+                "expected initialise (or its aliases init and initialize) or unfence".into(),
+            );
+        }
     };
     let (mut dir, mut volume, mut accept) = (None, None, false);
     while let Some(flag) = words.next() {

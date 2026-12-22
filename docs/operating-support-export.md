@@ -36,7 +36,9 @@ granary-server support-export --support-dir S --state-dir D --out A \
   [--accept-unsupported-filesystem]
 ```
 
-All three paths must be absolute. Run as the source directory owner or root.
+`--output A` is an alias of `--out A`, matching `gran support-bundle`. Give
+only one of them; a second output flag is refused as a repeated flag. All
+three paths must be absolute. Run as the source directory owner or root.
 `S` is the provisioned support directory and `D` is the authority state
 directory. `A` names a new archive in an existing `0700` parent owned by the
 invoking uid, outside both source trees. Publication creates a `0600` file

@@ -286,6 +286,23 @@ impl Drop for State {
     }
 }
 
+fn run_args(args: &[OsString], random: &mut Random, boot: i64) -> (i32, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_lifecycle_command_line(
+        args,
+        random,
+        || Ok(boot),
+        || Ok(BootId::from_bytes([1; 16])),
+        &mut out,
+        &mut err,
+    );
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
 fn cli(
     state: &std::path::Path,
     verb: &str,
@@ -298,26 +315,13 @@ fn cli(
         OsString::from("--state-dir"),
         state.as_os_str().to_owned(),
     ];
-    if verb == "initialise" {
+    if verb != "unfence" {
         args.extend([OsString::from("--volume"), OsString::from("vol-a")]);
     }
     if accept {
         args.push("--accept-unsupported-filesystem".into());
     }
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run_lifecycle_command_line(
-        &args,
-        random,
-        || Ok(boot),
-        || Ok(BootId::from_bytes([1; 16])),
-        &mut out,
-        &mut err,
-    );
-    (
-        code,
-        String::from_utf8(out).unwrap(),
-        String::from_utf8(err).unwrap(),
-    )
+    run_args(&args, random, boot)
 }
 
 #[test]
@@ -427,38 +431,119 @@ fn real_unfence_walks_nested_entries_and_repairs_marker_through_boot_seam() {
 }
 
 #[test]
-fn usage_refuses_duplicates_relative_paths_and_wrong_flags() {
-    for args in [
-        vec!["initialise"],
-        vec!["unfence", "--state-dir", "relative"],
-        vec!["unfence", "--state-dir", "/state", "--volume", "v"],
-        vec![
-            "initialise",
-            "--state-dir",
-            "/state",
-            "--volume",
-            "v",
-            "--volume",
-            "v",
-        ],
-    ] {
-        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
+fn initialise_aliases_parse_as_initialise() {
+    for verb in ["initialise", "init", "initialize"] {
+        let args: Vec<_> = [verb, "--state-dir", "/state", "--volume", "vol-a"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let parsed = parse(&args).unwrap_or_else(|error| panic!("{verb}: {error}"));
         assert_eq!(
-            run_lifecycle_command_line(
-                &args,
-                &mut random(),
-                || Ok(1),
-                || Ok(BootId::from_bytes([1; 16])),
-                &mut out,
-                &mut err
+            (
+                parsed.initialise,
+                parsed.dir,
+                parsed.volume.as_ref().map(VolumeName::as_str),
+                parsed.accept
             ),
-            64
+            (true, PathBuf::from("/state"), Some("vol-a"), false),
+            "{verb}"
         );
-        assert!(
-            String::from_utf8(err)
-                .unwrap()
-                .contains("usage: granary-server initialise")
+    }
+    let unfence: Vec<_> = ["unfence", "--state-dir", "/state"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    assert!(!parse(&unfence).unwrap().initialise);
+}
+
+#[test]
+fn initialise_aliases_create_then_keep_the_log() {
+    for verb in ["initialise", "init", "initialize"] {
+        let state = State::new();
+        let mut random = random();
+        let (code, out, err) = cli(&state.0, verb, true, &mut random, 1);
+        assert_eq!(
+            (code, out),
+            (0, "created vol-a 07070707070707070707070707070707\n".into()),
+            "{verb}: {err}"
+        );
+        let (code, out, err) = cli(&state.0, verb, true, &mut random, 1);
+        assert_eq!(
+            (code, out, random.calls),
+            (0, "kept vol-a 07070707070707070707070707070707\n".into(), 1),
+            "{verb}: {err}"
+        );
+    }
+}
+
+fn usage_refusal(args: &[&str]) -> (i32, String, String) {
+    let args: Vec<_> = args.iter().map(OsString::from).collect();
+    run_args(&args, &mut random(), 1)
+}
+
+#[test]
+fn usage_refuses_duplicates_relative_paths_and_wrong_flags() {
+    let mut cases = vec![
+        (
+            vec!["unfence", "--state-dir", "relative"],
+            "--state-dir must be absolute".to_owned(),
+        ),
+        (
+            vec!["unfence", "--state-dir", "/state", "--volume", "v"],
+            "unknown argument `--volume`".to_owned(),
+        ),
+        (
+            vec!["init!", "--state-dir", "/state", "--volume", "v"],
+            "expected initialise (or its aliases init and initialize) or unfence".to_owned(),
+        ),
+    ];
+    for verb in ["initialise", "init", "initialize"] {
+        cases.extend([
+            (vec![verb], "this verb needs --state-dir".to_owned()),
+            (
+                vec![verb, "--state-dir", "/state"],
+                "this verb needs --volume".to_owned(),
+            ),
+            (
+                vec![verb, "--state-dir", "relative", "--volume", "v"],
+                "--state-dir must be absolute".to_owned(),
+            ),
+            (
+                vec![
+                    verb,
+                    "--state-dir",
+                    "/state",
+                    "--state-dir",
+                    "/state",
+                    "--volume",
+                    "v",
+                ],
+                "--state-dir given twice".to_owned(),
+            ),
+            (
+                vec![
+                    verb,
+                    "--state-dir",
+                    "/state",
+                    "--volume",
+                    "v",
+                    "--volume",
+                    "v",
+                ],
+                "--volume given twice".to_owned(),
+            ),
+            (
+                vec![verb, "--state-dir", "/state", "--volume"],
+                "--volume needs a value".to_owned(),
+            ),
+        ]);
+    }
+    assert_eq!(cases.len(), 3 + 3 * 6);
+    for (args, reason) in cases {
+        assert_eq!(
+            usage_refusal(&args),
+            (64, String::new(), format!("{reason}\n{USAGE}")),
+            "{args:?}"
         );
     }
 }
