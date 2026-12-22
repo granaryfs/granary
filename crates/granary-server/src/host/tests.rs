@@ -22,7 +22,6 @@ use granary_core::clock::Clock;
 use granary_core::decisionlog::{DecisionLog, LogIoError, MarkerRead};
 use granary_core::root::VolumeName;
 use granary_core::runmarker::{BootId, EncodedMarker, RunMarker, decode_marker, encode_marker};
-use granary_core::sheaf::Timestamp;
 use granary_core::testkit::DecisionLogFixture;
 use granary_net::accept::ShutdownOutcome;
 use granary_sim::decision_log::{LogFaults, SimDecisionLog};
@@ -34,6 +33,7 @@ use granary_store::crypto::{SigningKey, TrustedKeys};
 use tokio::sync::watch;
 
 use super::*;
+use crate::authority::tests::FixedClock;
 use crate::authority::{AuthorityHandle, AuthorityParts, Pause, VolumeConfig};
 use crate::serve::{
     EXIT_DEADLINE_EXPIRED, EXIT_DRAINED, EXIT_FENCED, EXIT_SERVE_FAILED, EXIT_STARTUP_FAILED,
@@ -198,18 +198,6 @@ impl DecisionLog for SeamLog {
 }
 
 // ------------------------------------------------------------- the engine
-
-#[derive(Debug)]
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp {
-            secs: 1_760_000_000,
-            nanos: 0,
-        }
-    }
-}
 
 #[derive(Debug)]
 struct YieldPause;
@@ -530,6 +518,10 @@ impl Host {
 #[test]
 fn a_signal_while_serving_drains_stops_and_exits_zero() {
     let world = World::new(None);
+    let clock = world.parts().clock;
+    let (first, second) = (clock.now(), clock.now());
+    assert_eq!((first.secs, first.nanos), (1_760_000_000, 0));
+    assert_eq!((second.secs, second.nanos), (1_760_000_000, 0));
     let mut host = Host::launch(world.engine(Then::Run), Serving::Drains);
     assert!(host.called_within(BOUND));
     assert!(host.answers_a_ping());

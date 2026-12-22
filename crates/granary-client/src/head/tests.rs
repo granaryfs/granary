@@ -40,7 +40,9 @@ impl Clock for FixedClock {
     }
 }
 
-fn at(secs: i64) -> Box<dyn Clock> {
+/// Returns a new clock whose every reading is `secs` seconds from the
+/// epoch, negative before it, and zero nanoseconds.
+pub(crate) fn at(secs: i64) -> Box<dyn Clock> {
     Box::new(FixedClock(Timestamp { secs, nanos: 0 }))
 }
 
@@ -252,6 +254,16 @@ async fn the_anchor_only_ever_rises() {
 /// Inside the TTL, the persisted hint answers with zero wire calls.
 #[tokio::test]
 async fn a_fresh_hint_answers_without_the_wire() {
+    // The fixed clock holds its reading while a second one, before the
+    // epoch, gives its own.
+    let clock = at(1_001);
+    let first = clock.now();
+    let other = at(-7).now();
+    let second = clock.now();
+    assert_eq!((first.secs, first.nanos), (1_001, 0));
+    assert_eq!((other.secs, other.nanos), (-7, 0));
+    assert_eq!((second.secs, second.nanos), (1_001, 0));
+
     let dir = ScratchDir::new();
     let mut cache = fresh_cache(&dir);
     cache.raise_anchor(

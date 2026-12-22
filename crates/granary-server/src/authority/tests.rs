@@ -337,8 +337,10 @@ impl RootStore for TestStore {
     }
 }
 
+/// A clock whose every reading is 1,760,000,000 seconds after the epoch
+/// and zero nanoseconds.
 #[derive(Debug)]
-pub(super) struct FixedClock;
+pub(crate) struct FixedClock;
 
 impl Clock for FixedClock {
     fn now(&self) -> Timestamp {
