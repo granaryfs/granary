@@ -56,6 +56,21 @@ pub fn fill(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
+/// Checks whether `needle` occurs on a line that is not a `#` comment.
+///
+/// A line whose first non-whitespace character is `#` is skipped, so a
+/// commented-out workflow command does not count as present. Each remaining
+/// line is searched on its own for the literal `needle`: a match never spans
+/// lines, and text after an inline `#` still counts. An empty `needle` matches
+/// any line that is not skipped. This parses neither YAML nor TOML and does not
+/// show that a matched command runs.
+#[must_use]
+pub fn contains_uncommented(body: &str, needle: &str) -> bool {
+    body.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .any(|l| l.contains(needle))
+}
+
 /// Checked fixture metadata for a volume with one bin and one shard.
 #[derive(Debug)]
 pub struct SingleBinMap {
@@ -2491,3 +2506,6 @@ pub fn overlay_ownership_decode_probe(bytes: &[u8]) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;
