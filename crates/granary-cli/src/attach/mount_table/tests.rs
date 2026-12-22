@@ -70,58 +70,39 @@ fn read_bounded_refuses_a_body_one_byte_over_the_limit() {
 // ------------------------------------------- mountinfo parsing (pure)
 
 #[test]
-fn mountinfo_unescape_decodes_octal_space() {
-    assert_eq!(mountinfo_unescape(b"a\\040b"), b"a b".to_vec());
-    // `\040`'s first digit is 0, so this row alone cannot tell the
-    // correct `* 64` weight for the first digit from a mutant that
-    // weights it `* 8` instead — both give the same answer when
-    // that digit is 0, so that mutant survives this row alone.
-    // `\134` is backslash (octal 134 = 1*64 +
-    // 3*8 + 4 = 92), with a NONZERO first digit, so a `* 8` mutant
-    // computes 1*8 + 3*8 + 4 = 32 (space) instead — a different,
-    // wrong byte.
-    assert_eq!(mountinfo_unescape(b"a\\134b"), b"a\\b".to_vec());
+fn mount_preflight_refuses_empty_mountinfo() {
+    assert!(matches!(
+        refuse_if_mounted_in(b"", Path::new("/mnt"), Path::new("/mnt")),
+        Err(MountPreflightError::Io { detail, .. }) if detail.contains("no complete mount row")
+    ));
 }
 
 #[test]
-fn mountinfo_unescape_leaves_plain_text_unchanged() {
-    assert_eq!(mountinfo_unescape(b"/mnt/plain"), b"/mnt/plain".to_vec());
+fn mount_preflight_refuses_a_torn_or_incomplete_mountinfo_row() {
+    for tail in [
+        &b"37 35 0:48 / /mnt rw -"[..],
+        b"37 35 0:48 / /later rw - ext3 /dev/root r",
+        b"37 35 0:48 /  /mnt rw - ext3 /dev/root rw\n",
+        b"37 35 0:48  / /mnt rw - ext3 /dev/root rw\n",
+    ] {
+        let mut table = mountinfo_line_bytes(b"/other");
+        table.extend_from_slice(tail);
+        assert!(matches!(
+            refuse_if_mounted_in(&table, Path::new("/mnt"), Path::new("/mnt")),
+            Err(MountPreflightError::Io { detail, .. }) if detail.contains("not a complete mount line")
+        ));
+    }
 }
 
 #[test]
-fn mountinfo_unescape_ignores_a_trailing_backslash_with_no_digits() {
-    // A malformed/truncated escape at the very end must not panic
-    // (this is the `.get()`-vs-indexing property): kept literal.
-    assert_eq!(mountinfo_unescape(b"a\\"), b"a\\".to_vec());
-    assert_eq!(mountinfo_unescape(b"a\\04"), b"a\\04".to_vec());
-}
-
-#[test]
-fn mountinfo_unescape_leaves_a_non_utf8_byte_unchanged() {
-    // mountinfo escapes only space/tab/newline/backslash; every
-    // other byte — including one that is not valid UTF-8 on its
-    // own — passes through RAW (F3). A lossy `String` round-trip
-    // would collapse it to the 3-byte replacement character
-    // instead of returning it unchanged.
-    assert_eq!(
-        mountinfo_unescape(b"/mnt/\xffgranary"),
-        b"/mnt/\xffgranary".to_vec()
-    );
-}
-
-#[test]
-fn octal_escape_at_decodes_the_largest_legal_escape() {
-    // `\377` is the largest legal single-byte octal escape:
-    // 3*64 + 7*8 + 7 = 255.
-    assert_eq!(octal_escape_at(b"\\377", 0), Some(0xFF));
-}
-
-#[test]
-fn octal_escape_at_refuses_the_first_digit_above_3_rather_than_overflow() {
-    // `\400` is not representable as a single byte at all (a first
-    // digit of 4 alone implies 4*64 = 256, already past u8::MAX) —
-    // refused outright, never computed (F2).
-    assert_eq!(octal_escape_at(b"\\400", 0), None);
+fn mount_preflight_refuses_a_malformed_unrelated_mountinfo_row() {
+    let table =
+        b"36 35 0:47 / /mnt rw - ext3 /dev/root rw\n37 35 bad / /other rw - ext3 /dev/root rw\n";
+    assert!(matches!(
+        refuse_if_mounted_in(table, Path::new("/mnt"), Path::new("/mnt")),
+        Err(MountPreflightError::Io { path, detail })
+            if path == Path::new("/proc/self/mountinfo") && detail.contains("device field")
+    ));
 }
 
 // --------------------------------- findmnt's hex escapes
@@ -148,7 +129,7 @@ fn findmnt_unescape_leaves_ordinary_bytes_alone() {
 }
 
 /// The decoder regression at the unescaper level: findmnt(8) never
-/// emits the OCTAL spelling `mountinfo_unescape` decodes — a `\`
+/// emits the octal spelling used by mountinfo. A `\`
 /// that does not begin a complete `\xHH` escape means this byte
 /// string is not well-formed findmnt output, so the WHOLE field is
 /// refused rather than silently copied through (silently copying it
@@ -180,111 +161,37 @@ fn findmnt_unescape_does_not_rescan_decoded_bytes() {
     );
 }
 
-fn mountinfo_line(mount_point: &str) -> String {
-    format!(
-        "36 35 98:0 / {mount_point} rw,noatime master:1 - ext3 /dev/root \
-         rw,errors=continue"
-    )
-}
-
-/// Byte-level counterpart of [`mountinfo_line`] for a mount point
-/// that is not valid UTF-8 — `format!`/`String` cannot carry such a
-/// byte, so this builds the line directly as bytes.
+/// Builds a mountinfo row with a raw mount-point field.
 fn mountinfo_line_bytes(mount_point: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"36 35 98:0 / ");
     out.extend_from_slice(mount_point);
-    out.extend_from_slice(b" rw,noatime master:1 - ext3 /dev/root rw,errors=continue");
+    out.extend_from_slice(b" rw,noatime master:1 - ext3 /dev/root rw,errors=continue\n");
     out
 }
 
 #[test]
-fn mountinfo_lists_target_finds_an_exact_match() {
-    let text = mountinfo_line("/mnt/granary");
-    assert!(mountinfo_lists_target(
-        text.as_bytes(),
-        Path::new("/mnt/granary")
-    ));
-}
-
-#[test]
-fn mountinfo_lists_target_is_absent_when_not_listed() {
-    let text = mountinfo_line("/mnt/other");
-    assert!(!mountinfo_lists_target(
-        text.as_bytes(),
-        Path::new("/mnt/granary")
-    ));
-}
-
-#[test]
-fn mountinfo_lists_target_matches_after_unescaping_a_space() {
-    let text = mountinfo_line("/mnt/a\\040b");
-    assert!(mountinfo_lists_target(
-        text.as_bytes(),
-        Path::new("/mnt/a b")
-    ));
-}
-
-#[test]
-fn mountinfo_lists_target_ignores_a_short_malformed_line() {
-    assert!(!mountinfo_lists_target(b"36 35\n", Path::new("/mnt")));
-}
-
-#[test]
-fn mountinfo_lists_target_matches_a_non_utf8_target_byte_for_byte() {
-    // A raw, non-UTF-8 byte in an UNRELATED mount's path must still
-    // be matched byte-for-byte (F3) rather than making the whole
-    // read refuse (which is what `read_to_string` did). The real
-    // file read through `/proc/self/mountinfo` is Linux-only and
-    // exercised only by Linux CI; this pins the pure parse, which
-    // is platform-independent.
-    let text = mountinfo_line_bytes(b"/mnt/\xffgranary");
-    let target = Path::new(OsStr::from_bytes(b"/mnt/\xffgranary"));
-    assert!(mountinfo_lists_target(&text, target));
-}
-
-#[test]
-fn mountinfo_escape_policies_differ_only_on_malformed_fields() {
-    // A valid mountinfo row decodes alike in this module's permissive decoder
-    // and the strict `granary_fuse::mountinfo_rows_at` used by control observation.
-    let valid: [(&[u8], &[u8]); 2] = [
-        (br"/m\040\011\012\134\377", b"/m \t\n\\\xff"),
-        (b"/m\xff", b"/m\xff"),
+fn mount_preflight_finds_exact_mountinfo_matches() {
+    let cases: [(&[u8], &[u8]); 3] = [
+        (b"/mnt/plain", b"/mnt/plain"),
+        (br"/mnt/a\040b\134c", b"/mnt/a b\\c"),
+        (b"/mnt/\xff", b"/mnt/\xff"),
     ];
-    for (field, decoded) in valid {
+    let mountpoint = Path::new("requested/path");
+    for (field, decoded) in cases {
         let line = mountinfo_line_bytes(field);
         let target = Path::new(OsStr::from_bytes(decoded));
-        assert_eq!(mountinfo_unescape(field), decoded);
-        assert!(mountinfo_lists_target(&line, target));
-        let rows = granary_fuse::mountinfo_rows_at(&line, target).expect("a valid mountinfo row");
-        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            refuse_if_mounted_in(&line, target, mountpoint),
+            Err(MountPreflightError::AlreadyMounted(path)) if path == mountpoint
+        ));
     }
-    // Malformed: strict refuses the row at the backslash's byte; permissive
-    // keeps that backslash as a literal byte and resumes at the next byte.
-    let malformed: [(&[u8], &[u8], usize); 9] = [
-        (br"/m\", br"/m\", 2),
-        (br"/m\04", br"/m\04", 2),
-        (br"/m\048", br"/m\048", 2),
-        (br"/m\080\040", b"/m\\080 ", 2),
-        (br"/m\x20", br"/m\x20", 2),
-        (br"/m\400\011", b"/m\\400\t", 2),
-        (br"/m\777", br"/m\777", 2),
-        (br"/m\040\", b"/m \\", 6),
-        (br"/m\\040", b"/m\\ ", 2),
-    ];
-    for (field, literal, at) in malformed {
-        let line = mountinfo_line_bytes(field);
-        let target = Path::new(OsStr::from_bytes(literal));
-        assert_eq!(mountinfo_unescape(field), literal);
-        assert!(mountinfo_lists_target(&line, target));
-        let error = granary_fuse::mountinfo_rows_at(&line, target)
-            .expect_err("strict parsing refuses a malformed escape");
-        let shown = String::from_utf8_lossy(field);
-        let expected =
-            format!("malformed escape at byte {at} of mountinfo mount-point field {shown:?}");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), expected);
-    }
+}
+
+#[test]
+fn mount_preflight_allows_an_unlisted_path_with_an_unrelated_non_utf8_mount() {
+    let line = mountinfo_line_bytes(b"/mnt/\xff");
+    assert!(refuse_if_mounted_in(&line, Path::new("/mnt"), Path::new("/mnt")).is_ok());
 }
 
 // -------------------------------------------------- the findmnt door

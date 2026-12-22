@@ -301,7 +301,6 @@ fn check_empty_mountpoint(path: &Path) -> Result<(), WritableStartError> {
 )]
 fn check_mount_table(path: &Path) -> Result<(), WritableStartError> {
     use std::io::Read as _;
-    use std::os::unix::ffi::OsStrExt as _;
     let target = if let Some(name) = path.file_name() {
         let parent = path
             .parent()
@@ -319,37 +318,19 @@ fn check_mount_table(path: &Path) -> Result<(), WritableStartError> {
         .take(4 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| refusal("MountTableUnavailable"))?;
+    check_mount_table_in(&bytes, &target)
+}
+
+/// Checks the mount table size and whether it leaves the target free.
+#[cfg(any(test, target_os = "linux"))]
+fn check_mount_table_in(bytes: &[u8], target: &Path) -> Result<(), WritableStartError> {
     if bytes.len() > 4 * 1024 * 1024 {
         return Err(refusal("MountTableTooLarge"));
     }
-    for row in bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|row| !row.is_empty())
-    {
-        let field = row
-            .split(|byte| *byte == b' ')
-            .nth(4)
-            .ok_or_else(|| invalid("MountTableInvalid"))?;
-        let mut decoded = Vec::new();
-        let mut cursor = field.iter().copied();
-        while let Some(byte) = cursor.next() {
-            if byte == b'\\' {
-                let digits = [cursor.next(), cursor.next(), cursor.next()];
-                let value = match digits {
-                    [Some(b'0'), Some(b'4'), Some(b'0')] => b' ',
-                    [Some(b'0'), Some(b'1'), Some(b'1')] => b'\t',
-                    [Some(b'0'), Some(b'1'), Some(b'2')] => b'\n',
-                    [Some(b'1'), Some(b'3'), Some(b'4')] => b'\\',
-                    _ => return Err(invalid("MountTableInvalid")),
-                };
-                decoded.push(value);
-            } else {
-                decoded.push(byte);
-            }
-        }
-        if decoded == target.as_os_str().as_bytes() {
-            return Err(refusal("MountpointAlreadyMounted"));
-        }
+    let rows =
+        granary_fuse::mountinfo_rows_at(bytes, target).map_err(|_| invalid("MountTableInvalid"))?;
+    if !rows.is_empty() {
+        return Err(refusal("MountpointAlreadyMounted"));
     }
     Ok(())
 }
