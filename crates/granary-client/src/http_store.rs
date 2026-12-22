@@ -1782,6 +1782,27 @@ impl BinStore for HttpStore {
     }
 }
 
+/// Returns a single strong entity-tag verbatim if its syntax is valid.
+fn hint_validator(value: &str) -> Option<&str> {
+    let opaque = value.strip_prefix('"')?.strip_suffix('"')?;
+    // RFC 9110 §8.8.3 allows visible bytes other than quotes, plus obs-text.
+    opaque
+        .bytes()
+        .all(|byte| byte > b' ' && byte != b'"' && byte != 0x7f)
+        .then_some(value)
+}
+
+/// Returns the hint's validator if exactly one usable `ETag` field is present.
+fn hint_etag(headers: &hyper::HeaderMap) -> Option<HintToken> {
+    let mut lines = headers.get_all(ETAG).iter();
+    let value = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let value = std::str::from_utf8(value.as_bytes()).ok()?;
+    hint_validator(value).map(|value| HintToken(value.to_owned()))
+}
+
 impl RootStore for HttpStore {
     /// **The seam deadline does not bypass the ONE-PROBE RULE.** §5.5
     /// forbids a client wrapping "a single PUT of a root in a timeout or
@@ -1870,12 +1891,9 @@ impl RootStore for HttpStore {
         under_seam_deadline("GET hint", SEQ_KEY_DIGITS as u64, async {
             let url = self.volume_url(volume, "/hint")?;
             let mut builder = Request::builder().method(Method::GET).uri(url.as_str());
-            if let Some(token) = cached {
-                // Echoed VERBATIM. The validator is opaque: a client
-                // never derives, parses, compares or interprets it
-                // (§5.8). This is the ONE conditional request this
-                // profile defines (§5a.6).
-                builder = builder.header(IF_NONE_MATCH, token.0.clone());
+            let validator = cached.and_then(|token| hint_validator(&token.0));
+            if let Some(token) = validator {
+                builder = builder.header(IF_NONE_MATCH, token.as_bytes());
             }
             let req = builder
                 .body(Full::new(Bytes::new()))
@@ -1883,34 +1901,9 @@ impl RootStore for HttpStore {
             let resp = self.send(req, "GET hint", RetryPolicy::Idempotent).await?;
             match resp.status() {
                 StatusCode::OK => {
-                    // The `ETag` is REQUIRED and strong on this resource
-                    // (§5.8), so a `200` without one is a NON-CONFORMING
-                    // answer. It still degrades to `Missing`, and the two
-                    // alternatives are both worse than losing one poll.
-                    //
-                    // ERRORING would let a server that is merely sloppy —
-                    // the hint is ADVISORY, and a `200` carrying a
-                    // correct body and no validator has told no lie —
-                    // wedge every reader on the volume. The hint exists
-                    // to save a `max-seq` round trip, so the cost of
-                    // ignoring it is one round trip; the cost of failing
-                    // on it is the volume.
-                    //
-                    // FABRICATING a token (`HintToken("")`, the seq
-                    // rendered as one, anything) is worse still, because
-                    // the token's only use is the next `If-None-Match`.
-                    // An invented validator that a server then matches
-                    // leaves the reader pinned to a dead seq,
-                    // revalidating forever, `304` after every poll, no
-                    // error anywhere and head-discovery polling apparently healthy —
-                    // the silent stall §5.8 spends a paragraph
-                    // forbidding. Degrading loses one poll; inventing
-                    // loses the volume's head with no signal at all.
-                    let token = resp
-                        .headers()
-                        .get(ETAG)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
+                    // The hint is advisory, so an unusable ETag makes it
+                    // missing. Tokens come only from usable ETags.
+                    let token = hint_etag(resp.headers());
                     // The bound is 20 bytes, and the first byte past it
                     // already settles the answer: an over-long body is
                     // what a bucket write outside GranaryFS produces, and
@@ -1936,31 +1929,12 @@ impl RootStore for HttpStore {
                     // through a doomed `GET root/0` first.
                     match parse_hint_body(text) {
                         Ok(0) | Err(_) => Ok(HintRead::Missing),
-                        Ok(seq) => Ok(HintRead::Current {
-                            seq,
-                            token: HintToken(token),
-                        }),
+                        Ok(seq) => Ok(HintRead::Current { seq, token }),
                     }
                 }
-                // **Only on a request that CARRIED the validator.** §5.8's
-                // `304` row is reachable when "the hint exists and its
-                // `ETag` matches" — a conditional compares a validator
-                // against a representation and cannot conjure one — so a
-                // `304` to a request that sent no `If-None-Match` is, in
-                // §8.1's words for every other endpoint, "a response to a
-                // request no conforming client sent", and it takes the
-                // unexpected-status arm like any other. `granary-server`
-                // guards the mirror case in the same shape:
-                // `HintRead::NotModified` with no cached token has no
-                // truthful `ETag` to emit and is `internal()`
-                // (`handlers.rs`, §6).
-                //
-                // Believing it would report "nothing changed" about a
-                // token this client never held, and a poll that sent no
-                // validator has no cached seq to carry forward —
-                // `NotModified` would name nothing, so the head-discovery caller learns
-                // neither the head nor that it failed to.
-                StatusCode::NOT_MODIFIED if cached.is_some() => Ok(HintRead::NotModified),
+                // §5.8's 304 can confirm a cached hint only when this
+                // request sent its validator in If-None-Match.
+                StatusCode::NOT_MODIFIED if validator.is_some() => Ok(HintRead::NotModified),
                 StatusCode::NOT_FOUND if is_not_found(&resp) => Ok(HintRead::Missing),
                 other => Err(unmapped("GET hint", other)),
             }
