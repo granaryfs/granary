@@ -687,9 +687,18 @@ fn reacquiring_after_handshake_settlement_requires_no_debt() {
 
 #[test]
 fn a_new_writer_with_no_history_can_acquire() {
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let mut client = start(&scratch, &io, 30);
+    let (_scratch, mut client) = writable_store_fixture();
+    let fresh = client.snapshot();
+    assert_eq!(
+        (
+            fresh.phase,
+            fresh.pending.is_empty(),
+            fresh.cursor,
+            fresh.instance,
+            fresh.writer
+        ),
+        (Phase::Unowned, true, 0, [30; 16], [31; 16])
+    );
     publication(&mut client, false);
     let mut authority = Authority::default();
     acquire(&mut client, &mut authority);
