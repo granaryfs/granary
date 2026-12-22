@@ -281,6 +281,26 @@ pub(crate) fn pause(duration: std::time::Duration) {
     let _ = wait.recv_timeout(duration);
 }
 
+/// Returns the `test-scratch` directory inside the running test binary's build directory.
+///
+/// Cargo places a test binary at `<build directory>/<profile>/deps/<binary>`,
+/// so the build directory is the executable's third ancestor, wherever
+/// `CARGO_TARGET_DIR` puts it. The build directory is canonicalized, so no
+/// ancestor of the returned path is a symlink. The caller creates the
+/// directory. granary-client's test support has an item of the same name and
+/// contract, which this crate reaches only with the `overlay-fault-tests`
+/// feature.
+pub(crate) fn runtime_workspace_scratch() -> PathBuf {
+    std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .nth(3)
+        .unwrap_or_else(|| panic!("test binary has a build directory"))
+        .canonicalize()
+        .unwrap()
+        .join("test-scratch")
+}
+
 /// Test-only scratch dir: unique per test, removed on drop.
 // `pub(crate)` for `crate::keys::tests`, where the seed fixture's own
 // positive control went with it.
@@ -300,11 +320,14 @@ impl ScratchDir {
             nothing under test reads it: the rows here assert CLI exit codes, stderr text and the files the \
             command left behind, and the scratch directory's name appears in none of them"
         )]
-        let dir = std::env::temp_dir().join(format!(
-            "granary-client-main-test-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .join(format!(
+                "granary-client-main-test-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         Self(dir)
     }

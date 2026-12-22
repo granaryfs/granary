@@ -90,11 +90,14 @@ impl ScratchDir {
             clippy::disallowed_methods,
             reason = "test module: fixtures use bare fs calls on their own scratch directories; disallowed_methods has no allow-in-tests knob"
         )]
-        let dir = std::env::temp_dir().join(format!(
-            "granary-verify-test-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .join(format!(
+                "granary-verify-test-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)

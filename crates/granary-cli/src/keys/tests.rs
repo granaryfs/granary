@@ -53,28 +53,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use granary_core::rng::ProcessRng;
 
-fn load_only_scratch() -> ScratchDir {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let parent = std::env::current_dir()
-        .unwrap()
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join("target/test-scratch");
-    std::fs::create_dir_all(&parent).unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the row bans std::process::id as ambient input to a hashed or signed value; \
-                  here it only names this fixture's own scratch directory, and nothing under \
-                  test reads it"
-    )]
-    let pid = std::process::id();
-    let dir = parent.join(format!(
-        "private-seed-{pid}-{}",
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&dir).unwrap();
-    ScratchDir(dir)
+fn load_only_scratch() -> SeedScratchDir {
+    SeedScratchDir::new()
 }
 
 fn write_synthetic_seed(path: &Path, length: usize) {
@@ -213,7 +193,7 @@ fn mode_of(path: &Path) -> u32 {
 ///
 /// `pub(crate)` because it is re-exported by `crate::keys` for the two
 /// `cmd_publish` refusal rows in the crate root's `tests`; the
-/// other 25 callers are in this file. The field is exposed rather than an
+/// other 26 callers are in this file. The field is exposed rather than an
 /// accessor added, because that is what the call sites on both sides already
 /// use.
 pub(crate) struct SeedScratchDir(pub(crate) PathBuf, u64, u64);

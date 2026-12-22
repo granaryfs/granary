@@ -74,11 +74,14 @@ impl ScratchDir {
                       against a committed fixture, so a pid that reached the preimage would make the comparison fail \
                       on every run rather than pass wrongly — the scratch NAME is not an input to anything hashed here"
         )]
-        let dir = std::env::temp_dir().join(format!(
-            "granary-determinism-fixture-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .join(format!(
+                "granary-determinism-fixture-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         Self(dir)
     }

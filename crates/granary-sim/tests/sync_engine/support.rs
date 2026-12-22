@@ -267,16 +267,13 @@ impl Scratch {
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "claim only simulator-owned scratch beneath the runtime-resolved workspace build directory"
+        reason = "claim only simulator-owned scratch beneath Cargo's scratch directory for this build"
     )]
     pub(crate) fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let cwd = std::env::current_dir().unwrap();
-        let root = cwd
-            .ancestors()
-            .find(|p| p.join("crates/granary-sim/Cargo.toml").is_file())
+        let parent = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .canonicalize()
             .unwrap();
-        let parent = root.join("target").canonicalize().unwrap();
         loop {
             let path = parent.join(format!(
                 "sync-sim-{}-{}",

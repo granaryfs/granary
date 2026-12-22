@@ -24,36 +24,36 @@ struct Fixture {
     store: PathBuf,
     record: Submission,
     uid: u32,
+    home: PathBuf,
 }
 impl Fixture {
     #[expect(
         clippy::disallowed_methods,
-        reason = "create a private fixture directory under a runtime-resolved physical root; no operator key or certificate is read"
+        reason = "create private fixture directories under the canonicalized Cargo scratch directory and HOME; no operator key or certificate is read"
     )]
     fn new(name: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        // A world-writable temp directory would fail the seed's ancestor
-        // custody walk, so the fixture lives under the workspace's own target.
-        let base = {
-            let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
-            cwd.ancestors()
-                .find(|root| {
-                    root.join("Cargo.lock").is_file() && root.join("crates/granary-client").is_dir()
-                })
-                .unwrap_or_else(|| panic!("physical workspace root"))
-                .join("target")
-        };
-        let path = loop {
-            let p = base.join(format!(
-                "publication-cli-fixture-{}",
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+        // The store lives under Cargo's scratch directory for this build.
+        // Generated seeds live in `home` instead: the seed custody walk
+        // refuses every group- or other-writable ancestor, sticky or not, and
+        // the target directory may sit under `/tmp`. The walk stops at HOME,
+        // and each child runs with HOME set to `home`.
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .canonicalize()
+            .unwrap();
+        let home_parent = PathBuf::from(std::env::var_os("HOME").unwrap())
+            .canonicalize()
+            .unwrap();
+        let claim = |parent: &Path, prefix: &str| loop {
+            let p = parent.join(format!("{prefix}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
             match std::fs::DirBuilder::new().mode(0o700).create(&p) {
                 Ok(()) => break p,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => panic!("{e}"),
             }
         };
+        let path = claim(&base, "publication-cli-fixture");
+        let home = claim(&home_parent, "publication-cli-home");
         let uid = std::fs::symlink_metadata(&path).unwrap().uid();
         #[expect(
             clippy::disallowed_methods,
@@ -77,12 +77,14 @@ impl Fixture {
             store,
             record,
             uid,
+            home,
         }
     }
     fn run(&self, extra: &[&str]) -> Output {
         let pin = granary_net::config::render_tls_pin(&[1; 32]);
         Command::new(env!("CARGO_BIN_EXE_gran"))
             .env_clear()
+            .env("HOME", &self.home)
             .arg("publish")
             .arg(&self.store)
             .args([
@@ -106,10 +108,11 @@ impl Fixture {
 impl Drop for Fixture {
     #[expect(
         clippy::disallowed_methods,
-        reason = "remove only this test-owned fixture directory"
+        reason = "remove only this test-owned fixture directory and its private HOME"
     )]
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.path).unwrap();
+        std::fs::remove_dir_all(&self.home).unwrap();
     }
 }
 fn hex(bytes: &[u8]) -> String {
@@ -139,7 +142,7 @@ fn json(output: Output, code: i32) -> String {
 #[test]
 fn binary_first_run_key_generation_keeps_json_stdout_clean() {
     let fixture = Fixture::new("ready");
-    let seed = fixture.path.join("generated-seed");
+    let seed = fixture.home.join("generated-seed");
     let output = fixture.run(&["--key-seed", seed.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("generated publishing key:"), "{stderr}");
@@ -153,13 +156,14 @@ fn binary_first_run_key_generation_with_closed_stdout_does_not_panic() {
     use std::io::Write as _;
     use std::process::Stdio;
     let fixture = Fixture::new("ready");
-    let seed = fixture.path.join("generated-seed");
+    let seed = fixture.home.join("generated-seed");
     let pin = granary_net::config::render_tls_pin(&[1; 32]);
     // Close the pipe's reader before releasing the shell's stdin gate. This
     // deterministically gives stdout EPIPE without a vacant fd being reused
     // by a Store or seed open. Only generated fixture keys are involved.
     let mut shell = Command::new("sh")
         .env_clear()
+        .env("HOME", &fixture.home)
         .args(["-s", "--", env!("CARGO_BIN_EXE_gran")])
         .arg(&fixture.store)
         .arg(fixture.record.volume.as_str())

@@ -970,7 +970,9 @@ EXPECTED_LICENSED_SITES=231
 # command/addon.rs resolves the running executable once, after set-ID
 # admission, to locate a fixed sibling in its trusted installation directory.
 # The resolver takes no path from command operands or the environment: 61 + 1.
-EXPECTED_CLI_LICENSED_SITES=62
+# The load-only seed fixture in keys/tests.rs reuses `SeedScratchDir`, so its
+# own pid licence for a scratch-directory name goes: 62 - 1.
+EXPECTED_CLI_LICENSED_SITES=61
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #
