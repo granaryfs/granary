@@ -716,7 +716,7 @@ fn observe_open_with_remote(
 
 /// Seed the warm fixture through the verified preamble. The observed opens
 /// still use the production free-space check, including on low-space hosts.
-fn prime_preamble_cache(tree: &PublishedTree, cache_dir: &ScratchDir) {
+pub(crate) fn prime_preamble_cache(tree: &PublishedTree, cache_dir: &ScratchDir) {
     let mut cache =
         Cache::open_with_free_space(&cache_dir.0, 1_000_000, &origin(), crate::cache::plenty())
             .unwrap_or_else(|e| panic!("open the fixture cache: {e}"));
