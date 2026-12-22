@@ -1622,7 +1622,7 @@ fn view_context_rebuild_preserves_a_mediator_refusal() {
             .map(|context| context.base_id == head.id());
         let refusal = match case {
             0 => {
-                let mutex = mediator.as_arc();
+                let mutex = mediator.clone_arc();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _guard = mutex.lock().unwrap();
                     panic!("poison the mediator");

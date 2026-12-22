@@ -2022,7 +2022,7 @@ fn drain_orders_a_held_pre_latch_sync_before_the_shutdowns_syncs() {
 fn shutdown_over_a_poisoned_mediator_reports_no_counts() {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     let mediator = fixture.mediator();
-    let store = mediator.as_arc();
+    let store = mediator.clone_arc();
     let _ = std::thread::spawn(move || {
         let _held = store.lock().unwrap();
         panic!("a mediator transaction panics");

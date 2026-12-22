@@ -2544,7 +2544,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
             Some(metrics.clone()),
         ));
         let (engine, post_generation) = SyncEngine::attach_with_runtime(
-            self.mediator.as_arc(),
+            self.mediator.clone_arc(),
             remote,
             content,
             wall,

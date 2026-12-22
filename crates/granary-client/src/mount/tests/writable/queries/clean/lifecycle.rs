@@ -779,7 +779,7 @@ fn sync_handoff_invalidates_both_caches() {
                 ))
             ),
             matches!(Store::open(&paths.store), Err(crate::StoreError::Locked)),
-            Arc::strong_count(&ready.backend_for_test().shared_mediator().as_arc()),
+            Arc::strong_count(&ready.backend_for_test().shared_mediator().clone_arc()),
             ready.backend_for_test().range_cache_snapshot_for_test(),
             ready.backend_for_test().completion_tokens_for_test(),
         ),
@@ -1855,7 +1855,7 @@ fn mount_sync_content_drops_mediator_before_fetch() {
     // Probe the mediator while the remote BinStore read is blocked.
     // Use try_lock so a buggy implementation that holds the mediator lock across
     // remote I/O fails immediately instead of deadlocking the test.
-    let probe_while_blocked = mediator.as_arc().try_lock().ok().and_then(|mut guard| {
+    let probe_while_blocked = mediator.clone_arc().try_lock().ok().and_then(|mut guard| {
         let imm = guard.immutable_content().ok()?;
         Some((imm.view().base_seq, imm.has(&cold_grain_id)))
     });
