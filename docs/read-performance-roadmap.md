@@ -93,13 +93,13 @@ before tuning packing or maintaining a second representation.
 ## Publishing and recovery
 
 For authority-backed distribution, measure cold volume intake and small
-updates separately from artifact delivery. Existing intake verifies whole
-bins, then revisits indexes and frames as it walks mappings. Compare bounded
-index reuse and validating mapped frames while each verified bin is
-resident. Count storage reads and bytes, enforce existing work budgets, and
+updates separately from artifact delivery. Cold intake groups mappings by
+bin and verifies mapped frames while the bin is resident. Measure ancestry
+reads and manifest node cache misses separately from whole-bin reads.
+Count storage reads and bytes, enforce existing work budgets, and
 recheck proofs after restart. Keep disk-loss reconstruction and writable
 overlay reopening in their own benchmarks.
-[Cold intake verifier](https://github.com/granaryfs/granary/blob/5930f462477838c0298a62d5d6dac1bae927feb1/crates/granary-server/src/authority/content/intake.rs#L279)
+[Cold intake verifier](../crates/granary-server/src/authority/content/intake.rs)
 
 ## Transport and release checks
 

@@ -457,7 +457,8 @@ async fn validate_in(
         .await
 }
 
-async fn intake_proof(
+/// Verify a candidate's content with a fresh intake ticket.
+pub(super) async fn intake_proof(
     validator: &PublicationValidator,
     store: &Objects,
     candidate: &ValidationCandidate,
@@ -935,4 +936,35 @@ async fn cancelled_validation_holds_its_slot_until_detached_lengths_are_dropped(
             .unwrap(),
         Ok(())
     );
+}
+
+#[tokio::test]
+async fn intake_verifies_each_bin_once_across_expansion_slices() {
+    let (mut store, head, entries) = volume_at_width(50, 2);
+    let payloads = (1..=3).map(|i| frame(&vec![i; 4 * 1024 * 1024])).collect();
+    let next = publish(&mut store, Some(&head), &entries, payloads);
+    assert_eq!(next.digests.len(), 2);
+    let limits = ValidationLimits {
+        expansion: 8 * 1024 * 1024,
+        bytes: BIN_MAX_BYTES,
+        ..ValidationLimits::default()
+    };
+    let validator = PublicationValidator::new(limits, 1);
+    let proof = intake_proof(&validator, &store, &next.candidate)
+        .await
+        .unwrap();
+    for row in &next.rows {
+        assert!(proof.lengths.get(&row.id).is_some());
+    }
+    let calls = store.take_calls();
+    let bins: Vec<_> = calls
+        .iter()
+        .filter_map(|(key, _)| match key {
+            Key::Bin(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bins, next.digests);
+    // Index, table, four shards and the two bins. The directory fits in the node cache.
+    assert_eq!(calls.len(), 8);
 }

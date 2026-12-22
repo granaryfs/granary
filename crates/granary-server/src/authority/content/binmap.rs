@@ -54,8 +54,37 @@ impl Shards {
         self.slots.get(slot)?.as_ref()
     }
 
-    pub(super) fn rows(&self) -> impl Iterator<Item = &ShardEntry> {
-        self.slots.iter().flatten().flat_map(|rows| rows.iter())
+    /// Group validated shard rows for a whole-table verification.
+    pub(super) async fn group_by_bin(
+        &self,
+        work: &mut ValidationAttempt,
+        bins: usize,
+    ) -> Result<Additions> {
+        // Charge the grouping against the same non-renewing ceiling as the
+        // shards. Allow 128 bytes per B-tree key and vector header, four
+        // initial entries per vector and doubling slack for larger vectors.
+        let entry = size_of::<BinIndexEntry>();
+        let mut left = self
+            .bytes_left
+            .checked_sub(bins.saturating_mul(128 + 4 * entry) as u64)
+            .ok_or(ValidationError::WorkLimit)?;
+        let mut mappings = Additions::default();
+        for rows in self.slots.iter().flatten().filter(|rows| !rows.is_empty()) {
+            left = left
+                .checked_sub(rows.len().saturating_mul(2 * entry) as u64)
+                .ok_or(ValidationError::WorkLimit)?;
+            work.meter(rows.len() as u64).await?;
+            let rows = rows.clone();
+            mappings = work
+                .blocking(move |_| {
+                    for row in rows.iter() {
+                        mappings.add(row)?;
+                    }
+                    Ok(mappings)
+                })
+                .await?;
+        }
+        Ok(mappings)
     }
 
     pub(super) fn insert(&mut self, slot: usize, rows: Rows) -> Result<()> {

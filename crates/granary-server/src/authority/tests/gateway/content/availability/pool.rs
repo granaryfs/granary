@@ -311,7 +311,8 @@ async fn sliced_intake_holds_its_ticket_for_a_proof_that_cannot_fit() {
     );
     gate.release.notify_one();
 
-    let stale = submit(&fx, 2, &first_a).await;
+    // Intake can yield at a slice boundary during the final head recheck.
+    let stale = retry_intake(&fx, 2, &first_a).await;
     assert!(matches!(stale, Answer::StaleBase { .. }), "{stale:?}");
 
     let answer = retry_intake(&fx, 1, &next_a).await;
