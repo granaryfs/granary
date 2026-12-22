@@ -62,6 +62,8 @@ compile_error!("publish-restart-tests must never compile into a release granary-
 #[cfg(feature = "publish-restart-tests")]
 pub mod publish_restart;
 
+#[cfg(any(test, feature = "observability-test-fixtures"))]
+pub mod observability_scan;
 #[cfg(any(test, feature = "overlay-fault-tests"))]
 pub mod overlay_test_support;
 
