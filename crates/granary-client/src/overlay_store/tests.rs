@@ -468,9 +468,16 @@ impl Drop for Scratch {
 
 /// Opens a writable store on a fresh scratch directory with simulated overlay I/O.
 pub(crate) fn writable_store_fixture() -> (Scratch, crate::WritableStore<SimIo>) {
-    let scratch = Scratch::new();
-    let store = coordination::start(&scratch, &SimIo::default(), 30);
+    let (scratch, _io, store) = writable_store_fixture_with_io(30);
     (scratch, store)
+}
+
+/// Opens a writable store on a fresh scratch directory and returns its shared simulated I/O.
+fn writable_store_fixture_with_io(entropy: u8) -> (Scratch, SimIo, crate::WritableStore<SimIo>) {
+    let scratch = Scratch::new();
+    let io = SimIo::default();
+    let store = coordination::start(&scratch, &io, entropy);
+    (scratch, io, store)
 }
 
 struct Fixed;

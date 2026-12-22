@@ -384,9 +384,7 @@ fn register_at(
     request
 }
 fn serving() -> (Scratch, SimIo, WritableStore<SimIo>, Authority) {
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
+    let (scratch, io, mut client) = writable_store_fixture_with_io(10);
     let mut authority = Authority::default();
     acquire(&mut client, &mut authority);
     open(&mut client, &io);
@@ -443,9 +441,7 @@ fn install_old_unmerged_export(io: &mut SimIo, unmerged: &Path, h: &JournalHeade
 
 #[test]
 fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
-    let scratch = Scratch::new();
-    let mut io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
+    let (scratch, mut io, mut client) = writable_store_fixture_with_io(10);
     let mut authority = Authority::default();
     acquire(&mut client, &mut authority);
     let area = scratch
@@ -505,9 +501,7 @@ fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
 
 #[test]
 fn carrier_persist_refuses_unclassified_unmerged_before_write() {
-    let scratch = Scratch::new();
-    let mut io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
+    let (scratch, mut io, mut client) = writable_store_fixture_with_io(10);
     let area = scratch
         .0
         .join("overlay")
@@ -531,9 +525,7 @@ fn carrier_persist_refuses_unclassified_unmerged_before_write() {
     reason = "paired replay fixtures keep the stage, mirror and admission evidence together"
 )]
 fn initial_state_case(case: &str) -> usize {
-    let scratch = Scratch::new();
-    let mut io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
+    let (scratch, mut io, mut client) = writable_store_fixture_with_io(10);
     let mut authority = Authority::default();
     acquire(&mut client, &mut authority);
     let content = GrainId::of(b"old");
@@ -749,9 +741,18 @@ fn initial_state_ready_refuses_other_mark_size() {
 
 #[test]
 fn coordination_fresh_bootstrap_and_prepared_never_becomes_head() {
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
+    let (_scratch, io, mut client) = writable_store_fixture_with_io(10);
+    let fresh = client.snapshot();
+    assert_eq!(
+        (
+            fresh.phase,
+            fresh.pending.is_empty(),
+            fresh.cursor,
+            fresh.instance,
+            fresh.writer
+        ),
+        (Phase::Unowned, true, 0, [10; 16], [11; 16])
+    );
     let mut authority = Authority::default();
     let writer = client.writer_uuid();
     acquire(&mut client, &mut authority);
@@ -860,8 +861,7 @@ fn dispatch_refusal_precedence_during_backoff_and_at_expiry() {
         (true, "intent refused: IntentTokenDisplaced"),
         (false, "intent refused: IntentStartupAttemptsExhausted"),
     ] {
-        let (scratch, io) = (Scratch::new(), SimIo::default());
-        let mut client = start(&scratch, &io, 10);
+        let (_scratch, io, mut client) = writable_store_fixture_with_io(10);
         let request = if displaced {
             let mut authority = Authority::default();
             acquire(&mut client, &mut authority);
@@ -1079,9 +1079,7 @@ fn coordination_discovery_refuses_without_degrading_and_terminal_never_resends()
         (403, "not-enrolled", "IntentTerminalRefusal"),
         (413, "too-large", "IntentTerminalRefusal"),
     ] {
-        let scratch = Scratch::new();
-        let io = SimIo::default();
-        let mut client = start(&scratch, &io, 10);
+        let (_scratch, _io, mut client) = writable_store_fixture_with_io(10);
         let request = client.prepare_acquire(0, &Tick(1)).unwrap();
         client.dispatch(&request, &Tick(1)).unwrap();
         let answer = reply(status, Some(token), None, vec![]);
@@ -1117,9 +1115,7 @@ fn coordination_discovery_refuses_without_degrading_and_terminal_never_resends()
 
 #[test]
 fn coordination_lost_grant_reply_restart_resolves_then_transfers_fresh_token() {
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
+    let (scratch, io, mut client) = writable_store_fixture_with_io(10);
     let writer = client.writer_uuid();
     let mut authority = Authority::default();
     let request = client.prepare_acquire(0, &Tick(1)).unwrap();
@@ -1360,9 +1356,7 @@ fn coordination_generation_gap_is_not_reused_and_root_writer_is_bound() {
 
 #[test]
 fn coordination_startup_cursor_churn_is_bounded() {
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
+    let (_scratch, _io, mut client) = writable_store_fixture_with_io(10);
     let mut rng = SeededRng::new(1);
     for attempt in 0..8 {
         let request = client.prepare_acquire(attempt, &Tick(attempt + 1)).unwrap();
@@ -1700,9 +1694,7 @@ fn coordination_overlay_poison_survives_caught_error_and_facade_drop() {
 
 #[test]
 fn coordination_peer_scope_and_volume_cannot_be_relabelled_on_completion() {
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
+    let (_scratch, _io, mut client) = writable_store_fixture_with_io(10);
     let mut authority = Authority::default();
     let request = client.prepare_acquire(0, &Tick(1)).unwrap();
     client.dispatch(&request, &Tick(1)).unwrap();
@@ -2256,9 +2248,7 @@ fn coordination_bound_and_changed_selection_are_terminal_backend_disagreement_is
             .contains("IntentSelectionChanged"),
         "selection requires renewed consent"
     );
-    let scratch = Scratch::new();
-    let io = SimIo::default();
-    let mut client = start(&scratch, &io, 10);
+    let (_scratch, _io, mut client) = writable_store_fixture_with_io(10);
     let request = client.prepare_acquire(u64::MAX, &Tick(1)).unwrap();
     client.dispatch(&request, &Tick(1)).unwrap();
     let exhausted = reply(409, Some("intent-epoch-exhausted"), None, vec![]);
