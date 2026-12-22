@@ -2362,6 +2362,43 @@ fn a_floor_that_cannot_be_persisted_refuses_the_mount() {
     drop(session);
 }
 
+#[test]
+fn a_floor_sync_failure_refuses_mount_startup_even_on_retry() {
+    let tree = PublishedTree::publish("floor-sync-failure");
+    for fail in [
+        |root: &Path| root.join("anchors"),
+        |root: &Path| root.canonicalize().unwrap(),
+    ] {
+        let dir = scratch_cache_dir();
+        let mut cache =
+            Cache::open_with_free_space(&dir.0, 1_000_000, &origin(), crate::cache::plenty())
+                .unwrap();
+        cache.fail_anchor_sync(Some(fail(&dir.0)));
+        for _ in 0..2 {
+            let result = open_with_cache(
+                &tree.remote,
+                &tree.volume,
+                &TrustMode::TrustServer,
+                &RootVerifier::unverified(),
+                Some(tree.seq),
+                &mut cache,
+                &mut Vec::new(),
+                None,
+                false,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(MountError::FloorNotPersisted { reason })
+                        if reason.contains("injected directory sync failure")
+                ),
+                "mount startup must refuse an unsynced floor"
+            );
+            assert_eq!(cache.read_mount_anchor(&tree.volume), Some(tree.seq));
+        }
+    }
+}
+
 /// Row 8c: **an explicit `--seq` is NOT bound by the floor**, and this
 /// is the escape hatch, not an oversight.
 ///

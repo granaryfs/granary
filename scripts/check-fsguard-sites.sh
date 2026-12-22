@@ -642,9 +642,8 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # --reset-floor`'s only effect — `remove_file` by name on the
 # mount-private anchor) and `WriterState::evict_root_bytes` (cache repair —
 # `remove_file` by name on a cached root that failed the reader's own
-# verifier). Both are associated functions, not methods (`unused_self`
-# under this crate's pedantic table): neither touches any
-# `WriterState` field.
+# verifier). Reset uses the writer's anchor sync state. Root eviction
+# needs only the path and volume identifiers.
 #
 # mount.rs's one non-wholesale licence is its `ScratchDir::new`'s pid
 # site — the mount session's own tests are the first in
@@ -942,7 +941,9 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # Store open, structural creation and transaction sweep use descriptor-relative primitives.
 # The wire-snapshot tests reuse the shared writable support's `ScratchDir`, so
 # their own pid licence for a scratch-directory name goes: 232 - 1 = 231.
-EXPECTED_LICENSED_SITES=231
+# The anchor durability barrier resolves an operator-symlinked cache root
+# before opening it for fsync. Thus 231 + 1 = 232.
+EXPECTED_LICENSED_SITES=232
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's
 # checked directory creation, lock open and inode-owned cleanup. The recovery

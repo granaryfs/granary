@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2731
+// @file-disposition-lines: 2741
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -546,8 +546,8 @@ struct WriterState {
         )
     )]
     walk_reads: AtomicU64,
-    /// How many times `raise_anchor` has actually renamed a new
-    /// `anchors/<volume>` file into place this session — test-visible
+    /// How many times `raise_anchor` renamed a new `anchors/<volume>`
+    /// file and synced both directories in the same call — test-visible
     /// via `Cache::anchor_write_count` (a `#[cfg(test)]` accessor,
     /// invisible to a non-test rustdoc build — plain text, not an
     /// intra-doc link, or `cargo doc` without `--cfg test` cannot
@@ -560,16 +560,21 @@ struct WriterState {
     anchor_writes: AtomicU64,
     /// The same counter for `anchors/<volume>.mount`, and it is separate
     /// on purpose: `anchor_writes` is documented as counting
-    /// `raise_anchor`'s renames of the SHARED file, and existing tests
+    /// `raise_anchor`'s durable writes of the SHARED file, and existing tests
     /// assert over it. `raise_mount_anchor` carries its own
     /// no-write-when-unchanged skip, which needs its own positive control
     /// for the reason the field above states — bytes on disk cannot tell
     /// "skipped" from "wrote the identical bytes again".
     mount_anchor_writes: AtomicU64,
-    /// Successful destination-directory fsyncs following anchor
-    /// replacement, observable only by this module's tests.
+    /// Both anchor directory barriers have succeeded since open or the
+    /// last attempted anchor mutation.
+    anchor_directory_synced: bool,
+    /// Successful `anchors/` syncs, observable only by this module's tests.
     #[cfg(test)]
     anchor_directory_fsyncs: AtomicU64,
+    /// Test-only failure of the sync at this directory path.
+    #[cfg(test)]
+    anchor_sync_fail: Option<PathBuf>,
     /// How many times `compact`'s body
     /// has actually run this session (entered, whether it went on to
     /// succeed or was refused) — never how many `free_space` queries
@@ -1387,6 +1392,33 @@ impl WriterState {
         }
     }
 
+    /// Syncs `anchors/` and its entry in the cache root.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the operator may supply a symlink as the cache root; resolve that root \
+                  before the guarded directory open, while anchors/ uses the no-follow open"
+    )]
+    fn sync_anchor_directory(&mut self, root: &Path, dir: &Path) -> Result<(), CacheError> {
+        fsync_directory(
+            dir,
+            #[cfg(test)]
+            self.anchor_sync_fail.as_deref(),
+        )
+        .map_err(io_err("fsync anchors/"))?;
+        #[cfg(test)]
+        self.anchor_directory_fsyncs.fetch_add(1, Ordering::Relaxed);
+
+        let root = root.canonicalize().map_err(io_err("resolve cache root"))?;
+        fsync_directory(
+            &root,
+            #[cfg(test)]
+            self.anchor_sync_fail.as_deref(),
+        )
+        .map_err(io_err("fsync cache root"))?;
+        self.anchor_directory_synced = true;
+        Ok(())
+    }
+
     /// The one write site for `anchors/<volume>`. `candidate` is
     /// `None` when this call carries no floor proposal at all (the
     /// head-discovery poll persisting a wire-confirmed hint before the resolve it names
@@ -1407,11 +1439,9 @@ impl WriterState {
     /// mutex is needed to keep two concurrent raises from interleaving a
     /// lower floor over a higher one.
     ///
-    /// **No-op when nothing changed.** If the computed `(new_seq,
-    /// new_hint)` equals what is already on disk, the rename is skipped
-    /// entirely — a repeat resolve of an unchanged head (the ordinary
-    /// case once the persisted head hint is fresh) touches the anchor file zero
-    /// times, not once with identical bytes.
+    /// An unchanged `(new_seq, new_hint)` skips the rename. The
+    /// directory syncs can also be skipped once both have succeeded
+    /// in this session since the last attempted anchor mutation.
     ///
     /// **Exempt from the free-space watermark**, unlike every other
     /// write under this cache root. See the write site's own comment.
@@ -1470,16 +1500,11 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
             }
         };
 
-        // Nothing changed — skip the read-compare-rename cycle entirely
-        // rather than re-render and re-write bytes identical to what is
-        // already on disk (two back-to-back anchor writes on every
-        // verified resolve, one of them a no-op, plus a documented crash
-        // window between them).
-        if existing_seq == Some(new_seq) && existing_hint == new_hint {
+        let changed = existing_seq != Some(new_seq) || existing_hint != new_hint;
+        if !changed && self.anchor_directory_synced {
             return;
         }
 
-        let bytes = render_anchor_bytes(new_seq, new_hint.as_ref());
         // Deliberately NOT behind `free_space_precheck`, unlike every
         // other write under this cache root. The anchor is a BOUNDED
         // (<= `ANCHOR_FILE_MAX_BYTES`) replace-in-place of the only
@@ -1491,32 +1516,24 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
         // that state. `atomic_write`'s own I/O-failure path below still
         // warns on a genuine ENOSPC.
         let Some(dir) = path.parent() else { return };
-        // Sibling to `insert`'s fanout-dir create and `put_root_bytes`'s
-        // volume-dir create just above — same symlinked-structural-dir
-        // hazard (a planted `anchors -> elsewhere` would steer every
-        // anchor write outside the cache root), same guarded helper.
-        // This site was the one left on the bare form when the other
-        // two gained the guard — the guard-one-site-and-not-its-siblings
-        // shape this module has had to close more than once.
-        if let Err(e) = create_structural_dir(dir, "create anchors/") {
-            crate::observe::OperatorDiagnostic::cache_anchor_write_failed_to_create_its_directory(
-                e.failure_class(),
-            )
-            .emit();
-            return;
-        }
-        let durable_write =
-            atomic_write(root, &path, &bytes, &self.txn_counter, 0o644).and_then(|()| {
-                fsync_directory(dir).map_err(io_err(format!(
-                    "fsync anchor destination directory {}",
-                    dir.display()
-                )))
-            });
+        let write = if changed {
+            self.anchor_directory_synced = false;
+            if let Err(e) = create_structural_dir(dir, "create anchors/") {
+                crate::observe::OperatorDiagnostic::cache_anchor_write_failed_to_create_its_directory(
+                    e.failure_class(),
+                )
+                .emit();
+                return;
+            }
+            let bytes = render_anchor_bytes(new_seq, new_hint.as_ref());
+            atomic_write(root, &path, &bytes, &self.txn_counter, 0o644)
+        } else {
+            Ok(())
+        };
+        let durable_write = write.and_then(|()| self.sync_anchor_directory(root, dir));
         if let Err(e) = durable_write {
             crate::observe::OperatorDiagnostic::cache_anchor_write_failed(e.failure_class()).emit();
-        } else {
-            #[cfg(test)]
-            self.anchor_directory_fsyncs.fetch_add(1, Ordering::Relaxed);
+        } else if changed {
             self.anchor_writes.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1537,9 +1554,8 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
     /// `existing.max(candidate)`, computed once, and there is no other
     /// write site for this field.
     ///
-    /// **No-op when nothing changed** — same skip [`Self::raise_anchor`]
-    /// takes, so a repeat resolve at an unchanged mount floor touches
-    /// this file zero times.
+    /// An unchanged floor skips the rename. As in [`Self::raise_anchor`],
+    /// skipping the directory syncs requires a synced writer session.
     ///
     /// **Exempt from the free-space watermark**, for the same reason
     /// [`Self::raise_anchor`] is: a bounded replace-in-place of a
@@ -1565,36 +1581,29 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
         }
 
         let new_seq = existing.map_or(seq, |e| e.max(seq));
-        if existing == Some(new_seq) {
-            // Nothing changed — skip the read-compare-rename cycle
-            // entirely, mirroring `Self::raise_anchor`'s own no-op skip.
-            // The counter is what makes the skip OBSERVABLE: a test that
-            // only inspects the file's bytes cannot tell "skipped" from
-            // "wrote the identical bytes again", which is the reason
-            // `anchor_writes` exists for the shared anchor.
+        let changed = existing != Some(new_seq);
+        if !changed && self.anchor_directory_synced {
             return Ok(());
         }
 
-        let bytes = render_anchor_bytes(new_seq, None);
         let Some(dir) = path.parent() else {
             return Ok(());
         };
-        // Same guarded directory creation `Self::raise_anchor` takes —
-        // the mount anchor is a sibling file in the same `anchors/`
-        // directory, so this is a defence-in-depth re-check, not a new
-        // directory to create.
-        if let Err(e) = create_structural_dir(dir, "create anchors/") {
-            return Err(format!("cannot create anchors/: {e}"));
+        let write = if changed {
+            self.anchor_directory_synced = false;
+            create_structural_dir(dir, "create anchors/")
+                .map_err(|e| format!("cannot create anchors/: {e}"))?;
+            let bytes = render_anchor_bytes(new_seq, None);
+            atomic_write(root, &path, &bytes, &self.txn_counter, 0o644)
+        } else {
+            Ok(())
+        };
+        write
+            .and_then(|()| self.sync_anchor_directory(root, dir))
+            .map_err(|e| format!("cannot persist the mount-private floor: {e}"))?;
+        if changed {
+            self.mount_anchor_writes.fetch_add(1, Ordering::Relaxed);
         }
-        let durable_write =
-            atomic_write(root, &path, &bytes, &self.txn_counter, 0o644).and_then(|()| {
-                fsync_directory(dir).map_err(io_err(format!(
-                    "fsync mount-anchor destination directory {}",
-                    dir.display()
-                )))
-            });
-        durable_write.map_err(|e| format!("cannot persist the mount-private floor: {e}"))?;
-        self.mount_anchor_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1611,37 +1620,31 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
     /// at a fixed, known path under `anchors/` — the same path
     /// [`Self::raise_mount_anchor`] writes and
     /// [`read_and_parse_mount_anchor`] reads; unlink never
-    /// follows its final path component. Absent is already the
-    /// goal state, so `NotFound` is success, never an error.
+    /// follows its final path component. `NotFound` also requires
+    /// a directory sync because an earlier unlink may be pending.
     #[expect(
         clippy::disallowed_methods,
         reason = "remove_file by NAME of this writer's own mount-anchor file at a fixed, known \
                   path under anchors/ — the same path raise_mount_anchor writes and \
                   read_and_parse_mount_anchor reads; unlink never follows its final path \
-                  component, and NotFound is the goal state, not a failure"
+                  component; both successful removal and NotFound require the directory barriers"
     )]
-    fn reset_mount_anchor(root: &Path, volume: &VolumeName) -> Result<(), String> {
+    fn reset_mount_anchor(&mut self, root: &Path, volume: &VolumeName) -> Result<(), String> {
         let path = mount_anchor_path(root, volume);
-        // Same intermediate-symlink reasoning as `evict_root_bytes`.
-        if let Some(dir) = path.parent()
-            && let Err(e) =
-                refuse_symlinked_structural_dir(dir, "mount-anchor reset: stat anchors/")
-        {
-            return Err(format!("anchors/ is not a real directory: {e}"));
-        }
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
-        }
-        // The unlink is not durable until the DIRECTORY entry is, and
-        // `raise_anchor`'s own replace path fsyncs for exactly this reason.
-        // Without it a power loss after `--reset-floor` reported success can
-        // bring the floor back, and the operator has been told it is gone.
         let Some(dir) = path.parent() else {
             return Ok(());
         };
-        fsync_directory(dir).map_err(|e| format!("cannot fsync anchors/ after the unlink: {e}"))
+        // Same intermediate-symlink reasoning as `evict_root_bytes`.
+        refuse_symlinked_structural_dir(dir, "mount-anchor reset: stat anchors/")
+            .map_err(|e| format!("anchors/ is not a real directory: {e}"))?;
+        self.anchor_directory_synced = false;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+        }
+        self.sync_anchor_directory(root, dir)
+            .map_err(|e| format!("cannot persist the mount-private floor reset: {e}"))
     }
 
     /// Unlink a cached root that turned out NOT to verify
@@ -1904,8 +1907,11 @@ fn build_writer_state(
         walk_reads,
         anchor_writes: AtomicU64::new(0),
         mount_anchor_writes: AtomicU64::new(0),
+        anchor_directory_synced: false,
         #[cfg(test)]
         anchor_directory_fsyncs: AtomicU64::new(0),
+        #[cfg(test)]
+        anchor_sync_fail: None,
         #[cfg(test)]
         compaction_attempts: AtomicU64::new(0),
         #[cfg(test)]
@@ -2329,9 +2335,9 @@ impl Cache {
     /// degraded reader never mutates the cache dir at all). UNLIKE every
     /// other cache write, this one is EXEMPT from the free-space
     /// precheck (a bounded replace-in-place of the only rollback defence).
-    /// A WRITER-mode I/O failure still warns and never fails the caller (matches
-    /// `put_root_bytes`'s own contract) — the floor then simply stays at
-    /// its old, lower value.
+    /// A writer-mode I/O failure warns and leaves the caller running.
+    /// A failed directory sync can leave the new floor visible on disk
+    /// while its durability is unconfirmed.
     ///
     /// `candidate` is the floor VALUE this call proposes (never lowered
     /// — this method's own internal `max` is the one write site for the
@@ -2347,8 +2353,8 @@ impl Cache {
         w.raise_anchor(&root, volume, candidate, hint);
     }
 
-    /// Test-only: how many times [`Self::raise_anchor`] has actually
-    /// renamed a new `anchors/<volume>` file into place this session —
+    /// Test-only: how many calls to [`Self::raise_anchor`] renamed a new
+    /// `anchors/<volume>` file and synced both directories —
     /// see [`WriterState`]'s `anchor_writes` field. `0` in
     /// read-only-degraded mode (a degraded process never writes one).
     #[cfg(test)]
@@ -2377,6 +2383,15 @@ impl Cache {
             Mode::Writer(w) => w.anchor_directory_fsyncs.load(Ordering::Relaxed),
             Mode::ReadOnlyDegraded => 0,
         }
+    }
+
+    /// Injects an anchor sync error at the named directory until cleared.
+    #[cfg(test)]
+    pub(crate) fn fail_anchor_sync(&mut self, path: Option<PathBuf>) {
+        let Mode::Writer(w) = &mut self.mode else {
+            panic!("anchor sync fault requires a cache writer");
+        };
+        w.anchor_sync_fail = path;
     }
 
     /// Read the per-volume anchor + persisted hint (both modes) — see
@@ -2416,8 +2431,8 @@ impl Cache {
         w.raise_mount_anchor(&root, volume, seq)
     }
 
-    /// Test-only: how many times [`Self::raise_mount_anchor`] actually
-    /// renamed a new `anchors/<volume>.mount` file into place this session.
+    /// Test-only: how many calls to [`Self::raise_mount_anchor`] renamed a
+    /// new `anchors/<volume>.mount` file and synced both directories.
     #[cfg(test)]
     pub(crate) fn mount_anchor_write_count(&self) -> u64 {
         match &self.mode {
@@ -2428,22 +2443,17 @@ impl Cache {
 
     /// `gran mount --reset-floor`'s only effect: clear the
     /// mount-private floor at `anchors/<volume>.mount` — writer
-    /// only, a silent no-op in read-only-degraded mode (matches
-    /// every other mutating cache operation: a degraded process
-    /// never touches the cache directory at all). Does NOT touch the
+    /// only, with an error in read-only-degraded mode. Does NOT touch the
     /// SHARED anchor (`anchors/<volume>`) — that is `gran cat`'s own
     /// rollback defence, and clearing it here would be exactly the
     /// silent removal of the shared rollback defence this flag must never perform.
     ///
     /// # Errors
-    /// The reason the floor could not be cleared. This one is NOT
-    /// best-effort, unlike every other mutator here: `--reset-floor` exists
-    /// to unblock a mount, and reporting success while the floor is still in
-    /// place strands the operator believing the flag does not work. Failure
-    /// to clear the mount-private floor must therefore be returned to the caller.
+    /// Returns why the floor could not be cleared or its removal could not
+    /// be made durable.
     pub fn reset_mount_anchor(&mut self, volume: &VolumeName) -> Result<(), String> {
         let root = self.root.clone();
-        let Mode::Writer(_) = &mut self.mode else {
+        let Mode::Writer(w) = &mut self.mode else {
             // NOT the silent no-op every other mutator takes here. This
             // one's whole purpose is to clear a floor, and a degraded cache
             // cannot: reporting success would strand the operator believing
@@ -2467,7 +2477,7 @@ impl Cache {
                     .to_owned(),
             );
         };
-        WriterState::reset_mount_anchor(&root, volume)
+        w.reset_mount_anchor(&root, volume)
     }
 
     /// Evict a cached root that failed the reader's own

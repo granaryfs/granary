@@ -4143,6 +4143,168 @@ fn a_successful_anchor_replacement_fsyncs_its_destination_directory() {
 }
 
 #[test]
+fn mount_anchor_retries_a_failed_anchors_directory_sync() {
+    let dir = ScratchDir::new();
+    check_mount_anchor_sync_retry(&dir.0, dir.0.join("anchors"), "anchors/");
+}
+
+#[test]
+fn mount_anchor_retries_a_failed_cache_root_sync_through_a_symlink() {
+    let dir = ScratchDir::new();
+    let target = dir.0.join("real-cache");
+    drop(open(&target, 1_000_000));
+    let link = dir.0.join("cache-link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    check_mount_anchor_sync_retry(&link, target.canonicalize().unwrap(), "cache root");
+}
+
+fn check_mount_anchor_sync_retry(root: &Path, fail: PathBuf, context: &str) {
+    let volume = vol("mount-anchor-sync");
+    let mut cache = open(root, 1_000_000);
+    cache.fail_anchor_sync(Some(fail.clone()));
+    let error = cache
+        .raise_mount_anchor(&volume, 5)
+        .expect_err("a rename followed by a sync failure must return an error");
+    assert!(error.contains("injected directory sync failure"), "{error}");
+    assert_eq!(cache.read_mount_anchor(&volume), Some(5));
+    let error = cache
+        .raise_mount_anchor(&volume, 5)
+        .expect_err("an unchanged floor must retry the failed sync in the same session");
+    assert!(error.contains("injected directory sync failure"), "{error}");
+
+    drop(cache);
+    let mut cache = open(root, 1_000_000);
+    cache.fail_anchor_sync(Some(fail.clone()));
+    let error = cache
+        .raise_mount_anchor(&volume, 5)
+        .expect_err("an unchanged floor must retry the failed sync after reopening");
+    assert!(error.contains("injected directory sync failure"), "{error}");
+    assert!(error.contains(context), "{error}");
+    cache.fail_anchor_sync(None);
+    cache.raise_mount_anchor(&volume, 5).unwrap();
+    assert_eq!(cache.mount_anchor_write_count(), 0);
+
+    cache.fail_anchor_sync(Some(fail));
+    cache
+        .raise_mount_anchor(&volume, 5)
+        .expect("a repeat in a synced session must skip the directory syncs");
+    cache
+        .raise_mount_anchor(&volume, 6)
+        .expect_err("a new rename must sync even in a previously synced session");
+    cache
+        .raise_mount_anchor(&volume, 6)
+        .expect_err("a failed write must invalidate the session's earlier sync");
+    cache.fail_anchor_sync(None);
+    cache.raise_mount_anchor(&volume, 6).unwrap();
+}
+
+#[test]
+fn reset_mount_anchor_retries_a_failed_anchors_directory_sync() {
+    let dir = ScratchDir::new();
+    check_mount_anchor_reset_sync_retry(&dir.0, dir.0.join("anchors"));
+}
+
+#[test]
+fn reset_mount_anchor_retries_a_failed_cache_root_sync() {
+    let dir = ScratchDir::new();
+    check_mount_anchor_reset_sync_retry(&dir.0, dir.0.canonicalize().unwrap());
+}
+
+fn check_mount_anchor_reset_sync_retry(root: &Path, fail: PathBuf) {
+    let volume = vol("mount-anchor-reset-sync");
+    let mut cache = open(root, 1_000_000);
+    cache.raise_mount_anchor(&volume, 5).unwrap();
+    cache.fail_anchor_sync(Some(fail.clone()));
+    let error = cache
+        .reset_mount_anchor(&volume)
+        .expect_err("an unlink followed by a sync failure must return an error");
+    assert!(error.contains("injected directory sync failure"), "{error}");
+    assert_eq!(cache.read_mount_anchor(&volume), None);
+    let error = cache
+        .reset_mount_anchor(&volume)
+        .expect_err("reset must retry the failed sync when the floor is already absent");
+    assert!(error.contains("injected directory sync failure"), "{error}");
+
+    drop(cache);
+    let mut cache = open(root, 1_000_000);
+    cache.fail_anchor_sync(Some(fail));
+    let error = cache
+        .reset_mount_anchor(&volume)
+        .expect_err("reset must retry the failed sync after reopening");
+    assert!(error.contains("injected directory sync failure"), "{error}");
+    cache.fail_anchor_sync(None);
+    cache.reset_mount_anchor(&volume).unwrap();
+    assert_eq!(cache.read_mount_anchor(&volume), None);
+}
+
+#[test]
+fn shared_anchor_retries_a_failed_sync_without_rewriting_the_file() {
+    let dir = ScratchDir::new();
+    let volume = vol("shared-anchor-sync");
+    let mut cache = open(&dir.0, 1_000_000);
+    cache.fail_anchor_sync(Some(dir.0.join("anchors")));
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    assert_eq!(cache.anchor_directory_fsync_count(), 0);
+    assert_eq!(cache.read_anchor(&volume).map(|a| a.seq), Some(5));
+
+    cache.fail_anchor_sync(None);
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    assert_eq!(
+        cache.anchor_directory_fsync_count(),
+        1,
+        "an unchanged shared floor must retry the failed directory sync"
+    );
+    assert_eq!(cache.anchor_write_count(), 0);
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    assert_eq!(cache.anchor_directory_fsync_count(), 1);
+}
+
+#[test]
+fn shared_anchor_retries_a_failed_cache_root_sync_after_reopening() {
+    let dir = ScratchDir::new();
+    let volume = vol("shared-anchor-root-sync");
+    let cache_root = dir.0.canonicalize().unwrap();
+    let mut cache = open(&dir.0, 1_000_000);
+    cache.fail_anchor_sync(Some(cache_root.clone()));
+    // Each attempt syncs `anchors/` and then fails on the cache root.
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    assert_eq!(cache.anchor_directory_fsync_count(), 2);
+
+    drop(cache);
+    let mut cache = open(&dir.0, 1_000_000);
+    cache.fail_anchor_sync(Some(cache_root));
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    assert_eq!(cache.anchor_directory_fsync_count(), 2);
+    cache.fail_anchor_sync(None);
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    assert_eq!(cache.anchor_directory_fsync_count(), 3);
+    assert_eq!(cache.anchor_write_count(), 0);
+}
+
+#[test]
+fn a_failed_shared_anchor_sync_makes_the_mount_anchor_sync_again() {
+    let dir = ScratchDir::new();
+    let volume = vol("cross-anchor-sync");
+    let anchors = dir.0.join("anchors");
+    let mut cache = open(&dir.0, 1_000_000);
+    cache.raise_mount_anchor(&volume, 5).unwrap();
+    cache.fail_anchor_sync(Some(anchors));
+    cache
+        .raise_mount_anchor(&volume, 5)
+        .expect("the mount floor is already synced");
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    let error = cache
+        .raise_mount_anchor(&volume, 5)
+        .expect_err("a failed sync for one anchor must clear the shared session flag");
+    assert!(error.contains("injected directory sync failure"), "{error}");
+    cache.fail_anchor_sync(None);
+    cache.raise_mount_anchor(&volume, 5).unwrap();
+}
+
+#[test]
 fn a_fifo_anchor_is_treated_as_absent_without_blocking_the_writer() {
     let dir = ScratchDir::new();
     let volume = vol("fifo-anchor");
