@@ -15,7 +15,7 @@
 //! body: a leaf nested under `tests`, not a second sibling
 //! declaration in the parent.
 
-use granary_core::encoding::{self, ObjectType};
+use granary_core::encoding::{self, DecodeError, ObjectType};
 use granary_core::hash::GrainId;
 use granary_core::manifest::{
     DirEntry, EntryKind, FileGrains, Name, SymlinkTarget, TreeStats, build_dir, decode_dir_leaf,
@@ -50,10 +50,24 @@ fn symlink(name: &[u8], target: &[u8]) -> DirEntry {
 }
 
 fn snapshot(entries: &[DirEntry]) -> (super::Snapshot, GrainId) {
+    let (nodes, root) = nodes_of(entries);
+    let snapshot = index(nodes, root).expect("fixture snapshot indexes");
+    (snapshot, root)
+}
+
+/// The structure map and root of `entries` built as one directory.
+fn nodes_of(entries: &[DirEntry]) -> (BTreeMap<GrainId, Vec<u8>>, GrainId) {
     let built = build_dir(entries).expect("fixture directory builds");
-    let root = built.root;
-    let nodes = built.nodes.into_iter().collect::<BTreeMap<_, _>>();
-    let snapshot = super::Snapshot::new(
+    (built.nodes.into_iter().collect(), built.root)
+}
+
+/// `Snapshot::new` over `nodes` with this file's fixed timestamp, stats,
+/// policy and unbounded limits.
+fn index(
+    nodes: BTreeMap<GrainId, Vec<u8>>,
+    root: GrainId,
+) -> Result<super::Snapshot, super::SnapshotError> {
+    super::Snapshot::new(
         nodes,
         root,
         Timestamp { secs: 1, nanos: 2 },
@@ -61,8 +75,6 @@ fn snapshot(entries: &[DirEntry]) -> (super::Snapshot, GrainId) {
         super::AttrPolicy { uid: 3, gid: 4 },
         super::ServeLimits::UNBOUNDED,
     )
-    .expect("fixture snapshot indexes");
-    (snapshot, root)
 }
 
 #[test]
@@ -645,6 +657,90 @@ fn five_thousand_nested_directories_use_the_worklist() {
         "directory nesting is deliberately uncapped: {result:?}"
     );
     assert_eq!(result.expect("asserted success").dirs.len(), 5_001);
+}
+
+/// A node whose bytes do not decode is refused as `Decode`, naming that
+/// node: at each of the three decode steps (envelope, leaf body,
+/// interior body) and in a nested directory as well as at the root.
+#[test]
+fn a_node_that_does_not_decode_is_refused_naming_it() {
+    let garbage = b"not a directory node".to_vec();
+    let garbage_id = GrainId::of(&garbage);
+    let result = index(
+        [(garbage_id, garbage.clone())].into_iter().collect(),
+        garbage_id,
+    );
+    assert!(
+        matches!(result, Err(super::SnapshotError::Decode { id, .. }) if id == garbage_id),
+        "envelope: {result:?}"
+    );
+
+    let (mut nodes, leaf) = nodes_of(&[file(b"alpha")]);
+    nodes.get_mut(&leaf).expect("leaf present").pop();
+    let result = index(nodes, leaf);
+    assert!(
+        matches!(
+            result,
+            Err(super::SnapshotError::Decode { id, source: DecodeError::Truncated }) if id == leaf
+        ),
+        "leaf body: {result:?}"
+    );
+
+    let entries = (0..600)
+        .map(|number| file(format!("entry-{number:04}").as_bytes()))
+        .collect::<Vec<_>>();
+    let (mut nodes, interior) = nodes_of(&entries);
+    nodes.get_mut(&interior).expect("interior present").pop();
+    let result = index(nodes, interior);
+    assert!(
+        matches!(
+            result,
+            Err(super::SnapshotError::Decode { id, source: DecodeError::Truncated }) if id == interior
+        ),
+        "interior body: {result:?}"
+    );
+
+    let (mut nodes, parent) = nodes_of(&[DirEntry {
+        name: Name::new(b"child".to_vec()).expect("valid name"),
+        kind: EntryKind::Dir { child: garbage_id },
+    }]);
+    nodes.insert(garbage_id, garbage);
+    let result = index(nodes, parent);
+    assert!(
+        matches!(result, Err(super::SnapshotError::Decode { id, .. }) if id == garbage_id),
+        "nested directory: {result:?}"
+    );
+}
+
+/// The construction inputs a serve adapter reads back are returned as
+/// given.
+#[test]
+fn stats_policy_and_limits_read_back_as_constructed() {
+    let (nodes, root) = nodes_of(&[file(b"alpha")]);
+    let stats = TreeStats {
+        dirs: 1,
+        files: 1,
+        symlinks: 0,
+        entries: 1,
+        grains: 0,
+        bytes: 0,
+    };
+    let policy = super::AttrPolicy { uid: 7, gid: 8 };
+    let limits = super::ServeLimits {
+        readlink_target_max_bytes: 9,
+    };
+    let snapshot = super::Snapshot::new(
+        nodes,
+        root,
+        Timestamp { secs: 1, nanos: 2 },
+        stats,
+        policy,
+        limits,
+    )
+    .expect("fixture snapshot indexes");
+    assert_eq!(snapshot.stats(), stats);
+    assert_eq!(snapshot.policy(), policy);
+    assert_eq!(snapshot.limits(), limits);
 }
 
 mod probes;
