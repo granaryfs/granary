@@ -206,6 +206,7 @@ hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 publish-restart-tests = []
 overlay-fault-tests = []
 mount-test-fixtures = ["granary-net/http-test-fixtures"]
+observability-test-fixtures = []
 
 [lints.rust]
 unsafe_code = "deny"            # divergence from the workspace table — see above

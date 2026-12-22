@@ -43,7 +43,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-granary-client = { path = "../granary-client", features = ["mount-test-fixtures"] }
+granary-client = { path = "../granary-client", features = ["mount-test-fixtures", "observability-test-fixtures"] }
 granary-net = { path = "../granary-net", features = ["connection-card-fixtures", "http-test-fixtures"] }
 # Publication and writable-store fixtures use the in-memory backend.
 object_store = { workspace = true }
