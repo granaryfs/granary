@@ -1449,7 +1449,11 @@ fn sync_runtime_drop_returns_within_its_slack() {
         .unwrap();
     let (release, parked) = std::sync::mpsc::channel::<()>();
     let (finished, done) = std::sync::mpsc::channel();
-    runtime.block_on(async move {
+    // Serve first: if its thread cannot start, no blocking work is left to
+    // hold up the runtime's drop.
+    let handle = runtime.handle().clone();
+    let served = crate::writable_start::WritableSyncRuntime::serve(runtime).unwrap();
+    handle.block_on(async move {
         drop(crate::SyncRuntime::blocking(
             &crate::TokioSyncRuntime,
             move || {
@@ -1458,7 +1462,6 @@ fn sync_runtime_drop_returns_within_its_slack() {
             },
         ));
     });
-    let served = crate::writable_start::WritableSyncRuntime::serve(runtime).unwrap();
     let (dropped, answer) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
     std::thread::spawn(move || {

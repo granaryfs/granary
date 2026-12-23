@@ -86,6 +86,7 @@ fn commit_lane_refresh_window_serves_queries_and_writes() {
         1,
         crate::FaultAction::Block,
     );
+    let _resume = ResumeOnDrop(fixture.faults.clone());
     let driving = drive_in_background(&fixture, lane, 80);
     shutdown::wait_fired(&fixture.faults, "sync.commit", "landed_refresh");
     let mediator = fixture.ready.backend_for_test().shared_mediator().clone();
@@ -189,6 +190,7 @@ fn commit_lane_refresh_admission_is_generation_scoped() {
         1,
         crate::FaultAction::Block,
     );
+    let _resume = ResumeOnDrop(guarded.faults.clone());
     let driving = drive_in_background(&guarded, lane, 80);
     shutdown::wait_fired(&guarded.faults, "sync.commit", "landed_refresh");
     let guarded_mediator = guarded.ready.backend_for_test().shared_mediator().clone();

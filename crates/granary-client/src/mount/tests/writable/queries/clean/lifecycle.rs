@@ -2215,11 +2215,22 @@ fn mount_sync_content_admits_pipelined_sync_while_registration_in_flight() {
         1,
         crate::FaultAction::Block,
     );
+    let _resume = leases::ResumeOnDrop(faults.clone());
 
     let (pending_non_terminal_while_held, direct_content_ops, sync2_while_sync1_held, sync1_ok) =
         runtime.block_on(async {
-            let sync1 = engine.sync(crate::SyncTarget::File(obj1), crate::SyncOptions::default());
+            let sync1 = engine
+                .sync(crate::SyncTarget::File(obj1), crate::SyncOptions::default())
+                .wait();
+            let mut sync1 = std::pin::pin!(sync1);
             while faults.sync_fired().is_empty() {
+                std::future::poll_fn(|cx| match sync1.as_mut().poll(cx) {
+                    std::task::Poll::Ready(early) => {
+                        panic!("the first sync ended before its registration: {early:?}")
+                    }
+                    std::task::Poll::Pending => std::task::Poll::Ready(()),
+                })
+                .await;
                 crate::TokioSyncRuntime
                     .sleep(std::time::Duration::from_millis(1))
                     .await;
@@ -2264,7 +2275,7 @@ fn mount_sync_content_admits_pipelined_sync_while_registration_in_flight() {
                 .map_err(|e| refused_reason(Some(e)).unwrap_or("other"));
 
             faults.resume();
-            let res1 = sync1.wait().await.is_ok();
+            let res1 = sync1.await.is_ok();
             (
                 pending_non_terminal,
                 (payload_res, read_res, put_res, rem_res),
