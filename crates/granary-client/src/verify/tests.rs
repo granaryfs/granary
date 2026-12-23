@@ -17,6 +17,7 @@
 )]
 
 use super::*;
+use crate::cache::empty_journal_bytes;
 use granary_core::cacheindex;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
@@ -787,7 +788,7 @@ fn a_recorded_size_that_disagrees_with_the_file_is_reported_and_not_corrected() 
     let forged = cacheindex::encode_snapshot(&[(id, 0)]).unwrap_or_else(|e| panic!("{e}"));
     fs::write(&snapshot_path, &forged).unwrap_or_else(|e| panic!("{e}"));
     let journal_path = dir.0.join("index").join("journal");
-    fs::write(&journal_path, empty_journal_for_test()).unwrap_or_else(|e| panic!("{e}"));
+    fs::write(&journal_path, empty_journal_bytes()).unwrap_or_else(|e| panic!("{e}"));
 
     let (code, out, _err) = run_capture(&dir.0);
     assert_eq!(code, 1, "got {out:?}");
@@ -847,14 +848,6 @@ fn report_only_mode_never_mutates_and_reports_no_index_findings() {
     );
 
     drop(holder);
-}
-
-fn empty_journal_for_test() -> Vec<u8> {
-    let mut out = Vec::with_capacity(cacheindex::ENVELOPE_LEN);
-    out.extend_from_slice(&cacheindex::MAGIC);
-    out.extend_from_slice(&cacheindex::VERSION.to_be_bytes());
-    out.push(2); // journal kind
-    out
 }
 
 // ------------------------------------------------- multi-entry snapshots
@@ -1048,7 +1041,7 @@ fn a_run_producing_every_finding_kind_changes_nothing_on_disk() {
         cacheindex::encode_snapshot(&entries).unwrap_or_else(|e| panic!("{e}")),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    fs::write(&journal_path, empty_journal_for_test()).unwrap_or_else(|e| panic!("{e}"));
+    fs::write(&journal_path, empty_journal_bytes()).unwrap_or_else(|e| panic!("{e}"));
 
     let snapshot_before = fs::read(&snapshot_path).unwrap_or_else(|e| panic!("{e}"));
     let journal_before = fs::read(&journal_path).unwrap_or_else(|e| panic!("{e}"));

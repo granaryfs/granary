@@ -18,6 +18,7 @@
 )]
 
 use super::*;
+use crate::overlay_test_support::origin;
 // `JournalTail` was `cache.rs`'s until the `index_load` child took its
 // only production user; its one remaining caller is the row below.
 use granary_core::cacheindex::JournalTail;
@@ -93,14 +94,6 @@ fn make_tree_writable(dir: &Path) {
         }
     }
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-}
-
-fn origin() -> CacheOrigin {
-    CacheOrigin {
-        endpoint_url: "https://example.invalid/".to_owned(),
-        pin_set_digest: [0x11; 32],
-        root_key_id: None,
-    }
 }
 
 #[test]

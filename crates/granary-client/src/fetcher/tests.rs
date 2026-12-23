@@ -25,8 +25,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::cache::CacheOrigin;
 use crate::http_store::SEAM_DEADLINE_BASE;
+use crate::overlay_test_support::origin;
 
 // ---------------------------------------------------------- fixtures
 
@@ -64,14 +64,6 @@ impl ScratchDir {
 impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn origin() -> CacheOrigin {
-    CacheOrigin {
-        endpoint_url: "https://example.invalid/".to_owned(),
-        pin_set_digest: [0x11; 32],
-        root_key_id: None,
     }
 }
 

@@ -363,18 +363,17 @@ pub(crate) fn decode_hex_digest(s: &str) -> Option<[u8; DIGEST_LEN]> {
     Some(out)
 }
 
-/// `objects/<2hex>/<64hex>` — identical fanout to `store::object_path`.
+/// Builds the shared object path `objects/<2hex>/<64hex>` under `root`.
 /// A second `HashAlgorithm` variant must fail to compile HERE — the
 /// forcing function against silently sharing one CAS namespace across
 /// two algorithms (mirrors `cacheindex::digest_only`).
-///
-/// `pub(crate)`: `verify.rs` reuses this exact fanout rule
-/// rather than re-deriving `objects/<2hex>/<64hex>` a second time.
 pub(crate) fn object_path(root: &Path, id: &GrainId) -> PathBuf {
     match id.algorithm() {
         HashAlgorithm::Blake3 => {}
     }
     let hex = id.digest_hex();
+    // A digest is always 64 hex characters, so the "00" fallback is
+    // unreachable. It keeps this free of a panic path.
     let fanout = hex.get(..2).unwrap_or("00");
     root.join("objects").join(fanout).join(&hex)
 }

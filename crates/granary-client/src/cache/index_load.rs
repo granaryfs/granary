@@ -39,13 +39,14 @@ use super::space::free_space_precheck;
 use super::write::{atomic_write, stage_index_journal, sync_index_directory};
 use super::{CacheError, FreeSpace, INDEX_FILE_MAX_BYTES, VerifyIndex, walk_adoption_cap};
 
-/// The empty (zero-record) journal body: the shared envelope alone. `2`
-/// is `cacheindex`'s journal-kind tag — frozen by that module's own
+/// Encodes a zero-record journal as its envelope alone.
+///
+/// `2` is `cacheindex`'s journal-kind tag — frozen by that module's own
 /// registry discipline (never reused, never renumbered) but not
 /// exported as a named constant; pinned by
 /// `an_empty_journal_round_trips_through_decode_journal` rather than by
 /// this comment alone.
-pub(super) fn empty_journal_bytes() -> Vec<u8> {
+pub(crate) fn empty_journal_bytes() -> Vec<u8> {
     let mut out = Vec::with_capacity(cacheindex::ENVELOPE_LEN);
     out.extend_from_slice(&cacheindex::MAGIC);
     out.extend_from_slice(&cacheindex::VERSION.to_be_bytes());

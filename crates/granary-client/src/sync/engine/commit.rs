@@ -437,12 +437,7 @@ where
         owner: Option<&ConstructionOwner>,
         latched: bool,
     ) -> Result<CommitCapture, CoordinationError> {
-        let deadline = self
-            .runtime
-            .now()
-            .checked_add(options.resolution_bound)
-            .ok_or_else(|| refused("SyncDeadlineOverflow"))?;
-        let deadline = options.deadline.map_or(deadline, |d| deadline.min(d));
+        let deadline = self.deadline(options)?;
         let admission = self
             .runtime
             .timeout_at(deadline, self.admission.lock())

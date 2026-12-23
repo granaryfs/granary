@@ -362,9 +362,9 @@ pub(crate) use anchor::{parse_anchor_bytes, render_anchor_bytes};
 use anchor::{persistable_anchor_hint, read_and_parse_anchor, read_and_parse_mount_anchor};
 
 mod index_load;
-use index_load::{
-    JournalOpenPlan, empty_journal_bytes, encode_snapshot_err, load_index, load_index_read_only,
-};
+#[cfg(test)]
+pub(crate) use index_load::empty_journal_bytes;
+use index_load::{JournalOpenPlan, encode_snapshot_err, load_index, load_index_read_only};
 /// Every live id's recency `seq` and size — see [`WriterState::live`].
 type LiveMap = BTreeMap<GrainId, (u64, u32)>;
 /// The inverse of [`LiveMap`]'s recency half — see
@@ -967,7 +967,7 @@ impl WriterState {
             0o644,
         )?;
 
-        let empty_journal = empty_journal_bytes();
+        let empty_journal = index_load::empty_journal_bytes();
         if !free_space_precheck(self.free_space.as_ref(), empty_journal.len() as u64) {
             crate::observe::OperatorDiagnostic::cache_compaction_refused_by_the_free_space_watermark_before().emit();
             return Ok(CompactOutcome::Refused);
@@ -1818,7 +1818,7 @@ fn build_writer_state(
         atomic_write(
             root,
             &journal_path,
-            &empty_journal_bytes(),
+            &index_load::empty_journal_bytes(),
             &txn_counter,
             0o644,
         )?;
