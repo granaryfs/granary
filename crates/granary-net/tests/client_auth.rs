@@ -24,7 +24,7 @@ use granary_core::clock::Clock;
 use granary_core::enrollment::ClientSpkiDigest;
 use granary_core::sheaf::Timestamp;
 use granary_net::alpn::GRANARY_ALPN;
-use granary_net::identity::{ConnectionIdentity, IdentityError};
+use granary_net::identity::{ConnectionIdentity, IdentityError, client_spki_digest};
 use granary_net::pin::{PinnedServerVerifier, spki_digest};
 use granary_net::tls::{ClientAuth, TlsConfigError, server_tls_config};
 use rcgen::PublicKeyData as _;
@@ -800,6 +800,34 @@ fn the_identity_is_the_leafs_spki_digest_in_the_enrollment_domain() {
     );
     let pin = spki_digest(&original.cert).unwrap_or_else(|e| panic!("pin: {e}"));
     assert_ne!(digest.as_bytes(), &pin, "not the server pin's domain");
+}
+
+/// `client_spki_digest` is the digest of the certificate's whole
+/// `SubjectPublicKeyInfo`, and refuses bytes that are not an X.509
+/// certificate.
+#[test]
+fn client_spki_digest_hashes_the_spki_and_refuses_non_certificates() {
+    let ca = mint_ca("client ca");
+    let client = leaf(&ca, &Profile::standard());
+    let digest = client_spki_digest(&client.cert).unwrap_or_else(|e| panic!("digest: {e}"));
+    assert_eq!(digest, ClientSpkiDigest::from_spki_der(&client.spki()));
+    assert_ne!(
+        digest,
+        client_spki_digest(&ca.cert).unwrap_or_else(|e| panic!("digest: {e}")),
+        "another key, another digest"
+    );
+
+    let mut truncated = client.cert.to_vec();
+    truncated.pop();
+    for (label, bytes) in [("empty", Vec::new()), ("truncated", truncated)] {
+        assert_eq!(
+            client_spki_digest(&CertificateDer::from(bytes)),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding
+            )),
+            "{label}"
+        );
+    }
 }
 
 /// A chain that is present but unreadable is an error, never anonymous;
