@@ -27,9 +27,10 @@ struct Fixture {
     home: PathBuf,
 }
 impl Fixture {
+    /// Create a retained publication and a non-directory source for fresh local failures.
     #[expect(
         clippy::disallowed_methods,
-        reason = "create private fixture directories under the canonicalized Cargo scratch directory and HOME; no operator key or certificate is read"
+        reason = "create private fixture directories and a regular file as an invalid source, all under the fixture roots"
     )]
     fn new(name: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -54,6 +55,7 @@ impl Fixture {
         };
         let path = claim(&base, "publication-cli-fixture");
         let home = claim(&home_parent, "publication-cli-home");
+        std::fs::write(path.join("source"), b"not a directory").unwrap();
         let uid = std::fs::symlink_metadata(&path).unwrap().uid();
         #[expect(
             clippy::disallowed_methods,
@@ -139,16 +141,40 @@ fn json(output: Output, code: i32) -> String {
     text
 }
 
+/// A fresh direct publication creates its seed before local harvest refuses the source.
 #[test]
 fn binary_first_run_key_generation_keeps_json_stdout_clean() {
     let fixture = Fixture::new("ready");
     let seed = fixture.home.join("generated-seed");
-    let output = fixture.run(&["--key-seed", seed.to_str().unwrap()]);
+    let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+        .env_clear()
+        .env("HOME", &fixture.home)
+        .arg("publish")
+        .arg(&fixture.store)
+        .arg(fixture.path.join("source"))
+        .args([
+            "fresh",
+            "--endpoint",
+            "https://test.invalid",
+            "--direct-s3",
+            "--bucket",
+            "fixture",
+            "--json",
+            "--key-seed",
+        ])
+        .arg(&seed)
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("generated publishing key:"), "{stderr}");
     let stdout = json(output, 1);
-    assert!(stdout.contains("--client-cert"));
+    assert!(stdout.contains("source is not a directory"), "{stdout}");
     assert!(std::fs::symlink_metadata(&seed).is_ok());
+    assert!(
+        std::fs::symlink_metadata(fixture.home.join("generated-seed.pub"))
+            .unwrap()
+            .is_file()
+    );
 }
 
 #[test]
@@ -157,7 +183,6 @@ fn binary_first_run_key_generation_with_closed_stdout_does_not_panic() {
     use std::process::Stdio;
     let fixture = Fixture::new("ready");
     let seed = fixture.home.join("generated-seed");
-    let pin = granary_net::config::render_tls_pin(&[1; 32]);
     // Close the pipe's reader before releasing the shell's stdin gate. This
     // deterministically gives stdout EPIPE without a vacant fd being reused
     // by a Store or seed open. Only generated fixture keys are involved.
@@ -166,8 +191,7 @@ fn binary_first_run_key_generation_with_closed_stdout_does_not_panic() {
         .env("HOME", &fixture.home)
         .args(["-s", "--", env!("CARGO_BIN_EXE_gran")])
         .arg(&fixture.store)
-        .arg(fixture.record.volume.as_str())
-        .arg(&pin)
+        .arg(fixture.path.join("source"))
         .arg(&seed)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -176,7 +200,7 @@ fn binary_first_run_key_generation_with_closed_stdout_does_not_panic() {
         .unwrap();
     drop(shell.stdout.take());
     shell.stdin.take().unwrap().write_all(
-        b"exec \"$1\" publish \"$2\" - \"$3\" --endpoint https://test.invalid --pin \"$4\" --credential-context writer --key-seed \"$5\"\n"
+        b"exec \"$1\" publish \"$2\" \"$3\" fresh --endpoint https://test.invalid --direct-s3 --bucket fixture --key-seed \"$4\"\n"
     ).unwrap();
     let output = shell.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1));

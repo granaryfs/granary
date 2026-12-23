@@ -193,7 +193,10 @@ pub use fsguard::{
     publish_private_archive,
 };
 #[doc(hidden)]
-pub use fsguard::{open_directory, open_regular_read, open_sole_regular_read};
+pub use fsguard::{
+    CreateRegularError, CreateRegularMode, create_regular_no_replace, open_directory,
+    open_regular_read, open_sole_regular_read,
+};
 pub use harvest::{
     FileIdentity, HarvestError, HarvestStats, harvest, harvest_excluding_file,
     harvest_excluding_files,

@@ -7,7 +7,7 @@ use crate::{
     CacheOnDrop, DEFAULT_CACHE_QUOTA_BYTES, PublishArgs, WallClock,
     admission::{ProcessCredentials, set_id_refusal},
     cache_origin,
-    keys::load_or_create_key_with_identity,
+    keys::{canonical_seed_paths, load_or_create_key_with_identity},
     path_separation::{
         refuse_cache_dir_nesting, refuse_key_seed_nesting, refuse_managed_paths, refuse_nesting,
         refuse_store_as_source, refuse_tls_key_directory,
@@ -182,6 +182,8 @@ fn scope(args: &PublishArgs) -> Result<Option<Scope>, String> {
         })
         .transpose()
 }
+/// Inspect resumable records without advancing their generation before signer admission.
+/// The coordinator loads the selected handle before using its retained state.
 fn select(
     args: &PublishArgs,
     store: &mut Store,
@@ -196,7 +198,7 @@ fn select(
         let result = if args.selection == Selection::New {
             journal.load_for_new(scope, &args.volume, MayLandAcknowledgement::Acknowledged)
         } else {
-            journal.load(scope, &args.volume)
+            journal.inspect_selected(scope, &args.volume)
         };
         result.map_err(|e| selected_store_error(report, &e))?
     } else {
@@ -245,6 +247,24 @@ fn select(
     Ok(retained)
 }
 
+/// Select key custody after journal selection and route admission.
+fn load_publication_key(
+    args: &PublishArgs,
+    credentials: &ProcessCredentials,
+    retained: Option<&Submission>,
+) -> Result<granary_client::LoadedSigningKey, String> {
+    if retained.is_some() {
+        canonical_seed_paths(&args.key_seed, credentials)
+            .and_then(|paths| paths.load_for_publish())
+            .map_err(|e| {
+                format!("cannot load an existing signing seed for the retained publication: {e}")
+            })
+    } else {
+        load_or_create_key_with_identity(&args.key_seed, credentials, args.json)
+    }
+}
+
+/// Admit one publication or abandonment under the store lock and dispatch its route.
 #[expect(
     clippy::too_many_lines,
     reason = "selection, local abandonment and transport construction form one ordered admission sequence"
@@ -409,7 +429,8 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
         report.fail(Outcome::LocalError, error);
         return report;
     }
-    let key = match load_or_create_key_with_identity(&args.key_seed, credentials, args.json) {
+    let signer = load_publication_key(args, credentials, retained.as_ref());
+    let key = match signer {
         Ok(key) => key,
         Err(error) => {
             report.fail(Outcome::LocalError, error);

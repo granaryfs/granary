@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::super::archive::{
-    archive_read_error, durable_archive, move_archive, native_no_replace, remove_duplicate,
-};
+use super::super::archive::{archive_read_error, durable_archive, move_archive, remove_duplicate};
 use super::*;
+use crate::fsguard::at::native_no_replace;
 use granary_core::{hash::GrainId, retained_archive::ArchiveName};
 use std::os::unix::ffi::OsStrExt as _;
 mod vectors;

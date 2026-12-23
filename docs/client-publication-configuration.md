@@ -97,6 +97,16 @@ refuses. Resolution errors refuse. This check repeats at the harvest boundary;
 it protects a replacement key renamed to the configured pathname. Resume and
 abandonment do not inspect the source.
 
+## Signing seed for publication
+
+The publisher needs read and search permission on the directory containing
+`--key-seed` so it can sync the seed and its directory before signing.
+Publishing refuses a missing seed on resume, on `--recover` or on `--new`
+after a retained completion, and refuses to create a key on a file system
+that cannot install it safely without replacing an existing file.
+In the latter case, create the key on a local file system and copy the seed
+to the chosen path with mode 0600, or choose another path.
+
 ## Using publisher keys during rotation
 
 On the authority route, `gran publish` and `gran recover` trust only the

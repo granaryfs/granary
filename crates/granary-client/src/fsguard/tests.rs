@@ -349,23 +349,16 @@ fn re_creating_an_existing_lock_still_truncates_it() {
 
 // -- create_regular_exclusive / publish_regular ----------------------
 
-#[test]
-fn create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call() {
-    use nix::fcntl::{FcntlArg, fcntl};
-    use nix::sys::stat::{Mode, umask};
-
-    const CHILD: &str = "GRANARY_CLIENT_SNAPSHOT_UMASK_CHILD";
-    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
-        // Only the child changes its process-wide umask.
+/// Run one test in isolation and return true only in the child changing process state.
+#[track_caller]
+fn in_test_child(identity: &str) -> bool {
+    const CHILD: &str = "GRANARY_FSGUARD_TEST_CHILD";
+    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new(identity)) {
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .env_clear()
             .env("TMPDIR", std::env::temp_dir())
-            .env(CHILD, "1")
-            .args([
-                "--exact",
-                "fsguard::tests::create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call",
-                "--test-threads=1",
-            ])
+            .env(CHILD, identity)
+            .args(["--exact", identity, "--test-threads=1"])
             .output()
             .expect("run isolated create test");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -374,9 +367,21 @@ fn create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call() {
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        return false;
+    }
+    true
+}
+
+#[test]
+fn create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call() {
+    use nix::fcntl::{FcntlArg, fcntl};
+    use nix::sys::stat::{Mode, umask};
+
+    if !in_test_child(
+        "fsguard::tests::create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call",
+    ) {
         return;
     }
-
     let dir = ScratchDir::new();
     let p = dir.0.join("snapshot.tmp");
     let previous = umask(Mode::empty());
@@ -399,6 +404,88 @@ fn create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call() {
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(std::fs::read(&p).expect("read temp"), b"snapshot body");
+}
+
+#[test]
+fn create_regular_no_replace_accepts_a_bare_relative_leaf() {
+    if !in_test_child("fsguard::tests::create_regular_no_replace_accepts_a_bare_relative_leaf") {
+        return;
+    }
+    let dir = ScratchDir::new();
+    std::env::set_current_dir(&dir.0).unwrap();
+    assert!(
+        create_regular_no_replace(
+            Path::new("relative"),
+            CreateRegularMode::Private,
+            |_| Ok(())
+        )
+        .unwrap()
+    );
+    assert!(dir.0.join("relative").is_file());
+}
+
+/// Inject failures on either side of installation and check which name survives.
+#[test]
+fn no_replace_sync_failures_identify_the_failed_step() {
+    for fail_directory in [false, true] {
+        let dir = ScratchDir::new();
+        let path = dir.0.join("file");
+        let failure = create_regular_no_replace_with(
+            &path,
+            CreateRegularMode::Private,
+            |_| Ok(()),
+            |file| {
+                if file.metadata()?.is_dir() == fail_directory {
+                    return Err(io::Error::other("injected failure"));
+                }
+                file.sync_all()
+            },
+            at::native_no_replace,
+        )
+        .unwrap_err();
+        assert_eq!(path.exists(), fail_directory);
+        assert_eq!(
+            std::fs::read_dir(&dir.0).unwrap().count(),
+            usize::from(fail_directory)
+        );
+        if fail_directory {
+            assert!(
+                matches!(failure, CreateRegularError::DirectorySync(parent, _) if parent == dir.0)
+            );
+        } else {
+            assert!(matches!(failure, CreateRegularError::Sync(_)));
+        }
+    }
+}
+
+/// Only unsupported rename errors get the special refusal. A retry can still install.
+#[test]
+fn no_replace_unsupported_install_cleans_up() {
+    let dir = ScratchDir::new();
+    let path = dir.0.join("file");
+    for errno in [
+        libc::EIO,
+        libc::EINVAL,
+        libc::ENOSYS,
+        libc::ENOTSUP,
+        libc::EOPNOTSUPP,
+    ] {
+        let failure = create_regular_no_replace_with(
+            &path,
+            CreateRegularMode::Private,
+            |_| Ok(()),
+            File::sync_all,
+            |_, _, _| Err(io::Error::from_raw_os_error(errno)),
+        )
+        .unwrap_err();
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        if errno == libc::EIO {
+            assert!(matches!(failure, CreateRegularError::Install(_)));
+        } else {
+            assert!(matches!(failure, CreateRegularError::Unsupported(_)));
+        }
+    }
+    assert!(create_regular_no_replace(&path, CreateRegularMode::Private, |_| Ok(())).unwrap());
 }
 
 /// A symlink planted at the target name must be refused, not

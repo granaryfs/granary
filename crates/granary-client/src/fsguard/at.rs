@@ -21,9 +21,10 @@
 //! opens that refuse links. [`regular_write`] creates an absent leaf.
 //! Exclusive creation reports `EEXIST` for any existing name, including a symlink.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -191,11 +192,27 @@ pub(crate) fn regular_write(
     display: &Path,
     exclusive: bool,
 ) -> io::Result<File> {
+    regular_write_with_mode(
+        parent,
+        name,
+        display,
+        exclusive,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+}
+
+/// Apply the requested mode under the umask only when creating a new file.
+pub(super) fn regular_write_with_mode(
+    parent: &File,
+    name: &OsStr,
+    display: &Path,
+    exclusive: bool,
+    mode: Mode,
+) -> io::Result<File> {
     let mut flags = NOFOLLOW | OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NONBLOCK;
     if exclusive {
         flags |= OFlag::O_EXCL;
     }
-    let mode = Mode::S_IRUSR | Mode::S_IWUSR;
     let fd = retrying(|| openat(parent, name, flags, mode))?;
     super::refuse_non_sole_regular(File::from(fd), display, "a writable store file")
 }
@@ -227,12 +244,67 @@ pub(crate) fn rename_file(
 ) -> io::Result<()> {
     retry_mutation(
         || renameat(from_directory, from, to_directory, to),
-        || {
-            let expected = retrying(|| fstat(staged))?;
-            let actual = stat(to_directory, to)?;
-            Ok((actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino))
-        },
+        || entry_matches_file(staged, to_directory, to),
     )
+}
+
+/// Move a leaf within the held directory without replacing an existing entry.
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "native descriptor-relative no-replace rename within a held directory; shared directory descriptor and owned NUL-terminated leaf names"
+)]
+pub(crate) fn native_no_replace(directory: &File, from: &CString, to: &CString) -> io::Result<()> {
+    // SAFETY: directory is held open; both pointers are owned,
+    // NUL-terminated strings alive throughout the syscall. No pointer is retained.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            directory.as_raw_fd(),
+            from.as_ptr(),
+            directory.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    rename_result(result)
+}
+
+/// Move a leaf within the held directory without replacing an existing entry.
+#[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "native descriptor-relative exclusive rename within a held directory with the shared directory descriptor and owned NUL-terminated leaf names"
+)]
+pub(crate) fn native_no_replace(directory: &File, from: &CString, to: &CString) -> io::Result<()> {
+    // SAFETY: directory is held open; both pointers refer to owned
+    // NUL-terminated leaf names alive throughout the call. No pointer is retained.
+    let result = unsafe {
+        libc::renameatx_np(
+            directory.as_raw_fd(),
+            from.as_ptr(),
+            directory.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    rename_result(result.into())
+}
+
+/// Capture the native rename error before another call can change errno.
+fn rename_result(result: libc::c_long) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Check whether the leaf still names the held file without following a symlink.
+pub(super) fn entry_matches_file(file: &File, directory: &File, name: &OsStr) -> io::Result<bool> {
+    let expected = retrying(|| fstat(file))?;
+    let actual = stat(directory, name)?;
+    Ok((actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino))
 }
 
 /// Remove a non-directory name under a held directory.

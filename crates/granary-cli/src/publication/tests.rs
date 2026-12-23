@@ -713,7 +713,7 @@ fn refused_fresh_paths_and_swapped_operands_create_no_files() {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "list only this test's source to detect scaffolding from a refused invocation"
+    reason = "list only fixture directories to detect files created by a refused invocation"
 )]
 fn directory_entries(path: &Path) -> Vec<std::ffi::OsString> {
     let mut names: Vec<_> = std::fs::read_dir(path)
@@ -1869,7 +1869,7 @@ fn failed_new_keeps_previous_completion_identity_separate_from_attempt_retention
 }
 
 #[test]
-fn invoke_loads_retained_before_source_or_credential_admission() {
+fn invoke_reports_retained_id_without_advancing_generation_on_admission_failure() {
     let (_dir, a, mut store, key, _) = setup();
     let r = record(
         &a,
@@ -1891,10 +1891,10 @@ fn invoke_loads_retained_before_source_or_credential_admission() {
     let loaded = store
         .publications(process_credentials().euid)
         .unwrap()
-        .load(&r.scope, &r.volume)
+        .observe(&r.scope, &r.volume)
         .unwrap()
         .unwrap();
-    assert_eq!(loaded.generation, 3);
+    assert_eq!(loaded.generation, r.generation);
     assert_eq!(loaded.candidates, r.candidates);
 }
 
@@ -1963,5 +1963,117 @@ async fn ready_resume_ignores_changed_and_deleted_source() {
             .unwrap()
             .unwrap();
         assert_eq!(saved.frozen, r.frozen);
+    }
+}
+
+/// A valid seed reaches write admission. A linked or missing seed leaves the record unchanged.
+#[track_caller]
+fn check_missing_resume_seed(selection: Selection, phase: Option<Phase>) {
+    let dir = crate::keys::SeedScratchDir::new();
+    let mut a = args(&dir.0);
+    a.configuration.certificate = None;
+    a.configuration.key = None;
+    let credentials = process_credentials();
+    let key = load_or_create_key_with_identity(&a.key_seed, &credentials, false).unwrap();
+    let retained = record(&a, &key.key, phase);
+    a.selection = selection;
+    let mut store = Store::open(&a.store_dir).unwrap();
+    persist(&mut store, &retained);
+    drop(store);
+    let control = invoke(&a, &credentials);
+    assert!(control.diagnostic.unwrap().contains("--client-cert"));
+    let observe = || {
+        Store::open(&a.store_dir)
+            .unwrap()
+            .publications(credentials.euid)
+            .unwrap()
+            .observe(&retained.scope, &retained.volume)
+            .unwrap()
+            .unwrap()
+    };
+    let before = observe();
+    link(&a.key_seed, &dir.0.join("second-link"));
+    let refusal = invoke(&a, &credentials).diagnostic.unwrap();
+    assert!(
+        refusal.contains("cannot load an existing signing seed") && refusal.contains("has 2 links"),
+        "{refusal}"
+    );
+    let names = directory_entries(&dir.0);
+    a.key_seed = dir.0.join("missing");
+    let report = invoke(&a, &credentials);
+    assert_eq!(report.outcome, Outcome::LocalError);
+    assert_eq!(report.publication_id, Some(retained.publication_id));
+    assert_eq!(report.retention, Retention::Live);
+    assert_eq!(
+        directory_entries(&dir.0),
+        names,
+        "retained publication created a seed or sidecar"
+    );
+    let diagnostic = report.diagnostic.unwrap();
+    assert!(
+        diagnostic.contains("missing") && diagnostic.contains("existing signing seed"),
+        "{diagnostic}"
+    );
+    assert_eq!(observe(), before);
+}
+
+#[test]
+fn resume_missing_seed_preserves_record() {
+    check_missing_resume_seed(Selection::Ordinary, Some(Phase::Ready));
+}
+
+#[test]
+fn recover_missing_seed_preserves_record() {
+    check_missing_resume_seed(Selection::Recover([7; 16]), Some(Phase::Ready));
+}
+
+#[test]
+fn completed_missing_seed_preserves_record() {
+    check_missing_resume_seed(Selection::Ordinary, None);
+}
+
+/// Explicit new may create after abandonment but must reuse a key after completion.
+#[test]
+fn new_requires_an_existing_seed_after_completion() {
+    let credentials = process_credentials();
+    for completed in [false, true] {
+        let dir = crate::keys::SeedScratchDir::new();
+        let mut a = args(&dir.0);
+        a.selection = Selection::New;
+        let (key, _) = SigningKey::generate().unwrap();
+        let r = record(&a, &key, (!completed).then_some(Phase::Ready));
+        let mut store = Store::open(&a.store_dir).unwrap();
+        persist(&mut store, &r);
+        if !completed {
+            store
+                .publications(credentials.euid)
+                .unwrap()
+                .abandon(
+                    &r.scope,
+                    &r.volume,
+                    r.publication_id,
+                    MayLandAcknowledgement::Acknowledged,
+                )
+                .unwrap();
+        }
+        let mut report = InvocationReport::new(Some(a.volume.clone()));
+        let retained = select(
+            &a,
+            &mut store,
+            credentials.euid,
+            Some(&r.scope),
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(retained.is_some(), completed);
+        let names = directory_entries(&dir.0);
+        let result = load_publication_key(&a, &credentials, retained.as_ref());
+        if completed {
+            assert!(result.is_err(), "--new created a seed after completion");
+            assert_eq!(directory_entries(&dir.0), names);
+        } else {
+            let loaded = result.unwrap();
+            assert_eq!(loaded.seed_identity, identity(&a.key_seed));
+        }
     }
 }

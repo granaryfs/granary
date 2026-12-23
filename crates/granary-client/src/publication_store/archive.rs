@@ -4,7 +4,6 @@
 //! Archive custody, explicit local abandonment and durable selection evidence.
 
 use std::ffi::CString;
-use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 
 use granary_core::retained_archive::{ArchiveName, is_scope_digest};
@@ -838,6 +837,7 @@ impl Disk {
         protected(&file, path, self.euid, Some(0o600))?;
         Ok(file)
     }
+    /// Move within the validated scope without replacing an existing archive.
     pub(super) fn native_move(&self, from: &Path, to: &Path) -> io::Result<()> {
         let scope = from
             .parent()
@@ -857,52 +857,6 @@ impl Disk {
                 .as_bytes(),
         )?;
         // Both leaf names resolve within the opened, validated scope directory.
-        native_no_replace(&directory, &from, &to)
-    }
-}
-#[cfg(target_os = "linux")]
-#[expect(
-    unsafe_code,
-    reason = "native descriptor-relative no-replace rename under the borrowed exclusive store lock; validated shared scope descriptor and owned NUL-terminated leaf names"
-)]
-pub(crate) fn native_no_replace(directory: &File, from: &CString, to: &CString) -> io::Result<()> {
-    // SAFETY: directory is an open validated scope; both pointers are owned,
-    // NUL-terminated strings alive throughout the syscall. No pointer is retained.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            directory.as_raw_fd(),
-            from.as_ptr(),
-            directory.as_raw_fd(),
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    rename_result(result)
-}
-#[cfg(target_os = "macos")]
-#[expect(
-    unsafe_code,
-    reason = "native descriptor-relative exclusive rename under the borrowed store lock with the validated shared scope descriptor and owned NUL-terminated leaf names"
-)]
-pub(crate) fn native_no_replace(directory: &File, from: &CString, to: &CString) -> io::Result<()> {
-    // SAFETY: directory is an open validated scope; both pointers refer to owned
-    // NUL-terminated leaf names alive throughout the call. No pointer is retained.
-    let result = unsafe {
-        libc::renameatx_np(
-            directory.as_raw_fd(),
-            from.as_ptr(),
-            directory.as_raw_fd(),
-            to.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    rename_result(result.into())
-}
-fn rename_result(result: libc::c_long) -> io::Result<()> {
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        fsguard::at::native_no_replace(&directory, &from, &to)
     }
 }

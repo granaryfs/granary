@@ -12,7 +12,7 @@ pub use reconcile::{ArchiveReconciliation, ReconcileRow};
 #[cfg(test)]
 pub(crate) use reconcile::{archive_publication_bindings, probe_archive_rows};
 
-use crate::{Store, StoreError, publication_store::native_no_replace};
+use crate::{Store, StoreError, fsguard::at::native_no_replace};
 use granary_core::{
     overlay_discard::{DiscardName, Outcome, Row, hex, incarnation},
     root::VolumeName,

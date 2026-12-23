@@ -179,7 +179,7 @@ hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
 # plain-`fsync` call), two in `cache/space.rs` (the two `FreeSpace`
 # platform calls), and one in `custody.rs` (the Apple-only extended-ACL
 # probe, shared by the CLI's seed and the TLS client's key), and two
-# in `publication_store/archive.rs` (Linux/macOS no-replace rename),
+# in `fsguard/at.rs` (Linux/macOS no-replace rename),
 # one in `fsguard/at/stream.rs` (transfer of a rewound duplicate to
 # `granary-dir-stream`), two in `fsguard/at.rs` (the unsafe listing
 # functions), five listing call sites (three in `verify.rs`, two in

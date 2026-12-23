@@ -98,6 +98,7 @@ CLIENT_SRC = pathlib.Path("crates/granary-client/src")
 CLIENT_HELPERS = {
     "local_report.rs": {"install_local_reports", "escaped_path"},
     "signing_input.rs": {"load_existing_signing_key", "load_key_from_paths", "signing_seed_paths", "read_public_key_sidecar"},
+    "signing_input/tests.rs": {"publish_syncs_seed_then_parent_and_refuses_either_failure"},
     "writable_start.rs": {"start_writable", "start_with", "start_inner", "check_rails", "check_empty_mountpoint", "load_local", "readback", "drive", "check_managed_paths"},
     "writable_start/tests.rs": {"degraded_cache_refusal_displays_separate_cache_guidance"},
     "writable_start/finish.rs": {"finish_interrupted_shutdown", "close_session"},
@@ -140,7 +141,7 @@ OUTSIDE = {
         "cmd_thresh_with_credentials", "CacheOnDrop::drop",
     },
 
-    "keys.rs": {"load_or_create_key_with_identity", "load_existing_key_from_paths"},
+    "keys.rs": {"load_or_create_key_with_identity"},
 }
 REQUIRED = {
     "attach/control.rs": {"wire_result", "mount_result", "peer_admitted"},
@@ -497,10 +498,11 @@ def scan():
             need("writable_start/tests.rs" in CLIENT_HELPERS, "start tests missing from common helper inventory")
             need("writable_start/finish.rs" in CLIENT_HELPERS, "finish phase missing from common helper inventory")
             need("writable_start/shared_finish.rs" in CLIENT_HELPERS, "shared finish missing from common helper inventory")
-        elif name == "writable_start/sync.rs":
-            test_start = unique(source.t, "#[cfg(test)] mod tests;", "sync test boundary")
-            need(modules == [test_start + len(values("#[cfg(test)]"))], "unlisted sync helper module")
-            need("writable_start/sync/tests.rs" in CLIENT_HELPERS, "sync tests missing from common helper inventory")
+        elif name in ("writable_start/sync.rs", "signing_input.rs"):
+            subject = path.stem
+            test_start = unique(source.t, "#[cfg(test)] mod tests;", f"{subject} test boundary")
+            need(modules == [test_start + len(values("#[cfg(test)]"))], f"unlisted {subject} helper module")
+            need(f"{name[:-3]}/tests.rs" in CLIENT_HELPERS, f"{subject} tests missing from common helper inventory")
         else:
             need(not modules, f"unlisted common mount helper module: {name}")
         need(not find_all(source.t, values("#[path")), f"remapped common helper: {name}")
