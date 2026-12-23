@@ -2096,9 +2096,11 @@ impl<P: OverlayIo> OverlayStore<P> {
         )
     }
 
+    /// Writes staged bytes after preserving the blocks held by earlier captures.
     /// # Errors
     /// Refuses invalid context, pending readiness, custody or persistence failures,
-    /// and admission beyond the configured bounds. Evidence is preserved.
+    /// exhausted block epochs and admission beyond the configured bounds.
+    /// Evidence is preserved.
     pub fn write(
         &mut self,
         store: &mut Store,
@@ -2130,6 +2132,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         let path = self.stage_path(id);
         self.header(id)?;
         self.preserve_versions(id, offset, end)?;
+        self.versions.invalidate_versions(id, offset, end)?;
         let result = (|| {
             if offset > size {
                 dense_zero(&mut self.io, &self.faults, &path, size, offset)?;
@@ -2147,7 +2150,6 @@ impl<P: OverlayIo> OverlayStore<P> {
             for fragment in fragments {
                 self.append_effect(&fragment, false)?;
             }
-            self.invalidate_versions(id, offset, end)?;
             self.update_summary()?;
             self.note_dirty_mutation(seq);
             Ok::<(), OverlayError>(())
