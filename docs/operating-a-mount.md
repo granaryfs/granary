@@ -915,6 +915,92 @@ channel's sequence for `N`. Compare the read receipt's `seq=` and `root=` with t
 channel's sequence and root ID. Hand the mount to the build or rollout only
 when both match and the bounded read succeeds.
 
+### A reachable server can replay an old head
+
+A server you can reach can keep serving an old, validly signed publication
+indefinitely. Nothing in GranaryFS bounds how long. The signed freshness lease
+that would bound it does not exist yet; [#132] makes it a prerequisite for
+leaving the versioned-mount pilot and for any view that moves by default. Until it lands, "the newest
+publication" means the newest one the server chooses to report. Each statement
+below names the code that enforces it.
+
+- **Discovery takes the server's word for the head.** Without `--seq`, the mount
+  asks the server for the volume's highest sequence and uses that number
+  (`open_with_cache` in [mount.rs][replay-mount]). The reply is a bare decimal
+  number with no signature (`max_seq` in [http_store.rs][replay-http-store]). A
+  server that withholds a newer publication looks the same as one that has none.
+- **A signature proves who wrote a root, not when.** `--root-key` checks that the
+  root names this volume and sequence and that a trusted key signed it
+  (`resolve_root` in [resolve.rs][replay-resolve], `check_head` in
+  [root_check.rs][replay-root-check]). That check reads no clock. The root's
+  signed timestamp only becomes the mount's file times (`mount_time` in
+  [filesystem.rs][replay-filesystem]).
+- **The floors refuse only a lower sequence.** In `--root-key` and
+  `--trust-server` discovery, a head below the mount-private or the shared
+  floor is refused with `StaleHead`. A head equal to the higher floor is
+  accepted (`open_with_cache`), so a server can serve the publication a floor
+  records for as long as it likes.
+- **A floor remembers only this cache directory.** Both floors are files in the
+  cache directory. A missing or malformed file reads as no floor
+  (`Cache::read_anchor` and `Cache::read_mount_anchor` in
+  [cache.rs][replay-cache]) and counts as zero (`open_with_cache`). With a new
+  cache directory, or after `--reset-floor` cleared the mount-private floor, the
+  mount accepts any head at or above the floor that remains, once the root
+  passes the trust mode's own checks.
+- **Who raises each floor.** Every mount accepted in `--root-key` or
+  `--trust-server` mode raises the mount-private floor to its sequence when
+  that is higher (`Cache::raise_mount_anchor`), and never the shared one. Such a
+  mount refuses to open on a cache whose writer lock another process holds
+  (`open_with_cache`), and refuses with `FloorNotPersisted` when the floor file
+  cannot be written or its directories cannot be synced (`accept_into_cache` in
+  [mount.rs][replay-mount]).
+- **The shared floor is a best-effort record, not a guarantee.** `gran cat`,
+  after it verifies a head or a selected sequence, and a publish that warms the
+  cache try to raise it (`resolve_head_verified_live` and `resolve_at_verified` in
+  [resolve.rs][replay-resolve], `cache_winner` in
+  [publication.rs][replay-publication]). The raise is skipped when another
+  process holds the cache's writer lock: `gran cat` then uses the cache
+  read-only and `Cache::raise_anchor` returns without writing, and a publish
+  reports its cache warm as skipped. A failed write or directory sync only emits
+  a diagnostic.
+- **`--seq N` selects one publication and skips the floor comparison.** The
+  mount asks for the root at N, not for the head, and the floor check runs only
+  for a discovered head (`open_with_cache`). With `--root-key` the root at N
+  must still verify. A pinned mount cannot tell that a newer publication exists,
+  and it is not meant to.
+- **`--manifest-root` pins content, not currency.** It reads and writes no floor
+  and accepts any sequence whose root names the requested tree
+  (`open_with_cache` and `accept_into_cache`).
+- **A running read-only mount never asks again.** It serves the snapshot it
+  opened until it is unmounted (`GranaryFs` in
+  [filesystem.rs][replay-filesystem]). Only the writable mount's sync engine
+  accepts a later root into an open session (`accept_root` in
+  [writable_start/sync.rs][replay-writable-sync]). A replay that starts after a
+  read-only mount opened does not affect it, and a newer publication does not
+  reach it either.
+- **Two signed roots at one sequence are refused only against a cached copy.**
+  Under `--root-key`, when the cache already holds a different root at the same
+  sequence that also verifies, the mount refuses with `CachedRootEquivocation`.
+  The keyless modes print the `EQUIVOCATION` line and continue
+  (`accept_into_cache`). A cache that holds no root at that sequence has nothing
+  to compare.
+
+Detecting a replay at the floor needs a second source of truth. For builds and
+rollouts, compare the read receipt with the release channel as described above.
+
+[`tests/replayed_head.rs`](../crates/granary-client/tests/replayed_head.rs)
+pins the floor, `--seq` and fresh-cache behaviour above with `--root-key` trust.
+
+[#132]: https://github.com/granaryfs/granary/issues/132
+[replay-mount]: ../crates/granary-client/src/mount.rs
+[replay-http-store]: ../crates/granary-client/src/http_store.rs
+[replay-resolve]: ../crates/granary-client/src/resolve.rs
+[replay-root-check]: ../crates/granary-store/src/crypto/root_check.rs
+[replay-filesystem]: ../crates/granary-fuse/src/filesystem.rs
+[replay-cache]: ../crates/granary-client/src/cache.rs
+[replay-publication]: ../crates/granary-cli/src/publication.rs
+[replay-writable-sync]: ../crates/granary-client/src/writable_start/sync.rs
+
 ## Readiness: the mount table is not the answer
 
 `systemctl start` returning, or the process being alive, or even a row appearing in
