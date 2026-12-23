@@ -69,14 +69,19 @@ pub(super) fn fsync_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// `fsguard::open_directory` (`O_DIRECTORY|O_NOFOLLOW`), never a bare
-/// `File::open`. The descriptor is only fsync'd, so a symlink target
+/// Syncs a directory opened with `O_DIRECTORY|O_NOFOLLOW`.
+///
+/// The descriptor is only fsync'd, so a symlink target
 /// could not steer any CONTENT — but it could steer which directory's
 /// metadata is flushed, which makes the durability claim the caller
 /// relies on false without anything failing. Refusing a symlink and a
 /// non-directory at the open costs nothing and needs no licence.
-pub(super) fn fsync_directory(path: &Path) -> io::Result<()> {
+pub(super) fn fsync_directory(path: &Path, #[cfg(test)] fail: Option<&Path>) -> io::Result<()> {
     let directory = fsguard::open_directory(path)?;
+    #[cfg(test)]
+    if fail == Some(path) {
+        return Err(io::Error::other("injected directory sync failure"));
+    }
     fsync_file(&directory)
 }
 
