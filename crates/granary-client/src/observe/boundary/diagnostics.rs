@@ -726,7 +726,7 @@ impl OperatorDiagnostic {
         }
         .emit();
     }
-    /// cache journal is broken after a failed reopen mid-session.
+    /// Cache journal appends stopped after a journal replacement attempt failed.
     #[must_use]
     pub fn cache_journal_is_broken_after_a_failed_reopen_mid() -> Self {
         Self {
@@ -1482,7 +1482,7 @@ impl OperatorDiagnostic {
             inner: Diagnostic::CacheIndexFileGrewPastTheSizeBoundBetween { len, what },
         }
     }
-    /// cache snapshot present with no journal: a creation-crash window from the last compaction.
+    /// Reports a missing journal beside the cache snapshot before attempting to recreate it empty.
     #[must_use]
     pub fn cache_snapshot_present_with_no_journal_a_creation_crash() -> Self {
         Self {
@@ -1997,7 +1997,7 @@ impl Diagnostic {
                 vec![
                     Scalar::text(CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_META.name()),
                     Scalar::text(
-                        "cache journal is broken after a failed reopen mid-session; refusing to record further journal entries into the orphaned file. The in-memory index stays correct for this session and the objects on disk stay hash-verifiable; the next Cache::open will rebuild the index from the snapshot and lose journal records written since the failure.",
+                        "Cache journal appends stopped after a journal replacement attempt failed. Some cache changes may be missing from the on-disk index.",
                     ),
                 ],
             ),
@@ -2013,7 +2013,7 @@ impl Diagnostic {
                 &CACHE_COMPACTION_FAILED_JOURNAL_LEFT_UNCOMPACTED_META,
                 vec![
                     Scalar::text(CACHE_COMPACTION_FAILED_JOURNAL_LEFT_UNCOMPACTED_META.name()),
-                    Scalar::text("cache compaction failed; journal left uncompacted"),
+                    Scalar::text("cache compaction failed"),
                     Scalar::text(error.as_str()),
                 ],
             ),
@@ -2912,7 +2912,7 @@ impl Diagnostic {
                         CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_META.name(),
                     ),
                     Scalar::text(
-                        "cache snapshot present with no journal: a creation-crash window from the last compaction; recreating an empty journal",
+                        "cache snapshot present with no journal. Recreating an empty journal",
                     ),
                     Scalar::text("<cache-root>"),
                 ],

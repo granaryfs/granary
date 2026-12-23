@@ -36,7 +36,7 @@ use crate::fsguard;
 
 use super::paths::{decode_hex_digest, io_err, is_lower_hex, symlinked_structural_dir};
 use super::space::free_space_precheck;
-use super::write::atomic_write;
+use super::write::{atomic_write, stage_index_journal, sync_index_directory};
 use super::{CacheError, FreeSpace, INDEX_FILE_MAX_BYTES, VerifyIndex, walk_adoption_cap};
 
 /// The empty (zero-record) journal body: the shared envelope alone. `2`
@@ -178,7 +178,7 @@ fn cold_rebuild_walk(
     walk_reads: &AtomicU64,
     txn_counter: &AtomicU64,
     free_space: &dyn FreeSpace,
-) -> Result<IndexState, CacheError> {
+) -> Result<(IndexState, JournalOpenPlan), CacheError> {
     cold_rebuild_walk_capped(
         root,
         walk_reads,
@@ -220,7 +220,7 @@ fn cold_rebuild_walk_capped(
     txn_counter: &AtomicU64,
     free_space: &dyn FreeSpace,
     adoption_cap: usize,
-) -> Result<IndexState, CacheError> {
+) -> Result<(IndexState, JournalOpenPlan), CacheError> {
     let objects_dir = root.join("objects");
     let mut entries: Vec<(GrainId, u32)> = Vec::new();
     let mut dropped: u64 = 0;
@@ -229,10 +229,13 @@ fn cold_rebuild_walk_capped(
     let top = match fs::read_dir(&objects_dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(IndexState {
-                entries: Vec::new(),
-                total_bytes: 0,
-            });
+            return Ok((
+                IndexState {
+                    entries: Vec::new(),
+                    total_bytes: 0,
+                },
+                JournalOpenPlan::OpenAtEnd,
+            ));
         }
         Err(e) => return Err(io_err(format!("read {}", objects_dir.display()))(e)),
     };
@@ -288,23 +291,31 @@ fn cold_rebuild_walk_capped(
     }
 
     let snapshot_bytes = encode_rebuilt_snapshot(&mut entries)?;
-    let snapshot_path = root.join("index").join("snapshot");
-    let journal_path = root.join("index").join("journal");
+    let index_dir = root.join("index");
+    let snapshot_path = index_dir.join("snapshot");
     let empty_journal = empty_journal_bytes();
     // A refusal of the combined size skips both writes, preserving the
     // journal when there is only room for its empty envelope. An empty
     // journal beside a stale, decodable snapshot could otherwise make
-    // `load_index` accept the stale index on the next open. Each file
-    // is installed by its own fallible `atomic_write`.
+    // `load_index` accept the stale index on the next open.
     let combined_len = (snapshot_bytes.len() as u64).saturating_add(empty_journal.len() as u64);
-    if free_space_precheck(free_space, combined_len) {
+    let journal_plan = if free_space_precheck(free_space, combined_len) {
         atomic_write(root, &snapshot_path, &snapshot_bytes, txn_counter, 0o644)?;
-        atomic_write(root, &journal_path, &empty_journal, txn_counter, 0o644)?;
+        stage_index_journal(
+            root,
+            &index_dir,
+            &empty_journal,
+            txn_counter,
+            sync_index_directory,
+        )?
+        .rename_into(&index_dir.join("journal"))?;
+        JournalOpenPlan::SyncDirectory
     } else {
         crate::observe::OperatorDiagnostic::cold_rebuild_walk_snapshot_rewrite_and_journal_reset_refused().emit();
-    }
+        JournalOpenPlan::OpenAtEnd
+    };
 
-    Ok(cacheindex::fold(entries, &[]))
+    Ok((cacheindex::fold(entries, &[]), journal_plan))
 }
 
 fn encode_rebuilt_snapshot(entries: &mut [(GrainId, u32)]) -> Result<Vec<u8>, CacheError> {
@@ -316,10 +327,10 @@ fn encode_rebuilt_snapshot(entries: &mut [(GrainId, u32)]) -> Result<Vec<u8>, Ca
 /// How to (re)open the on-disk journal file after [`load_index`] has
 /// decided the in-memory state.
 pub(super) enum JournalOpenPlan {
-    /// The on-disk journal is already exactly right (freshly written,
-    /// or a clean-EOF existing one) — open for append at its current
-    /// end.
+    /// Open the existing journal for append at its current end.
     OpenAtEnd,
+    /// Sync the new journal name before opening it for append.
+    SyncDirectory,
     /// An existing journal's tail was torn: truncate the physical file
     /// to this file-relative trusted length before appending anything
     /// new, so future appends land contiguously after valid data
@@ -423,9 +434,10 @@ fn read_opened_index_file(
 /// be REPORTED, never erased. Reporting it is not what happens by
 /// default, and the reason is an ordering one: an unreadable entry
 /// classifies as [`IndexFileRead::Untrustworthy`], which is precisely
-/// the trigger for the cold rebuild — and the rebuild's own
-/// snapshot+journal [`atomic_write`] finishes with a `rename` ONTO the
-/// name, which replaces whatever entry sits there. The later
+/// the trigger for the cold rebuild — and the rebuild installs its
+/// snapshot with [`atomic_write`] and its journal with
+/// [`stage_index_journal`] and a rename. Both finish with a `rename`
+/// ONTO the name, which replaces whatever entry sits there. The later
 /// presence check in [`super::build_writer_state`] then finds the fresh
 /// regular file the rebuild just made and everything looks clean. So
 /// the classification has to run first, and has to refuse rather than
@@ -461,8 +473,9 @@ pub(super) fn load_index(
     free_space: &dyn FreeSpace,
     guard_was_present: bool,
 ) -> Result<(IndexState, JournalOpenPlan, u64), CacheError> {
-    let snapshot_path = root.join("index").join("snapshot");
-    let journal_path = root.join("index").join("journal");
+    let index_dir = root.join("index");
+    let snapshot_path = index_dir.join("snapshot");
+    let journal_path = index_dir.join("journal");
 
     // FIRST, before any read and long before any rebuild write: see
     // `refuse_foreign_index_entry`. Every arm below can reach a write
@@ -474,7 +487,10 @@ pub(super) fn load_index(
     let snapshot_read = read_index_file_bounded(&snapshot_path, "snapshot");
     let journal_read = read_index_file_bounded(&journal_path, "journal");
 
-    let walk = |root: &Path| cold_rebuild_walk(root, walk_reads, txn_counter, free_space);
+    let walk = || {
+        let (state, plan) = cold_rebuild_walk(root, walk_reads, txn_counter, free_space)?;
+        Ok((state, plan, 0))
+    };
 
     match (snapshot_read, journal_read) {
         (IndexFileRead::Absent, IndexFileRead::Absent) => {
@@ -491,36 +507,37 @@ pub(super) fn load_index(
             let empty_snapshot = cacheindex::encode_snapshot(&[])
                 .map_err(|e| encode_snapshot_err("encode empty snapshot", &e))?;
             atomic_write(root, &snapshot_path, &empty_snapshot, txn_counter, 0o644)?;
-            atomic_write(
+            stage_index_journal(
                 root,
-                &journal_path,
+                &index_dir,
                 &empty_journal_bytes(),
                 txn_counter,
-                0o644,
-            )?;
+                sync_index_directory,
+            )?
+            .rename_into(&index_dir.join("journal"))?;
             Ok((
                 IndexState {
                     entries: Vec::new(),
                     total_bytes: 0,
                 },
-                JournalOpenPlan::OpenAtEnd,
+                JournalOpenPlan::SyncDirectory,
                 0,
             ))
         }
         (IndexFileRead::Absent, _) => {
             // Snapshot absent, journal present (or untrustworthy):
             // tamper class either way — walk.
-            Ok((walk(root)?, JournalOpenPlan::OpenAtEnd, 0))
+            walk()
         }
         (IndexFileRead::Untrustworthy, _) => {
             // The snapshot itself cannot be trusted (unreadable, or
             // over INDEX_FILE_MAX_BYTES) — walk, regardless of the
             // journal's own state.
-            Ok((walk(root)?, JournalOpenPlan::OpenAtEnd, 0))
+            walk()
         }
         (IndexFileRead::Present(snap_bytes), journal_read) => {
             match cacheindex::decode_snapshot(&snap_bytes) {
-                Err(_) => Ok((walk(root)?, JournalOpenPlan::OpenAtEnd, 0)),
+                Err(_) => walk(),
                 Ok(snap_entries) => match journal_read {
                     IndexFileRead::Absent => {
                         if guard_was_present {
@@ -535,19 +552,17 @@ pub(super) fn load_index(
                         )?;
                         Ok((
                             cacheindex::fold(snap_entries, &[]),
-                            JournalOpenPlan::OpenAtEnd,
+                            JournalOpenPlan::SyncDirectory,
                             0,
                         ))
                     }
                     // An over-cap or otherwise unreadable journal is
                     // the SAME class as a failed envelope decode below
                     // — never replayed, never trusted, walk instead.
-                    IndexFileRead::Untrustworthy => {
-                        Ok((walk(root)?, JournalOpenPlan::OpenAtEnd, 0))
-                    }
+                    IndexFileRead::Untrustworthy => walk(),
                     IndexFileRead::Present(journ_bytes) => {
                         match cacheindex::decode_journal(&journ_bytes) {
-                            Err(_) => Ok((walk(root)?, JournalOpenPlan::OpenAtEnd, 0)),
+                            Err(_) => walk(),
                             Ok((records, tail)) => {
                                 let record_count = records.len() as u64; // usize -> u64: always widening on real targets
                                 let state = cacheindex::fold(snap_entries, &records);
@@ -588,8 +603,8 @@ pub(super) fn load_index(
 /// than silently audited against.
 ///
 /// A missing journal beside a decodable snapshot can occur when
-/// compaction crashes between installing the snapshot and writing the
-/// journal. `load_index` repairs this state during recovery, and the
+/// initial creation is interrupted between the two writes.
+/// `load_index` repairs this state during recovery, and the
 /// verified snapshot is authoritative on its own during the read-only
 /// audit.
 ///
