@@ -13,8 +13,8 @@ execute after SIGKILL.
 
 | Launcher | Success | Failure or panic | Test timeout, SIGKILL, job cancellation |
 | --- | --- | --- | --- |
-| `crates/granary-server/tests/binary_signals.rs` | Signals the shipped server, observes exit, reaps it. | `Reaped` owns startup; `process::ChildGuard` owns the bounded exit wait and kills/reaps on unwind. | A local wait timeout drops the guard. Forced process death bypasses it; CI's final process check detects surviving server binaries. |
-| `crates/granary-server/tests/shipped_store_config.rs` | Signals serving fixtures; startup-refusal fixtures observe exit. | `Reaped`, `Spawned`, and the bounded wait guard kill/reap held children. | Forced death bypasses Drop; final CI check applies. The fanout row never signals a PID after reaping it. |
+| `crates/granary-server/tests/binary_signals.rs` | Signals the shipped server, observes exit, reaps it. | `process::ChildGuard` owns the child from spawn through startup and the bounded exit wait, and kills/reaps on unwind. | A local wait timeout drops the guard. Forced process death bypasses it; CI's final process check detects surviving server binaries. |
+| `crates/granary-server/tests/shipped_store_config.rs` | Signals serving fixtures; startup-refusal fixtures observe exit. | `process::ChildGuard` and the fanout row's `Spawned` kill/reap held children. | Forced death bypasses Drop; final CI check applies. The fanout row never signals a PID after reaping it. |
 | `crates/granary-server/tests/authority_config.rs` | Reads startup refusal and reaps the binary. | Guard remains in the caller while a separate thread reads stderr. Timeout and unwind kill/reap it. | Forced death bypasses Drop; final CI check applies. |
 | `crates/granary-server/tests/authority_host.rs` and `authority_host/support.rs` | `Process::exit` observes status and stderr EOF; `ExportProcess` observes export completion. Explicit binary verbs use bounded capture. | `Process` and `ExportProcess` are constructed before pipe/thread setup. Their Drop implementations kill/reap; command capture also retains ownership. | Runtime timeout unwinds through ownership. SIGKILL/abort bypasses it; final CI check applies. |
 | `crates/granary-server/tests/publish_restart/{process,composition,shipping,tails,retained}.rs` | Shared `Process` observes exit, or intentionally kills and reaps a restart fixture. Composition owns its host and MinIO. | Existing `Process` and `Minio` drops kill/reap; ownership precedes readiness checks. | Runtime timeout drops the fixture; forced test death bypasses it. The final CI check is the backstop. |
@@ -26,8 +26,9 @@ execute after SIGKILL.
 | `scripts/linux-container.sh` | Conformance/demo delegate to the scripts above; publish-restart delegates through `authority-venue.sh`. The unit stack deliberately remains in its container until container teardown. | Container teardown removes its PID namespace and all contained server processes. | A killed container main process destroys the namespace. Killing only the host launcher can leave a container until its owner removes it; this script is a local Linux venue, not invoked by `ci.yml`. |
 
 `deadline_exit.rs` launches its own integration-test executable, not the
-`granary-server` executable. It uses `Reaped` for startup and the same bounded
-wait guard for shutdown. `mounted/mod.rs` launches the client, not the server.
+`granary-server` executable. The same `process::ChildGuard` holds it from spawn
+through startup and the bounded shutdown wait. `mounted/mod.rs` launches the
+client, not the server.
 The FUSE and client mounted fixtures consume an externally supplied server;
 `granary-conformance` launches no server. `scripts/minio-harness.sh` launches only
 MinIO; `scripts/check-publish-restart.py` builds and inspects server bytes without

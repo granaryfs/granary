@@ -131,8 +131,8 @@ SERVER_PID=$!
 
 # The bound address comes from the readiness line, never a
 # fixed port — `GRANARY_LISTEN=127.0.0.1:0` picks an ephemeral one, and
-# the server logs it as JSON on stderr (`"addr":"..."`,
-# `binary_signals.rs`'s own READY_KEY). Bounded poll, never a blind
+# the server logs it as JSON on stderr (`"addr":"..."`, the READY_KEY in
+# crates/granary-server/tests/process/readiness_event.rs). Bounded poll, never a blind
 # sleep; fail loudly with the captured log if it never appears (a server
 # that failed to start prints its refusal there instead).
 ADDR=""
