@@ -9,6 +9,7 @@ from inspected processes are read. SIGKILL bypasses fixture cleanup;
 the finalizer checks for survivors against the recorded baseline.
 """
 import argparse
+from functools import cache
 from hashlib import sha256
 import json
 import os
@@ -405,8 +406,9 @@ BASELINE_HEADER = "      - name: record server process baseline\n"
 WORKSPACE_GUARD_SHA256 = "533eb2e7a5a4cf3f7dd4a7fa3ff9961d7d05301c5aae2bc97ac75a812bae7d7c"
 
 
+@cache
 def workflow_reader():
-    """Load the shared workflow reader (check-fork-guard.py)."""
+    """Load the shared workflow reader (check-fork-guard.py) once and reuse it."""
     import runpy
 
     return runpy.run_path(str(Path(__file__).with_name("check-fork-guard.py")))

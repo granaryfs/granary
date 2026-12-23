@@ -642,12 +642,14 @@ def check_fuse_finalizer_working_directory(lines, job, steps):
 
 
 def check_job_failure_and_shell(job):
-    if {"continue-on-error", "defaults"} & job.keys():
+    """Refuse a job that softens failures or sets run defaults."""
+    if matching_keys(job, "continue-on-error", "defaults"):
         raise ValueError("public jobs cannot soften failures or override the shell")
 
 
 def check_workflow_shell(header):
-    if "defaults" in header:
+    """Refuse a workflow that sets run defaults."""
+    if matching_keys(header, "defaults"):
         raise ValueError("public workflows cannot override the shell")
 
 

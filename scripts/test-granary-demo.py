@@ -89,7 +89,8 @@ exec sleep 60
 
 
 class DemoShutdown(unittest.TestCase):
-    def run_demo(self, exit_after, server_script="ready\n", *, readback_status=0, removal_status=0):
+    def run_demo(self, exit_after, server_script="ready\n", *, readback_status=0, removal_status=0,
+                 stderr_open=True):
         with TemporaryDirectory() as directory:
             commands = {
                 "openssl": ":\n",
@@ -136,7 +137,7 @@ exec /bin/rm "$@"
             waits.touch()
             sleeps = Path(directory) / "shutdown-sleeps"
             sleeps.touch()
-            args = [str(DEMO)]
+            args = [str(DEMO)] if stderr_open else ["/bin/sh", "-c", 'exec "$0" 2>&-', str(DEMO)]
             with subprocess.Popen(
                 args, env=fixture_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, start_new_session=True,
@@ -148,7 +149,9 @@ exec /bin/rm "$@"
                         with self.assertRaises(ProcessLookupError, msg="TERM-resistant child survived demo exit"):
                             os.kill(child, 0)
                     work = Path((Path(directory) / "demo-removed").read_text().strip())
-                    if removal_status:
+                    if not stderr_open:
+                        self.assertEqual(stderr, "")
+                    elif removal_status:
                         self.assertIn("fixture removal failed", stderr)
                         self.assertIn(f"Could not remove the demo work directory: {work}", stderr)
                     else:
@@ -247,6 +250,15 @@ sleep 5
                 self.assertIn("fixture readback failed", result.stderr)
                 self.assertIn("did not shut down cleanly", result.stderr)
                 self.assertNotIn("Published a signed sample.", result.stdout)
+
+    def test_closed_stderr_preserves_the_exit_status(self):
+        # A failed removal makes the exit trap report on the closed stderr.
+        for readback_status, code in ((47, 47), (0, 53)):
+            with self.subTest(readback_status=readback_status):
+                result, waits, _ = self.run_demo("term", readback_status=readback_status, removal_status=53,
+                                                 stderr_open=False)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(waits, ["reaped after term"])
 
     def test_removal_failure_alone_fails_the_demo(self):
         result, waits, _ = self.run_demo("term", removal_status=53)

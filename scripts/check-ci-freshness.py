@@ -743,7 +743,7 @@ def public_self_test(workers):
             cases += 1
             print(f"public freshness self-test: {label} PASS")
 
-        def refused(label, altered, diagnostic, *, exact):
+        def refused_workflow(label, altered, diagnostic, *, exact):
             # Broad inventory controls match a substring; process-wiring
             # controls match the checker's whole diagnostic.
             nonlocal cases
@@ -860,7 +860,7 @@ def public_self_test(workers):
                 ("extra worker", text + "  extra-worker:\n    runs-on: ubuntu-24.04\n", "worker inventory"),
                 ("explicit witness ref", text.replace("uses: ./.github/workflows/public-ci-candidate.yml", "uses: ./.github/workflows/public-ci-candidate.yml@main"), "exact relative witness"),
                 ("conditional witness", re.sub(r"(?m)^  candidate-identity:[^\n]*\n", r"\g<0>    if: false\n", text), "conditional worker")):
-            refused(label, altered, diagnostic, exact=False)
+            refused_workflow(label, altered, diagnostic, exact=False)
         job_span = checker["workflow_reader"]()["job_span"]
         test_jobs = ("test", "test-macos")
         (first, first_end), (second, second_end) = sorted(job_span(text, job) for job in test_jobs)
@@ -887,8 +887,8 @@ def public_self_test(workers):
                         ("literal space appended to workspace guard",
                          body.replace(baseline, " " * 11 + "\n" + baseline),
                          f"unfamiliar workspace guard before server process baseline: {job}")):
-                    refused(f"{control} in {job} ({order})", workflow[:start] + altered + workflow[end:],
-                            diagnostic, exact=True)
+                    refused_workflow(f"{control} in {job} ({order})",
+                                     workflow[:start] + altered + workflow[end:], diagnostic, exact=True)
     inventory(".github/workflows/ci.yml", workers, public=True)
     print(f"public freshness self-test: {cases}/{cases} controls passed; worker inventory matches")
 

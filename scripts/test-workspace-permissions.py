@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the workspace permission steps in ci.yml without checkout files."""
 
+from itertools import takewhile
 from pathlib import Path
 import re
 import runpy
@@ -17,6 +18,7 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+POSIX_SCRIPT = SCRIPTS / "ci-posix.sh"
 FORK_GUARD = runpy.run_path(str(SCRIPTS / "check-fork-guard.py"))
 GUARD_NAME = FORK_GUARD["WORKSPACE_GUARD_NAME"]
 FUSE_MOUNT_TABLE_SELF_TEST = "the mount-table helper proves its own controls on this runner"
@@ -314,17 +316,65 @@ class WorkspacePermissions(unittest.TestCase):
             self.assertEqual(names.count(name), 1, f"expected one FUSE workload named {name}")
         FORK_GUARD["check_fuse_finalizer_order"](steps)
 
+    def started_units(self, script):
+        """Return the unit that each systemd-run command in a shell script starts.
+
+        Comment lines are dropped and continuation lines joined. Any word that
+        contains systemd-run counts as a command, and its options are the
+        words after it that start with a dash. The test fails unless exactly
+        one of them is --unit=NAME.
+        """
+        units = []
+        for line in "\n".join(FORK_GUARD["uncommented"](script)).replace("\\\n", " ").splitlines():
+            words = split(line) if "systemd-run" in line else []
+            for index, word in enumerate(words):
+                if "systemd-run" in word:
+                    options = list(takewhile(lambda option: option.startswith("-"), words[index + 1:]))
+                    names = [option.removeprefix("--unit=") for option in options if option.startswith("--unit=")]
+                    self.assertEqual(len(names), 1, f"expected one readable --unit in: {line.strip()}")
+                    units.append(f"{names[0]}.{'scope' if '--scope' in options else 'service'}")
+        return units
+
+    def test_started_units_reads_every_form_of_systemd_run(self):
+        for command, units in (
+                ("sudo systemd-run --scope --unit=a true", ["a.scope"]),
+                ("sudo -E systemd-run --quiet --unit=a true", ["a.service"]),
+                ('systemd-run --unit="$unit-a" --scope true', ["$unit-a.scope"]),
+                ("timeout 5 systemd-run --scope --unit=a true", ["a.scope"]),
+                ("true && systemd-run --unit=a true && systemd-run --unit=b true", ["a.service", "b.service"]),
+                ("sudo systemd-run \\\n  --scope \\\n  --unit=a \\\n  true", ["a.scope"]),
+                ("# comment \\\nsystemd-run --unit=a true", ["a.service"]),
+                ("systemd-run true --unit=a", None),
+                ("systemd-run --scope true", None),
+                ("bash -c 'systemd-run --unit=a true'", None)):
+            with self.subTest(command=command):
+                if units is None:
+                    with self.assertRaisesRegex(AssertionError, "expected one readable --unit in: "):
+                        self.started_units(command)
+                else:
+                    self.assertEqual(self.started_units(command), units)
+
     def test_fuse_teardown_stops_every_unit_the_job_starts(self):
+        # The job starts units from its own steps and from ci-posix.sh, whose
+        # run_pass function names one unit after each pass.
         steps = self.fuse_steps(WORKFLOW.read_text())
-        commands = [command for step in steps
-                    for command in re.findall(r"^ *sudo systemd-run .*", step.get("run", ""), re.MULTILINE)]
+        workflow_units = [unit for step in steps for unit in self.started_units(step.get("run", ""))]
+        posix = POSIX_SCRIPT.read_text()
+        posix_units = self.started_units(posix)
+        passes = re.findall(r"\brun_pass ([\w-]+)", posix)
+        for units in (workflow_units, posix_units, passes):
+            self.assertTrue(units)
         teardown, = [step["run"] for step in steps if step.get("name") == FUSE_TEARDOWN]
-        self.assertTrue(commands)
-        for command in commands:
-            with self.subTest(command=command.strip()):
-                unit, = re.findall(r'--unit="(\$unit[a-z-]*)"', command)
-                kind = "scope" if " --scope " in command else "service"
-                self.assertIn(f'sudo systemctl stop "{unit}.{kind}" || true\n', teardown)
+        prefix = "gran-ci-$GRAN_CI_ID"
+        self.assertIn(f'unit="{prefix}"\n', teardown)
+        stopped = {word.replace("$unit", prefix) for line in teardown.splitlines()
+                   if line.strip().startswith("sudo systemctl stop ") for word in split(line)
+                   if word.endswith((".scope", ".service"))}
+        started = [unit.replace("$unit", prefix) for unit in workflow_units]
+        started += [unit.replace("$pass", name) for unit in posix_units for name in passes]
+        for unit in started:
+            with self.subTest(unit=unit):
+                self.assertIn(unit, stopped)
 
     def test_fuse_teardown_requires_a_trusted_workspace(self):
         self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(WORKFLOW.read_text()))
