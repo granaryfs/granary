@@ -1944,11 +1944,9 @@ fn daemon_linux_fusectl_abort_with_a_held_descriptor_is_survived() {
     );
 }
 
-/// A lazy detach with the root directory held, then a signal: the shutdown
-/// runs, then the daemon's unmount and detach both fail, the mount being
-/// already out of the table. The descriptor is closed inside the grace, so
-/// the session ends and is joined, and with the row gone the end is clean
-/// however the unmount answered: exit 0.
+/// After a lazy detach with the root directory held, a signal starts shutdown.
+/// The daemon sees the mount is gone and skips both path operations. Closing
+/// the descriptor inside the grace lets the session join cleanly and exit 0.
 #[test]
 fn daemon_linux_lazy_detach_then_signal_is_clean() {
     if !require_root("daemon_linux_lazy_detach_then_signal_is_clean") {

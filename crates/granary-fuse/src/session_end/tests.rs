@@ -284,6 +284,40 @@ fn body(rows: &[Vec<u8>]) -> Vec<u8> {
     rows.concat()
 }
 
+/// The same snapshot must establish both the top mount and a moved device.
+#[test]
+fn check_unmount_target_distinguishes_gone_from_moved_or_covered() {
+    use super::UnmountAction::{AlreadyGone, LeaveReplacement, Proceed};
+    let path = Path::new("/mnt/gran");
+    let root = stacked_row((1, 0), "252:1", b"/", "ext4");
+    let ours = stacked_row((40, 1), "0:47", b"/mnt/gran", "fuse.gran");
+    let mounted = body(&[root.clone(), ours.clone()]);
+    let identity = MountIdentity::capture_in(&mounted, path).unwrap();
+    let check = |table: &[u8]| identity.check_unmount_target_in(table, path);
+    assert_eq!(check(&mounted).unwrap(), Proceed);
+    assert_eq!(check(&root).unwrap(), AlreadyGone);
+    let other = stacked_row((42, 1), "0:47", b"/srv/alias", "fuse.gran");
+    assert!(check(&body(&[root.clone(), other.clone()])).is_err());
+    assert_eq!(check(&body(&[mounted.clone(), other])).unwrap(), Proceed);
+    let alias = stacked_row((43, 40), "0:47", b"/mnt/gran", "fuse.gran");
+    assert_eq!(check(&body(&[mounted.clone(), alias])).unwrap(), Proceed);
+    for kind in ["fuse.gran", "tmpfs"] {
+        let replacement = stacked_row((41, 1), "0:52", b"/mnt/gran", kind);
+        let moved = stacked_row((40, 1), "0:47", b"/srv/moved", "fuse.gran");
+        assert_eq!(
+            check(&body(&[root.clone(), replacement.clone()])).unwrap(),
+            LeaveReplacement
+        );
+        assert!(check(&body(&[root.clone(), moved.clone()])).is_err());
+        assert!(check(&body(&[root.clone(), moved, replacement])).is_err());
+        let upper = stacked_row((41, 40), "0:52", b"/mnt/gran", kind);
+        assert!(check(&body(&[root.clone(), upper, ours.clone()])).is_err());
+    }
+    assert!(check(b"").is_err());
+    assert!(check(&body(&[mounted, b"bad row\n".to_vec()])).is_err());
+    assert!(check(&body(&[root, b"40 1 0:47 / /srv/moved".to_vec()])).is_err());
+}
+
 #[test]
 fn mount_identity_follows_its_device_not_its_path() {
     let root = device_row("252:1", b"/", "ext4");

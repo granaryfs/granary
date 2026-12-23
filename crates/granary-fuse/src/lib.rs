@@ -71,8 +71,8 @@ pub use listing::{
 pub use options::{BackgroundMount, spawn_session, spawn_writable_session};
 pub use options::{SessionConfig, session_config, writable_session_config};
 pub use session_end::{
-    MountIdentity, MountRow, SessionEnd, SessionEndEvidence, classify_session_end, fuzz_probe,
-    mountinfo_rows_at,
+    MountIdentity, MountRow, SessionEnd, SessionEndEvidence, UnmountAction, classify_session_end,
+    fuzz_probe, mountinfo_rows_at,
 };
 pub use source::{
     BoundaryKind, BoundaryOutcome, CallbackObserver, CallbackScope, DeferredCallbackScope,
@@ -81,7 +81,10 @@ pub use source::{
     OverlayMutation, OverlayNode, SyncCompletion, ViewBoundary, WriteError,
 };
 #[cfg(target_os = "linux")]
-pub use unmount::{FusermountAttempt, FusermountOutcome, UnmountError, detach_unmount};
+pub use unmount::{
+    DetachOutcome, FusermountAttempt, FusermountOutcome, UnmountError, detach_unmount,
+    detach_unmount_with_retry_check,
+};
 
 // Engine items are imported in the files that need them, under those
 // files' cfg gates; this root does not re-export them downstream.

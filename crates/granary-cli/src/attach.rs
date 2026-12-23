@@ -21,7 +21,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4551
+// @file-disposition-lines: 4661
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -45,6 +45,7 @@ use granary_core::support::{BundleConfiguration, BundleRefusal};
 use granary_core::support_trigger::SourceLayout;
 #[cfg(target_os = "linux")]
 use granary_core::support_trigger::{MountState as SupportMountState, RootRole, SourceRoot};
+use granary_fuse::UnmountAction;
 use granary_net::config::{ENV_TLS_PINS, SIGNING_KEY_LEN, parse_signing_key};
 use granary_net::pin::SpkiPin;
 use granary_vfs::{Snapshot, SnapshotError};
@@ -1474,6 +1475,8 @@ const SESSION_END_GRACE: std::time::Duration = std::time::Duration::from_secs(5)
     )
 )]
 enum SessionVerdict {
+    /// The daemon refused a path operation during shutdown.
+    Refused,
     /// The session thread was joined, and its end classified.
     Joined(granary_fuse::SessionEnd),
     /// The session thread panicked.
@@ -1494,7 +1497,8 @@ enum SessionVerdict {
 ///    next action depends on these — preserve a kept store, recover a fenced
 ///    one — so they outrank the session, whose diagnostics are emitted
 ///    either way.
-/// 2. **The session and the unflushed store.** A join that did not classify
+/// 2. **The session and the unflushed store.** A refused target check,
+///    a join that did not classify
 ///    clean, a panic, a daemon that stopped waiting with the mount still
 ///    listed or unverifiable, or an engine-less writable backend's
 ///    `WritableShutdownCoordinationFailed:` close string, is a runtime
@@ -1503,7 +1507,7 @@ enum SessionVerdict {
 ///    the mount gone (so `destroy` never closed the cache), is
 ///    [`MountOutcome::CacheCloseFailed`]; everything else is clean.
 ///
-/// A kept shutdown is therefore never 0; a released one is 0 or 3 when its
+/// A kept shutdown is therefore never 0. Without a refusal a released one is 0 or 3 when its
 /// session ended clean or its daemon gave up with the mount gone, and 1
 /// otherwise.
 #[cfg_attr(
@@ -1563,10 +1567,11 @@ fn finish_control(
     outcome
 }
 
+/// Starts control only on a resolved target, which the caller can borrow for shutdown.
 #[cfg(any(test, target_os = "linux"))]
-fn start_control<T>(
-    target: &DetachTarget,
-    start: impl FnOnce(&Path) -> std::io::Result<T>,
+fn start_control<'a, T>(
+    target: &'a DetachTarget,
+    start: impl FnOnce(&'a Path) -> std::io::Result<T>,
     report: impl FnOnce(std::fmt::Arguments<'_>),
 ) -> Option<T> {
     let target = match target {
@@ -1648,7 +1653,9 @@ fn report_control_error(kind: std::io::ErrorKind, fatal: bool) {
 
 /// The session's verdict, with its diagnostic.
 ///
-/// Every join goes through [`granary_fuse::classify_session_end`]. `listed`
+/// A refused path operation stays a failure even if the original mount
+/// subsequently disappears. Other joins go through
+/// [`granary_fuse::classify_session_end`]. `listed`
 /// is read after the join, so fuser's own drop-unmount has already run; the
 /// daemon never writes its connection's `abort`, so no end is forced. An
 /// `ECONNABORTED` that raced the unmount's teardown with the mount gone is
@@ -1666,6 +1673,7 @@ fn report_control_error(kind: std::io::ErrorKind, fatal: bool) {
     )
 )]
 fn session_verdict(
+    refused: bool,
     unmount: std::io::Result<()>,
     joined: Option<std::thread::Result<std::io::Result<()>>>,
     listed: impl FnOnce() -> std::io::Result<bool>,
@@ -1691,7 +1699,11 @@ fn session_verdict(
                 connection,
             )
             .emit();
-            return SessionVerdict::NotJoined { listed };
+            return if refused {
+                SessionVerdict::Refused
+            } else {
+                SessionVerdict::NotJoined { listed }
+            };
         }
         Some(Err(_panic)) => {
             granary_client::OperatorDiagnostic::gran_mount_the_fuse_session_thread_panicked()
@@ -1700,6 +1712,18 @@ fn session_verdict(
         }
         Some(Ok(joined)) => joined,
     };
+    let report_error = || {
+        granary_client::OperatorDiagnostic::gran_mount_the_fuse_session_ended_with_an_error(
+            granary_client::FailureClass::Io,
+        )
+        .emit();
+    };
+    if refused {
+        if joined.is_err() {
+            report_error();
+        }
+        return SessionVerdict::Refused;
+    }
     let raced = joined.is_err();
     let end = granary_fuse::classify_session_end(granary_fuse::SessionEndEvidence {
         unmount,
@@ -1713,14 +1737,41 @@ fn session_verdict(
                 .emit();
         }
         (granary_fuse::SessionEnd::Clean, false) => (),
-        _ => {
-            granary_client::OperatorDiagnostic::gran_mount_the_fuse_session_ended_with_an_error(
-                granary_client::FailureClass::Io,
-            )
-            .emit();
-        }
+        _ => report_error(),
     }
     SessionVerdict::Joined(end)
+}
+
+/// Reports any refusal and adds recovery steps only when absence is unconfirmed.
+#[cfg(any(test, target_os = "linux"))]
+fn unmount_guidance(
+    mountpoint: &Path,
+    listed: &std::io::Result<bool>,
+    refusal: Option<&std::io::Error>,
+) -> Option<String> {
+    let reason = refusal.map_or_else(String::new, |error| {
+        format!(
+            "target check refused unmount ({}). ",
+            crate::terminal::one_line(&error.to_string())
+        )
+    });
+    let state = match listed {
+        Ok(false) if refusal.is_none() => return None,
+        Ok(false) => {
+            return Some(format!(
+                "gran mount: {reason}The original mount is now gone."
+            ));
+        }
+        Ok(true) => "The original FUSE device is still listed",
+        Err(_) => "The original mount may still be attached",
+    };
+    Some(format!(
+        "gran mount: {reason}{state}. Check /proc/self/mountinfo in the daemon's mount namespace. \
+         If the mount moved, it is no longer at the startup path {}. \
+         Have the owner or administrator unmount only the verified original at its current path. \
+         Do not unmount by that path while another mount covers the original.",
+        escaped_path(mountpoint.as_os_str().as_encoded_bytes())
+    ))
 }
 
 /// The unmount the classifier weighs: on the session-end path the kernel's
@@ -1746,15 +1797,10 @@ fn unmount_evidence(
     }
 }
 
-/// The identity of the mount at the resolved detach target, captured once
-/// the session exists and before it serves, so that the end of the session
-/// can ask whether THIS mount is still in the table wherever it has moved
-/// since.
+/// Captures the top FUSE mount at the resolved target at startup.
 ///
-/// A failed capture is returned as the error the end of the session will
-/// read, so a mount whose presence cannot be checked never classifies as
-/// gone, and it is warned about once here with its class. An unavailable
-/// target was already reported at startup and is not reported again.
+/// A startup error leaves the existing path operations available but cannot
+/// establish absence after the join.
 #[cfg_attr(
     not(any(test, target_os = "linux")),
     expect(
@@ -1783,6 +1829,21 @@ fn capture_mount_identity(target: &DetachTarget) -> std::io::Result<granary_fuse
     }
 }
 
+/// Keeps path-based shutdown without a startup identity and reports a replacement
+/// only when the original mount is gone.
+#[cfg(any(test, target_os = "linux"))]
+fn daemon_unmount_action<I>(
+    expected: Option<&I>,
+    check: impl FnOnce(&I) -> std::io::Result<UnmountAction>,
+    report_replacement: impl FnOnce(),
+) -> std::io::Result<UnmountAction> {
+    let action = expected.map_or(Ok(UnmountAction::Proceed), check)?;
+    if action == UnmountAction::LeaveReplacement {
+        report_replacement();
+    }
+    Ok(action)
+}
+
 /// What the shutdown coordinator did, in the order it did it.
 #[cfg_attr(
     not(any(test, target_os = "linux")),
@@ -1798,8 +1859,10 @@ struct Coordinated<T> {
     /// The first stop request or session end; a `Teardown` before it is counted in
     /// `teardown_seen`.
     arm: Exit,
+    /// A refused operation cannot be excused by a later clean join.
+    refused: bool,
     unmount: std::io::Result<()>,
-    /// `None` when `unmount` succeeded and no fallback was needed.
+    /// `None` when the plain operation succeeded or a check stopped us.
     detach: Option<Result<(), granary_client::FailureClass>>,
     /// `None` when the session thread was not joined: the daemon stopped
     /// waiting for its session to end.
@@ -1858,8 +1921,7 @@ struct EngineStop<S, X> {
 /// A failed `start`, or a mount with no engine, goes straight to the
 /// unmount; `destroy` then runs the sequence on the session-end path, and
 /// its outcome is read from the handle after the join. A `SessionEnded`
-/// (an external unmount) goes straight to the unmount too: an idempotent
-/// call when the mount is already gone.
+/// goes through the same path checks, even after an external unmount.
 ///
 /// **Stopping.** Every later `Signal` calls `expire`, which cuts the
 /// sequence at its next poll; controls only subscribe, and `Teardown` and
@@ -1867,9 +1929,10 @@ struct EngineStop<S, X> {
 /// wait ends at the `Outcome`, which the sequence answers within its bound
 /// and margin.
 ///
-/// **Unmounting.** The unmount makes the kernel end the session's
-/// `/dev/fuse` read so that `run` can return. A failed unmount — a busy root
-/// mount's `EBUSY` — is warned about and falls back to `detach`
+/// **Unmounting.** A failed check or a vanished mount stops further attempts.
+/// A plain unmount asks the kernel to end the session's `/dev/fuse` read
+/// so that `run` can return. After a failure such as a busy root mount's
+/// `EBUSY`, a fresh check must allow the fallback to `detach`
 /// (`MNT_DETACH`), which removes the mount from the table at once. Neither
 /// is a promise that the session ends soon: a non-root daemon's unmount is
 /// fuser's lazy `fusermount -u -z`, which answers `Ok` with a descriptor
@@ -1899,9 +1962,8 @@ struct EngineStop<S, X> {
 /// `.unwrap()`'d — this crate denies `unwrap_used` — as a session that
 /// ended without saying why.
 ///
-/// **`unmount`'s own `Result` is reported, not discarded**: it is logged
-/// where it fails and returned, so a caller can weigh it without
-/// re-deriving it from `joined`.
+/// The caller weighs the unmount evidence separately from `joined`. A
+/// check that finds the mount gone supersedes a failed plain unmount.
 #[cfg_attr(
     not(any(test, target_os = "linux")),
     expect(
@@ -1921,10 +1983,11 @@ struct EngineStop<S, X> {
 )]
 fn run_coordinator<T, S, X>(
     rx: &std::sync::mpsc::Receiver<Exit>,
+    check: impl Fn() -> std::io::Result<UnmountAction>,
     metrics: Option<granary_net::metrics_listener::Listener>,
     stop: Option<EngineStop<S, X>>,
     unmount: impl FnOnce() -> std::io::Result<()>,
-    detach: impl FnOnce() -> Result<(), granary_client::FailureClass>,
+    detach: impl FnOnce() -> Result<(), DetachFailure>,
     join: impl FnOnce() -> T,
     grace: std::time::Duration,
     now: impl Fn() -> tokio::time::Instant,
@@ -1994,7 +2057,7 @@ where
             }
         }
     }
-    let (unmount_result, detach_result) = unmount_or_detach(unmount, detach);
+    let (unmount_result, detach_result, refused) = unmount_or_detach(check, unmount, detach);
     // Draining: the join only ever follows a `SessionEnded`.
     let mut expired = false;
     let grace_end = now().checked_add(grace);
@@ -2044,6 +2107,7 @@ where
     };
     Coordinated {
         arm,
+        refused,
         unmount: unmount_result,
         detach: detach_result,
         joined,
@@ -2053,8 +2117,29 @@ where
     }
 }
 
-/// Unmount, and when that fails, warn and fall back to `detach`, warning
-/// with its outcome too: the unmount's result, and the detach's when it ran.
+/// Only a failed identity check overrides a later observation of absence.
+#[cfg_attr(
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "only the Linux daemon performs a detach")
+)]
+enum DetachFailure {
+    TargetCheck(std::io::Error),
+    Operation(granary_client::FailureClass),
+}
+
+#[cfg(target_os = "linux")]
+impl From<granary_fuse::UnmountError> for DetachFailure {
+    /// Retains the retry check's cause before translating ordinary errors for diagnostics.
+    fn from(error: granary_fuse::UnmountError) -> Self {
+        match error {
+            granary_fuse::UnmountError::TargetCheck(error) => Self::TargetCheck(error),
+            other => Self::Operation(detach_failure_class(&other)),
+        }
+    }
+}
+
+/// Checks the target before each attempt. A vanished mount counts as success.
+/// Only a failed plain operation can lead to a lazy detach.
 #[cfg_attr(
     not(any(test, target_os = "linux")),
     expect(
@@ -2064,34 +2149,44 @@ where
     )
 )]
 fn unmount_or_detach(
+    check: impl Fn() -> std::io::Result<UnmountAction>,
     unmount: impl FnOnce() -> std::io::Result<()>,
-    detach: impl FnOnce() -> Result<(), granary_client::FailureClass>,
+    detach: impl FnOnce() -> Result<(), DetachFailure>,
 ) -> (
     std::io::Result<()>,
     Option<Result<(), granary_client::FailureClass>>,
+    bool,
 ) {
-    let unmounted = unmount();
+    let unmounted = match check() {
+        Ok(UnmountAction::Proceed) => unmount(),
+        Ok(_) => Ok(()),
+        Err(error) => return (Err(error), None, true),
+    };
     if unmounted.is_ok() {
-        return (unmounted, None);
+        return (unmounted, None, false);
+    }
+    match check() {
+        Ok(UnmountAction::Proceed) => (),
+        Ok(_) => return (Ok(()), None, false),
+        Err(error) => return (Err(error), None, true),
     }
     granary_client::OperatorDiagnostic::gran_mount_unmount_failed_falling_back_to_a_lazy(
         granary_client::FailureClass::Io,
     )
     .emit();
-    let detached = detach();
-    match &detached {
-        Ok(()) => {
-            granary_client::OperatorDiagnostic::gran_mount_the_mount_was_lazily_detached_mnt_detach().emit();
-        }
-        Err(detach_error) => {
-            granary_client::OperatorDiagnostic::gran_mount_both_the_plain_unmount_and_the_mnt(
-                granary_client::FailureClass::Io,
-                *detach_error,
-            )
-            .emit();
-        }
+    let detached = match detach() {
+        Err(DetachFailure::TargetCheck(error)) => return (Err(error), None, true),
+        Err(DetachFailure::Operation(class)) => Err(class),
+        Ok(()) => Ok(()),
+    };
+    if let Err(detach_error) = detached {
+        granary_client::OperatorDiagnostic::gran_mount_both_the_plain_unmount_and_the_mnt(
+            granary_client::FailureClass::Io,
+            detach_error,
+        )
+        .emit();
     }
-    (unmounted, Some(detached))
+    (unmounted, Some(detached), false)
 }
 
 /// A writable mount's shutdown as the daemon drives it: implemented by the
@@ -3417,9 +3512,9 @@ fn detach_failure_class(error: &granary_fuse::UnmountError) -> granary_client::F
     use granary_client::FailureClass;
     use granary_fuse::UnmountError;
     match error {
-        UnmountError::NoFinalComponent { .. } | UnmountError::ParentNotCanonical { .. } => {
-            FailureClass::Refused
-        }
+        UnmountError::TargetCheck(_)
+        | UnmountError::NoFinalComponent { .. }
+        | UnmountError::ParentNotCanonical { .. } => FailureClass::Refused,
         UnmountError::NoFusermountHelper { .. } => FailureClass::Unavailable,
         _ => FailureClass::Io,
     }
@@ -3555,9 +3650,7 @@ fn resolve_for_verification(mountpoint: &Path) -> Result<PathBuf, VerifyRefusal>
 enum DetachTarget {
     /// Hand this path to `detach_unmount` — it satisfies `resolve_target`.
     Resolved(PathBuf),
-    /// `resolve_for_verification` refused; this is both what an
-    /// operator sees at startup and what the shutdown path reports
-    /// instead of attempting a detach that would only fail the same way.
+    /// Target resolution failed. Control startup rejects this before mounting.
     Unavailable(VerifyRefusal),
 }
 
@@ -4355,9 +4448,12 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     } else {
         None
     };
-    let Some(mut control) = start_control(
+    let Some((mut control, target)) = start_control(
         &detach_target,
-        |target| control::Control::start(control_owner, target, control_mode, tx.clone()),
+        |target| {
+            control::Control::start(control_owner, target, control_mode, tx.clone())
+                .map(|control| (control, target))
+        },
         crate::terminal::write_line,
     ) else {
         return MountOutcome::RuntimeFailure;
@@ -4383,18 +4479,11 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // capture is kept as the error the end of the session will read: a
     // mount whose presence cannot be checked never classifies as gone.
     let identity = capture_mount_identity(&detach_target);
-    let observed = match &detach_target {
-        DetachTarget::Resolved(target) => mount_table::control_mounts(target),
-        DetachTarget::Unavailable(_) => Err(std::io::Error::other("unresolved control target")),
-    };
+    let observed = mount_table::control_mounts(target);
     let Some(key) = control_mount_key(observed, control_owner, crate::terminal::write_line) else {
         return MountOutcome::RuntimeFailure;
     };
     let (_support_service, support_presence) = if let Some(support) = support {
-        let DetachTarget::Resolved(_) = &detach_target else {
-            crate::terminal::write_line(format_args!("gran mount: support producer unavailable"));
-            return MountOutcome::RuntimeFailure;
-        };
         let Some((mountpoint, roots, endpoint)) = support_proof else {
             crate::terminal::write_line(format_args!("gran mount: support producer unavailable"));
             return MountOutcome::RuntimeFailure;
@@ -4443,9 +4532,9 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             return MountOutcome::RuntimeFailure;
         }
     }
-    // FACT 3: taken BEFORE `run(self)` below consumes `fuser_session` —
-    // a `SessionUnmounter` taken after `Session::spawn()`/`run()` finds
-    // `None` and silently returns `Ok(())` having done nothing.
+    // This shares fuser's mount slot. Session::run also takes it on drop,
+    // including on error or unwind, before SessionEnded reaches us. fuser
+    // offers no hook for checking the path on that route.
     let mut unmounter = fuser_session.unmount_callable();
 
     // The shutdown thread's sender: the daemon keeps it, so the
@@ -4469,39 +4558,49 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     });
 
     let engine = stop.as_ref().map(|(stop, _)| std::sync::Arc::clone(stop));
-    let unmount_presence = support_presence.clone();
-    let detach_presence = support_presence.clone();
-    let unmount_identity = identity.as_ref().ok().cloned();
-    let detach_identity = identity.as_ref().ok().cloned();
+    let expected = identity.as_ref().ok();
+    let check = || {
+        let action = daemon_unmount_action(
+            expected,
+            |identity| identity.check_unmount_target(target),
+            || {
+                crate::terminal::write_line(format_args!(
+                    "gran mount: another mount is at {} and was left alone",
+                    escaped_path(mountpoint.as_os_str().as_encoded_bytes())
+                ));
+            },
+        )?;
+        if action != UnmountAction::Proceed
+            && let Some(producer) = &support_presence
+        {
+            producer.mark_absent();
+        }
+        Ok(action)
+    };
+    let listed = || expected.map_or(Ok(true), granary_fuse::MountIdentity::listed);
     let coordinated = run_coordinator(
         &rx,
+        check,
         metrics,
         engine.as_ref().map(|engine| EngineStop {
             start: |trigger| start_shutdown(std::sync::Arc::clone(engine), tx_shutdown, trigger),
             expire: || engine.expire(),
         }),
+        || support_absence_after(support_presence.as_ref(), || unmounter.unmount(), listed),
         || {
             support_absence_after(
-                unmount_presence.as_ref(),
-                || unmounter.unmount(),
+                support_presence.as_ref(),
                 || {
-                    unmount_identity
-                        .as_ref()
-                        .map_or(Ok(true), granary_fuse::MountIdentity::listed)
+                    granary_fuse::detach_unmount_with_retry_check(target, check)
+                        .map(|outcome| {
+                            if outcome == granary_fuse::DetachOutcome::Detached {
+                                granary_client::OperatorDiagnostic::gran_mount_the_mount_was_lazily_detached_mnt_detach().emit();
+                            }
+                        })
+                        .map_err(DetachFailure::from)
                 },
+                listed,
             )
-        },
-        || match &detach_target {
-            DetachTarget::Resolved(p) => support_absence_after(
-                detach_presence.as_ref(),
-                || granary_fuse::detach_unmount(p).map_err(|e| detach_failure_class(&e)),
-                || {
-                    detach_identity
-                        .as_ref()
-                        .map_or(Ok(true), granary_fuse::MountIdentity::listed)
-                },
-            ),
-            DetachTarget::Unavailable(why) => Err(why.class),
         },
         || session_thread.join(),
         SESSION_END_GRACE,
@@ -4511,12 +4610,23 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // to end: the grace ran out with a descriptor or namespace copy still
     // held, or a signal ended the wait.
     let connection_identity = identity.as_ref().ok().cloned();
+    let final_listing = identity.and_then(|identity| identity.listed());
+    let refusal = if coordinated.refused {
+        coordinated.unmount.as_ref().err()
+    } else {
+        None
+    };
+    let guidance = unmount_guidance(mountpoint, &final_listing, refusal);
     let session = session_verdict(
+        coordinated.refused,
         unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
         coordinated.joined,
-        || identity.and_then(|identity| identity.listed()),
+        || final_listing,
         || connection_identity.and_then(|identity| identity.connection_alive().ok()),
     );
+    if let Some(line) = guidance {
+        crate::terminal::write_line(format_args!("{line}"));
+    }
     // Session classification never adds another detach. fuser may already
     // have removed this mount before its worker reports a failure, exposing
     // another filesystem at the same pathname. The coordinator owns the

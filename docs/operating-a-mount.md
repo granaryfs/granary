@@ -644,7 +644,43 @@ succeeds. When the daemon stops waiting, it logs
 or `unknown`). Once the kernel has begun tearing the session down, the daemon
 waits for the cache close however long it takes.
 
-**Unmounting without a signal.** GranaryFS never refuses an unmount. A plain
+**Reusing a mountpoint.** On Linux, wait for the old daemon to exit before
+reusing its path. For both read-only and writable mounts, the daemon reads
+the mount table before requesting a plain unmount, a lazy detach or each
+GranaryFS helper retry. This also applies when the session has already ended.
+
+- If the original FUSE device is on top at the startup path, the daemon
+  attempts the operation.
+- If the device is gone from the table, the daemon skips the operation and
+  waits for the session as usual. It reports any replacement at that path
+  and leaves it alone. The session can still end cleanly.
+- If the device is still listed but has moved or is covered by another mount,
+  or the table cannot be read or parsed, the daemon refuses its own unmount.
+  The session result is a failure.
+
+If startup could not capture an identity, the daemon warns and retains
+path-based unmounts without this check. It cannot verify a clean session end
+in that case.
+
+The daemon does not follow a moved mount. Process exit closes its FUSE
+connection if still open.
+A moved mount can remain attached and disconnected. Check
+`/proc/self/mountinfo` in the daemon's mount namespace and have the owner or
+administrator unmount only the verified original at its current location.
+Do not unmount by that path while another mount covers the original.
+Pause writers until you verify the volume at the intended path. Writes into
+the underlying directory stay there.
+
+There is still a gap between reading the table and resolving the path for
+unmount. If Linux reuses the original device number, a replacement FUSE
+mount at the same path can pass the check. The FUSE library
+(`fuser`) can retry internally on permission failure or unmount during cleanup
+on errors and session exit. Its connection check cannot identify the current
+mount at that path. GranaryFS cannot insert a check inside those operations.
+The macOS build does not mount or unmount FUSE filesystems.
+
+**Unmounting without a signal.** GranaryFS never refuses an operator's
+external unmount. A plain
 `umount` or `fusermount -u` of a mount with a file held open is refused by the
 kernel with `EBUSY`, and the mount serves on, writes included. With nothing held,
 the kernel ends the session and the daemon runs the same bounded shutdown and
@@ -1081,11 +1117,13 @@ the path: a table read never blocks, and it is also the only probe that can tell
 "mounted but disconnected" from "not mounted".
 
 1. `systemctl stop gran-mount@<volume>` (or send `SIGTERM` to the daemon — a
-   writable mount runs its shutdown first; then it unmounts itself and exits by
+   writable mount runs its shutdown first, then checks the target before
+   attempting unmount and exits by
    the table in "Stopping a writable mount").
 2. Verify: `findmnt -rn -o SOURCE,FSTYPE --mountpoint <mountpoint>`. Empty output
    means it is gone.
-3. If a row survives, `sudo gran umount <mountpoint>`. This is a *different*
+3. If a row survives, verify that it belongs to the original mount before using
+   `sudo gran umount <mountpoint>`. This is a *different*
    process from the one serving the mount: for the owner it requests and waits
    for the daemon’s full result. Cross-uid root detaches only. An absent/dead/legacy
    endpoint permits verified detach but returns 1, outcome unavailable. It refuses

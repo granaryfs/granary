@@ -125,28 +125,25 @@ pub fn classify_session_end(evidence: SessionEndEvidence) -> SessionEnd {
     }
 }
 
+/// What the daemon should do before a path unmount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmountAction {
+    /// Attempt the path operation.
+    Proceed,
+    /// The original mount is gone and the path has no mount.
+    AlreadyGone,
+    /// The original mount is gone and another mount occupies the path.
+    LeaveReplacement,
+}
+
 /// A FUSE mount, identified by its superblock's device number.
 ///
 /// The anonymous device is fixed for the connection's life and kept across a
 /// `mount --move` or a renamed parent, so [`MountIdentity::listed`] still
 /// answers `true` for a mount that lives on at another path; a path test would
-/// read such a mount as gone. Two residuals, both in the safe direction:
-///
-/// - once the superblock is freed its number is free for the next anonymous
-///   superblock, and the kernel hands out the lowest free number, so a FUSE
-///   mount made by anyone in the same namespace around that time is likely
-///   to take it, and [`MountIdentity::listed`] then reads as still listed.
-///   The reuse is immediate, so any other FUSE mount made around a session's
-///   end can turn a clean end into [`SessionEnd::Survived`], a daemon's exit
-///   1: a false failure, never a false success, which is why the rule stays
-///   the device alone. An owner that never moves its mount asks
-///   [`MountIdentity::listed_at`] instead, which such a mount elsewhere cannot
-///   answer;
-/// - only `fuse` and `fuse.*` rows count as FUSE. A `fuseblk` superblock
-///   carries its block device's number, never an anonymous (major 0) one, so
-///   leaving those rows out cannot read our mount as gone; and our own mount
-///   is never `fuseblk`, which needs a block device to mount from, so
-///   `capture` refusing one refuses only a mount that is not ours.
+/// read such a mount as gone. Only `fuse` and `fuse.*` count. A `fuseblk`
+/// superblock carries its block device's number, never an anonymous one.
+/// See [`MountIdentity::check_unmount_target`] for the limit of this identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountIdentity {
     device: (u32, u32),
@@ -167,6 +164,40 @@ impl MountIdentity {
         Self::capture_in(&read_mountinfo()?, path)
     }
 
+    /// Checks the top mount and the original device in one mountinfo snapshot.
+    ///
+    /// Linux allocates the lowest free anonymous device number, making
+    /// immediate reuse likely. A new FUSE mount reusing that number can
+    /// only cause a false failure in [`Self::listed`], but at the same
+    /// path it can wrongly authorize an unmount here. A subsequent
+    /// path operation also resolves the path separately from this check.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the table cannot be read or parsed, or the original device
+    /// is still listed but cannot be confirmed on top at `path`.
+    pub fn check_unmount_target(&self, path: &Path) -> io::Result<UnmountAction> {
+        self.check_unmount_target_in(&read_mountinfo()?, path)
+    }
+
+    /// Decides whether to unmount from a single complete mountinfo body.
+    fn check_unmount_target_in(&self, mountinfo: &[u8], path: &Path) -> io::Result<UnmountAction> {
+        let rows = mountinfo_rows(mountinfo)?;
+        let listed = rows.iter().any(|row| self.matches_row(row));
+        let at_path = rows_at(rows, path)?;
+        if !listed {
+            return Ok(if at_path.is_empty() {
+                UnmountAction::AlreadyGone
+            } else {
+                UnmountAction::LeaveReplacement
+            });
+        }
+        if &Self::capture_from_rows(&at_path, path)? != self {
+            return Err(io::Error::other("the top mount has changed"));
+        }
+        Ok(UnmountAction::Proceed)
+    }
+
     /// Whether any mountinfo row, at any path, still carries this mount's
     /// device with a FUSE filesystem type.
     ///
@@ -180,8 +211,8 @@ impl MountIdentity {
 
     /// Whether this mount's connection directory still exists in fusectl.
     ///
-    /// The directory is keyed by the anonymous device's minor, so `true`
-    /// has the same reuse caveat as [`MountIdentity::listed`].
+    /// The directory is keyed by the anonymous device's minor. Reuse can
+    /// only make a closed connection appear alive.
     ///
     /// # Errors
     ///
@@ -226,9 +257,13 @@ impl MountIdentity {
         self.listed_at_in(&read_mountinfo()?, path)
     }
 
+    /// Captures the top FUSE mount from a complete mountinfo snapshot.
     fn capture_in(mountinfo: &[u8], path: &Path) -> io::Result<Self> {
-        let rows = mountinfo_rows(mountinfo)?;
-        let at_path = rows_at(&rows, path)?;
+        Self::capture_from_rows(&mountinfo_rows_at(mountinfo, path)?, path)
+    }
+
+    /// Selects the top FUSE mount among the rows at the decoded path.
+    fn capture_from_rows(at_path: &[MountRow<'_>], path: &Path) -> io::Result<Self> {
         if at_path.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -257,17 +292,23 @@ impl MountIdentity {
         Ok(Self { device: row.device })
     }
 
-    fn listed_at_in(&self, mountinfo: &[u8], path: &Path) -> io::Result<bool> {
-        let rows = mountinfo_rows(mountinfo)?;
-        Ok(rows_at(&rows, path)?
-            .iter()
-            .any(|row| row.fuse && row.device == self.device))
+    /// Matches only FUSE rows with the captured device.
+    fn matches_row(&self, row: &MountRow<'_>) -> bool {
+        row.fuse && row.device == self.device
     }
 
+    /// Checks all layers at the path, including covered mounts.
+    fn listed_at_in(&self, mountinfo: &[u8], path: &Path) -> io::Result<bool> {
+        Ok(mountinfo_rows_at(mountinfo, path)?
+            .iter()
+            .any(|row| self.matches_row(row)))
+    }
+
+    /// Checks every path in the supplied table for this device.
     fn listed_in(&self, mountinfo: &[u8]) -> io::Result<bool> {
         Ok(mountinfo_rows(mountinfo)?
             .iter()
-            .any(|row| row.fuse && row.device == self.device))
+            .any(|row| self.matches_row(row)))
     }
 }
 
@@ -300,8 +341,12 @@ pub struct MountRow<'a> {
 /// # Errors
 /// Refuses an empty, malformed or torn mountinfo body, including unrelated rows.
 pub fn mountinfo_rows_at<'a>(mountinfo: &'a [u8], path: &Path) -> io::Result<Vec<MountRow<'a>>> {
+    rows_at(mountinfo_rows(mountinfo)?, path)
+}
+
+/// Selects rows whose decoded mount point is exactly `path`'s bytes.
+fn rows_at<'a>(rows: Vec<MountRow<'a>>, path: &Path) -> io::Result<Vec<MountRow<'a>>> {
     use std::os::unix::ffi::OsStrExt as _;
-    let rows = mountinfo_rows(mountinfo)?;
     let wanted = path.as_os_str().as_bytes();
     let mut selected = Vec::new();
     for row in rows {
@@ -312,24 +357,11 @@ pub fn mountinfo_rows_at<'a>(mountinfo: &'a [u8], path: &Path) -> io::Result<Vec
     Ok(selected)
 }
 
-/// The rows whose decoded mount point is exactly `path`'s bytes.
-fn rows_at<'r, 'a>(rows: &'r [MountRow<'a>], path: &Path) -> io::Result<Vec<&'r MountRow<'a>>> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let wanted = path.as_os_str().as_bytes();
-    let mut at = Vec::new();
-    for row in rows {
-        if mountinfo_unescape(row.mount_point)? == wanted {
-            at.push(row);
-        }
-    }
-    Ok(at)
-}
-
 /// Whether some mountinfo row's mount point decodes to exactly `path`'s
 /// bytes, on literal bytes so it is testable with no mount at all.
 #[cfg(test)]
 pub(crate) fn mountinfo_lists(mountinfo: &[u8], path: &Path) -> io::Result<bool> {
-    Ok(!rows_at(&mountinfo_rows(mountinfo)?, path)?.is_empty())
+    Ok(!mountinfo_rows_at(mountinfo, path)?.is_empty())
 }
 
 /// Parses every row of a mountinfo body, refusing the body if any row is not
