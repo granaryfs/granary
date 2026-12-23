@@ -24,6 +24,32 @@ spec = importlib.util.spec_from_file_location("guard", Path(__file__).with_name(
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
 
+FORK_GUARD = runpy.run_path(str(Path(__file__).with_name("check-fork-guard.py")))
+WORKFLOW_SUPPORT = runpy.run_path(str(Path(__file__).with_name("workflow-test-support.py")))
+CI = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
+CUSTODY = "GRANARY_REQUIRE_DISCARD_CUSTODY"
+CLIENT_LANE = "./scripts/check-overlay-faults.sh --part client"
+# The only accepted result of custody_flag.
+CUSTODY_ON_CLIENT_LANE = ([f"{CUSTODY}: '1'"], [("overlay-faults", CLIENT_LANE)])
+
+
+def custody_flag(ci):
+    """Return the workflow's lines that name the flag, and the overlay steps whose own `env:` sets it.
+
+    The lines cover the whole workflow in any letter case, so a flag outside a
+    step's `env:`, or one spelled differently, shows as an extra or changed
+    line. The workflow reader refuses the keys it cannot judge.
+    """
+    named = [line.strip() for line in FORK_GUARD["uncommented"](ci) if CUSTODY in line.upper()]
+    _, jobs = WORKFLOW_SUPPORT["workflow_mappings"](FORK_GUARD, "ci.yml", ci)
+    steps = []
+    for job in ("overlay-faults", "overlay-faults-server"):
+        for step in FORK_GUARD["job_steps"](jobs[job], f"ci.yml: {job} has no readable steps"):
+            env = step.get("env")
+            if isinstance(env, dict) and env.get(CUSTODY) == "'1'":
+                steps.append((job, step.get("run")))
+    return named, steps
+
 
 class Exclusion(unittest.TestCase):
     def test_accessor_gate_valid_and_malformed_controls(self):
@@ -97,25 +123,13 @@ class Exclusion(unittest.TestCase):
 
     def test_gate_and_ci_wiring(self):
         root = Path(__file__).resolve().parent.parent
-        ci = (root / ".github/workflows/ci.yml").read_text()
-        lines = [line.partition("#")[0].rstrip() for line in ci.splitlines()]
-
-        def job_block(job):
-            start = lines.index(f"  {job}:")
-            end = next(
-                (index for index in range(start + 1, len(lines))
-                 if lines[index].startswith("  ") and not lines[index].startswith("    ")),
-                len(lines),
-            )
-            return lines[start + 1 : end]
-
-        for part, job, custody in (("client", "overlay-faults", True), ("server", "overlay-faults-server", False)):
-            block = job_block(job)
-            self.assertEqual([line.strip() for line in block if "check-overlay-faults.sh" in line],
+        ci = CI.read_text(encoding="utf-8")
+        blocks = FORK_GUARD["jobs"](FORK_GUARD["uncommented"](ci), "ci.yml")
+        for part, job in (("client", "overlay-faults"), ("server", "overlay-faults-server")):
+            self.assertEqual([line.strip() for line in blocks[job] if "check-overlay-faults.sh" in line],
                              [f"- run: ./scripts/check-overlay-faults.sh --part {part}"], job)
-            self.assertEqual(any("GRANARY_REQUIRE_DISCARD_CUSTODY: '1'" in line for line in block), custody, job)
-        _, needs_line = next(line.split(":", 1) for line in job_block("ci-green") if line.startswith("    needs: ["))
-        needs = needs_line.strip().removeprefix("[").removesuffix("]").split(", ")
+        self.assertEqual(custody_flag(ci), CUSTODY_ON_CLIENT_LANE)
+        needs = FORK_GUARD["workflow_job"](blocks["ci-green"])["needs"]
         self.assertIn("overlay-faults", needs)
         self.assertIn("overlay-faults-server", needs)
         lane = (root / "scripts/check-overlay-faults.sh").read_text()
@@ -132,6 +146,61 @@ class Exclusion(unittest.TestCase):
             "overlay-fault-tests must not compile into a release artifact",
         ]:
             self.assertTrue(command in lane, command)
+
+    def test_custody_flag_elsewhere_or_respelled_is_refused(self):
+        ci = CI.read_text(encoding="utf-8")
+        flag = f"{CUSTODY}: '1'"
+        line = f"          {flag}\n"
+        client = f"      - run: {CLIENT_LANE}\n        env:\n"
+        server = "      - run: ./scripts/check-overlay-faults.sh --part server\n        env:\n"
+        client_job, server_job = "\n  overlay-faults:\n", "\n  overlay-faults-server:\n"
+        for text in (client + line, server, client_job, server_job, "\nenv:\n"):
+            self.assertEqual(ci.count(text), 1, text)
+        removed = ci.replace(client + line, client)
+        first_key = f"      - env:\n{line}        run: echo ok\n"
+        cache = '        with:\n          cache-bin: "false"\n'
+        before, after = ci.split(server_job)
+        self.assertIn(cache, after)
+        on_client = CUSTODY_ON_CLIENT_LANE[1]
+        # Each value is what custody_flag must return for the changed workflow.
+        cases = {
+            "missing": (removed, ([], [])),
+            "workflow env": (removed.replace("\nenv:\n", f"\nenv:\n  {flag}\n"), ([flag], [])),
+            "job env": (removed.replace(client_job, f"{client_job}    env:\n      {flag}\n"), ([flag], [])),
+            "job env as well": (ci.replace(client_job, f"{client_job}    env:\n      {flag}\n"), ([flag, flag], on_client)),
+            "another client step": (removed.replace(client, first_key + client), ([flag], [("overlay-faults", "echo ok")])),
+            "another client step as well": (ci.replace(client, first_key + client),
+                                            ([flag, flag], [("overlay-faults", "echo ok"), *on_client])),
+            "server lane step": (ci.replace(server, server + line),
+                                 ([flag, flag], [*on_client, ("overlay-faults-server", "./scripts/check-overlay-faults.sh --part server")])),
+            "another server step": (ci.replace(server, first_key + server),
+                                    ([flag, flag], [*on_client, ("overlay-faults-server", "echo ok")])),
+            "run text": (removed.replace(client, client.replace("client\n", f"client {flag}\n")),
+                         ([f"- run: {CLIENT_LANE} {flag}"], [])),
+            "client with mapping": (removed.replace(client, client.replace("        env:\n", f"        with:\n{line}        env:\n")), ([flag], [])),
+            "server with mapping": (before + server_job + after.replace(cache, cache + line, 1), ([flag, flag], on_client)),
+            "double-quoted value": (ci.replace(flag, f'{CUSTODY}: "1"'), ([f'{CUSTODY}: "1"'], [])),
+            "unquoted value": (ci.replace(flag, f"{CUSTODY}: 1"), ([f"{CUSTODY}: 1"], [])),
+            "lowercase name": (ci.replace(flag, flag.lower()), ([flag.lower()], [])),
+            "flow mapping": (ci.replace(client + line, client.replace("env:\n", f"env: {{ {flag} }}\n") + "      - run: echo ok\n        env:\n"),
+                             ([f"env: {{ {flag} }}"], on_client)),
+        }
+        for case, (text, wanted) in cases.items():
+            with self.subTest(case=case):
+                self.assertNotEqual(text, ci)
+                self.assertEqual(custody_flag(text), wanted)
+                self.assertNotEqual(wanted, CUSTODY_ON_CLIENT_LANE)
+        self.assertEqual(len(cases), 15)
+        escaped = CUSTODY.replace("_", "\\x5f")
+        for case, text, diagnostic in (
+            ("capitalized env key", ci.replace(client, first_key.replace("env", "Env") + client), "step keys must be lowercase: Env"),
+            ("quoted name", ci.replace(flag, f'"{CUSTODY}": \'1\''), "canonical mapping keys"),
+            ("escaped name", ci.replace(flag, f'"{escaped}": \'1\''), "canonical mapping keys"),
+        ):
+            with self.subTest(case=case):
+                self.assertNotEqual(text, ci)
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    custody_flag(text)
 
     def test_lane_paired_refusals(self):
         root = Path(__file__).resolve().parent.parent
