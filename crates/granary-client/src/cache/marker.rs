@@ -125,12 +125,9 @@ pub(super) fn check_marker(
     allow_create: bool,
 ) -> Result<(), CacheError> {
     let marker = root.join(MARKER_NAME);
-    // `fsguard`, exactly as `check_marker_for_verify` does. This one was
-    // missed when that one was converted, and the miss was worse here:
-    // this runs on the WRITER path with the exclusive flock ALREADY
-    // HELD, so a FIFO at the marker name hangs the process while
-    // holding the lock, and a symlink is followed and its contents
-    // echoed into the `Incompatible` diagnostic.
+    // The guarded open avoids blocking on a FIFO while the writer holds
+    // the exclusive flock. It refuses a symlink, whose target would
+    // otherwise be echoed into the mismatch diagnostic.
     let f = match fsguard::open_regular_read(&marker) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -151,12 +148,20 @@ pub(super) fn check_marker(
         }
         Err(e) => return Err(io_err("open marker")(e)),
     };
+    let found = read_marker_text(f)?;
+    if found == expected {
+        Ok(())
+    } else {
+        Err(CacheError::Incompatible {
+            detail: format!("marker mismatch:\n--- cache\n{found}--- expected\n{expected}"),
+        })
+    }
+}
+
+/// Reads and decodes a guarded cache marker as bounded UTF-8 text.
+fn read_marker_text(f: fs::File) -> Result<String, CacheError> {
     let mut buf = Vec::new();
-    // Bounded read: a real marker is ~200 bytes; MARKER_MAX_BYTES
-    // (64 KiB) is generous headroom. This read is bounded like every
-    // other read in this module (index files, objects and roots all
-    // bound their reads the same way) — an over-cap marker is refused
-    // as Incompatible, the same class any other unparseable marker is.
+    // Read one extra byte to distinguish a marker at the cap from an oversized one.
     f.take(MARKER_MAX_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(io_err("read marker"))?;
@@ -165,16 +170,9 @@ pub(super) fn check_marker(
             detail: format!("marker exceeds {MARKER_MAX_BYTES} bytes"),
         });
     }
-    let found = String::from_utf8(buf).map_err(|_| CacheError::Incompatible {
+    String::from_utf8(buf).map_err(|_| CacheError::Incompatible {
         detail: "marker is not utf-8".to_owned(),
-    })?;
-    if found == expected {
-        Ok(())
-    } else {
-        Err(CacheError::Incompatible {
-            detail: format!("marker mismatch:\n--- cache\n{found}--- expected\n{expected}"),
-        })
-    }
+    })
 }
 
 /// The version/chunker/hash TUPLE lines only — the ADDRESSING
@@ -235,10 +233,10 @@ fn origin_line_is_well_formed(line: &str) -> bool {
 /// `open_for_verify`'s own marker check: compares the
 /// version/chunker/hash TUPLE byte-exactly, requires the origin line
 /// present-and-well-formed without comparing its value, and is bounded
-/// the same way [`check_marker`] is — an over-cap or unreadable marker
-/// is `Incompatible`, the same class a mismatched one is. Never creates
-/// the marker — a verify open must not repair a missing one, only
-/// classify or refuse it.
+/// the same way [`check_marker`] is. An oversized, non-UTF-8, missing or
+/// mismatched marker is `Incompatible`. Other open failures and read failures
+/// are I/O errors. Never creates the marker: a verify open must not repair
+/// a missing one.
 pub(super) fn check_marker_for_verify(
     root: &std::fs::File,
     display_root: &Path,
@@ -261,18 +259,7 @@ pub(super) fn check_marker_for_verify(
             io_err("open marker")(e)
         }
     })?;
-    let mut buf = Vec::new();
-    f.take(MARKER_MAX_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(io_err("read marker"))?;
-    if buf.len() as u64 > MARKER_MAX_BYTES {
-        return Err(CacheError::Incompatible {
-            detail: format!("marker exceeds {MARKER_MAX_BYTES} bytes"),
-        });
-    }
-    let found = String::from_utf8(buf).map_err(|_| CacheError::Incompatible {
-        detail: "marker is not utf-8".to_owned(),
-    })?;
+    let found = read_marker_text(f)?;
     let mut lines = found.split('\n');
     for expected_line in marker_tuple_lines() {
         match lines.next() {

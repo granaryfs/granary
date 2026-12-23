@@ -650,17 +650,7 @@ impl Store {
     }
 
     fn object_path(&self, id: &GrainId) -> PathBuf {
-        let hex = id.digest_hex();
-        // `digest_hex()` is always exactly `DIGEST_LEN * 2` (64) chars,
-        // so `..2` always succeeds and "00" is unreachable in
-        // practice — kept as a fallback rather than an
-        // indexing/unwrap panic (no panic path in `src/`, coding
-        // standards rule 3). Its failure mode would be SILENT
-        // misfiling into `objects/00/`, not a crash — a defect to fix
-        // upstream (a `digest_hex` shorter than 2 chars) if it is ever
-        // observed, not something this call site can safely surface.
-        let fanout = hex.get(..2).unwrap_or("00");
-        self.root.join("objects").join(fanout).join(&hex)
+        crate::cache::object_path(&self.root, id)
     }
 
     fn open_fanout(&self, fanout: &Path, create: bool) -> Result<File, StoreError> {

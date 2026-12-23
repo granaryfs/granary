@@ -91,20 +91,16 @@ const SEAM_ONLY: VerifyPolicy = VerifyPolicy::seam_only();
 
 // ------------------------------------------------------------- no runtime
 
-/// Poll a future to completion with no executor and no runtime.
+/// Polls a future once without a runtime and returns its ready value.
 ///
-/// **This cannot hang.** The fake answers out of a `BTreeMap`
-/// with no await point in the body, so each future is `Ready` on its
-/// first poll; `Pending` would mean the fake grew one, which is exactly
-/// what this file exists to assert against, so it fails loudly instead
-/// of spinning. A spin would be the worse answer twice over: a noop
-/// waker is never woken, so nothing could ever make progress, and a
-/// hung test says less than a failed one.
+/// The fakes answer from memory and are expected to complete on their
+/// first poll. Panics if the future returns `Pending`: a noop waker is
+/// never woken, so polling again could only spin.
 ///
 /// `Waker::noop` is what makes this writable at all — `unsafe_code` is
 /// forbidden workspace-wide, and a hand-rolled `RawWaker` vtable needs
 /// `unsafe`.
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(super) fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let mut context = Context::from_waker(Waker::noop());
     match future.as_mut().poll(&mut context) {

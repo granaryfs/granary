@@ -163,6 +163,7 @@ use super::{
 };
 use crate::admission::{Admitted, Conditionals, INGEST_UNPACKED_SUM_MAX, RequestHead, admit};
 use crate::policy::VerifyPolicy;
+use crate::seam_drivable::block_on;
 use crate::wire::{CacheControl, ContentType, ErrorToken, Outcome, Status};
 use granary_core::binfmt::{BIN_MAX_BYTES, PackedFrame, encode_bin};
 use granary_core::binmap::SHARD_MAX_BYTES;
@@ -183,23 +184,7 @@ const SEAM_ONLY: VerifyPolicy = VerifyPolicy::seam_only();
 const VERIFYING: VerifyPolicy = VerifyPolicy::verifying();
 use std::future::Future;
 use std::num::NonZeroU64;
-use std::pin::pin;
 use std::sync::Mutex;
-use std::task::{Context, Poll, Waker};
-
-/// A no-runtime executor. Every fake below answers from memory, so
-/// one poll settles every future here and a `Pending` would mean the
-/// test, not the handler, is wrong. **No tokio dev-dependency**: a
-/// runtime in this crate's test graph would make the "calls no tokio
-/// primitive" property unmeasurable from inside it.
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = pin!(future);
-    let mut context = Context::from_waker(Waker::noop());
-    match future.as_mut().poll(&mut context) {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("a fake seam answers from memory and never yields"),
-    }
-}
 
 /// What a handler asked the seam for. The offset and length matter
 /// most: §7.2's honesty rule is about the request a handler made, and
