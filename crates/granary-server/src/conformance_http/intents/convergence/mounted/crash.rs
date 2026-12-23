@@ -493,7 +493,19 @@ fn client_crash_child() {
     assert_eq!(command, b"finish");
     drop(work);
     drop(prefix);
-    writer.finish();
+    let report = writer.finish();
+    assert!(
+        report.is_some_and(|report| matches!(
+            report.outcome,
+            granary_client::ShutdownOutcome::Committed(_) | granary_client::ShutdownOutcome::Clean
+        )),
+        "clean control did not finish its shutdown: {report:?}; {:?}",
+        captured
+            .lines()
+            .iter()
+            .filter(|line| field(line, "event") != Some("log.record_refused"))
+            .collect::<Vec<_>>()
+    );
 }
 
 fn read_journal(path: &Path) -> (journal::JournalScan, Vec<Record>) {

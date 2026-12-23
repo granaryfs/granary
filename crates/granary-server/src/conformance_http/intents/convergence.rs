@@ -726,6 +726,9 @@ mod mounted {
         // Unmount and release every backend owner before stopping the sync runtime.
         mount: MountGuard,
         sync_runtime: Option<WritableSyncRuntime>,
+        // The exception: it shares the engine and the store, which stay alive
+        // until it is dropped, after the sync runtime has stopped.
+        shutdown: granary_client::ShutdownHandle,
         faults: FaultControl,
         metrics: Box<dyn Fn() -> Result<MetricsSnapshot, MetricsError> + Send + Sync>,
         mountpoint: PathBuf,
@@ -768,11 +771,13 @@ mod mounted {
             arm(&faults);
             let metrics = Box::new(attachment.metrics_snapshot());
             let sync_runtime = attachment.start_sync(Arc::new(clock.clone())).unwrap();
+            let shutdown = attachment.shutdown_handle().unwrap();
             let mount = attachment.mount(u64::from(random)).unwrap();
             let cleanup = FuseCleanup::arm(input.mountpoint, WRITABLE_JOIN_BOUND);
             Self {
                 mount: MountGuard::new(mount, cleanup),
                 sync_runtime: Some(sync_runtime),
+                shutdown,
                 faults,
                 metrics,
                 mountpoint: input.mountpoint.to_owned(),
@@ -781,10 +786,15 @@ mod mounted {
             }
         }
 
-        fn finish(mut self) {
+        /// Unmount and return the client's shutdown report. A shutdown that
+        /// left work unpublished can still end the session cleanly, so a
+        /// caller that needs the work published must check the outcome. `None`
+        /// if the session ended without running its shutdown.
+        fn finish(mut self) -> Option<granary_client::ShutdownReport> {
             self.faults.resume();
             self.mount.close().unwrap();
             drop(self.sync_runtime.take());
+            self.shutdown.report()
         }
     }
     impl Drop for WritableHandle {
