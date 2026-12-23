@@ -99,6 +99,65 @@ fn tree(f: &Fixture, root: &[u8]) -> BTreeMap<String, Option<Vec<u8>>> {
 async fn sync(f: &Fixture, target: SyncTarget) -> Result<(), CoordinationError> {
     f.engine.sync(target, SyncOptions::default()).wait().await
 }
+
+/// The second file sync must register its overwrite while the first reply is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_syncs_register_distinct_bytes_after_journal_replacement() {
+    // Control one record past the original cursor, then hit it exactly.
+    for extra in [1, 0] {
+        let f = Fixture::new().await;
+        let cursor = || transaction(&f, |t| t.journal_cursor());
+        let stage = f.create("file", b"one");
+        let target = SyncTarget::Stage(stage);
+        published::write(&f, stage, 0, b"two");
+        sync(&f, target).await.unwrap();
+
+        let faults = f.store.lock().unwrap().fault_control();
+        let _resume = published::ResumeOnDrop(&faults);
+        faults.arm("sync.commit", "captured", 1, FaultAction::Block);
+        let mut commit = Box::pin(published::commit_all(&f, 70));
+        hold_at_seam(&mut commit, &faults, "sync.commit", "captured").await;
+        published::write(&f, stage, 0, b"old");
+        let end = cursor() + extra;
+        faults.resume();
+        commit.await;
+
+        f.remote.hold_first.store(true, Ordering::Relaxed);
+        let first = f.engine.sync(target, SyncOptions::default());
+        TokioSyncRuntime
+            .timeout_at(
+                TokioSyncRuntime.now() + Duration::from_secs(10),
+                f.remote.entered.notified(),
+            )
+            .await
+            .unwrap();
+        assert_file(&f, &f.remote.authority.lock().unwrap().root, "file", b"old");
+        let other = f.create("other", b"x");
+        for _ in cursor() + 1..end {
+            published::write(&f, other, 0, b"x");
+        }
+        published::write(&f, stage, 0, b"new");
+        assert_eq!(cursor(), end);
+        TokioSyncRuntime
+            .timeout_at(
+                TokioSyncRuntime.now() + Duration::from_secs(10),
+                sync(&f, target),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        f.remote.release.notify_one();
+        assert_file(&f, &f.remote.authority.lock().unwrap().root, "file", b"new");
+        assert!(matches!(
+            first.wait().await,
+            Err(CoordinationError::Overlay(
+                OverlayError::CaptureCoverageLost
+            ))
+        ));
+        f.settled().await;
+    }
+}
+
 async fn history(f: &Fixture, nested: bool) -> u64 {
     f.create("a", b"base a");
     f.create("f", b"base f");

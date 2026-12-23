@@ -226,6 +226,78 @@ fn seal_reads_no_staging_content_and_writers_progress_between_ranges() {
     );
 }
 
+/// A carried write and a later overwrite can end at the same journal cursor.
+#[test]
+fn captures_keep_distinct_bytes_after_journal_replacement() {
+    // Control one record past the original cursor, then hit it exactly.
+    for extra in [1, 0] {
+        let mut f = Fixture::new();
+        let stage = f.create();
+        f.write(stage, b"one");
+        f.write(stage, b"two");
+        f.sync(stage, 1);
+        let proof = f.boundary_proof();
+        f.write(stage, b"old");
+        let target = f.overlay.journal_cursor().unwrap() + extra;
+        let proof = f.landing(proof);
+        f.overlay
+            .replace_landed(&mut f.store, &f.owner, proof)
+            .unwrap();
+
+        let first = f
+            .overlay
+            .seal_sync(&mut f.store, &f.owner, SyncTarget::Stage(stage))
+            .unwrap();
+        // Advance another file to leave one record for the equal-size overwrite.
+        let other = super::projection::create_at(&mut f, "other", b"x");
+        for _ in f.overlay.journal_cursor().unwrap() + 1..target {
+            f.write(other, b"x");
+        }
+        f.write(stage, b"new");
+        assert_eq!(f.overlay.journal_cursor().unwrap(), target);
+        let second = f
+            .overlay
+            .seal_sync(&mut f.store, &f.owner, SyncTarget::Stage(stage))
+            .unwrap();
+        assert_eq!(
+            materialize(&mut f, &first, &first.files()[0]).concat(),
+            b"old"
+        );
+        assert_eq!(
+            materialize(&mut f, &second, &second.files()[0]).concat(),
+            b"new"
+        );
+        f.overlay.release_sync_boundary(&first).unwrap();
+        f.overlay.release_sync_boundary(&second).unwrap();
+    }
+}
+
+/// A refused two-block write leaves the last epoch available for one block.
+#[test]
+fn epoch_exhaustion_refuses_before_mutating_staging_or_journal() {
+    let mut f = Fixture::new();
+    let stage = f.create();
+    f.write(stage, b"old");
+    f.overlay.versions.set_last_epoch_for_test(u64::MAX - 1);
+    let before = f.journal_and_stages();
+    let result = f
+        .overlay
+        .write(&mut f.store, &f.owner, stage, BUFFER as u64 - 1, b"ab");
+    assert!(
+        matches!(result, Err(OverlayError::Refused("capture exhaustion"))),
+        "{result:?}"
+    );
+    assert_eq!(f.journal_and_stages(), before);
+    f.write(stage, b"new");
+    let before = f.journal_and_stages();
+    assert!(matches!(
+        f.overlay.write(&mut f.store, &f.owner, stage, 0, b"end"),
+        Err(OverlayError::Refused("capture exhaustion"))
+    ));
+    assert_eq!(f.journal_and_stages(), before);
+    assert_eq!(f.overlay.readiness(), OverlayReadiness::Ready);
+}
+
 #[test]
 fn shared_versions_charge_once_and_cap_refusal_precedes_writer_mutation() {
     let mut f = Fixture::new();

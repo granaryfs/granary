@@ -340,6 +340,9 @@ struct Version {
 }
 #[derive(Debug, Clone, Default)]
 pub(super) struct Versions {
+    // Zero is reserved for blocks absent from current. Journal replacement
+    // can rewind the cursor while carried blocks keep their epochs.
+    last_epoch: u64,
     current: BTreeMap<(u64, u64), u64>,
     buffers: BTreeMap<VersionKey, Version>,
     lazy: BTreeSet<u64>,
@@ -350,6 +353,34 @@ pub(super) struct Versions {
     flushed: BTreeSet<u64>,
 }
 impl Versions {
+    /// Positions the block counter near exhaustion without writing every epoch.
+    #[cfg(test)]
+    pub(super) fn set_last_epoch_for_test(&mut self, epoch: u64) {
+        self.last_epoch = epoch;
+    }
+
+    /// Assigns fresh epochs to all blocks of a nonempty write after preservation.
+    /// Reserve the whole range before changing any key. Only the live store
+    /// issues epochs, so a discarded seal plan cannot roll the counter back.
+    pub(super) fn invalidate_versions(
+        &mut self,
+        stage: u64,
+        offset: u64,
+        end: u64,
+    ) -> Result<(), OverlayError> {
+        let mut start = offset / BUFFER as u64 * BUFFER as u64;
+        let count = (end - start).div_ceil(BUFFER as u64);
+        self.last_epoch = self
+            .last_epoch
+            .checked_add(count)
+            .ok_or_else(|| OverlayError::refused("capture exhaustion"))?;
+        for index in 0..count {
+            self.current.insert((stage, start), self.last_epoch - index);
+            start += BUFFER as u64;
+        }
+        Ok(())
+    }
+
     pub(super) fn journal_reserve(&self) -> u64 {
         self.boundaries
             .values()
@@ -1197,25 +1228,6 @@ impl<P: OverlayIo> OverlayStore<P> {
             .collect();
         for key in keys {
             self.load_version(key)?;
-        }
-        Ok(())
-    }
-    pub(super) fn invalidate_versions(
-        &mut self,
-        stage: u64,
-        offset: u64,
-        end: u64,
-    ) -> Result<(), OverlayError> {
-        let epoch = self
-            .journal
-            .lock()
-            .map_err(Self::lock_error)?
-            .state
-            .next_seq();
-        let mut start = offset / BUFFER as u64 * BUFFER as u64;
-        while start < end {
-            self.versions.current.insert((stage, start), epoch);
-            start += BUFFER as u64;
         }
         Ok(())
     }
