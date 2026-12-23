@@ -2297,11 +2297,9 @@ fn mount_sync_content_admits_pipelined_sync_while_registration_in_flight() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "evicts cold grain, arms stalled remote range read with watchdog, and asserts sync fails within resolution_bound with SyncDeadline"
-)]
 fn mount_sync_content_bounds_cold_fetch_by_sync_deadline() {
+    use crate::SyncRuntime as _;
+
     let paths = query_paths();
     let fixture = clean_tree_with_pressure(&paths, 3, 65_536, true);
     let input_cfg = input(&fixture.tree, &paths);
@@ -2364,55 +2362,32 @@ fn mount_sync_content_bounds_cold_fetch_by_sync_deadline() {
         .unwrap();
 
     pause.arm();
-    let hung_past_bound = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let watchdog_pause = Arc::clone(&pause);
-    let watchdog_hung = Arc::clone(&hung_past_bound);
-    let watchdog_done = Arc::clone(&done);
-    let watchdog = std::thread::spawn(move || {
-        // Never wait unbounded: a sync that fails before the read is reached must
-        // fail the assertion below (entered == false), not hang the test.
-        if !watchdog_pause.wait_entered_timeout(std::time::Duration::from_secs(5)) {
-            // A read entered after this point must not wait for a release nobody sends.
-            watchdog_pause.release();
-            return;
-        }
-        let (lock, cvar) = &*watchdog_done;
-        let finished = lock.lock().unwrap();
-        let (finished, _) = cvar
-            .wait_timeout_while(finished, std::time::Duration::from_secs(3), |f| !*f)
-            .unwrap();
-        if !*finished {
-            watchdog_hung.store(true, std::sync::atomic::Ordering::SeqCst);
-            watchdog_pause.release();
-        }
-    });
-
+    let (done, watch) = content_runtime::watchdog(Arc::clone(&pause));
+    let bound = std::time::Duration::from_secs(1);
     let sync_err = refused_reason(
         runtime
             .block_on(async {
-                engine
+                tokio::time::pause();
+                let started = crate::TokioSyncRuntime.now();
+                let expire =
+                    content_runtime::expire_once_entered(Arc::clone(&pause), started, bound);
+                let result = engine
                     .sync(
                         crate::SyncTarget::Tree,
                         crate::SyncOptions {
-                            // Local work before the cold fetch must fit inside the bound: on a
-                            // loaded run over virtiofs it exceeded 50 ms, and the sync then
-                            // failed before the paused read was ever reached.
-                            resolution_bound: std::time::Duration::from_secs(1),
+                            resolution_bound: bound,
                             ..Default::default()
                         },
                     )
                     .wait()
-                    .await
+                    .await;
+                content_runtime::finish(&done);
+                expire.await.unwrap();
+                result
             })
             .err(),
     );
-    {
-        let (lock, cvar) = &*done;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-    }
-    watchdog.join().unwrap();
+    let hung_past_bound = watch.join().unwrap();
 
     let entered = pause.is_entered();
     let present_after = mediator
@@ -2423,7 +2398,7 @@ fn mount_sync_content_bounds_cold_fetch_by_sync_deadline() {
         (
             entered,
             present_before,
-            hung_past_bound.load(std::sync::atomic::Ordering::SeqCst),
+            hung_past_bound,
             sync_err,
             present_after,
         ),
