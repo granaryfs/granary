@@ -17,6 +17,8 @@ use std::process::{Command, ExitStatus};
 use nix::errno::Errno;
 use nix::mount::{MntFlags, umount2};
 
+use crate::UnmountAction;
+
 /// The `fusermount` helper binaries this module may run, in the order it
 /// tries them, as ABSOLUTE paths — never bare names.
 ///
@@ -54,6 +56,8 @@ const FUSERMOUNT_CANDIDATES: &[&str] = &[
 /// Failure detaching the mount at a target path.
 #[derive(Debug)]
 pub enum UnmountError {
+    /// The caller could not confirm the target before a helper retry.
+    TargetCheck(std::io::Error),
     /// The target could not be resolved to an absolute path (this never
     /// touches the filesystem — [`std::path::absolute`] is lexical only —
     /// so the only realistic cause is `getcwd(2)` failing on a relative
@@ -155,8 +159,10 @@ impl fmt::Display for FusermountAttempt {
 }
 
 impl fmt::Display for UnmountError {
+    /// Describes the failed path check, syscall or helper attempt.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UnmountError::TargetCheck(err) => write!(f, "refusing to retry the detach: {err}"),
             UnmountError::AbsolutePath(err) => {
                 write!(f, "could not resolve the target to an absolute path: {err}")
             }
@@ -372,11 +378,10 @@ fn resolve_target(target: &Path) -> Result<PathBuf, UnmountError> {
 /// owns exclusively). Until that is established and tested, the residual
 /// stands, and it is an ancestor-directory TOCTOU.
 ///
-/// The second layer lives outside this function and is `gran
-/// umount`'s ALONE: its pre-flight verifies the target is a genuine
-/// gran mount (`findmnt -rno TARGET,FSTYPE,SOURCE`, on `SOURCE`) just
-/// before this call; the daemon's shutdown detach has none. A second
-/// check-then-use, so it narrows the window without closing it.
+/// The caller owns mount identification. `gran umount` checks the FUSE
+/// type and source label before calling this function. The daemon checks
+/// its startup identity when available and uses
+/// [`detach_unmount_with_retry_check`] to repeat that check on helper retries.
 ///
 /// # Errors
 ///
@@ -386,10 +391,37 @@ fn resolve_target(target: &Path) -> Result<PathBuf, UnmountError> {
 /// canonical form, or if neither `umount2` nor any installed
 /// `fusermount` helper detaches the mount.
 pub fn detach_unmount(target: &Path) -> Result<(), UnmountError> {
+    detach_unmount_with_retry_check(target, || Ok(UnmountAction::Proceed)).map(|_| ())
+}
+
+/// How a checked lazy detach completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachOutcome {
+    /// The syscall or a helper reported success.
+    Detached,
+    /// The original mount disappeared before a helper attempt.
+    AlreadyGone,
+}
+
+/// Detaches as [`detach_unmount`] does, rechecking the target before each helper.
+///
+/// The caller checks the initial target before calling. After a permission
+/// failure each helper resolves the path afresh, so each needs a fresh check.
+/// A check and the subsequent path operation are separate. If the original
+/// mount disappeared, returns [`DetachOutcome::AlreadyGone`] without retrying.
+///
+/// # Errors
+///
+/// Returns [`UnmountError::TargetCheck`] on the first failed retry check,
+/// or the same errors as [`detach_unmount`].
+pub fn detach_unmount_with_retry_check(
+    target: &Path,
+    check: impl Fn() -> std::io::Result<UnmountAction>,
+) -> Result<DetachOutcome, UnmountError> {
     let resolved = resolve_target(target)?;
     match umount2(&resolved, MntFlags::MNT_DETACH | MntFlags::UMOUNT_NOFOLLOW) {
-        Ok(()) => Ok(()),
-        Err(Errno::EPERM) => fusermount_lazy_unmount(&resolved),
+        Ok(()) => Ok(DetachOutcome::Detached),
+        Err(Errno::EPERM) => fusermount_lazy_unmount(&resolved, check),
         Err(errno) => Err(UnmountError::Umount2(errno)),
     }
 }
@@ -418,13 +450,15 @@ fn try_fusermount(binary: &Path, target: &Path) -> Result<(), FusermountOutcome>
 /// function does no path resolution of its own, and the helper binaries
 /// have no `UMOUNT_NOFOLLOW` equivalent — they need the guarded path
 /// even more than the raw `umount2` call does.
-fn fusermount_lazy_unmount(target: &Path) -> Result<(), UnmountError> {
-    fusermount_lazy_unmount_with(FUSERMOUNT_CANDIDATES, target)
+fn fusermount_lazy_unmount(
+    target: &Path,
+    check: impl Fn() -> std::io::Result<UnmountAction>,
+) -> Result<DetachOutcome, UnmountError> {
+    fusermount_lazy_unmount_with(FUSERMOUNT_CANDIDATES, target, check)
 }
 
-/// The mechanism behind [`fusermount_lazy_unmount`], with the candidate
-/// list as a parameter so this module's tests (`unmount/tests.rs`) can drive it with fake
-/// helpers instead of planting binaries on `PATH`.
+/// Checks the target before each installed helper and stops on refusal or success.
+/// A candidate list lets the tests drive fake helpers without changing `PATH`.
 ///
 /// PRIVATE ON PURPOSE. The production call site passes the fixed
 /// constant, and no public seam lets a caller choose the binary — a gate
@@ -437,7 +471,11 @@ fn fusermount_lazy_unmount(target: &Path) -> Result<(), UnmountError> {
 /// installation carrying only one of the two helper names reports the
 /// real failure of the one it has, not a spawn error for the one it does
 /// not.
-fn fusermount_lazy_unmount_with(candidates: &[&str], target: &Path) -> Result<(), UnmountError> {
+fn fusermount_lazy_unmount_with(
+    candidates: &[&str],
+    target: &Path,
+    check: impl Fn() -> std::io::Result<UnmountAction>,
+) -> Result<DetachOutcome, UnmountError> {
     let mut attempts = Vec::new();
     let mut searched = Vec::new();
     for candidate in candidates {
@@ -446,8 +484,11 @@ fn fusermount_lazy_unmount_with(candidates: &[&str], target: &Path) -> Result<()
             searched.push(binary);
             continue;
         }
+        if check().map_err(UnmountError::TargetCheck)? != UnmountAction::Proceed {
+            return Ok(DetachOutcome::AlreadyGone);
+        }
         match try_fusermount(&binary, target) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(DetachOutcome::Detached),
             Err(outcome) => attempts.push(FusermountAttempt { binary, outcome }),
         }
     }

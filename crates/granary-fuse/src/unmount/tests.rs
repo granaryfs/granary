@@ -22,6 +22,7 @@ use nix::mount::{MsFlags, mount};
 use nix::unistd::{Uid, setuid};
 
 use super::{FusermountOutcome, UnmountError, detach_unmount, mount_state};
+use crate::{DetachOutcome, UnmountAction};
 
 // This crate cannot be unit-tested on macOS: the whole module is
 // `#[cfg(target_os = "linux")]`. These tests only compile and run
@@ -873,8 +874,11 @@ fn every_fusermount_candidate_is_an_absolute_path() {
 #[test]
 fn a_bare_helper_name_is_never_spawned() {
     let scratch = scratch_dir("bare-name");
-    let result =
-        super::fusermount_lazy_unmount_with(&["fusermount3", "fusermount"], &scratch.join("mnt"));
+    let result = super::fusermount_lazy_unmount_with(
+        &["fusermount3", "fusermount"],
+        &scratch.join("mnt"),
+        || Ok(UnmountAction::Proceed),
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 
     match result {
@@ -940,6 +944,7 @@ fn a_relative_helper_that_really_exists_is_never_spawned() {
         Some(super::fusermount_lazy_unmount_with(
             &[candidate],
             &scratch.join("mnt"),
+            || Ok(UnmountAction::Proceed),
         ))
     } else {
         None
@@ -984,11 +989,11 @@ fn the_production_fallback_only_runs_candidates_from_the_fixed_list() {
     // A real directory that is not a mountpoint: every installed
     // helper will refuse it, so this exercises the reporting path
     // without detaching anything.
-    let result = super::fusermount_lazy_unmount(&scratch);
+    let result = super::fusermount_lazy_unmount(&scratch, || Ok(UnmountAction::Proceed));
     let _ = std::fs::remove_dir_all(&scratch);
 
     match result {
-        Ok(()) => panic!("a helper must not report success on a directory that is not a mount"),
+        Ok(_) => panic!("a helper must not report success on a directory that is not a mount"),
         Err(UnmountError::FusermountFallbackFailed { attempts }) => {
             for attempt in &attempts {
                 assert!(
@@ -1027,7 +1032,9 @@ fn no_candidate_existing_reports_which_paths_were_searched() {
         absent.to_str().expect("utf-8 scratch path"),
     ];
 
-    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"));
+    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"), || {
+        Ok(UnmountAction::Proceed)
+    });
     let _ = std::fs::remove_dir_all(&scratch);
 
     match result {
@@ -1056,6 +1063,7 @@ fn no_candidate_existing_reports_which_paths_were_searched() {
 // `scratch_dir` and passes their absolute paths to the injectable
 // seam — no external harness, no `PATH`, and no skip.
 
+/// Only a still-authorized target can reach the second helper.
 #[test]
 fn fusermount3_failing_falls_back_to_plain_fusermount_and_succeeds() {
     let scratch = scratch_dir("fallback-dispatch-ok");
@@ -1069,14 +1077,35 @@ fn fusermount3_failing_falls_back_to_plain_fusermount_and_succeeds() {
         fake.to_str().expect("utf-8 scratch path"),
     ];
 
-    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"));
-
-    let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+    let target = scratch.join("mnt");
+    let result =
+        super::fusermount_lazy_unmount_with(&candidates, &target, || Ok(UnmountAction::Proceed));
+    let invocations = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    for action in [
+        Some(UnmountAction::AlreadyGone),
+        Some(UnmountAction::LeaveReplacement),
+        None,
+    ] {
+        let stopped = super::fusermount_lazy_unmount_with(&candidates, &target, || {
+            if log.try_exists()? {
+                action.ok_or_else(|| std::io::Error::other("covered mount"))
+            } else {
+                Ok(UnmountAction::Proceed)
+            }
+        });
+        match action {
+            Some(_) => assert_eq!(stopped.unwrap(), DetachOutcome::AlreadyGone),
+            None => assert!(matches!(stopped, Err(UnmountError::TargetCheck(_)))),
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "fusermount3:1\n");
+        std::fs::remove_file(&log).unwrap();
+    }
     let _ = std::fs::remove_dir_all(&scratch);
 
     match result {
-        Ok(()) => {}
-        Err(other) => panic!(
+        Ok(DetachOutcome::Detached) => {}
+        other => panic!(
             "fusermount3 failing must fall back to plain fusermount \
              and succeed; got {other:?} instead — this is what \
              stopping at the first failing candidate would produce; \
@@ -1106,7 +1135,9 @@ fn both_fusermount_binaries_failing_reports_both_failures() {
         fake.to_str().expect("utf-8 scratch path"),
     ];
 
-    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"));
+    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"), || {
+        Ok(UnmountAction::Proceed)
+    });
 
     let invocations = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&scratch);

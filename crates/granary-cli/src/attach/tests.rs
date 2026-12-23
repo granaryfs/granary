@@ -855,6 +855,7 @@ fn control_mount_capture_refuses_ambiguous_rows() {
     assert_eq!(cases, 4);
 }
 
+/// Drives service errors through the coordinator without a real mount.
 #[test]
 fn control_service_error_notice_child() {
     if std::env::var_os("GRANARY_TEST_CONTROL_NOTICE").is_none() {
@@ -883,6 +884,7 @@ fn control_service_error_notice_child() {
     let expires = std::cell::Cell::new(0);
     let result = run_coordinator(
         &receive,
+        || Ok(UnmountAction::Proceed),
         None,
         Some(EngineStop {
             start: |_| {
@@ -972,6 +974,7 @@ fn control_subscription_does_not_reset_grace() {
     let start = granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime);
     let coordinated = run_coordinator(
         &receive,
+        || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
         || Ok(()),
@@ -994,6 +997,7 @@ fn control_subscription_does_not_reset_grace() {
     );
 }
 
+/// Checks which request starts shutdown and which later signals expire it.
 #[test]
 fn control_signal_orders() {
     let mut cases = 0;
@@ -1028,6 +1032,7 @@ fn control_signal_orders() {
         let begins = std::cell::Cell::new(0);
         let coordinated = run_coordinator(
             &receive,
+            || Ok(UnmountAction::Proceed),
             None,
             Some(EngineStop {
                 start: |started| {
@@ -2637,6 +2642,7 @@ fn table_sessions() -> Vec<fn() -> SessionVerdict> {
         },
         || SessionVerdict::Joined(E::Unverified(std::io::Error::other("mountinfo"))),
         || SessionVerdict::Panicked,
+        || SessionVerdict::Refused,
         || SessionVerdict::NotJoined { listed: Ok(false) },
         || SessionVerdict::NotJoined { listed: Ok(true) },
         || SessionVerdict::NotJoined {
@@ -2704,7 +2710,7 @@ fn mount_shutdown_outcome_table() {
             }
         }
     }
-    assert_eq!(cases, 9 * 10 * 5);
+    assert_eq!(cases, 9 * 11 * 5);
     let spelled: Vec<(&str, MountOutcome)> = vec![
         (
             "committed, joined clean, cache closed",
@@ -3001,13 +3007,14 @@ fn verdict_name(verdict: &SessionVerdict) -> &'static str {
         SessionVerdict::Joined(E::Survived) => "survived",
         SessionVerdict::Joined(E::Unverified(_)) => "unverified",
         SessionVerdict::Panicked => "panicked",
+        SessionVerdict::Refused => "refused",
         SessionVerdict::NotJoined { listed: Ok(false) } => "not joined, gone",
         SessionVerdict::NotJoined { listed: Ok(true) } => "not joined, listed",
         SessionVerdict::NotJoined { listed: Err(_) } => "not joined, unread",
     }
 }
 
-/// Every join goes through the classifier, with the mount table read after
+/// Without a refusal each join goes through the classifier, with the mount table read after
 /// it, and its diagnostic follows the verdict: a teardown race with the
 /// mount gone is a clean end recorded at debug level, a clean end with the
 /// mount gone emits nothing, and everything else is a warned failure — a
@@ -3107,6 +3114,7 @@ fn session_verdict_classifies_every_join_with_its_diagnostic() {
         let mut reads = 0;
         let (verdict, events) = emitted_events(|| {
             session_verdict(
+                false,
                 unmount,
                 joined,
                 || {
@@ -3132,6 +3140,70 @@ fn session_verdict_classifies_every_join_with_its_diagnostic() {
         cases += 1;
     }
     assert_eq!(cases, 9);
+}
+
+/// Every refusal includes its cause once. Only a listed or uncertain mount needs recovery.
+#[test]
+fn unmount_guidance_tracks_the_final_listing() {
+    let error = std::io::Error::other("covered\nmount");
+    for refusal in [None, Some(&error)] {
+        for (listed, expected) in [
+            (Ok(false), None),
+            (Ok(true), Some("still listed")),
+            (
+                Err(std::io::Error::other("unreadable")),
+                Some("may still be attached"),
+            ),
+        ] {
+            let line = unmount_guidance(Path::new("/mnt/gran"), &listed, refusal);
+            assert_eq!(
+                line.is_some(),
+                refusal.is_some() || expected.is_some(),
+                "refusal={refusal:?}, listed={listed:?}"
+            );
+            if let Some(line) = line {
+                let count = usize::from(refusal.is_some());
+                assert_eq!(line.matches("target check refused unmount").count(), count);
+                assert_eq!(line.matches(r"covered\nmount").count(), count);
+                assert_eq!(line.lines().count(), 1);
+                assert_eq!(line.contains("/proc/self/mountinfo"), expected.is_some());
+                assert_eq!(line.contains("unmount only"), expected.is_some());
+                assert_eq!(
+                    line.matches(
+                        "Do not unmount by that path while another mount covers the original."
+                    )
+                    .count(),
+                    usize::from(expected.is_some())
+                );
+                if let Some(state) = expected {
+                    assert!(line.contains(state));
+                    assert!(line.contains("/mnt/gran"));
+                    assert!(line.contains("daemon's mount namespace"));
+                    assert!(line.contains("no longer at the startup path"));
+                } else {
+                    assert!(line.contains("now gone"));
+                }
+            }
+        }
+    }
+}
+
+/// A refused target check preserves diagnostics for the session itself.
+#[test]
+fn session_verdict_reports_session_errors_even_on_refusal() {
+    for (joined, expected) in [
+        (None, vec![NOT_JOINED_EVENT]),
+        (Some(Ok(Ok(()))), vec![]),
+        (
+            Some(Ok(Err(std::io::Error::other("session read failed")))),
+            vec![ERROR_EVENT],
+        ),
+    ] {
+        let (actual, events) =
+            emitted_events(|| session_verdict(true, Ok(()), joined, || Ok(false), || None));
+        assert_eq!(verdict_name(&actual), "refused");
+        assert_eq!(events, expected);
+    }
 }
 
 /// A daemon that stops waiting reads both observations and warns once. The
@@ -3170,6 +3242,7 @@ fn session_verdict_warns_once_when_the_session_did_not_join() {
         let mut connection_reads = 0;
         let (actual_verdict, records) = emitted_records(|| {
             session_verdict(
+                false,
                 unmount,
                 None,
                 || {
@@ -4006,6 +4079,7 @@ fn coordinator_runs_the_shutdown_before_the_unmount() {
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         Some(answering(&calls, &tx, Some(committed()))),
         unmounting(&calls, &tx, vec![Exit::SessionEnded]),
@@ -4058,6 +4132,7 @@ fn coordinator_expires_on_each_later_signal() {
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         Some(stop),
         unmounting(&calls, &tx, vec![Exit::SessionEnded]),
@@ -4110,6 +4185,7 @@ fn coordinator_signal_during_a_session_end_sequence() {
         let joins = calls.clone();
         let coordinated = run_coordinator(
             &rx,
+            || Ok(UnmountAction::Proceed),
             None,
             Some(answering(&calls, &tx, None)),
             unmounting(&calls, &tx, vec![]),
@@ -4153,6 +4229,7 @@ fn coordinator_waits_for_session_end_on_the_channel() {
         };
         let coordinated = run_coordinator(
             &rx,
+            || Ok(UnmountAction::Proceed),
             None,
             None::<NoEngine>,
             unmounting(&calls, &tx, then),
@@ -4189,6 +4266,7 @@ fn coordinator_teardown_lifts_the_grace() {
     };
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
         unmount,
@@ -4225,6 +4303,7 @@ fn coordinator_signal_during_drain_stops_waiting() {
         let unmount = unmounting(&coordinator_calls, &coordinator_tx, vec![Exit::Teardown]);
         let coordinated = run_coordinator(
             &rx,
+            || Ok(UnmountAction::Proceed),
             None,
             Some(answering(
                 &coordinator_calls,
@@ -4277,6 +4356,7 @@ fn coordinator_a_further_signal_ends_the_wait_for_destroy() {
         let joins = coordinator_calls.clone();
         let coordinated = run_coordinator(
             &rx,
+            || Ok(UnmountAction::Proceed),
             None,
             Some(EngineStop {
                 start: move |_| {
@@ -4344,6 +4424,7 @@ fn coordinator_expires_a_destroy_path_sequence() {
         let joins = calls.clone();
         let coordinated = run_coordinator(
             &rx,
+            || Ok(UnmountAction::Proceed),
             None,
             Some(stop),
             unmounting(&calls, &tx, then),
@@ -4369,6 +4450,108 @@ fn coordinator_expires_a_destroy_path_sequence() {
     );
 }
 
+/// A gone mount needs no further operation. A refusal still fails when a
+/// later listing would let an ordinary unmount error pass.
+#[test]
+fn coordinator_checks_the_top_mount_before_each_unmount() {
+    use std::io::{Error, ErrorKind};
+    for arm in [
+        Exit::Signal("SIGTERM"),
+        Exit::ControlUmount,
+        Exit::SessionEnded,
+    ] {
+        for busy in [false, true] {
+            for (startup, current, skip, refuse) in [
+                (Some(47), Ok(UnmountAction::Proceed), false, false),
+                (None, Ok(UnmountAction::LeaveReplacement), false, false),
+                (Some(47), Ok(UnmountAction::AlreadyGone), true, false),
+                (Some(47), Ok(UnmountAction::LeaveReplacement), true, false),
+                (Some(47), Err(ErrorKind::PermissionDenied), true, true),
+                (Some(47), Err(ErrorKind::InvalidData), true, true),
+                (Some(47), Err(ErrorKind::NotFound), true, true),
+            ] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(arm).unwrap();
+                tx.send(Exit::SessionEnded).unwrap();
+                let calls = Calls::default();
+                let plain = unmounting(&calls, &tx, vec![]);
+                let top = |_: &i32| {
+                    calls.push("capture");
+                    if busy && calls.count("unmount") == 0 {
+                        Ok(UnmountAction::Proceed)
+                    } else {
+                        current.map_err(Error::from)
+                    }
+                };
+                let coordinated = run_coordinator(
+                    &rx,
+                    || daemon_unmount_action(startup.as_ref(), top, || calls.push("replacement")),
+                    None,
+                    None::<NoEngine>,
+                    || {
+                        plain()?;
+                        if busy {
+                            Err(Error::from_raw_os_error(libc::EBUSY))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || {
+                        calls.push("detach");
+                        Ok(())
+                    },
+                    || Ok(Ok(())),
+                    LONG_GRACE,
+                    || granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime),
+                );
+                assert_eq!(coordinated.refused, refuse);
+                assert_eq!(
+                    calls.count("replacement"),
+                    usize::from(
+                        startup.is_some() && current == Ok(UnmountAction::LeaveReplacement)
+                    )
+                );
+                if skip && !refuse {
+                    assert!(coordinated.unmount.is_ok());
+                    assert!(coordinated.detach.is_none());
+                }
+                let session = session_verdict(
+                    coordinated.refused,
+                    unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
+                    coordinated.joined,
+                    || {
+                        startup
+                            .map(|_| false)
+                            .ok_or_else(|| Error::other("no startup identity"))
+                    },
+                    || None,
+                );
+                assert_eq!(
+                    calls.count("capture"),
+                    usize::from(startup.is_some()) * (1 + usize::from(busy))
+                );
+                assert_eq!(
+                    (
+                        calls.count("unmount"),
+                        calls.count("detach"),
+                        mount_shutdown_outcome(None, false, &session, None)
+                    ),
+                    (
+                        usize::from(busy || !skip),
+                        usize::from(busy && !skip),
+                        if refuse || startup.is_none() {
+                            MountOutcome::RuntimeFailure
+                        } else {
+                            MountOutcome::Clean
+                        }
+                    ),
+                    "{arm:?} busy={busy} startup={startup:?} current={current:?}",
+                );
+            }
+        }
+    }
+}
+
 /// A busy root mount: the unmount answers `EBUSY`, the detach takes the
 /// mount out of the table, and no session end comes within the grace. The
 /// outcome the shutdown answered before the unmount is kept, and with the
@@ -4383,6 +4566,7 @@ fn coordinator_ebusy_keeps_the_outcome() {
         let calls = Calls::default();
         let coordinated = run_coordinator(
             &rx,
+            || Ok(UnmountAction::Proceed),
             None,
             Some(answering(&calls, &tx, Some(committed()))),
             || Err(std::io::Error::from_raw_os_error(libc::EBUSY)),
@@ -4390,7 +4574,7 @@ fn coordinator_ebusy_keeps_the_outcome() {
                 if detached {
                     Ok(())
                 } else {
-                    Err(granary_client::FailureClass::Io)
+                    Err(DetachFailure::Operation(granary_client::FailureClass::Io))
                 }
             },
             || unreachable!("no session end came"),
@@ -4400,6 +4584,7 @@ fn coordinator_ebusy_keeps_the_outcome() {
         let joined: Option<std::thread::Result<std::io::Result<()>>> =
             coordinated.joined.map(|()| Ok(Ok(())));
         let session = session_verdict(
+            coordinated.refused,
             unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
             joined,
             || Ok(!detached),
@@ -4471,6 +4656,7 @@ fn coordinator_spawn_failure_falls_back() {
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         Some(EngineStop {
             start: move |_| {
@@ -4601,6 +4787,7 @@ fn coordinator_unmounts_before_it_joins() {
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
         unmounting(&calls, &tx, vec![Exit::SessionEnded]),
@@ -4621,11 +4808,8 @@ fn coordinator_unmounts_before_it_joins() {
     );
 }
 
-/// **Termination that needs no signal producer**: a topology where ONLY the
-/// session-ended producer ever sends — exactly what an external `gran
-/// umount` looks like from the coordinator's side — still unmounts (an
-/// idempotent call) and joins at once, needing no grace. A coordinator that
-/// waited on a signal-shaped arm specifically would hang here instead.
+/// A session end alone reaches the unmount when the check permits it,
+/// then joins at once without a signal or a grace wait.
 #[test]
 fn coordinator_terminates_on_session_ended_alone_no_signal_ever_sent() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -4638,6 +4822,7 @@ fn coordinator_terminates_on_session_ended_alone_no_signal_ever_sent() {
         .unwrap_or_else(|e| std::panic::resume_unwind(e));
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
         || Ok(()),
@@ -4664,6 +4849,7 @@ fn coordinator_does_not_join_when_unmount_fails() {
     let join_called_inner = std::sync::Arc::clone(&join_called);
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
         || Err(std::io::Error::other("EBUSY")),
@@ -4700,6 +4886,7 @@ fn coordinator_never_calls_detach_when_unmount_succeeds() {
     let join_called_inner = std::sync::Arc::clone(&join_called);
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
         || Ok(()),
@@ -4731,6 +4918,7 @@ fn coordinator_calls_detach_and_still_skips_join_when_unmount_fails() {
     let join_called_inner = std::sync::Arc::clone(&join_called);
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
         || Err(std::io::Error::other("EBUSY")),
@@ -4761,10 +4949,15 @@ fn coordinator_reports_both_unmount_and_detach_failures() {
         .unwrap_or_else(|e| panic!("{e}"));
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
         || Err(std::io::Error::other("EBUSY")),
-        || Err(granary_client::FailureClass::Refused),
+        || {
+            Err(DetachFailure::Operation(
+                granary_client::FailureClass::Refused,
+            ))
+        },
         || unreachable!("no session end came"),
         SHORT_GRACE,
         || granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime),
@@ -4775,6 +4968,88 @@ fn coordinator_reports_both_unmount_and_detach_failures() {
         Some(Err(granary_client::FailureClass::Refused))
     );
     assert_eq!(coordinated.joined, None);
+}
+
+/// Only a failed identity check overrides a clean join with confirmed absence.
+#[test]
+fn coordinator_distinguishes_target_checks_from_detach_failures() {
+    use granary_client::FailureClass;
+    #[cfg(target_os = "linux")]
+    use granary_fuse::UnmountError;
+    let DetachTarget::Unavailable(why) = detach_target_for(Path::new("/")) else {
+        panic!("a root cannot be a detach target");
+    };
+    for (failure, refused) in [
+        (DetachFailure::Operation(FailureClass::Io), false),
+        (DetachFailure::Operation(why.class), false),
+        (
+            DetachFailure::TargetCheck(std::io::Error::other("covered")),
+            true,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            UnmountError::TargetCheck(std::io::Error::other("covered")).into(),
+            true,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            UnmountError::NoFinalComponent {
+                requested: "/".into(),
+            }
+            .into(),
+            false,
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            UnmountError::ParentNotCanonical {
+                requested: "/link/gran".into(),
+                lexical_parent: "/link".into(),
+                canonical_parent: "/real".into(),
+            }
+            .into(),
+            false,
+        ),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Exit::Signal("SIGTERM")).unwrap();
+        tx.send(Exit::SessionEnded).unwrap();
+        let coordinated = run_coordinator(
+            &rx,
+            || Ok(UnmountAction::Proceed),
+            None,
+            None::<NoEngine>,
+            || Err(std::io::Error::from_raw_os_error(libc::EBUSY)),
+            || Err(failure),
+            || Ok(Ok(())),
+            LONG_GRACE,
+            || granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime),
+        );
+        if refused {
+            assert_eq!(
+                coordinated.unmount.as_ref().unwrap_err().to_string(),
+                "covered"
+            );
+        }
+        let session = session_verdict(
+            coordinated.refused,
+            unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
+            coordinated.joined,
+            || Ok(false),
+            || None,
+        );
+        let expected = if refused {
+            MountOutcome::RuntimeFailure
+        } else {
+            MountOutcome::Clean
+        };
+        assert_eq!(
+            (
+                coordinated.refused,
+                mount_shutdown_outcome(None, false, &session, None)
+            ),
+            (refused, expected)
+        );
+    }
 }
 
 /// Two signals queued before the coordinator reads either: the first is
@@ -4790,6 +5065,7 @@ fn coordinator_starts_on_the_first_of_two_queued_signals_and_the_second_expires(
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || Ok(UnmountAction::Proceed),
         None,
         Some(answering(&calls, &tx, Some(committed()))),
         unmounting(&calls, &tx, vec![Exit::SessionEnded]),
