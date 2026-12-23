@@ -518,16 +518,17 @@ impl PublicationStore<'_> {
         crate::publish_restart::point("load", "after", &record).map_err(|e| error(&path, e))?;
         Ok(Some(record))
     }
-    /// `load_selected` without the fresh generation: the record and every
-    /// archive are validated and re-synced, never rewritten and never cleaned
-    /// up after, so a repeated inspection leaves the directory as it found it.
+    /// Validate and re-sync the selected record and archives without rewriting
+    /// them, cleaning them up or advancing the generation. The record may be
+    /// reported or used to refuse an operation. Call [`Self::load`] before
+    /// acting on it.
     /// # Errors
     /// The enumeration, selection and archive failures of `load`. Unlike `load`,
     /// a read of the record, an open or listing of a store directory, or a failed
     /// barrier is an I/O failure only when the device, the filesystem or a kernel
     /// resource failed; a custody or shape failure is a refusal. Neither poisons
     /// this handle.
-    pub(crate) fn inspect_selected(
+    pub fn inspect_selected(
         &mut self,
         scope: &Scope,
         volume: &VolumeName,
@@ -1185,7 +1186,6 @@ impl Persistence for Disk {
 mod tests;
 
 mod archive;
-pub(crate) use archive::native_no_replace;
 pub use archive::{
     AbandonAcknowledgement, Abandonment, ArchiveEvidence, MayLandAcknowledgement, PinDifference,
 };

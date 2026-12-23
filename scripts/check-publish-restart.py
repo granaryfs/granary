@@ -126,6 +126,7 @@ def cut_names(source, name):
 
 
 def registry(source=None, system="Linux"):
+    """Require the named cuts and each physical step at its exact save occurrence."""
     source = source if source is not None else Path("crates/granary-client/src/publish_restart.rs").read_text()
     cuts = cut_names(source, "CUTS")
     after_only = cut_names(source, "AFTER_ONLY_CUTS")
@@ -134,7 +135,7 @@ def registry(source=None, system="Linux"):
     if not set(after_only + physical + archive) <= set(cuts) or set(after_only) & set(physical + archive) or set(physical) & set(archive):
         raise ValueError("invalid cut properties")
     required = {f"{cut}:{side}" for cut in cuts for side in (("after",) if cut in after_only else ("before", "after"))}
-    required.update(f"{stage}:{cut}:{side}:{occurrence}" for stage, occurrence in (("begin", 1), ("selection-load", 1), ("resume-load", 2), ("probe-save", 3), ("probe-result", 4), ("attempt-save", 5), ("answer-save", 6), ("epoch-save", 6), ("operation-save", 7), ("replacement-save", 5), ("complete-save", 6), ("abandon-save", 1)) for cut in physical for side in ("before", "after"))
+    required.update(f"{stage}:{cut}:{side}:{occurrence}" for stage, occurrence in (("begin", 1), ("resume-load", 1), ("probe-save", 2), ("probe-result", 3), ("attempt-save", 4), ("answer-save", 5), ("epoch-save", 5), ("operation-save", 6), ("replacement-save", 4), ("complete-save", 5), ("abandon-save", 1)) for cut in physical for side in ("before", "after"))
     required.update(f"{test}:{stage}" for test, stages in SCENARIOS.items() if test in required_tests(system) for stage in stages)
     return required
 

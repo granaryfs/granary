@@ -5,6 +5,7 @@
 
 use crate::{FileIdentity, open_private_key, open_regular_read, refuse_granting_acl_at_path};
 use granary_store::crypto::{SEED_LEN, SigningKey};
+use std::fs::File;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
@@ -25,17 +26,53 @@ impl SigningSeedPaths {
         &self.public
     }
     /// Load through checked descriptors without repeating the ancestor walk.
+    /// This runs no durability barrier. A caller signing with the loaded key
+    /// relies on the seed already being durable.
     /// # Errors
     /// Seed or public-sidecar custody, length or key binding refusal.
     pub fn load(&self) -> Result<LoadedSigningKey, String> {
-        load_key_from_paths(self, self.euid, false)
+        load_key_from_paths(self, false, |_| Ok(()))
     }
     /// [`Self::load`], with a [`LoadedSigningKey::spare`] built from the same
-    /// seed bytes.
+    /// seed bytes. `gran recover` and writable mounts rely on the seed already
+    /// being durable when they use this method.
     /// # Errors
     /// As [`Self::load`].
     pub fn load_with_spare(&self) -> Result<LoadedSigningKey, String> {
-        load_key_from_paths(self, self.euid, true)
+        load_key_from_paths(self, true, |_| Ok(()))
+    }
+
+    /// Load an existing publishing key after syncing the seed and its directory.
+    /// A creator may have stopped after installing the name but before syncing it.
+    /// Direct publication persists the signed root and has no key rotation.
+    /// Losing the only seed can permanently prevent further direct publications.
+    ///
+    /// # Errors
+    /// Any refusal from [`Self::load`] or a failed durability barrier.
+    pub fn load_for_publish(&self) -> Result<LoadedSigningKey, String> {
+        self.load_for_publish_with(File::sync_all)
+    }
+
+    /// Run both barriers on the publishing path with an injectable sync operation.
+    fn load_for_publish_with(
+        &self,
+        mut sync: impl FnMut(&File) -> std::io::Result<()>,
+    ) -> Result<LoadedSigningKey, String> {
+        load_key_from_paths(self, false, |file| {
+            sync(file).map_err(|e| format!(
+                "{}: cannot sync signing seed: {e}. Publishing needs a file system that can sync the seed",
+                self.seed.display()
+            ))?;
+            let parent = self.seed.parent().ok_or("missing signing seed parent")?;
+            let directory = crate::open_directory(parent).map_err(|e| format!(
+                "{}: cannot open signing seed directory: {e}. Publishing needs read permission on this directory",
+                parent.display()
+            ))?;
+            sync(&directory).map_err(|e| format!(
+                "{}: cannot sync signing seed directory: {e}. Publishing needs a file system that can sync the directory",
+                parent.display()
+            ))
+        })
     }
 }
 #[expect(
@@ -216,7 +253,7 @@ fn read_public_key_sidecar(path: &Path) -> Result<Option<[u8; 32]>, String> {
     Ok(Some(public))
 }
 
-/// Load a seed already on disk through one no-follow descriptor,
+/// Run the caller's barrier before reading through one no-follow descriptor,
 /// refusing a non-regular, multiply-linked, wrongly-owned, or
 /// over-permissive seed. The sidecar follows the corresponding
 /// no-follow, nonblocking regular-file discipline. Its absence derives
@@ -224,18 +261,19 @@ fn read_public_key_sidecar(path: &Path) -> Result<Option<[u8; 32]>, String> {
 /// second key is built from the same seed bytes.
 fn load_key_from_paths(
     paths: &SigningSeedPaths,
-    euid: u32,
     spare: bool,
+    before_use: impl FnOnce(&File) -> Result<(), String>,
 ) -> Result<LoadedSigningKey, String> {
     use std::io::Read as _;
 
-    let seed_file = open_private_key(&paths.seed, euid, "seed")?;
+    let seed_file = open_private_key(&paths.seed, paths.euid, "seed")?;
+    before_use(&seed_file)?;
     let seed_identity = FileIdentity::from_file(&seed_file)
         .map_err(|e| format!("{}: {e}", paths.seed.display()))?;
     let seed_read_limit = u64::try_from(SEED_LEN + 1)
         .map_err(|_| "the seed read limit cannot be represented on this platform".to_owned())?;
-    let mut seed_bytes = Vec::new();
-    seed_file
+    let mut seed_bytes = Vec::with_capacity(SEED_LEN + 1);
+    (&seed_file)
         .take(seed_read_limit)
         .read_to_end(&mut seed_bytes)
         .map_err(|e| format!("{}: {e}", paths.seed.display()))?;
@@ -278,3 +316,6 @@ fn load_key_from_paths(
         public_sidecar_absent: true,
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -451,6 +451,7 @@ async fn reboot_without_unfence(
     unchanged(fx, old, bytes);
 }
 
+/// Check settlement and the single load generation added by replaying a completed record.
 #[expect(
     clippy::too_many_lines,
     reason = "settlement jointly checks the retained catalogue, classified log, exact requests and root occupancy"
@@ -556,20 +557,19 @@ async fn complete(fx: &mut Composition, old: &Submission, landing: bool) {
     let mut reloaded = fx.client.record().unwrap();
     let generation = reloaded.generation;
     let previous_generation = done.generation;
-    let advanced = generation > previous_generation;
     reloaded.generation = previous_generation;
     assert_eq!(
         (
             oracle::request_trace(fx.responses().strip_prefix(&before).unwrap()),
             reloaded,
-            advanced
+            generation
         ),
         (
             Ok(((0, 0, 0, 1), vec![(Hint, "PUT /volume/alpha/hint".into())])),
             done,
-            true
+            previous_generation + 1
         ),
-        "completed invocation only repairs the hint and advances the journal generation; no POST; generation {previous_generation} -> {generation}\n{}",
+        "completed invocation repairs the hint and advances one load generation without a POST: {previous_generation} -> {generation}\n{}",
         diagnostics(&output)
     );
     assert_eq!(

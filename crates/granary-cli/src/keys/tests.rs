@@ -8,18 +8,9 @@
 //! `keys/tests.rs`: the parent keeps its path
 //! and declares `#[cfg(test)] mod tests;`.
 //!
-//! **Twenty-four of these twenty-eight rows call `crate::admission::process_credentials()`,
-//! which lives outside `crate::keys`, and that does NOT make them tests of
-//! credential acquisition.** A row belongs where the item it ASSERTS ABOUT
-//! lives, not wherever it happens to call; by that rule these twenty-four
-//! are about custody. The four that do not call it are the three
-//! `seed_acl` classifier rows and the seed fixture's own positive control.
+//! The tests use the process credential snapshot to exercise seed custody.
 //!
-//! One row that DOES reference a custody item lives elsewhere by the same
-//! rule: `refuse_key_seed_nesting_refuses_a_seed_under_the_store_or_the_cache`
-//! (in `path_separation`'s tests) asserts about `refuse_key_seed_nesting`,
-//! a `path_separation` item, and merely calls `public_key_path` to build a
-//! path.
+//! Path separation has its own tests for refusing a seed under a store or cache.
 //!
 //! `mkfifo`, `add_acl_entry` and `clear_acl` live here because no row
 //! outside this file calls them. `within_deadline` has a caller in the
@@ -29,14 +20,8 @@
 //! **`mode_of` lives here because all three of its callers are rows in
 //! this file.** Its own doc names them.
 //!
-//! **`SeedScratchDir` lives here, although it has callers on both sides —
-//! 25 rows in this file, one in the crate root's `tests`.** Its own `new()`
-//! validates the directory it creates against THIS module's ancestor walk,
-//! so defining it in the crate root would mean widening
-//! `validate_seed_ancestor`, `refuse_granting_acl_at_path` and
-//! `canonical_seed_paths` to `pub(crate)` for a test-only consumer. It
-//! lives here and `keys.rs` re-exports it, the shape
-//! `granary-client/src/fsguard.rs` uses for `testutil`.
+//! `SeedScratchDir` checks its root against the seed ancestor policy and is
+//! shared with publication tests through `crate::keys`.
 #![cfg(test)]
 #![expect(
     clippy::disallowed_methods,
@@ -166,7 +151,7 @@ fn publish_existing_seed_keeps_sidecar_repair() {
 /// The permission bits of `path`, masked to the nine `rwxrwxrwx` bits.
 ///
 /// **It lives here because every caller does:** its three
-/// call sites are all rows in this file —
+/// callers are all rows in this file —
 /// `seed_scratch_dir_refuses_collisions_and_replaced_drop_paths`,
 /// `fresh_seed_is_created_0600` and
 /// `the_created_seed_is_complete_and_reloads_identically` — and no
@@ -191,11 +176,7 @@ fn mode_of(path: &Path) -> u32 {
 
 /// Seed-test scratch dir below HOME, the production ancestor-walk stop.
 ///
-/// `pub(crate)` because it is re-exported by `crate::keys` for the two
-/// `cmd_publish` refusal rows in the crate root's `tests`; the
-/// other 26 callers are in this file. The field is exposed rather than an
-/// accessor added, because that is what the call sites on both sides already
-/// use.
+/// Shared with publication tests that need a path accepted by seed custody.
 pub(crate) struct SeedScratchDir(pub(crate) PathBuf, u64, u64);
 
 impl SeedScratchDir {
@@ -430,10 +411,8 @@ fn clear_acl(path: &Path) {
     );
 }
 
-/// The create path is one atomic mode-0600 open, never a
-/// write-then-chmod — assert the MODE, not merely that the file
-/// exists (a two-syscall create would also pass an existence-only
-/// check while leaving a 0644 window).
+/// Check the installed seed mode and compare the sidecar with an ordinary
+/// file created under the same umask.
 #[test]
 fn fresh_seed_is_created_0600() {
     let dir = SeedScratchDir::new();
@@ -446,6 +425,13 @@ fn fresh_seed_is_created_0600() {
         "seed must be created at exactly 0600"
     );
     let pub_path = dir.0.join("seed.pub");
+    let control = dir.0.join("ordinary");
+    std::fs::write(&control, []).unwrap();
+    assert_eq!(
+        mode_of(&pub_path),
+        mode_of(&control),
+        "sidecar must follow the umask"
+    );
     assert!(
         pub_path.exists(),
         "the .pub sidecar must be written alongside"
@@ -1048,14 +1034,7 @@ fn dangling_symlink_at_pub_sidecar_path_is_refused_on_regeneration_with_clear_er
     );
 }
 
-/// The seed is the ONLY thing that can ever reproduce a matching
-/// `key_id`, and the root it signs is durably PUT — so a create
-/// that returns before the bytes are durable can brick the
-/// volume (no rotation, no `--force`). Durability itself cannot
-/// be tested without crashing the machine; what IS testable is
-/// that the seed is fully written, correctly sized, still 0600, and
-/// that a subsequent load returns the SAME key — i.e. the fsync and
-/// unlink-on-failure path do not damage the create path.
+/// Verify the installed seed length, private permissions and signing identity on reload.
 #[test]
 fn the_created_seed_is_complete_and_reloads_identically() {
     let dir = SeedScratchDir::new();
@@ -1064,11 +1043,7 @@ fn the_created_seed_is_complete_and_reloads_identically() {
     let first =
         load_or_create_key(&seed_path, &process_credentials()).unwrap_or_else(|e| panic!("{e}"));
     let on_disk = std::fs::read(&seed_path).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(
-        on_disk.len(),
-        SEED_LEN,
-        "a partially written seed would still satisfy create_new on the next run"
-    );
+    assert_eq!(on_disk.len(), SEED_LEN, "seed must have its exact length");
     assert_eq!(mode_of(&seed_path) & 0o077, 0, "seed must stay 0600");
     let again =
         load_or_create_key(&seed_path, &process_credentials()).unwrap_or_else(|e| panic!("{e}"));
@@ -1103,11 +1078,11 @@ fn private_seed_owner_refusal_after_safe_ancestor_control() {
 fn publication_load_uses_validated_paths_without_another_walk() {
     let source = include_str!("../keys.rs");
     let loader = source
-        .split("fn load_existing_key_from_paths(")
+        .split("fn load_or_create_key_with_identity(")
         .nth(1)
         .unwrap();
     assert!(
-        loader.contains("paths.load()?"),
+        loader.contains("paths.load_for_publish()"),
         "publication must load already-validated seed paths"
     );
     assert!(!loader.contains("load_signing_key_only("));
@@ -1147,5 +1122,177 @@ fn assert_owner_refusal(error: &str, owner: u32, euid: u32) {
     assert!(
         error.contains(reason) && error.contains(&actual) && error.contains(&wanted),
         "ancestor-first refusal must name both ownership values"
+    );
+}
+
+type SyncHook = Box<dyn FnOnce(&std::fs::File) -> std::io::Result<()>>;
+thread_local! {
+    static BEFORE_SYNC: std::cell::Cell<Option<SyncHook>> = const { std::cell::Cell::new(None) };
+    pub(super) static CREATE_ERROR: std::cell::Cell<Option<granary_client::CreateRegularError>> = const { std::cell::Cell::new(None) };
+}
+
+/// Unsupported rename must explain how to supply an existing seed even without a sidecar.
+#[test]
+fn unsupported_install_requires_an_existing_seed() {
+    use granary_client::CreateRegularError::Unsupported;
+    let dir = load_only_scratch();
+    let seed = dir.0.join("seed");
+    let credentials = process_credentials();
+    let unsupported = || Some(Unsupported(std::io::Error::from_raw_os_error(libc::EINVAL)));
+    CREATE_ERROR.set(unsupported());
+    let error = load_or_create_key(&seed, &credentials).unwrap_err();
+    for part in [
+        "file system cannot install a new key safely",
+        "local file system",
+        "copy",
+        "0600",
+        "choose another path",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(error.contains(&seed.display().to_string()));
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    let key = load_or_create_key(&seed, &credentials).unwrap();
+    std::fs::remove_file(public_key_path(&seed)).unwrap();
+    CREATE_ERROR.set(unsupported());
+    let loaded = load_or_create_key_with_identity(&seed, &credentials, false).unwrap();
+    assert!(loaded.public_sidecar_absent);
+    assert_protected_bytes_equal(loaded.key.public_key(), key.public_key());
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+/// Inject a one-shot failure or competing publisher after the complete write.
+pub(super) fn before_sync(file: &std::fs::File) -> std::io::Result<()> {
+    if let Some(hook) = BEFORE_SYNC.take() {
+        hook(file)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn seed_sync_failure_hides_the_complete_write() {
+    let dir = load_only_scratch();
+    let seed = dir.0.join("seed");
+    let check = seed.clone();
+    BEFORE_SYNC.set(Some(Box::new(move |file| {
+        assert_eq!(file.metadata()?.len(), SEED_LEN as u64);
+        assert!(
+            load_signing_key_only(&check, &process_credentials()).is_err(),
+            "unsynced seed was loadable"
+        );
+        Err(std::io::Error::other("injected seed sync failure"))
+    })));
+    let error = load_or_create_key(&seed, &process_credentials()).unwrap_err();
+    assert!(error.contains("injected seed sync failure"));
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    load_or_create_key(&seed, &process_credentials()).unwrap();
+}
+
+#[test]
+fn seed_sync_failure_preserves_a_competing_install() {
+    let dir = load_only_scratch();
+    let seed = dir.0.join("seed");
+    let other = seed.clone();
+    let (winner, installed) = std::sync::mpsc::channel();
+    BEFORE_SYNC.set(Some(Box::new(move |_| {
+        // Simulate losing the name before the failed writer cleans up.
+        if other.exists() {
+            std::fs::rename(&other, other.with_file_name("displaced"))?;
+        }
+        let key = load_or_create_key(&other, &process_credentials()).unwrap();
+        winner.send(*key.public_key()).unwrap();
+        Err(std::io::Error::other("injected seed sync failure"))
+    })));
+    assert!(
+        load_or_create_key(&seed, &process_credentials())
+            .unwrap_err()
+            .contains("injected seed sync failure")
+    );
+    let key = load_signing_key_only(&seed, &process_credentials()).expect("competing seed removed");
+    assert_protected_bytes_equal(key.key.public_key(), &installed.try_recv().unwrap());
+}
+
+#[test]
+fn seed_sync_racing_creators_use_the_same_key() {
+    let dir = load_only_scratch();
+    let seed = dir.0.join("seed");
+    let other = seed.clone();
+    let (winner, installed) = std::sync::mpsc::channel();
+    BEFORE_SYNC.set(Some(Box::new(move |_| {
+        let key = std::thread::spawn(move || load_or_create_key(&other, &process_credentials()))
+            .join()
+            .unwrap()
+            .unwrap();
+        winner.send(*key.public_key()).unwrap();
+        Ok(())
+    })));
+    let key = load_or_create_key(&seed, &process_credentials()).unwrap();
+    assert_protected_bytes_equal(key.public_key(), &installed.try_recv().unwrap());
+    let loaded = load_signing_key_only(&seed, &process_credentials()).unwrap();
+    assert_protected_bytes_equal(key.public_key(), loaded.key.public_key());
+}
+
+/// Both a local repair and a competing repair must report the validated sidecar.
+#[test]
+fn sidecar_repair_returns_present() {
+    let dir = load_only_scratch();
+    let seed = dir.0.join("seed");
+    let credentials = process_credentials();
+    let key = load_or_create_key(&seed, &credentials).unwrap();
+    assert!(
+        !load_signing_key_only(&seed, &credentials)
+            .unwrap()
+            .public_sidecar_absent
+    );
+    for competing in [true, false] {
+        std::fs::remove_file(public_key_path(&seed)).unwrap();
+        if competing {
+            let other = seed.clone();
+            BEFORE_SYNC.set(Some(Box::new(move |_| {
+                load_or_create_key(&other, &process_credentials()).unwrap();
+                Ok(())
+            })));
+        }
+        let loaded = load_or_create_key_with_identity(&seed, &credentials, false).unwrap();
+        assert_protected_bytes_equal(loaded.key.public_key(), key.public_key());
+        assert!(
+            !loaded.public_sidecar_absent,
+            "competing repair = {competing}"
+        );
+    }
+}
+
+/// A failed repair must identify the sidecar and the failed operation.
+#[test]
+fn sidecar_staging_failure_names_the_step() {
+    let dir = load_only_scratch();
+    let seed = dir.0.join("seed");
+    let credentials = process_credentials();
+    load_or_create_key(&seed, &credentials).unwrap();
+    let error = key_creation_error(
+        &seed,
+        &CreateRegularError::DirectorySync(
+            dir.0.clone(),
+            std::io::Error::other("injected failure"),
+        ),
+    );
+    for part in [
+        "sync directory",
+        "key file is installed",
+        "retry will load it",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(error.contains(&format!("sync directory {}", dir.0.display())));
+    std::fs::remove_file(public_key_path(&seed)).unwrap();
+    BEFORE_SYNC.set(Some(Box::new(|_| {
+        Err(std::io::Error::other("injected write failure"))
+    })));
+    let error = load_or_create_key(&seed, &credentials).unwrap_err();
+    assert!(
+        error.contains("creating public sidecar")
+            && error.contains("staging")
+            && error.contains("seed.pub"),
+        "{error}"
     );
 }

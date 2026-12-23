@@ -975,7 +975,8 @@ EXPECTED_LICENSED_SITES=231
 # The resolver takes no path from command operands or the environment: 61 + 1.
 # The load-only seed fixture in keys/tests.rs reuses `SeedScratchDir`, so its
 # own pid licence for a scratch-directory name goes: 62 - 1.
-EXPECTED_CLI_LICENSED_SITES=61
+# Seed and sidecar staging use guarded client operations: 61 - 2.
+EXPECTED_CLI_LICENSED_SITES=59
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

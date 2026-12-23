@@ -123,9 +123,10 @@ pub(super) async fn uncertain(fx: &Fixture) -> Submission {
     old
 }
 
+/// Predict the saved open answer, including a reset to Ready for an unanswered attempt.
 fn open_successor(before: &Submission, reply: &Reply) -> Submission {
     let mut next = before.clone();
-    next.generation += 6 + u64::from(matches!(before.phase, Phase::AwaitingAnswer { .. }));
+    next.generation += 5 + u64::from(matches!(before.phase, Phase::AwaitingAnswer { .. }));
     next.phase = Phase::Ready;
     let c = &mut next.candidates[0];
     c.evidence.started += 1;
@@ -144,9 +145,11 @@ fn open_successor(before: &Submission, reply: &Reply) -> Submission {
     next
 }
 
+/// Predict the second attempt before or after its answer becomes durable.
 fn answer_successor(old: &Submission, case: &str, reply: &Reply, saved: bool) -> Submission {
     let mut next = old.clone();
-    next.generation += 5 + u64::from(saved); // selection/resume loads, probe start/result, attempt, answer
+    // Resume load, probe start, probe result, attempt, then the answer if saved.
+    next.generation += 4 + u64::from(saved);
     next.candidates[0].evidence.started += 1;
     next.phase = Phase::AwaitingAnswer {
         candidate: 1,
@@ -918,6 +921,7 @@ fn assert_epoch(old: &Submission, after: &Submission, operation_saved: bool, new
     }
 }
 
+/// Check retirement and operation identity on both sides of each epoch transition save.
 #[tokio::test]
 async fn c6_epoch_and_operation_saves_preserve_retired_tuples() {
     let mut observed = Vec::new();
@@ -946,7 +950,7 @@ async fn c6_epoch_and_operation_saves_preserve_retired_tuples() {
                 assert_eq!(
                     saved.generation,
                     old.generation
-                        + 5
+                        + 4
                         + u64::from(name == "operation-save")
                         + u64::from(side == "after")
                 );
@@ -1428,6 +1432,7 @@ pub(super) fn writer_uuid(doc: &root::RootDoc, writer: &[u8; 16]) -> [u8; 16] {
     GrainId::of(&preimage).digest()[..16].try_into().unwrap()
 }
 
+/// Derive the replacement after a loaded rebase probes an empty slot.
 fn empty_replacement(fx: &Fixture, old: &Submission, previous: &BTreeSet<String>) -> Submission {
     // Derive B from the independently observed sheaf upload, the original root
     // and the fixture signer. Comparing this with canonical B detects a changed
@@ -1450,7 +1455,7 @@ fn empty_replacement(fx: &Fixture, old: &Submission, previous: &BTreeSet<String>
     doc.sheaf_head = GrainId::of(sheaves[0].1);
     let bytes = signed_root(doc);
     let mut next = old.clone();
-    next.generation += 5;
+    next.generation += 4;
     next.phase = Phase::Ready;
     for c in &mut next.candidates {
         if c.role == Role::Active {
@@ -1468,9 +1473,10 @@ fn empty_replacement(fx: &Fixture, old: &Submission, previous: &BTreeSet<String>
     retained::validate(&next).unwrap();
     next
 }
+/// Predict completion when the active attempt discovers a historical winner.
 fn historical_successor(old: &Submission) -> Submission {
     let mut next = old.clone();
-    next.generation += 6;
+    next.generation += 5;
     next.current = None;
     next.candidates[0].role = Role::Active;
     next.candidates[0].evidence.decision_seen = true;
@@ -1500,6 +1506,17 @@ fn historical_successor(old: &Submission) -> Submission {
     next
 }
 
+// Each fixture probes one distinct slot. A loaded rebase saves a replacement
+// instead of an attempt. An epoch mismatch saves the new operation after the answer.
+const CONTINUATION_SAVES: [(&str, u64); 5] = [
+    ("answer-save", 5),
+    ("epoch-save", 5),
+    ("operation-save", 6),
+    ("replacement-save", 4),
+    ("complete-save", 5),
+];
+
+/// Check the exact predecessor or successor at each physical step of a continuation save.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -1507,13 +1524,7 @@ fn historical_successor(old: &Submission) -> Submission {
 )]
 async fn c5_c8_physical_saves_keep_whole_successors() {
     let mut observed = Vec::new();
-    for (stage, occurrence) in [
-        ("answer-save", 6),
-        ("epoch-save", 6),
-        ("operation-save", 7),
-        ("replacement-save", 5),
-        ("complete-save", 6),
-    ] {
+    for (stage, occurrence) in CONTINUATION_SAVES {
         for name in physical_registry() {
             for side in ["before", "after"] {
                 let fx = Fixture::new().await;
@@ -1573,13 +1584,13 @@ async fn c5_c8_physical_saves_keep_whole_successors() {
                     "replacement-save" if new => empty_replacement(&fx, &old, &previous),
                     "replacement-save" => {
                         let mut r = old.clone();
-                        r.generation += 4;
+                        r.generation += 3;
                         r
                     }
                     "complete-save" if new => historical_successor(&old),
                     "complete-save" => {
                         let mut r = old.clone();
-                        r.generation += 5;
+                        r.generation += 4;
                         r.phase = Phase::AwaitingAnswer {
                             candidate: 2,
                             attempt: 1,
@@ -1705,19 +1716,14 @@ async fn c5_c8_physical_saves_keep_whole_successors() {
     );
 }
 
+/// Inject save failures and check the protocol for observation-only cuts.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "save errors stop work and observation errors reject fail, including absence of a cache operation"
 )]
 async fn c5_c8_failure_and_protocol_controls() {
-    for (stage, occurrence) in [
-        ("answer-save", 6),
-        ("epoch-save", 6),
-        ("operation-save", 7),
-        ("replacement-save", 5),
-        ("complete-save", 6),
-    ] {
+    for (stage, occurrence) in CONTINUATION_SAVES {
         for name in [stage, "temporary-sync", "scope-sync"] {
             let fx = Fixture::new().await;
             let old = match stage {

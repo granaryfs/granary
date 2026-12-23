@@ -151,6 +151,7 @@ async fn c1_begin_retains_before_send_and_ignores_changed_or_deleted_source() {
     );
 }
 
+/// Check the resume load and probe-start generations across interruption.
 #[tokio::test]
 async fn c2_probe_started_and_delivery_require_explicit_recovery() {
     let mut observed = Vec::new();
@@ -165,7 +166,7 @@ async fn c2_probe_started_and_delivery_require_explicit_recovery() {
             assert_eq!(matches!(saved.phase, Phase::ProbeStarted(_)), interrupted);
             assert_eq!(
                 saved.generation,
-                old.generation + 2 + u64::from(interrupted)
+                old.generation + 1 + u64::from(interrupted)
             );
             assert_eq!(
                 fx.transcript(),
@@ -215,6 +216,7 @@ async fn c2_probe_started_and_delivery_require_explicit_recovery() {
     );
 }
 
+/// Check the probe destination after the resume load and probe-start save.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -278,7 +280,7 @@ async fn c3_probe_destination_preserves_catalogue_and_owned_completion() {
             }
             assert_eq!(
                 saved.generation,
-                old.generation + 3 + u64::from(side == "after")
+                old.generation + 2 + u64::from(side == "after")
             );
             let response = match scenario {
                 "empty" => probe(None),
@@ -583,16 +585,16 @@ async fn rendezvous_exit_and_bound_negative_controls() {
     observe("rendezvous_exit_and_bound_negative_controls", &[]);
 }
 
+/// Cut each physical step of begin and the first four saves of a ready resume.
 #[tokio::test]
 async fn c0_c4_physical_occurrences_keep_whole_generations() {
     let mut observed = Vec::new();
     for (stage, occurrence) in [
         ("begin", 1),
-        ("selection-load", 1),
-        ("resume-load", 2),
-        ("probe-save", 3),
-        ("probe-result", 4),
-        ("attempt-save", 5),
+        ("resume-load", 1),
+        ("probe-save", 2),
+        ("probe-result", 3),
+        ("attempt-save", 4),
     ] {
         for name in physical_registry() {
             for side in ["before", "after"] {
@@ -639,7 +641,7 @@ async fn c0_c4_physical_occurrences_keep_whole_generations() {
                         "POST before begin"
                     );
                 } else {
-                    let expected = if occurrence >= 4 {
+                    let expected = if matches!(stage, "probe-result" | "attempt-save") {
                         live_barrier([probe(None)], None)
                     } else {
                         vec![]

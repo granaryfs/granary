@@ -70,6 +70,159 @@ pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+/// The failed step of a no-replace file installation.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum CreateRegularError {
+    /// Preparing or writing the staging file failed.
+    Staging(io::Error),
+    /// The staged file could not be synced.
+    Sync(io::Error),
+    /// The native operation cannot guarantee a no-replace installation here.
+    Unsupported(io::Error),
+    /// Checking the staging name or moving the file failed.
+    Install(io::Error),
+    /// Installation succeeded but syncing the named directory failed.
+    DirectorySync(std::path::PathBuf, io::Error),
+}
+
+impl std::fmt::Display for CreateRegularError {
+    /// Identify the failed step and the directory if the rename succeeded.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Staging(e) => write!(f, "staging file failed: {e}"),
+            Self::Sync(e) => write!(f, "cannot sync staged file: {e}"),
+            Self::Unsupported(e) => write!(f, "no-replace install unsupported: {e}"),
+            Self::Install(e) => write!(f, "cannot install file: {e}"),
+            Self::DirectorySync(parent, e) => write!(
+                f,
+                "cannot sync directory {} after installation: {e}",
+                parent.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CreateRegularError {
+    /// Preserve the operation's underlying I/O error.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Staging(e)
+            | Self::Sync(e)
+            | Self::Unsupported(e)
+            | Self::Install(e)
+            | Self::DirectorySync(_, e) => Some(e),
+        }
+    }
+}
+
+/// Permissions requested at creation, before the process umask is applied.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum CreateRegularMode {
+    /// Request 0600 for private material.
+    Private,
+    /// Request 0666 for shareable files.
+    Public,
+}
+
+/// Write and sync a temporary, then install it without replacing any entry.
+/// The temporary and installed file share the requested mode under the umask.
+/// If killed after creation and before rename, the process leaves the temporary
+/// behind with whatever was written. For a seed this can be an unused secret
+/// with mode 0600 or stricter.
+///
+/// Returns false if the destination already exists at rename. The caller owns the
+/// directory and must exclude hostile changes to the staging name between its
+/// identity check and rename or cleanup.
+///
+/// # Errors
+/// Creation, writing, sync or rename failed. A directory sync failure leaves the
+/// installed file in place.
+#[doc(hidden)]
+pub fn create_regular_no_replace(
+    path: &Path,
+    mode: CreateRegularMode,
+    write: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<bool, CreateRegularError> {
+    create_regular_no_replace_with(path, mode, write, File::sync_all, at::native_no_replace)
+}
+
+/// Stage and install with injectable sync and exclusive rename operations.
+fn create_regular_no_replace_with(
+    path: &Path,
+    mode: CreateRegularMode,
+    write: impl FnOnce(&File) -> io::Result<()>,
+    sync: impl Fn(&File) -> io::Result<()>,
+    rename: impl FnOnce(&File, &std::ffi::CString, &std::ffi::CString) -> io::Result<()>,
+) -> Result<bool, CreateRegularError> {
+    use CreateRegularError::{DirectorySync, Install, Staging, Sync, Unsupported};
+    use granary_core::secure_random::SecureRandom as _;
+    use granary_net::secure_random::OsSecureRandom;
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = open_directory(parent).map_err(Staging)?;
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| Staging(io::Error::other("missing filename")))?;
+    let to = CString::new(leaf.as_bytes()).map_err(|e| Staging(e.into()))?;
+    let mut nonce = [0; 16];
+    OsSecureRandom::new()
+        .fill(&mut nonce)
+        .map_err(|e| Staging(io::Error::other(e)))?;
+    // A distinct first character keeps the temporary from taking the final
+    // name before sync, even if the rest matches on a case-insensitive volume.
+    let prefix = if leaf.as_bytes().starts_with(b".") {
+        "_"
+    } else {
+        "."
+    };
+    let temporary = format!("{prefix}gran-{:032x}.tmp", u128::from_be_bytes(nonce));
+    let name = OsStr::new(&temporary);
+    let from = CString::new(name.as_bytes()).map_err(|e| Staging(e.into()))?;
+    let file = at::regular_write_with_mode(
+        &directory,
+        name,
+        path,
+        true,
+        nix::sys::stat::Mode::from_bits_retain(match mode {
+            CreateRegularMode::Private => 0o600,
+            CreateRegularMode::Public => 0o666,
+        }),
+    )
+    .map_err(Staging)?;
+    let result = (|| {
+        write(&file).map_err(Staging)?;
+        sync(&file).map_err(Sync)?;
+        if !at::entry_matches_file(&file, &directory, name).map_err(Install)? {
+            return Err(Install(io::Error::other("staging file changed")));
+        }
+        match rename(&directory, &from, &to) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e)
+                if e.raw_os_error().is_some_and(|code| {
+                    [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS].contains(&code)
+                }) =>
+            {
+                Err(Unsupported(e))
+            }
+            Err(e) => Err(Install(e)),
+        }
+    })();
+    if matches!(result, Ok(true)) {
+        sync(&directory).map_err(|e| DirectorySync(parent.to_owned(), e))?;
+    } else if at::entry_matches_file(&file, &directory, name).unwrap_or(false) {
+        let _ = at::unlink_file(&directory, name);
+    }
+    result
+}
+
 /// Device, filesystem and resource errors do not establish that a record is unsafe.
 pub(crate) fn operational_io(cause: &io::Error) -> bool {
     matches!(
