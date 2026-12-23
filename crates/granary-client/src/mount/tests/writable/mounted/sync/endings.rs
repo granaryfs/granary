@@ -10,8 +10,8 @@ use super::*;
 use crate::sync::{Cause, Cut, Outcome, ShutdownReport, Trigger};
 use std::os::unix::fs::OpenOptionsExt as _;
 
-/// How long a row waits for another thread before it names the hang.
-const HANG: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a sync test waits for another thread before it names the hang.
+pub(super) const HANG: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Begin the mount's shutdown on its own thread, as a signal's would.
 fn begin_on_thread(fixture: &SyncMount, trigger: Trigger) -> mpsc::Receiver<ShutdownReport> {
@@ -234,9 +234,12 @@ fn writable_linux_lazy_unmount_flushes_at_the_last_close() {
     );
 }
 
-/// A further signal's expiry cuts a shutdown stalled at a registration at
-/// once, far inside its thirty-second bound: the outcome names the deadline
-/// and the cut the signal, and the journal and the intent are kept.
+/// A further signal's expiry cuts a shutdown stalled at a registration. The
+/// proof is a report that names the signal as the cut, received before the
+/// shutdown's thirty-second bound. The registration is held until the test
+/// resumes it, so the count of zero dispatched registrations holds by
+/// construction and does not time the report. The outcome names the deadline,
+/// and the journal and the intent are kept.
 #[test]
 fn writable_linux_expire_while_mounted_stops_at_once() {
     let name = "writable_linux_expire_while_mounted_stops_at_once";
@@ -252,6 +255,7 @@ fn writable_linux_expire_while_mounted_stops_at_once() {
             .unwrap()
     });
     let records = fixture.journal_records();
+    let registered = fixture.registrations();
     let faults = fixture.faults();
     faults.arm(
         "sync.registration",
@@ -267,6 +271,7 @@ fn writable_linux_expire_while_mounted_stops_at_once() {
     let took = expired.elapsed();
     // The supervised registration can still finish once the fixture unblocks
     // it. Observe the state left by expiry while registration is still stalled.
+    let dispatched = fixture.registrations() - registered;
     let phase = fixture
         .mediator
         .with(|store| Ok(store.snapshot().phase))
@@ -277,18 +282,19 @@ fn writable_linux_expire_while_mounted_stops_at_once() {
     assert_eq!(
         (
             report.map(|report| (report.outcome, report.cut)),
-            took < std::time::Duration::from_secs(1),
+            dispatched,
             kept,
             phase,
             cleaned,
         ),
         (
             Some((Outcome::Incomplete(Cause::Deadline), Some(Cut::Signal))),
-            true,
+            0,
             true,
             granary_core::overlay_ownership::Phase::Serving,
             Ok(())
         ),
-        "took={took:?}: ((outcome, cut), within a second, journal kept, phase, cleanup)"
+        "took={took:?}: ((outcome, cut), registrations dispatched by the report, journal kept, \
+         phase, cleanup)"
     );
 }

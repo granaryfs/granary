@@ -875,12 +875,8 @@ impl HeldHandles {
             "OPEN 0",
             "the directory holder must open the directory and read an entry while it is healthy"
         );
-        let first_listing: Vec<_> = observer
-            .callback_results()
-            .split_off(before)
-            .into_iter()
-            .filter(|(callback, _)| matches!(callback, Callback::Readdir | Callback::Readdirplus))
-            .collect();
+        let first_listing =
+            observer.callback_results_since(before, &[Callback::Readdir, Callback::Readdirplus]);
         assert_eq!(
             first_listing.first().map(|(_, outcome)| *outcome),
             Some(CallbackOutcome::Ok),

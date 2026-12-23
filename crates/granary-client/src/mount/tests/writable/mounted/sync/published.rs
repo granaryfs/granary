@@ -244,6 +244,10 @@ fn writable_linux_projected_candidate_excludes_older_unsynced_bytes() {
 /// captured bytes, f.txt's durable ones and no z; the mount keeps the later
 /// bytes and z.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the held capture, its sibling callbacks and their timing diagnostics share one fixture"
+)]
 fn writable_linux_projected_capture_keeps_writes_during_sync() {
     if !venue("writable_linux_projected_capture_keeps_writes_during_sync") {
         return;
@@ -264,6 +268,7 @@ fn writable_linux_projected_capture_keeps_writes_during_sync() {
         fixture.wait("sync.capture/after fault", || {
             !faults.sync_fired().is_empty()
         });
+        let callbacks = fixture.observer.callback_results().len();
         let now = || crate::TokioSyncRuntime.now();
         let capture_observed = now();
         let elapsed = move || now().saturating_duration_since(capture_observed);
@@ -283,8 +288,14 @@ fn writable_linux_projected_capture_keeps_writes_during_sync() {
             *worker_timing = Some([entered, write_returned, create_returned, elapsed()]);
         });
         let wait_started = elapsed();
-        let during = written.recv_timeout(std::time::Duration::from_secs(5));
+        // Only a watchdog: the callbacks the daemon completed while the capture
+        // is held prove that it let them through.
+        let during = written.recv_timeout(super::endings::HANG);
         let wait_returned = elapsed();
+        let while_held = fixture.observer.callback_results_since(
+            callbacks,
+            &[Callback::Write, Callback::Create, Callback::Fsync],
+        );
         let later = &selected;
         let (later_sent, later_reply) = mpsc::channel();
         threads.spawn(move || {
@@ -297,10 +308,10 @@ fn writable_linux_projected_capture_keeps_writes_during_sync() {
         let synced = reply.recv_timeout(std::time::Duration::from_secs(10));
         let later = later_reply.recv_timeout(std::time::Duration::from_secs(10));
         let wait_timing = [wait_started, wait_returned, hold_released];
-        ((synced, later), during, wait_timing)
+        ((synced, later), (during, while_held), wait_timing)
     });
     drop(written);
-    let (synced, during, [wait_started, wait_returned, hold_released]) = outcome;
+    let (synced, (during, while_held), [wait_started, wait_returned, hold_released]) = outcome;
     if matches!(during, Err(mpsc::RecvTimeoutError::Timeout))
         && let Some([worker_entered, write_returned, create_returned, result_sent]) = worker_timing
     {
@@ -316,6 +327,7 @@ fn writable_linux_projected_capture_keeps_writes_during_sync() {
         (
             synced,
             during,
+            while_held,
             (
                 fixture.head_file("x.txt"),
                 fixture.head_file("f.txt"),
@@ -330,6 +342,11 @@ fn writable_linux_projected_capture_keeps_writes_during_sync() {
         (
             (Ok(Ok(())), Ok(Ok(()))),
             Ok((Ok(()), Ok(()))),
+            vec![
+                (Callback::Write, CallbackOutcome::Ok),
+                (Callback::Create, CallbackOutcome::Ok),
+                (Callback::Write, CallbackOutcome::Ok),
+            ],
             (some(b"captured x"), some(FILE_CONTENT), None),
             (
                 some(b"LATER Xd x"),
@@ -338,7 +355,8 @@ fn writable_linux_projected_capture_keeps_writes_during_sync() {
             ),
         ),
         "((x's fsync, x's later write), (f's write and z's create while the fsync is held), \
-         head (x, f, z), mounted (x, f, z))"
+         callbacks completed before its release with no Fsync among them, head (x, f, z), \
+         mounted (x, f, z))"
     );
     drop((selected, other));
     fixture.finish();

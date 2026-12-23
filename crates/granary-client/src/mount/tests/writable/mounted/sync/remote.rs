@@ -20,13 +20,11 @@ fn rewritten() -> Vec<u8> {
 
 /// The outcome of each OPEN the daemon answered after its first `from`
 /// callbacks.
-fn opens_since(fixture: &SyncMount, from: usize) -> Vec<CallbackOutcome> {
+pub(super) fn opens_since(fixture: &SyncMount, from: usize) -> Vec<CallbackOutcome> {
     fixture
         .observer
-        .callback_results()
+        .callback_results_since(from, &[Callback::Open])
         .into_iter()
-        .skip(from)
-        .filter(|(callback, _)| matches!(callback, Callback::Open))
         .map(|(_, outcome)| outcome)
         .collect()
 }
@@ -473,11 +471,8 @@ fn writable_linux_view_directory_stream_across_advance() {
     names.extend(stream.map(|entry| entry.unwrap().file_name().into_string().unwrap()));
     let listings_after = fixture
         .observer
-        .callback_results()
-        .into_iter()
-        .skip(from)
-        .filter(|(callback, _)| matches!(callback, Callback::Readdir | Callback::Readdirplus))
-        .count();
+        .callback_results_since(from, &[Callback::Readdir, Callback::Readdirplus])
+        .len();
     let unaffected: Vec<_> = wide
         .iter()
         .map(String::as_str)
@@ -562,33 +557,31 @@ fn writable_linux_view_unreachable_head_serves_declared_stale() {
     let g = root.join("sub/g.txt");
     assert_eq!(std::fs::read(&g).unwrap(), FILE_CONTENT);
     // The first open's probe enters the state; every later probe waits at
-    // the limit, so the prober cannot add to the count, and a boundary that
-    // probed would hold its open for its 2 s budget.
+    // the limit. Only the prober's probe may be held there: a boundary that
+    // probed would add a second.
     let probes_before = {
         let mut state = fixture.state.lock().unwrap();
+        state.blocked_probes = 0;
         state.probe_fault = Some(RootStoreError::Backend("connection refused".to_owned()));
         state.probe_limit = Some(state.probes + 1);
         state.probes
     };
-    let start_first = crate::TokioSyncRuntime.now();
     let first_bytes = std::fs::read(&g).unwrap();
-    let first_elapsed = crate::TokioSyncRuntime
-        .now()
-        .saturating_duration_since(start_first);
-    let start_second = crate::TokioSyncRuntime.now();
+    fixture.wait("the prober's probe to be held", || {
+        fixture.state.lock().unwrap().blocked_probes > 0
+    });
     let second_bytes = std::fs::read(&g).unwrap();
-    let second_elapsed = crate::TokioSyncRuntime
-        .now()
-        .saturating_duration_since(start_second);
-    let probes_after = fixture.state.lock().unwrap().probes;
+    let (probes_after, blocked_probes) = {
+        let state = fixture.state.lock().unwrap();
+        (state.probes, state.blocked_probes)
+    };
     let stale_label = view_xattr(&root);
     let stale_ok = stale_label
         .strip_prefix("stale:1:")
         .and_then(|since| since.parse::<u64>().ok())
         .is_some();
     let stale_state = (
-        first_elapsed < std::time::Duration::from_secs(1),
-        second_elapsed < std::time::Duration::from_secs(1),
+        blocked_probes,
         probes_after - probes_before,
         first_bytes == FILE_CONTENT && second_bytes == FILE_CONTENT,
         stale_ok,
@@ -617,14 +610,14 @@ fn writable_linux_view_unreachable_head_serves_declared_stale() {
             fresh_after_open.as_str(),
         ),
         (
-            (true, true, 1, true, true, 1, Some(1)),
+            (1, 1, true, true, 1, Some(1)),
             1,
             Some(0),
             "fresh:1",
             true,
             "fresh:2",
         ),
-        "(stale state: first open fast, second open fast, probe delta, pinned bytes, \
+        "(stale state: probes held at the limit, probes answered, pinned bytes, \
          stale:<seq>:<since> label: {stale_label}, rising WARN count, gauge 1; after recovery: \
          falling INFO count, gauge 0, label before next open, next open reads new bytes, label \
          after next open)"
