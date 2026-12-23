@@ -1,0 +1,9 @@
+StorePath: /nix/store/8nmfz2pirapl5nhg0yscsr399v4m861k-flat.txt
+URL: nar/0xygsgc29q39s4k915db2bi2pcil5x35y6q96p898mc1gvv2lrfv.nar
+Compression: none
+FileHash: sha256:0xygsgc29q39s4k915db2bi2pcil5x35y6q96p898mc1gvv2lrfv
+FileSize: 128
+NarHash: sha256:0xygsgc29q39s4k915db2bi2pcil5x35y6q96p898mc1gvv2lrfv
+NarSize: 128
+References: 
+CA: fixed:sha256:1gx7n0havshff7pl45pids6mqpqbljn5hy6ar7z33f03cdfys47m

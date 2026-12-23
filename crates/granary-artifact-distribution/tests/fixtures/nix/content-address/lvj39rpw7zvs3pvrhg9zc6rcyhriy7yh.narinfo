@@ -1,0 +1,9 @@
+StorePath: /nix/store/lvj39rpw7zvs3pvrhg9zc6rcyhriy7yh-ca-text
+URL: nar/0fallv0xcj0ngzcr3y0m05h9ky57nx4qbwpsb35gcwsww1038a26.nar
+Compression: none
+FileHash: sha256:0fallv0xcj0ngzcr3y0m05h9ky57nx4qbwpsb35gcwsww1038a26
+FileSize: 128
+NarHash: sha256:0fallv0xcj0ngzcr3y0m05h9ky57nx4qbwpsb35gcwsww1038a26
+NarSize: 128
+References: 
+CA: text:sha256:0ifvym846sp1l0aab4qjvs0wgqddcr9d71f2j4igwkrnbrmqsa0z

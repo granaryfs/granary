@@ -1,0 +1,9 @@
+StorePath: /nix/store/8aihjbwjmzhb13h0j927ib65y26axbvy-tree
+URL: nar/1f1layi40aar7sfj6mbwpp9r02pp8i0zzcv9nxb15zhkdag66bv4.nar
+Compression: none
+FileHash: sha256:1f1layi40aar7sfj6mbwpp9r02pp8i0zzcv9nxb15zhkdag66bv4
+FileSize: 288
+NarHash: sha256:1f1layi40aar7sfj6mbwpp9r02pp8i0zzcv9nxb15zhkdag66bv4
+NarSize: 288
+References: 
+CA: fixed:r:sha256:1f1layi40aar7sfj6mbwpp9r02pp8i0zzcv9nxb15zhkdag66bv4
