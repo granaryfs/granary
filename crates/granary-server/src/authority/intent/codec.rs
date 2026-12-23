@@ -49,13 +49,16 @@ fn validate(snapshot: &Snapshot) -> io::Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) static PRINCIPAL_VALIDATIONS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+std::thread_local! {
+    /// How many principals this thread has validated.
+    pub(crate) static PRINCIPAL_VALIDATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 
 /// Validate just the proposed principal; other blocks were validated on load.
 pub(crate) fn validate_principal(principal: &Principal, volume: &VolumeName) -> io::Result<()> {
     #[cfg(test)]
-    PRINCIPAL_VALIDATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    PRINCIPAL_VALIDATIONS.set(PRINCIPAL_VALIDATIONS.get() + 1);
     if principal.rows.len() > wire::MAX_TOTAL_ROWS {
         return Err(bad("count-over"));
     }

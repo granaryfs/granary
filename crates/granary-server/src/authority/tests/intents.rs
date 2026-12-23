@@ -1596,8 +1596,11 @@ async fn round1_request_clones_no_snapshot_and_validates_only_changed_principal(
     let (handle, driver) = start(rec, 1).await;
     let request = async {
         check(&initialise_and_enroll(&handle).await, 200, None);
-        SNAPSHOT_CLONES.store(0, Ordering::SeqCst);
-        PRINCIPAL_VALIDATIONS.store(0, Ordering::SeqCst);
+        // Each thread has its own counters. The test's current-thread runtime
+        // polls the spawned driver here, so they hold the driver's work, and
+        // the one validation expected below is the driver's own.
+        SNAPSHOT_CLONES.set(0);
+        PRINCIPAL_VALIDATIONS.set(0);
         check(
             &handle
                 .intent(
@@ -1610,8 +1613,8 @@ async fn round1_request_clones_no_snapshot_and_validates_only_changed_principal(
             200,
             None,
         );
-        assert_eq!(SNAPSHOT_CLONES.load(Ordering::SeqCst), 0);
-        assert_eq!(PRINCIPAL_VALIDATIONS.load(Ordering::SeqCst), 1);
+        assert_eq!(SNAPSHOT_CLONES.get(), 0);
+        assert_eq!(PRINCIPAL_VALIDATIONS.get(), 1);
         handle.stop().await
     };
     let driving = tokio::spawn(driver);

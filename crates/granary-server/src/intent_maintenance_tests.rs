@@ -10,10 +10,17 @@ use granary_core::runmarker::BootId;
 use granary_server::{ControlsConfig, RunEnd, VerbOptions};
 use granary_sim::rng::Rng;
 use granary_sim::secure_random::SeededSecureRandom;
+use scratch::scratch;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Mutex;
 use tracing::instrument::WithSubscriber as _;
+
+/// The integration tests' exclusive scratch guard: `scratch` claims a fresh
+/// directory with `mkdtemp`, and the guard removes only that directory when
+/// dropped, including on unwind. `tests/scratch_guard.rs` tests the guard.
+#[path = "../tests/support/scratch.rs"]
+mod scratch;
 
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -58,18 +65,13 @@ async fn maintenance_ticks_never_initialise_fresh_or_orphan_volumes() {
     reason = "one product schedule drives normal states, all volume failures and recovery"
 )]
 async fn maintenance_schedule(failing: bool, stopped: bool) {
-    #[expect(clippy::disallowed_methods, reason = "unique test scratch directory")]
-    let dir = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(format!("granary-intent-maintenance-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let scratch_dir = scratch("granary-intent-maintenance");
+    // The protected-directory walk refuses a symbolic link at any component.
+    let dir = scratch_dir.path().canonicalize().unwrap();
     let state_dir = dir.join("state");
     let enrollment_dir = dir.join("enrollment");
-    for path in [&dir, &state_dir, &enrollment_dir] {
-        if path != &dir {
-            std::fs::create_dir(path).unwrap();
-        }
+    for path in [&state_dir, &enrollment_dir] {
+        std::fs::create_dir(path).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     granary_server::mint(
@@ -236,7 +238,6 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
                         && line.contains("reason=\"stopped\""))
             );
         }
-        std::fs::remove_dir_all(dir).unwrap();
         return;
     }
     assert_ne!(
@@ -346,7 +347,6 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
     maintenance.await;
     assert_eq!(handle.stop().await, RunEnd::Stopped);
     assert_eq!(tasks.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
