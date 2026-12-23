@@ -4,23 +4,17 @@
 #![cfg(test)]
 
 use super::*;
+use crate::scratch::scratch;
 use granary_core::enrollment::{ClientSpkiDigest, TenantName};
 use granary_core::root::VolumeName;
 use granary_core::runmarker::BootId;
 use granary_server::{ControlsConfig, RunEnd, VerbOptions};
 use granary_sim::rng::Rng;
 use granary_sim::secure_random::SeededSecureRandom;
-use scratch::scratch;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Mutex;
 use tracing::instrument::WithSubscriber as _;
-
-/// The integration tests' exclusive scratch guard: `scratch` claims a fresh
-/// directory with `mkdtemp`, and the guard removes only that directory when
-/// dropped, including on unwind. `tests/scratch_guard.rs` tests the guard.
-#[path = "../tests/support/scratch.rs"]
-mod scratch;
 
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);

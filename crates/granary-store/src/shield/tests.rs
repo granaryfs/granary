@@ -1516,7 +1516,7 @@ fn a_decode_scratch_that_cannot_fit_evicts_nothing() {
 fn decode_scratch_denied_after_admission_sends_the_waiter_to_the_origin() {
     let (o, d) = planted();
     let want = lock(&o.bins)[&d][300..500].to_vec();
-    let extents = [(d, 0, 50), (d, 100, 200), (d, 300, 200)];
+    let extents = [(d, 0, 50), (d, 100, 200), (d, 300, 200), (d, 500, 400)];
     // Leave a real eviction candidate, too small to fund a second decode.
     o.gate.open();
     let s = ceilinged(o, &extents, 0, cfg(ShieldMode::Retain), 650);
@@ -1565,6 +1565,21 @@ fn decode_scratch_denied_after_admission_sends_the_waiter_to_the_origin() {
     assert_eq!(done.decode_scratch_denied(), 1);
     assert_eq!((done.verified_fills, done.resident_entries), (2, 2));
     assert_eq!((done.charged_bytes, done.resident_bytes), (250, 250));
+
+    // 400 bytes and their scratch can never fit under 650, so both denial
+    // reasons appear in one snapshot and the aggregate sums them.
+    let refused = block_on(lease(&s, &d, 500, 400)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(refused.source(), LeaseSource::Native);
+    let mixed = s.stats();
+    assert_eq!(
+        (
+            mixed.fill_reservation_denied(),
+            mixed.decode_scratch_denied()
+        ),
+        (1, 1)
+    );
+    assert_eq!(mixed.bypass_budget_full(), 2);
+    assert_eq!((mixed.evictions, mixed.charged_bytes), (0, 250));
 }
 
 #[test]
@@ -1687,6 +1702,10 @@ fn impossible_frame_reservation_bypasses_without_charging() {
     let parked = store.stats();
     assert_eq!(parked.charged_bytes(), 0);
     assert_eq!(parked.active_fills(), 0);
+    // The denial is counted before the bypass read answers.
+    assert_eq!(parked.origin_reads(), 1);
+    assert_eq!(parked.fill_reservation_denied(), 1);
+    assert_eq!(parked.bypass_budget_full(), 1);
 
     store.inner.gate.open();
     let body = block_on(request).unwrap_or_else(|e| panic!("{e}"));
@@ -1701,6 +1720,18 @@ fn impossible_frame_reservation_bypasses_without_charging() {
     assert_eq!(settled.bypass_budget_full(), 1);
     assert_eq!(settled.fill_reservation_denied(), 1);
     assert_eq!(settled.decode_scratch_denied(), 0);
+
+    // A cancelled bypass keeps its denial and leaves nothing charged.
+    store.inner.gate.open.store(false, Ordering::SeqCst);
+    let mut cancelled = lease(&store, &digest, 0, 600);
+    assert!(poll_once(cancelled.as_mut(), Waker::noop()).is_pending());
+    drop(cancelled);
+    let after = store.stats();
+    assert_eq!(after.origin_reads(), 2);
+    assert_eq!(after.fill_reservation_denied(), 2);
+    assert_eq!(after.bypass_budget_full(), 2);
+    assert_eq!(after.native_bytes(), settled.native_bytes());
+    assert_eq!((after.charged_bytes(), after.fills()), (0, 0));
 }
 
 /// An unpolled waiter holds the settled fill's checked buffer and its

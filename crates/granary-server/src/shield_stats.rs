@@ -43,6 +43,8 @@ pub(super) async fn until_shutdown(
                 rejected_fills = stats.rejected_fills(),
                 evictions = stats.evictions(),
                 bypass_budget_full = stats.bypass_budget_full(),
+                fill_reservation_denied = stats.fill_reservation_denied(),
+                decode_scratch_denied = stats.decode_scratch_denied(),
                 active_fills = stats.active_fills(),
                 active_waiters = stats.active_waiters(),
                 resident_bytes = stats.resident_bytes(),
@@ -50,6 +52,9 @@ pub(super) async fn until_shutdown(
                 charged_bytes = stats.charged_bytes(),
                 peak_charged_bytes = stats.peak_charged_bytes(),
                 copied_out_bytes = stats.copied_out_bytes(),
+                delivery_cap_fallback_copies = stats.delivery_cap_fallback_copies(),
+                delivery_pinned_bytes = stats.delivery_pinned_bytes(),
+                peak_delivery_pinned_bytes = stats.peak_delivery_pinned_bytes(),
                 native_bytes = stats.native_bytes(),
                 "origin shield stats"
             );
