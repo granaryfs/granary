@@ -83,14 +83,11 @@ impl Drop for DriverGuard {
         }
     }
 }
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "map_err consumes the failed transaction's owned error"
-)]
-fn journal_error(error: CoordinationError) -> PublicationStoreError {
+fn journal_error(error: impl std::borrow::Borrow<CoordinationError>) -> PublicationStoreError {
+    let error = error.borrow();
     PublicationStoreError {
         path: "journal".into(),
-        kind: match &error {
+        kind: match error {
             CoordinationError::Overlay(crate::OverlayError::Conflict) => {
                 PublicationStoreErrorKind::Conflict
             }
@@ -123,6 +120,105 @@ where
         LocalContent(self.engine.content.as_ref()).get(id)
     }
 }
+impl<P, R, S, C, M, E> SyncEngine<P, R, S, C, M, E>
+where
+    P: OverlayIo + Send + 'static,
+    R: SyncRemote + 'static,
+    S: SyncContent + 'static,
+    C: Clock + 'static,
+    M: MonotonicClock + 'static,
+    E: SyncRuntime + 'static,
+{
+    /// Builds residual anchors off the executor and releases an unsupported
+    /// projection if its retained submission proves that nothing was sent.
+    async fn residual_anchors_or_release(
+        self: &Arc<Self>,
+        lane: &RetainedCommit,
+    ) -> Result<Option<crate::overlay_store::ResidualAnchors>, PublicationStoreError> {
+        if !lane.projected {
+            return Ok(None);
+        }
+        let (serial, boundary, publication) = (lane.serial, lane.boundary, lane.publication);
+        let engine = self.clone();
+        let driver = DriverGuard::share(&self.commit_driver, &self.floor_changed);
+        self.runtime
+            .blocking(move || {
+                let _driver = driver;
+                let snapshot = engine
+                    .local(|local| local.residual_snapshot(serial, boundary, publication))
+                    .map_err(journal_error)?;
+                snapshot.anchors().map(Some).map_err(|error| {
+                    let unsupported = error.is_unsupported_residual();
+                    let refusal = CoordinationError::from(error);
+                    let report = journal_error(&refusal);
+                    if unsupported
+                        && let Err(error) =
+                            engine.release_unsent_projection(serial, publication, refusal)
+                    {
+                        return journal_error(error);
+                    }
+                    report
+                })
+            })
+            .await
+            .map_err(|_| journal_error(refused("SyncMaterializationLost")))?
+    }
+
+    /// Releases an unsupported projection only if no attempt was recorded.
+    /// A new sync can then select a different cut. The driver stays held
+    /// through archival and removal even if the caller stops waiting.
+    fn release_unsent_projection(
+        &self,
+        serial: u64,
+        publication: [u8; 16],
+        refusal: CoordinationError,
+    ) -> Result<(), CoordinationError> {
+        // As in cancel_construction, keep a new construction from taking the
+        // workspace slot between reopening admission and clearing this lane.
+        // The driver guard excludes other drivers, but not construction.
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| refused("SyncStatePoisoned"))?;
+        let lane = state
+            .commit
+            .as_ref()
+            .filter(|lane| {
+                lane.serial == serial && lane.publication == publication && lane.projected
+            })
+            .ok_or_else(|| refused("SyncCommitContext"))?;
+        let mut ended = false;
+        let result = self.local(|local| {
+            if local.snapshot().instance != lane.instance {
+                return Err(refused("SyncCommitContext"));
+            }
+            if local.commit_progress(serial, publication)?.attempts != 0 {
+                return Ok(());
+            }
+            // Re-read the retained submission and require its no-write proof.
+            local.finish_non_landing(serial, lane.boundary, publication)?;
+            ended = true;
+            local.release_engine_graph(lane.charge)
+        });
+        if ended {
+            let observation = lane.observation.clone();
+            state.commit = None;
+            state.commit_workspace = None;
+            let answer = match &result {
+                Ok(()) => refusal,
+                Err(error) => {
+                    CoordinationError::Recovery(RecoveryError::Journal(journal_error(error)))
+                }
+            };
+            observation
+                .lock()
+                .map_err(|_| refused("SyncStatePoisoned"))?
+                .unsent_refusal = Some(answer);
+        }
+        result
+    }
+}
+
 impl<P, R, S, C, M, E> PublicationJournal for Journal<'_, P, R, S, C, M, E>
 where
     P: OverlayIo + Send + 'static,
@@ -254,30 +350,7 @@ where
             )
             .await
             .map_err(journal_error)?;
-        // A projected lane's residual is copied in one short acquisition and
-        // built off the executor; writes since the last attempt join it.
-        let anchors = if self.lane.projected {
-            let snapshot = self
-                .engine
-                .local(|local| {
-                    local.residual_snapshot(
-                        self.lane.serial,
-                        self.lane.boundary,
-                        self.lane.publication,
-                    )
-                })
-                .map_err(journal_error)?;
-            let anchors = self
-                .engine
-                .runtime
-                .blocking(move || snapshot.anchors())
-                .await
-                .map_err(|_| journal_error(refused("SyncMaterializationLost")))?
-                .map_err(|error| journal_error(error.into()))?;
-            Some(anchors)
-        } else {
-            None
-        };
+        let anchors = self.engine.residual_anchors_or_release(self.lane).await?;
         let merged = self
             .engine
             .merge_commit_manifest(
@@ -299,7 +372,8 @@ where
         generation: u64,
         record: &Submission,
     ) -> Result<(), PublicationStoreError> {
-        if matches!(record.phase, Phase::AwaitingAnswer { .. }) {
+        let dispatch = matches!(record.phase, Phase::AwaitingAnswer { .. });
+        if dispatch {
             self.engine
                 .fault(
                     "sync.commit",
@@ -311,18 +385,44 @@ where
                 .await
                 .map_err(journal_error)?;
         }
+        let anchors = if dispatch {
+            self.engine.residual_anchors_or_release(self.lane).await?
+        } else {
+            None
+        };
+
         self.engine
-            .verify_commit_record(record, &self.lane.entries, self.deadline, &self.conflict)
+            .verify_commit_record(
+                record,
+                &self.lane.entries,
+                self.deadline,
+                &self.conflict,
+                anchors,
+            )
             .await
             .map_err(journal_error)?;
-        let rebased = std::mem::take(&mut self.merged);
+        if dispatch {
+            self.engine
+                .fault(
+                    "sync.commit",
+                    "after_residual",
+                    self.lane.serial,
+                    None,
+                    "none",
+                )
+                .await
+                .map_err(journal_error)?;
+        }
         self.engine
             .local(|local| {
                 local.check_commit_lane(self.lane.serial)?;
                 if record.publication_id != self.lane.publication {
                     return Err(refused("SyncCommitIdentity"));
                 }
-                if matches!(record.phase, Phase::AwaitingAnswer { .. }) {
+                if dispatch {
+                    if self.lane.projected && self.engine.runtime.now() >= self.deadline {
+                        return Err(refused("SyncDeadline"));
+                    }
                     let progress =
                         local.commit_progress(self.lane.serial, self.lane.publication)?;
                     let attempt = progress
@@ -338,7 +438,7 @@ where
             .map_err(journal_error)?;
         // The first ready save after a merge makes the rebased candidate
         // durable; the ready saves that follow come from probes.
-        if rebased && matches!(record.phase, Phase::Ready) {
+        if std::mem::take(&mut self.merged) && matches!(record.phase, Phase::Ready) {
             self.engine
                 .fault(
                     "sync.commit",
@@ -816,7 +916,7 @@ where
             return outage_pending(handle);
         }
         let writer = self.local(|local| Ok(local.writer_uuid()))?;
-        self.verify_commit_record(&record, &lane.entries, deadline, conflict)
+        self.verify_commit_record(&record, &lane.entries, deadline, conflict, None)
             .await
             .map_err(|error| self.commit_error(error, lane))?;
         let attempts_at_start = if record.is_complete() {

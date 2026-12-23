@@ -301,8 +301,8 @@ where
         )
     }
 
-    /// Publish what one file or directory sync seals: drive any lane
-    /// retained before it to its install, then register its projection,
+    /// Publishes what one file or directory sync seals.
+    /// Settle any earlier lane, then register this call's projection,
     /// retain that signed root as the lane's candidate, drive it and install
     /// its landing. The call succeeds only on its own landing, installed
     /// before its deadline, and its one reply records the fsync. The call
@@ -367,8 +367,7 @@ where
             ..options
         };
         let (publication, operation, operation_id) = super::driver::commit_identities(secure)?;
-        // A lane retained before this call lands and installs first; losing
-        // admission to another lane takes that one over too.
+        // Losing admission to another lane requires settling that lane too.
         let admission = loop {
             // Enabled before the takeover's last check, so a lane retained
             // after it still wakes this wait.
@@ -407,9 +406,8 @@ where
         Ok(())
     }
 
-    /// Drive a lane retained before this call, an earlier caller's or one
-    /// recovered after a restart, to its install under this call's
-    /// deadline, recovering whatever probe or rebase it was left in. Answers
+    /// Drives an earlier or recovered lane under this call's deadline.
+    /// Resumes any outstanding probe or rebase and answers
     /// once no lane is held. Another lane's driver, or a lane still under
     /// construction, is waited for holding nothing.
     pub(crate) async fn take_over(
@@ -563,7 +561,17 @@ where
             tokio::pin!(wake);
             wake.as_mut().enable();
             if !self.holds(lane)? {
-                // Another driver ended the lane: installed, or fenced.
+                // A driver may have released this unsent lane. An open lane
+                // alone then cannot prove this caller's sync succeeded.
+                if let Some(refusal) = lane
+                    .observation
+                    .lock()
+                    .map_err(|_| refused("SyncStatePoisoned"))?
+                    .unsent_refusal
+                    .take()
+                {
+                    return Err(refusal);
+                }
                 return self.local(|local| local.sync_admission_open().map(|_| ()));
             }
             if let Some(result) = self
@@ -586,7 +594,7 @@ where
 
     /// One drive of `lane`; `None` when another driver holds it, or ended it
     /// between this call's selection and its drive. The caller's next check
-    /// then sees the lane installed or fenced.
+    /// then sees how the lane ended.
     async fn drive_or_wait(
         self: &Arc<Self>,
         lane: &RetainedCommit,

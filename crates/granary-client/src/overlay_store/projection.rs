@@ -90,8 +90,9 @@ impl PreparedProjection {
 impl SyncBoundary {
     /// Build a complete commit seal from its frozen namespace, or replay a scoped
     /// seal's surviving effects at their eligible durable payloads. An excluded
-    /// replacement never removes its destination. Symlink targets and directories
-    /// require no regular-file selection.
+    /// replacement never removes its destination, and a replacement that would
+    /// remove an entry the frozen namespace still holds is excluded.
+    /// Symlink targets and directories require no regular-file selection.
     /// # Errors
     /// Refuses unknown/duplicate identities, invalid payload bounds, inconsistent
     /// source/parent provenance or an unsupported projection transition.
@@ -180,6 +181,7 @@ impl SyncBoundary {
                     .dependencies
                     .iter()
                     .any(|producer| excluded.contains(producer))
+                || removes_live_entry(&namespace, &complete, effect)?
             {
                 excluded.insert(effect.seq);
                 continue;
@@ -383,6 +385,51 @@ impl SyncBoundary {
             })
             .collect()
     }
+}
+
+/// Checks whether a removal must wait for omitted namespace changes.
+/// An excluded rename can leave a live entry at its old name, or carry a
+/// child out of a directory that would otherwise still be nonempty.
+fn removes_live_entry(
+    namespace: &Namespace,
+    complete: &Namespace,
+    effect: &NamespaceEffect,
+) -> Result<bool, OverlayError> {
+    let path = match &effect.record {
+        Record::Replace { to, .. } => {
+            let path = state::path(to);
+            // If the displaced entry is still projected elsewhere, the
+            // residual must bring it here before this replacement.
+            if let Some(inode) = effect.displaced
+                && namespace
+                    .query_inode(inode)?
+                    .is_some_and(|entry| entry.path != path)
+            {
+                return Ok(true);
+            }
+            path
+        }
+        Record::Delete {
+            at,
+            kind: codec::DeleteKind::Dir,
+        } => state::path(at),
+        _ => return Ok(false),
+    };
+    let Some(occupant) = namespace.query_entry(&path)? else {
+        return Ok(false);
+    };
+    let directory = matches!(occupant.kind, OverlayKind::Directory);
+    if let Record::Replace { from, .. } = &effect.record {
+        let source = namespace
+            .query_entry(&state::path(from))?
+            .ok_or_else(|| OverlayError::refused("projection source identity"))?;
+        if directory != matches!(source.kind, OverlayKind::Directory)
+            || complete.query_inode(occupant.inode)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(directory && !namespace.query_children(&path, None, 1)?.is_empty())
 }
 
 fn apply(

@@ -22,6 +22,8 @@ pub(super) struct State {
     observed: bool,
     pub(super) terminal: Option<CommitResult>,
     pub(super) refusal: Option<FailureClass>,
+    /// The unsent lane was released without a landing or a fence.
+    pub(super) unsent_refusal: Option<CoordinationError>,
     pub(super) retry_unavailable: bool,
     pub(super) outage_started: Option<tokio::time::Instant>,
     pub(super) next_poll: Option<(tokio::time::Instant, PublicationHandle)>,

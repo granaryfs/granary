@@ -124,6 +124,13 @@ fn unsupported() -> OverlayError {
     OverlayError::refused("projected residual unsupported")
 }
 
+impl OverlayError {
+    /// Identifies a residual that cannot reproduce the local namespace.
+    pub(crate) fn is_unsupported_residual(&self) -> bool {
+        matches!(self, Self::Refused("projected residual unsupported"))
+    }
+}
+
 /// Records that publish, register or acknowledge rather than change the
 /// local namespace or bytes.
 pub(super) fn control(record: &Record) -> bool {
@@ -137,6 +144,14 @@ pub(super) fn control(record: &Record) -> bool {
             | Record::CommitAttempt { .. }
             | Record::CommitFence { .. }
     )
+}
+
+fn location(path: &[Name]) -> Result<codec::Location, OverlayError> {
+    let (name, parent) = path.split_last().ok_or_else(unsupported)?;
+    Ok(codec::Location {
+        parent: codec::Parent::new(parent.to_vec()).map_err(|_| unsupported())?,
+        name: name.clone(),
+    })
 }
 
 /// The residual namespace as it is lifted, and what has been emitted into it.
@@ -158,31 +173,51 @@ impl Lift {
         self.records.push(record);
         Ok(())
     }
+    /// Returns the path the inode has in the lifted namespace, or `None` if it
+    /// has none. Inode 0 is the root.
     fn path_of(&self, inode: u64) -> Result<Option<Vec<Name>>, OverlayError> {
         if inode == 0 {
             return Ok(Some(Vec::new()));
         }
         Ok(self
             .namespace
-            .query_inode(inode)
-            .map_err(|_| unsupported())?
+            .query_inode(inode)?
             .map(|entry| entry.path.clone()))
     }
-    /// An omitted effect resolved by its sealed identities in the residual:
-    /// `None` when the identity it acts on is dead, detached at the boundary
-    /// and not carried under a name.
+    /// Returns the deletion of the file or symlink the effect displaced, or
+    /// `None` if the lifted namespace no longer holds it. Refuses a directory.
+    fn delete_displaced(
+        &self,
+        effect: &super::NamespaceEffect,
+    ) -> Result<Option<Record>, OverlayError> {
+        // The replacement lost its source, but its target may still
+        // be in the projection. Never delete a later occupant.
+        let Some(displaced) = effect.displaced else {
+            return Ok(None);
+        };
+        let Some(entry) = self.namespace.query_inode(displaced)? else {
+            return Ok(None);
+        };
+        let kind = match entry.kind {
+            OverlayKind::File { .. } => codec::DeleteKind::File {
+                stage_id: entry.stage_id,
+            },
+            OverlayKind::Symlink { .. } => codec::DeleteKind::Symlink,
+            OverlayKind::Directory => return Err(unsupported()),
+        };
+        Ok(Some(Record::Delete {
+            at: location(&entry.path)?,
+            kind,
+        }))
+    }
+    /// Resolves an omitted effect by its sealed identities.
+    /// Returns `None` for a detached file creation, an effect handled by the
+    /// prelude, or a missing source with no displaced entry left to remove.
     fn lift(
         &self,
         effect: &super::NamespaceEffect,
         prefix: &Namespace,
     ) -> Result<Option<Record>, OverlayError> {
-        let location = |path: &[Name]| -> Result<codec::Location, OverlayError> {
-            let (name, parent) = path.split_last().ok_or_else(unsupported)?;
-            Ok(codec::Location {
-                parent: codec::Parent::new(parent.to_vec()).map_err(|_| unsupported())?,
-                name: name.clone(),
-            })
-        };
         let destination = |at: &codec::Location| -> Result<codec::Location, OverlayError> {
             let parent = effect.parents.last().ok_or_else(unsupported)?;
             let mut path = self.path_of(*parent)?.ok_or_else(unsupported)?;
@@ -192,7 +227,7 @@ impl Lift {
         let source = match effect.source {
             Some(inode) => match self.path_of(inode)? {
                 Some(path) => Some(path),
-                None => return Ok(None),
+                None => return self.delete_displaced(effect),
             },
             None => None,
         };
@@ -309,7 +344,7 @@ pub(super) fn residual(
             .is_some_and(|ids| ids.contains(&id))
     };
     let mut referenced = BTreeSet::new();
-    codec::scan_journal_with(old, |seq, record| {
+    let scan = codec::scan_journal_with(old, |seq, record| {
         if seq > through
             && !control(record)
             && let Some(id) = reference(record)
@@ -381,15 +416,10 @@ pub(super) fn residual(
                 retired_payloads.insert(id, Some(content));
             }
             Some(&(path, content, size)) => {
-                let (name, parent) = path.split_last().ok_or_else(unsupported)?;
                 lift.push(
                     None,
                     Record::StageBind {
-                        at: codec::Location {
-                            parent: codec::Parent::new(parent.to_vec())
-                                .map_err(|_| unsupported())?,
-                            name: name.clone(),
-                        },
+                        at: location(path)?,
                         cause: codec::BindCause::Rebind,
                         stage_id: id,
                         staged_size: size,
@@ -431,8 +461,23 @@ pub(super) fn residual(
         }
     }
     let recovery = prefix.unchanged.is_some();
+    // Check the original replay and the prefix's stage ceiling in the
+    // same pass that emits the remaining records.
+    let mut original = Namespace::base(base)?;
+    let mut prefix_state = codec::JournalState::new(&scan.header);
     let mut error = None;
     codec::scan_journal_with(old, |seq, record| {
+        if error.is_some() {
+            return;
+        }
+        if seq <= through && prefix_state.admit(record).is_err() {
+            error = Some(OverlayError::refused("residual scan"));
+            return;
+        }
+        if let Err(e) = original.fold(record) {
+            error = Some(e);
+            return;
+        }
         let reconciled_payload = payload_reference(record).is_some_and(|id| {
             (reconciled.contains(id) || unchanged(id))
                 && retired_payloads.contains_key(&id)
@@ -450,26 +495,13 @@ pub(super) fn residual(
         } else {
             !control(record) && !reconciled_payload
         };
-        if keep && error.is_none() {
+        if keep {
             if seq > through {
                 lift.anchors.record(record);
             }
             if let Err(e) = lift.push(Some(seq), record.clone()) {
                 error = Some(e);
             }
-        }
-    })
-    .map_err(|_| OverlayError::refused("residual scan"))?;
-    if let Some(error) = error {
-        return Err(error);
-    }
-    let mut original = Namespace::base(base)?;
-    let mut error = None;
-    codec::scan_journal_with(old, |_, record| {
-        if error.is_none()
-            && let Err(e) = original.fold(record)
-        {
-            error = Some(e);
         }
     })
     .map_err(|_| OverlayError::refused("residual scan"))?;
@@ -485,7 +517,7 @@ pub(super) fn residual(
     ) {
         return Err(unsupported());
     }
-    let receipt_generation = admissible(old, through, &lift.records)?;
+    let receipt_generation = admissible(&scan, prefix_state.next_stage_id(), &lift.records)?;
     Ok(Residual {
         records: lift.records,
         receipt_generation,
@@ -497,17 +529,11 @@ pub(super) fn residual(
 
 /// Check the residual's records under a header carrying the prefix's stage
 /// ceiling. Return its receipt generation for use in the replacement image.
-fn admissible(old: &[u8], through: u64, records: &[Record]) -> Result<u64, OverlayError> {
-    let scan = codec::scan_journal(old).map_err(|_| OverlayError::refused("residual scan"))?;
-    let mut prefix = codec::JournalState::new(&scan.header);
-    let mut error = false;
-    codec::scan_journal_with(old, |seq, record| {
-        error |= seq <= through && prefix.admit(record).is_err();
-    })
-    .map_err(|_| OverlayError::refused("residual scan"))?;
-    if error {
-        return Err(OverlayError::refused("residual scan"));
-    }
+fn admissible(
+    scan: &codec::JournalScan,
+    next_stage_id: u64,
+    records: &[Record],
+) -> Result<u64, OverlayError> {
     let receipt_generation = records
         .iter()
         .find_map(receipt_identity)
@@ -515,7 +541,7 @@ fn admissible(old: &[u8], through: u64, records: &[Record]) -> Result<u64, Overl
             generation.saturating_sub(1)
         });
     let header = codec::JournalHeader {
-        next_stage_id: prefix.next_stage_id(),
+        next_stage_id,
         receipt_generation,
         ..scan.header
     };
@@ -580,6 +606,19 @@ fn equivalent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lift_distinguishes_a_missing_inode_from_a_broken_index() {
+        let mut lift = Lift {
+            namespace: Namespace::base(&[]).unwrap(),
+            records: Vec::new(),
+            dirty: Vec::new(),
+            anchors: ResidualAnchors::default(),
+        };
+        assert!(lift.path_of(1).unwrap().is_none());
+        lift.namespace.inject_inverse_reference(1, Vec::new());
+        assert!(matches!(lift.path_of(1), Err(OverlayError::Poisoned)));
+    }
 
     #[test]
     fn recovery_residual_requires_equivalent_checkpoint() {

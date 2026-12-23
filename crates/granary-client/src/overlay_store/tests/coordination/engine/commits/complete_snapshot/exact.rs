@@ -433,15 +433,8 @@ async fn scoped(case: Case) {
         SyncTarget::Directory(None)
     };
     let result = published::published(&w.fixture, target, 70, SyncOptions::default()).await;
-    if matches!(case, Case::ExtraFile) {
-        assert_eq!(
-            result.map_err(|e| e.to_string()),
-            Err("overlay refused: projected residual unsupported".to_owned())
-        );
-    } else {
-        assert!(result.is_ok(), "scoped publication: {result:?}");
-        check_live(&w.fixture, &w.full);
-    }
+    assert!(result.is_ok(), "scoped publication: {result:?}");
+    check_live(&w.fixture, &w.full);
     let root = w
         .fixture
         .remote
@@ -608,6 +601,435 @@ async fn complete_snapshot_scoped_moved_selection_keeps_legacy_path() {
                 ("r", None, 0, false),
                 ("r/y", Some(Y), 12, false),
             ],
+        );
+    }
+}
+
+fn move_entry(f: &Fixture, from: &str, to: &str) {
+    record(
+        f,
+        Record::Move {
+            from: loc(from),
+            to: loc(to),
+        },
+    );
+}
+
+fn replace_entry(f: &Fixture, from: &str, to: &str) {
+    record(
+        f,
+        Record::Replace {
+            from: loc(from),
+            to: loc(to),
+        },
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_delete_after_unsynced_save_preserves_open_bytes() {
+    for (save, restart) in [(false, false), (true, false), (true, true)] {
+        let f = Fixture::new().await;
+        f.create("f", F);
+        let h = f.create("h", W);
+        published::hold(&f, "h");
+        let base = land(&f, 30).await;
+        published::write(&f, h, 0, Y);
+        let u = f.create("u", W);
+        published::hold(&f, "u");
+        if save {
+            replace_entry(&f, "u", "f");
+            delete(&f, "f", Some(u));
+        } else {
+            delete(&f, "u", Some(u));
+            delete(&f, "f", None);
+        }
+        let options = SyncOptions::default();
+        if restart {
+            f.store.lock().unwrap().fault_control().arm(
+                "sync.commit",
+                "before_submit",
+                1,
+                FaultAction::Fail,
+            );
+        }
+        let result = published::published(&f, SyncTarget::Stage(h), 70, options).await;
+        let f = if restart {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("SyncInjectedFault")
+            );
+            persist_content(&f);
+            published::settle_disk(&f.io);
+            let f = f.try_restart_at_published(2, base, false).await.unwrap();
+            let lane = f.engine.recover_commit(options).unwrap();
+            assert!(matches!(
+                budget::drive(&f, &lane, &mut Delay).await.outcome,
+                PublicationOutcome::Landed(_)
+            ));
+            f
+        } else {
+            result.unwrap();
+            assert_eq!(transaction(&f, |t| t.read_stage(u, 0, W.len())), W);
+            assert_eq!(transaction(&f, |t| t.read_stage(h, 0, Y.len())), Y);
+            f
+        };
+        let live: &[Row] = &[("h", Some(Y), 12, false)];
+        let mut head = live.to_vec();
+        if save {
+            head.push(("f", Some(F), 7, false));
+        }
+        check_root(&f, &f.remote.published.lock().unwrap()[&3], &head);
+        check_live(&f, live);
+        check_live(&f.restart_at_head().await, live);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_folder_removal_respects_projected_children_and_kind() {
+    for case in ["plain", "child", "kind", "moved"] {
+        let f = Fixture::new().await;
+        let mkdir = |path| {
+            record(
+                &f,
+                Record::Create {
+                    at: loc(path),
+                    kind: codec::CreateKind::Dir,
+                },
+            );
+        };
+        let rmdir = |path| {
+            record(
+                &f,
+                Record::Delete {
+                    at: loc(path),
+                    kind: codec::DeleteKind::Dir,
+                },
+            );
+        };
+        mkdir("d");
+        match case {
+            "kind" => {
+                f.create("g", F);
+            }
+            "moved" => {
+                f.create("d/c", F);
+            }
+            _ => {
+                mkdir("e");
+                f.create("d/c", F);
+            }
+        }
+        land(&f, 30).await;
+        let live: &[Row] = match case {
+            "kind" => {
+                let t = f.create("d/t", W);
+                delete(&f, "d/t", Some(t));
+                rmdir("d");
+                f.create("d", W);
+                replace_entry(&f, "g", "d");
+                &[("d", Some(F), 7, false)]
+            }
+            "moved" => {
+                let x = f.create("x", W);
+                delete(&f, "x", Some(x));
+                move_entry(&f, "d/c", "x");
+                move_entry(&f, "d", "b");
+                rmdir("b");
+                &[("x", Some(F), 7, false)]
+            }
+            _ => {
+                let stage = (case == "child").then(|| {
+                    let t = f.create("t", W);
+                    replace_entry(&f, "t", "d/c");
+                    t
+                });
+                delete(&f, "d/c", stage);
+                replace_entry(&f, "e", "d");
+                &[("d", None, 0, false)]
+            }
+        };
+        let result =
+            published::published(&f, SyncTarget::Directory(None), 70, SyncOptions::default()).await;
+        assert!(result.is_ok(), "{case}: {result:?}");
+        let head: &[Row] = match case {
+            "kind" => &[("d", None, 0, false), ("g", Some(F), 7, false)],
+            "moved" => &[("b", None, 0, false), ("b/c", Some(F), 7, false)],
+            "child" => &[
+                ("d", None, 0, false),
+                ("d/c", Some(F), 7, false),
+                ("e", None, 0, false),
+            ],
+            _ => live,
+        };
+        check_root(&f, &f.remote.published.lock().unwrap()[&3], head);
+        check_live(&f, live);
+        check_live(&f.restart_at_head().await, live);
+    }
+}
+
+/// Moves an unsynced file through f to g, optionally replacing f again.
+/// Returns the landed base and the stage now named g.
+async fn replacement_history(f: &Fixture, replace_again: bool) -> (Vec<u8>, u64) {
+    f.create("f", F);
+    f.create("s", Y);
+    let base = land(f, 30).await;
+    let u = f.create("u", W);
+    replace_entry(f, "u", "f");
+    move_entry(f, "f", "g");
+    if replace_again {
+        f.create("f", W);
+        replace_entry(f, "s", "f");
+    }
+    (base, u)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_residual_is_checked_before_the_first_send() {
+    for recovery in ["control", "file", "tree", "delete"] {
+        let f = Fixture::new().await;
+        let (_, u) = replacement_history(&f, recovery != "control").await;
+        let before = f.remote.publication_sends.lock().unwrap().len();
+        let result =
+            published::published(&f, SyncTarget::Directory(None), 70, SyncOptions::default()).await;
+        let sent = f.remote.publication_sends.lock().unwrap().len() - before;
+        if recovery == "control" {
+            result.unwrap();
+            assert_eq!(sent, 1);
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("projected residual unsupported"));
+        assert_eq!(
+            crate::sync_mount_error(&error),
+            granary_fuse::MountSyncError::Backend(granary_fuse::MountError::Io)
+        );
+        assert_eq!(sent, 0);
+        assert!(
+            !projected::lane_closed(&f),
+            "unsent projection held the lane"
+        );
+        let live: &[Row] = &[("f", Some(Y), 12, false), ("g", Some(W), 7, false)];
+        check_live(&f, live);
+        let expected = match recovery {
+            "tree" => {
+                land(&f, 90).await;
+                live
+            }
+            "file" => {
+                published::published(&f, SyncTarget::Stage(u), 90, SyncOptions::default())
+                    .await
+                    .unwrap();
+                live
+            }
+            _ => {
+                delete(&f, "g", Some(u));
+                published::published(&f, SyncTarget::Directory(None), 90, SyncOptions::default())
+                    .await
+                    .unwrap();
+                &[("f", Some(Y), 12, false)]
+            }
+        };
+        check_root(&f, &f.remote.published.lock().unwrap()[&3], expected);
+        check_live(&f.restart_at_head().await, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_rebase_checks_writes_before_dispatch() {
+    for path in ["other", "remote"] {
+        let f = Fixture::new().await;
+        let stage = f.create("x", W);
+        let faults = f.store.lock().unwrap().fault_control();
+        faults.arm("sync.commit", "before_submit", 1, FaultAction::Fail);
+        let options = SyncOptions::default();
+        let cut = published::published(&f, SyncTarget::Stage(stage), 70, options)
+            .await
+            .unwrap_err();
+        assert!(cut.to_string().contains("SyncInjectedFault"));
+        let lane = f.engine.recover_commit(options).unwrap();
+        rebase::foreign_head(&f, "remote").await;
+        faults.arm("sync.commit", "after_rebase", 1, FaultAction::Block);
+        let _resume = published::ResumeOnDrop(&faults);
+        let mut entropy = Entropy(80);
+        let mut delay = Delay;
+        let mut drive = Box::pin(f.engine.drive_commit(
+            &lane,
+            &mut entropy,
+            &mut delay,
+            RecoveryIntent::ExplicitRecovery,
+            options,
+        ));
+        hold_at_seam(&mut drive, &faults, "sync.commit", "after_rebase").await;
+        f.create(path, Y);
+        faults.resume();
+        let result = drive.await;
+        let sent = f.remote.publication_sends.lock().unwrap().len();
+        if path == "remote" {
+            assert_eq!(sent, 0, "{result:?}");
+            assert!(matches!(result, Err(CoordinationError::Fenced { .. })));
+        } else {
+            assert!(matches!(
+                result.unwrap().outcome,
+                PublicationOutcome::Landed(_)
+            ));
+            assert_eq!(sent, 1);
+            assert_eq!(published::local_file(&f, path).as_deref(), Some(Y));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_replacement_waits_for_an_excluded_move() {
+    for reused in [false, true] {
+        let f = Fixture::new().await;
+        record(
+            &f,
+            Record::Create {
+                at: loc("f"),
+                kind: codec::CreateKind::Dir,
+            },
+        );
+        f.create("g", F);
+        let h = f.create("h", W);
+        published::hold(&f, "h");
+        f.create("k", b"K");
+        land(&f, 30).await;
+        if reused {
+            let x = f.create("x", b"");
+            delete(&f, "x", Some(x));
+        }
+        move_entry(&f, "f", "x");
+        f.create("f", b"");
+        replace_entry(&f, "g", "f");
+        move_entry(&f, "f", "y");
+        replace_entry(&f, "k", "y");
+        published::write(&f, h, 0, Y);
+        published::published(&f, SyncTarget::Stage(h), 70, SyncOptions::default())
+            .await
+            .unwrap();
+        let live: &[Row] = &[
+            ("h", Some(Y), 12, false),
+            ("x", None, 0, false),
+            ("y", Some(b"K"), 1, false),
+        ];
+        let head: &[Row] = if reused {
+            &[
+                ("f", None, 0, false),
+                ("g", Some(F), 7, false),
+                ("h", Some(Y), 12, false),
+                ("k", Some(b"K"), 1, false),
+            ]
+        } else {
+            live
+        };
+        check_root(&f, &f.remote.published.lock().unwrap()[&3], head);
+        check_live(&f, live);
+        check_live(&f.restart_at_head().await, live);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_append_does_not_repeat_dispatch() {
+    for append in [false, true] {
+        let f = Fixture::new().await;
+        let file = f.create("file", F);
+        let log = f.create("log", W);
+        let faults = f.store.lock().unwrap().fault_control();
+        faults.arm_repeated(
+            "sync.commit",
+            "after_residual",
+            std::num::NonZeroU64::new(2).unwrap(),
+            FaultAction::Block,
+        );
+        let _resume = published::ResumeOnDrop(&faults);
+        let mut sync = Box::pin(published::published(
+            &f,
+            SyncTarget::Stage(file),
+            70,
+            SyncOptions::default(),
+        ));
+        hold_at_seam(&mut sync, &faults, "sync.commit", "after_residual").await;
+        if append {
+            published::write(&f, log, W.len() as u64, b"!");
+        }
+        faults.resume();
+        sync.await.unwrap();
+        assert_eq!(f.remote.publication_sends.lock().unwrap().len(), 1);
+        assert_eq!(
+            faults.sync_fired().len(),
+            1,
+            "repeated verification with append={append}"
+        );
+        let bytes: &[u8] = if append { b"W bytes!" } else { W };
+        assert_eq!(published::local_file(&f, "log").as_deref(), Some(bytes));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovered_unsupported_projection_releases_lane() {
+    for corrupt_charge in [false, true] {
+        let f = Fixture::new().await;
+        let (base, _) = replacement_history(&f, true).await;
+        let options = SyncOptions::default();
+        f.store.lock().unwrap().fault_control().arm(
+            "sync.commit",
+            "before_submit",
+            1,
+            FaultAction::Fail,
+        );
+        let before = f.remote.publication_sends.lock().unwrap().len();
+        let cut = published::published(&f, SyncTarget::Directory(None), 70, options)
+            .await
+            .unwrap_err();
+        assert!(cut.to_string().contains("SyncInjectedFault"));
+        persist_content(&f);
+        published::settle_disk(&f.io);
+        let f = f.try_restart_at_published(2, base, false).await.unwrap();
+        let lane = f.engine.recover_commit(options).unwrap();
+        if corrupt_charge {
+            f.store
+                .lock()
+                .unwrap()
+                .release_engine_graph(lane.charge())
+                .unwrap();
+        }
+        let error = Box::pin(f.engine.drive_commit(
+            &lane,
+            &mut Entropy(80),
+            &mut Delay,
+            RecoveryIntent::ExplicitRecovery,
+            options,
+        ))
+        .await
+        .unwrap_err();
+        let reason = if corrupt_charge {
+            "engine graph underflow"
+        } else {
+            "projected residual unsupported"
+        };
+        assert!(error.to_string().contains(reason), "{error:?}");
+        assert_eq!(f.remote.publication_sends.lock().unwrap().len(), before);
+        assert!(!projected::lane_closed(&f));
+        assert_eq!(
+            f.engine.commit_lane_for_test(),
+            (false, false),
+            "stale in-memory lane"
+        );
+        assert_eq!(f.engine.workspace_held_for_test(), 0);
+        // A restart with a retained publication defers ownership registration
+        // until the lane opens. A new commit needs that registration.
+        register(
+            &mut f.store.lock().unwrap(),
+            &mut f.remote.authority.lock().unwrap(),
+            2,
+        );
+        let root = land(&f, 90).await;
+        check_root(
+            &f,
+            &root,
+            &[("f", Some(Y), 12, false), ("g", Some(W), 7, false)],
         );
     }
 }

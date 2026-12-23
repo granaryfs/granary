@@ -1836,3 +1836,57 @@ async fn commit_fenced_progress_names_the_publication_and_stays_stale() {
         granary_fuse::MountSyncError::Backend(granary_fuse::MountError::Stale)
     );
 }
+
+/// Exercise the journal directly so the driver's outer timeout cannot
+/// intercept the expired attempt before the save checks its own deadline.
+#[tokio::test]
+async fn projected_dispatch_deadline_precedes_the_attempt_charge() {
+    for expired in [false, true] {
+        let f = Fixture::new().await;
+        let stage = f.create("file", b"sealed");
+        let options = SyncOptions::default();
+        let faults = f.store.lock().unwrap().fault_control();
+        faults.arm("sync.commit", "before_submit", 1, FaultAction::Fail);
+        let cut = published::published(&f, SyncTarget::Stage(stage), 70, options)
+            .await
+            .unwrap_err();
+        assert!(cut.to_string().contains("SyncInjectedFault"));
+        let lane = f.engine.recover_commit(options).unwrap();
+        let lane = if expired {
+            lane.with_deadline(TokioSyncRuntime.now())
+        } else {
+            lane
+        };
+        let mut record = saved(&f);
+        let generation = record.generation;
+        record.generation += 1;
+        let active = record.candidates.first_mut().unwrap();
+        record.phase = Phase::AwaitingAnswer {
+            candidate: active.number,
+            attempt: active.evidence.start().unwrap(),
+        };
+        let result = f
+            .engine
+            .replace_commit_record(&lane, generation, &record)
+            .await;
+        let progress = journal(&f)
+            .state
+            .commit_progress(&record.publication_id)
+            .unwrap();
+        assert_eq!(progress.attempts, u64::from(!expired), "{result:?}");
+        if expired {
+            assert_eq!(result.unwrap_err().reason, "intent refused: SyncDeadline");
+            assert_eq!(saved(&f).generation, generation);
+            assert!(f.remote.publication_sends.lock().unwrap().is_empty());
+            published::published(&f, SyncTarget::Directory(None), 90, options)
+                .await
+                .unwrap();
+            assert_eq!(
+                published::head_file(&f, "file").as_deref(),
+                Some(b"sealed".as_slice())
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
