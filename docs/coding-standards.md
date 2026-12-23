@@ -164,7 +164,7 @@ and ADR identifiers are append-only.
     reason = "…")]` with a reason a reviewer can check. A new filesystem
     call is an audit change: the gate's site count moves on purpose.
 
-18. **Structure follows ownership, not size.** A module holds one subject: the
+18. <a id="rule-18"></a>**Structure follows ownership, not size.** A module holds one subject: the
     invariant its items implement. An item belongs to the subject whose
     invariant it enforces, not to whichever caller uses it most. A file is split
     where two subjects meet at a seam that runs one way, never at a line count;
@@ -229,7 +229,7 @@ and ADR identifiers are append-only.
     in the commit message and the change's review record, where it is kept.
     Keeping it out of source is about where it belongs, not about hiding it.
 
-20. **New code reuses what exists and reads like its neighbours.** Before
+20. <a id="rule-20"></a>**New code reuses what exists and reads like its neighbours.** Before
     writing a helper, find the item that already does the job and call it; a
     second copy of a step drifts from the first, and the copy is where a
     later fix is missed. Where the existing item is private, widen it only as
