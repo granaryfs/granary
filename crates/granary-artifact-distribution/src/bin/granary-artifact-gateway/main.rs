@@ -4,6 +4,8 @@
 #![cfg(unix)]
 
 mod policy;
+#[cfg(test)]
+mod tests;
 
 use std::convert::Infallible;
 use std::io;

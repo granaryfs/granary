@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use granary_artifact_distribution::Catalog;
+use granary_artifact_distribution::{Catalog, token_digest};
 
 const USAGE: &str = "usage: granary-artifact-admin register CATALOG RECEIPT | select CATALOG SCOPE ADAPTER NAME EXPECTED_REVISION RECEIPT_ID | status CATALOG SCOPE ADAPTER NAME | credential-digest";
 
@@ -52,12 +52,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [command] if command == "credential-digest" => {
             let mut bytes = Vec::new();
             io::stdin().take(257).read_to_end(&mut bytes)?;
-            if !(32..=256).contains(&bytes.len()) || !bytes.iter().all(u8::is_ascii_hexdigit) {
-                return Err(
-                    "expected 32–256 hexadecimal characters without a newline on stdin".into(),
-                );
-            }
-            blake3::hash(&bytes).to_hex().to_string()
+            token_digest(&bytes)
+                .ok_or("expected 32–256 hexadecimal characters without a newline on stdin")?
+                .to_hex()
+                .to_string()
         }
         _ => return Err(USAGE.into()),
     };
