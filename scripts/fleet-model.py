@@ -77,6 +77,10 @@ Assumptions and approximations
 - Event times use integer nanoseconds. Arrivals, duration components and
   the horizon are rounded to the nearest nanosecond. Events at the horizon
   are included. One-second buckets include their opening boundary.
+- Events at one timestamp run in a fixed order: completed shield fills are
+  published first, then other events run in the order they were scheduled,
+  and permit-queue deadlines run last. A read arriving as a successful fill
+  completes therefore sees the retained range, whatever the WAN RTT.
 - Local cache hits consume zero modeled service time and add no bytes to
   the client layer's response_body_bytes or useful_bytes. This can
   understate warm-client latency and bytes served to the application.
@@ -108,6 +112,10 @@ outcomes (their sum is `active`).
 Both client latency distributions sample successful clients only. First
 data means a successful workload range, including a local hit.
 
+`peak_permit_queue` and `peak_permits_busy` are fleet-wide totals sampled
+after every event at a timestamp has run, so a read that arrives as
+another releases its permit at the same instant does not count as queued
+or as a second busy permit.
 `permit_reads_offered` counts attempts
 arriving for a permit, including retries. Offered attempts are admitted,
 still queued or shed at the horizon. Admitted attempts are completed or
@@ -143,6 +151,14 @@ bytes and memory budget for the working set. Requests exceeding
 shield_max_extent, shield_max_fills or shield_max_waiters_per_fill
 pass through to the origin. These three defaults follow the loopback
 fixture. Its retention caps of 64 entries and 1 MiB are excluded.
+Sharing follows the default unverified shield: any request with the same
+key and wire extent shares a fill or a retained range. A shield built with
+build_verified shares only exact frames in its authenticated release and
+sends any other range, including an overfetched one, to the origin
+(granary-store shield.rs `ShieldedStore::shielded_range`). For verified
+shields the projection can therefore undercount origin traffic: eight
+simultaneous identical reads with overfetch=2 make one backend GET here
+and eight there.
 The projection assumes ordinary owned delivery. A successful fill is
 published when the origin returns. The leader, each coalesced waiter and
 each retained hit hold their permits through independent copies at
@@ -243,6 +259,12 @@ UNAVAILABLE_RETRY_DELAY_NS = int(UNAVAILABLE_RETRY_DELAY_S * NS_PER_S)
 # granary-server/src/adapter.rs READ_TRANSIENT_PEAK_BYTES
 READ_TRANSIENT_PEAK_BYTES = 3 * DECLARED_MAX_EXTENT
 STORE_DISPATCH_DEADLINE_S = 30  # granary-server/src/config.rs STORE_DISPATCH_DEADLINE
+# Order of events at one timestamp. Fill publication comes first so a
+# same-instant arrival sees the retained range. Releases run before
+# deadlines so a permit freed at a queued read's deadline can admit it.
+FILL_PUBLICATION_EVENT = 0
+ORDINARY_EVENT = 1
+PERMIT_DEADLINE_EVENT = 2
 
 # One discovery LIST and six GETs before the 197 file reads from #157.
 # The four meta reads represent index, table, shard and sheaf.
@@ -549,10 +571,9 @@ class Fleet:
         self.clients = []
 
     # -- event plumbing -------------------------------------------------
-    def at(self, when, fn, *args, permit_deadline=False):
+    def at(self, when, fn, *args, rank=ORDINARY_EVENT):
         self.seq += 1
-        # Run same-instant releases before expiring queued reads.
-        heapq.heappush(self.events, (when, permit_deadline, self.seq, fn, args))
+        heapq.heappush(self.events, (when, rank, self.seq, fn, args))
 
     def bump(self, table):
         second = self.now // NS_PER_S
@@ -936,7 +957,6 @@ class Fleet:
             return
         process.queue.append(op)
         self.queued += 1
-        self.peak_queue = max(self.peak_queue, self.queued)
         if len(process.queue) == 1:
             self.arm_deadline(process)
 
@@ -944,7 +964,7 @@ class Fleet:
         if process.queue:
             head = process.queue[0]
             self.at(head.enqueued + PERMIT_WAIT_NS, self.deadline_fire, process, head,
-                    permit_deadline=True)
+                    rank=PERMIT_DEADLINE_EVENT)
 
     def deadline_fire(self, process, head):
         if not process.queue or process.queue[0] is not head:
@@ -961,7 +981,6 @@ class Fleet:
         process.busy += 1
         self.busy += 1
         self.permit_admissions += 1
-        self.peak_permits_busy = max(self.peak_permits_busy, self.busy)
         self.permit_waits.append(self.now - op.enqueued)
         op.dispatch_start = self.now
         if not self.p["shield"] or op.kind != "data":
@@ -1015,7 +1034,8 @@ class Fleet:
             self.backend_started(op)
         else:
             self.at(start, self.backend_started, op)
-        self.at(end, self.backend_done, op, process, fill_key)
+        rank = ORDINARY_EVENT if fill_key is None else FILL_PUBLICATION_EVENT
+        self.at(end, self.backend_done, op, process, fill_key, rank=rank)
 
     def backend_started(self, op):
         self.count_kind(self.counters["backend"], op)
@@ -1076,6 +1096,14 @@ class Fleet:
             self.client_response(op, ok)
 
     # -- run ------------------------------------------------------------
+    def sample_instant_peaks(self):
+        # Every event at this timestamp has run, so a read queued by an
+        # arrival and admitted by a same-instant release is not counted.
+        self.peak_queue = max(self.peak_queue, self.queued)
+        self.peak_permits_busy = max(self.peak_permits_busy, self.busy)
+        if self.response_starts:
+            self.sample_response_bytes()
+
     def sample_response_bytes(self):
         # Only processes that started a response could exceed their previous
         # usage. Sample after same-time deliveries have released their bytes.
@@ -1103,8 +1131,8 @@ class Fleet:
             self.now = when
             fn(*args)
             events += 1
-            if self.response_starts and (not self.events or self.events[0][0] != when):
-                self.sample_response_bytes()
+            if not self.events or self.events[0][0] != when:
+                self.sample_instant_peaks()
         if any(deadline <= horizon for deadline in self.seam_deadlines.values()):
             self.warn_seam_deadline()
         return self.result(events, installed)
