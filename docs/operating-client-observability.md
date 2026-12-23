@@ -512,11 +512,11 @@ The message carries the explanation. A test refuses a registered name with more
 segments than that, more than seven words, or a word such as `the`, `was` or
 `not` that turns it into a sentence.
 
-Releases up to `v0.0.1-trial.1` wrote longer names that repeated the message.
-The table maps each to the name that replaced it; `client.structure.walk` kept
-its name. A support bundle such a release wrote still passes the record check,
-which holds a record that carries an earlier name to the fields of the event
-that replaced it.
+Earlier clients, `v0.0.1-trial.1` among them, wrote longer names that repeated
+the message. The table maps each to the name that replaced it;
+`client.structure.walk` kept its name. The support bundle record check accepts
+an earlier name and holds its record to the fields of the event that replaced
+it.
 
 | earlier name | current name |
 |---|---|

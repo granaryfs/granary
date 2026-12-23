@@ -464,10 +464,10 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
     ("client.sync.registration_timing_unavailable", &["message"]),
 ];
 
-/// Client diagnostic names written before the short identifiers, each with the
-/// event that now carries it. An archive an earlier client wrote still names
-/// these; such a record is held to its current event's key set. The operator
-/// document publishes the same table.
+/// Earlier client diagnostic names, each with the current event that replaces
+/// it. An archive an earlier client wrote names these, and such a record is held
+/// to the current event's key set. The operator document publishes the same
+/// table.
 const RENAMED_EVENTS: &[(&str, &str)] = &[
     (
         "client.cache.journal.is.broken.after.a.failed.reopen.mid",

@@ -105,9 +105,8 @@ fn recode(kind: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// The pinned logs golden predates the short diagnostic names, so its last
-/// record keeps an earlier name: the vector stays byte-identical and shows that
-/// an archive an earlier client wrote still decodes.
+/// The records of the pinned logs golden. The last one carries an earlier
+/// diagnostic name, so decoding the golden also covers such a name.
 const LOG_RECORDS: [&str; 6] = [
     "{\"level\":\"ERROR\",\"target\":\"granary_client::event\",\"event\":\"op.failed\",\"kind\":\"fsync\",\"class\":\"io\",\"spans\":[{\"name\":\"op\",\"op\":\"cor-2a2a2a2a2a2a2a2a\",\"kind\":\"commit\"}]}\n",
     "{\"level\":\"WARN\",\"event\":\"log.record_refused\",\"reason\":\"record_too_large\"}\n",
@@ -1095,13 +1094,8 @@ fn bundle_manifest_and_archive_bounds_and_determinism() {
     );
 }
 
-/// An archive an earlier client wrote names its diagnostics by their earlier
-/// names. Each earlier name is a distinct name no current event uses, it maps
-/// to a current event, and a record carrying it passes or fails the check
-/// exactly as the current name's record does.
-/// Each earlier client diagnostic name with the event-specific keys its record
-/// carried, copied from the record registry at `930bfd7f` (before the short
-/// names). The shared traced keys come first in every set.
+/// Each earlier client diagnostic name with the event's own keys that a record
+/// of it may carry. The keys every traced record may carry are left out.
 const EARLIER_KEY_SETS: [(&str, &str); 105] = [
     (
         "client.a.cache.dir.is.present.but.a.transport.down",
@@ -1516,6 +1510,9 @@ const EARLIER_KEY_SETS: [(&str, &str); 105] = [
     ),
 ];
 
+/// Each earlier diagnostic name is distinct, is no current event's name and
+/// maps to a current event of its own. A record under it may carry exactly the
+/// keys pinned for it in `EARLIER_KEY_SETS`, and a key outside them is refused.
 #[test]
 fn earlier_diagnostic_names_check_against_their_current_event() {
     let events: Vec<&str> = bundle_record_events().collect();
