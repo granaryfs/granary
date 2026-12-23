@@ -119,7 +119,7 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
             "elapsed_ms",
         ],
     ),
-    ("client.cache.journal_orphaned", &["message"]),
+    ("client.cache.journal_appends_stopped", &["message"]),
     ("client.cache.journal_flush_failed", &["message", "error"]),
     ("client.cache.compaction_failed", &["message", "error"]),
     (
@@ -410,7 +410,7 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
         "client.cache.index_grew_during_read",
         &["message", "path", "len", "what"],
     ),
-    ("client.cache.crash_journal_missing", &["message", "root"]),
+    ("client.cache.journal_missing", &["message", "root"]),
     (
         "client.cache.open_txn_orphan_stuck",
         &["message", "path", "error"],
@@ -471,7 +471,7 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
 const RENAMED_EVENTS: &[(&str, &str)] = &[
     (
         "client.cache.journal.is.broken.after.a.failed.reopen.mid",
-        "client.cache.journal_orphaned",
+        "client.cache.journal_appends_stopped",
     ),
     (
         "client.cache.journal.flush.failed.records.stay.buffered",
@@ -807,7 +807,7 @@ const RENAMED_EVENTS: &[(&str, &str)] = &[
     ),
     (
         "client.cache.snapshot.present.with.no.journal.a.creation.crash",
-        "client.cache.crash_journal_missing",
+        "client.cache.journal_missing",
     ),
     (
         "client.cache.writer.open.an.orphaned.txn.entry.could.not",

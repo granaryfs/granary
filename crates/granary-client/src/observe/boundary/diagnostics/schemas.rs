@@ -12,7 +12,7 @@ static CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_META);
 pub(super) static CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.journal_orphaned",
+        "client.cache.journal_appends_stopped",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1396,7 +1396,7 @@ static CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_SITE: DefaultCall
     DefaultCallsite::new(&CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_META);
 pub(super) static CACHE_SNAPSHOT_PRESENT_WITH_NO_JOURNAL_A_CREATION_CRASH_META: Metadata<'static> =
     Metadata::new(
-        "client.cache.crash_journal_missing",
+        "client.cache.journal_missing",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -1919,7 +1919,7 @@ pub(in crate::observe::boundary) fn domain(
     text: &str,
 ) -> Option<bool> {
     Some(match meta.name() {
-        "client.cache.journal_orphaned" => match name {
+        "client.cache.journal_appends_stopped" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "Cache journal appends stopped after a journal replacement attempt failed. Some cache changes may be missing from the on-disk index."
@@ -2592,7 +2592,7 @@ pub(in crate::observe::boundary) fn domain(
             "what" => matches!(text, "snapshot" | "journal" | "other"),
             _ => false,
         },
-        "client.cache.crash_journal_missing" => match name {
+        "client.cache.journal_missing" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "cache snapshot present with no journal. Recreating an empty journal"
@@ -2788,7 +2788,7 @@ pub(in crate::observe::boundary) fn path_class(
             | "client.cache.locked_read_only"
             | "client.mount.shutdown_cache_close_failed"
             | "client.mount.drop_cache_close_failed"
-            | "client.cache.crash_journal_missing",
+            | "client.cache.journal_missing",
             "root",
         ) => Some("<cache-root>"),
         (

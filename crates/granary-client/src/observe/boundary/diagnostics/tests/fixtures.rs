@@ -203,7 +203,10 @@ pub(super) fn structure_walk(outcome: WalkOutcome) -> OperatorDiagnostic {
 }
 
 pub(super) const INVENTORY: &[(&str, &[&str])] = &[
-    ("client.cache.journal_orphaned", &["event", "message"]),
+    (
+        "client.cache.journal_appends_stopped",
+        &["event", "message"],
+    ),
     (
         "client.cache.journal_flush_failed",
         &["event", "message", "error"],
@@ -573,7 +576,7 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
         &["event", "message", "path", "len", "what"],
     ),
     (
-        "client.cache.crash_journal_missing",
+        "client.cache.journal_missing",
         &["event", "message", "root"],
     ),
     (

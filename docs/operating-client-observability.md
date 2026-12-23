@@ -520,7 +520,7 @@ that replaced it.
 
 | earlier name | current name |
 |---|---|
-| `client.cache.journal.is.broken.after.a.failed.reopen.mid` | `client.cache.journal_orphaned` |
+| `client.cache.journal.is.broken.after.a.failed.reopen.mid` | `client.cache.journal_appends_stopped` |
 | `client.cache.journal.flush.failed.records.stay.buffered` | `client.cache.journal_flush_failed` |
 | `client.cache.compaction.failed.journal.left.uncompacted` | `client.cache.compaction_failed` |
 | `client.cache.journal.buffer.exceeded.its.cap.under.sustained.free` | `client.cache.journal_buffer_overflow` |
@@ -604,7 +604,7 @@ that replaced it.
 | `client.cold.rebuild.walk.snapshot.rewrite.and.journal.reset.refused` | `client.rebuild.rewrite_low_space` |
 | `client.cache.index.file.exceeds.the.size.bound.treating.it` | `client.cache.index_oversized` |
 | `client.cache.index.file.grew.past.the.size.bound.between` | `client.cache.index_grew_during_read` |
-| `client.cache.snapshot.present.with.no.journal.a.creation.crash` | `client.cache.crash_journal_missing` |
+| `client.cache.snapshot.present.with.no.journal.a.creation.crash` | `client.cache.journal_missing` |
 | `client.cache.writer.open.an.orphaned.txn.entry.could.not` | `client.cache.open_txn_orphan_stuck` |
 | `client.cache.writer.open.swept.orphaned.txn.staging.files` | `client.cache.open_txn_swept` |
 | `client.gran.mount.unmount.failed.falling.back.to.a.lazy` | `client.mount.unmount_failed` |
