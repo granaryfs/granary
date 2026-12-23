@@ -77,7 +77,8 @@ pub struct ReleaseRequest {
     pub epoch: u64,
     /// The instance token of the sending process.
     pub instance: [u8; INSTANCE_LEN],
-    /// The generation released: everything at or below it.
+    /// The generation released. An accepted release ends this instance's row
+    /// even if the row holds a higher generation, which the row then keeps.
     pub generation: u64,
 }
 
@@ -408,8 +409,8 @@ fn register_superseded(req: &RegisterRequest, rec: &Receipt) -> Result<(), Disag
 }
 
 /// A `200` to a release: the row is this instance's, released, at the
-/// released generation or above (a release of g releases everything at or
-/// below g, and the row records the higher of g and what it held).
+/// released generation or above (the row records the higher of the released
+/// generation and the one it held).
 fn released(req: &ReleaseRequest, rec: &Receipt) -> Result<(), Disagreement> {
     writer_matches(rec, req.writer)?;
     epoch_is(rec, req.epoch)?;

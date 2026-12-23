@@ -348,6 +348,7 @@ fn intent_registration_binding_and_release_max_preserve_historical_grant() {
         409,
         Some(ErrorToken::IntentSuperseded),
     );
+    assert!(!p.rows.get(&[1; 16]).unwrap().root.is_empty());
     for g in [9, 10, 12, 11, u64::MAX - 1] {
         let rel = release(&p, 1, g);
         let old_g = p.rows.get(&[1; 16]).unwrap().receipt.generation;
@@ -359,6 +360,12 @@ fn intent_registration_binding_and_release_max_preserve_historical_grant() {
                 p.rows.get(&[1; 16]).unwrap().grant
             ),
             (g.max(old_g), grant)
+        );
+        let row = p.rows.get(&[1; 16]).unwrap();
+        assert_eq!(
+            (row.root.is_empty(), row.receipt.state),
+            (true, ReceiptState::Released),
+            "a release of generation {g} ends the row and clears its root"
         );
     }
     run(

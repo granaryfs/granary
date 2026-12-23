@@ -249,8 +249,9 @@ fn a_registration_bound_is_this_instances_live_row_at_this_generation_with_anoth
     );
 }
 
-/// A release of g releases everything at or below g: the receipt is this
-/// process's, released, at g or above (the row keeps the higher generation).
+/// A release ends this instance's row whatever generation it names: the
+/// receipt is this process's, released, at the released generation or above
+/// (the row keeps the higher generation).
 #[test]
 fn a_release_200_needs_a_released_receipt_at_this_generation_or_above() {
     let good = gone(writer(W), GEN);

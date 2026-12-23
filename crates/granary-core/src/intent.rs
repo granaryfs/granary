@@ -453,8 +453,9 @@ pub struct Release {
     pub epoch: u64,
     /// The instance token of the sending process.
     pub instance: [u8; INSTANCE_LEN],
-    /// The generation released, in `1..=u64::MAX - 1`: everything at or below
-    /// it.
+    /// The generation released, in `1..=u64::MAX - 1`. An accepted release ends
+    /// this instance's row and clears its root, even if the row holds a higher
+    /// generation. The row keeps the higher of the two generations.
     pub generation: u64,
 }
 
