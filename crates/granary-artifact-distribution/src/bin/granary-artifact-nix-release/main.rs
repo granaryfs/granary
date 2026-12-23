@@ -6,7 +6,6 @@
 //! The pre-start stop check can refuse publication. A stop recorded between
 //! that check and spawn lets the child start and finish, then withholds the receipt.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
@@ -14,15 +13,19 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use granary_artifact_distribution::nix_release::cli::{AcceptedOptions, ReleaseOptions, into_text};
 use granary_artifact_distribution::nix_release::gran_publish::{
     Connection, GranHost, GranProcess, GranPublisher, LandedRelease, PublishConfig, StreamOutput,
     validate_key_seed, validate_publisher_key,
 };
 use granary_artifact_distribution::nix_release::narinfo::TrustedPublicKey;
+use granary_artifact_distribution::nix_release::stoppable_nix::{
+    StoppableNix, exit_status, process_host, stop_error,
+};
 use granary_bench::json::Json;
 use granary_bench::nix_closure::plan::ClosurePlan;
 use granary_bench::nix_closure::preflight::{
-    self, CommandOutput, LeakedRoot, NixHost, ProcessHost, Program, PublicationReceipt, Published,
+    self, CommandOutput, LeakedRoot, NixHost, ProcessHost, PublicationReceipt, Published,
 };
 use granary_bench::nix_closure::store_path::StoreBasename;
 use granary_core::{hash::GrainId, root::VolumeName};
@@ -53,6 +56,22 @@ of the same signal can coalesce.
 If removing the verification directory fails, the command exits nonzero
 and reports that the release was verified.";
 
+const OPTIONS: AcceptedOptions = AcceptedOptions {
+    single: &[
+        "--nix-bin",
+        "--gran",
+        "--writer-dir",
+        "--volume",
+        "--key-seed",
+        "--publisher-key",
+        "--endpoint",
+        "--output-dir",
+    ],
+    repeated: &["--pin"],
+    switches: &[],
+    unknown: "unknown release option. See --help",
+};
+
 #[derive(Debug)]
 struct Args {
     nix_bin: PathBuf,
@@ -69,65 +88,14 @@ struct Args {
 
 impl Args {
     fn parse(raw: Vec<OsString>) -> Result<Self, String> {
-        let mut args = raw.into_iter();
-        let mut single = BTreeMap::new();
-        let mut pins = Vec::new();
-        let mut roots = Vec::new();
-        let mut trusted_public_keys = Vec::new();
-        while let Some(flag) = args.next() {
-            let Some(
-                name @ ("--nix-bin"
-                | "--gran"
-                | "--writer-dir"
-                | "--volume"
-                | "--key-seed"
-                | "--publisher-key"
-                | "--endpoint"
-                | "--pin"
-                | "--root"
-                | "--trusted-public-key"
-                | "--output-dir"),
-            ) = flag.to_str()
-            else {
-                return Err("unknown release option. See --help".into());
-            };
-            let value = args
-                .next()
-                .filter(|arg| !arg.is_empty() && !arg.as_encoded_bytes().starts_with(b"--"))
-                .ok_or_else(|| format!("{name} needs a value"))?;
-            match name {
-                "--pin" => pins.push(text(name, value)?),
-                "--trusted-public-key" => trusted_public_keys.push(
-                    text(name, value)?
-                        .parse()
-                        .map_err(|e| format!("{name}: {e}"))?,
-                ),
-                "--root" => roots.push(
-                    StoreBasename::from_store_path(&text(name, value)?)
-                        .map_err(|e| format!("--root: {e}"))?,
-                ),
-                _ => {
-                    if single.insert(name.to_owned(), value).is_some() {
-                        return Err(format!("duplicate {name}"));
-                    }
-                }
-            }
-        }
-
-        if roots.is_empty() || trusted_public_keys.is_empty() {
-            return Err("at least one --root and --trusted-public-key are required".into());
-        }
-        TrustedPublicKey::validate_set(&trusted_public_keys)?;
-        let mut need = |name: &str| {
-            single
-                .remove(name)
-                .ok_or_else(|| format!("{name} is required"))
-        };
-        let endpoint = text("--endpoint", need("--endpoint")?)?;
+        let mut options = ReleaseOptions::parse(raw, &OPTIONS)?;
+        let pins = options.take_repeated("--pin");
+        let mut need = |name| options.take_required(name);
+        let endpoint = into_text("--endpoint", need("--endpoint")?)?;
         let connection = Connection::new(endpoint, pins)?;
-        let publisher = text("--publisher-key", need("--publisher-key")?)?;
+        let publisher = into_text("--publisher-key", need("--publisher-key")?)?;
         validate_publisher_key(&publisher)?;
-        let volume = VolumeName::new(text("--volume", need("--volume")?)?)
+        let volume = VolumeName::new(into_text("--volume", need("--volume")?)?)
             .map_err(|e| format!("--volume: {e}"))?;
         Ok(Self {
             nix_bin: need("--nix-bin")?.into(),
@@ -145,44 +113,30 @@ impl Args {
             key_seed: need("--key-seed")?.into(),
             publisher,
             connection,
-            roots,
-            trusted_public_keys,
             output_dir: need("--output-dir")?.into(),
+            roots: options.roots,
+            trusted_public_keys: options.trusted_public_keys,
         })
     }
 }
 
-fn text(flag: &str, value: OsString) -> Result<String, String> {
-    value
-        .into_string()
-        .map_err(|_| format!("{flag} needs a UTF-8 value"))
-}
-
-#[derive(Clone)]
-struct Stoppable<'a, H> {
-    host: H,
-    interrupts: &'a Interrupts,
-}
-
-impl<H: NixHost> NixHost for Stoppable<'_, H> {
-    fn check_stop(&self) -> io::Result<()> {
-        self.interrupts.check_stop()?;
+/// Wraps a Nix host so that a recorded stop refuses the preflight's next step.
+fn stoppable_nix<N: NixHost>(
+    host: N,
+    interrupts: &Interrupts,
+) -> StoppableNix<N, impl Fn() -> io::Result<()> + Clone> {
+    StoppableNix::new(host, move || {
+        interrupts.check_stop()?;
         #[cfg(test)]
-        tests::nix_stop_checked(self.interrupts);
-        self.host.check_stop()
-    }
+        tests::nix_stop_checked(interrupts);
+        Ok(())
+    })
+}
 
-    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
-        self.host.run(program, args)
-    }
-
-    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<u64> {
-        self.host.restage(object, dest)
-    }
-
-    fn remove_root(&mut self, link: &Path) -> io::Result<()> {
-        self.host.remove_root(link)
-    }
+/// The gran host, refusing to start a command once a stop is recorded.
+struct Stoppable<'a, G> {
+    host: G,
+    interrupts: &'a Interrupts,
 }
 
 /// Check for a recorded stop before handing off to the gran host. A stop
@@ -221,8 +175,7 @@ type HostVerifier = fn(
 fn native_hosts(args: &mut Args) -> Result<Hosts<ProcessHost, HostVerifier>, String> {
     validate_key_seed(&args.key_seed)?;
     Ok(Hosts {
-        nix: ProcessHost::new(args.nix_bin.join("nix"), args.nix_bin.join("nix-store"))
-            .map_err(|error| format!("nix client: {error}"))?,
+        nix: process_host(&args.nix_bin)?,
         gran: GranProcess::new(args.gran.clone()),
         verify: verify_on_host,
     })
@@ -257,10 +210,7 @@ where
         &PublishConfig,
     ) -> Result<Option<String>, String>,
 {
-    let mut nix = Stoppable {
-        host: hosts.nix,
-        interrupts,
-    };
+    let mut nix = stoppable_nix(hosts.nix, interrupts);
 
     let out = &create_protected_output(&args.output_dir)?;
     let roots_dir = out.join("roots");
@@ -402,7 +352,7 @@ fn verify_and_write_receipt(
         )
     })?;
     if let ReceiptWrite::Stopped(cleanup) = written {
-        let reason = stopped(Interrupts::stop_error());
+        let reason = stopped(stop_error());
         return Err(match cleanup {
             Ok(()) => reason,
             Err(error) => format!("{reason}. Removing {TEMP_RECEIPT_FILE} failed: {error}"),
@@ -677,7 +627,7 @@ fn finish(interrupts: &Interrupts, result: &Result<PublicationReceipt, String>) 
             stderr,
             "granary-artifact-nix-release: interrupted by {signal}"
         );
-        interrupts::exit_status(signal)
+        exit_status(signal)
     } else {
         u8::from(result.is_err())
     }

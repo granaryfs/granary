@@ -8,14 +8,18 @@
 //! - [`narinfo`]: parsing the cache's per-object metadata.
 //! - [`release`]: checking the generated cache and descriptor against the plan.
 //! - [`gran_publish`]: publishing the cache and verifying the served tree in one pinned mount.
+//! - [`cli`], [`regular_file`] and [`stoppable_nix`]: argument, input and stop
+//!   handling shared by the publisher and checker executables.
 
 use granary_bench::nix_closure::{MAX_DIAGNOSTICS, hash, path_info, plan, preflight, store_path};
 
 mod cache_url;
+pub mod cli;
 pub mod gran_publish;
 pub mod narinfo;
-mod regular_file;
+pub mod regular_file;
 pub mod release;
+pub mod stoppable_nix;
 
 #[cfg(test)]
 mod tests;

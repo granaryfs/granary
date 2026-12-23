@@ -20,7 +20,8 @@
 //!    keeps the whole closure alive: Nix's collector keeps the closure of
 //!    every root.
 //! 3. `nix path-info --json --json-format 2 --recursive <roots>`, parsed and
-//!    planned. Enumeration happens only after every root is held.
+//!    planned by [`plan_path_info`]. Enumeration happens only after every
+//!    root is held.
 //! 4. For a staged run only: each object is re-dumped as a canonical NAR and
 //!    restored under the staging root (symlinks and exec bits as the NAR
 //!    records them), its NAR length compared with `narSize`, and
@@ -300,6 +301,32 @@ pub fn dry_run(
     with_roots(host, roots_dir, roots, |host| enumerate(host, roots))
 }
 
+/// A planned closure restaged and found representable, not published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    /// The plan.
+    pub plan: ClosurePlan,
+    /// What was staged.
+    pub staged: Vec<StagedObject>,
+}
+
+/// Steps 1–4 and 6: hold the roots, plan, restage under `stage_root`,
+/// check, release. This is [`stage_and_publish`] without the publisher:
+/// both run the same steps in the same order, so a closure this refuses is
+/// one the publisher refuses before publishing. `roots_dir` and
+/// `stage_root` follow the [`stage_and_publish`] contract.
+#[must_use]
+pub fn stage(
+    host: &mut impl NixHost,
+    roots_dir: &Path,
+    stage_root: &Path,
+    roots: &[StoreBasename],
+) -> Report<Staged> {
+    with_roots(host, roots_dir, roots, |host| {
+        restage_and_check(host, stage_root, roots)
+    })
+}
+
 /// Steps 1–6: hold the roots, plan, restage under `stage_root`, check,
 /// publish once, release. `roots_dir` follows the [`dry_run`] contract.
 ///
@@ -316,12 +343,7 @@ pub fn stage_and_publish(
     publisher: &mut impl ClosurePublisher,
 ) -> Report<Published> {
     with_roots(host, roots_dir, roots, |host| {
-        let plan = enumerate(host, roots)?;
-        for object in plan.objects() {
-            restage_one(host, stage_root, object)?;
-        }
-        check_stop(host, "check staging")?;
-        let staged = staging::check(stage_root, &plan).map_err(PreflightError::Staging)?;
+        let Staged { plan, staged } = restage_and_check(host, stage_root, roots)?;
         check_stop(host, "publish")?;
         let receipt = publisher
             .publish(stage_root, &plan)
@@ -413,18 +435,7 @@ fn with_roots<H: NixHost, T>(
     body: impl FnOnce(&mut H) -> Result<T, PreflightError>,
 ) -> Report<T> {
     let prepared = (|| {
-        if roots.is_empty() {
-            return Err(PreflightError::Plan(PlanError {
-                problems: vec![plan::Problem::NoRoots],
-                total: 1,
-            }));
-        }
-        if let Some(root) = roots
-            .iter()
-            .find(|root| Path::new(root.as_str()).extension() == Some(OsStr::new("drv")))
-        {
-            return Err(PreflightError::DerivationRoot(root.clone()));
-        }
+        check_roots(roots)?;
         check_client(host)?;
         root_scope(roots_dir).map_err(|error| PreflightError::Command {
             step: "create GC root directory",
@@ -581,13 +592,69 @@ fn acquire(
     Ok(())
 }
 
+/// Refuse an empty root request and a derivation root before any command
+/// runs, so [`plan_path_info`] refuses them as the preflight does.
+fn check_roots(roots: &[StoreBasename]) -> Result<(), PreflightError> {
+    if roots.is_empty() {
+        return Err(PreflightError::Plan(PlanError {
+            problems: vec![plan::Problem::NoRoots],
+            total: 1,
+        }));
+    }
+    if let Some(root) = roots
+        .iter()
+        .find(|root| Path::new(root.as_str()).extension() == Some(OsStr::new("drv")))
+    {
+        return Err(PreflightError::DerivationRoot(root.clone()));
+    }
+    Ok(())
+}
+
 fn enumerate(
     host: &mut impl NixHost,
     roots: &[StoreBasename],
 ) -> Result<ClosurePlan, PreflightError> {
     let out = succeed(host, "path-info", Program::Nix, &argv::path_info(roots))?;
-    let entries = path_info::parse(&out.stdout).map_err(PreflightError::PathInfo)?;
+    plan_path_info(roots, &out.stdout)
+}
+
+/// Step 3 without the command: parse one [`argv::path_info`] answer and
+/// plan the closure of `roots` from it.
+///
+/// The preflight plans every closure through this function, and a checker
+/// that reads an answer captured elsewhere uses it to apply the same root,
+/// schema and completeness rules to the same bytes. Roots are checked first,
+/// as the preflight checks them before running any command.
+///
+/// # Errors
+/// [`PreflightError::Plan`] when no root is requested,
+/// [`PreflightError::DerivationRoot`] when a root is a derivation,
+/// [`PreflightError::PathInfo`] when the answer is not a format-2 document
+/// over the store directory, and [`PreflightError::Plan`] when the closure
+/// is refused.
+pub fn plan_path_info(
+    roots: &[StoreBasename],
+    answer: &[u8],
+) -> Result<ClosurePlan, PreflightError> {
+    check_roots(roots)?;
+    let entries = path_info::parse(answer).map_err(PreflightError::PathInfo)?;
     plan::plan(roots, entries).map_err(PreflightError::Plan)
+}
+
+/// Steps 3 and 4 while the roots are held: plan, restage every object,
+/// then check the staged tree.
+fn restage_and_check(
+    host: &mut impl NixHost,
+    stage_root: &Path,
+    roots: &[StoreBasename],
+) -> Result<Staged, PreflightError> {
+    let plan = enumerate(host, roots)?;
+    for object in plan.objects() {
+        restage_one(host, stage_root, object)?;
+    }
+    check_stop(host, "check staging")?;
+    let staged = staging::check(stage_root, &plan).map_err(PreflightError::Staging)?;
+    Ok(Staged { plan, staged })
 }
 
 fn restage_one(

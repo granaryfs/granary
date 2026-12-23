@@ -16,6 +16,7 @@ use std::time::Duration;
 use granary_artifact_distribution::nix_release::gran_publish::{
     MountHost, MountSession, MountedEntry, MountedTree, verify_mounted_release,
 };
+use granary_bench::nix_closure::preflight::Program;
 use nix::sys::pthread::{pthread_kill, pthread_self};
 use nix::sys::signal::{SigSet, Signal, kill, raise};
 use nix::sys::wait::{WaitPidFlag, waitpid};
@@ -23,8 +24,8 @@ use nix::unistd::Pid;
 
 use super::*;
 use crate::{
-    Args, GranHost as _, GranProcess, ProcessHost, Program, PublicationReceipt, Stoppable,
-    StoreBasename, TEMP_RECEIPT_FILE, finish, preflight,
+    Args, GranHost as _, GranProcess, ProcessHost, PublicationReceipt, Stoppable, StoreBasename,
+    TEMP_RECEIPT_FILE, finish, preflight, stoppable_nix,
     tests::{
         PUBLISH_EXIT_BY_SIGNAL, PUBLISH_EXIT_NONZERO, ROOT, ReleaseFixture,
         STOP_AFTER_RECEIPT_CLAIM, Scratch, assert_absent, assert_no_receipt, assert_receipt,
@@ -851,10 +852,7 @@ fn root_acquisition(
 ) -> Result<PublicationReceipt, String> {
     let roots = dir.join("roots");
     fs::create_dir(&roots).unwrap();
-    let mut nix = Stoppable {
-        host: root_acquisition_host(dir, create_link),
-        interrupts,
-    };
+    let mut nix = stoppable_nix(root_acquisition_host(dir, create_link), interrupts);
     let root = StoreBasename::from_store_path(ROOT).unwrap();
     // The observer sends to this thread, which stays alive until it joins.
     #[cfg_attr(

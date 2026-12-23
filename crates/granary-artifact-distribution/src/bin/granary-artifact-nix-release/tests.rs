@@ -4,6 +4,7 @@
 use super::*;
 use granary_bench::nix_closure::path_info::{Entry, NarHash, ObjectInfo};
 use granary_bench::nix_closure::plan::plan;
+use granary_bench::nix_closure::preflight::Program;
 use nix::sys::signal::{Signal, raise};
 
 #[path = "../../nix_release/tests/publication_report.rs"]
@@ -648,16 +649,6 @@ fn refused_receipt(
     error
 }
 
-#[track_caller]
-pub(super) fn qualified_version(program: Program, args: &[OsString]) -> CommandOutput {
-    assert_eq!(args, preflight::argv::version());
-    CommandOutput {
-        status: Some(0),
-        stdout: format!("{}\n", program.qualified_version()).into_bytes(),
-        stderr: Vec::new(),
-    }
-}
-
 pub(super) fn write_test_receipt(
     out: &Path,
     landed: &Published,
@@ -734,10 +725,7 @@ impl NixHost for Restage {
 #[test]
 fn stoppable_nix_checks_for_stop_and_delegates_restage() {
     let interrupts = Interrupts::default();
-    let mut nix = Stoppable {
-        host: Restage::default(),
-        interrupts: &interrupts,
-    };
+    let mut nix = stoppable_nix(Restage::default(), &interrupts);
     let dir = Scratch::new();
     let dest = dir.0.join("restored");
     let object = StoreBasename::from_store_path(ROOT).unwrap();
@@ -755,12 +743,12 @@ fn stoppable_nix_checks_for_stop_and_delegates_restage() {
 #[test]
 fn stoppable_nix_propagates_wrapped_stop_refusal() {
     let interrupts = Interrupts::default();
-    let nix = Stoppable {
-        host: Restage {
+    let nix = stoppable_nix(
+        Restage {
             stop_requested: true,
         },
-        interrupts: &interrupts,
-    };
+        &interrupts,
+    );
 
     let error = nix.check_stop().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Other);
