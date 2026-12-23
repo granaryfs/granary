@@ -728,6 +728,7 @@ async fn remote_state<R: RootStore + BinStore>(
     state_from_head(remote, volume, head, &bytes, &trusted).await
 }
 
+/// Authenticates the head and loads its binmap with successor counters.
 pub(crate) async fn state_from_head<R: BinStore>(
     remote: &R,
     volume: &VolumeName,
@@ -737,7 +738,18 @@ pub(crate) async fn state_from_head<R: BinStore>(
 ) -> Result<RemoteState, PublishError> {
     let vol = volume.as_str();
     let doc = crypto::check_head(bytes, vol, head, trusted).map_err(|e| head_err(head, e))?;
-    let state = state_from_doc(remote, volume, head, bytes, &doc).await?;
+    state_from_checked_head(remote, bytes, &doc, || Ok(())).await
+}
+
+/// Loads a head verified by `check_head` and reserves its successor counters.
+pub(crate) async fn state_from_checked_head<R: BinStore>(
+    remote: &R,
+    bytes: &[u8],
+    doc: &root::RootDoc,
+    before_read: impl Fn() -> Result<(), RootStoreError>,
+) -> Result<RemoteState, PublishError> {
+    let head = doc.seq;
+    let state = state_from_doc(remote, &doc.volume, bytes, doc, before_read).await?;
     Ok(RemoteState {
         // ENFORCE THE SEQ RESERVATION ON WRITES, and it is not a nicety. Seq
         // `u64::MAX` is reserved and can never be a head, so the next seq
@@ -787,33 +799,36 @@ pub(crate) async fn state_from_published<R: BinStore>(
     remote: &R,
     root: &crate::sync::PublishedRoot,
 ) -> Result<PublishedBinmap, PublishError> {
-    let state = state_from_doc(remote, root.volume(), root.seq(), root.bytes(), root.doc()).await?;
+    let state = state_from_doc(remote, root.volume(), root.bytes(), root.doc(), || Ok(())).await?;
     Ok(PublishedBinmap {
         known: state.known,
         bins: state.bins,
     })
 }
 
-/// The metadata reads behind a checked head: the binmap index, bin table and
-/// every shard, validated on the way in. `doc` is the document `check_head`
-/// returned for `bytes`, so every caller has checked the bytes first. The
-/// counters describe the root read; `state_from_head` replaces them with the
-/// next write's reservations.
-async fn state_from_doc<R: BinStore>(
+/// Reads and validates a checked root's binmap without reserving a successor.
+/// `doc` is the document `check_head` returned for `bytes`. The counters
+/// describe the root read. The caller can check its deadline before each
+/// read, including when several requests complete in a single poll.
+pub(crate) async fn state_from_doc<R: BinStore>(
     remote: &R,
     volume: &VolumeName,
-    head: u64,
     bytes: &[u8],
     doc: &root::RootDoc,
+    before_read: impl Fn() -> Result<(), RootStoreError>,
 ) -> Result<RemoteState, PublishError> {
     let vol = volume.as_str();
+    let head = doc.seq;
+    before_read()?;
     let index_bytes = fetch_meta(remote, vol, head, "binmap index", &doc.binmap_index).await?;
     let index = binmap::decode_binmap_index(&index_bytes).map_err(decode_err("binmap index"))?;
+    before_read()?;
     let table_bytes = fetch_meta(remote, vol, head, "bin table", &index.bin_table).await?;
     let bins = binmap::decode_bin_table(&table_bytes).map_err(decode_err("bin table"))?;
     let bin_count = u32::try_from(bins.len()).unwrap_or(u32::MAX);
     let mut known = BTreeMap::new();
     for (shard_index, shard_id) in index.shards.iter().enumerate() {
+        before_read()?;
         let shard_bytes = fetch_meta(remote, vol, head, "binmap shard", shard_id).await?;
         let entries = binmap::decode_shard(&shard_bytes).map_err(decode_err("binmap shard"))?;
         // The bounds a shard cannot check alone: ordinals against the

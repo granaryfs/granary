@@ -1286,6 +1286,7 @@ pub(super) fn saved_admission_refusal(record: &Submission) -> Option<(PublishRef
     Some((refusal, active))
 }
 
+/// Continues a retained submission through its journal and dispatch barriers.
 #[expect(
     clippy::too_many_lines,
     reason = "one serialized continuation loop exposes every journal-before-network cut"
@@ -1454,13 +1455,15 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                 preparation::prepare(p, &objects, base, &record.frozen, writer).await
             }
             .await;
+            // A live journal also holds verified objects, but a broken
+            // remote chain must return to its driver as an unresolved result.
+            let lost_store = p
+                .journal
+                .recovered()
+                .is_some_and(|set| !set.verifies_frozen);
             let owned = match prepared {
                 Ok(c) => c,
-                Err(error @ RecoveryError::RemoteIntegrity(_))
-                    if p.journal.recovered().is_some() =>
-                {
-                    return Err(error);
-                }
+                Err(error @ RecoveryError::RemoteIntegrity(_)) if lost_store => return Err(error),
                 Err(RecoveryError::Journal(crate::PublicationStoreError {
                     kind: crate::PublicationStoreErrorKind::RemoteIntegrity,
                     ..
@@ -1478,7 +1481,7 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                         kind: crate::PublicationStoreErrorKind::Corrupt,
                         ..
                     }),
-                ) if p.journal.recovered().is_some() => return Err(error),
+                ) if lost_store => return Err(error),
                 Err(error @ RecoveryError::Journal(_)) if attempts.is_some() => return Err(error),
                 Err(e) => {
                     return Ok(result(

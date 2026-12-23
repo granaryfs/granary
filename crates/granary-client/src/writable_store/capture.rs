@@ -131,6 +131,7 @@ pub(super) fn lost() -> CoordinationError {
     OverlayError::CaptureCoverageLost.into()
 }
 
+/// Reads an object and verifies its bytes against its id.
 pub(super) fn object(source: &dyn GrainSource, id: GrainId) -> Result<Vec<u8>, CoordinationError> {
     let bytes = source.get(&id).map_err(|_| lost())?;
     if GrainId::of(&bytes) != id {

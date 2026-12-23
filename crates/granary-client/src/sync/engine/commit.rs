@@ -1020,7 +1020,7 @@ where
             })
             .await
             .map_err(|_| refused("SyncMaterializationLost"))??;
-        // Rebase verification restores the foreign closure before the landed
+        // Rebase verification restores the foreign structure before the landed
         // manifest walk; the ordinary finisher verifies it again before install.
         self.verify_commit_record(
             &record,

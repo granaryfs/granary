@@ -262,6 +262,8 @@ async fn commit_reporting_does_not_treat_a_provider_conflict_as_overlapping_name
     );
 }
 
+/// A missing grain masks a conflict until repair succeeds. Recomputing
+/// the candidate never counts as another rebase attempt.
 #[tokio::test]
 async fn commit_reporting_does_not_count_candidate_recomputation_as_a_rebase_attempt() {
     let f = Fixture::new().await;
@@ -285,6 +287,23 @@ async fn commit_reporting_does_not_count_candidate_recomputation_as_a_rebase_att
     record.candidates.push(candidate);
     let generation = record.generation;
     record.generation += 1;
+    f.content
+        .objects
+        .lock()
+        .unwrap()
+        .remove(&GrainId::of(b"sealed"))
+        .unwrap();
+    *f.remote.objects.get_failure.lock().unwrap() = Some("range");
+    let unavailable = f
+        .engine
+        .replace_commit_record(&lane, generation, &record)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unavailable.kind,
+        crate::PublicationStoreErrorKind::Unavailable
+    );
+    *f.remote.objects.get_failure.lock().unwrap() = None;
     let error = f
         .engine
         .replace_commit_record(&lane, generation, &record)

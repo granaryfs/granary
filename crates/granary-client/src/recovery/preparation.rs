@@ -153,6 +153,7 @@ enum Item {
     Grain(GrainId, u32),
 }
 
+/// Authenticates the frozen root and restores objects unless the merge does so itself.
 pub(super) async fn reconstruct<T: AuthorityTransport, J: PublicationJournal>(
     p: &mut RecoveryParts<'_, T, J>,
     volume: &VolumeName,
@@ -167,7 +168,12 @@ pub(super) async fn reconstruct<T: AuthorityTransport, J: PublicationJournal>(
         p.publisher_keys,
     )
     .map_err(|_| RecoveryError::Invalid("untrusted frozen root"))?;
-    if p.journal.recovered().is_some() {
+    if let Some(objects) = p.journal.recovered() {
+        // The live lane verifies both inputs under one workspace budget.
+        // prepare checks its resulting verified set before packing.
+        if objects.verifies_frozen {
+            return Ok(VerifiedObjects::default());
+        }
         let state = publish::state_from_head(
             p.transport,
             volume,
@@ -213,6 +219,7 @@ pub(crate) async fn read_closure<T: granary_core::binstore::BinStore, L: GrainSo
     read_closure_charged(remote, local, keys, volume, manifest, frozen, |_| Ok(())).await
 }
 
+/// Verifies the full closure, charging retained nodes and fetched grains.
 pub(super) async fn read_closure_charged<
     T: granary_core::binstore::BinStore,
     L: GrainSource + ?Sized,
@@ -238,7 +245,7 @@ pub(super) async fn read_closure_charged<
         if let (Some(length), Some(&verified_length)) = (length, objects.verified_lengths.get(&id))
         {
             if verified_length != length as usize {
-                return Err(RecoveryError::Invalid("frozen grain length mismatch"));
+                return Err(RecoveryError::Invalid("grain length mismatch"));
             }
             continue;
         }
@@ -268,7 +275,7 @@ pub(super) async fn read_closure_charged<
                         .as_ref()
                         .ok_or(RecoveryError::Invalid("missing frozen index"))?;
                     (
-                        fetch_mapped(remote, state, &mut codec, &id, cap).await?,
+                        fetch_mapped(remote, state, &mut codec, &id, cap, || Ok(())).await?,
                         true,
                     )
                 }
@@ -283,7 +290,7 @@ pub(super) async fn read_closure_charged<
         }
         if let Some(length) = length {
             if bytes.len() != length as usize {
-                return Err(RecoveryError::Invalid("frozen grain length mismatch"));
+                return Err(RecoveryError::Invalid("grain length mismatch"));
             }
         } else if expanded.insert(id) {
             work.extend(children(&bytes)?);
@@ -299,8 +306,9 @@ pub(super) async fn read_closure_charged<
         .map_err(|_| RecoveryError::Invalid("invalid frozen manifest structure"))?;
     Ok(objects)
 }
-/// One object's mapped extent from `state`'s signed binmap, its declared
-/// expansion checked against `cap` before the codec allocates it. A short
+/// Fetches one mapped extent, checking admission before each range request.
+/// The signed binmap selects the frame. Its declared expansion is checked
+/// against `cap` before the codec allocates it. A short
 /// answer is never stitched: the whole extent is read once more, as the
 /// [`BinStore::get_bin_range`](granary_core::binstore::BinStore::get_bin_range)
 /// contract asks, and an extent still short, or one answered long, is the
@@ -311,6 +319,7 @@ async fn fetch_mapped<T: granary_core::binstore::BinStore>(
     codec: &mut GrainCodec,
     id: &GrainId,
     cap: u32,
+    before_read: impl Fn() -> Result<(), granary_core::rootstore::RootStoreError>,
 ) -> Result<Vec<u8>, RecoveryError> {
     let entry = state
         .known
@@ -320,10 +329,12 @@ async fn fetch_mapped<T: granary_core::binstore::BinStore>(
         .bins
         .get(entry.bin_ordinal as usize)
         .ok_or(RecoveryError::Invalid("frozen bin ordinal"))?;
+    before_read()?;
     let mut frame = remote
         .get_bin_range(digest, entry.offset, entry.comp_len)
         .await?;
     if frame.len() < entry.comp_len as usize {
+        before_read()?;
         frame = remote
             .get_bin_range(digest, entry.offset, entry.comp_len)
             .await?;
@@ -365,51 +376,17 @@ pub(super) async fn load_structure<T: granary_core::binstore::BinStore, J: Publi
     state: &RemoteState,
     manifest: GrainId,
 ) -> Result<BTreeMap<GrainId, u32>, RecoveryError> {
-    let mut codec = GrainCodec::new().map_err(|_| RecoveryError::Invalid("codec unavailable"))?;
     let mut nodes = BTreeMap::new();
-    let mut grains = BTreeMap::new();
-    let mut work = vec![manifest];
-    while let Some(id) = work.pop() {
-        if nodes.contains_key(&id) {
-            continue;
-        }
-        if !state.known.contains_key(&id) {
-            return Err(RecoveryError::Invalid("structure node unmapped"));
-        }
-        let bytes = match journal.get(&id) {
-            Ok(bytes) if GrainId::of(&bytes) == id => bytes,
-            Ok(_) | Err(GrainSourceError::Missing(_) | GrainSourceError::Corrupt(_)) => {
-                fetch_mapped(
-                    remote,
-                    state,
-                    &mut codec,
-                    &id,
-                    manifest::MANIFEST_NODE_MAX_BYTES,
-                )
-                .await?
-            }
-            Err(_) => return Err(RecoveryError::Invalid("local content read failed")),
-        };
-        if bytes.len() > manifest::MANIFEST_NODE_MAX_BYTES as usize || GrainId::of(&bytes) != id {
-            return Err(RecoveryError::Invalid(
-                "structure node hash or cap mismatch",
-            ));
-        }
-        if !crate::sync::contained(&bytes, &state.known) {
-            return Err(RecoveryError::Invalid("structure reference unmapped"));
-        }
-        for item in children(&bytes)? {
-            match item {
-                Item::Node(child) => work.push(child),
-                Item::Grain(grain, length) => {
-                    grains.insert(grain, length);
-                }
-            }
-        }
-        nodes.insert(id, bytes);
-    }
-    manifest::validate_dir_tree(&manifest, &|id| nodes.get(id).cloned())
-        .map_err(|_| RecoveryError::Invalid("invalid structure manifest"))?;
+    let grains = read_structure(
+        remote,
+        journal,
+        state,
+        manifest,
+        &mut nodes,
+        None,
+        || Ok(()),
+    )
+    .await?;
     for (id, bytes) in nodes {
         for (size, file) in files(&bytes)? {
             let payload = manifest::node::file_payload(size, &file)
@@ -420,6 +397,98 @@ pub(super) async fn load_structure<T: granary_core::binstore::BinStore, J: Publi
         }
         journal.put_recovered(&id, &bytes)?;
         recovered(journal)?.verified.insert(id, bytes.len());
+    }
+    Ok(grains)
+}
+
+/// Validates a mapped tree, trusting nodes already in `nodes` as verified,
+/// and returns the lengths of its unopened file grains.
+/// Start each operation with an empty map. Each root checks all mappings,
+/// including references in nodes reused from an earlier call.
+/// A live rebase charges new encoded nodes before insertion and reserves
+/// entry slots per path before the caller expands the validated tree.
+pub(crate) async fn read_structure<T: granary_core::binstore::BinStore, L: GrainSource + ?Sized>(
+    remote: &T,
+    local: &L,
+    state: &RemoteState,
+    manifest: GrainId,
+    nodes: &mut BTreeMap<GrainId, Vec<u8>>,
+    budget: Option<&crate::sync::Budget<'_, ()>>,
+    before_read: impl Fn() -> Result<(), granary_core::rootstore::RootStoreError>,
+) -> Result<BTreeMap<GrainId, u32>, RecoveryError> {
+    use std::collections::btree_map::Entry;
+    let mut codec = GrainCodec::new().map_err(|_| RecoveryError::Invalid("codec unavailable"))?;
+    let mut seen = BTreeSet::new();
+    let mut grains = BTreeMap::new();
+    let mut work = vec![manifest];
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if !state.known.contains_key(&id) {
+            return Err(RecoveryError::Invalid("structure node unmapped"));
+        }
+        let bytes = match nodes.entry(id) {
+            Entry::Occupied(node) => node.into_mut(),
+            Entry::Vacant(node) => {
+                let bytes = match local.get(&id) {
+                    Ok(bytes) if GrainId::of(&bytes) == id => bytes,
+                    Ok(_) | Err(GrainSourceError::Missing(_) | GrainSourceError::Corrupt(_)) => {
+                        fetch_mapped(
+                            remote,
+                            state,
+                            &mut codec,
+                            &id,
+                            manifest::MANIFEST_NODE_MAX_BYTES,
+                            &before_read,
+                        )
+                        .await?
+                    }
+                    Err(_) => return Err(RecoveryError::Invalid("local content read failed")),
+                };
+                if bytes.len() > manifest::MANIFEST_NODE_MAX_BYTES as usize
+                    || GrainId::of(&bytes) != id
+                {
+                    return Err(RecoveryError::Invalid(
+                        "structure node hash or cap mismatch",
+                    ));
+                }
+                if let Some(budget) = budget {
+                    budget
+                        .charge_reserved(bytes.len() as u64)
+                        .map_err(|_| RecoveryError::Refused("SyncWorkspaceExhausted"))?;
+                }
+                node.insert(bytes)
+            }
+        };
+        if !crate::sync::contained(bytes, &state.known) {
+            return Err(RecoveryError::Invalid("structure reference unmapped"));
+        }
+        for item in children(bytes)? {
+            match item {
+                Item::Node(child) => work.push(child),
+                Item::Grain(grain, length) => {
+                    if grains
+                        .insert(grain, length)
+                        .is_some_and(|old| old != length)
+                    {
+                        return Err(RecoveryError::Invalid("grain length mismatch"));
+                    }
+                }
+            }
+        }
+    }
+    let totals = manifest::validate_dir_tree(&manifest, &|id| nodes.get(id).cloned())
+        .map_err(|_| RecoveryError::Invalid("invalid structure manifest"))?;
+    if let Some(budget) = budget {
+        // A shared directory expands once per path in the overlay.
+        let bytes = usize::try_from(totals.entries)
+            .ok()
+            .and_then(|n| n.checked_mul(std::mem::size_of::<crate::OverlayEntry>()))
+            .ok_or(RecoveryError::Refused("SyncWorkspaceExhausted"))?;
+        budget
+            .charge_reserved(bytes as u64)
+            .map_err(|_| RecoveryError::Refused("SyncWorkspaceExhausted"))?;
     }
     Ok(grains)
 }
@@ -437,6 +506,36 @@ fn files(bytes: &[u8]) -> Result<Vec<(u64, FileGrains)>, RecoveryError> {
             _ => None,
         })
         .collect())
+}
+
+/// Verifies a novel grain against its mapped ID and exact length.
+/// The flag distinguishes a fetched replacement from an intact local copy.
+pub(crate) async fn read_novel<T: granary_core::binstore::BinStore, L: GrainSource>(
+    remote: &T,
+    local: &L,
+    prepared: &RemoteState,
+    codec: &mut GrainCodec,
+    id: GrainId,
+    length: u32,
+    before_read: impl Fn() -> Result<(), granary_core::rootstore::RootStoreError>,
+) -> Result<(Vec<u8>, bool), RecoveryError> {
+    if !prepared.known.contains_key(&id) {
+        return Err(RecoveryError::Invalid("novel grain unmapped"));
+    }
+    let (bytes, fetched) = match local.get(&id) {
+        Ok(bytes) if GrainId::of(&bytes) == id => (bytes, false),
+        Ok(_) | Err(GrainSourceError::Missing(_) | GrainSourceError::Corrupt(_)) => (
+            fetch_mapped(remote, prepared, codec, &id, length, before_read).await?,
+            true,
+        ),
+        Err(_) => return Err(RecoveryError::Invalid("local content read failed")),
+    };
+    if bytes.len() != length as usize || (fetched && GrainId::of(&bytes) != id) {
+        return Err(RecoveryError::Invalid(
+            "novel grain hash or length mismatch",
+        ));
+    }
+    Ok((bytes, fetched))
 }
 
 /// Store the prepared root's file grains that its parent's binmap lacks,
@@ -462,21 +561,8 @@ pub(super) async fn stage_novel<T: granary_core::binstore::BinStore, J: Publicat
         if total > bound {
             return Err(RecoveryError::Refused("SyncWorkspaceExhausted"));
         }
-        if !prepared.known.contains_key(&id) {
-            return Err(RecoveryError::Invalid("novel grain unmapped"));
-        }
-        let bytes = match journal.get(&id) {
-            Ok(bytes) if GrainId::of(&bytes) == id => bytes,
-            Ok(_) | Err(GrainSourceError::Missing(_) | GrainSourceError::Corrupt(_)) => {
-                fetch_mapped(remote, prepared, &mut codec, &id, length).await?
-            }
-            Err(_) => return Err(RecoveryError::Invalid("local content read failed")),
-        };
-        if bytes.len() != length as usize || GrainId::of(&bytes) != id {
-            return Err(RecoveryError::Invalid(
-                "novel grain hash or length mismatch",
-            ));
-        }
+        let (bytes, _) =
+            read_novel(remote, journal, prepared, &mut codec, id, length, || Ok(())).await?;
         journal.put_recovered(&id, &bytes)?;
         recovered(journal)?.verified.insert(id, bytes.len());
     }
@@ -491,7 +577,14 @@ pub(super) fn check_recovered<J: PublicationJournal>(
     head: &BTreeMap<GrainId, granary_core::binmap::ShardEntry>,
     manifest: GrainId,
 ) -> Result<VerifiedObjects, RecoveryError> {
-    let verified = recovered(journal)?.verified.clone();
+    let objects = recovered(journal)?;
+    // Each live merge supplies a fresh set. Lost-store recovery accumulates
+    // evidence across roots and may need it again on the next attempt.
+    let verified = if objects.verifies_frozen {
+        std::mem::take(&mut objects.verified)
+    } else {
+        objects.verified.clone()
+    };
     let source: &J = journal;
     let admitted = |id: &GrainId| head.contains_key(id) || verified.contains_key(id);
     manifest::validate_dir_tree(&manifest, &|id| {

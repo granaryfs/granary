@@ -532,6 +532,27 @@ fn get_on_tampered_bytes_is_corrupt() {
     assert!(matches!(err, StoreError::Corrupt { id: got } if got == id));
 }
 
+/// Losing a classified leaf during repair leaves the verified replacement installed.
+#[test]
+fn repair_replaces_a_leaf_removed_before_verification() {
+    let dir = ScratchDir::new();
+    let store = Store::open(&dir.0).unwrap();
+    let bytes = b"repair";
+    let id = GrainId::of(bytes);
+    store.put(&id, bytes).unwrap();
+    store.repair(&id, bytes).unwrap();
+    let path = store.object_path(&id);
+    crate::fsguard::DIRECTORY_OPEN_HOOK.with_borrow_mut(|hook| {
+        *hook = Some((
+            path.parent().unwrap().to_owned(),
+            Box::new(move || std::fs::remove_file(path).unwrap()),
+        ));
+    });
+    store.repair(&id, bytes).unwrap();
+    assert!(crate::fsguard::DIRECTORY_OPEN_HOOK.with_borrow(Option::is_none));
+    assert_eq!(store.get(&id).unwrap(), bytes);
+}
+
 #[test]
 fn stored_object_permissions_are_0444() {
     let dir = ScratchDir::new();

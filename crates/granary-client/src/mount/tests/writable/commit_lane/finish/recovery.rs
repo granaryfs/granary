@@ -611,6 +611,95 @@ fn recover_finishing_commit_still_obeys_the_command_deadline() {
     );
 }
 
+/// Repairs the capture's own file from its signed mapping when necessary.
+#[test]
+fn landing_recovery_leaves_inherited_file_grains_cold() {
+    for damage in ["intact", "missing", "corrupt"] {
+        let (_, stopped) = recorded_landing(crate::SyncProfile::DurablePrepared, &[], DIRTY, 0);
+        let inherited = GrainId::of(FILE_CONTENT);
+        let own = GrainId::of(DIRTY);
+        let path = super::residual::object_path(&stopped, own);
+        let open = || Store::open(&stopped.paths.store).unwrap();
+        assert!(!open().has(&inherited));
+        assert_eq!(open().get(&own).unwrap(), DIRTY);
+        if damage != "intact" {
+            std::fs::remove_file(&path).unwrap();
+            if damage == "corrupt" {
+                std::fs::write(&path, vec![0; DIRTY.len()]).unwrap();
+            }
+        }
+        recover_stopped(&stopped, crate::FaultControl::default()).unwrap();
+        assert_eq!(open().get(&own).unwrap(), DIRTY, "{damage}");
+        assert!(
+            !open().has(&inherited),
+            "landing repair fetched an inherited grain"
+        );
+    }
+}
+
+/// A landing with long inherited names fits at the captured graph charge.
+/// One byte below it, the finisher reports both sides of the comparison.
+#[test]
+fn landing_recovery_uses_the_captured_graph_charge() {
+    let names: Vec<_> = (0..12).map(|i| format!("{i:0200}")).collect();
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), FILE_CONTENT))
+        .collect();
+    let mut rows = Vec::new();
+    for delta in [65536, 0, -1] {
+        let tree = PublishedTree::publish_with_files("v", &files);
+        let mut fixture = EngineMount::with_tree(Paths::new(), tree);
+        create(fixture.ready.backend_for_test(), "a", DIRTY);
+        let lane = fixture.construct(70).unwrap();
+        let needed = lane.charge();
+        let limit = needed.checked_add_signed(delta).unwrap();
+        fixture
+            .faults
+            .arm("sync.commit", "before_replace", 1, crate::FaultAction::Fail);
+        assert!(fixture.drive(&lane, 80).is_err());
+        assert_eq!(fixture.fired(), [("sync.commit", "before_replace", 1)]);
+        let stopped = stop(fixture);
+        let (result, log) = recover_with_paused_finish_delays(&stopped, Default::default(), limit);
+        let reported = log.lines().any(|line| {
+            line.contains("sync.workspace_exhausted")
+                && line.contains(&format!("\"needed\":{needed}"))
+                && line.contains(&format!("\"limit\":{limit}"))
+        });
+        rows.push((result.err().map(|error| error.to_string()), reported));
+    }
+    assert_eq!(
+        rows,
+        [
+            (None, false),
+            (None, false),
+            (Some("intent refused: SyncWorkspaceExhausted".into()), true),
+        ]
+    );
+}
+
+/// Neither intact nor restored file bytes consume a cumulative landing allowance.
+#[test]
+fn landing_recovery_accepts_local_grains_larger_than_the_workspace() {
+    let bytes = vec![7; granary_core::thresh::MAX_GRAIN];
+    for (workspace, missing) in [(16_777_216, false), (1_048_576, false), (1_048_576, true)] {
+        let (_, stopped) = recorded_landing(crate::SyncProfile::DurablePrepared, &[], &bytes, 0);
+        let own = GrainId::of(&bytes);
+        let open = || Store::open(&stopped.paths.store).unwrap();
+        assert_eq!(open().get(&own).unwrap().len(), bytes.len());
+        if missing {
+            std::fs::remove_file(super::residual::object_path(&stopped, own)).unwrap();
+        }
+        let (result, _) =
+            recover_with_paused_finish_delays(&stopped, Default::default(), workspace);
+        assert!(
+            result.is_ok(),
+            "workspace={workspace}, missing={missing}: {result:?}"
+        );
+        assert_eq!(open().get(&own).unwrap().len(), bytes.len());
+    }
+}
+
 #[test]
 fn recovery_command_and_shared_finish_observe_configured_workspace() {
     for command in [false, true] {

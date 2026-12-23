@@ -734,6 +734,22 @@ impl Store {
     /// # Errors
     /// [`StoreError::Io`] for a foreign or unclassifiable leaf, or an I/O failure.
     pub(crate) fn put(&self, id: &GrainId, bytes: &[u8]) -> Result<bool, StoreError> {
+        self.put_inner(id, bytes, false)
+    }
+
+    /// Restores an absent object or atomically replaces a hash-corrupt regular
+    /// file. A valid object stays in place. If an existing leaf exceeds
+    /// `META_MAX_BYTES`, repair returns an error and leaves the file in place.
+    /// Other read errors propagate.
+    pub(crate) fn repair(&self, id: &GrainId, bytes: &[u8]) -> Result<(), StoreError> {
+        if GrainId::of(bytes) != *id {
+            return Err(StoreError::Corrupt { id: *id });
+        }
+        self.put_inner(id, bytes, true).map(|_| ())
+    }
+
+    /// Writes through a held fanout directory and reports whether it wrote.
+    fn put_inner(&self, id: &GrainId, bytes: &[u8], repair: bool) -> Result<bool, StoreError> {
         debug_assert_eq!(GrainId::of(bytes), *id);
         let dest = self.object_path(id);
         let (fanout, leaf) = dest.parent().zip(dest.file_name()).ok_or_else(|| {
@@ -751,6 +767,12 @@ impl Store {
             )]);
         })?;
         match classify_object_leaf(&directory, leaf).map_err(io_err("classify object leaf"))? {
+            ObjectLeaf::Regular if repair => match self.get(id) {
+                Ok(_) => return Ok(false),
+                Err(StoreError::Corrupt { .. }) => {}
+                Err(StoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            },
             ObjectLeaf::Regular => return Ok(false),
             ObjectLeaf::Foreign => {
                 crate::observe::OperatorDiagnostic::store_put_an_object_leaf_is_not_a_regular()
@@ -784,6 +806,8 @@ impl Store {
                 "an object path has no fanout parent",
             ))
         })?;
+        #[cfg(test)]
+        crate::fsguard::before_directory_open(fanout);
         let directory = self.open_fanout(fanout, false).inspect_err(|error| {
             if !matches!(error, StoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound) {
                 crate::observe::OperatorDiagnostic::store_get_the_object_fanout_is_not_a_real(

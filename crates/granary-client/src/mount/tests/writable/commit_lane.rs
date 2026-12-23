@@ -1208,10 +1208,9 @@ fn deep_grain(nodes: &BTreeMap<GrainId, Vec<u8>>) -> GrainId {
         .expect("the deep file is an inline-grain file in one leaf")
 }
 
-/// The id behind each range read logged since the last drain, in read order
-/// and with repeats, resolved through the binmap they were read with.
+/// Resolves logged ranges through their binmap in read order, including repeats.
 fn ids_read(
-    fixture: &EngineMount,
+    ranges: &[([u8; DIGEST_LEN], u64, u32)],
     known: &BTreeMap<GrainId, granary_core::binmap::ShardEntry>,
     bins: &[[u8; DIGEST_LEN]],
 ) -> Vec<GrainId> {
@@ -1222,12 +1221,11 @@ fn ids_read(
             ((digest, entry.offset, entry.comp_len), entry.id)
         })
         .collect();
-    fixture
-        .take_ranges()
-        .into_iter()
+    ranges
+        .iter()
         .map(|extent| {
             by_extent
-                .get(&extent)
+                .get(extent)
                 .copied()
                 .unwrap_or_else(|| panic!("a range read outside the binmap: {extent:?}"))
         })
@@ -1443,7 +1441,7 @@ fn view_context_rebuild_fetches_only_new_nodes() {
     let rebuilt = fixture
         .rebuild(start.clone(), &head, &content)
         .unwrap_or_else(|error| panic!("the rebuild of C: {error}"));
-    let read = ids_read(&fixture, &binmap.known, &binmap.bins);
+    let read = ids_read(&fixture.take_ranges(), &binmap.known, &binmap.bins);
     assert_eq!(
         (
             read.len(),
@@ -1708,7 +1706,7 @@ fn view_context_rebuild_fetches_a_node_whose_stored_copy_is_corrupt() {
             context.pin_nodes.get(&manifest_root) == head_nodes.get(&manifest_root),
         )
     });
-    let root_reads = ids_read(&fixture, &binmap.known, &binmap.bins)
+    let root_reads = ids_read(&fixture.take_ranges(), &binmap.known, &binmap.bins)
         .into_iter()
         .filter(|id| *id == manifest_root)
         .count();

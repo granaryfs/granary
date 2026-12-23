@@ -103,11 +103,34 @@ fn submission_path(stopped: &Stopped) -> std::path::PathBuf {
         .join(format!("{}.sub", input.volume.as_str()))
 }
 
+/// Decodes the stopped mount's durable submission.
 fn retained(stopped: &Stopped) -> submission::Submission {
     submission::decode(&std::fs::read(submission_path(stopped)).unwrap()).unwrap()
 }
 
-fn object_path(stopped: &Stopped, id: GrainId) -> std::path::PathBuf {
+/// Command recovery installs the already landed candidate without publishing again.
+#[test]
+fn recovery_installs_a_recorded_rebased_landing() {
+    for remote in [&[][..], &["remote.txt"][..]] {
+        let (_, stopped) = recorded_landing(crate::SyncProfile::DurablePrepared, remote, DIRTY, 0);
+        let record = retained(&stopped);
+        let submission::Phase::Complete(done) = record.phase else {
+            panic!("landing missing")
+        };
+        let candidate = record.candidates.iter().find(|c| c.id == done.id).unwrap();
+        assert_eq!(candidate.number > 1, !remote.is_empty());
+        let before = publications(&stopped);
+        recover_stopped(&stopped, crate::FaultControl::default()).unwrap();
+        let (header, _) = captured_records(&stopped.paths, &input(&stopped.tree, &stopped.paths));
+        assert_eq!(
+            (header.base_seq, publications(&stopped)),
+            (done.seq, before)
+        );
+    }
+}
+
+/// Locates a captured object in the stopped mount's store.
+pub(super) fn object_path(stopped: &Stopped, id: GrainId) -> std::path::PathBuf {
     let hex = id.digest_hex();
     stopped
         .paths

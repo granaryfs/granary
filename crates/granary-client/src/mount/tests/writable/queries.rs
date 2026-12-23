@@ -3132,7 +3132,8 @@ fn writable_clean_completion_observed_missing_bytes_require_refetch() {
     clippy::disallowed_methods,
     reason = "damage only a fixture-owned CAS leaf after warming verified bytes"
 )]
-fn damage_query_grain(paths: &Paths, id: GrainId, corrupt: bool) {
+/// Corrupts or removes a stored fixture grain.
+pub(super) fn damage_query_grain(paths: &Paths, id: GrainId, corrupt: bool) {
     let digest = id.digest_hex();
     let path = paths.store.join("objects").join(&digest[..2]).join(digest);
     if corrupt {
