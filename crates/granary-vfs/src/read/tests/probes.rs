@@ -683,12 +683,12 @@ fn understated_cum_unpacked_len_measured() {
     );
 }
 
-/// Q6 — the one-grain-at-a-time memory contract. `unsafe_code = forbid`
-/// rules out a counting global allocator, so this observes allocator BLOCK
-/// REUSE: if each grain is dropped before the next is fetched, the same
-/// distinctively-sized block comes back.
+/// Q6 — checks buffer address reuse across sixteen single-grain fetches.
+/// The fetcher cannot observe when its `Vec<u8>` drops. `unsafe_code = "forbid"`
+/// rules out implementing a counting global allocator here. The four-address
+/// limit allows for allocator variation and cannot establish peak residency.
 #[test]
-fn at_most_one_grain_is_resident() {
+fn sixteen_single_grain_fetches_use_at_most_four_buffer_addresses() {
     let grain_len = 70_001_u32;
     let refs = (0_u8..16)
         .map(|n| GrainRef {
@@ -730,9 +730,7 @@ fn at_most_one_grain_is_resident() {
     assert_eq!(fetch.pointers.len(), 16, "sixteen grains fetched");
     assert!(
         distinct.len() <= 4,
-        "each grain must be dropped before the next is fetched, so the \
-         allocator hands back the same block; {} distinct addresses out of \
-         16 fetches means grains were held at once",
+        "expected at most four distinct buffer addresses in 16 fetches, got {}",
         distinct.len()
     );
 }

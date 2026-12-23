@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 struct ScratchDir(PathBuf);
 
 impl ScratchDir {
+    /// Creates a fresh scratch directory or fails the test on a name collision.
     fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         #[expect(
@@ -42,8 +43,14 @@ impl ScratchDir {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
-        Self(dir)
+        Self::create_at(dir.clone()).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()))
+    }
+
+    /// Creates the directory exclusively so a second fixture cannot adopt
+    /// another fixture's directory and delete it on drop.
+    fn create_at(dir: PathBuf) -> std::io::Result<Self> {
+        fs::create_dir(&dir)?;
+        Ok(Self(dir))
     }
 
     fn path(&self) -> &Path {
@@ -55,6 +62,19 @@ impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// An existing log belongs to the first fixture even after a name collision.
+#[test]
+fn scratch_dir_refuses_an_occupied_name() {
+    let owner = ScratchDir::new();
+    let log = owner.path().join("gran.log");
+    fs::write(&log, b"old log").unwrap_or_else(|e| panic!("{e}"));
+    let Err(error) = ScratchDir::create_at(owner.0.clone()) else {
+        panic!("adopted an occupied scratch directory");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(log).unwrap_or_else(|e| panic!("{e}")), b"old log");
 }
 
 /// Configure `gran <args>` with no logging variable inherited, then the given ones.

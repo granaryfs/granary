@@ -685,10 +685,8 @@ fn lint_job(ci: &str) -> String {
         .join("\n")
 }
 
-/// The files outside this crate that a store crash's evidence
-/// depends on. Each assertion carries the granary-CORE counterpart as
-/// its positive control: if the core form is missing too, the pattern
-/// or the file has moved and this gate is blind, not satisfied.
+/// Checks the store fuzz workspace's CI, weekly workflow and REUSE entries.
+/// The paired checks use the core workspace as a positive control.
 #[test]
 fn the_store_fuzz_workspace_is_wired_into_ci_the_lane_and_reuse() {
     let fuzz_yml = read(".github/workflows/fuzz.yml");
@@ -703,14 +701,6 @@ fn the_store_fuzz_workspace_is_wired_into_ci_the_lane_and_reuse() {
             "crates/granary-core/fuzz -> target",
             "crates/granary-store/fuzz -> target",
             "rust-cache must know the second workspace or the lane rebuilds it every week",
-        ),
-        (
-            "fuzz.yml",
-            &fuzz_yml,
-            "path: crates/granary-core/fuzz/artifacts/",
-            "path: crates/granary-store/fuzz/artifacts/",
-            "a store crash writes its reproducer under the STORE workspace; an upload \
-             step pointed only at core's silently discards it",
         ),
         (
             "ci.yml",
@@ -765,9 +755,6 @@ fn the_store_fuzz_workspace_is_wired_into_ci_the_lane_and_reuse() {
         );
     }
 
-    // Two upload steps, two artifact NAMES: actions/upload-artifact@v4
-    // hard-fails on a duplicate name, so a copy-pasted step would take
-    // down the very run that was trying to save a crash.
     assert!(
         contains_uncommented(&fuzz_yml, "name: fuzz-artifacts-store"),
         "the store upload step needs its own artifact name"
@@ -781,10 +768,9 @@ fn the_store_fuzz_workspace_is_wired_into_ci_the_lane_and_reuse() {
         "a continue-on-error step in the fuzz lane would swallow a crash AND suppress \
          the artifact upload that saves its reproducer"
     );
-    // One upload step per fuzz workspace the lane runs, at that workspace's
-    // artifact path and under its own name: cargo-fuzz writes a reproducer
-    // under the workspace that crashed, and a duplicate name hard-fails the
-    // upload. The run lines' form is checked in the lane test below.
+    // Each workspace needs its own artifact path on a whole line, since a
+    // trailing comment could otherwise hide a typo. Step counts and distinct
+    // names are checked separately without parsing the YAML structure.
     let workspaces: BTreeSet<String> = run_lines(&fuzz_yml)
         .iter()
         .filter_map(|l| l.split("cd crates/").nth(1))
@@ -798,7 +784,7 @@ fn the_store_fuzz_workspace_is_wired_into_ci_the_lane_and_reuse() {
     for ws in &workspaces {
         let path = format!("path: crates/{ws}/fuzz/artifacts/");
         assert!(
-            contains_uncommented(&fuzz_yml, &path),
+            fuzz_yml.lines().any(|line| line.trim() == path),
             "{ws} runs in the lane but no upload step saves its reproducers (`{path}`)"
         );
     }
@@ -807,6 +793,7 @@ fn the_store_fuzz_workspace_is_wired_into_ci_the_lane_and_reuse() {
         workspaces.len(),
         "one upload step per fuzz workspace"
     );
+    // A duplicate artifact name makes the upload step fail.
     let names: Vec<&str> = fuzz_yml
         .lines()
         .map(str::trim)
