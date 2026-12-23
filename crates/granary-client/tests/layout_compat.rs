@@ -77,9 +77,11 @@ use granary_client::{
 };
 
 mod scratch;
+use scratch::ScratchDir;
 
 // ------------------------------------------------------------- constants
 
+const SCRATCH_PREFIX: &str = "granary-layout-compat";
 const VOLUME: &str = "layout-compat";
 /// Pinned so the root bytes, and therefore the setup trace, are the same
 /// on every run and on both sides of the trial.1 comparison.
@@ -97,53 +99,17 @@ const MANY_FILES: usize = 300;
 
 // ------------------------------------------------------------- scratch
 
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        // Store custody checks physical ancestors. The sticky bit lets
-        // /tmp pass even though it is writable by group and other.
-        let base = std::env::temp_dir()
-            .canonicalize()
-            .unwrap_or_else(|e| panic!("canonicalize temp directory: {e}"));
-        Self::new_in(&base, &COUNTER)
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "std::process::id separates scratch directory names across test processes"
-    )]
-    fn new_in(base: &Path, counter: &AtomicU64) -> Self {
-        let prefix = format!("granary-layout-compat-{}", std::process::id());
-        Self(
-            scratch::create_private(base, &prefix, counter)
-                .unwrap_or_else(|(dir, e)| panic!("create {}: {e}", dir.display())),
-        )
-    }
-
-    fn path(&self, rel: &str) -> PathBuf {
-        self.0.join(rel)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn scratch_dir_skips_an_existing_candidate_and_cleans_up_only_its_own_directory() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let base = ScratchDir::new();
-    let occupied = ScratchDir::new_in(&base.0, &AtomicU64::new(0));
+    let base = ScratchDir::new(SCRATCH_PREFIX);
+    let occupied = ScratchDir::new_in(&base.0, SCRATCH_PREFIX, &AtomicU64::new(0));
     let sentinel = occupied.path("sentinel");
     std::fs::write(&sentinel, b"keep").unwrap_or_else(|e| panic!("{e}"));
 
     // Restart the counter to force a collision even when other tests run in parallel.
-    let created = ScratchDir::new_in(&base.0, &AtomicU64::new(0));
+    let created = ScratchDir::new_in(&base.0, SCRATCH_PREFIX, &AtomicU64::new(0));
     assert_ne!(created.0, occupied.0);
     let path = created.0.clone();
     let metadata = path.metadata().unwrap_or_else(|e| panic!("{e}"));
@@ -612,7 +578,7 @@ fn repack_manifest_first(legacy_writes: &[Call], store: &dyn GrainSource) -> Vec
 
 /// Both layouts of the one fixture tree: `(name, writes)`.
 fn build_both() -> Vec<(&'static str, Vec<Call>)> {
-    let scratch = ScratchDir::new();
+    let scratch = ScratchDir::new(SCRATCH_PREFIX);
     let legacy = publish_legacy(&scratch);
     let store = Store::open(&scratch.path("store")).unwrap_or_else(|e| panic!("{e}"));
     let manifest_first = repack_manifest_first(&legacy, &store);
@@ -771,7 +737,7 @@ fn check_layout(name: &str, writes: &[Call]) -> LayoutReport {
 
     // 5. A cold mount under `--root-key` trust: fresh cache, discovered
     // head, every store call recorded.
-    let cache = ScratchDir::new();
+    let cache = ScratchDir::new(SCRATCH_PREFIX);
     let (recorder, log) = Recorder::new(GranaryStore::new(Arc::clone(&mem)));
     let origin = CacheOrigin {
         endpoint_url: "https://layout-compat.invalid/".to_owned(),

@@ -75,6 +75,10 @@ use object_store::memory::InMemory;
 
 use granary_client::{Policy, PublishedRevision, RootVerifier, Store};
 
+#[expect(
+    dead_code,
+    reason = "this suite's wrapper also removes read-only directories"
+)]
 mod scratch;
 
 // ------------------------------------------------------------- constants

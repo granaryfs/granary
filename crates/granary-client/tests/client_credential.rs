@@ -58,6 +58,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 #[cfg(target_os = "linux")]
+#[expect(dead_code, reason = "the macOS directory needs a wrapper of its own")]
 mod scratch;
 mod support;
 use support::base_url;
