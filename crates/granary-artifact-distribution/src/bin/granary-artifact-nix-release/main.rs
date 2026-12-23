@@ -427,7 +427,12 @@ const TEMP_RECEIPT_FILE: &str = "report.json.tmp";
 
 fn write_receipt(out: &Path, report: &Json, interrupts: &Interrupts) -> io::Result<ReceiptWrite> {
     let temp = out.join(TEMP_RECEIPT_FILE);
-    fs::write(&temp, report.to_pretty())?;
+    let mut file = fs::File::create(&temp)?;
+    file.write_all(report.to_pretty().as_bytes())?;
+    #[cfg(test)]
+    tests::before_receipt_sync(&temp)?;
+    file.sync_all()?;
+    drop(file);
     #[cfg(test)]
     tests::receipt_prepared(&temp, interrupts);
     // After the bytes are ready, this claim and the signal handler compete
@@ -436,10 +441,18 @@ fn write_receipt(out: &Path, report: &Json, interrupts: &Interrupts) -> io::Resu
         #[cfg(test)]
         tests::receipt_claimed(&temp);
         fs::rename(temp, out.join("report.json"))?;
+        sync_output_directory(out)?;
         Ok(ReceiptWrite::Written)
     } else {
         Ok(ReceiptWrite::Stopped(fs::remove_file(temp)))
     }
+}
+
+/// Syncs the entries of a protected output directory or its parent.
+fn sync_output_directory(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::before_receipt_sync(path)?;
+    fs::File::open(path)?.sync_all()
 }
 
 const LINUX_REQUIRED: &str =
@@ -503,6 +516,7 @@ fn create_protected_output(requested: &Path) -> Result<PathBuf, String> {
     if !meta.is_dir() || meta.uid() != publisher {
         return Err("the new output directory is not a directory owned by this user".into());
     }
+    sync_output_directory(&parent).map_err(|e| format!("sync output parent: {e}"))?;
     Ok(out)
 }
 

@@ -273,9 +273,68 @@ fn output_ancestors_others_can_rename_are_refused() {
 }
 
 thread_local! {
+    static FAIL_SYNC_AT: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
     static STOP_AT_VALIDATION: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
     static STOP_AT_RENAME: std::cell::Cell<Option<StopAtRename>> = const { std::cell::Cell::new(None) };
     pub(super) static STOP_AFTER_RECEIPT_CLAIM: std::cell::Cell<Option<Signal>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fails the next sync at the selected receipt or directory path.
+pub(super) fn before_receipt_sync(path: &Path) -> io::Result<()> {
+    let selected = FAIL_SYNC_AT.take();
+    if selected.as_deref() == Some(path) {
+        return Err(io::Error::other("injected sync failure"));
+    }
+    FAIL_SYNC_AT.set(selected);
+    Ok(())
+}
+
+#[test]
+fn sync_failure_for_output_parent_is_reported_after_creation() {
+    let dir = Scratch::new();
+    let parent = dir.0.canonicalize().unwrap();
+    let out = parent.join("out");
+    FAIL_SYNC_AT.set(Some(parent));
+    let result = create_protected_output(&out);
+    assert!(
+        matches!(result, Err(ref error) if error.contains("injected sync failure")),
+        "{result:?}"
+    );
+    assert!(out.is_dir());
+}
+
+#[test]
+fn sync_failure_for_receipt_bytes_prevents_the_completion_claim() {
+    let dir = Scratch::new();
+    let temp = dir.0.join(TEMP_RECEIPT_FILE);
+    let landed = landing();
+    let interrupts = Interrupts::default();
+    FAIL_SYNC_AT.set(Some(temp.clone()));
+    let result = write_test_receipt(&dir.0, &landed, &[], &interrupts, || Ok(None));
+    assert!(
+        matches!(result, Err(ref error) if error.contains("report write failed: injected sync failure")),
+        "{result:?}"
+    );
+    assert_receipt(&temp, &landed, &[]);
+    assert_absent(&dir.0.join("report.json"));
+    assert!(
+        interrupts.claim_completion(),
+        "completion was already claimed"
+    );
+}
+
+#[test]
+fn sync_failure_for_receipt_directory_is_reported_after_rename() {
+    let dir = Scratch::new();
+    let landed = landing();
+    FAIL_SYNC_AT.set(Some(dir.0.clone()));
+    let result = write_test_receipt(&dir.0, &landed, &[], &Interrupts::default(), || Ok(None));
+    assert!(
+        matches!(result, Err(ref error) if error.contains("report write failed: injected sync failure")),
+        "{result:?}"
+    );
+    assert_absent(&dir.0.join(TEMP_RECEIPT_FILE));
+    assert_receipt(&dir.0.join("report.json"), &landed, &[]);
 }
 
 enum StopAtRename {
