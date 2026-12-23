@@ -87,6 +87,9 @@ fn probe_is_a_canonical_relative_file() -> std::io::Result<()> {
     ] {
         assert!(probe_path(root, wrong).is_err());
     }
+    let error = probe_path(root, "../file").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "invalid relative probe path");
     Ok(())
 }
 

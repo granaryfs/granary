@@ -5,7 +5,9 @@ use std::io;
 use std::path::PathBuf;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use granary_artifact_distribution::{Catalog, digest_hex, read_bounded, unix_time};
+use granary_artifact_distribution::{
+    Catalog, digest_hex, read_bounded, relative_artifact_path, token_digest, unix_time,
+};
 use hyper::StatusCode;
 use serde::Deserialize;
 
@@ -103,11 +105,6 @@ fn authorization_digest(authorization: &str, tls_edge: bool) -> Option<blake3::H
     token_digest(decoded.strip_prefix(LOGIN)?)
 }
 
-fn token_digest(value: &[u8]) -> Option<blake3::Hash> {
-    ((32..=256).contains(&value.len()) && value.iter().all(u8::is_ascii_hexdigit))
-        .then(|| blake3::hash(value))
-}
-
 fn artifact_path(id: &str, uri: &str) -> bool {
     let Some(path) = uri
         .strip_prefix("/releases/")
@@ -116,12 +113,7 @@ fn artifact_path(id: &str, uri: &str) -> bool {
     else {
         return false;
     };
-    path.split('/').all(|segment| {
-        !matches!(segment, "" | "." | "..")
-            && segment
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-+=~".contains(&byte))
-    })
+    relative_artifact_path(path)
 }
 
 #[cfg(test)]

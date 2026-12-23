@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+mod access_token;
+mod artifact_path;
 mod catalog;
 mod managed_view;
 mod mount;
@@ -10,6 +12,8 @@ mod receipt;
 #[cfg(target_os = "linux")]
 mod service_manager;
 
+pub use access_token::token_digest;
+pub use artifact_path::relative_artifact_path;
 pub use catalog::{Catalog, DATA_LIMIT, Selector, read_bounded};
 pub use mount::{Mount, check_report, mount_at};
 #[cfg(target_os = "linux")]
