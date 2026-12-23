@@ -1,0 +1,9 @@
+StorePath: /nix/store/j1m07ihjx8gpv08cf0szbk9crdsh4rrx-f-md5.txt
+URL: nar/041fay16ymhsq0psls1sjz5np1b9xf5lrv7ysrkhm7nxszw8amk0.nar
+Compression: none
+FileHash: sha256:041fay16ymhsq0psls1sjz5np1b9xf5lrv7ysrkhm7nxszw8amk0
+FileSize: 128
+NarHash: sha256:041fay16ymhsq0psls1sjz5np1b9xf5lrv7ysrkhm7nxszw8amk0
+NarSize: 128
+References: 
+CA: fixed:md5:0dfjv2mf14cjyn38qrsc2q964l

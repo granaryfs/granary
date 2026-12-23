@@ -362,6 +362,132 @@ fn dry_run_holds_roots_before_enumerating_and_releases_them() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The Nix 2.34.6 content-address captures (format 2 and format 1 of one
+/// store, and that store's narinfo files), described in the README beside
+/// them.
+const CA_V2: &str = include_str!(
+    "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/path-info-v2.json"
+);
+const CA_V1: &str = include_str!(
+    "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/path-info-v1.json"
+);
+const CA_NARINFO: [&str; 8] = [
+    include_str!(
+        "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/75fmqhzjxihay1iwn57i9fd0x6hca8kn.narinfo"
+    ),
+    include_str!(
+        "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/7da7iz50m7pzd9qzv2zspi7yv7vy39bz.narinfo"
+    ),
+    include_str!(
+        "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/8aihjbwjmzhb13h0j927ib65y26axbvy.narinfo"
+    ),
+    include_str!(
+        "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/8nmfz2pirapl5nhg0yscsr399v4m861k.narinfo"
+    ),
+    include_str!(
+        "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/gvjbm97rps59ycjgw23vqlbj1hvi9d32.narinfo"
+    ),
+    include_str!(
+        "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/j1m07ihjx8gpv08cf0szbk9crdsh4rrx.narinfo"
+    ),
+    include_str!(
+        "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/lvj39rpw7zvs3pvrhg9zc6rcyhriy7yh.narinfo"
+    ),
+    include_str!(
+        "../../../../granary-artifact-distribution/tests/fixtures/nix/content-address/n3jb07cbmhrk5bvb96i1vn28cp9l25sz.narinfo"
+    ),
+];
+/// The captures' one input-addressed record. Its glibc reference was not
+/// captured, so it is left out to make the rest a complete closure.
+const INPUT_ADDRESSED: &str = "0y221n4x5cwrig34sq4i40n3lls0m2ac-attr-2.5.2";
+
+/// The content address of each captured object, as format 1 prints it,
+/// after checking it equals the narinfo `CA:` line for that object.
+fn captured_string_addresses() -> BTreeMap<String, String> {
+    let v1 = Json::parse(CA_V1).expect("format 1 capture");
+    let Json::Obj(records) = &v1 else {
+        panic!("format 1 capture is not an object")
+    };
+    let from_v1: BTreeMap<String, String> = records
+        .iter()
+        .filter_map(|(path, record)| match record.get("ca") {
+            Some(Json::Str(ca)) => Some((
+                path.strip_prefix("/nix/store/").expect(path).to_owned(),
+                ca.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let field = |text: &str, key: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(key))
+            .expect(key)
+            .to_owned()
+    };
+    let from_narinfo: BTreeMap<String, String> = CA_NARINFO
+        .iter()
+        .map(|text| {
+            let path = field(text, "StorePath: ");
+            let name = path.strip_prefix("/nix/store/").expect("store path");
+            (name.to_owned(), field(text, "CA: "))
+        })
+        .collect();
+    assert_eq!(from_v1, from_narinfo, "format 1 and narinfo disagree");
+    from_narinfo
+}
+
+#[test]
+fn dry_run_keeps_format_2_content_address_objects_in_their_string_form() {
+    let dir = scratch("dry-ca");
+    let mut answer = Json::parse(CA_V2).expect("format 2 capture");
+    let Json::Obj(top) = &mut answer else {
+        panic!("format 2 capture is not an object")
+    };
+    for (key, value) in top.iter_mut() {
+        if let ("info", Json::Obj(info)) = (key.as_str(), value) {
+            info.retain(|(name, _)| name != INPUT_ADDRESSED);
+        }
+    }
+    let expected = captured_string_addresses();
+    assert_eq!(expected.len(), 8);
+    for prefix in ["fixed:sha256:", "fixed:r:sha256:", "text:sha256:"] {
+        assert!(
+            expected.values().any(|ca| ca.starts_with(prefix)),
+            "no {prefix} capture"
+        );
+    }
+    let roots: Vec<StoreBasename> = expected.keys().map(|name| n(name)).collect();
+    let mut host = Scripted::new();
+    host.path_info = answer.to_pretty().into_bytes();
+
+    let report = dry_run(&mut host, &dir.join("roots"), &roots);
+    let plan = report.outcome.expect("plan");
+    assert!(report.leaked_roots.is_empty());
+
+    let kept: BTreeMap<String, String> = plan
+        .objects()
+        .iter()
+        .map(|o| {
+            let ca = o.content_address.as_ref().expect("content address");
+            (o.name.as_str().to_owned(), ca.as_str().to_owned())
+        })
+        .collect();
+    assert_eq!(kept, expected);
+    let descriptor = plan.descriptor();
+    let described: BTreeMap<String, String> = descriptor
+        .get("objects")
+        .and_then(Json::items)
+        .expect("descriptor objects")
+        .iter()
+        .map(|o| match (o.get("name"), o.get("ca")) {
+            (Some(Json::Str(name)), Some(Json::Str(ca))) => (name.clone(), ca.clone()),
+            other => panic!("descriptor object without a string ca: {other:?}"),
+        })
+        .collect();
+    assert_eq!(described, expected);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn separate_preflights_use_separate_root_links_under_the_same_parent() {
     let dir = scratch("distinct-roots");
