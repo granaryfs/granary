@@ -513,9 +513,17 @@ def workflow_header(lines):
 
 
 def workflow_job(body):
-    """One job's mapping from its uncommented body lines."""
+    """One job's mapping from its uncommented body lines.
+
+    Refuses job and step keys that are not lowercase. The shape of `steps` is
+    left to `job_steps`, so a job without a readable step list still parses.
+    """
     job = public_mapping(body, 4)
     check_lowercase_keys(job, "job")
+    steps = job.get("steps")
+    for step in steps if isinstance(steps, list) else ():
+        if isinstance(step, dict):
+            check_lowercase_keys(step, "step")
     return job
 
 
@@ -524,26 +532,21 @@ def job_steps(job, diagnostic):
     steps = job.get("steps")
     if not isinstance(steps, list) or not steps or any(not isinstance(step, dict) for step in steps):
         raise ValueError(diagnostic)
-    for step in steps:
-        check_lowercase_keys(step, "step")
     return steps
 
 
 def check_canonical_keys(name, text):
-    """Refuse quoted, explicit and non-lowercase keys anywhere in a workflow.
+    """Refuse quoted and explicit keys, and workflow, job and step keys that are not lowercase.
 
-    For readers that pin only part of a workflow: workflow, job and step keys
-    they do not read are still refused, in every mode, as the guard refuses them.
+    For readers that pin only part of a workflow, so that a key they do not
+    read is still refused as the guard refuses it.
     """
     lines = uncommented(text)
     for line in lines:
         check_quoted_key(name, line)
     workflow_header(lines)
     for body in jobs(lines, name).values():
-        steps = workflow_job(body).get("steps")
-        for step in steps if isinstance(steps, list) else ():
-            if isinstance(step, dict):
-                check_lowercase_keys(step, "step")
+        workflow_job(body)
 
 
 def public_expression(expression):

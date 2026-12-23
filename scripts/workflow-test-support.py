@@ -21,10 +21,6 @@ def workflow_mappings(guard, name, text):
     """
     lines = guard["uncommented"](text, keep_literal_runs=True)
     jobs = {job: guard["workflow_job"](body) for job, body in guard["jobs"](lines, name).items()}
-    for job in jobs.values():
-        for step in job.get("steps", ()):
-            if isinstance(step, dict):
-                guard["check_lowercase_keys"](step, "step")
     return guard["workflow_header"](lines), jobs
 
 
