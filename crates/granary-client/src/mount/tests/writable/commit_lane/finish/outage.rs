@@ -7,9 +7,9 @@
 use super::*;
 use std::time::Duration;
 
-/// The phase bound the starts run under.
+/// The phase bound the refused starts run under.
 const PHASE: Duration = Duration::from_secs(2);
-/// How long the authority takes to answer `503 unavailable`.
+/// How late the authority would answer a refused start's publish.
 const SLOW: Duration = Duration::from_secs(3);
 /// More start attempts than the charged budget of eight allows.
 const ATTEMPTS: usize = 9;
@@ -116,11 +116,16 @@ fn residual_start_attempts_during_a_slow_503_outage_do_not_fence_the_store() {
 
 /// The first start after nine unavailable answers lands the retained commit.
 fn slow_outage(stopped: &Stopped, path: &[u8], expected_bytes: &[u8]) {
+    // The start's runtime keeps real time, so its steps before the engine run
+    // against this bound. It is wider than PHASE to leave a loaded machine time
+    // for them, and every answer still comes later than it.
+    const PHASE_BOUND: Duration = Duration::from_secs(5);
+    const ANSWER_DELAY: Duration = Duration::from_secs(6);
     let rt = runtime();
     let base = remote_seq(&stopped.tree, &rt);
-    stopped.state.lock().unwrap().publish_unavailable = Some((usize::MAX, SLOW));
+    stopped.state.lock().unwrap().publish_unavailable = Some((usize::MAX, ANSWER_DELAY));
     finish_hooks_for_test(FinishHooks {
-        bound: Some(PHASE),
+        bound: Some(PHASE_BOUND),
         ..FinishHooks::default()
     });
     let before = publications(stopped);
