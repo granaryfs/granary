@@ -50,8 +50,11 @@ pub const ENV_SHIELD_CEILING_BYTES: &str = "GRANARY_SHIELD_CEILING_BYTES";
 pub const ENV_SHIELD_RETAIN_BYTES: &str = "GRANARY_SHIELD_RETAIN_BYTES";
 /// The finite positive work budget for startup verification.
 pub const ENV_SHIELD_MAX_WORK: &str = "GRANARY_SHIELD_MAX_WORK";
+/// The optional positive byte limit for shared payloads that responses
+/// hold without copying. Unset, every shared response is copied.
+pub const ENV_SHIELD_DELIVERY_PIN_CAP_BYTES: &str = "GRANARY_SHIELD_DELIVERY_PIN_CAP_BYTES";
 
-const PARAMETERS: [&str; 7] = [
+const PARAMETERS: [&str; 8] = [
     ENV_SHIELD_VOLUME,
     ENV_SHIELD_SEQ,
     ENV_SHIELD_PUBLISHER_KEYS,
@@ -59,6 +62,7 @@ const PARAMETERS: [&str; 7] = [
     ENV_SHIELD_CEILING_BYTES,
     ENV_SHIELD_RETAIN_BYTES,
     ENV_SHIELD_MAX_WORK,
+    ENV_SHIELD_DELIVERY_PIN_CAP_BYTES,
 ];
 const MAX_FILLS: usize = 64;
 const MAX_WAITERS_PER_FILL: usize = 64;
@@ -77,6 +81,7 @@ pub struct Shield {
     keys: TrustedKeys,
     expected_root: GrainId,
     ceiling_bytes: u64,
+    delivery_pin_cap: u64,
     max_work: u64,
     limits: ShieldConfig,
 }
@@ -122,6 +127,7 @@ impl Shield {
             publisher_keys = ?config.keys,
             ceiling_bytes = config.ceiling_bytes,
             retain_bytes = config.limits.retain_max_bytes,
+            delivery_pin_cap_bytes = config.delivery_pin_cap,
             max_work = config.max_work,
             max_extent_bytes = config.limits.max_extent,
             max_fills = config.limits.max_fills,
@@ -142,6 +148,7 @@ impl Shield {
     ) -> Result<ShieldedStore<B>, String> {
         ShieldedStore::builder(origin, self.limits)
             .memory_ceiling(self.ceiling_bytes)
+            .delivery_pin_cap(self.delivery_pin_cap)
             .build_verified_pinned(
                 self.volume.as_str(),
                 self.seq,
@@ -251,14 +258,16 @@ fn parse(
         .parse::<GrainId>()
         .map_err(|error| format!("{ENV_SHIELD_EXPECT_ROOT}: {error}"))?;
     let ceiling_bytes = required_decimal(ENV_SHIELD_CEILING_BYTES)?;
-    let retain_max_bytes = if mode == ShieldMode::Retain {
-        let bytes = required_decimal(ENV_SHIELD_RETAIN_BYTES)?;
+    // Requires the setting, parses it and checks it against the ceiling.
+    let within_ceiling = |name| {
+        let bytes = required_decimal(name)?;
         if bytes > ceiling_bytes {
-            return Err(format!(
-                "{ENV_SHIELD_RETAIN_BYTES} must be at most {ENV_SHIELD_CEILING_BYTES}"
-            ));
+            return Err(format!("{name} must be at most {ENV_SHIELD_CEILING_BYTES}"));
         }
-        bytes
+        Ok(bytes)
+    };
+    let retain_max_bytes = if mode == ShieldMode::Retain {
+        within_ceiling(ENV_SHIELD_RETAIN_BYTES)?
     } else {
         if get(ENV_SHIELD_RETAIN_BYTES).is_some() {
             return Err(format!(
@@ -266,6 +275,11 @@ fn parse(
             ));
         }
         0
+    };
+    // Zero keeps the builder's default, which copies every shared response.
+    let delivery_pin_cap = match get(ENV_SHIELD_DELIVERY_PIN_CAP_BYTES) {
+        Some(_) => within_ceiling(ENV_SHIELD_DELIVERY_PIN_CAP_BYTES)?,
+        None => 0,
     };
     let max_work = required_decimal(ENV_SHIELD_MAX_WORK)?;
     if max_work == u64::MAX {
@@ -280,6 +294,7 @@ fn parse(
         keys,
         expected_root,
         ceiling_bytes,
+        delivery_pin_cap,
         max_work,
         limits: ShieldConfig {
             mode,
