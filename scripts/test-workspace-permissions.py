@@ -3,6 +3,7 @@
 """Exercise the workspace permission steps in ci.yml without checkout files."""
 
 from pathlib import Path
+import re
 import runpy
 from shlex import split
 from string import Template
@@ -312,6 +313,18 @@ class WorkspacePermissions(unittest.TestCase):
         for name in FUSE_WORKLOADS:
             self.assertEqual(names.count(name), 1, f"expected one FUSE workload named {name}")
         FORK_GUARD["check_fuse_finalizer_order"](steps)
+
+    def test_fuse_teardown_stops_every_unit_the_job_starts(self):
+        steps = self.fuse_steps(WORKFLOW.read_text())
+        commands = [command for step in steps
+                    for command in re.findall(r"^ *sudo systemd-run .*", step.get("run", ""), re.MULTILINE)]
+        teardown, = [step["run"] for step in steps if step.get("name") == FUSE_TEARDOWN]
+        self.assertTrue(commands)
+        for command in commands:
+            with self.subTest(command=command.strip()):
+                unit, = re.findall(r'--unit="(\$unit[a-z-]*)"', command)
+                kind = "scope" if " --scope " in command else "service"
+                self.assertIn(f'sudo systemctl stop "{unit}.{kind}" || true\n', teardown)
 
     def test_fuse_teardown_requires_a_trusted_workspace(self):
         self.assert_fuse_teardown_requires_a_trusted_workspace(self.fuse_steps(WORKFLOW.read_text()))
