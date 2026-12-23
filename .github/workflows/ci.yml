@@ -561,6 +561,7 @@ jobs:
       - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-workspace-permissions.py"
       - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-granary-demo.py"
       - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-m10-venue.py"
+      - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-artifact-gateway-lab.py"
       # ShellCheck over every tracked shell script (scripts/check-shellcheck.sh's
       # own header has the discovery rule and the severity choice). Installed
       # from `taiki-e/install-action`'s own supported-tools list (TOOLS.md),

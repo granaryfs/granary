@@ -3,6 +3,7 @@
 """Run the venue's checkout commands in a local stand-in for the shipped tree."""
 
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ import unittest
 
 
 SCRIPTS = Path(__file__).resolve().parent
+write_executable = runpy.run_path(str(SCRIPTS / "executable-test-support.py"))["write_executable"]
 BUILD_BANNER = '\nbanner "build (release and debug are SEPARATE invocations)"\n'
 PROBE_BANNER = '\nbanner "execution probes"\n'
 MINIO_BANNER = '\nbanner "minio"\n'
@@ -38,8 +40,7 @@ class VenueExecutionProbes(unittest.TestCase):
         (self.venue / "scripts").mkdir()
 
     def executable(self, path, script):
-        path.write_text('#!/bin/sh\n: > "$0.executed"\n' + script + "\n")
-        path.chmod(0o700)
+        write_executable(path, '#!/bin/sh\n: > "$0.executed"\n' + script + "\n", 0o700)
 
     def run_remote(self, remote_dir, *, section="probes", remote_cwd=None, cdpath="", remote_shell="bash",
                    local_cwd=None, script_path=SCRIPTS / "m10-venue.sh"):
