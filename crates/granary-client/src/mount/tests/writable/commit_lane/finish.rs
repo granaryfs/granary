@@ -1443,15 +1443,19 @@ fn a_phase_past_its_bound_refuses_and_keeps_everything() {
 /// The finish's admission-time bound cuts its pre-engine steps, including a
 /// `Retry-After` wait in registration, and the cut is reported exactly as an
 /// engine cut. The wait is held for its whole `Retry-After`, so only a
-/// deadline ends it, and an entered wait must end within the bound's
-/// remainder (750 ms allows a loaded worker to be rescheduled). A loaded
-/// worker can spend the bound before the wait; the cut is then reported the
-/// same way, and the engine never starts in either case.
+/// deadline ends it. The start runs on paused clocks: the wait must be
+/// entered, it must end at the bound measured from the finish's start, and
+/// the engine must never start.
 #[test]
 fn a_pre_engine_retry_wait_uses_the_finish_bound() {
-    const FINISH_BOUND: std::time::Duration = std::time::Duration::from_millis(250);
+    // The start's own runtime pauses its clock at its first request, and the
+    // bound passes on that paused clock. Real time up to the pause counts
+    // against the bound, so it is longer than `HANG`: a stall that could use
+    // it up ends the test first.
+    const FINISH_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
     const RETRY_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
-    const SCHEDULER_MARGIN: std::time::Duration = std::time::Duration::from_millis(750);
+    // Tokio rounds a timer up to its next millisecond.
+    const TIMER_STEP: std::time::Duration = std::time::Duration::from_millis(1);
     // A missing bound must fail this test without releasing the held wait.
     let (result, endings, report, wait_cut_by_bound, engine_bounded, observed_wait) =
         within_wall_bound("pre-engine retry test", HANG, || {
@@ -1468,6 +1472,7 @@ fn a_pre_engine_retry_wait_uses_the_finish_bound() {
                 let mut state = stopped.state.lock().unwrap();
                 state.intent_retry_after = Some(RETRY_AFTER.as_secs());
                 state.intent_wait_delay = Some(RETRY_AFTER);
+                state.pause_clock_on_status = true;
             }
             finish_hooks_for_test(FinishHooks {
                 bound: Some(FINISH_BOUND),
@@ -1475,6 +1480,12 @@ fn a_pre_engine_retry_wait_uses_the_finish_bound() {
             });
             let events = Events::default();
             let _ = crate::writable_start::finish_future_sizes_for_test();
+            // The finish reads the clock on this thread between its runtime's
+            // steps. This paused runtime freezes those reads at `started`, and
+            // the start's runtime times its waits on its own clock.
+            let frozen = runtime();
+            let _entered = frozen.enter();
+            tokio::time::pause();
             let started = crate::SyncRuntime::now(&crate::TokioSyncRuntime);
             let result = restart(&stopped, &events);
             let report = finish_report_for_test();
@@ -1483,16 +1494,16 @@ fn a_pre_engine_retry_wait_uses_the_finish_bound() {
             let (_, _, engine_bounded, _) = crate::writable_start::finish_future_sizes_for_test();
             finish_hooks_for_test(FinishHooks::default());
             let observed_wait = stopped.state.lock().unwrap().intent_wait_observed;
-            // The finish starts after `started`, so its deadline is no earlier
-            // than `started + FINISH_BOUND`, and a deadline never fires early.
-            // The wait itself must end within what remains of the bound.
-            let wait_cut_by_bound = observed_wait.is_none_or(|(wait_started, waited)| {
+            // The finish starts at `started`, so its deadline is
+            // `started + FINISH_BOUND`, and a deadline never fires early.
+            // The wait must be entered and end within what remains of the bound.
+            let wait_cut_by_bound = observed_wait.is_some_and(|(wait_started, waited)| {
                 let spent = wait_started
                     .checked_duration_since(started)
                     .unwrap_or_default();
                 let remaining = FINISH_BOUND.saturating_sub(spent);
                 wait_started + waited >= started + FINISH_BOUND
-                    && waited <= remaining.saturating_add(SCHEDULER_MARGIN)
+                    && waited <= remaining.saturating_add(TIMER_STEP)
             });
             (
                 outcome(&result),

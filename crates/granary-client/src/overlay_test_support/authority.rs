@@ -96,6 +96,10 @@ pub(crate) struct AuthorityState {
     /// only if the reads between computing and checking it add up to at
     /// least that backoff.
     pub(crate) tick_per_read: u64,
+    /// Pause the clock of the current-thread runtime that polls the next status
+    /// request.
+    #[cfg(test)]
+    pub(crate) pause_clock_on_status: bool,
     /// Answer the next intent registration with this `Retry-After` value.
     #[cfg(test)]
     pub(crate) intent_retry_after: Option<u64>,
@@ -673,7 +677,14 @@ impl WritableAuthority for Authority {
         reason = "encode the fixture authority's fixed checked status answer"
     )]
     async fn writable_status(&self, _: &VolumeName) -> Result<StatusResponse, AuthorityError> {
-        self.state.lock().unwrap().calls[0] += 1;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.calls[0] += 1;
+            #[cfg(test)]
+            if std::mem::take(&mut state.pause_clock_on_status) {
+                tokio::time::pause();
+            }
+        }
         Ok(match self.rule {
             "unknown_target" => StatusResponse::Refused(StatusRefusal::UnknownTarget),
             "unknown_volume" => StatusResponse::Refused(StatusRefusal::UnknownVolume),

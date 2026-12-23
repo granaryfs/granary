@@ -52,7 +52,9 @@ impl SyncRuntime for OffsetRuntime {
 }
 
 type Finished = Arc<(Mutex<bool>, std::sync::Condvar)>;
-fn watchdog(pause: Arc<RangeReadPause>) -> (Finished, std::thread::JoinHandle<bool>) {
+/// Releases `pause` unless [`finish`] is called within 20 s, and answers
+/// whether it had to.
+pub(super) fn watchdog(pause: Arc<RangeReadPause>) -> (Finished, std::thread::JoinHandle<bool>) {
     let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let finished = done.clone();
     let worker = std::thread::spawn(move || {
@@ -70,10 +72,38 @@ fn watchdog(pause: Arc<RangeReadPause>) -> (Finished, std::thread::JoinHandle<bo
     });
     (done, worker)
 }
-fn finish(done: &Finished) {
+/// Tells the [`watchdog`] that the guarded operation has returned.
+pub(super) fn finish(done: &Finished) {
     let (lock, wake) = &**done;
     *lock.lock().unwrap() = true;
     wake.notify_all();
+}
+
+/// Starts a task that advances the runtime's paused clock past `bound` once a
+/// range read has entered `pause`. The returned join fails if no read enters it,
+/// or if the clock has moved from `started` before one does.
+pub(super) fn expire_once_entered(
+    pause: Arc<RangeReadPause>,
+    started: tokio::time::Instant,
+    bound: Duration,
+) -> impl Future<Output = Result<(), SyncRuntimeError>> + Send {
+    // Tokio does not auto-advance a paused clock while blocking work runs, so
+    // this wait keeps the deadline from passing before the range read.
+    TokioSyncRuntime.spawn(async move {
+        assert!(
+            TokioSyncRuntime
+                .blocking(move || pause.wait_entered())
+                .await
+                .unwrap(),
+            "premise: the range read is entered before the clock advances"
+        );
+        assert_eq!(
+            TokioSyncRuntime.now(),
+            started,
+            "premise: no time passes before the range read"
+        );
+        tokio::time::advance(bound * 2).await;
+    })
 }
 
 struct LostRegistration {
@@ -389,15 +419,7 @@ fn mount_sync_content_commit_verification_uses_deadline() {
         damage_query_grain(&paths, root, false);
         pause.arm();
         let (done, watch) = watchdog(pause.clone());
-        let entry = pause.clone();
-        // Tokio does not auto-advance a paused clock while blocking work runs,
-        // so this wait keeps the deadline from passing before the range read.
-        let expire = TokioSyncRuntime.spawn(async move {
-            assert!(TokioSyncRuntime.blocking(move || entry.wait_entered()).await.unwrap(),
-                "premise: the range read is entered before the clock advances");
-            assert_eq!(TokioSyncRuntime.now(), started, "premise: no time passes before the range read");
-            tokio::time::advance(bound * 2).await;
-        });
+        let expire = expire_once_entered(pause.clone(), started, bound);
         let result = engine.retain_commit(capture, &record).await;
         finish(&done);
         let overdue = watch.join().unwrap();

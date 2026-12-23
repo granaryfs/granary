@@ -6,6 +6,7 @@
 //! and the report of what each ending leaves.
 
 use super::*;
+use crate::overlay_test_support::within_wall_bound;
 use crate::sync::{Cause, Cut, MountShutdown as _, Outcome, Shutdown, ShutdownReport, Trigger};
 use granary_core::overlay_ownership::Phase;
 use granary_fuse::{MountBackend as _, OverlayMutation as M};
@@ -1333,16 +1334,27 @@ fn shutdown_begins_from_a_thread_outside_the_runtime() {
     drop(served);
 }
 
+/// How far a stopped [`StopsPolling`]'s clock jumps when it first keeps work.
+const STOPPED_CLOCK_JUMP: std::time::Duration = std::time::Duration::from_hours(1);
+
 /// A runtime that, once stopped, starts nothing it is given: its spawned
-/// work is kept, never polled, and its join never answers.
+/// work is kept, never polled, and its join never answers. Keeping the first
+/// work moves its clock on by [`STOPPED_CLOCK_JUMP`]. It counts the joins of
+/// started work that answered an error.
 #[derive(Default)]
 struct StopsPolling(
     AtomicBool,
     Mutex<Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
+    AtomicU64,
 );
 impl crate::SyncRuntime for StopsPolling {
     fn now(&self) -> tokio::time::Instant {
-        FastWaitRuntime.now()
+        let now = FastWaitRuntime.now();
+        if self.1.lock().unwrap().is_empty() {
+            now
+        } else {
+            now + STOPPED_CLOCK_JUMP
+        }
     }
     fn spawn<T: Send + 'static>(
         &self,
@@ -1358,7 +1370,9 @@ impl crate::SyncRuntime for StopsPolling {
         };
         async move {
             match join {
-                Some(join) => join.await,
+                Some(join) => join.await.inspect_err(|_| {
+                    self.2.fetch_add(1, Ordering::SeqCst);
+                }),
                 None => std::future::pending().await,
             }
         }
@@ -1388,10 +1402,15 @@ impl crate::SyncRuntime for StopsPolling {
 }
 
 /// A runtime that never runs the sequence cannot hold the session thread:
-/// `begin` answers internal once the bound and its margin pass.
+/// `begin` answers internal once the bound and its margin pass. The bound
+/// passes on the runtime's clock as it keeps the sequence. `begin` must still
+/// wait at least the margin and answer within [`HANG`], which a wait that
+/// ignored the time already passed would outlast.
 #[test]
 fn begin_returns_when_the_runtime_cannot_deliver() {
-    let bound = std::time::Duration::from_millis(50);
+    // The controller's own `SHUTDOWN_MARGIN` is private to its module.
+    const MARGIN: std::time::Duration = std::time::Duration::from_millis(500);
+    let bound = STOPPED_CLOCK_JUMP;
     let runtime = multi_thread();
     let mut fixture = Attached::new(&runtime, |_| Arc::new(StopsPolling::default()));
     fixture
@@ -1400,53 +1419,56 @@ fn begin_returns_when_the_runtime_cannot_deliver() {
         .0
         .store(true, Ordering::SeqCst);
     let mediator = fixture.mediator();
-    let controller = Arc::new(controller(
-        &fixture.engine,
-        mediator,
-        runtime.handle().clone(),
-        bound,
-    ));
-    let started = std::time::Instant::now();
-    let answer = begin_on_thread(&controller)
-        .recv_timeout(bound + std::time::Duration::from_millis(1_500))
-        .ok();
+    let controller = controller(&fixture.engine, mediator, runtime.handle().clone(), bound);
+    let report = within_wall_bound("shutdown on a stopped runtime", HANG, move || {
+        controller.begin(Trigger::SessionEnd)
+    });
+    // The lost report: no sequence ran, so nothing else can have answered.
+    let fallback = ShutdownReport {
+        elapsed_ms: report.elapsed_ms,
+        ..ShutdownReport::lost()
+    };
     assert_eq!(
         (
-            answer,
-            started.elapsed() < bound + std::time::Duration::from_millis(1_500)
+            report.outcome,
+            report,
+            u128::from(report.elapsed_ms) >= (bound + MARGIN).as_millis()
         ),
-        (Some(Outcome::Incomplete(Cause::Internal)), true)
+        (Outcome::Incomplete(Cause::Internal), fallback, true)
     );
 }
 
-/// A sequence that panics answers internal at once, through the monitor
-/// that joins it, long before its bound.
+/// A sequence that panics answers internal before its bound. The monitor's
+/// join of it fails once, and the answer arrives within [`HANG`], before
+/// `begin`'s wait for the monitor could time out.
 #[test]
 fn sequence_panic_reports_internal_within_the_margin() {
-    let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
-    let controller = Arc::new(fixture.controller(crate::DEFAULT_RESOLUTION_BOUND));
+    let bound = crate::DEFAULT_RESOLUTION_BOUND;
+    assert!(HANG < bound, "premise: the wait cannot time out first");
+    let runtime = multi_thread();
+    let mut fixture = Attached::new(&runtime, |_| Arc::new(StopsPolling::default()));
+    let joined = fixture.engine.runtime_for_mount();
+    let mediator = fixture.mediator();
+    let controller = controller(&fixture.engine, mediator, runtime.handle().clone(), bound);
     controller.panic_for_test();
-    let started = std::time::Instant::now();
-    let answer = begin_on_thread(&controller)
-        .recv_timeout(std::time::Duration::from_secs(1))
-        .ok();
+    let outcome = within_wall_bound("shutdown of a panicking sequence", HANG, move || {
+        controller.begin(Trigger::SessionEnd).outcome
+    });
     assert_eq!(
-        (
-            answer,
-            started.elapsed() < std::time::Duration::from_secs(1)
-        ),
-        (Some(Outcome::Incomplete(Cause::Internal)), true)
+        (outcome, joined.2.load(Ordering::SeqCst)),
+        (Outcome::Incomplete(Cause::Internal), 1)
     );
 }
 
-/// The sync runtime's drop returns within its slack while blocking work it
-/// started is still running; that work is released afterwards.
+/// The sync runtime's drop returns while blocking work it started is still
+/// parked; that work is released afterwards and finishes.
 #[test]
 fn sync_runtime_drop_returns_within_its_slack() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
+    let (entered, running) = std::sync::mpsc::channel();
     let (release, parked) = std::sync::mpsc::channel::<()>();
     let (finished, done) = std::sync::mpsc::channel();
     // Serve first: if its thread cannot start, no blocking work is left to
@@ -1457,29 +1479,23 @@ fn sync_runtime_drop_returns_within_its_slack() {
         drop(crate::SyncRuntime::blocking(
             &crate::TokioSyncRuntime,
             move || {
+                let _ = entered.send(());
                 let _ = parked.recv();
                 let _ = finished.send(());
             },
         ));
     });
-    let (dropped, answer) = std::sync::mpsc::channel();
-    let started = std::time::Instant::now();
-    std::thread::spawn(move || {
-        drop(served);
-        let _ = dropped.send(());
-    });
-    let returned = answer
-        .recv_timeout(std::time::Duration::from_secs(3))
-        .is_ok();
-    let elapsed = started.elapsed();
+    running
+        .recv_timeout(HANG)
+        .expect("premise: the blocking work runs before the drop");
+    // Only `release` ends the blocking work, so a drop that waits for it never
+    // returns.
+    within_wall_bound("sync runtime drop", HANG, move || drop(served));
+    let still_parked = matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
     release.send(()).unwrap();
     assert_eq!(
-        (
-            returned,
-            elapsed < std::time::Duration::from_secs(3),
-            done.recv_timeout(HANG).is_ok()
-        ),
-        (true, true, true)
+        (still_parked, done.recv_timeout(HANG).is_ok()),
+        (true, true)
     );
 }
 
@@ -1887,6 +1903,9 @@ fn latch_refuses_a_pending_shrink_and_syncs() {
             .unwrap(),
     );
     wait_fired(&fixture.faults, "sync.capture", "after");
+    // Tracing records the later points without a block, and the capture stays
+    // held until the resume.
+    fixture.faults.trace_sync();
     let pending = fixture
         .ready
         .backend_for_test()
@@ -1908,12 +1927,13 @@ fn latch_refuses_a_pending_shrink_and_syncs() {
             })
             .unwrap(),
     );
-    let waiting = shrink
-        .recv_timeout(std::time::Duration::from_millis(200))
-        .is_err();
+    // The shrink has found its floor held and registered for its wake.
+    wait_fired(&fixture.faults, "sync.floor", "checked");
+    let waiting = matches!(shrink.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
     let controller = Arc::new(fixture.controller(std::time::Duration::from_secs(15)));
     let outcome = begin_on_thread(&controller);
-    let answered = shrink.recv_timeout(std::time::Duration::from_secs(3)).ok();
+    // The capture is still held here, so only the latch can wake the shrink.
+    let answered = shrink.recv_timeout(HANG).ok();
     let truncated = fixture
         .records()
         .iter()
