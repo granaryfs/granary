@@ -206,9 +206,8 @@ pub trait PublicationJournal: GrainSource {
         generation: u64,
         record: &Submission,
     ) -> impl Future<Output = Result<(), PublicationStoreError>>;
-    /// The verified set of a journal that recovers a lost store's content:
-    /// reconstruction and a merged candidate's check then read manifest
-    /// structure nodes through signed binmaps and never fetch file grains.
+    /// Returns the journal's verified set for structure-only reconstruction.
+    /// The merged candidate may reference only verified or head-mapped objects.
     /// `None`, the default, keeps the whole verified closure walk.
     fn recovered(&mut self) -> Option<&mut RecoveredObjects> {
         None
@@ -234,7 +233,9 @@ pub trait PublicationJournal: GrainSource {
 #[derive(Debug, Default)]
 pub struct RecoveredObjects {
     pub(super) writer: Option<[u8; 16]>,
-    pub(super) verified: BTreeMap<GrainId, usize>,
+    /// The live journal verifies the frozen input inside its rebase.
+    pub(crate) verifies_frozen: bool,
+    pub(crate) verified: BTreeMap<GrainId, usize>,
     pub(super) payloads: BTreeMap<GrainId, granary_core::manifest::FileGrains>,
 }
 impl PublicationJournal for PublicationStore<'_> {

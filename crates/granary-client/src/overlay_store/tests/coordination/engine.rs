@@ -67,6 +67,8 @@ struct Content {
     unavailable: AtomicBool,
     put_conflict: AtomicBool,
     fail_get: AtomicU64,
+    expire_on_get: std::sync::OnceLock<GrainId>,
+    expired: AtomicBool,
     objects: Mutex<BTreeMap<GrainId, Vec<u8>>>,
     /// Objects read through `GrainSource::get`.
     gets: AtomicU64,
@@ -96,7 +98,12 @@ impl GrainSource for Content {
     fn has(&self, id: &GrainId) -> bool {
         self.objects.lock().unwrap().contains_key(id)
     }
+    /// Reads a local fixture object, applying any armed read fault first.
     fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
+        if self.expire_on_get.get() == Some(id) {
+            self.expired.store(true, Ordering::Relaxed);
+            return Err(GrainSourceError::Backend("expired fixture read".into()));
+        }
         if self.unavailable.load(Ordering::Relaxed) {
             return Err(GrainSourceError::Backend("unavailable fixture".into()));
         }
@@ -403,12 +410,16 @@ impl BinStore for Remote {
     async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
         self.objects.get_meta(volume, id).await
     }
+    /// Applies the fixture's transport and short-read faults to mapped extents.
     async fn get_bin_range(
         &self,
         digest: &[u8; 32],
         offset: u64,
         len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
+        if *self.objects.get_failure.lock().unwrap() == Some("range") {
+            return Err(RootStoreError::Backend("unavailable range".into()));
+        }
         let mut bytes = self.objects.get_bin_range(digest, offset, len).await?;
         let take = |left: &AtomicU64| {
             left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
@@ -502,7 +513,11 @@ impl SyncRuntime for TrackedRuntime {
             .get_or_insert_with(|| SeededRng::new(0))
             .next_u64()
     }
+    /// Moves past the operation deadline when the selected local read fails.
     fn now(&self) -> tokio::time::Instant {
+        if self.0.expired.load(Ordering::Relaxed) {
+            return TokioSyncRuntime.now() + Duration::from_hours(24);
+        }
         TokioSyncRuntime.now()
     }
     fn spawn<T: Send + 'static>(

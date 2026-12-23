@@ -235,6 +235,17 @@ impl ImmutableContent<'_> {
         }
     }
 
+    /// Restores a missing or corrupt file grain in the mediator's store.
+    pub(crate) fn repair_grain(&self, id: GrainId, bytes: &[u8]) -> Result<(), CoordinationError> {
+        if bytes.len() > manifest::GRAIN_UNPACKED_MAX as usize {
+            return Err(OverlayError::ContentCorrupt.into());
+        }
+        self.store
+            .repair(&id, bytes)
+            .map_err(super::overlay::content_error)?;
+        Ok(())
+    }
+
     /// Authenticate and record a canonical `(size, grains)` file payload under
     /// `content` in both the mediator's [`Store`] and `VerifiedRangeCache`.
     ///

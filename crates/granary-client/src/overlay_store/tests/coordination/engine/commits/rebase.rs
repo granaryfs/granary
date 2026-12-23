@@ -257,6 +257,210 @@ async fn remote_rebase_failures_are_unavailable_without_publication() {
     }
 }
 
+/// Retired file grains still have signed mappings but take no space in the merged tree.
+#[tokio::test]
+async fn rebase_workspace_excludes_the_heads_binmap() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    let names: Vec<_> = (0..192).map(|i| format!("retired-{i}")).collect();
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_bytes(), name.as_bytes()))
+        .collect();
+    let old = super::selected::files(&fixture.remote, &files, [77; 16]).await;
+    fixture.remote.published.lock().unwrap().insert(2, old);
+    let head = foreign_head(&fixture, "remote").await;
+    let frozen = load(&fixture).frozen;
+    let parent = Some(GrainId::of(&head));
+    let expected = fixture
+        .engine
+        .rebase_commit_manifest(&lane, &frozen, parent, 4)
+        .await
+        .unwrap();
+    let workspace_bytes = 65_536;
+    assert!(lane.charge() < workspace_bytes);
+    let fixture = fixture.restart().await;
+    let lane = fixture
+        .engine
+        .recover_commit(SyncOptions {
+            workspace_bytes,
+            ..SyncOptions::default()
+        })
+        .unwrap();
+    assert_eq!(
+        fixture
+            .engine
+            .rebase_commit_manifest(&lane, &frozen, parent, 4)
+            .await
+            .unwrap(),
+        expected
+    );
+}
+
+/// A rebase refuses a tree that exceeds the recovered lane's workspace.
+#[tokio::test]
+async fn rebase_charges_structure_to_the_recovered_lane_workspace() {
+    for workspace_bytes in [1_048_576, 8192] {
+        let fixture = Fixture::new().await;
+        fixture.create("local", b"sealed");
+        fixture
+            .engine
+            .construct_commit(SyncOptions::default(), &mut Entropy(70))
+            .await
+            .unwrap();
+        let names: Vec<_> = (0..64).map(|i| format!("remote-{i:02}")).collect();
+        let head = foreign_heads(
+            &fixture,
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        let fixture = fixture.restart().await;
+        let lane = fixture
+            .engine
+            .recover_commit(SyncOptions {
+                workspace_bytes,
+                ..SyncOptions::default()
+            })
+            .unwrap();
+        let result = fixture
+            .engine
+            .rebase_commit_manifest(&lane, &load(&fixture).frozen, Some(GrainId::of(&head)), 3)
+            .await;
+        assert_eq!(
+            result.err().map(|e| e.reason),
+            (workspace_bytes == 8192).then(|| "intent refused: SyncWorkspaceExhausted".to_owned())
+        );
+    }
+}
+
+/// A missing ancestor leaves the lane open without a terminal observation.
+#[tokio::test]
+async fn live_rebase_reports_a_missing_ancestor_as_unresolved() {
+    for missing in [false, true] {
+        let fixture = Fixture::new().await;
+        fixture.create("local", b"sealed");
+        let lane = fixture
+            .engine
+            .construct_commit(SyncOptions::default(), &mut Entropy(70))
+            .await
+            .unwrap();
+        foreign_head(&fixture, "remote").await;
+        if missing {
+            fixture.remote.published.lock().unwrap().remove(&1).unwrap();
+        }
+        let result = budget::drive(&fixture, &lane, &mut Delay).await;
+        if missing {
+            assert_eq!(result.outcome, PublicationOutcome::Unresolved);
+            assert_eq!(result.diagnostic.as_deref(), Some("ancestor missing"));
+            assert_eq!(load(&fixture).phase, retained::Phase::Rebase);
+            assert!(fixture.remote.publication_sends.lock().unwrap().is_empty());
+        } else {
+            assert!(
+                matches!(result.outcome, PublicationOutcome::Landed(_)),
+                "{result:?}"
+            );
+        }
+        for label in ["ok", "failed", "exhausted", "unknown"] {
+            assert_eq!(
+                reporting::counter(
+                    &fixture,
+                    &format!("granary_client_commits_total{{result=\"{label}\"}}")
+                ),
+                u64::from(!missing && label == "ok")
+            );
+        }
+    }
+}
+
+/// Expiry during a local read wins over its failure and stops reconstruction.
+#[tokio::test]
+async fn rebase_deadline_during_novel_grain_verification() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    let frozen = load(&fixture).frozen;
+    let parent = Some(GrainId::of(&foreign_head(&fixture, "remote").await));
+    let merge = || {
+        fixture
+            .engine
+            .rebase_commit_manifest(&lane, &frozen, parent, 3)
+    };
+    merge().await.unwrap();
+    fixture
+        .content
+        .expire_on_get
+        .set(GrainId::of(b"sealed"))
+        .unwrap();
+    assert_eq!(
+        merge().await.unwrap_err().reason,
+        "intent refused: SyncDeadline"
+    );
+}
+
+/// Only damaged novel grains need a range read, and a short retry cannot repair them.
+#[tokio::test]
+async fn rebase_requires_intact_local_novel_grains() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    let head = foreign_head(&fixture, "remote").await;
+    let frozen = load(&fixture).frozen;
+    let merge = || {
+        fixture
+            .engine
+            .rebase_commit_manifest(&lane, &frozen, Some(GrainId::of(&head)), 3)
+    };
+    let id = GrainId::of(b"sealed");
+    fixture.remote.short_ranges.store(2, Ordering::Relaxed);
+    let expected = merge().await.unwrap();
+    assert_eq!(fixture.remote.short_ranges.swap(0, Ordering::Relaxed), 2);
+    for damage in ["missing", "corrupt", "short"] {
+        assert_eq!(
+            fixture.content.objects.lock().unwrap().remove(&id).unwrap(),
+            b"sealed"
+        );
+        if damage == "corrupt" {
+            fixture
+                .content
+                .objects
+                .lock()
+                .unwrap()
+                .insert(id, b"broken".to_vec());
+        }
+        if damage == "short" {
+            *fixture.remote.objects.get_failure.lock().unwrap() = Some("range");
+            assert_eq!(
+                merge().await.unwrap_err().kind,
+                crate::PublicationStoreErrorKind::Unavailable
+            );
+            *fixture.remote.objects.get_failure.lock().unwrap() = None;
+            fixture.remote.short_ranges.store(2, Ordering::Relaxed);
+            assert_eq!(
+                merge().await.unwrap_err().kind,
+                crate::PublicationStoreErrorKind::Corrupt
+            );
+            assert_eq!(fixture.remote.short_ranges.load(Ordering::Relaxed), 0);
+            assert!(!fixture.content.has(&id));
+        } else {
+            assert_eq!(merge().await.unwrap(), expected);
+            assert_eq!(fixture.content.get(&id).unwrap(), b"sealed");
+        }
+    }
+}
+
 #[tokio::test]
 async fn unavailable_reads_during_recomputation_remain_unavailable() {
     let fixture = Fixture::new().await;
@@ -431,6 +635,33 @@ async fn landed_suffix_conflict_fences_without_replacing_acknowledged_work() {
     assert!(
         matches!(error, CoordinationError::Fenced { .. }),
         "{error:?}"
+    );
+}
+
+/// A lane from before restart does not carry its old engine's workspace.
+#[tokio::test]
+async fn rebase_without_a_lane_workspace_reports_context_loss() {
+    let fixture = Fixture::new().await;
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    let frozen = load(&fixture).frozen;
+    let root = root::decode_root(&frozen.initial_root).unwrap();
+    fixture
+        .engine
+        .rebase_commit_manifest(&lane, &frozen, root.parent, root.seq)
+        .await
+        .unwrap();
+    let fixture = fixture.restart().await;
+    let result = fixture
+        .engine
+        .rebase_commit_manifest(&lane, &frozen, root.parent, root.seq)
+        .await;
+    assert_eq!(
+        result.unwrap_err().reason,
+        "intent refused: SyncCommitContext"
     );
 }
 

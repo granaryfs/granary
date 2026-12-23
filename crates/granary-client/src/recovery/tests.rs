@@ -1946,6 +1946,7 @@ async fn overlay_wrong_ok_grain_is_never_uploaded() {
     assert_eq!(remote.meta_uploads, 0);
 }
 
+/// Conflicting lengths for a shared grain are rejected after a single read.
 #[tokio::test]
 async fn closure_reads_shared_grain_once_and_checks_each_declared_length() {
     use granary_core::manifest;
@@ -1986,10 +1987,7 @@ async fn closure_reads_shared_grain_once_and_checks_each_declared_length() {
         )
         .await;
         if bad_length.is_some() {
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "frozen grain length mismatch"
-            );
+            assert_eq!(result.unwrap_err().to_string(), "grain length mismatch");
         } else {
             assert!(result.is_ok());
         }

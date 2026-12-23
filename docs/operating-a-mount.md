@@ -337,22 +337,36 @@ bytes and must be at least 44,938,292 bytes. That floor is the smallest cap at
 which an otherwise empty overlay can take one 65,536-byte buffer write, seal it,
 and leave the eager trigger off. Both settings are runtime policy:
 they are never persisted and must be supplied again on restart or recovery.
-The construction workspace defaults to 1024 and accepts 1024 through 16384 MiB. The default is
-1,073,741,824 bytes of cumulative construction work, charged conservatively at
-eight times each operation's bytes plus 1024 bytes, including repeated fetches.
-Materialisation and acceptance each have their own cumulative budget. The
-per-engine lease ledger only records policy amounts through completion: it
-reserves no memory and enforces no aggregate memory bound. Multiple budgets
-and engines have independent counters; a projected sync can hold two leases.
+
+The construction workspace defaults to 1024 MiB (1,073,741,824 bytes) and
+accepts 1024 through 16384 MiB. Materialisation, acceptance and each live
+rebase have separate budgets of that size. Materialisation and acceptance
+charge eight times each operation's bytes plus 1024 bytes, including repeated
+fetches.
+
+A live rebase compares the whole tree captured by the commit with the whole
+tree at the current head. It charges retained structure nodes and new nodes
+built for the merged tree at their actual size. Shared nodes count only once.
+It also charges space for one entry per path in each input tree. Decoded
+binmaps, paths and grain maps are outside this budget. Even a small commit
+can hit `SyncWorkspaceExhausted` during rebase on a very large volume.
+Remount with a larger `--construction-workspace-mib` value to retry.
+
+Each engine tracks its own workspace leases through completion. A projected
+sync can hold two leases. The leases reserve no memory and the separate
+budgets impose no overall memory limit.
 These counters and the bookkeeping do not consume overlay space.
 
 A refused attempt can leave unreferenced objects in the local object store,
 outside the overlay cap: up to about 45 MiB in the stock-cap measurements.
 This is a known cost; reclamation of these objects needs follow-up work.
 
-Local workspace exhaustion reports `SyncWorkspaceExhausted`, class `refused`,
-with the escaped captured path or boundary and needed/limit byte counts.
-The event is `sync.workspace_exhausted{reason=SyncWorkspaceExhausted,needed,limit}`.
+When a budget runs out, GranaryFS reports `SyncWorkspaceExhausted` (class
+`refused`). Look for the event
+`sync.workspace_exhausted{reason=SyncWorkspaceExhausted,needed,limit}`.
+The event gives the bytes needed and the limit. During materialisation and
+acceptance, a local warning also identifies the boundary and may include
+the escaped captured path. A rebase emits the event without that warning.
 The whole boundary stays pending and the capacity backoff keeps the driver
 running; closing a file or freeing room can wake it early. Preserve needed
 bytes outside the mount. For a capacity-wedged 92 MiB tree, rerun the writable

@@ -664,6 +664,11 @@ impl<R: BinStore + Send + Sync + 'static, P: OverlayIo + Send, E: SyncRuntime + 
         self.with_content(|immutable, _| immutable.put_object(id, bytes))
     }
 
+    /// Repairs a novel grain under the mount's content admission checks.
+    fn repair_grain(&self, id: GrainId, bytes: &[u8]) -> Result<(), CoordinationError> {
+        self.with_content(|immutable, _| immutable.repair_grain(id, bytes))
+    }
+
     fn remember_payload(
         &self,
         content: GrainId,

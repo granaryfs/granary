@@ -58,7 +58,9 @@ pub(crate) use residual::CapturedContent;
 pub(crate) use residual::authenticate_residual_sources;
 pub(crate) use residual::{CapturedPayload, ResidualEvidence, ResidualSource, preflight_residual};
 mod settlement;
+#[cfg(test)]
 pub(crate) use preparation::read_closure;
+pub(crate) use preparation::{read_novel, read_structure};
 #[cfg(test)]
 pub(crate) use settlement::finish_landed_boundary_for_test;
 pub(crate) use settlement::reportable_refusal;

@@ -2850,7 +2850,6 @@ fn repin_after_rebase_pins_the_store_bytes_not_a_candidate() {
     rebasing_head(&fixture);
     let ranges = fixture.ranges();
     let result = fixture.drive(&lane, 80);
-    let landing_ranges = fixture.ranges() - ranges;
     let seq = remote_seq(&fixture.tree, &fixture.runtime);
     let (head, landed_root) = (fixture.store_root(2), fixture.store_root(seq));
     // The premise: a forced rebase, three different roots.
@@ -2915,26 +2914,79 @@ fn repin_after_rebase_pins_the_store_bytes_not_a_candidate() {
             vec![],
         )
     );
-    // The rebase stored the head's grains: evict the deep file's, so its
-    // read has to fetch them through the pin.
-    let digest = GrainId::of(DEEP_CONTENT).digest_hex();
-    let stored = fixture
-        .paths
-        .store
-        .join("objects")
-        .join(&digest[..2])
-        .join(&digest);
-    let _ = std::fs::remove_file(&stored);
-    assert!(!stored.exists(), "premise: the deep file's grain is absent");
+    let pin = fixture
+        .mount()
+        .shared_mediator()
+        .with(|local| Ok(local.mount_pin().unwrap()))
+        .unwrap();
+    let read_ids = ids_read(
+        &fixture.state.lock().unwrap().ranges[ranges..],
+        &pin.entries,
+        &pin.bins,
+    );
+    let nodes = structure_nodes(&fixture.tree, &fixture.runtime, 2);
+    assert!(read_ids.contains(&root::decode_root(&head).unwrap().manifest_root));
+    let grains = read_ids.iter().filter(|id| !nodes.contains_key(id)).count();
+    let count = read_ids.len();
+    assert_eq!(
+        grains, 0,
+        "{count} range reads included {grains} file grains"
+    );
+    assert_eq!(count, read_ids.iter().collect::<BTreeSet<_>>().len());
     let ranges = fixture.ranges();
     let read = fixture.read_path(b"a/b/c/deep.txt");
     assert_eq!(
         (read, fixture.ranges() - ranges),
         (Ok(DEEP_CONTENT.to_vec()), 1)
     );
-    eprintln!("bin range reads during the rebased landing: {landing_ranges}");
     fixture.close(object);
     let _ = fixture.mount().observe_engine_view();
+}
+
+/// A rebase refuses an unmapped head grain even with cached structure nodes.
+/// It also repairs a corrupt local grain introduced by the commit.
+#[test]
+fn rebase_refuses_an_unmapped_head_grain_even_with_cached_nodes() {
+    let fixture = HookedMount::new();
+    let bytes = vec![42; FILE_CONTENT.len() + 32];
+    let object = fixture.dirty_with(&bytes);
+    let lane = fixture.construct(70).unwrap();
+    let frozen = fixture.submission().unwrap().frozen;
+    rebasing_head(&fixture);
+    let merge = |seq| {
+        fixture
+            .runtime
+            .block_on(fixture.engine.rebase_commit_manifest(
+                &lane,
+                &frozen,
+                Some(GrainId::of(&fixture.store_root(seq))),
+                seq + 1,
+            ))
+    };
+    merge(2).unwrap();
+    let id = GrainId::of(&bytes);
+    super::super::queries::damage_query_grain(&fixture.paths, id, true);
+    merge(2).unwrap();
+    assert_eq!(
+        fixture
+            .mount()
+            .shared_mediator()
+            .with(|local| Ok(local.immutable_content()?.get(&id)))
+            .unwrap()
+            .unwrap(),
+        bytes
+    );
+    let seq = publish_without(
+        &fixture.tree,
+        &fixture.runtime,
+        2,
+        GrainId::of(DEEP_CONTENT),
+    );
+    assert_eq!(
+        merge(seq).unwrap_err().kind,
+        crate::PublicationStoreErrorKind::Unavailable
+    );
+    fixture.close(object);
 }
 
 /// A held clean file whose path a landing gave another identity keeps the

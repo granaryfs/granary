@@ -588,6 +588,13 @@ pub trait SyncContent: GrainSource + Send + Sync {
     /// # Errors
     /// Hash mismatch, capacity refusal or local sink failure.
     fn put_object(&self, id: GrainId, bytes: &[u8]) -> Result<(), CoordinationError>;
+    /// Stores a verified replacement for a missing or corrupt novel file grain.
+    /// Providers whose ordinary writes preserve corrupt objects must override this.
+    /// # Errors
+    /// Hash mismatch, capacity refusal or local sink failure.
+    fn repair_grain(&self, id: GrainId, bytes: &[u8]) -> Result<(), CoordinationError> {
+        self.put_object(id, bytes)
+    }
     /// # Errors
     /// Invalid payload, capacity refusal or local retention failure.
     fn remember_payload(
@@ -624,6 +631,10 @@ impl<S: SyncContent + ?Sized> SyncContent for ContentRef<'_, S> {
     }
     fn put_object(&self, id: GrainId, bytes: &[u8]) -> Result<(), CoordinationError> {
         self.0.put_object(id, bytes)
+    }
+    /// Preserves the provider's repair policy through a borrowed handle.
+    fn repair_grain(&self, id: GrainId, bytes: &[u8]) -> Result<(), CoordinationError> {
+        self.0.repair_grain(id, bytes)
     }
     fn remember_payload(
         &self,
@@ -739,9 +750,13 @@ pub struct SyncOptions {
     pub quiesce_delay: Duration,
     pub max_coalesce_delay: Duration,
     pub deadline: Option<tokio::time::Instant>,
-    /// Cumulative work limit for each budget, per engine. Materialisation and
-    /// acceptance have separate counters. Lease bookkeeping reserves no memory
-    /// and enforces no aggregate memory bound.
+    /// Materialisation, acceptance and each rebase have separate limits.
+    /// A rebase charges distinct retained input and merged node bytes and
+    /// expanded input entry slots alongside the separately charged capture graph.
+    /// The charge covers both whole input trees, so a small commit on a very
+    /// large volume can exceed the rebase limit.
+    /// Binmaps, paths and grain maps are outside the rebase charge. Lease
+    /// bookkeeping reserves no memory and enforces no aggregate memory bound.
     pub workspace_bytes: u64,
 }
 impl Default for SyncOptions {
@@ -1312,14 +1327,24 @@ impl<R, S, E: SyncRuntime> ObjectRemote<'_, R, S, E> {
         }
         Ok(())
     }
+    /// Checks the waiter's cancellation and deadline before each object request.
     fn check(&self) -> Result<(), granary_core::rootstore::RootStoreError> {
-        if self.reply.cancelled.load(Ordering::Acquire) || self.runtime.now() >= self.deadline {
-            return Err(granary_core::rootstore::RootStoreError::Backend(
-                "sync object attempt stopped".into(),
-            ));
-        }
-        Ok(())
+        check_object_attempt(self.runtime, self.deadline, Some(self.reply))
     }
+}
+
+/// Checks the absolute deadline and any caller cancellation before object I/O.
+fn check_object_attempt(
+    runtime: &impl SyncRuntime,
+    deadline: tokio::time::Instant,
+    reply: Option<&Reply>,
+) -> Result<(), granary_core::rootstore::RootStoreError> {
+    if reply.is_some_and(|r| r.cancelled.load(Ordering::Acquire)) || runtime.now() >= deadline {
+        return Err(granary_core::rootstore::RootStoreError::Backend(
+            "sync object attempt stopped".into(),
+        ));
+    }
+    Ok(())
 }
 impl<R: BinStore, S: SyncContent, E: SyncRuntime> BinStore for ObjectRemote<'_, R, S, E> {
     async fn put_bin(

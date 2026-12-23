@@ -43,8 +43,32 @@ struct Journal<'a, P: OverlayIo, R, S, C, M, E> {
     deadline: tokio::time::Instant,
     drive: CommitDrive,
     conflict: super::reporting::Conflict,
+    objects: crate::RecoveredObjects,
     /// A merge ran and its candidate is not saved yet.
     merged: bool,
+}
+
+impl<'a, P: OverlayIo, R, S, C, M, E> Journal<'a, P, R, S, C, M, E> {
+    /// Creates a live journal whose merge verifies the frozen input.
+    fn new(
+        engine: &'a Arc<SyncEngine<P, R, S, C, M, E>>,
+        lane: &'a RetainedCommit,
+        deadline: tokio::time::Instant,
+        drive: CommitDrive,
+        conflict: super::reporting::Conflict,
+    ) -> Self {
+        let mut objects = crate::RecoveredObjects::default();
+        objects.verifies_frozen = true;
+        Self {
+            engine,
+            lane,
+            deadline,
+            drive,
+            conflict,
+            objects,
+            merged: false,
+        }
+    }
 }
 
 fn outage_window_active(lane: &RetainedCommit, now: tokio::time::Instant) -> bool {
@@ -334,6 +358,12 @@ where
     fn begin(&mut self, _: &Submission) -> Result<(), PublicationStoreError> {
         Err(journal_error(refused("SyncCommitAlreadyRetained")))
     }
+    /// Returns this drive's verified objects.
+    fn recovered(&mut self) -> Option<&mut crate::RecoveredObjects> {
+        Some(&mut self.objects)
+    }
+
+    /// Retains the merge's verified object lengths for candidate preparation.
     async fn rebase_manifest(
         &mut self,
         frozen: &FrozenIntent,
@@ -351,18 +381,19 @@ where
             .await
             .map_err(journal_error)?;
         let anchors = self.engine.residual_anchors_or_release(self.lane).await?;
-        let merged = self
+        let (merged, verified) = self
             .engine
             .merge_commit_manifest(
                 frozen,
                 &self.lane.entries,
-                parent,
-                seq,
+                (parent, seq),
+                None,
                 self.deadline,
                 super::rebase::MergePurpose::Attempt(self.conflict.clone(), anchors),
             )
             .await
             .map_err(journal_error)?;
+        self.objects.verified = verified;
         self.merged = true;
         Ok(merged)
     }
@@ -470,6 +501,7 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+    /// Runs the lane's journal rebase without saving a candidate.
     #[cfg(test)]
     pub(crate) async fn rebase_commit_manifest(
         self: &Arc<Self>,
@@ -478,18 +510,18 @@ where
         parent: Option<GrainId>,
         seq: u64,
     ) -> Result<GrainId, PublicationStoreError> {
-        Journal {
-            engine: self,
+        Journal::new(
+            self,
             lane,
-            deadline: lane.deadline,
-            drive: CommitDrive::Direct(RecoveryIntent::Continue),
-            conflict: super::reporting::Conflict::default(),
-            merged: false,
-        }
+            lane.deadline,
+            CommitDrive::Direct(RecoveryIntent::Continue),
+            super::reporting::Conflict::default(),
+        )
         .rebase_manifest(frozen, parent, seq)
         .await
     }
 
+    /// Exercises the lane's journal replacement for a retained generation.
     #[cfg(test)]
     pub(crate) async fn replace_commit_record(
         self: &Arc<Self>,
@@ -497,14 +529,13 @@ where
         generation: u64,
         record: &Submission,
     ) -> Result<(), PublicationStoreError> {
-        Journal {
-            engine: self,
+        Journal::new(
+            self,
             lane,
-            deadline: lane.deadline,
-            drive: CommitDrive::Direct(RecoveryIntent::Continue),
-            conflict: super::reporting::Conflict::default(),
-            merged: false,
-        }
+            lane.deadline,
+            CommitDrive::Direct(RecoveryIntent::Continue),
+            super::reporting::Conflict::default(),
+        )
         .replace(generation, record)
         .await
     }
@@ -867,6 +898,7 @@ where
         result.map(|(result, _)| result)
     }
 
+    /// Drives a retained publication under the lane's deadline and retry policy.
     #[expect(
         clippy::too_many_lines,
         reason = "the poll gate, bounded drive and retained settlement are ordered under one driver holder"
@@ -935,14 +967,7 @@ where
             | CommitDrive::Start(intent)
             | CommitDrive::Background(intent) => intent,
         };
-        let mut journal = Journal {
-            engine: self,
-            lane,
-            deadline,
-            drive,
-            conflict: conflict.clone(),
-            merged: false,
-        };
+        let mut journal = Journal::new(self, lane, deadline, drive, conflict.clone());
         let parts = RecoveryParts {
             transport: self.remote.as_ref(),
             journal: &mut journal,

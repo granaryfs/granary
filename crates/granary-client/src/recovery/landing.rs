@@ -124,7 +124,7 @@ pub(super) async fn prepare<P: OverlayIo + Send + Sync, T: AuthorityTransport + 
     };
     let initial = granary_core::root::decode_root(&record.frozen.initial_root)
         .map_err(|_| refused("RecoveryLandedEvidenceMissing"))?;
-    granary_store::crypto::check_head(
+    let initial = granary_store::crypto::check_head(
         &record.frozen.initial_root,
         volume.as_str(),
         initial.seq,
@@ -140,17 +140,59 @@ pub(super) async fn prepare<P: OverlayIo + Send + Sync, T: AuthorityTransport + 
         )
         .into());
     }
-    let objects = super::read_closure(
+    let state = crate::publish::state_from_doc(
+        remote,
+        &volume,
+        &record.frozen.initial_root,
+        &initial,
+        || Ok(()),
+    )
+    .await
+    .map_err(super::RecoveryError::Preparation)?;
+    // The finisher applies the capture's graph charge to the rebuilt entries.
+    let mut nodes = std::collections::BTreeMap::new();
+    let grains = super::read_structure(
         remote,
         store.recovery_store(),
-        keys,
-        &volume,
+        &state,
         initial.manifest_root,
-        Some(&record.frozen),
+        &mut nodes,
+        None,
+        || Ok(()),
     )
     .await?;
     let mut journal = RecoveryJournal::new(store, remote, keys);
-    for (object, bytes) in objects.retained {
+    let (Some(parent), Some(seq)) = (initial.parent, initial.seq.checked_sub(1)) else {
+        return Err(refused("RecoveryLandedEvidenceMissing").into());
+    };
+    let (_, base) = journal
+        .load_verified_root_state(&volume, seq, parent)
+        .await?;
+    // The capture can exceed the workspace in file bytes. Finish each
+    // repair before reading the next grain so those bytes never accumulate.
+    let mut codec = granary_store::codec::GrainCodec::new()
+        .map_err(|_| super::RecoveryError::Invalid("codec unavailable"))?;
+    for (grain, length) in grains {
+        if base.known.contains_key(&grain) {
+            continue;
+        }
+        let (bytes, fetched) = super::preparation::read_novel(
+            remote,
+            &journal,
+            &state,
+            &mut codec,
+            grain,
+            length,
+            || Ok(()),
+        )
+        .await?;
+        if fetched {
+            journal.repair_grain(&grain, &bytes)?;
+        }
+    }
+    // Replacement is limited to the capture's novel file grains. Structure
+    // can be shared with older roots, so preserve corrupt nodes for quarantine.
+    for (object, bytes) in nodes {
         journal
             .put_recovered(&object, &bytes)
             .map_err(super::RecoveryError::Journal)?;

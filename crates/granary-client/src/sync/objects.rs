@@ -524,20 +524,33 @@ fn manifest_tree(
 pub(crate) fn entries_tree(
     entries: &[crate::OverlayEntry],
     source: &dyn GrainSource,
+    payload: impl FnMut(GrainId) -> Result<FileGrains, PublishError>,
+) -> Result<(GrainId, BTreeMap<GrainId, Vec<u8>>), PublishError> {
+    entries_tree_with_reuse(entries, source, payload, |_, _| Ok(false))
+}
+
+/// Rebuilds the canonical tree, asking whether each node is already available
+/// from the source before retaining it in the returned map.
+pub(super) fn entries_tree_with_reuse(
+    entries: &[crate::OverlayEntry],
+    source: &dyn GrainSource,
     mut payload: impl FnMut(GrainId) -> Result<FileGrains, PublishError>,
+    reuse: impl FnMut(&GrainId, usize) -> Result<bool, PublishError>,
 ) -> Result<(GrainId, BTreeMap<GrainId, Vec<u8>>), PublishError> {
     let mut objects = Objects {
         nodes: BTreeMap::new(),
         source,
     };
-    let root = manifest_tree_full(entries, &mut objects, &mut payload)?;
+    let root = manifest_tree_full(entries, &mut objects, &mut payload, reuse)?;
     Ok((root, objects.nodes))
 }
 
+/// Encodes directories bottom up and validates the result against the overlaid source.
 fn manifest_tree_full(
     entries: &[crate::OverlayEntry],
     objects: &mut Objects<'_>,
     payload: &mut impl FnMut(GrainId) -> Result<FileGrains, PublishError>,
+    mut reuse: impl FnMut(&GrainId, usize) -> Result<bool, PublishError>,
 ) -> Result<GrainId, PublishError> {
     let mut dirs: BTreeMap<Vec<Name>, Vec<DirEntry>> = BTreeMap::from([(Vec::new(), Vec::new())]);
     for entry in entries {
@@ -583,7 +596,13 @@ fn manifest_tree_full(
         let mut entries = dirs.remove(&path).ok_or(PublishError::BadPlan)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let built = manifest::build_dir(&entries).map_err(|_| PublishError::BadPlan)?;
-        objects.nodes.extend(built.nodes);
+        for (id, bytes) in built.nodes {
+            if let std::collections::btree_map::Entry::Vacant(node) = objects.nodes.entry(id)
+                && !reuse(&id, bytes.len())?
+            {
+                node.insert(bytes);
+            }
+        }
         if let Some((name, parent)) = path.split_last() {
             dirs.get_mut(parent)
                 .ok_or(PublishError::BadPlan)?
@@ -671,6 +690,7 @@ enum Build {
     Full,
 }
 
+/// Builds the projected manifest and returns its nodes over the supplied source.
 fn projected_tree<'a>(
     build: Build,
     projection: &PreparedProjection,
@@ -689,7 +709,9 @@ fn projected_tree<'a>(
         }
         #[cfg(test)]
         Build::Full => Built {
-            root: manifest_tree_full(projection.entries(), &mut objects, &mut payload)?,
+            root: manifest_tree_full(projection.entries(), &mut objects, &mut payload, |_, _| {
+                Ok(false)
+            })?,
             reuse: BTreeSet::new(),
         },
     };

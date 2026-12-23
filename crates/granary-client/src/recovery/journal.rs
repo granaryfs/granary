@@ -87,6 +87,15 @@ fn owner_error(error: CoordinationError) -> PublicationStoreError {
     }
 }
 
+/// Reports a failed object write against the publication's object store.
+fn object_error(error: &crate::StoreError) -> PublicationStoreError {
+    PublicationStoreError {
+        path: "objects".into(),
+        kind: PublicationStoreErrorKind::Io,
+        reason: error.to_string(),
+    }
+}
+
 impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJournal<'a, P, T> {
     /// A journal over `store`'s retained publication and object store,
     /// fetching through `transport` with publisher trust `keys`.
@@ -177,6 +186,15 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         let state =
             publish::state_from_head(self.transport, volume, seq, &bytes, self.keys).await?;
         Ok((bytes, state))
+    }
+
+    /// Restores a landed capture's missing or hash-corrupt file grain.
+    pub(super) fn repair_grain(&self, id: &GrainId, bytes: &[u8]) -> Result<(), RecoveryError> {
+        self.store
+            .recovery_store()
+            .repair(id, bytes)
+            .map_err(|error| object_error(&error))?;
+        Ok(())
     }
 
     /// Classify the settled carrier selection before finishing a dirty journal.
@@ -580,6 +598,7 @@ impl<P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> PublicationJourna
     fn recovered(&mut self) -> Option<&mut RecoveredObjects> {
         Some(&mut self.objects)
     }
+    /// Stores a missing object, leaving a corrupt leaf for operator action.
     fn put_recovered(&mut self, id: &GrainId, bytes: &[u8]) -> Result<(), PublicationStoreError> {
         if matches!(
             self.store.recovery_store().get(id),
@@ -597,10 +616,6 @@ impl<P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> PublicationJourna
             .recovery_store()
             .put(id, bytes)
             .map(|_| ())
-            .map_err(|error| PublicationStoreError {
-                path: "objects".into(),
-                kind: PublicationStoreErrorKind::Io,
-                reason: error.to_string(),
-            })
+            .map_err(|error| object_error(&error))
     }
 }

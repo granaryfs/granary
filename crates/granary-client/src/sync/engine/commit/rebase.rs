@@ -118,12 +118,11 @@ where
                 return Err(refused("SyncCommitCandidateBinding"));
             }
             if candidate.number > 1 && doc.seq > initial.seq {
-                let manifest = self
-                    .merge_commit_manifest(
+                self.merge_commit_manifest(
                         &record.frozen,
                         entries,
-                        doc.parent,
-                        doc.seq,
+                        (doc.parent, doc.seq),
+                        Some(doc.manifest_root),
                         deadline,
                         // New work can touch a remote path after the rebase
                         // was retained. Check only the candidate being sent.
@@ -136,15 +135,12 @@ where
                         },
                     )
                     .await?;
-                if doc.manifest_root != manifest {
-                    return Err(refused("SyncCommitRebaseManifest"));
-                }
             } else {
                 if doc.seq != initial.seq || doc.parent != initial.parent {
                     return Err(refused("SyncCommitCandidateBinding"));
                 }
                 // A later candidate's merge authenticates the frozen namespace
-                // after restoring its immutable content from the retained root.
+                // after restoring its structure from the retained root.
                 if record
                     .candidates
                     .iter()
@@ -168,24 +164,137 @@ where
         Ok(())
     }
 
+    /// Loads mapped nodes and selects the frozen root's novel grain references.
+    /// Only the frozen input supplies its parent. A competing head may already
+    /// contain one of our new grains, so it cannot establish novelty.
+    async fn load_commit_structure(
+        &self,
+        bytes: &[u8],
+        base: Option<&VerifiedBase>,
+        budget: &crate::sync::Budget<'_, ()>,
+        nodes: &mut BTreeMap<GrainId, Vec<u8>>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(crate::publish::RemoteState, BTreeMap<GrainId, u32>), CoordinationError> {
+        let doc = root::decode_root(bytes).map_err(|_| refused("SyncCommitSignature"))?;
+        let unavailable = || {
+            if self.runtime.now() >= deadline {
+                refused("SyncDeadline")
+            } else {
+                refused("SyncCommitRebaseUnavailable")
+            }
+        };
+        let remote = self.remote.as_ref();
+        // The enclosing bound checks each poll. A ready transport may
+        // start several reads in one poll, including a short-read retry.
+        let before_read =
+            || super::super::check_object_attempt(self.runtime.as_ref(), deadline, None);
+        let load = async |bytes: &[u8], seq| {
+            let checked =
+                granary_store::crypto::check_head(bytes, self.volume.as_str(), seq, &self.trusted)
+                    .map_err(|_| unavailable())?;
+            crate::publish::state_from_checked_head(remote, bytes, &checked, before_read)
+                .await
+                .map_err(|_| unavailable())
+        };
+        let state = load(bytes, doc.seq).await?;
+        let mut grains = crate::recovery::read_structure(
+            remote,
+            &LocalContent(self.content.as_ref()),
+            &state,
+            doc.manifest_root,
+            nodes,
+            Some(budget),
+            before_read,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::RecoveryError::Refused("SyncWorkspaceExhausted") => {
+                refused("SyncWorkspaceExhausted")
+            }
+            _ => unavailable(),
+        })?;
+        if self.runtime.now() >= deadline {
+            return Err(refused("SyncDeadline"));
+        }
+        if let Some(base) = base {
+            let parent = load(base.bytes(), base.seq()).await?;
+            grains.retain(|id, _| !parent.known.contains_key(id));
+        }
+        Ok((state, grains))
+    }
+
+    /// Verifies the capture's novel grains locally, storing each mapped
+    /// replacement before opening the next grain.
+    async fn restore_novel(
+        &self,
+        state: &crate::publish::RemoteState,
+        novel: BTreeMap<GrainId, u32>,
+        deadline: tokio::time::Instant,
+    ) -> Result<BTreeMap<GrainId, usize>, CoordinationError> {
+        use crate::RecoveryError;
+        let mut verified = BTreeMap::new();
+        let mut codec = granary_store::codec::GrainCodec::new()
+            .map_err(|_| refused("SyncCommitRebaseUnavailable"))?;
+        let local = LocalContent(self.content.as_ref());
+        for (id, length) in novel {
+            if self.runtime.now() >= deadline {
+                return Err(refused("SyncDeadline"));
+            }
+            let result = crate::recovery::read_novel(
+                self.remote.as_ref(),
+                &local,
+                state,
+                &mut codec,
+                id,
+                length,
+                || super::super::check_object_attempt(self.runtime.as_ref(), deadline, None),
+            )
+            .await;
+            if self.runtime.now() >= deadline {
+                return Err(refused("SyncDeadline"));
+            }
+            let (bytes, fetched) = result.map_err(|error| match error {
+                RecoveryError::Invalid("local content read failed") => {
+                    refused("SyncCommitRebaseUnavailable")
+                }
+                RecoveryError::Remote(error)
+                    if matches!(
+                        super::readback_refusal(&error),
+                        CoordinationError::Refused("ViewRootUnavailable")
+                    ) =>
+                {
+                    refused("SyncCommitRebaseUnavailable")
+                }
+                _ => refused("SyncCommitRebaseManifest"),
+            })?;
+            if fetched {
+                let stored = self.content.repair_grain(id, &bytes);
+                if self.runtime.now() >= deadline {
+                    return Err(refused("SyncDeadline"));
+                }
+                stored?;
+            }
+            verified.insert(id, bytes.len());
+        }
+        Ok(verified)
+    }
+
+    /// Recomputes the merge and returns verified object lengths for publication.
     #[expect(
         clippy::too_many_lines,
-        reason = "one operation authenticates ancestry, restores both immutable closures and reconstructs the merge"
+        reason = "one operation authenticates ancestry, verifies the inputs and reconstructs the merge"
     )]
     pub(super) async fn merge_commit_manifest(
         self: &Arc<Self>,
         frozen: &FrozenIntent,
         entries: &[crate::OverlayEntry],
-        parent: Option<GrainId>,
-        seq: u64,
+        (parent, seq): (Option<GrainId>, u64),
+        expected_manifest: Option<GrainId>,
         deadline: tokio::time::Instant,
         purpose: MergePurpose,
-    ) -> Result<GrainId, CoordinationError> {
+    ) -> Result<(GrainId, BTreeMap<GrainId, usize>), CoordinationError> {
         let initial =
             root::decode_root(&frozen.initial_root).map_err(|_| refused("SyncCommitSignature"))?;
-        if seq <= initial.seq {
-            return Ok(initial.manifest_root);
-        }
         let base = self
             .base
             .lock()
@@ -200,68 +309,95 @@ where
             .ok_or_else(|| refused("SyncCommitRebaseManifest"))?;
         let mut expected = parent;
         let mut head = None;
-        for n in (base.seq()..=head_seq).rev() {
-            let bytes = bounded(
-                self.runtime.as_ref(),
-                deadline,
-                self.remote.get_root(initial.volume.as_str(), n),
-            )
-            .await?
-            .map_err(|_| refused("SyncCommitRebaseUnavailable"))?
-            .ok_or_else(|| refused("SyncCommitRebaseUnavailable"))?;
-            let doc = granary_store::crypto::check_head(
-                &bytes,
-                initial.volume.as_str(),
-                n,
-                &self.trusted,
-            )
-            .map_err(|_| refused("SyncCommitRebaseUnavailable"))?;
-            if Some(GrainId::of(&bytes)) != expected
-                || (n == base.seq() && expected != Some(base.id()))
-            {
-                return Err(refused("SyncCommitRebaseUnavailable"));
-            }
-            expected = doc.parent;
-            if head.is_none() {
-                head = Some(bytes);
-            }
-        }
-        let bytes = head.ok_or_else(|| refused("SyncCommitRebaseManifest"))?;
-        let state = bounded(
-            self.runtime.as_ref(),
-            deadline,
-            VerifiedBase::attach_map(
-                &bytes,
-                initial.volume.as_str(),
-                &self.trusted,
-                self.remote.as_ref(),
-            ),
-        )
-        .await?
-        .map_err(|_| refused("SyncCommitRebaseUnavailable"))?;
-        let mut recovered = BTreeMap::new();
-        for root_bytes in [&frozen.initial_root, &bytes] {
-            let doc = root::decode_root(root_bytes).map_err(|_| refused("SyncCommitSignature"))?;
-            let input = FrozenIntent {
-                initial_root: root_bytes.clone(),
-                ..frozen.clone()
-            };
-            let objects = bounded(
-                self.runtime.as_ref(),
-                deadline,
-                crate::recovery::read_closure(
-                    self.remote.as_ref(),
-                    &LocalContent(self.content.as_ref()),
+        if seq > initial.seq {
+            for n in (base.seq()..=head_seq).rev() {
+                let bytes = bounded(
+                    self.runtime.as_ref(),
+                    deadline,
+                    self.remote.get_root(initial.volume.as_str(), n),
+                )
+                .await?
+                .map_err(|_| refused("SyncCommitRebaseUnavailable"))?
+                .ok_or_else(|| refused("SyncCommitRebaseUnavailable"))?;
+                let doc = granary_store::crypto::check_head(
+                    &bytes,
+                    initial.volume.as_str(),
+                    n,
                     &self.trusted,
-                    &initial.volume,
-                    doc.manifest_root,
-                    Some(&input),
-                ),
-            )
-            .await?
-            .map_err(|_| refused("SyncCommitRebaseUnavailable"))?;
-            recovered.extend(objects.retained);
+                )
+                .map_err(|_| refused("SyncCommitRebaseUnavailable"))?;
+                if Some(GrainId::of(&bytes)) != expected
+                    || (n == base.seq() && expected != Some(base.id()))
+                {
+                    return Err(refused("SyncCommitRebaseUnavailable"));
+                }
+                expected = doc.parent;
+                if head.is_none() {
+                    head = Some(bytes);
+                }
+            }
         }
+        let limit = self
+            .state
+            .lock()
+            .map_err(|_| refused("SyncStatePoisoned"))?
+            .commit_workspace
+            .as_ref()
+            .ok_or_else(|| refused("SyncCommitContext"))?
+            .bytes;
+        let budget = crate::sync::Budget::new(&(), limit, None);
+        let engine = self.clone();
+        let frozen = frozen.initial_root.clone();
+        let parent_base = base.clone();
+        let (head, recovered, budget, verified) = self
+            .runtime
+            .blocking_async(move || async move {
+                let mut nodes = BTreeMap::new();
+                let (state, novel) = bounded(
+                    engine.runtime.as_ref(),
+                    deadline,
+                    engine.load_commit_structure(
+                        &frozen,
+                        Some(&parent_base),
+                        &budget,
+                        &mut nodes,
+                        deadline,
+                    ),
+                )
+                .await??;
+                let verified = match bounded(
+                    engine.runtime.as_ref(),
+                    deadline,
+                    engine.restore_novel(&state, novel, deadline),
+                )
+                .await?
+                {
+                    Ok(verified) => Some(verified),
+                    // Recompute a retained manifest even when file data is
+                    // unavailable so a forged candidate still fails as corrupt.
+                    Err(CoordinationError::Refused("SyncCommitRebaseUnavailable"))
+                        if expected_manifest.is_some() && head.is_some() =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
+                drop(state);
+                let head = if let Some(bytes) = head {
+                    let (state, _) = bounded(
+                        engine.runtime.as_ref(),
+                        deadline,
+                        engine.load_commit_structure(&bytes, None, &budget, &mut nodes, deadline),
+                    )
+                    .await??;
+                    Some((bytes, state))
+                } else {
+                    None
+                };
+                Ok::<_, CoordinationError>((head, nodes, budget, verified))
+            })
+            .await
+            .map_err(|_| refused("SyncMaterializationLost"))??;
         let engine = self.clone();
         let entries = entries.to_vec();
         self.runtime
@@ -269,9 +405,18 @@ where
                 let content = engine
                     .content
                     .with_deadline(engine.runtime.clone(), deadline);
-                for (id, bytes) in recovered {
-                    content.put_object(id, &bytes)?;
+                let intact = verified.is_some();
+                let mut verified = verified.unwrap_or_default();
+                for (id, node) in recovered {
+                    if engine.runtime.now() >= deadline {
+                        return Err(refused("SyncDeadline"));
+                    }
+                    content.put_object(id, &node)?;
+                    verified.insert(id, node.len());
                 }
+                let Some((bytes, state)) = head else {
+                    return Ok((initial.manifest_root, verified));
+                };
                 verify_commit_entries(initial.manifest_root, &entries, &content, None).map_err(
                     |error| match error {
                         CoordinationError::Refused("SyncCommitManifest")
@@ -297,6 +442,11 @@ where
                 driver::build_landed_entries(head.manifest_root(), &[], &content)
                     .map_err(|_| refused("SyncCommitRebaseUnavailable"))?;
                 let conflict = |path: &[granary_core::manifest::Name]| {
+                    // A diagnostic recomputation with missing evidence must
+                    // neither report a path nor fence the lane.
+                    if !intact {
+                        return refused("SyncCommitRebaseUnavailable");
+                    }
                     let reporter = match &purpose {
                         MergePurpose::Attempt(reporter, _) => {
                             engine.metrics.record_rebase_conflict();
@@ -321,17 +471,45 @@ where
                 {
                     return Err(conflict(&path));
                 }
-                let (manifest, nodes) =
-                    crate::sync::objects::entries_tree(&merged, &content, |id| {
+                let (manifest, nodes) = crate::sync::objects::entries_tree_with_reuse(
+                    &merged,
+                    &content,
+                    |id| {
                         content
                             .payload(id)
                             .map_err(|_| crate::PublishError::BadPlan)
-                    })
-                    .map_err(|_| refused("SyncCommitRebaseUnavailable"))?;
+                    },
+                    |id, len| {
+                        if verified.contains_key(id) {
+                            return Ok(true);
+                        }
+                        budget
+                            .charge_reserved(len as u64)
+                            .map_err(|error| budget.publication_error(error))?;
+                        Ok(false)
+                    },
+                )
+                .map_err(|_| {
+                    if budget
+                        .workspace_refused
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        refused("SyncWorkspaceExhausted")
+                    } else {
+                        refused("SyncCommitRebaseUnavailable")
+                    }
+                })?;
+                if expected_manifest.is_some_and(|expected| expected != manifest) {
+                    return Err(refused("SyncCommitRebaseManifest"));
+                }
+                if !intact {
+                    return Err(refused("SyncCommitRebaseUnavailable"));
+                }
                 for (id, bytes) in nodes {
                     content.put_object(id, &bytes)?;
+                    verified.insert(id, bytes.len());
                 }
-                Ok(manifest)
+                Ok((manifest, verified))
             })
             .await
             .map_err(|_| refused("SyncMaterializationLost"))?
