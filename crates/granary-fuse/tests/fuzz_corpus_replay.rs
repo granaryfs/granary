@@ -142,13 +142,9 @@ fn the_fuse_fuzz_workspace_is_wired_into_dependabot() {
     }
 }
 
-/// The weekly lane's three pieces for this workspace, each read from a
-/// live line of `fuzz.yml`: exactly the registered targets run; rust-cache
-/// knows the workspace; and a crash's
-/// reproducer, written under THIS workspace, has an upload step of its
-/// own. Each has the granary-core form as its positive control: if that
-/// is missing too, the spelling moved and this gate is blind, not
-/// satisfied.
+/// Checks the weekly workflow's FUSE targets, cache mapping and artifact path.
+/// The path must occupy a whole trimmed line so a trailing comment cannot
+/// supply it. The core workspace serves as a positive control.
 #[test]
 fn the_fuse_fuzz_target_runs_in_the_weekly_lane() {
     let fuzz_yml = read(".github/workflows/fuzz.yml");
@@ -213,26 +209,22 @@ fn the_fuse_fuzz_target_runs_in_the_weekly_lane() {
         assert_eq!(set, &registered, "{what} vs this test's REGISTRY");
     }
     // The store suite checks every target's flags and the total lane budget.
-    for (core_form, fuse_form, why) in [
-        (
-            "crates/granary-core/fuzz -> target",
-            "crates/granary-fuse/fuzz -> target",
-            "rust-cache must know the workspace or the lane rebuilds its whole graph every week",
-        ),
-        (
-            "path: crates/granary-core/fuzz/artifacts/",
-            "path: crates/granary-fuse/fuzz/artifacts/",
-            "a fuse crash writes its reproducer under the FUSE workspace; an upload step \
-             pointed elsewhere silently discards it",
-        ),
-    ] {
+    for ws in ["granary-core", "granary-fuse"] {
+        let control = if ws == "granary-core" {
+            "POSITIVE CONTROL FAILED: the granary-core spelling moved, so this check is blind. "
+        } else {
+            ""
+        };
+        let cache = format!("crates/{ws}/fuzz -> target");
         assert!(
-            contains_uncommented(&fuzz_yml, core_form),
-            "POSITIVE CONTROL FAILED: fuzz.yml does not carry `{core_form}` on a live line"
+            contains_uncommented(&fuzz_yml, &cache),
+            "{control}rust-cache is missing the workspace mapping `{cache}`"
         );
+        let path = format!("path: crates/{ws}/fuzz/artifacts/");
         assert!(
-            contains_uncommented(&fuzz_yml, fuse_form),
-            "fuzz.yml is missing `{fuse_form}` on a live line — {why}"
+            fuzz_yml.lines().any(|line| line.trim() == path),
+            "{control}fuzz.yml is missing the upload path `{path}`. A crash writes its \
+             reproducer under its own workspace, so a wrong upload path loses it."
         );
     }
 }

@@ -355,6 +355,8 @@ fn shared_receipt_completes_all_files_and_retains_post_seal_dirtiness() {
     client.release_sync_boundary(&clean).unwrap();
 }
 
+/// A clean stage still captures its file, while a directory captures none.
+/// Neither registration adds a file mark.
 #[test]
 fn clean_staged_file_and_directory_register_without_new_file_marks() {
     let (_scratch, io, mut client, mut authority) = serving();
@@ -370,13 +372,18 @@ fn clean_staged_file_and_directory_register_without_new_file_marks() {
     );
     for target in [SyncTarget::Stage(stage), SyncTarget::Directory(None)] {
         let boundary = seal(&mut client, target);
-        assert!(boundary.files().iter().all(|file| !file.needs_mark()));
-        let bytes: Vec<&[u8]> = boundary
-            .files()
-            .iter()
-            .map(|_| b"durable".as_slice())
-            .collect();
-        let (request, _, input) = prepare(&mut client, &boundary, &bytes, &mut objects, &mut known);
+        let bytes: &[&[u8]] = if let SyncTarget::Stage(id) = target {
+            let [file] = boundary.files() else {
+                panic!("expected exactly one file for clean stage {id}");
+            };
+            assert_eq!(file.capture_token().unwrap().stage_id(), id);
+            assert!(!file.needs_mark());
+            &[b"durable"]
+        } else {
+            assert!(boundary.files().is_empty());
+            &[]
+        };
+        let (request, _, input) = prepare(&mut client, &boundary, bytes, &mut objects, &mut known);
         let results = complete(&mut client, &mut authority, &request, input, &objects);
         assert!(results[0].result.is_ok());
         assert!(
