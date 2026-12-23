@@ -143,16 +143,17 @@ pub(super) fn publish(
         let chunk = bytes
             .get(written..)
             .ok_or(SupportExportError::Refused("archive write bound"))?;
-        let n = ops.write_at(
+        match ops.write_at(
             &file,
             chunk,
             u64::try_from(written)
                 .map_err(|_| SupportExportError::Refused("archive write bound"))?,
-        )?;
-        if n == 0 || n > chunk.len() {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "archive write").into());
+        ) {
+            Ok(n) if n > 0 && n <= chunk.len() => written += n,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::WriteZero, "archive write").into()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
         }
-        written += n;
     }
     ops.sync_file(&file)?;
     verify_and_link(links, &temp.path, out, bytes, parent.owner())?;

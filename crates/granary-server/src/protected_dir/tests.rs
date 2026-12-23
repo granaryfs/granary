@@ -116,7 +116,9 @@ pub(crate) struct Recorder {
     log: Arc<Mutex<Vec<Call>>>,
     hook: Arc<Mutex<Option<Hook>>>,
     read_calls: Arc<Mutex<Vec<(u64, usize)>>>,
+    write_calls: Arc<Mutex<Vec<(u64, usize)>>>,
     read_script: Arc<Mutex<VecDeque<io::Result<usize>>>>,
+    write_script: Arc<Mutex<VecDeque<io::Result<usize>>>>,
     euid: Option<u32>,
     /// Model a different trusted owner without changing kernel ownership.
     ownership: Option<(u32, u32)>,
@@ -147,7 +149,9 @@ impl Recorder {
             log: Arc::default(),
             hook: Arc::default(),
             read_calls: Arc::default(),
+            write_calls: Arc::default(),
             read_script: Arc::default(),
+            write_script: Arc::default(),
             euid: None,
             ownership: None,
             create_mode: None,
@@ -247,6 +251,11 @@ impl Recorder {
         self.read_calls.lock().unwrap().clone()
     }
 
+    /// The offset and buffer length of every write request, in order.
+    pub(crate) fn write_calls(&self) -> Vec<(u64, usize)> {
+        self.write_calls.lock().unwrap().clone()
+    }
+
     /// Creates a recorder with per-read length limits or injected errors.
     /// Reads after the script is exhausted use the full requested buffer.
     pub(crate) fn with_read_script(script: impl IntoIterator<Item = io::Result<usize>>) -> Self {
@@ -256,10 +265,20 @@ impl Recorder {
         }
     }
 
-    /// Clears both call logs without resetting the remaining read script.
+    /// Creates a recorder with per-write length limits or injected errors.
+    /// Writes after the script is exhausted use the full requested buffer.
+    pub(crate) fn with_write_script(script: impl IntoIterator<Item = io::Result<usize>>) -> Self {
+        Self {
+            write_script: Arc::new(Mutex::new(script.into_iter().collect())),
+            ..Self::new()
+        }
+    }
+
+    /// Clears the call logs without resetting the remaining read or write script.
     pub(crate) fn clear_calls(&self) {
         self.log.lock().unwrap().clear();
         self.read_calls.lock().unwrap().clear();
+        self.write_calls.lock().unwrap().clear();
     }
 
     fn run<T>(&self, call: Call, real: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -275,6 +294,11 @@ impl Recorder {
         }
         out
     }
+}
+
+fn scripted_len(script: &Mutex<VecDeque<io::Result<usize>>>, len: usize) -> io::Result<usize> {
+    let limit = script.lock().unwrap().pop_front().transpose()?;
+    Ok(limit.unwrap_or(len).min(len))
 }
 
 fn ino(file: &File) -> u64 {
@@ -324,8 +348,7 @@ impl DirOps for Recorder {
     fn read_at(&self, file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         self.read_calls.lock().unwrap().push((offset, buf.len()));
         self.run(Call::ReadAt, || {
-            let limit = self.read_script.lock().unwrap().pop_front().transpose()?;
-            let len = limit.unwrap_or(buf.len()).min(buf.len());
+            let len = scripted_len(&self.read_script, buf.len())?;
             NixOps.read_at(file, &mut buf[..len], offset)
         })
     }
@@ -370,7 +393,11 @@ impl DirOps for Recorder {
         self.run(Call::Fchmod { mode }, || NixOps.fchmod(file, mode))
     }
     fn write_at(&self, file: &File, bytes: &[u8], offset: u64) -> io::Result<usize> {
-        self.run(Call::WriteAt, || NixOps.write_at(file, bytes, offset))
+        self.write_calls.lock().unwrap().push((offset, bytes.len()));
+        self.run(Call::WriteAt, || {
+            let len = scripted_len(&self.write_script, bytes.len())?;
+            NixOps.write_at(file, &bytes[..len], offset)
+        })
     }
     fn sync_file(&self, file: &File) -> io::Result<()> {
         self.run(Call::SyncFile { ino: ino(file) }, || NixOps.sync_file(file))

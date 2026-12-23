@@ -413,8 +413,13 @@ fn decode_inner(
         return Err(bad("footer-check"));
     }
     let mut trailing = [0];
-    if input.input.read(&mut trailing)? != 0 {
-        return Err(bad("trailing-bytes"));
+    loop {
+        match input.input.read(&mut trailing) {
+            Ok(0) => break,
+            Ok(_) => return Err(bad("trailing-bytes")),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(snapshot)
 }
