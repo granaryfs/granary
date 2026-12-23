@@ -351,8 +351,11 @@ pub(crate) fn mountinfo_lists(mountinfo: &[u8], path: &Path) -> io::Result<bool>
 /// decode would be a guess in the direction that declares a live mount gone.
 fn mountinfo_rows(mountinfo: &[u8]) -> io::Result<Vec<MountRow<'_>>> {
     let mut rows = Vec::new();
-    for line in mountinfo.split(|&b| b == b'\n') {
-        // The empty line after the final newline is not a row.
+    for line in mountinfo.split_inclusive(|&b| b == b'\n') {
+        // The kernel ends every row with a newline, so a last line without
+        // one is a torn read even when it has every field.
+        let terminated = line.ends_with(b"\n");
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
         if line.is_empty() {
             continue;
         }
@@ -371,7 +374,17 @@ fn mountinfo_rows(mountinfo: &[u8]) -> io::Result<Vec<MountRow<'_>>> {
         let separator = fields.iter().position(|field| *field == b"-");
         // `>= 6` fields before the separator (mount_point is field 5,
         // index 4; mount_options is field 6, index 5), `>= 3` after it.
-        let complete = separator.is_some_and(|sep| sep >= 6 && fields.len() >= sep + 4);
+        // The root is never empty, the mount point is a path, and the
+        // options begin with `ro` or `rw`. Together these refuse a row whose
+        // extra or missing space moved another field into the mount point.
+        let complete = terminated
+            && separator.is_some_and(|sep| sep >= 6 && fields.len() >= sep + 4)
+            && fields.get(3).is_some_and(|root| !root.is_empty())
+            && fields.get(4).is_some_and(|field| field.starts_with(b"/"))
+            && fields
+                .get(5)
+                .and_then(|options| options.split(|&b| b == b',').next())
+                .is_some_and(|access| access == b"ro" || access == b"rw");
         // `.get()`, never indexing — this workspace denies
         // `clippy::indexing_slicing`; `complete` guarantees each field, and
         // the `else` is a defensive refusal rather than a proof the branch
@@ -399,7 +412,8 @@ fn mountinfo_rows(mountinfo: &[u8]) -> io::Result<Vec<MountRow<'_>>> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "truncated or malformed /proc/self/mountinfo row (not a complete mount line: a \
-                 bare ` - ` separator with >= 6 fields before and >= 3 after); refusing to \
+                 bare ` - ` separator with >= 6 fields before and >= 3 after, a root, an \
+                 absolute mount point, ro or rw options and a final newline); refusing to \
                  report a mount state from a torn read",
             ));
         };

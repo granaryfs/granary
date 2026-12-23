@@ -572,7 +572,6 @@ fn mount_state_refuses_a_malformed_escape_rather_than_guessing() {
 
 #[test]
 fn mount_state_pins_the_escape_boundary_and_each_malformed_escape() {
-    // The strict half of granary-cli's paired escape-policy test.
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     let ff = Path::new(OsStr::from_bytes(b"/tmp/b\xff"));
@@ -640,16 +639,23 @@ fn mount_state_refuses_a_body_with_no_mount_row() {
 
 #[test]
 fn mount_state_refuses_an_incomplete_row() {
-    // Every one of these is a torn read a mid-file cut can leave, and a
+    // Each of these is a torn read a mid-file cut can leave, or a row whose
+    // extra or missing space moves another field into the mount point. A
     // valid unrelated row before it must not let the incomplete tail pass
     // as `not mounted`. The complete-row check refuses the whole class:
     // a nonempty line that is not `>= 6 fields, ` - ` separator, >= 3
-    // after` is an `Err`, whichever way it was cut.
+    // after`, with a root, an absolute mount point, `ro` or `rw` options and
+    // a final newline, is an `Err`, whichever way it was damaged.
     let shapes: &[&[u8]] = &[
-        b"36 35 0:47 / /truncated",           // 5 fields, no separator
-        b"42 36 0:99 /tmp",                   // 4 fields (cut before field 5)
-        b"36 35 0:47 / /elsewhere rw -",      // cut right after the separator
-        b"36 35 0:47 / /elsewhere rw - fuse", // only one field after separator
+        b"36 35 0:47 / /truncated",                      // 5 fields, no separator
+        b"42 36 0:99 /tmp",                              // 4 fields (cut before field 5)
+        b"36 35 0:47 / /elsewhere rw -",                 // cut right after the separator
+        b"36 35 0:47 / /elsewhere rw - fuse",            // only one field after separator
+        b"36 35 0:47 / /elsewhere rw - fuse gran r",     // cut inside the last field
+        b"36 35 0:47 /  /tmp/mine rw - fuse gran rw\n",  // empty mount point
+        b"36 35 0:47  /tmp/mine rw - fuse gran rw\n",    // empty root
+        b"36 35 0:47  / /tmp/mine rw - fuse gran rw\n",  // empty root, fields displaced
+        b"36 35 0:47 / / /tmp/mine rw - fuse gran rw\n", // a path as options
     ];
     for shape in shapes {
         // The shape alone.

@@ -14,14 +14,11 @@
 //! (`umount_preflight_verdict`) to be wrong, so claiming it here would
 //! misattribute it.
 //!
-//! **Two doors onto the same external state, and both are read here.**
-//! `/proc/self/mountinfo` directly (`refuse_if_already_mounted` and `control_mounts`,
-//! through `read_bounded` and `mountinfo_lists_target`) and `findmnt -rno
-//! TARGET,FSTYPE,SOURCE` (`still_mounted_via_findmnt`, through
-//! `classify_findmnt_exit` and `findmnt_rows_at_target`). They have
-//! DIFFERENT escape grammars — mountinfo's octal `\040`, findmnt's hex
-//! `\x20` — which is why both `mountinfo_unescape` and `findmnt_unescape`
-//! exist and why neither may be used on the other's output.
+//! Mount preflight and control-mount observation read `/proc/self/mountinfo`
+//! through `read_bounded` and `granary_fuse::mountinfo_rows_at`.
+//! `still_mounted_via_findmnt` reads `findmnt -rno TARGET,FSTYPE,SOURCE`
+//! through `classify_findmnt_exit` and `findmnt_rows_at_target`. Mountinfo
+//! uses octal path escapes (`\040`), while findmnt uses hex (`\x20`).
 //!
 //! **What the parent keeps, because it is policy and not observation.**
 //! `TargetRows` reports what the rows SAY; `umount_preflight_verdict` and
@@ -37,17 +34,12 @@
 //! `mount_namespace`. Control observation reuses the strict FUSE parser;
 //! `umount_control_target` in the parent decides owner wait or root detach.
 //!
-//! **Reach into the parent, PRODUCTION half: ONE name, `MountPreflightError`**
-//! — eight references, all from `refuse_if_already_mounted`'s two arms. **The
-//! TEST half also reaches `umount_control_target` and `MountScratchDir`** (`mount_table/tests.rs`,
-//! through the `#[cfg(test)] pub(crate) use` that `attach.rs` already carried),
-//! and the scope is stated because a later cut of this file will read this
-//! paragraph for its closed reach set and a bare "ONE name" undercounts it. The
-//! alternative is to give this module its own error type so production reaches
-//! nothing in the parent; it is NOT recommended because it would move the
-//! `AlreadyMounted` and `MountCheckUnsupported` arms out of the parent's
-//! refusal payload. A child may use a closed set of explicitly named parent
-//! items; here the production set is the shared `MountPreflightError` type.
+//! **Reach into the parent.** Production uses one parent item,
+//! `MountPreflightError`, from both arms of `refuse_if_already_mounted` and
+//! from `refuse_if_mounted_in`. The tests also use `umount_control_target` and
+//! `MountScratchDir`. This module has no error type of its own, because that
+//! would move `AlreadyMounted` and `MountCheckUnsupported` out of the parent's
+//! refusal payload.
 
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -191,19 +183,11 @@ fn read_bounded(r: impl std::io::Read, limit: u64) -> std::io::Result<Vec<u8>> {
 #[cfg(target_os = "linux")]
 const MOUNTINFO_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Refuse a mountpoint that is already listed in `/proc/self/mountinfo`
-/// — the ONLY reliable "is this already a mount" source on Linux (a
-/// `statfs`-based heuristic cannot tell a bind mount or an empty
-/// filesystem apart from an unmounted directory the way this can).
+/// Refuses a mountpoint already listed in `/proc/self/mountinfo`.
 ///
-/// **Untestable on this box.** granary-fuse and this crate build on
-/// macOS for development, but `/proc` does not exist there — this
-/// function cannot compile-check, let alone run, outside Linux CI. The
-/// PARSING logic it depends on ([`read_bounded`], [`mountinfo_lists_target`],
-/// [`mountinfo_unescape`]) is deliberately factored out as pure
-/// functions of `&[u8]` (never `&str` — a mount path is arbitrary
-/// bytes, not necessarily UTF-8) so THAT half is tested on every
-/// platform; only the read of the real pseudo-file is gated here.
+/// # Errors
+/// Refuses if path resolution, reading or checking the table fails, or if the
+/// resolved path has a mount.
 #[cfg(target_os = "linux")]
 pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<(), MountPreflightError> {
     // `mountpoint` was already proved to EXIST (and not be a symlink) by
@@ -241,7 +225,22 @@ pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<(), MountPr
         path: mountinfo_path.to_owned(),
         detail: e.to_string(),
     })?;
-    if mountinfo_lists_target(&bytes, &real) {
+    refuse_if_mounted_in(&bytes, &real, mountpoint)
+}
+
+/// Checks whether a complete mount table leaves the resolved target free.
+#[cfg(any(test, target_os = "linux"))]
+fn refuse_if_mounted_in(
+    bytes: &[u8],
+    target: &Path,
+    mountpoint: &Path,
+) -> Result<(), MountPreflightError> {
+    let rows =
+        granary_fuse::mountinfo_rows_at(bytes, target).map_err(|e| MountPreflightError::Io {
+            path: Path::new("/proc/self/mountinfo").to_owned(),
+            detail: e.to_string(),
+        })?;
+    if !rows.is_empty() {
         return Err(MountPreflightError::AlreadyMounted(mountpoint.to_owned()));
     }
     Ok(())
@@ -257,120 +256,8 @@ pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<(), MountPr
     })
 }
 
-/// Whether `mountinfo` bytes (the `/proc/[pid]/mountinfo` format,
-/// `proc_pid_mountinfo(5)`) list `target` — an ALREADY-canonical path —
-/// as a mount point (field 5). Pure and platform-independent, so it is
-/// tested on both platforms this repo targets even though its only real
-/// caller ([`refuse_if_already_mounted`]'s Linux arm) is not.
-///
-/// "Both platforms" is Linux and macOS: there is no Windows leg in this
-/// repo's CI matrix, which matters because the byte comparison below goes
-/// through `OsStrExt`, a Unix-only trait.
-///
-/// **Bytes, not `&str`.** `/proc/self/mountinfo` escapes only space,
-/// tab, newline and backslash; every other byte — including an
-/// arbitrary non-UTF-8 byte in some OTHER mount's path, unrelated to
-/// the one being checked — appears RAW. A `&str`-based read
-/// (`read_to_string`) would make any such unrelated mount a local
-/// denial of service against `gran mount`, refusing the whole
-/// pre-flight before parsing ever ran. Comparison is byte-for-byte
-/// throughout, with no lossy conversion anywhere in this path: a lossy
-/// decode could make two different byte sequences compare equal, which
-/// is worse than the bug it would replace.
-#[cfg_attr(
-    not(any(test, target_os = "linux")),
-    expect(
-        dead_code,
-        reason = "reachable in production only via refuse_if_already_mounted's Linux arm, \
-                  which does not exist outside target_os = \"linux\" at all; this module's own \
-                  tests call this function directly on every platform"
-    )
-)]
-fn mountinfo_lists_target(mountinfo: &[u8], target: &Path) -> bool {
-    let target_bytes = target.as_os_str().as_bytes();
-    for line in mountinfo.split(|&b| b == b'\n') {
-        let mut fields = line.split(|&b| b == b' ');
-        // Fields 1-4 (mount ID, parent ID, major:minor, root) are
-        // skipped; field 5 is the mount point.
-        for _ in 0..4 {
-            if fields.next().is_none() {
-                break;
-            }
-        }
-        let Some(raw) = fields.next() else { continue };
-        if mountinfo_unescape(raw).as_slice() == target_bytes {
-            return true;
-        }
-    }
-    false
-}
-
-/// The single octal escape at `bytes[i..]`, if `bytes[i]` is `\` and the
-/// three bytes after it are octal digits — `None` otherwise, including
-/// when there are not three more bytes to look at. `.get()` throughout,
-/// never indexing: this crate denies `clippy::indexing_slicing`.
-fn octal_escape_at(bytes: &[u8], i: usize) -> Option<u8> {
-    if *bytes.get(i)? != b'\\' {
-        return None;
-    }
-    let d1 = *bytes.get(i + 1)?;
-    let d2 = *bytes.get(i + 2)?;
-    let d3 = *bytes.get(i + 3)?;
-    // A single byte's largest legal octal escape is `\377` (255), so the
-    // FIRST digit can only ever legally be 0..=3 — admitting it up to
-    // b'7' let `(d1 - b'0') * 64` reach 7*64 = 448, which does not fit a
-    // `u8` and PANICS (this workspace's release profile also sets
-    // overflow-checks = true, so this is not a debug-only concern).
-    // Narrowing the accept set here makes the overflow UNREPRESENTABLE
-    // rather than merely avoided: with d1 constrained to 0..=3, the
-    // largest value this expression can ever produce is
-    // 3*64 + 7*8 + 7 = 255, which always fits.
-    if !(b'0'..=b'3').contains(&d1) || !(b'0'..=b'7').contains(&d2) || !(b'0'..=b'7').contains(&d3)
-    {
-        return None;
-    }
-    Some((d1 - b'0') * 64 + (d2 - b'0') * 8 + (d3 - b'0'))
-}
-
-/// Decode mountinfo's octal escapes (`\040` for space, and the same
-/// grammar for tab, newline and backslash) so a mount point containing
-/// one of those bytes still compares correctly. Bytes in, bytes out —
-/// no UTF-8 requirement and NO lossy conversion: the field may contain
-/// an arbitrary byte that is not valid UTF-8 on its own (mountinfo
-/// never escapes it), and this function must return it unchanged, byte
-/// for byte. A lossy round-trip would collapse that byte to the
-/// replacement character, making two genuinely different paths compare
-/// equal — worse than the non-UTF-8-refuses-everything bug it would
-/// replace.
-#[cfg_attr(
-    not(any(test, target_os = "linux")),
-    expect(
-        dead_code,
-        reason = "reachable in production only via refuse_if_already_mounted's Linux arm \
-                  (through mountinfo_lists_target), which does not exist outside \
-                  target_os = \"linux\" at all; this module's own tests call this function \
-                  directly on every platform"
-    )
-)]
-fn mountinfo_unescape(field: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(field.len());
-    let mut i = 0usize;
-    while let Some(&b) = field.get(i) {
-        if let Some(decoded) = octal_escape_at(field, i) {
-            out.push(decoded);
-            i += 4;
-        } else {
-            out.push(b);
-            i += 1;
-        }
-    }
-    out
-}
-
-/// One hex digit's value, either case, or `None`. `0..=15` by
-/// construction, so `hi * 16 + lo` is at most 255 and cannot overflow a
-/// `u8` — the same "make the overflow unrepresentable rather than merely
-/// avoided" discipline `octal_escape_at` states for its own first digit.
+/// One hex digit's value, either case, or `None`. Each digit is at most
+/// 15, so `hi * 16 + lo` fits in a byte.
 fn hex_digit(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -380,26 +267,10 @@ fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-/// Decode findmnt(8) `--raw`'s hex escapes (`\x<code>`, e.g. `\x20` for
-/// a space) — the escape grammar findmnt actually uses,
-/// distinct from `/proc/self/mountinfo`'s octal one [`mountinfo_unescape`]
-/// decodes. findmnt(8) itself: "All potentially unsafe characters are
-/// hex-escaped (`\x<code>`)", and util-linux's `include/carefulputc.h`
-/// `fputs_nonblank` is the implementation behind that wording — it
-/// escapes `isblank`, `0x5c` (the backslash itself), `!isprint` and
-/// `iscntrl`, each as `\x%02x`.
-///
-/// **Fallible on purpose — the difference from [`mountinfo_unescape`].**
-/// That function copies an unrecognised backslash sequence literally,
-/// which is right for mountinfo: a raw, unescaped backslash is legal
-/// there. It is WRONG here: `fputs_nonblank` escapes the backslash
-/// itself, so a raw backslash cannot occur in well-formed findmnt
-/// output at all. A `\` that does not begin a complete `\xHH` escape
-/// means this byte string is not what this parser assumes it is, and
-/// silently copying it through would reproduce, one layer down, the
-/// post-check failure of treating uncertainty as verified absence — treating unparsed
-/// bytes as if they had been read correctly. Returning `None` for the
-/// WHOLE field instead means nothing gets concluded from it.
+/// Decode findmnt(8) `--raw` hex escapes (`\x<code>`, e.g. `\x20`
+/// for a space). The util-linux `fputs_nonblank` implementation
+/// escapes blanks, backslashes and nonprinting characters. A backslash
+/// without a complete hex escape makes the field invalid.
 ///
 /// **Both hex cases are accepted, deliberately.** findmnt(8)'s own
 /// contract is `\x<code>`; util-linux's current implementation emits
@@ -519,11 +390,7 @@ pub(super) enum TargetRows {
 /// guard built on it would read a wedged mount as healthy. This checks
 /// the SAME mount table `findmnt` reads, independently.
 ///
-/// **Bytes, not `&str`, and unescaped with [`findmnt_unescape`] —
-/// NOT [`mountinfo_unescape`].** findmnt(8) `--raw`'s escape
-/// grammar is hex (`\x<code>`), not `/proc/self/mountinfo`'s octal
-/// (`\NNN`) — see `findmnt_unescape`'s own doc for the full argument.
-/// An octal decoder cannot decode a hex-escaped path correctly.
+/// Field values are decoded as bytes with [`findmnt_unescape`].
 ///
 /// **Column framing is decided per matching row, before FSTYPE/SOURCE
 /// are decoded, and requires EXACTLY three raw fields — no more, no
