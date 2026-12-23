@@ -26,7 +26,87 @@ printf 'Hello from Granary\n' > "$HOME/source/hello"
 gran publish "$HOME/store" "$HOME/source" example --publish-mode legacy-server \
   --endpoint "$1" --pin "$2" --key-seed "$HOME/seed"
 '''
-READ_MOUNT = r'''
+# Mount-table probes for READ_MOUNT. The image holds no tool that prints parsed
+# mount rows, so awk applies the rules of mountinfo_rows_at in granary-fuse, and
+# test-container-image-probe.py holds it to that parser's own seeds. A table that
+# cannot be read, holds no row, or has a line that is not a complete mountinfo row
+# stops the script, and so does a scan that fails or does not report every line:
+# treating any of these as "not mounted" would pass the shutdown check without
+# looking. Only a scan that read every line and found no match answers "not mounted".
+MOUNT_PROBE = r'''
+# The trailing dot keeps the final newline, which a complete table ends with.
+mount_table() {
+    if ! table=$(cat "$mountinfo" && printf .) || test "$table" = .; then
+        echo "Could not read the mount table $mountinfo" >&2
+        exit 1
+    fi
+    table=${table%.}
+}
+
+# scan_mounts VIEW fuse|ro: 0 when a FUSE filesystem (fuse) or a mount with the ro
+# option (ro) is at VIEW, 1 when every row parsed and none matched. A row has
+# decimal mount and parent ids, a major:minor device, a root, an absolute mount
+# point whose backslashes each open a \ooo escape and options that begin with ro
+# or rw, before a bare "-" and at least three more fields. The table ends with a
+# newline. awk reports "scanned LINES FOUND" and exits 0; any other exit or report,
+# or a line count that differs from the table's, stops the script.
+scan_mounts() {
+    if test -z "$1"; then
+        echo "scan_mounts needs a view" >&2
+        exit 1
+    fi
+    mount_table
+    lines=$(( $(printf %s "$table" | wc -l) ))
+    scan=0
+    result=$(printf %s. "$table" | view=$1 want=$2 LC_ALL=C awk -F '[ ]' '
+    function id(field) { return field ~ /^[0-9]+$/ && field + 0 <= 4294967295 }
+    # Whether FIELD decodes to the view. Sets bad on a malformed escape. No path
+    # holds a NUL, so a field that decodes to one names no view.
+    function names_view(field, path, at, octal, nul) {
+        while ((at = index(field, "\\")) > 0) {
+            octal = substr(field, at + 1, 3)
+            if (octal !~ /^[0-3][0-7][0-7]$/) { bad = 1; return 0 }
+            if (octal == "000") nul = 1
+            else path = path substr(field, 1, at - 1) sprintf("%c",
+                substr(octal, 1, 1) * 64 + substr(octal, 2, 1) * 8 + substr(octal, 3, 1))
+            field = substr(field, at + 4)
+        }
+        return !nul && path field == ENVIRON["view"]
+    }
+    # The dot after the final newline is the whole last record.
+    ended { bad = 1; exit }
+    $0 == "." { ended = 1; next }
+    $0 == "" { next }
+    {
+        sep = 0
+        for (i = 1; i <= NF; i++) if ($i == "-") { sep = i; break }
+        at_view = names_view($5)
+        if (bad || sep < 7 || NF < sep + 3 || !id($1) || !id($2) ||
+            split($3, device, ":") != 2 || !id(device[1]) || !id(device[2]) ||
+            $4 == "" || $5 !~ /^\// || $6 !~ /^r[ow](,|$)/) { bad = 1; exit }
+        rows++
+        if (at_view && (ENVIRON["want"] == "ro" ? $6 ~ /^ro/ : $(sep + 1) ~ /^fuse(\.|$)/)) found = 1
+    } END {
+        if (bad || !ended || !rows) exit 3
+        print "scanned", NR - 1, found + 0
+    }') || scan=$?
+    case $scan:$result in
+        "0:scanned $lines 1") return 0 ;;
+        "0:scanned $lines 0") return 1 ;;
+    esac
+    echo "Could not scan the mount table $mountinfo (awk exited $scan)" >&2
+    exit 1
+}
+
+mounted() {
+    scan_mounts "$1" fuse
+}
+
+mounted_read_only() {
+    scan_mounts "$1" ro
+}
+'''
+READ_MOUNT = 'mountinfo=/proc/self/mountinfo\n' + MOUNT_PROBE + r'''
 test -c /dev/fuse
 scratch=$(mktemp -d)
 mkdir "$scratch/view" "$scratch/cache"
@@ -35,14 +115,8 @@ gran mount example "$scratch/view" --endpoint "$1" --pin "$2" \
 reader=$!
 trap 'kill -TERM "$reader" 2>/dev/null || :; wait "$reader" || :' EXIT
 
-mounted() {
-    awk -v view="$scratch/view" '$5 == view && $0 ~ / - fuse/ {
-        found=1
-    } END {exit !found}' /proc/self/mountinfo
-}
-
 attempt=0
-until mounted; do
+until mounted "$scratch/view"; do
     if ! kill -0 "$reader" 2>/dev/null || test "$attempt" -ge 50; then
         echo "GranaryFS FUSE mount did not come up" >&2
         exit 1
@@ -50,9 +124,7 @@ until mounted; do
     attempt=$((attempt + 1))
     sleep 0.1
 done
-if ! awk -v view="$scratch/view" '$5 == view && $6 ~ /^ro(,|$)/ {
-    found=1
-} END {exit !found}' /proc/self/mountinfo; then
+if ! mounted_read_only "$scratch/view"; then
     echo "GranaryFS volume was not mounted read-only" >&2
     exit 1
 fi
@@ -64,7 +136,7 @@ fi
 kill -TERM "$reader"
 wait "$reader"
 trap - EXIT
-if mounted; then
+if mounted "$scratch/view"; then
     echo "GranaryFS volume is still mounted after shutdown" >&2
     exit 1
 fi

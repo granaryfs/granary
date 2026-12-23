@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# What a strict mountinfo parser answers for each seed in corpus/mountinfo_body.
+# A seed is the wanted path, a NUL byte and a table. Its row here is the seed's
+# name, then the number of rows mounted at that path and how many of those are
+# FUSE mounts, or "refused" when the whole table must be refused.
+# tests/fuzz_corpus_replay.rs checks mountinfo_rows_at against every row.
+absent	0	0
+bad-device	refused
+bad-octal	refused
+blank-lines	1	1
+dash-root	refused
+empty-root	refused
+empty-table	refused
+escaped-controls	1	1
+escaped-nul	0	0
+escaped-space	1	1
+extra-space	refused
+lone-dot-line	refused
+malformed-after-match	refused
+missing-minor	refused
+missing-newline	refused
+missing-options	refused
+missing-separator	refused
+missing-super-options	refused
+needless-octal	1	1
+no-access-option	refused
+non-numeric-id	refused
+non-utf8	1	1
+octal-overflow	refused
+only-blank-lines	refused
+optional-fields	1	1
+other-filesystem	1	0
+overflowing-id	refused
+plain-fuse-type	1	1
+relative-mount-point	refused
+signed-id	refused
+stacked-mounts	2	1
+tab-separated	refused
+three-part-device	refused
+torn-final-line	refused
+trailing-backslash	refused

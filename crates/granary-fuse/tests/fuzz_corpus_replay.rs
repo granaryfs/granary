@@ -253,38 +253,59 @@ fn the_committed_corpus_replays_clean() {
     }
 }
 
+/// The registered answer for each `mountinfo_body` seed: how many rows are at
+/// the wanted path and how many of those are FUSE mounts, or `None` when the
+/// table must be refused. Panics if a seed has two answers.
+fn mountinfo_outcomes() -> std::collections::BTreeMap<String, Option<(usize, usize)>> {
+    let mut outcomes = std::collections::BTreeMap::new();
+    let registered = read("crates/granary-fuse/fuzz/mountinfo-body-outcomes.tsv");
+    for line in registered.lines().filter(|line| !line.starts_with('#')) {
+        let (name, outcome) = match *line.split('\t').collect::<Vec<_>>() {
+            [name, "refused"] => (name, None),
+            [name, rows, fuse] => {
+                let count = |field: &str| field.parse().unwrap_or_else(|e| panic!("{line}: {e}"));
+                (name, Some((count(rows), count(fuse))))
+            }
+            _ => panic!("malformed outcome row: {line}"),
+        };
+        let earlier = outcomes.insert(name.to_owned(), outcome);
+        assert_eq!(earlier, None, "seed {name} has two outcomes");
+    }
+    outcomes
+}
+
 /// Check matching, absent and refused outcomes for the parser test fixtures.
+/// The script tests that scan a mount table without this parser hold their
+/// own scan to the same outcomes.
 #[test]
 fn corpus_covers_selected_rows_and_refusals() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
 
-    let expected = [
-        ("escaped-space", Some(1)),
-        ("escaped-controls", Some(1)),
-        ("non-utf8", Some(1)),
-        ("absent", Some(0)),
-        ("torn-final-line", None),
-        ("bad-octal", None),
-        ("trailing-backslash", None),
-        ("octal-overflow", None),
-        ("non-numeric-id", None),
-        ("bad-device", None),
-    ];
+    let expected = mountinfo_outcomes();
     let dir = corpus_root().join("mountinfo_body");
     let files = names_in(&dir, Path::is_file);
-    let registered = expected
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
-        .collect();
+    let registered = expected.keys().cloned().collect();
     assert_eq!(files, registered, "every seed needs an expected outcome");
-    for (name, count) in expected {
-        let bytes = std::fs::read(dir.join(name)).unwrap();
+    for matches in [Some(true), Some(false), None] {
+        assert!(
+            expected
+                .values()
+                .any(|outcome| outcome.map(|(rows, _)| rows > 0) == matches),
+            "no seed covers {matches:?}"
+        );
+    }
+    for (name, outcome) in expected {
+        let bytes = std::fs::read(dir.join(&name)).unwrap();
         let separator = bytes.iter().position(|&b| b == 0).unwrap();
         let (wanted, rest) = bytes.split_at(separator);
         let body = rest.strip_prefix(&[0]).unwrap();
         let rows = granary_fuse::mountinfo_rows_at(body, Path::new(OsStr::from_bytes(wanted)));
-        assert_eq!(rows.as_ref().ok().map(Vec::len), count, "seed {name}");
+        let got = rows
+            .as_ref()
+            .ok()
+            .map(|rows| (rows.len(), rows.iter().filter(|row| row.fuse).count()));
+        assert_eq!(got, outcome, "seed {name}");
     }
 }
 
