@@ -406,6 +406,104 @@ fn root_key_help_explains_replacement() {
     }
 }
 
+/// A later `--root-key` replaces the trusted key, but an earlier malformed
+/// occurrence still refuses, as `docs/cli.md` states under "Publisher
+/// public keys".
+#[test]
+fn root_key_refuses_an_earlier_malformed_occurrence() {
+    let valid = format!("ed25519:{}", "ab".repeat(32));
+    let pin = granary_net::config::render_tls_pin(&[7; 32]);
+    let home = Home::new();
+    let mountpoint = home.0.join("mnt");
+    for (command, mut args) in [
+        (
+            "cat",
+            vec!["cat".to_owned(), "v".to_owned(), "p".to_owned()],
+        ),
+        (
+            "mount",
+            vec![
+                "mount".to_owned(),
+                "v".to_owned(),
+                mountpoint.display().to_string(),
+            ],
+        ),
+    ] {
+        args.extend(
+            [
+                "--endpoint",
+                "https://127.0.0.1:1",
+                "--pin",
+                &pin,
+                "--root-key",
+                "ed25519:zz",
+                "--root-key",
+                &valid,
+            ]
+            .map(str::to_owned),
+        );
+        let output = home
+            .command()
+            .args(&args)
+            .output()
+            .unwrap_or_else(|error| panic!("run gran {command}: {error}"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{command}: {stderr}");
+        assert!(
+            stderr.starts_with(&format!("gran {command}: --root-key: ")),
+            "{command}: {stderr}"
+        );
+    }
+}
+
+/// `gran mount` verifies the root with the last `--root-key` only: the
+/// fixture's key opens the publication when it comes last, and another
+/// valid key given last refuses it even though the right key came first.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "mount preflight requires Linux")]
+fn gran_mount_trusts_only_the_last_root_key() {
+    let runtime = granary_net::http_fixture::loopback_runtime();
+    let (server, root_key, _) = serve_mount_publication(&runtime, |_| {});
+    let other_key = format!("ed25519:{}", "cd".repeat(32));
+    let pin = granary_net::config::render_tls_pin(&server.pin);
+    for (first, last, opens) in [
+        (&other_key, &root_key, true),
+        (&root_key, &other_key, false),
+    ] {
+        let home = Home::new();
+        let mountpoint = Home::new();
+        let output = home
+            .command()
+            .arg("mount")
+            .args(native_mount_argv(
+                &mountpoint.0,
+                &server.endpoint,
+                &pin,
+                first,
+                &home.0.join("cache"),
+                ["--root-key", last.as_str()],
+                cfg!(feature = "conformance-breakage"),
+            ))
+            .output()
+            .unwrap_or_else(|error| panic!("run gran mount: {error}"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        // The fixture's reserved FIFO is refused only after the root
+        // signature check has accepted the publication; a refused root
+        // names the missing signature instead.
+        assert_eq!(
+            stderr.contains("contains reserved fifo entry"),
+            opens,
+            "last key opens: {opens}: {stderr}"
+        );
+        assert_eq!(
+            stderr.contains("carries no signature from a configured signing key"),
+            !opens,
+            "last key opens: {opens}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn publisher_key_help_explains_accumulation() {
     for args in [
