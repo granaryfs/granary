@@ -65,7 +65,7 @@ pub enum ValidationObject<'a> {
     Meta(&'a VolumeName, GrainId),
     /// A whole bin by its untagged digest.
     Bin([u8; DIGEST_LEN]),
-    /// An exact extent of a bin, used for index and frame evidence.
+    /// An exact extent of a bin, used to read a manifest frame.
     BinRange([u8; DIGEST_LEN], u64, u32),
 }
 

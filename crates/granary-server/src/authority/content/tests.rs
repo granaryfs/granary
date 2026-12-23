@@ -20,6 +20,7 @@ use granary_store::{codec::GrainCodec, testkit::pack_grain as frame};
 
 use super::*;
 use ValidationError::{InvalidReference, MissingReference, Unavailable, WorkLimit};
+use file_lengths::intake_proof;
 
 type Digest = [u8; DIGEST_LEN];
 
@@ -490,6 +491,10 @@ async fn rejects_table_prefix_changes_removals_and_remaps_at_both_widths() {
 #[tokio::test]
 async fn checks_routing_real_ordinals_and_exact_index_extents() {
     let mut fixture = Fixture::at_width(0);
+    let validator = PublicationValidator::default();
+    intake_proof(&validator, &fixture.store, &fixture.candidate)
+        .await
+        .unwrap();
     let rows = fixture.rows.clone();
     let original = *rows.first().expect("root mapping");
     let content = *rows.last().expect("content mapping");
@@ -552,6 +557,12 @@ async fn checks_routing_real_ordinals_and_exact_index_extents() {
                 .expect_err("malformed shard mapping"),
             InvalidReference
         );
+        assert_eq!(
+            intake_proof(&validator, &fixture.store, &root)
+                .await
+                .unwrap_err(),
+            InvalidReference
+        );
     }
 }
 
@@ -559,6 +570,7 @@ async fn checks_routing_real_ordinals_and_exact_index_extents() {
 async fn verifies_unreachable_additions_and_unmapped_new_bin_structure() {
     let mut fixture = Fixture::at_width(0);
     let parent = fixture.baseline().await;
+    let validator = PublicationValidator::default();
     let good = frame(b"additional grain outside the manifest");
     let mut wrong_hash = good.clone();
     wrong_hash.id = GrainId::of(b"forged grain name");
@@ -610,6 +622,10 @@ async fn verifies_unreachable_additions_and_unmapped_new_bin_structure() {
                 WorkLimit
             );
         }
+        let cold = intake_proof(&validator, &fixture.store, &child)
+            .await
+            .map(drop);
+        assert_eq!(cold, if valid { Ok(()) } else { Err(InvalidReference) });
     }
     let malformed_bin = b"invalid bin framing".to_vec();
     let digest = *GrainId::of(&malformed_bin).digest();
@@ -629,6 +645,19 @@ async fn verifies_unreachable_additions_and_unmapped_new_bin_structure() {
         .await
         .expect_err("strict bin framing even without mappings"),
         InvalidReference
+    );
+    assert_eq!(
+        intake_proof(&validator, &fixture.store, &child)
+            .await
+            .unwrap_err(),
+        InvalidReference
+    );
+    fixture.store.stored.remove(&Key::Bin(digest));
+    assert_eq!(
+        intake_proof(&validator, &fixture.store, &child)
+            .await
+            .unwrap_err(),
+        MissingReference
     );
 }
 
@@ -1118,4 +1147,62 @@ async fn elapsed_intake_slice_restores_the_allowance_before_the_next_action() {
     for _ in 0..3 {
         attempt.list_page().unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn intake_bounds_bin_reads_separately_from_metadata() {
+    use tokio::time::timeout;
+    struct Slow<'a>(&'a Objects, Option<usize>);
+    impl ValidationRead for Slow<'_> {
+        async fn read(
+            &self,
+            object: ValidationObject<'_>,
+            cap: u64,
+        ) -> std::result::Result<Vec<u8>, ValidationReadError> {
+            let bytes = self.0.read(object, cap).await?;
+            let Some(chunks) = self.1 else {
+                if self.0.calls.lock().unwrap().len() == 1 {
+                    return pending().await;
+                }
+                return Ok(bytes);
+            };
+            let mut body = Vec::new();
+            for chunk in bytes.chunks(bytes.len().div_ceil(chunks)) {
+                let _elapsed = timeout(Duration::from_secs(1), pending::<()>()).await;
+                body.extend_from_slice(chunk);
+            }
+            Ok(body)
+        }
+    }
+    let fx = Fixture::at_width(0);
+    let mut work = PublicationValidator::default()
+        .begin_intake(std::sync::Arc::new(TestClock::default()))
+        .await
+        .unwrap();
+    let bin = ValidationObject::Bin(fx.digest);
+    let meta = ValidationObject::Meta(&fx.candidate.volume, fx.table);
+    let fast = Slow(&fx.store, Some(1));
+    let expected = work.read(&fast, bin, false).await.unwrap();
+    work.read(&fast, meta, false).await.unwrap();
+    fx.store.take_calls();
+
+    // A stalled dispatch must be cancelled and retried even with a fixed clock.
+    let stalled = Slow(&fx.store, None);
+    for (object, seconds) in [(meta, 6), (bin, 59)] {
+        timeout(
+            Duration::from_secs(seconds),
+            work.read(&stalled, object, false),
+        )
+        .await
+        .expect("stalled first request timed out")
+        .unwrap();
+        assert_eq!(fx.store.take_calls().len(), 2);
+    }
+    let slow = Slow(&fx.store, Some(52));
+    let bytes = timeout(Duration::from_secs(54), work.read(&slow, bin, false))
+        .await
+        .expect("steady whole-bin read")
+        .unwrap();
+    assert_eq!(bytes, expected);
+    assert_eq!(fx.store.take_calls().len(), 1);
 }

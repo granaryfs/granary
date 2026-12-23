@@ -11,9 +11,12 @@ use std::time::Duration;
 
 use granary_core::binfmt::BIN_MAX_BYTES;
 use granary_core::clock::Clock;
+use granary_core::manifest::GRAIN_UNPACKED_MAX;
 use granary_core::sheaf::Timestamp;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Timeout, timeout};
+
+use crate::config::STORE_CLIENT_TIMEOUT;
 
 use super::proofs::{Allocation, DEFAULT_VALIDATIONS, Proofs};
 
@@ -141,9 +144,7 @@ impl PublicationValidator {
         limits.reads = limits.reads.max(1);
         limits.bytes = limits.bytes.max(BIN_MAX_BYTES);
         limits.steps = limits.steps.max(ValidationLimits::default().steps);
-        limits.expansion = limits
-            .expansion
-            .max(u64::from(granary_core::manifest::GRAIN_UNPACKED_MAX));
+        limits.expansion = limits.expansion.max(u64::from(GRAIN_UNPACKED_MAX));
         let mut attempt = ValidationAttempt::new(clock, limits, self.proofs.clone());
         attempt.work.sliced = true;
         attempt.permit = Some(Arc::new(permit));
@@ -179,6 +180,17 @@ impl std::fmt::Debug for ValidationAttempt {
             .finish_non_exhaustive()
     }
 }
+
+/// Time for one whole-bin intake read: five seconds for setup plus the capped
+/// body at 5 MiB/s.
+const fn bin_read_seconds(cap: u64) -> u64 {
+    5_u64.saturating_add(cap.div_ceil(5 * 1024 * 1024))
+}
+
+const _: () = assert!(
+    bin_read_seconds(BIN_MAX_BYTES) < STORE_CLIENT_TIMEOUT.as_secs(),
+    "the store client must not end a whole-bin read before intake does"
+);
 
 impl ValidationAttempt {
     fn new(clock: Arc<dyn Clock>, limits: ValidationLimits, proofs: Proofs) -> Self {
@@ -257,6 +269,21 @@ impl ValidationAttempt {
         self.prepare(0, 0, u64::from(len), 1).await
     }
 
+    /// Return how many mappings can run in one blocking job.
+    pub(super) async fn prepare_frame_batch(&mut self) -> Result<usize> {
+        if self.intake.is_none() {
+            return Ok(usize::MAX);
+        }
+        // Each mapping needs a tuple check and an expansion. Size the
+        // batch for worst-case frames, but charge only actual lengths.
+        tokio::task::consume_budget().await;
+        let max = u64::from(GRAIN_UNPACKED_MAX);
+        self.prepare(0, 0, max, 2).await?;
+        let left = self.work.remaining;
+        let frames = (left.steps / 2).min(left.expansion / max).min(16);
+        usize::try_from(frames).map_err(|_| ValidationError::WorkLimit)
+    }
+
     pub(super) async fn prepare_page(&mut self, bytes: u64) -> Result<()> {
         self.prepare(1, bytes, 0, 2).await
     }
@@ -312,9 +339,14 @@ impl ValidationAttempt {
             return Err(ValidationError::WorkLimit);
         }
         let cap = self.reserve_bytes(class_cap)?;
-        let result = self
-            .request(async { source.read(object, cap).await })
-            .await?;
+        let read = async { source.read(object, cap).await };
+        let result = if self.intake.is_some() && matches!(object, ValidationObject::Bin(_)) {
+            timeout(Duration::from_secs(bin_read_seconds(cap)), read)
+                .await
+                .map_err(|_| ValidationError::Unavailable)?
+        } else {
+            self.request(read).await?
+        };
         let bytes = match result {
             Ok(bytes) => bytes,
             Err(ValidationReadError::Missing) => {

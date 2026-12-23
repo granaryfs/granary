@@ -102,6 +102,10 @@ pub(super) async fn verify(
         let mappings = additions.by_bin.remove(&ordinal).unwrap_or_default();
         facts = verify_bin(work, source, digest, false, mappings, facts).await?;
     }
+    // Every mapping names a bin in the table.
+    if !additions.by_bin.is_empty() {
+        return Err(ValidationError::InvalidReference);
+    }
     Ok(facts)
 }
 
@@ -113,26 +117,36 @@ async fn verify_bin(
     mappings: Vec<BinIndexEntry>,
     mut facts: Facts,
 ) -> Result<Facts> {
-    let (bin, entries) = read_bin(work, source, digest, verified).await?;
-    if mappings.is_empty() {
-        return Ok(facts);
+    let (mut bin, mut entries) = read_bin(work, source, digest, verified).await?;
+    let mut mappings = mappings.into_iter();
+    let mut decoder = None;
+    while !mappings.as_slice().is_empty() {
+        let batch = work.prepare_frame_batch().await?;
+        (bin, entries, mappings, facts, decoder) = work
+            .blocking(move |work| {
+                let (mut codec, mut scratch) = match decoder {
+                    Some(buffers) => buffers,
+                    None => (
+                        GrainCodec::new().map_err(|error| codec_error(&error))?,
+                        Vec::new(),
+                    ),
+                };
+                for mapping in mappings.by_ref().take(batch) {
+                    work.steps(1)?;
+                    check_mapping(&entries, &mapping)?;
+                    let frame = frame_bytes(&bin, &mapping).map_err(invalid)?;
+                    let (grain, len) =
+                        decode_frame(work, &mut codec, frame, mapping.id, &mut scratch)?;
+                    facts.remember(mapping.id, grain, len)?;
+                }
+                Ok((bin, entries, mappings, facts, Some((codec, scratch))))
+            })
+            .await?;
     }
-    work.blocking(move |work| {
-        let mut codec = GrainCodec::new().map_err(|error| codec_error(&error))?;
-        let mut scratch = Vec::new();
-        for mapping in mappings {
-            work.steps(1)?;
-            check_mapping(&entries, &mapping)?;
-            let frame = frame_bytes(&bin, &mapping).map_err(invalid)?;
-            let (grain, len) = decode_frame(work, &mut codec, frame, mapping.id, &mut scratch)?;
-            facts.remember(mapping.id, grain, len)?;
-        }
-        Ok(facts)
-    })
-    .await
+    Ok(facts)
 }
 
-pub(super) fn check_mapping(entries: &[BinIndexEntry], mapping: &BinIndexEntry) -> Result<()> {
+fn check_mapping(entries: &[BinIndexEntry], mapping: &BinIndexEntry) -> Result<()> {
     let position = entries
         .binary_search_by_key(&mapping.offset, |entry| entry.offset)
         .map_err(|_| ValidationError::InvalidReference)?;
@@ -143,7 +157,7 @@ pub(super) fn check_mapping(entries: &[BinIndexEntry], mapping: &BinIndexEntry) 
     }
 }
 
-pub(super) async fn read_bin(
+async fn read_bin(
     work: &mut ValidationAttempt,
     source: &impl ValidationRead,
     digest: [u8; DIGEST_LEN],

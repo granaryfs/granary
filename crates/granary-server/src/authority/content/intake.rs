@@ -7,9 +7,6 @@ use std::future::{Future, pending};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use granary_core::binfmt::{
-    BIN_FIXED_HEADER_LEN, BIN_INDEX_ENTRY_LEN, BinIndexEntry, decode_bin_index,
-};
 use granary_core::binmap::{BinmapIndexDoc, shard_for};
 use granary_core::clock::Clock;
 use granary_core::hash::GrainId;
@@ -22,13 +19,13 @@ use tokio::time::timeout;
 use crate::authority::chain::{ChainMemo, HeadRef};
 
 use super::binmap::{Cache, Shards, cache_rows, read_index, read_shard, read_table};
-use super::frames::{Facts, check_mapping, read_bin, read_frame};
+use super::frames::{self, Facts};
 use super::manifest::{self, Map};
 use super::proofs::{Lengths, Proofs, check_length_limit};
 use super::store::{Admission, max_seq};
 use super::{
     Result, ValidationAttempt, ValidationCandidate, ValidationError, ValidationObject,
-    ValidationRead, VerifiedContent, check_id, read_sheaf,
+    ValidationRead, VerifiedContent, read_sheaf,
 };
 
 const TOTAL_TIME: Duration = Duration::from_mins(30);
@@ -274,14 +271,6 @@ async fn verify_ancestry(
     }
 }
 
-/// Retain only a fingerprint per bin and one decoded index. The fingerprint
-/// is of the exact prefix already checked against the whole-bin digest. This
-/// lets arbitrarily ordered shard rows check exact tuples using small ranges.
-struct BinIndex {
-    id: GrainId,
-    bytes: u32,
-}
-
 pub(super) async fn verify_content(
     source: &impl ValidationRead,
     work: &mut ValidationAttempt,
@@ -291,68 +280,9 @@ pub(super) async fn verify_content(
     let table = read_table(work, source, &root.volume, index.bin_table, false).await?;
     let bins = u32::try_from(table.len()).map_err(|_| ValidationError::InvalidReference)?;
     let shards = read_shards(source, work, &root.volume, &index, bins).await?;
-    let mut indexes = Vec::new();
-    let mut cached = None;
-    for (ordinal, &digest) in table.iter().enumerate() {
-        let (bytes, entries) = read_bin(work, source, digest, false).await?;
-        let (fingerprint, entries) = work
-            .blocking(move |_| {
-                let len = BIN_FIXED_HEADER_LEN + entries.len() * BIN_INDEX_ENTRY_LEN;
-                let prefix = bytes.get(..len).ok_or(ValidationError::InvalidReference)?;
-                Ok((
-                    BinIndex {
-                        id: GrainId::of(prefix),
-                        bytes: u32::try_from(len).map_err(|_| ValidationError::InvalidReference)?,
-                    },
-                    entries,
-                ))
-            })
-            .await?;
-        indexes.push(fingerprint);
-        cached = Some((ordinal, entries));
-    }
-
-    let mut facts = Facts::new(Lengths::default(), work.length_allocation()?);
-    for row in shards.rows().copied() {
-        work.meter(1).await?;
-        let ordinal = row.bin_ordinal as usize;
-        let digest = *table
-            .get(ordinal)
-            .ok_or(ValidationError::InvalidReference)?;
-        if cached.as_ref().is_none_or(|(at, _)| *at != ordinal) {
-            let prefix = indexes
-                .get(ordinal)
-                .ok_or(ValidationError::InvalidReference)?;
-            let bytes = work
-                .read(
-                    source,
-                    ValidationObject::BinRange(digest, 0, prefix.bytes),
-                    false,
-                )
-                .await?;
-            let steps = bytes.len().saturating_sub(BIN_FIXED_HEADER_LEN) / BIN_INDEX_ENTRY_LEN;
-            work.meter(steps as u64).await?;
-            let id = prefix.id;
-            let entries = work
-                .blocking(move |_| {
-                    check_id(&bytes, id)?;
-                    decode_bin_index(&bytes).map_err(super::invalid)
-                })
-                .await?;
-            cached = Some((ordinal, entries));
-        }
-        let (_, entries) = cached.as_ref().ok_or(ValidationError::InvalidReference)?;
-        check_mapping(
-            entries,
-            &BinIndexEntry {
-                id: row.id,
-                offset: row.offset,
-                comp_len: row.comp_len,
-            },
-        )?;
-        let (bytes, len) = read_frame(work, source, digest, row, false).await?;
-        facts.remember(row.id, &bytes, len)?;
-    }
+    let mappings = shards.group_by_bin(work, table.len()).await?;
+    let facts = Facts::new(Lengths::default(), work.length_allocation()?);
+    let mut facts = frames::verify(work, source, &table, 0, mappings, facts).await?;
     let root_slot = shard_for(&root.manifest, index.prefix_bits);
     let root_shard = index
         .shards
