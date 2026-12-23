@@ -162,51 +162,29 @@ impl WritableStartError {
     }
 }
 
-/// The closed class a coordination refusal reports under.
+/// Returns the failure class for a coordination error.
 #[expect(
     clippy::match_same_arms,
-    reason = "recorded refusal names keep their failure-class mappings explicit"
+    reason = "overlay capacity refusals keep their failure class explicit"
 )]
 pub(crate) fn coordination_class(error: &CoordinationError) -> FailureClass {
     match error {
-        CoordinationError::Refused(
-            "IntentRetryDeadline"
-            | "IntentRetryNotEligible"
-            | "IntentStartupAttemptsExhausted"
-            | "IntentEntropyUnavailable"
-            | "IntentClockDomainChanged"
-            | "RecoveryResidualUnavailable"
-            | "WritableIntentUnavailable"
-            | "SyncDeadline",
-        )
-        | CoordinationError::Overlay(OverlayError::ContentUnavailable) => FailureClass::Unavailable,
+        CoordinationError::Refused(name) => crate::writable_store::refusal_class(name),
+        CoordinationError::Overlay(OverlayError::ContentUnavailable) => FailureClass::Unavailable,
         CoordinationError::Overlay(OverlayError::Io(_) | OverlayError::Poisoned)
         | CoordinationError::Publication(crate::PublicationStoreError {
             kind: crate::PublicationStoreErrorKind::Io,
             ..
-        })
-        | CoordinationError::Refused(
-            "IntentPersistencePoisoned" | "IntentCapExhausted" | "RecoveryResidualWorkspace",
-        ) => FailureClass::Io,
-        CoordinationError::Fenced { .. }
-        | CoordinationError::CommitFenced { .. }
-        | CoordinationError::Refused(
-            "IntentSelectionChanged" | "IntentCursorChanged" | "IntentTokenDisplaced",
-        ) => FailureClass::Conflict,
+        }) => FailureClass::Io,
+        CoordinationError::Fenced { .. } | CoordinationError::CommitFenced { .. } => {
+            FailureClass::Conflict
+        }
         CoordinationError::Overlay(
             OverlayError::NoSpace | OverlayError::Refused("OverlayCapacityExhausted"),
         ) => FailureClass::Refused,
-        CoordinationError::Overlay(OverlayError::ContentCorrupt)
-        | CoordinationError::Codec(_)
-        | CoordinationError::Refused(
-            "IntentPreparedRoot"
-            | "IntentPreparedSignature"
-            | "IntentPendingSignature"
-            | "IntentCarrierChanged"
-            | "IntentLandedReplayInvalid"
-            | "WritableIntentDiscoveryInvalid",
-        ) => FailureClass::Corrupt,
-        CoordinationError::Refused("IntentExpiredRegisterUnresolved") => FailureClass::Refused,
+        CoordinationError::Overlay(OverlayError::ContentCorrupt) | CoordinationError::Codec(_) => {
+            FailureClass::Corrupt
+        }
         _ => FailureClass::Refused,
     }
 }
@@ -231,7 +209,7 @@ impl From<CoordinationError> for WritableStartError {
     }
 }
 fn refusal(name: &'static str) -> WritableStartError {
-    WritableStartError::Refused(name, FailureClass::Refused)
+    WritableStartError::Refused(name, crate::writable_store::refusal_class(name))
 }
 fn invalid(name: &'static str) -> WritableStartError {
     WritableStartError::Refused(name, FailureClass::Corrupt)

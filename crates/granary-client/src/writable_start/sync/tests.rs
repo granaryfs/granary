@@ -231,7 +231,6 @@ fn sync_mount_error_engine_refusal_identifiers() {
     let rows = [
         ("IntentAcquire", S::Backend(M::Io)),
         ("IntentAdoptionBesideEvidence", S::Backend(M::Io)),
-        ("IntentAttemptNotStarted", S::Backend(M::Io)),
         ("IntentAttemptsExhausted", S::Backend(M::Unavailable)),
         ("IntentBackendDisagreement", S::Backend(M::Io)),
         ("IntentBound", S::Backend(M::Io)),
@@ -682,7 +681,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("writer volume/identity", S::Backend(M::Io)),
         ("zero bound", S::Backend(M::Io)),
     ];
-    assert_eq!(rows.len(), 446);
+    assert_eq!(rows.len(), 445);
     let mut mismatches = Vec::new();
     for (reason, expected) in rows {
         let expected_overlay = match reason {

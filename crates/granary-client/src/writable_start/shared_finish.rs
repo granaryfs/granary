@@ -1089,11 +1089,10 @@ fn base_registration<P: OverlayIo>(
     root::encode_root(&prepared).map_err(|_| invalid("IntentPreparedRoot"))
 }
 
-/// The start's refusal for a finish that stopped at `error`. A fence keeps
-/// its own name; anything a later attempt may clear is the authority's
-/// unavailability; every other refusal keeps its own name. An unresolved
-/// commit is unavailable once the engine runs, and permanent when the
-/// attach meets it: a terminal refusal with no provable non-landing.
+/// Maps a finish error to its writable-start diagnostic.
+/// Fences and an unresolved commit found during attachment keep their
+/// names. Other errors classed as unavailable by the engine surface as
+/// `WritableAuthorityUnavailable`.
 pub(super) fn finish_refusal(error: CoordinationError, attaching: bool) -> WritableStartError {
     match error {
         CoordinationError::Fenced { .. } | CoordinationError::CommitFenced { .. } => {
@@ -1107,4 +1106,13 @@ pub(super) fn finish_refusal(error: CoordinationError, attaching: bool) -> Writa
         }
         error => WritableStartError::Coordination(error),
     }
+}
+
+/// Maps an engine error as a writable start's finish does.
+#[cfg(test)]
+pub(crate) fn finish_refusal_for_test(
+    error: CoordinationError,
+    attaching: bool,
+) -> WritableStartError {
+    finish_refusal(error, attaching)
 }
