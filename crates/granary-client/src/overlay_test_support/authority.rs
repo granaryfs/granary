@@ -61,6 +61,10 @@ pub(crate) struct AuthorityState {
     /// Polls blocked by the probe limit.
     #[cfg(test)]
     pub(crate) probe_waits: usize,
+    /// Distinct probes the limit has made wait, each counted once however
+    /// often it polls.
+    #[cfg(test)]
+    pub(crate) blocked_probes: usize,
     /// Keep a selected test probe pending until its enclosing deadline cancels it.
     #[cfg(test)]
     pub(crate) probe_pending_at_limit: bool,
@@ -515,6 +519,8 @@ impl Authority {
         &self,
         listing: impl Future<Output = Result<Option<u64>, RootStoreError>>,
     ) -> Result<Option<u64>, RootStoreError> {
+        #[cfg(test)]
+        let mut blocked = false;
         loop {
             #[cfg(test)]
             let pending;
@@ -530,6 +536,9 @@ impl Authority {
                 #[cfg(test)]
                 {
                     state.probe_waits += 1;
+                    if !std::mem::replace(&mut blocked, true) {
+                        state.blocked_probes += 1;
+                    }
                     state.probe_wait_started.get_or_insert_with(|| {
                         let clock = InstantClock::default();
                         let start = clock.start().unwrap();

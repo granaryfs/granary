@@ -673,14 +673,7 @@ fn writable_linux_view_own_landing_replaced_inode_answers_estale_at_open() {
     );
     let from = fixture.observer.callback_results().len();
     let fresh = std::fs::read(root.join("sub/g.txt")).map_err(|error| error.raw_os_error());
-    let path_opens: Vec<_> = fixture
-        .observer
-        .callback_results()
-        .into_iter()
-        .skip(from)
-        .filter(|(callback, _)| matches!(callback, Callback::Open))
-        .map(|(_, outcome)| outcome)
-        .collect();
+    let path_opens = super::remote::opens_since(&fixture, from);
     let link = format!("/proc/self/fd/{}", held.as_raw_fd());
     let via_link = errno(std::fs::File::open(link));
     assert_eq!(

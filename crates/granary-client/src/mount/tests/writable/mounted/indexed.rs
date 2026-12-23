@@ -173,6 +173,20 @@ impl WorkerObserver {
         self.history.lock().unwrap().outcomes.clone()
     }
 
+    /// The completed callbacks of the `wanted` kinds after the first `from`
+    /// of all kinds, in order.
+    pub(super) fn callback_results_since(
+        &self,
+        from: usize,
+        wanted: &[Callback],
+    ) -> Vec<(Callback, CallbackOutcome)> {
+        self.callback_results()
+            .into_iter()
+            .skip(from)
+            .filter(|(callback, _)| wanted.contains(callback))
+            .collect()
+    }
+
     pub(super) fn sync_results(&self) -> Vec<(Callback, CallbackOutcome)> {
         self.history
             .lock()
