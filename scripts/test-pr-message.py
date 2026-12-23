@@ -127,7 +127,7 @@ class MessageTests(unittest.TestCase):
 
     def test_workflow_rejects_noncanonical_job_display_name_key(self):
         changed = PUBLIC_JOB_FIXTURE.replace("  copy:\n", "  copy:\n    Name: pr-metadata\n", 1)
-        with self.assertRaisesRegex(ValueError, "literal job name"):
+        with self.assertRaisesRegex(ValueError, "job keys must be lowercase: Name"):
             GUARD["check_workflow"]("copy.yml", changed, public=True)
 
     def test_workflow_concurrency_groups_by_pr_revision(self):
@@ -217,10 +217,12 @@ class MessageTests(unittest.TestCase):
         start = text.index("    concurrency:\n")
         end = text.index("    runs-on:", start)
         block = text[start:end]
-        for changed in ("", block.replace("concurrency:", "Concurrency:"),
-                        block.replace("cancel-in-progress: true", "cancel-in-progress: false"),
-                        block.replace("needs.check-ref.outputs.group", "'other'")):
-            with self.subTest(concurrency=changed), self.assertRaisesRegex(ValueError, "metadata concurrency group"):
+        for changed, diagnostic in (
+                ("", "metadata concurrency group"),
+                (block.replace("concurrency:", "Concurrency:"), "job keys must be lowercase: Concurrency"),
+                (block.replace("cancel-in-progress: true", "cancel-in-progress: false"), "metadata concurrency group"),
+                (block.replace("needs.check-ref.outputs.group", "'other'"), "metadata concurrency group")):
+            with self.subTest(concurrency=changed), self.assertRaisesRegex(ValueError, diagnostic):
                 check_reviewed_workflow_fixture(text[:start] + changed + text[end:])
 
     def test_workflow_fails_after_unsuccessful_check_ref(self):
@@ -287,29 +289,30 @@ class MessageTests(unittest.TestCase):
 
     def test_workflow_rejects_skipped_metadata_steps(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        for step, following_key, condition in (
-            ("Identify the concurrency group", "id: ref", "if"),
-            ("Read current pull request metadata", "id: current", "if"),
-            ("actions/checkout", "with:", "if"),
-            ("Check draft squash message and class label", "run:", "if"),
-            ("Check draft squash message and class label", "run:", "If"),
-            ("Verify checked pull request metadata is still current", "id: verify-current", "if"),
+        skipped = "pr-metadata.*steps must run unconditionally"
+        for step, following_key, condition, diagnostic in (
+            ("Identify the concurrency group", "id: ref", "if", skipped),
+            ("Read current pull request metadata", "id: current", "if", skipped),
+            ("actions/checkout", "with:", "if", skipped),
+            ("Check draft squash message and class label", "run:", "if", skipped),
+            ("Check draft squash message and class label", "run:", "If", "step keys must be lowercase: If"),
+            ("Verify checked pull request metadata is still current", "id: verify-current", "if", skipped),
         ):
-            with self.subTest(step=step, condition=condition), self.assertRaisesRegex(
-                ValueError, "pr-metadata.*steps must run unconditionally",
-            ):
+            with self.subTest(step=step, condition=condition), self.assertRaisesRegex(ValueError, diagnostic):
                 start = text.index(f"        {following_key}", text.index(step))
                 changed = text[:start] + f"        {condition}: false\n" + text[start:]
                 self.assertNotEqual(changed, text)
                 check_reviewed_workflow_fixture(changed)
 
-    def test_workflow_rejects_case_variant_metadata_working_directory(self):
+    def test_workflow_rejects_metadata_working_directory(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         step = "      - name: Check draft squash message and class label\n"
-        changed = text.replace(step, step + "        Working-Directory: .github\n", 1)
-        self.assertNotEqual(changed, text)
-        with self.assertRaisesRegex(ValueError, "pr-metadata.*validation step must run in the workspace"):
-            check_reviewed_workflow_fixture(changed)
+        for field, diagnostic in (("working-directory", "pr-metadata.*validation step must run in the workspace"),
+                                  ("Working-Directory", "step keys must be lowercase: Working-Directory")):
+            changed = text.replace(step, step + f"        {field}: .github\n", 1)
+            self.assertNotEqual(changed, text)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, diagnostic):
+                check_reviewed_workflow_fixture(changed)
 
     def test_workflow_rejects_metadata_validation_shell_override(self):
         text = WORKFLOW.read_text(encoding="utf-8")

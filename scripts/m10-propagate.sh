@@ -5447,9 +5447,10 @@ propagation_run() {
   # ------------------------------------------------------------ the publish
   #
   # THE PINNED SERVER ROUTE, never `--direct-s3`: that flag routes around
-  # granary-server entirely (`main.rs:2403-2428`), leaves the measured
-  # request total at zero, and prints `wire-snapshot not written: --direct-s3
-  # has no wire-byte counter` while writing no snapshot at all — a second,
+  # granary-server entirely, leaves the measured request total at zero, and
+  # the direct S3 branch of `publication::invoke` (granary-cli) prints
+  # `wire-snapshot not written: --direct-s3 has no wire-byte counter` while
+  # writing no snapshot at all — a second,
   # independent enforcement of the route assertion, and one this harness's
   # own refusal scan would catch.
   #
@@ -5735,32 +5736,27 @@ propagation_run() {
     join_units "the stale-content negative" "$neg_pids"
     stale_digest="$(walk_field_digest "$(sed -n '1p' "$NEG/stale.digest")")"
 
-    # ---------- M1: WHAT A REUSED CLOCK-B CACHE-DIR ACTUALLY SERVES
+    # ---------- M1: WHAT A REUSED CLOCK-B CACHE-DIR SERVES
     #
-    # A MEASUREMENT ROW, NOT A CONTROL: the
-    # prediction did not survive being executed. A clock-B mount
-    # that reused a cache-dir was predicted to false-fail, because `gran mount`'s
-    # open path is hint-first and the persisted hint is blind for `[48 s, 72 s)`
-    # (`head.rs:106-107`), so this row probes for that false-fail.
-    # RUN on this venue, with the reused directory's hint 3 s old — well inside
-    # the blind window — THE REUSED CACHE-DIR SERVED THE NEW CONTENT.
-    #
-    # The mechanism, read back off the directory afterwards: a `gran mount`
-    # that lives a second or two writes only the MOUNT-PRIVATE FLOOR
-    # `anchors/<volume>.mount` (`Cache::raise_mount_anchor` in `cache.rs`,
-    # whose own doc says "Unlike [`Self::raise_anchor`] there is no hint to
-    # update"), and NOT the persisted hint at `anchors/<volume>`. With no
-    # hint there is no fresh-hint zero-wire shortcut to take
-    # (`head.rs:415-436`), so discovery goes to the wire and finds n+1; and
-    # the floor that IS written has max semantics, so it can only stop a
+    # A MEASUREMENT ROW, NOT A CONTROL. After the publish, the probe mounts
+    # the no-publish clock B's cache directory again and reads the sentinel,
+    # while that directory's last write is younger than the persisted hint's
+    # poll TTL can be: the TTL is `JITTER_BASE_MS` plus a random part of
+    # `JITTER_SPAN_MS` (head.rs), so under `JITTER_BASE_MS` a fresh hint is
+    # never re-polled. `gran mount`'s open path is hint-first:
+    # `discover_head_uncoalesced` returns a fresh persisted hint without
+    # touching the wire, so a reused directory holding one would serve v_n.
+    # A short-lived mount writes only the mount-private FLOOR
+    # `anchors/<volume>.mount` (`Cache::raise_mount_anchor` in cache.rs) and
+    # no persisted hint at `anchors/<volume>`; without a hint, discovery goes
+    # to the wire and finds v_(n+1), and the floor's max semantics only stop a
     # reader going BACKWARDS.
     #
-    # WHAT THIS ROW THEREFORE DOES: it runs the probe, it refuses anything that
-    # is neither known version, and it RECORDS WHICH — so the artifact carries
-    # the measurement rather than the prediction. The fresh-cache-dir-per-mount
-    # rule stays implemented: it costs nothing, and
-    # a hazard that this configuration does not reproduce is not a hazard that
-    # has been shown not to exist.
+    # The row measures which sentinel the reused directory serves and whether
+    # it holds a persisted hint, refuses any content that is neither known
+    # version, and records the result. Each measured clock-B mount still gets
+    # a fresh cache directory: it costs nothing, and a hazard that this
+    # configuration does not reproduce has not been shown not to exist.
     if [ "$preset" = "selftest" ] && [ -n "$nopublish_cache" ] \
         && [ -n "$nopublish_hint_ms" ]; then
       local reuse_pid reuse_hash reuse_ms reuse_age reuse_hint="absent"
