@@ -185,7 +185,8 @@ granary-client = { path = "../granary-client" }
 # no package: granary-fuse is already in the server's dev graph through
 # granary-client, and `cargo tree -p granary-server -e normal,build,dev` gains
 # only this direct line. It also enables no new build-time code.
-granary-fuse = { path = "../granary-fuse" }
+# `test-support` supplies the bounded worker for tests that could hang.
+granary-fuse = { path = "../granary-fuse", features = ["test-support"] }
 # The same harness names the mount's attribute policy, which granary-fuse does
 # not re-export. Same direction and the same proof: granary-vfs is already in
 # the server's dev graph through granary-client, so no package is added and no

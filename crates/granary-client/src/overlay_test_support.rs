@@ -29,6 +29,8 @@ use granary_core::intent::{self, ReceiptState};
 use granary_core::overlay_ownership::Phase;
 use granary_core::retained_submission::Scope;
 use granary_core::root::{Timestamp, VolumeName};
+#[cfg(test)]
+pub(crate) use granary_fuse::within_wall_bound;
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::SigningKey;
 use object_store::memory::InMemory;
@@ -1167,36 +1169,6 @@ mod tests {
             cases += 1;
         }
         assert_eq!(cases, 2);
-    }
-}
-
-/// Runs `body` on a worker thread and returns its result, failing the test if
-/// it does not finish within `bound`. A missing deadline then fails the test
-/// without releasing whatever the worker is held on.
-#[cfg(test)]
-pub(crate) fn within_wall_bound<T: Send + 'static>(
-    name: &str,
-    bound: std::time::Duration,
-    body: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || {
-        let _ = sender.send(body());
-    });
-    match receiver.recv_timeout(bound) {
-        Ok(value) => {
-            worker.join().unwrap();
-            value
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("{name} exceeded its wall-clock failure bound")
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            if let Err(payload) = worker.join() {
-                std::panic::resume_unwind(payload);
-            }
-            panic!("{name} worker exited without results")
-        }
     }
 }
 
