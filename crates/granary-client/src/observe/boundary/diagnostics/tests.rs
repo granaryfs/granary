@@ -85,6 +85,16 @@ fn every_diagnostic_schema_admits_its_typed_constructor_in_both_formats() {
         assert!(lines.iter().any(
             |line| line.contains("structure walk") && line.contains("granary_client::resolve")
         ));
+        let missing_journal = lines
+            .iter()
+            .find(|line| line.contains("cache snapshot present with no journal"))
+            .expect("the missing-journal warning must emit");
+        assert!(
+            missing_journal.contains(
+                "\"cache snapshot present with no journal. Recreating an empty journal\""
+            ),
+            "unexpected missing-journal warning: {missing_journal}"
+        );
         if format == LogFormat::Text {
             assert!(lines.iter().any(|line| line.contains("INFO granary_client::resolve: structure walk round=7 outcome=need needs=7 hints=7 admits=7 pool_len=7 pool_used=7")), "structure instrument spelling");
         }

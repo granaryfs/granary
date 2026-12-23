@@ -984,6 +984,246 @@ fn abandon_leaves_the_guard_and_does_not_touch_the_journal() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one startup table keeps the case setup and ordered directory hooks together"
+)]
+fn startup_syncs_index_and_cache_root_before_opening_the_journal_for_append() {
+    #[derive(Debug)]
+    enum Startup {
+        FirstCreation,
+        Unclean,
+        NewJournal,
+        Rebuild,
+        RefusedRebuild,
+        Clean,
+    }
+
+    for case in [
+        Startup::FirstCreation,
+        Startup::Unclean,
+        Startup::NewJournal,
+        Startup::Rebuild,
+        Startup::RefusedRebuild,
+        Startup::Clean,
+    ] {
+        let dir = ScratchDir::new();
+        let index = dir.0.join("index");
+        let journal = index.join("journal");
+        let first_creation = matches!(case, Startup::FirstCreation);
+        let rebuild = match case {
+            Startup::Rebuild => {
+                let [id] = close_with_inserts(&dir.0, [80]);
+                let original_journal = read_index_fixture(&dir.0, "journal");
+                assert!(original_journal.len() > cacheindex::ENVELOPE_LEN);
+                Some((dir.0.clone(), id, original_journal))
+            }
+            Startup::FirstCreation => None,
+            _ => {
+                let cache = open(&dir.0, 1_000_000);
+                if matches!(case, Startup::Unclean) {
+                    cache.abandon();
+                } else {
+                    cache.close().unwrap();
+                }
+                None
+            }
+        };
+        if matches!(case, Startup::Rebuild | Startup::RefusedRebuild) {
+            corrupt_index_snapshot(&dir.0);
+        }
+        if matches!(case, Startup::NewJournal | Startup::RefusedRebuild) {
+            fs::remove_file(&journal).unwrap();
+        }
+        let free_space = if matches!(case, Startup::RefusedRebuild) {
+            fixed_free_space(FreeSpaceInfo {
+                free_bytes: 0,
+                capacity_bytes: 2 * WATERMARK_MIN_BYTES,
+            })
+        } else {
+            plenty()
+        };
+
+        // If the append open has yet to run, removing the name makes it fail.
+        let hook = &crate::fsguard::DIRECTORY_OPEN_HOOK;
+        let first_journal = journal.clone();
+        let first_root = dir.0.clone();
+        let at_root: (_, Box<dyn FnOnce()>) = (
+            dir.0.canonicalize().unwrap(),
+            Box::new(move || fs::remove_file(journal).unwrap()),
+        );
+        let before_append: (_, Box<dyn FnOnce()>) = (
+            index.clone(),
+            Box::new(move || hook.with_borrow_mut(|slot| *slot = Some(at_root))),
+        );
+        hook.with_borrow_mut(|slot| {
+            *slot = Some(
+                if matches!(case, Startup::Clean) {
+                    (index, Box::new(|| panic!("clean reopen synced index/")))
+                } else if first_creation || rebuild.is_some() {
+                    (
+                        index,
+                        Box::new(move || {
+                            if first_creation {
+                                assert_eq!(
+                                    fs::symlink_metadata(first_journal).unwrap_err().kind(),
+                                    io::ErrorKind::NotFound,
+                                    "the snapshot must be synced before creating the first journal"
+                                );
+                                assert_eq!(
+                                    cacheindex::decode_snapshot(&read_index_fixture(&first_root, "snapshot")).unwrap(),
+                                    [],
+                                    "the empty snapshot must exist before its directory sync"
+                                );
+                            }
+                            if let Some((root, id, original_journal)) = rebuild {
+                                let snapshot = read_index_fixture(&root, "snapshot");
+                                assert_eq!(
+                                    cacheindex::decode_snapshot(&snapshot)
+                                        .expect("the rebuilt snapshot must decode before journal replacement"),
+                                    [(id, OBJECT_FIXTURE_BYTES)]
+                                );
+                                assert_eq!(
+                                    read_index_fixture(&root, "journal"),
+                                    original_journal,
+                                    "the original journal must survive until the rebuilt snapshot is synced"
+                                );
+                            }
+                            hook.with_borrow_mut(|slot| *slot = Some(before_append));
+                        }),
+                    )
+                } else {
+                    before_append
+                },
+            );
+        });
+        let result = Cache::open_with_free_space(&dir.0, 1_000_000, &origin(), free_space);
+        let hook_pending = hook.with_borrow_mut(|slot| slot.take().is_some());
+
+        if matches!(case, Startup::Clean) {
+            assert!(hook_pending, "{case:?}: unexpected directory sync");
+            result.unwrap().close().unwrap();
+        } else {
+            assert!(
+                matches!(&result, Err(CacheError::Io { context, source })
+                    if context == "open journal" && source.kind() == io::ErrorKind::NotFound),
+                "{case:?}: expected the index and root syncs before the journal append open, got {result:?}"
+            );
+            assert!(!hook_pending, "{case:?}: a directory sync was skipped");
+        }
+    }
+}
+
+#[test]
+fn startup_refuses_the_writer_if_index_directory_sync_fails() {
+    let dir = ScratchDir::new();
+    open(&dir.0, 1_000_000).abandon();
+    let index = dir.0.join("index");
+    let displaced = dir.0.join("displaced-index");
+    let hook = &crate::fsguard::DIRECTORY_OPEN_HOOK;
+    hook.with_borrow_mut(|slot| {
+        let index = index.clone();
+        let displaced = displaced.clone();
+        *slot = Some((
+            index.clone(),
+            Box::new(move || fs::rename(index, displaced).unwrap()),
+        ));
+    });
+
+    let result = open_with(&dir.0, 1_000_000, &origin());
+    drop(hook.with_borrow_mut(Option::take));
+    assert!(
+        matches!(&result, Err(CacheError::Io { context, source })
+            if context == "fsync index/ before opening journal"
+                && source.kind() == io::ErrorKind::NotFound),
+        "expected the directory sync error, got {result:?}"
+    );
+    assert!(fs::symlink_metadata(dir.0.join("guard")).unwrap().is_file());
+    fs::rename(displaced, index).unwrap();
+    let reopened = open(&dir.0, 1_000_000);
+    assert!(!reopened.is_read_only_degraded());
+    reopened.close().unwrap();
+}
+
+#[test]
+fn first_creation_retries_a_failed_cache_root_sync() {
+    let dir = ScratchDir::new();
+    let target = dir.0.canonicalize().unwrap().join("real-cache");
+    let displaced = dir.0.join("displaced-cache");
+    let link = dir.0.join("cache-link");
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let hook = &crate::fsguard::DIRECTORY_OPEN_HOOK;
+    for first_open in [true, false] {
+        hook.with_borrow_mut(|slot| {
+            let target = target.clone();
+            let displaced = displaced.clone();
+            *slot = Some((
+                target.clone(),
+                Box::new(move || fs::rename(target, displaced).unwrap()),
+            ));
+        });
+        let result = open_with(&link, 1_000_000, &origin());
+        drop(hook.with_borrow_mut(Option::take));
+        assert!(
+            matches!(&result, Err(CacheError::Io { context, source })
+                if context == "fsync cache root" && source.kind() == io::ErrorKind::NotFound),
+            "expected a cache root sync failure (first open: {first_open}), got {result:?}"
+        );
+        assert!(
+            fs::symlink_metadata(displaced.join("guard"))
+                .unwrap()
+                .is_file()
+        );
+        fs::rename(&displaced, &target).unwrap();
+    }
+
+    open(&link, 1_000_000).close().unwrap();
+    assert!(!target.join("guard").exists());
+    hook.with_borrow_mut(|slot| {
+        *slot = Some((
+            target,
+            Box::new(|| panic!("clean reopen synced the cache root")),
+        ));
+    });
+    let reopened = open(&link, 1_000_000);
+    assert!(hook.with_borrow_mut(|slot| slot.take().is_some()));
+    reopened.close().unwrap();
+}
+
+#[test]
+fn presence_probe_reports_absence_links_and_stat_errors() {
+    let dir = ScratchDir::new();
+    let path = dir.0.join("guard");
+    assert!(!entry_present(&path, "stat guard").unwrap());
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    assert!(entry_present(&path, "stat guard").unwrap());
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, []).unwrap();
+    for operation in ["stat guard", "stat journal"] {
+        let err = entry_present(&path.join("child"), operation).unwrap_err();
+        assert!(matches!(err, CacheError::Io { context, source }
+            if context == operation && source.kind() == io::ErrorKind::NotADirectory));
+    }
+}
+
+#[test]
+fn startup_refuses_a_symlinked_guard_at_the_guard_open() {
+    let dir = ScratchDir::new();
+    let guard = dir.0.join("guard");
+    std::os::unix::fs::symlink("guard", &guard).unwrap();
+
+    let result = open_with(&dir.0, 1_000_000, &origin());
+
+    assert!(
+        matches!(&result, Err(CacheError::Io { context, .. }) if context == "create guard"),
+        "expected the guarded open to refuse the symlink, got {result:?}"
+    );
+    assert_eq!(fs::read_link(&guard).unwrap(), Path::new("guard"));
+}
+
+#[test]
 fn a_torn_journal_record_is_a_trusted_prefix_not_a_rebuild() {
     let dir = ScratchDir::new();
     let [id1, id2] = flush_and_drop_inserts(&dir.0, [20, 21]);
@@ -3019,6 +3259,177 @@ fn qa_probe_every_hit_pays_a_full_compaction_under_a_sustained_error() {
     cache.abandon();
 }
 
+#[test]
+fn compaction_snapshot_sync_failure_keeps_the_old_journal_writable() {
+    let dir = ScratchDir::new();
+    let (id, _) = seed_cache_over_the_compaction_threshold(&dir.0);
+    let index = dir.0.join("index");
+    let snapshot_path = index.join("snapshot");
+    let journal_path = index.join("journal");
+    let old_snapshot = fs::read(&snapshot_path).unwrap();
+    let old_journal = fs::read(&journal_path).unwrap();
+    let mut cache = open(&dir.0, 1_000_000);
+    let Mode::Writer(w) = &mut cache.mode else {
+        panic!("expected writer mode");
+    };
+    w.compact_directory_sync = Some(|index| {
+        let snapshot = fs::read(index.join("snapshot")).unwrap();
+        let (id, _) = id_of(77);
+        assert_eq!(
+            cacheindex::decode_snapshot(&snapshot).unwrap(),
+            [(id, OBJECT_FIXTURE_BYTES)]
+        );
+        assert!(fs::read(index.join("journal")).unwrap().len() > cacheindex::ENVELOPE_LEN);
+        Err(io::Error::other("injected snapshot directory sync failure"))
+    });
+    let err = w
+        .maybe_compact(&dir.0)
+        .expect_err("snapshot directory sync failure must be reported");
+    assert!(
+        matches!(err, CacheError::Io { source, .. } if source.to_string() == "injected snapshot directory sync failure")
+    );
+    assert_eq!(w.compaction_stalled_at, Some(w.journal_len));
+    assert!(!w.journal_broken);
+    assert_eq!(fs::read(&journal_path).unwrap(), old_journal);
+
+    let [later_id] = insert_fixture_objects(&mut cache, [78]);
+    let Mode::Writer(w) = &mut cache.mode else {
+        panic!("expected writer mode");
+    };
+    w.flush_journal_buffer().unwrap();
+    let mut expected = old_journal;
+    cacheindex::encode_record_into(
+        &mut expected,
+        &Record::Insert {
+            id: later_id,
+            size: OBJECT_FIXTURE_BYTES,
+        },
+    );
+    assert_eq!(fs::read(journal_path).unwrap(), expected);
+    cache.abandon();
+
+    // The failed barrier allows either snapshot to survive a crash.
+    for snapshot in [fs::read(&snapshot_path).unwrap(), old_snapshot] {
+        fs::write(&snapshot_path, snapshot).unwrap();
+        let reopened = open(&dir.0, 1_000_000);
+        let Mode::Writer(w) = &reopened.mode else {
+            panic!("expected writer mode");
+        };
+        assert_eq!(w.walk_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(w.live.len(), 2);
+        assert!(w.live.contains_key(&id));
+        assert!(w.live.contains_key(&later_id));
+        assert_eq!(w.total_bytes, 2 * u64::from(OBJECT_FIXTURE_BYTES));
+    }
+}
+
+#[test]
+fn compaction_journal_sync_failure_disables_the_unlinked_handle() {
+    let dir = ScratchDir::new();
+    let (id, bytes) = seed_cache_over_the_compaction_threshold(&dir.0);
+    let journal_path = dir.0.join("index/journal");
+    let old_journal = fs::read(&journal_path).unwrap();
+    let mut cache = open(&dir.0, 1_000_000);
+    let Mode::Writer(w) = &mut cache.mode else {
+        panic!("expected writer mode");
+    };
+    w.compaction_stalled_at = Some(w.journal_len);
+    w.append_journal_record(&Record::Touch { id });
+    let buffered = w.journal_buf.clone();
+    assert!(!buffered.is_empty());
+    let old_descriptor_len = w.journal_file.metadata().unwrap().len();
+    w.compact_directory_sync = Some(|index| {
+        let snapshot = fs::read(index.join("snapshot")).unwrap();
+        let (id, _) = id_of(77);
+        assert_eq!(
+            cacheindex::decode_snapshot(&snapshot).unwrap(),
+            [(id, OBJECT_FIXTURE_BYTES)]
+        );
+        if fs::read(index.join("journal")).unwrap() == empty_journal_bytes() {
+            return Err(io::Error::other("injected journal directory sync failure"));
+        }
+        sync_index_directory(index)
+    });
+    let err = w
+        .maybe_compact(&dir.0)
+        .expect_err("journal directory sync failure must be reported");
+    assert!(
+        matches!(err, CacheError::Io { source, .. } if source.to_string() == "injected journal directory sync failure")
+    );
+    assert_eq!(w.compaction_stalled_at, Some(w.journal_len));
+    assert!(w.journal_broken);
+    assert_eq!(fs::read(&journal_path).unwrap(), empty_journal_bytes());
+
+    assert_eq!(cache.get(&id), Some(bytes));
+    let Mode::Writer(w) = &mut cache.mode else {
+        panic!("expected writer mode");
+    };
+    assert_eq!(w.journal_buf, buffered);
+    w.flush_journal_buffer().unwrap();
+    assert_eq!(w.journal_file.metadata().unwrap().len(), old_descriptor_len);
+    assert_eq!(w.journal_buf, buffered);
+    assert_eq!(fs::read(&journal_path).unwrap(), empty_journal_bytes());
+    // Keep close's explicit retry from changing the files being checked.
+    w.compact_snapshot_write_fail = true;
+    let err = cache
+        .close()
+        .expect_err("close must report the broken journal");
+    assert!(
+        matches!(err, CacheError::Io { context, .. } if context.contains("journal replacement attempt failed"))
+    );
+    assert!(fs::symlink_metadata(dir.0.join("guard")).unwrap().is_file());
+
+    // The snapshot is durable. Either journal name can survive this cut.
+    for journal in [fs::read(&journal_path).unwrap(), old_journal] {
+        fs::write(&journal_path, journal).unwrap();
+        let reopened = open(&dir.0, 1_000_000);
+        let Mode::Writer(w) = &reopened.mode else {
+            panic!("expected writer mode");
+        };
+        assert_eq!(w.walk_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(w.live.len(), 1);
+        assert!(w.live.contains_key(&id));
+        assert_eq!(w.total_bytes, u64::from(OBJECT_FIXTURE_BYTES));
+    }
+}
+
+/// A journal rename that reports an error may still have happened, so the
+/// session stops writing to the handle it holds and keeps the guard.
+#[test]
+fn compaction_journal_rename_failure_disables_the_old_handle() {
+    let dir = ScratchDir::new();
+    let (id, _) = seed_cache_over_the_compaction_threshold(&dir.0);
+    let mut cache = open(&dir.0, 1_000_000);
+    let Mode::Writer(w) = &mut cache.mode else {
+        panic!("expected writer mode");
+    };
+    let old_descriptor_len = w.journal_file.metadata().unwrap().len();
+    // A directory at the journal name makes the rename itself fail.
+    w.compact_directory_sync = Some(|index| {
+        fs::remove_file(index.join("journal"))?;
+        fs::create_dir(index.join("journal"))
+    });
+    let err = w
+        .maybe_compact(&dir.0)
+        .expect_err("journal rename failure must be reported");
+    assert!(matches!(&err, CacheError::Io { context, .. } if context.starts_with("atomic write")));
+    assert!(w.journal_broken);
+    w.append_journal_record(&Record::Touch { id });
+    assert!(w.journal_buf.is_empty());
+    w.flush_journal_buffer().unwrap();
+    assert_eq!(w.journal_file.metadata().unwrap().len(), old_descriptor_len);
+
+    // Keep close's explicit retry from masking the latch.
+    w.compact_snapshot_write_fail = true;
+    let err = cache
+        .close()
+        .expect_err("close must report the broken journal");
+    assert!(
+        matches!(err, CacheError::Io { context, .. } if context.contains("journal replacement attempt failed"))
+    );
+    assert!(fs::symlink_metadata(dir.0.join("guard")).unwrap().is_file());
+}
+
 /// A failed journal
 /// reopen mid-session must not be survivable-and-silent. Forces the
 /// reopen failure `compact` hits after the fresh empty envelope has
@@ -3031,14 +3442,10 @@ fn qa_probe_every_hit_pays_a_full_compaction_under_a_sustained_error() {
 /// `Cache::close` must report the loss as an `Err`, not silently
 /// succeed (a `Cache::close` returning `Ok` while the on-disk journal
 /// was unwritable from partway through the session onward).
-///
-/// EXECUTED mutation: reverting `journal_broken`'s early return in
-/// `append_journal_record` leaves `journal_buf.len()` growing on the
-/// second `get`; reverting `Cache::close`'s `journal_broken` check
-/// leaves it returning `Ok(())`; both outcomes were observed in the
-/// executed mutations.
 #[test]
 fn a_failed_journal_reopen_stops_writes_and_close_reports_it() {
+    use std::os::unix::fs::MetadataExt as _;
+
     let dir = ScratchDir::new();
     let (id, bytes) = seed_cache_over_the_compaction_threshold(&dir.0);
     let mut cache = open(&dir.0, 1_000_000);
@@ -3080,13 +3487,13 @@ fn a_failed_journal_reopen_stops_writes_and_close_reports_it() {
         );
     }
 
-    // (b) Cache::close must report the loss, not silently succeed —
-    // and specifically via `close`'s OWN named report, not merely
-    // whatever raw error a retried `compact` attempt happens to
-    // produce (that retry still runs — `journal_broken` gates
-    // nothing on `maybe_compact` itself, see its own doc — and would
-    // also return an `Err`, which is why this checks the MESSAGE,
-    // not just the variant).
+    // Allow close's retry to replace and reopen the journal.
+    let Mode::Writer(w) = &mut cache.mode else {
+        panic!("expected writer mode");
+    };
+    w.journal_reopen_fail = false;
+    let journal = dir.0.join("index/journal");
+    let before_retry = fs::symlink_metadata(&journal).unwrap().ino();
     let err = cache
         .close()
         .expect_err("close must report a broken journal, not silently succeed");
@@ -3094,10 +3501,39 @@ fn a_failed_journal_reopen_stops_writes_and_close_reports_it() {
         panic!("got {err:?}, expected a named CacheError::Io reporting the lost journal");
     };
     assert!(
-        context.contains("mid-session"),
-        "got context {context:?}, expected close's own named report about the journal being \
-         lost mid-session, not compact's own raw reopen-failure message"
+        context.contains("journal replacement attempt failed"),
+        "got context {context:?}, expected close's own report about the failed journal \
+         replacement, not compact's own raw reopen-failure message"
     );
+    assert_ne!(fs::symlink_metadata(&journal).unwrap().ino(), before_retry);
+    assert_eq!(read_index_fixture(&dir.0, "journal"), empty_journal_bytes());
+    assert!(fs::symlink_metadata(dir.0.join("guard")).unwrap().is_file());
+}
+
+/// The first replacement failure of a session can happen inside `close`
+/// itself, with no earlier append refused. The report must hold there too.
+#[test]
+fn close_reports_a_journal_replacement_that_first_fails_in_close() {
+    let dir = ScratchDir::new();
+    seed_cache_over_the_compaction_threshold(&dir.0);
+    let mut cache = open(&dir.0, 1_000_000);
+    let Mode::Writer(w) = &mut cache.mode else {
+        panic!("expected writer mode");
+    };
+    assert!(!w.journal_broken);
+    w.journal_reopen_fail = true;
+    let err = cache
+        .close()
+        .expect_err("close must report its own failed journal replacement");
+    let CacheError::Io { context, .. } = &err else {
+        panic!("got {err:?}, expected a named CacheError::Io");
+    };
+    assert_eq!(
+        context,
+        "cache journal appends stopped after a journal replacement attempt failed; \
+         some cache changes may be missing from the on-disk index"
+    );
+    assert!(fs::symlink_metadata(dir.0.join("guard")).unwrap().is_file());
 }
 
 /// The hot-path retry latch must

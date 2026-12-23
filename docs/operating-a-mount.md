@@ -1085,10 +1085,9 @@ be closed. The mount is gone and no lock is stranded — the writer lock is an
 `flock` the kernel releases when the process exits. What survives an unclean close
 is the **`guard` file**, which is removed only by a clean close, so the next open
 on that directory warns `cache guard present at open: the previous writer did not
-close cleanly`. Treat that as a real signal: a close that failed may also have
-lost journal records, in which case the next open rebuilds from the snapshot and
-the reads since the last compaction are simply gone. Nothing is corrupt; some
-cached objects will just be refetched.
+close cleanly`. Missing journal records can leave the on-disk cache index with
+incomplete accounting and recency information. GranaryFS still verifies cached
+objects against their content hashes when it reads them.
 
 **Exit code 4** means a writable mount's shutdown stopped at its bound, or at a
 signal after the first stop request, before it finished. Nothing was lost: the overlay,

@@ -7,6 +7,8 @@
 //!
 #![cfg(test)]
 
+use std::ffi::OsStr;
+
 use crate::cache::tests::{
     OBJECT_FIXTURE_BYTES, ScratchDir, WarnCounter, close_with_inserts, corrupt_index_snapshot,
     fixed_free_space, flush_and_drop_inserts, id_of, open, plant_unindexed_object, plenty,
@@ -40,6 +42,46 @@ fn an_empty_journal_round_trips_through_decode_journal() {
     let (records, tail) = cacheindex::decode_journal(&bytes).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(records, Vec::new());
     assert_eq!(tail, JournalTail::CleanEof);
+}
+
+#[test]
+fn load_index_requests_a_directory_sync_when_it_writes_the_journal() {
+    for (case, remove, writes_journal) in [
+        ("first creation", &["snapshot", "journal"][..], true),
+        ("snapshot without journal", &["journal"][..], true),
+        ("rebuild", &["snapshot"][..], true),
+        ("clean pair", &[][..], false),
+    ] {
+        let dir = ScratchDir::new();
+        close_with_inserts(&dir.0, [80]);
+        let journal_before = read_index_fixture(&dir.0, "journal");
+        let index = crate::fsguard::at::anchor(&dir.0.join("index"), true).unwrap();
+        for name in remove {
+            crate::fsguard::at::unlink_file(&index, OsStr::new(name)).unwrap();
+        }
+
+        let (_, plan, _) = load_index(
+            &dir.0,
+            &AtomicU64::new(0),
+            &AtomicU64::new(0),
+            plenty().as_ref(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                (plan, writes_journal),
+                (JournalOpenPlan::SyncDirectory, true) | (JournalOpenPlan::OpenAtEnd, false)
+            ),
+            "{case}: wrong journal open plan"
+        );
+        let expected = if writes_journal {
+            empty_journal_bytes()
+        } else {
+            journal_before
+        };
+        assert_eq!(read_index_fixture(&dir.0, "journal"), expected, "{case}");
+    }
 }
 
 #[test]
@@ -174,11 +216,12 @@ fn the_walk_adoption_cap_stops_adopting_and_warns() {
 
     let counter = WarnCounter::default();
     let subscriber = tracing_subscriber::registry().with(counter.clone());
-    let state = tracing::subscriber::with_default(subscriber, || {
+    let (state, plan) = tracing::subscriber::with_default(subscriber, || {
         cold_rebuild_walk_capped(&dir.0, &walk_reads, &txn_counter, free_space.as_ref(), 2)
             .unwrap_or_else(|e| panic!("{e}"))
     });
 
+    assert!(matches!(plan, JournalOpenPlan::SyncDirectory));
     assert_eq!(
         state.entries.len(),
         2,
@@ -205,9 +248,10 @@ fn cold_rebuild_never_adopts_a_symlinked_leaf_inside_a_real_fanout_directory() {
     let walk_reads = AtomicU64::new(0);
     let txn_counter = AtomicU64::new(0);
     let free_space = plenty();
-    let state = cold_rebuild_walk(&dir.0, &walk_reads, &txn_counter, free_space.as_ref())
+    let (state, plan) = cold_rebuild_walk(&dir.0, &walk_reads, &txn_counter, free_space.as_ref())
         .unwrap_or_else(|e| panic!("{e}"));
 
+    assert!(matches!(plan, JournalOpenPlan::SyncDirectory));
     assert!(
         state.entries.iter().all(|(eid, _)| *eid != id),
         "a symlinked leaf must never be adopted into the index, real bytes behind it or not"
@@ -259,9 +303,10 @@ fn a_refused_snapshot_rewrite_never_empties_the_journal_on_its_own() {
 
     let walk_reads = AtomicU64::new(0);
     let txn_counter = AtomicU64::new(0);
-    cold_rebuild_walk(&dir.0, &walk_reads, &txn_counter, free_space.as_ref())
+    let (_, plan) = cold_rebuild_walk(&dir.0, &walk_reads, &txn_counter, free_space.as_ref())
         .unwrap_or_else(|e| panic!("{e}"));
 
+    assert!(matches!(plan, JournalOpenPlan::OpenAtEnd));
     assert_eq!(
         read_index_fixture(&dir.0, "journal"),
         journal_before,

@@ -18,10 +18,9 @@
 //! barriers the platform actually offers ([`fsync_file`]'s two
 //! cfg-exclusive arms and [`fsync_directory`]) — the macOS arm calling
 //! plain `fsync` deliberately, because std's `sync_all` issues
-//! `F_FULLFSYNC` there and the cache requires plain `fsync`. It does
-//! NOT own WHERE anything is written: the layout's names are
-//! [`super::paths`]'s, and the decision to write at all is the cache's
-//! own state machine.
+//! `F_FULLFSYNC` there and the cache requires plain `fsync`.
+//! [`stage_index_journal`] syncs the index directory before staging a
+//! replacement for `index/journal`.
 //!
 //! It uses [`super::paths::io_err`] to attach operation context to I/O errors.
 //!
@@ -83,6 +82,39 @@ pub(super) fn fsync_directory(path: &Path, #[cfg(test)] fail: Option<&Path>) -> 
         return Err(io::Error::other("injected directory sync failure"));
     }
     fsync_file(&directory)
+}
+
+/// Syncs a cache directory and then its entry in the resolved cache root.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the operator may supply a symlink as the cache root; resolve that root \
+              before the guarded directory open, while the child uses the no-follow open"
+)]
+pub(super) fn sync_cache_directory(
+    root: &Path,
+    dir: &Path,
+    context: &'static str,
+    #[cfg(test)] fail: Option<&Path>,
+    #[cfg(test)] sync_count: Option<&AtomicU64>,
+) -> Result<(), CacheError> {
+    fsync_directory(
+        dir,
+        #[cfg(test)]
+        fail,
+    )
+    .map_err(io_err(context))?;
+    #[cfg(test)]
+    if let Some(count) = sync_count {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let root = root.canonicalize().map_err(io_err("resolve cache root"))?;
+    fsync_directory(
+        &root,
+        #[cfg(test)]
+        fail,
+    )
+    .map_err(io_err("fsync cache root"))
 }
 
 /// The pid is load-bearing for correctness (two processes must not
@@ -226,7 +258,8 @@ impl Drop for StagedWrite {
 /// txn-staged atomic write, shared by roots (0444) and the index files
 /// (0644 — they must stay reopenable for append/truncation, unlike
 /// content-addressed objects): [`StagedWrite::stage`] then
-/// [`StagedWrite::rename_into`], with nothing between them.
+/// [`StagedWrite::rename_into`]. The caller syncs the destination directory
+/// when it needs the rename to survive a crash.
 ///
 /// Same discipline as `store::atomic_write`, which is one function
 /// rather than two because nothing in the store has to interleave a
@@ -243,3 +276,29 @@ pub(super) fn atomic_write(
 ) -> Result<(), CacheError> {
     StagedWrite::stage(root, bytes, counter, mode)?.rename_into(dest)
 }
+
+/// Syncs `index/`, as [`fsync_directory`] does for any cache directory.
+pub(super) fn sync_index_directory(index_dir: &Path) -> io::Result<()> {
+    fsync_directory(
+        index_dir,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Makes the new snapshot name durable, then stages a replacement journal.
+/// The caller renames it over `index/journal` and must sync `index/` again
+/// before appending to it.
+pub(super) fn stage_index_journal(
+    root: &Path,
+    index_dir: &Path,
+    bytes: &[u8],
+    counter: &AtomicU64,
+    sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<StagedWrite, CacheError> {
+    sync_directory(index_dir).map_err(io_err("fsync index/ after snapshot rename"))?;
+    StagedWrite::stage(root, bytes, counter, 0o644)
+}
+
+#[cfg(test)]
+mod tests;

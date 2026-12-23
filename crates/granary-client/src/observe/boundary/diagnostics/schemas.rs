@@ -1922,7 +1922,7 @@ pub(in crate::observe::boundary) fn domain(
         "client.cache.journal.is.broken.after.a.failed.reopen.mid" => match name {
             "event" => text == meta.name(),
             "message" => {
-                text == "cache journal is broken after a failed reopen mid-session; refusing to record further journal entries into the orphaned file. The in-memory index stays correct for this session and the objects on disk stay hash-verifiable; the next Cache::open will rebuild the index from the snapshot and lose journal records written since the failure."
+                text == "Cache journal appends stopped after a journal replacement attempt failed. Some cache changes may be missing from the on-disk index."
             }
             _ => false,
         },
@@ -1934,7 +1934,7 @@ pub(in crate::observe::boundary) fn domain(
         },
         "client.cache.compaction.failed.journal.left.uncompacted" => match name {
             "event" => text == meta.name(),
-            "message" => text == "cache compaction failed; journal left uncompacted",
+            "message" => text == "cache compaction failed",
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
@@ -2595,7 +2595,7 @@ pub(in crate::observe::boundary) fn domain(
         "client.cache.snapshot.present.with.no.journal.a.creation.crash" => match name {
             "event" => text == meta.name(),
             "message" => {
-                text == "cache snapshot present with no journal: a creation-crash window from the last compaction; recreating an empty journal"
+                text == "cache snapshot present with no journal. Recreating an empty journal"
             }
             "root" => text == "<cache-root>",
             _ => false,

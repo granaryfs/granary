@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2741
+// @file-disposition-lines: 2717
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -340,7 +340,10 @@ pub use space::{FreeSpace, FreeSpaceInfo};
 use space::{SystemFreeSpace, free_space_precheck};
 
 mod write;
-use write::{StagedWrite, atomic_write, fsync_directory, fsync_file};
+use write::{
+    StagedWrite, atomic_write, fsync_file, stage_index_journal, sync_cache_directory,
+    sync_index_directory,
+};
 
 mod marker;
 pub(crate) use marker::probe_cache_marker_at;
@@ -484,12 +487,13 @@ struct WriterState {
     /// asked; it still overwrites the field with whatever ITS OWN attempt
     /// decides, exactly like every other call through `maybe_compact`.
     compaction_stalled_at: Option<u64>,
-    /// A ONE-WAY state. `compact`'s
-    /// post-truncate journal reopen (`fsguard::open_regular_append`) can
-    /// fail after the fresh empty envelope has already been renamed over
-    /// `index/journal` — `journal_file` then still points at the OLD,
-    /// now-unlinked inode, and every further write through it would
-    /// vanish silently into a hole nobody will ever read. Once this is
+    /// A ONE-WAY state, set when the journal rename reports an error, or
+    /// when the directory sync or journal reopen after it fails. The fresh
+    /// empty envelope may then have replaced `index/journal`, leaving
+    /// `journal_file` on the OLD, now-unlinked inode, where every further
+    /// write would vanish silently into a hole nobody will ever read. A
+    /// rename that truly failed sets it too, because the error does not
+    /// say which happened. Once this is
     /// `true`, `append_journal_record` and `flush_journal_buffer` both
     /// refuse to write into that hole (see their own docs), and
     /// `Cache::close` reports it as an `Err` rather than staying silent.
@@ -522,6 +526,9 @@ struct WriterState {
     /// the separate `journal_broken` gate.
     #[cfg(test)]
     compact_snapshot_write_fail: bool,
+    /// Test-only replacement for the two compaction directory syncs.
+    #[cfg(test)]
+    compact_directory_sync: Option<fn(&Path) -> io::Result<()>>,
     /// Test-only deterministic fault, same style as
     /// `journal_write_fail_after`: force `compact`'s post-truncate
     /// journal reopen (`fsguard::open_regular_append`) to fail — the
@@ -733,13 +740,10 @@ impl WriterState {
     /// the common path: the throttled form takes no `root` and clones
     /// `self.root` only once it is committed to compacting, which is what
     /// makes the "one two-integer comparison" above true.
-    /// **Refuses outright
-    /// once `journal_broken` is set.** A prior `compact` reopen
-    /// failure left `journal_file` pointing at an orphaned,
-    /// unlinked inode — encoding and buffering this record would
-    /// only grow a buffer that can never reach a real file, and
-    /// the throttled compaction attempt below would only fail
-    /// the same way again. One typed warning fires the FIRST
+    /// **Refuses outright once `journal_broken` is set.** A failed
+    /// compaction can leave `journal_file` pointing at an unlinked inode.
+    /// The latch keeps later records out of the buffer even if an explicit
+    /// compaction retry reopens the journal. One typed warning fires the FIRST
     /// time this is seen (`journal_broken_warned` guards it),
     /// never once per record — see that field's own doc.
     fn append_journal_record(&mut self, record: &Record) {
@@ -788,8 +792,8 @@ impl WriterState {
     ///
     /// **Refuses rather than writing
     /// into the orphan.** Once `journal_broken` is set, `journal_file`
-    /// points at an unlinked inode a prior `compact` reopen failure left
-    /// behind — writing into it would succeed at the syscall level and
+    /// may still point at an unlinked inode a prior `compact` failure left
+    /// behind. Writing into it would succeed at the syscall level and
     /// vanish, which is worse than leaving the bytes buffered (still
     /// visible in `journal_buf`, at least). `append_journal_record`'s
     /// own early return already covers the hot path and warns once; this
@@ -915,15 +919,10 @@ impl WriterState {
         self.maybe_compact(&root)
     }
 
-    /// Rewrite the snapshot (sorted canonically by id, since the snapshot
-    /// format carries no recency), THEN empty the journal. This order is mandatory:
-    /// the reverse order's crash window orphans a whole
-    /// journal's worth of inserts at once, while THIS order's crash
-    /// window merely re-replays an already-reflected journal, which is
-    /// safe because replay is idempotent. Because the id-order snapshot
-    /// carries no recency field, a reopen after this resets LRU to id
-    /// order — an accepted limitation, not a bug: compaction does not
-    /// preserve the session's LRU order across a reopen.
+    /// Rewrite the snapshot and sync its name before emptying the journal.
+    /// Sync the new journal name before allowing later appends to it.
+    /// The snapshot carries no recency, so reopening with an empty journal
+    /// seeds LRU order by id.
     ///
     /// **The fallible CORE only — never touches the latch.** The
     /// latch assignments all live in [`Self::maybe_compact`]'s
@@ -946,7 +945,8 @@ impl WriterState {
         let snapshot_bytes = cacheindex::encode_snapshot(&entries)
             .map_err(|e| encode_snapshot_err("encode snapshot during compaction", &e))?;
 
-        let snapshot_path = root.join("index").join("snapshot");
+        let index_dir = root.join("index");
+        let snapshot_path = index_dir.join("snapshot");
         if !free_space_precheck(self.free_space.as_ref(), snapshot_bytes.len() as u64) {
             crate::observe::OperatorDiagnostic::cache_compaction_refused_by_the_free_space_watermark_snapshot().emit();
             return Ok(CompactOutcome::Refused);
@@ -968,18 +968,30 @@ impl WriterState {
         )?;
 
         let empty_journal = empty_journal_bytes();
-        let journal_path = root.join("index").join("journal");
         if !free_space_precheck(self.free_space.as_ref(), empty_journal.len() as u64) {
             crate::observe::OperatorDiagnostic::cache_compaction_refused_by_the_free_space_watermark_before().emit();
             return Ok(CompactOutcome::Refused);
         }
-        atomic_write(
+        let sync_directory = sync_index_directory;
+        #[cfg(test)]
+        let sync_directory = self.compact_directory_sync.unwrap_or(sync_directory);
+        let staged = stage_index_journal(
             root,
-            &journal_path,
+            &index_dir,
             &empty_journal,
             &self.txn_counter,
-            0o644,
+            sync_directory,
         )?;
+        // A rename can take effect and still report an error, so any failure
+        // here may have unlinked the journal that `journal_file` names.
+        if let Err(e) = staged.rename_into(&index_dir.join("journal")) {
+            self.journal_broken = true;
+            return Err(e);
+        }
+        if let Err(e) = sync_directory(&index_dir) {
+            self.journal_broken = true;
+            return Err(io_err("fsync index/ after journal rename")(e));
+        }
 
         // The TWIN of the hardened append open, one function away.
         // Unguarded — not even `O_NOFOLLOW` — it would give the same
@@ -1002,7 +1014,7 @@ impl WriterState {
                 "simulated journal reopen failure (compaction test seam)",
             )));
         }
-        self.journal_file = match fsguard::open_regular_append(&journal_path) {
+        self.journal_file = match fsguard::open_regular_append(&index_dir.join("journal")) {
             Ok(f) => f,
             Err(e) => {
                 self.journal_broken = true;
@@ -1393,28 +1405,16 @@ impl WriterState {
     }
 
     /// Syncs `anchors/` and its entry in the cache root.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the operator may supply a symlink as the cache root; resolve that root \
-                  before the guarded directory open, while anchors/ uses the no-follow open"
-    )]
     fn sync_anchor_directory(&mut self, root: &Path, dir: &Path) -> Result<(), CacheError> {
-        fsync_directory(
+        sync_cache_directory(
+            root,
             dir,
+            "fsync anchors/",
             #[cfg(test)]
             self.anchor_sync_fail.as_deref(),
-        )
-        .map_err(io_err("fsync anchors/"))?;
-        #[cfg(test)]
-        self.anchor_directory_fsyncs.fetch_add(1, Ordering::Relaxed);
-
-        let root = root.canonicalize().map_err(io_err("resolve cache root"))?;
-        fsync_directory(
-            &root,
             #[cfg(test)]
-            self.anchor_sync_fail.as_deref(),
-        )
-        .map_err(io_err("fsync cache root"))?;
+            Some(&self.anchor_directory_fsyncs),
+        )?;
         self.anchor_directory_synced = true;
         Ok(())
     }
@@ -1747,23 +1747,20 @@ impl std::fmt::Debug for Cache {
     }
 }
 
+/// Checks whether a directory entry is present without following its final component.
+fn entry_present(path: &Path, context: &'static str) -> Result<bool, CacheError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_err(context)(e)),
+    }
+}
+
 /// Builds the writer's [`WriterState`] once the exclusive lock is held
 /// — extracted out of `Cache::open_with_free_space` (clippy's line-count
 /// lint) rather than because it composes from elsewhere; the guard
 /// create, sweep, index load and journal-file-open sequence below is
 /// genuinely one linear procedure, just a long one.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "guard_path.exists() is the ONE banned call left in this function, and it is \
-              diagnostic-only: its value logs a warning and reaches load_index as a hint that \
-              is itself only logged. Path::exists() both FOLLOWS a link and folds EVERY \
-              metadata error (a permission denial, an I/O error) into `false` — neither \
-              matters here, because the worst outcome is a missing warning line. What gets \
-              written is decided by the guarded fsguard::create_regular_lock open right \
-              below, which runs either way. The journal's own presence check is NOT this \
-              call: the journal's own presence check is fs::symlink_metadata (see the in-body \
-              comment), because there the same two properties are load-bearing"
-)]
 fn build_writer_state(
     root: &Path,
     quota_bytes: u64,
@@ -1771,7 +1768,7 @@ fn build_writer_state(
     lock_file: LockedFile,
 ) -> Result<WriterState, CacheError> {
     let guard_path = root.join("guard");
-    let guard_was_present = guard_path.exists();
+    let guard_was_present = entry_present(&guard_path, "stat guard")?;
     if guard_was_present {
         crate::observe::OperatorDiagnostic::cache_guard_present_at_open_the_previous_writer_did()
             .emit_paths(&[crate::observe::PathSlot::Path(
@@ -1800,35 +1797,12 @@ fn build_writer_state(
     let total_bytes = index.total_bytes;
     let (live, by_seq, next_seq) = WriterState::seed_index(index);
 
-    let journal_path = root.join("index").join("journal");
-    // NOT `Path::exists()`. That call answers "does the TARGET of this
-    // name exist", which conflates three states this decision needs
-    // kept apart: a real file (present), no name at all (absent —
-    // create it), and a name that IS there but whose target is not,
-    // i.e. a DANGLING symlink. It also folds every metadata error — a
-    // permission denial, an I/O error — into `false`, which would send
-    // a failure down the CREATE path. `symlink_metadata` is an lstat:
-    // it never follows, so ANY entry at the name (regular file, symlink
-    // dangling or not, FIFO, directory) classifies as present, an
-    // absent name is the only `false`, and any other error is
-    // propagated rather than guessed at.
-    //
-    // `load_index` has already refused every non-regular entry at this
-    // name (`refuse_foreign_index_entry`), which is where the refusal
-    // has to live: the rebuild it would otherwise trigger writes over
-    // the name before anything here runs. This check is not that
-    // refusal and does not duplicate it — it is the absent/present
-    // split for the creation write below, kept non-following so that a
-    // foreign entry planted in the window between the two still skips
-    // the creation write (whose `rename` would erase it) and reaches
-    // `fsguard::open_regular_append`, which refuses a symlink
-    // (O_NOFOLLOW) or a FIFO (O_NONBLOCK + fstat) and fails
-    // `Cache::open` closed.
-    let journal_present = match fs::symlink_metadata(&journal_path) {
-        Ok(_) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => return Err(io_err("stat journal")(e)),
-    };
+    let index_dir = root.join("index");
+    let journal_path = index_dir.join("journal");
+    // A dangling symlink observed here skips the creation rename.
+    // `load_index` checks for foreign entries before rebuilding, and the
+    // guarded append open below checks the entry that reaches it.
+    let journal_present = entry_present(&journal_path, "stat journal")?;
     if !journal_present {
         // The cold rebuild walk's own journal-reset write is gated by the
         // free-space precheck and can
@@ -1849,6 +1823,22 @@ fn build_writer_state(
             0o644,
         )?;
     }
+    // An earlier writer may have exited before syncing the journal name or
+    // the index directory's entry in the cache root. Its guard makes us retry both.
+    if !journal_present
+        || matches!(journal_plan, JournalOpenPlan::SyncDirectory)
+        || guard_was_present
+    {
+        sync_cache_directory(
+            root,
+            &index_dir,
+            "fsync index/ before opening journal",
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )?;
+    }
     // `fsguard`, and it is load-bearing rather than defensive. The
     // presence check above classifies WITHOUT following, so any link
     // planted at `index/journal` — dangling or not — skips the
@@ -1866,10 +1856,8 @@ fn build_writer_state(
     // open, is what has to refuse a planted link.
     let journal_file =
         fsguard::open_regular_append(&journal_path).map_err(io_err("open journal"))?;
-    let mut journal_len = journal_file
-        .metadata()
-        .map_err(io_err("stat journal"))?
-        .len();
+    let journal_metadata = journal_file.metadata().map_err(io_err("stat journal"))?;
+    let mut journal_len = journal_metadata.len();
     if let JournalOpenPlan::TruncateTo(trusted_len) = journal_plan
         && trusted_len < journal_len
     {
@@ -1901,6 +1889,8 @@ fn build_writer_state(
         journal_write_fail_after: None,
         #[cfg(test)]
         compact_snapshot_write_fail: false,
+        #[cfg(test)]
+        compact_directory_sync: None,
         #[cfg(test)]
         journal_reopen_fail: false,
         txn_counter,
@@ -2601,8 +2591,8 @@ impl Cache {
     }
 
     /// Flush buffered journal records, compact if either threshold is
-    /// crossed (snapshot temp+fsync+rename FIRST, then the journal
-    /// truncated via new-file+rename — the order is normative), then
+    /// crossed (make the snapshot rename durable, then replace the journal
+    /// and make its rename durable), then
     /// remove the crash guard. A no-op in read-only-degraded mode (it
     /// never held the guard). **Still returns `Ok` if the flush itself
     /// is refused by the free-space watermark**: any still-buffered
@@ -2617,13 +2607,8 @@ impl Cache {
     /// [`CacheError::Io`] on a genuine failure flushing, compacting, or
     /// removing the guard — never for a free-space refusal, which is
     /// logged and skipped instead. Also [`CacheError::Io`], named
-    /// distinctly, when a `compact` reopen failure earlier this session
-    /// (or during this very call) left the journal `journal_broken`
-    /// state: the in-memory index
-    /// and the objects on disk both stayed correct, but the journal
-    /// itself was silently unwritable from that point on, and the
-    /// next `Cache::open` will rebuild the index from the last
-    /// snapshot, losing journal records written since the failure.
+    /// distinctly, when a journal replacement attempt failed. Journal
+    /// appends stop for the rest of the writer session.
     #[expect(
         clippy::disallowed_methods,
         reason = "remove_file by NAME of this writer's own guard file at a fixed, known path \
@@ -2640,23 +2625,14 @@ impl Cache {
             return Ok(());
         };
         w.flush_journal_buffer()?;
-        // The compaction result is captured rather than
-        // `?`-propagated directly — a retried `compact` attempt CAN fail
-        // again for the same reason (`journal_broken` gates nothing here on
-        // purpose; see its own doc), and when it does, the specific, named
-        // report below is what an operator needs to see, not compact's own
-        // raw "reopen journal after compaction: <os error>" message. Any
-        // OTHER genuine failure (one that never touched `journal_broken` at
-        // all) still surfaces via `compact_result?` below.
+        // Report a broken journal even if this compaction retry succeeds.
         let compact_result = w.maybe_compact(&root);
         if w.journal_broken {
             return Err(CacheError::Io {
-                context: "cache journal was lost mid-session after a failed reopen following \
-                          compaction; the in-memory index and the objects on disk stayed \
-                          correct, but the next open will rebuild the index from the snapshot \
-                          and lose journal records written since the failure"
+                context: "cache journal appends stopped after a journal replacement \
+                          attempt failed; some cache changes may be missing from the on-disk index"
                     .to_string(),
-                source: io::Error::other("cache journal reopen failed and was never recovered"),
+                source: io::Error::other("could not finish installing the replacement journal"),
             });
         }
         compact_result?;
