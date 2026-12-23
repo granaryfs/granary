@@ -166,3 +166,37 @@ async fn repairing_enrollment_does_not_initialise_volume_state() {
     fx.handle.stop().await;
     assert_eq!(tasks.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
 }
+
+/// A credential whose readback was just served is refused on its next one
+/// once the revoke has returned. Both readbacks carry the same connection
+/// identity, which the fixture inserts in place of a handshake. The same
+/// principal's rotated credential is still served, so the refusal is the
+/// revoked credential's alone.
+#[tokio::test]
+async fn a_revoke_refuses_the_next_intent_readback_from_the_same_connection_identity() {
+    let (fx, driver) = Fx::new(true, &[], &[]).await;
+    let mut tasks = spawn_driver(driver);
+    fx.handle.initialise(&a()).await.unwrap();
+    fx.service.maintain_intents().await.unwrap();
+    let rotated = ClientSpkiDigest::from_bytes([77; 32]);
+    crate::enrollment::attach(&fx.config.enrollment_dir, OPTIONS, PRINCIPAL, rotated).unwrap();
+    let path = format!("/volume/{}/intent", a().as_str());
+    let readback = |digest| {
+        let mut r = request("GET", &path, Full::new(Bytes::new()));
+        r.extensions_mut()
+            .insert(ConnectionIdentity::Verified(digest));
+        r
+    };
+
+    let served = fx.send(readback(DIGEST)).await;
+    assert_eq!(served.status().as_u16(), 200, "enrolled: {served:?}");
+    crate::enrollment::revoke(&fx.config.enrollment_dir, OPTIONS, DIGEST).unwrap();
+    let refused = fx.send(readback(DIGEST)).await;
+    check(&refused, 403, Some("not-enrolled"));
+    assert_eq!(refused.headers()["cache-control"], "no-store");
+    let control = fx.send(readback(rotated)).await;
+    assert_eq!(control.status().as_u16(), 200, "rotated: {control:?}");
+
+    fx.handle.stop().await;
+    assert_eq!(tasks.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
+}
