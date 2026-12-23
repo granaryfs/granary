@@ -26,7 +26,8 @@
 //! seam call — those are §5a.6 steps 7 and 8 and belong to the handlers,
 //! which is why a handler cannot see the raw target, the method, or
 //! whether a conditional field was present. The whole of the order that
-//! is decidable from the head is decided here, once.
+//! is decidable from the head is decided here, once. Steps 4 and 5 call
+//! [`granary_net::bin_range::parse_bin_range`], which keeps their order.
 //!
 //! **No hyper type, and no `http` type.** Every field of
 //! [`RequestHead`] is a `&str`, a slice of `&str`, or a plain value, so
@@ -42,6 +43,7 @@ use granary_core::binfmt::{
 use granary_core::hash::{DIGEST_LEN, GrainId, HashAlgorithm};
 use granary_core::root::VolumeName;
 use granary_core::rootstore::parse_hint_body;
+use granary_net::bin_range::{BinRangeError, parse_bin_range};
 
 // ------------------------------------------ the declared maximum extent
 
@@ -772,204 +774,6 @@ const fn permits(allow: Allow, verb: Verb) -> bool {
     }
 }
 
-// --------------------------------------------------------------- the range
-
-/// §7.1's decimal numerals: `1*DIGIT`, and nothing else — normalised to
-/// the digits that carry the value.
-///
-/// `str::parse` alone is the wrong tool twice over — it accepts a leading
-/// `+`, which `1*DIGIT` does not, and the digits are attacker-controlled
-/// and "can be arbitrarily long" (RFC 9110 §14.1.2, §9.1 item 2), so a
-/// numeral no `u64` holds has to reach a decision rather than wrap.
-///
-/// **The VALUE is deliberately not produced here.** §7.1 has three
-/// different answers for a numeral wider than a `u64` — an over-wide
-/// `last-pos` is accepted, a `first-pos` "too large to fit a `u64` at
-/// all" is the ceiling's `416`, and either position below the other is
-/// still the form check's `400` — and only the caller's place in the
-/// range-spec says which. A parser that folded "does not fit" into "is
-/// not a numeral" collapses all three onto `400`.
-///
-/// Leading zeros are stripped because `1*DIGIT` admits them and they
-/// change no value; the empty string that leaves is the value zero.
-fn digits(text: &str) -> Option<&str> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some(text.trim_start_matches('0'))
-}
-
-/// Whether `left` names a smaller value than `right`, over two numerals
-/// [`digits`] normalised.
-///
-/// §7.1's invalid-int-range rule compares two POSITIONS and is the FORM
-/// check, which runs before the ceiling — so it has to answer for
-/// numerals neither position can hold, and a `u64` comparison cannot.
-/// With the leading zeros already gone the shorter numeral is the
-/// smaller one, and equal widths compare byte for byte, which is what a
-/// digit string gives for free.
-fn is_below(left: &str, right: &str) -> bool {
-    (left.len(), left) < (right.len(), right)
-}
-
-/// The numeral's value, or `None` when no `u64` holds it.
-fn value(digits: &str) -> Option<u64> {
-    if digits.is_empty() {
-        // Every digit was a leading zero, so the value is zero and
-        // `parse` — which needs `1*DIGIT` — has nothing left to read.
-        return Some(0);
-    }
-    digits.parse::<u64>().ok()
-}
-
-/// What §5a.6 step 4 decided about the `Range` field.
-///
-/// **Three outcomes and not two**, because §7.1 gives a `first-pos` that
-/// fits no `u64` the same answer as one at or beyond `BIN_MAX_BYTES` —
-/// the ceiling rule "covers a `first-pos` too large to fit a `u64` at
-/// all" — while the form check that precedes it still has to run on the
-/// numerals as text. Collapsing the two refusals into one `Option` is
-/// what makes an over-wide position a `400`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RangeForm {
-    /// §7.1's `offset` and resolved `len`. `len` is never `0`.
-    Accepted { offset: u64, len: u32 },
-    /// The form was accepted and the `first-pos` fits no `u64`, so it is
-    /// past the ceiling by construction (§7.1, §7.3).
-    ///
-    /// **What enforces that answer today is not only this variant.**
-    /// Saturating [`value`] to `u64::MAX` instead of refusing lands on
-    /// the same `416`, because the gate's ceiling check compares against
-    /// `BIN_MAX_BYTES` and `u64::MAX` is above it; the whole suite stays
-    /// green (measured). It is kept because the rule is §7.1's and the
-    /// enforcement is otherwise a coincidence of two other decisions —
-    /// that the ceiling is a `u64` constant below `u64::MAX`, and that
-    /// the check has not moved — while saturating would put a position
-    /// the request never named into the `offset` a handler then gives
-    /// the seam. Wrapping instead of saturating is a live defect and the
-    /// corpus catches it.
-    PastCeiling,
-    /// A form v1 does not accept (§7.1).
-    Refused,
-}
-
-/// §5a.6 step 4 — §7.1's four range forms, mapped exactly.
-///
-/// [`RangeForm::Refused`] is `400` + `bad-range`: an absent field, more
-/// than one field line, more than one range-spec, a suffix-range
-/// (including `bytes=-0`), an invalid int-range at any numeral width, or
-/// any spelling outside the grammar.
-///
-/// [`RangeForm::PastCeiling`] is `416` and is reached only after the
-/// form check has passed, which is §7.1's precedence: "the form check
-/// runs first, and the ceiling check applies only to a range whose form
-/// was accepted".
-///
-/// The returned `len` is never `0` — the seam pins a zero-length range as
-/// an error and the grammar cannot express one anyway (`bytes=10-9` is an
-/// invalid int-range, not an empty one; §7.4).
-fn parse_range(lines: &[&str]) -> RangeForm {
-    // Exactly one field line. More than one is two attacker-supplied
-    // ranges, and taking the first would be an accept set decided by the
-    // adapter's `get` rather than by this gate.
-    let [line] = lines else {
-        return RangeForm::Refused;
-    };
-    let Some((unit, set)) = line.split_once('=') else {
-        return RangeForm::Refused;
-    };
-    // The range unit is a token and RFC 9110 §16.5.1 registers unit names
-    // case-insensitively; nothing in this profile narrows that. No other
-    // whitespace or case liberty is taken — the value is otherwise
-    // matched byte for byte.
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return RangeForm::Refused;
-    }
-    // Exactly one range-spec (§7.1): a comma anywhere is multi-range, or
-    // an empty list element, and both are refused.
-    //
-    // **What actually enforces that rule today is not this line.** `set`
-    // is split at its FIRST `-` below, so a comma always lands inside
-    // `first` or inside a non-empty `last`, and `digits`'s digit
-    // scan refuses it there; deleting this guard leaves every comma row
-    // in the corpus red-free (measured). It is kept because the rule is
-    // §7.1's and the enforcement is otherwise a coincidence of two other
-    // decisions — where the split falls, and how strict the numeral
-    // parser is — either of which a later change could relax without
-    // meaning to widen the accept set to multi-range.
-    if set.contains(',') {
-        return RangeForm::Refused;
-    }
-    let Some((first, last)) = set.split_once('-') else {
-        return RangeForm::Refused;
-    };
-    if first.is_empty() {
-        // A suffix-range, `bytes=-0` included. Refused for capability,
-        // not satisfiability: computing the offset needs the bin's total
-        // length and no seam operation supplies one (§7.1).
-        return RangeForm::Refused;
-    }
-    let Some(first) = digits(first) else {
-        return RangeForm::Refused;
-    };
-    // An absent `last-pos` is the open-ended form; a present one must be
-    // `1*DIGIT` as well. `bytes=100-notanumber` is a form v1 does not
-    // accept and is not over-wide — over-wide is a numeral, and this is
-    // not one.
-    let last = match last {
-        "" => None,
-        text => match digits(text) {
-            Some(text) => Some(text),
-            None => return RangeForm::Refused,
-        },
-    };
-
-    // §7.1 step 4, THE FORM CHECK, and it runs on the numerals as text
-    // so that it answers for positions no `u64` holds. An invalid
-    // int-range — `last-pos` present and below `first-pos` — is refused
-    // rather than ignored, because ignoring hands back a body the client
-    // did not ask for. This is the precedence §7.1 fixes: the form check
-    // runs first, so `bytes=99999999999999999999-100` is `400` and not
-    // `416`.
-    if last.is_some_and(|last| is_below(last, first)) {
-        return RangeForm::Refused;
-    }
-
-    // §7.1 step 5 begins here: the form was accepted, so the ceiling now
-    // applies. A `first-pos` no `u64` holds is past `BIN_MAX_BYTES` by
-    // construction, and §7.1 says the ceiling rule "covers a `first-pos`
-    // too large to fit a `u64` at all".
-    let Some(offset) = value(first) else {
-        return RangeForm::PastCeiling;
-    };
-
-    // **Open-ended and over-wide `last-pos` are ONE case** (§7.1): both
-    // mean the remainder of the representation, asked for as `u32::MAX`
-    // bytes and answered by the short read. Sound because BIN_MAX_BYTES
-    // is far below u32::MAX, so no legal bin's tail is truncated by the
-    // clamp. `value` answering `None` for a numeral wider than a `u64`
-    // is exactly the over-wide case, so the two share this line.
-    let Some(last_pos) = last.and_then(value) else {
-        return RangeForm::Accepted {
-            offset,
-            len: u32::MAX,
-        };
-    };
-    // Both positions are inclusive (RFC 9110 §14.1.2). `checked_sub`
-    // rather than a bare `-`: the form check above already refused every
-    // `last-pos` below `first-pos`, so this cannot borrow — and if the
-    // textual comparison and the `u64` one ever disagreed, `400` is the
-    // answer that disagreement calls for anyway.
-    let Some(span) = last_pos.checked_sub(offset) else {
-        return RangeForm::Refused;
-    };
-    let width = span.saturating_add(1).min(u64::from(u32::MAX));
-    // The `min` above is what makes this total; the fallback is
-    // unreachable and is written rather than asserted.
-    let len = u32::try_from(width).unwrap_or(u32::MAX);
-    RangeForm::Accepted { offset, len }
-}
-
 // -------------------------------------------------------- the conditionals
 
 /// `If-None-Match`, lowercased — the one field name §5a.6 exempts, and
@@ -1141,20 +945,14 @@ fn admit_target<'a>(
             Operation::Intent { volume, operation }
         }
         (Target::Bin { digest }, Verb::Get) => {
-            let (offset, len) = match parse_range(head.range) {
-                RangeForm::Accepted { offset, len } => (offset, len),
-                // Step 4: a form v1 does not accept, refused before
-                // satisfiability is considered at all (§7.1, §8.2).
-                RangeForm::Refused => return Err(Refusal::bad_range_form()),
-                // Step 5, on the one route where the form check has
-                // already passed and no `u64` holds the position: §7.1's
-                // ceiling covers it, so it is the same `416` every other
-                // position past the ceiling gets.
-                RangeForm::PastCeiling => return Err(Refusal::range_not_satisfiable()),
-            };
-            if offset >= BIN_MAX_BYTES {
-                return Err(Refusal::range_not_satisfiable());
-            }
+            // The shared parser decides the form before the ceiling, at
+            // every numeral width, and covers a `first-pos` no `u64`
+            // holds with the ceiling (§7.1).
+            let requested = parse_bin_range(head.range).map_err(|error| match error {
+                BinRangeError::Malformed => Refusal::bad_range_form(),
+                BinRangeError::OffsetBeyondBin => Refusal::range_not_satisfiable(),
+            })?;
+            let (offset, len) = (requested.offset(), requested.byte_count());
             // Step 6 — the declared maximum extent (§7.1). It binds the
             // MAPPED `len`: the value the table produced, after its
             // `u32::MAX` clamp, which is why it reads `len` here rather

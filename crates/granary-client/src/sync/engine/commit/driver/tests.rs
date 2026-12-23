@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::verified_grains::VerifiedGrains;
 use crate::{OverlayEntry, OverlayKind, SyncRuntime, TokioSyncRuntime};
 use granary_core::manifest::{DirEntry, EntryKind, FileGrains, Name};
 use std::collections::BTreeMap;
@@ -9,13 +10,10 @@ use std::collections::BTreeMap;
 struct Nodes(BTreeMap<GrainId, Vec<u8>>);
 impl GrainSource for Nodes {
     fn has(&self, id: &GrainId) -> bool {
-        self.0.contains_key(id)
+        VerifiedGrains::new(&self.0).has(id)
     }
     fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
-        self.0
-            .get(id)
-            .cloned()
-            .ok_or(GrainSourceError::Missing(*id))
+        VerifiedGrains::new(&self.0).get(id)
     }
 }
 

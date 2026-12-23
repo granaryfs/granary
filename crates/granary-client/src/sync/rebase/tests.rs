@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 mod diff;
 
+// Not `VerifiedGrains`, because some tests store bytes under the wrong ID.
 #[derive(Default)]
 struct Roots(BTreeMap<GrainId, Vec<u8>>);
 impl GrainSource for Roots {

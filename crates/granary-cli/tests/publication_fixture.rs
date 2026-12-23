@@ -5,7 +5,9 @@
 
 #![cfg(unix)]
 
-use granary_client::mount_test_fixture::serve_read as serve_mount_read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use granary_client::mount_test_fixture::{ReadRoutes, serve_read};
 use granary_core::{
     binfmt::BIN_MAX_BYTES, hash::GrainId, root::ROOT_MAX_BYTES, rootstore::RootStore as _,
 };
@@ -21,8 +23,7 @@ use object_store::memory::InMemory;
 #[expect(dead_code, reason = "the route tests use only publication support")]
 mod support;
 use support::publication::{
-    Publication, ReadRoutes, assert_error_response, assert_partial_bin_response, populated_bin,
-    serve_read,
+    Publication, assert_error_response, assert_partial_bin_response, populated_bin,
 };
 
 #[test]
@@ -69,14 +70,7 @@ fn fixture_refuses_uppercase_bin_digest() {
 
 #[test]
 fn fixture_refuses_malformed_metadata_id() {
-    let store = Publication::new(InMemory::new());
-    loopback_runtime().block_on(async {
-        assert_error_response(
-            &get(&store, "/volume/example/meta/invalid", &[]).await,
-            StatusCode::NOT_FOUND,
-            "unknown-target",
-        );
-    });
+    assert_unknown_target("/volume/example/meta/invalid", &[]);
 }
 
 #[test]
@@ -90,9 +84,7 @@ fn fixture_missing_metadata_returns_not_found() {
 
 #[test]
 fn fixture_refuses_invalid_max_seq_volume() {
-    let store = Publication::new(InMemory::new());
-    let response = loopback_runtime().block_on(get(&store, "/volume/BAD/max-seq", &[]));
-    assert_error_response(&response, StatusCode::NOT_FOUND, "unknown-target");
+    assert_unknown_target("/volume/BAD/max-seq", &[]);
 }
 
 #[test]
@@ -170,24 +162,32 @@ fn fixture_reads_root_and_metadata_for_the_requested_volume() {
 
 #[track_caller]
 fn assert_bad_target(path: &str) {
-    let store = Publication::new(InMemory::new());
-    let runtime = loopback_runtime();
     let ranges = &["bytes=0-0"];
-    let profile_response = runtime.block_on(get(&store, path, ranges));
-    assert_error_response(&profile_response, StatusCode::NOT_FOUND, "unknown-target");
-    let mount_response = runtime
-        .block_on(serve_mount_read(
-            &store,
-            "example",
-            get_request(path, ranges),
-        ))
-        .unwrap_or_else(|error| panic!("serve fixture request: {error}"));
+    assert_unknown_target(path, ranges);
+    let store = Publication::new(InMemory::new());
+    let mount_response =
+        loopback_runtime().block_on(serve(&store, ReadRoutes::Mount, path, ranges));
     assert_eq!(mount_response.status(), StatusCode::BAD_REQUEST);
 }
 
+#[track_caller]
+fn assert_unknown_target(path: &str, ranges: &[&str]) {
+    let store = Publication::new(InMemory::new());
+    let response = loopback_runtime().block_on(get(&store, path, ranges));
+    assert_error_response(&response, StatusCode::NOT_FOUND, "unknown-target");
+}
+
 async fn get(store: &Publication, path: &str, ranges: &[&str]) -> Response<Full<Bytes>> {
-    let request = get_request(path, ranges);
-    serve_read(store, "example", ReadRoutes::All, &request)
+    serve(store, ReadRoutes::All, path, ranges).await
+}
+
+async fn serve(
+    store: &Publication,
+    routes: ReadRoutes,
+    path: &str,
+    ranges: &[&str],
+) -> Response<Full<Bytes>> {
+    serve_read(store, "example", routes, &get_request(path, ranges))
         .await
         .unwrap_or_else(|error| panic!("serve fixture request: {error}"))
 }
@@ -204,16 +204,24 @@ fn get_request(path: &str, ranges: &[&str]) -> Request<()> {
 
 #[test]
 fn fixture_refuses_query_bearing_roots() {
+    for target in [
+        "/volume/example/root/00000000000000000001?q=1",
+        "/volume/example/root/00000000000000000001?",
+    ] {
+        assert_unknown_target(target, &[]);
+    }
+}
+
+#[test]
+fn fixture_panics_on_a_query_bearing_request_that_is_not_a_get() {
     let store = Publication::new(InMemory::new());
-    loopback_runtime().block_on(async {
-        for target in [
-            "/volume/example/root/00000000000000000001?q=1",
-            "/volume/example/root/00000000000000000001?",
-        ] {
-            let response = get(&store, target, &[]).await;
-            assert_error_response(&response, StatusCode::NOT_FOUND, "unknown-target");
-        }
-    });
+    let request = Request::post("/volume/example/root/00000000000000000001?q=1")
+        .body(())
+        .unwrap();
+    let served = catch_unwind(AssertUnwindSafe(|| {
+        loopback_runtime().block_on(serve_read(&store, "example", ReadRoutes::All, &request))
+    }));
+    assert!(served.is_err(), "a POST was served");
 }
 
 #[test]
@@ -325,5 +333,93 @@ fn assert_bad_range(ranges: &[&str]) {
         let (store, path) = populated_bin().await;
         let response = get(&store, &path, ranges).await;
         assert_error_response(&response, StatusCode::BAD_REQUEST, "bad-range");
+    });
+}
+
+#[test]
+fn mount_fixture_misses_the_hint_for_head_discovery() {
+    let store = Publication::new(InMemory::new());
+    let response = loopback_runtime().block_on(serve(
+        &store,
+        ReadRoutes::Mount,
+        "/volume/example/hint",
+        &[],
+    ));
+    assert_error_response(&response, StatusCode::NOT_FOUND, "not-found");
+}
+
+#[test]
+fn mount_fixture_reports_zero_for_a_volume_with_no_max_seq() {
+    let store = Publication::new(InMemory::new());
+    loopback_runtime().block_on(async {
+        let response = serve(&store, ReadRoutes::Mount, "/volume/example/max-seq", &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "00000000000000000000"
+        );
+    });
+}
+
+#[test]
+fn mount_fixture_refuses_a_query_or_an_invalid_volume() {
+    let store = Publication::new(InMemory::new());
+    loopback_runtime().block_on(async {
+        for path in [
+            "/volume/example/max-seq?q=1",
+            "/volume/BAD/max-seq",
+            "/volume/BAD/hint",
+        ] {
+            let response = serve(&store, ReadRoutes::Mount, path, &[]).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+    });
+}
+
+#[test]
+fn mount_fixture_refuses_a_volume_other_than_the_configured_one() {
+    let store = Publication::new(InMemory::new());
+    let id = GrainId::of(b"missing metadata");
+    loopback_runtime().block_on(async {
+        for path in [
+            "/volume/other/hint".to_owned(),
+            "/volume/other/max-seq".to_owned(),
+            "/volume/other/root/00000000000000000001".to_owned(),
+            format!("/volume/other/meta/{id}"),
+        ] {
+            let response = serve(&store, ReadRoutes::Mount, &path, &[]).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+    });
+}
+
+#[test]
+fn mount_fixture_shares_bin_range_checks() {
+    loopback_runtime().block_on(async {
+        let (store, path) = populated_bin().await;
+        let beyond_bin = format!("bytes={BIN_MAX_BYTES}-{BIN_MAX_BYTES}");
+        for (ranges, status, token) in [
+            (
+                &["bytes=0-0", "bytes=1-1"][..],
+                StatusCode::BAD_REQUEST,
+                "bad-range",
+            ),
+            (&["bytes=+0-1"], StatusCode::BAD_REQUEST, "bad-range"),
+            (&["bytes=0-+1"], StatusCode::BAD_REQUEST, "bad-range"),
+            (&["bytes=1-0"], StatusCode::BAD_REQUEST, "bad-range"),
+            (&[], StatusCode::BAD_REQUEST, "bad-range"),
+            (
+                &[beyond_bin.as_str()],
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "bad-range",
+            ),
+            (&["bytes=0-"], StatusCode::BAD_REQUEST, "extent-too-wide"),
+        ] {
+            let response = serve(&store, ReadRoutes::Mount, &path, ranges).await;
+            assert_error_response(&response, status, token);
+        }
+        let short = serve(&store, ReadRoutes::Mount, &path, &["bytes=2-9"]).await;
+        assert_partial_bin_response(short, "bytes 2-4/*", "llo").await;
     });
 }

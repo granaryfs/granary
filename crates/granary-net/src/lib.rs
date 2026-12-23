@@ -21,6 +21,7 @@
 pub mod accept;
 pub mod alpn;
 pub mod b64;
+pub mod bin_range;
 pub mod config;
 pub mod connection_card;
 pub mod credential;

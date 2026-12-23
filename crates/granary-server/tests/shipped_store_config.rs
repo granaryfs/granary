@@ -76,13 +76,19 @@
 
 #![cfg(unix)]
 
+#[path = "process/exit.rs"]
+mod exit;
 #[path = "support/http_head.rs"]
 mod http_head;
+#[path = "support/http_request.rs"]
+mod http_request;
 #[path = "process/output.rs"]
 mod output;
 mod process;
 #[path = "process/readiness_event.rs"]
 mod readiness_event;
+#[path = "support/rust_log.rs"]
+mod rust_log;
 #[path = "fixtures/s3_env.rs"]
 mod s3_env;
 #[path = "support/scratch.rs"]
@@ -118,13 +124,15 @@ use granary_server::config::{
 };
 use granary_store::codec::GrainCodec;
 use http_head::{HeadEnd, read_http_head};
+use http_request::max_seq_request;
 use output::CommandExt as _;
 use process::ChildGuard;
 use readiness_event::{READY_KEY, listening_address};
+use rust_log::{MALFORMED_RUST_LOG, assert_malformed_rust_log_refused};
 use scratch::scratch as scratch_dir;
 use server_command::{memory_server_command, server_command};
 use signal::send_signal;
-use stderr::captured;
+use stderr::{StderrDrain, captured};
 use tls::{HOST, connector as tls_connector, mint_into};
 use tokio::io::{AsyncBufRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -156,7 +164,13 @@ fn the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store() {
     let (chain, key) = mint_into(dir.path());
     let stall = Stall::listening();
 
-    let mut child = ChildGuard(
+    // Wait for the bound address before probing the configured S3 store.
+    let ReadyServer {
+        mut child,
+        addr,
+        log,
+        finished,
+    } = spawn_ready_server(
         s3_server_command(&chain, &key, stall.addr)
             // The `PUT meta` arm must reach the stalled store: without an
             // authority the binary refuses every write unless opted in.
@@ -167,19 +181,10 @@ fn the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store() {
             .env(
                 "HTTP_PROXY",
                 format!("http://proxy-user:{PROXY_SECRET}@127.0.0.1:9"),
-            )
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
-    );
-
-    let Some(stderr) = child.0.stderr.take() else {
-        panic!("the binary was spawned without a stderr pipe")
-    };
-    let log = Arc::new(Mutex::new(String::new()));
-    // Wait for the bound address before probing the configured S3 store.
-    let (addr, finished) = shipped_readiness::read(stderr, &log, READY_BOUND, None);
+            ),
+        READY_BOUND,
+    )
+    .unwrap_or_else(|error| panic!("spawning the binary: {error}"));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -357,10 +362,13 @@ fn unshielded_shutdown_at_readiness_writes_wire_snapshot() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// A child past readiness, with the stderr reader's completion so a caller
+/// can require EOF after the child exits.
 struct ReadyServer {
     child: ChildGuard,
     addr: SocketAddr,
     log: Arc<Mutex<String>>,
+    finished: StderrDrain,
 }
 
 fn spawn_ready_server(command: &mut Command, bound: Duration) -> std::io::Result<ReadyServer> {
@@ -376,8 +384,13 @@ fn spawn_ready_server(command: &mut Command, bound: Duration) -> std::io::Result
         .take()
         .ok_or_else(|| std::io::Error::other("the binary was spawned without a stderr pipe"))?;
     let log = Arc::new(Mutex::new(String::new()));
-    let (addr, _finished) = shipped_readiness::read(stderr, &log, bound, None);
-    Ok(ReadyServer { child, addr, log })
+    let (addr, finished) = shipped_readiness::read(stderr, &log, bound, None);
+    Ok(ReadyServer {
+        child,
+        addr,
+        log,
+        finished,
+    })
 }
 
 const SIGNAL_SETTLE: Duration = Duration::from_millis(400);
@@ -387,13 +400,9 @@ fn require_running_before_signal(child: &mut ChildGuard) -> std::io::Result<()> 
 }
 
 fn require_running_for(child: &mut ChildGuard, settle: Duration) -> std::io::Result<()> {
-    // Signal delivery can succeed for an exited, unreaped child.
-    if let Some(status) = child.wait_within(settle)? {
-        return Err(std::io::Error::other(format!(
-            "the binary exited {status} before the signal"
-        )));
-    }
-    Ok(())
+    signal::require_running(child, settle, |status| {
+        format!("the binary exited {status} before the signal")
+    })
 }
 
 #[track_caller]
@@ -442,7 +451,12 @@ fn sigterm_drain_rejects_a_child_that_already_exited_cleanly() -> std::io::Resul
 
 #[track_caller]
 fn assert_snapshot_after_sigterm(
-    ReadyServer { child, addr, log }: ReadyServer,
+    ReadyServer {
+        child,
+        addr,
+        log,
+        finished,
+    }: ReadyServer,
     snapshot: &Path,
     run_id: &str,
     settle: Duration,
@@ -456,6 +470,7 @@ fn assert_snapshot_after_sigterm(
         );
         Ok(())
     })?;
+    finished.require_eof(READY_BOUND, &log, "--- binary stderr ---\n");
     let wire = std::fs::read_to_string(snapshot).unwrap_or_else(|error| {
         panic!(
             "clean drain did not write the wire snapshot: {error}\n{}",
@@ -481,7 +496,7 @@ async fn rejects_malformed_rust_log_before_readiness() {
     let stderr = dir.path().join("stderr");
     for (value, rejects) in [
         (Some("probe=debug"), false),
-        (Some("probe=debug,other=notalevel"), true),
+        (Some(MALFORMED_RUST_LOG), true),
         (Some("probe=debug, é=notalevel"), true),
         (None, false),
     ] {
@@ -516,9 +531,7 @@ async fn rejects_malformed_rust_log_before_readiness() {
             let status = status.unwrap_or_else(|| {
                 panic!("RUST_LOG={value:?} reached readiness\n{log}");
             });
-            assert_eq!(status.code(), Some(EXIT_STARTUP_FAILED), "{log}");
-            assert!(log.contains("malformed RUST_LOG"), "{log}");
-            assert!(!log.contains(READY_KEY), "{log}");
+            assert_malformed_rust_log_refused(status, &log);
         } else {
             assert!(
                 status.is_none(),
@@ -643,18 +656,13 @@ fn unauthenticated_storage_writes_require_an_explicit_opt_in() {
         if let Some(value) = setting {
             command.env("GRANARY_ALLOW_UNAUTHENTICATED_WRITES", value);
         }
-        let mut child = ChildGuard(
-            command
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap_or_else(|error| panic!("spawning the binary: {error}")),
-        );
-        let Some(stderr) = child.0.stderr.take() else {
-            panic!("the binary was spawned without a stderr pipe");
-        };
-        let log = Arc::new(Mutex::new(String::new()));
-        let (addr, finished) = shipped_readiness::read(stderr, &log, READY_BOUND, None);
+        let ReadyServer {
+            child,
+            addr,
+            log,
+            finished,
+        } = spawn_ready_server(&mut command, READY_BOUND)
+            .unwrap_or_else(|error| panic!("spawning the binary: {error}"));
 
         // GET meta must reach the store and find the object only if PUT succeeded.
         for (arm, request, expected_status) in [
@@ -1185,15 +1193,6 @@ impl Drop for Stall {
     }
 }
 
-/// §4.2's `max-seq`: a grammatical request with no content, whose
-/// handler's FIRST act is a store listing. Every refusal the gate could
-/// produce is answered in microseconds, so a slow answer here is a slow
-/// STORE and nothing else.
-fn max_seq_request() -> Vec<u8> {
-    format!("GET /volume/v1/max-seq HTTP/1.1\r\nhost: {HOST}\r\nconnection: close\r\n\r\n")
-        .into_bytes()
-}
-
 /// §5.3's `PUT meta`: the WRITE route, and the one the store does not
 /// retry.
 ///
@@ -1404,15 +1403,4 @@ fn shipped_readiness_reports_a_stderr_read_error() {
         message.contains("stream did not contain valid UTF-8"),
         "{message}"
     );
-}
-
-/// A fresh directory under cargo's per-crate test temporary.
-fn scratch(name: &str) -> PathBuf {
-    let base = std::env::var_os("CARGO_TARGET_TMPDIR")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join(name);
-    let _previous = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base)
-        .unwrap_or_else(|error| panic!("scratch {}: {error}", base.display()));
-    base
 }

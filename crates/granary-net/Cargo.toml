@@ -12,7 +12,8 @@ publish.workspace = true
 description = "HTTP transport plumbing for the grain protocol: TLS config (both sides); HTTP semantics on TCP in Phase 1 (h1.1 baseline, h2 via ALPN), h3 later behind the same seam"
 
 [dependencies]
-# The cryptographic-randomness seam `secure_random::OsSecureRandom` implements.
+# The cryptographic-randomness seam `secure_random::OsSecureRandom` implements,
+# and the bin ceiling `bin_range` checks.
 granary-core = { path = "../granary-core" }
 rustls = { workspace = true }
 aws-lc-rs = { workspace = true }  # SHA-256 for the RFC 7469 SPKI pin, and the OS-entropy generator behind `secure_random`; reuses the workspace's existing backend (no sha2)

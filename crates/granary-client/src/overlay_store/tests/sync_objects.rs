@@ -13,6 +13,7 @@ use granary_core::root::{RootSig, Timestamp};
 use granary_core::rootstore::RootStoreError;
 use granary_store::crypto::{SigningKey, TrustedKeys};
 
+// Not `VerifiedGrains`, because some tests store bytes under the wrong ID.
 #[derive(Default)]
 pub(super) struct Objects(pub(super) BTreeMap<GrainId, Vec<u8>>);
 impl GrainSource for Objects {
