@@ -59,7 +59,7 @@ use granary_net::tls::{ClientAuth, server_tls_config};
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use granary_store::crypto::SigningKey;
 use hyper::body::{Body, Bytes, Frame, Incoming};
-use hyper::header::RANGE;
+use hyper::header::{ETAG, IF_NONE_MATCH, RANGE};
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -1203,22 +1203,7 @@ async fn read_hint_degrades_an_unparsable_body_to_missing() {
     );
 }
 
-/// §5.8: a `200` with NO `ETag` degrades to `Missing` — it does not
-/// error, and it does not fabricate a validator.
-///
-/// The `ETag` is REQUIRED on this resource, so this response is
-/// non-conforming; the body is still a perfectly good seq. Erroring would
-/// let a merely sloppy server wedge every reader on the volume for the
-/// sake of an ADVISORY read whose whole cost is one saved round trip.
-/// Fabricating a token is worse: its only use is the next
-/// `If-None-Match`, and an invented validator a server then matches pins
-/// the reader to a dead seq — `304` after every poll, no error anywhere,
-/// hint revalidation apparently healthy — which is the silent stall §5.8 spends a
-/// paragraph forbidding.
-///
-/// The body here PARSES, so nothing but the missing validator decides the
-/// answer, and `Current { seq: 9, .. }` is what a fabricating client
-/// returns.
+/// §5.8: a `200` without an `ETag` yields `Missing` even with a valid seq.
 #[tokio::test]
 async fn read_hint_degrades_a_200_without_an_etag_to_missing() {
     let stub = stub(answering(|_| ok_body(&b"00000000000000000009"[..]))).await;
@@ -1229,16 +1214,79 @@ async fn read_hint_degrades_a_200_without_an_etag_to_missing() {
     );
 }
 
+#[tokio::test]
+async fn read_hint_degrades_a_200_with_an_unusable_etag_to_missing() {
+    let mut mismatches = Vec::new();
+    for (case, tags) in [
+        ("weak", &["W/\"tok-9\""][..]),
+        ("duplicate", &["\"tok-9\"", "\"tok-9\""][..]),
+        ("malformed", &["tok-9"][..]),
+    ] {
+        let peer = stub(answering(move |_| {
+            let mut response = ok_body(&b"00000000000000000009"[..]);
+            for tag in tags {
+                response
+                    .headers_mut()
+                    .append(ETAG, hyper::header::HeaderValue::from_static(tag));
+            }
+            response
+        }))
+        .await;
+        let got = peer.store().read_hint(VOLUME, None).await;
+        if got != Ok(HintRead::Missing) {
+            mismatches.push((case, got));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "expected Missing, got {mismatches:?}"
+    );
+}
+
+/// A tag with non-ASCII bytes survives the round trip: it is accepted from
+/// a `200` and sent back unchanged.
+#[tokio::test]
+async fn read_hint_sends_back_a_non_ascii_token() {
+    let tag = "\"r\u{e9}lease\"";
+    let peer = stub(answering(move |seen| {
+        if seen.headers.contains_key(IF_NONE_MATCH) {
+            return refusal(StatusCode::NOT_MODIFIED, None);
+        }
+        let mut response = ok_body(&b"00000000000000000009"[..]);
+        response.headers_mut().insert(
+            ETAG,
+            hyper::header::HeaderValue::from_bytes(tag.as_bytes()).unwrap(),
+        );
+        response
+    }))
+    .await;
+    let store = peer.store();
+    let Ok(HintRead::Current { token, .. }) = store.read_hint(VOLUME, None).await else {
+        panic!("a strong tag with obs-text is usable");
+    };
+    assert_eq!(
+        store.read_hint(VOLUME, Some(&token)).await,
+        Ok(HintRead::NotModified)
+    );
+    let seen = peer.seen();
+    assert_eq!(
+        seen.last()
+            .and_then(|request| request.headers.get(IF_NONE_MATCH))
+            .map(hyper::header::HeaderValue::as_bytes),
+        Some(tag.as_bytes())
+    );
+}
+
 /// The `304` row: hint revalidation. The cached token is echoed VERBATIM
-/// in `If-None-Match` and never derived, parsed or compared.
+/// in `If-None-Match` once its syntax is validated.
 #[tokio::test]
 async fn read_hint_revalidates_with_the_cached_token() {
     let stub = stub(answering(|seen| {
         if seen
             .headers
-            .get("if-none-match")
+            .get(IF_NONE_MATCH)
             .map(hyper::header::HeaderValue::as_bytes)
-            == Some(b"\"tok-1\"")
+            == Some(b"\"tok,1\"")
         {
             refusal(StatusCode::NOT_MODIFIED, None)
         } else {
@@ -1249,10 +1297,28 @@ async fn read_hint_revalidates_with_the_cached_token() {
     let store = stub.store();
     assert_eq!(
         store
-            .read_hint(VOLUME, Some(&HintToken("\"tok-1\"".to_owned())))
+            .read_hint(VOLUME, Some(&HintToken("\"tok,1\"".to_owned())))
             .await,
         Ok(HintRead::NotModified)
     );
+}
+
+#[tokio::test]
+async fn read_hint_omits_a_malformed_cached_token() {
+    let peer = stub(answering(|_| {
+        refusal(StatusCode::NOT_FOUND, Some("not-found"))
+    }))
+    .await;
+    let got = peer
+        .store()
+        .read_hint(VOLUME, Some(&HintToken("bare".to_owned())))
+        .await;
+    assert_eq!(got, Ok(HintRead::Missing));
+    let seen = peer.seen();
+    let [request] = seen.as_slice() else {
+        panic!("expected exactly one request, got {seen:?}");
+    };
+    assert_eq!(request.headers.get(IF_NONE_MATCH), None);
 }
 
 /// **An UNSOLICITED `304` is not believed.** §5.8's `304` row is
@@ -1270,15 +1336,17 @@ async fn read_hint_revalidates_with_the_cached_token() {
 #[tokio::test]
 async fn an_unsolicited_304_on_the_hint_is_refused() {
     let stub = stub(answering(|_| refusal(StatusCode::NOT_MODIFIED, None))).await;
-    let got = stub.store().read_hint(VOLUME, None).await;
-    assert!(
-        matches!(
-            &got,
-            Err(RootStoreError::UnexpectedStatus { status: 304, .. })
-        ),
-        "a 304 answering a request that carried no If-None-Match must not read as NotModified, \
-         got {got:?}"
-    );
+    let store = stub.store();
+    for cached in [None, Some(HintToken("bare".to_owned()))] {
+        let got = store.read_hint(VOLUME, cached.as_ref()).await;
+        assert!(
+            matches!(
+                &got,
+                Err(RootStoreError::UnexpectedStatus { status: 304, .. })
+            ),
+            "a 304 with no usable cached token ({cached:?}) must be refused, got {got:?}"
+        );
+    }
 }
 
 /// The CONTROL for the guard above: `GET root` defines no conditional

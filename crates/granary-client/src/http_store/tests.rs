@@ -18,6 +18,54 @@ use std::task::Poll;
 
 use hyper::body::Frame;
 
+#[test]
+fn hint_etag_requires_one_strong_quoted_validator() {
+    let mut headers = hyper::HeaderMap::new();
+    assert_eq!(hint_etag(&headers), None);
+    for (tag, usable) in [
+        ("\"release-1\"", true),
+        ("\"release,1\"", true),
+        ("\"rélease\"", true),
+        ("\"\"", true),
+        ("W/\"release-1\"", false),
+        ("*", false),
+        ("\"release-1\", \"release-2\"", false),
+        ("\"release 1\"", false),
+        ("\"release\t1\"", false),
+        ("\"", false),
+        ("release-1", false),
+    ] {
+        headers.insert(ETAG, HeaderValue::from_bytes(tag.as_bytes()).unwrap());
+        assert_eq!(
+            hint_etag(&headers),
+            usable.then(|| HintToken(tag.to_owned())),
+            "{tag:?}"
+        );
+    }
+    headers.insert(ETAG, HeaderValue::from_static("\"release-1\""));
+    headers.append(ETAG, HeaderValue::from_static("\"release-1\""));
+    assert_eq!(hint_etag(&headers), None, "duplicate ETag field lines");
+    headers.insert(ETAG, HeaderValue::from_bytes(b"\"\xff\"").unwrap());
+    assert_eq!(hint_etag(&headers), None, "validator must fit HintToken");
+}
+
+#[test]
+fn hint_validator_filters_malformed_persisted_tokens() {
+    let valid = "\"release,1\"";
+    assert_eq!(hint_validator(valid), Some(valid));
+    let malformed: Vec<_> = [
+        "W/\"release-1\"",
+        "*",
+        "\"one\", \"two\"",
+        "bare",
+        "\"bad\r\"",
+    ]
+    .into_iter()
+    .filter(|tag| hint_validator(tag).is_some())
+    .collect();
+    assert!(malformed.is_empty(), "{malformed:?}");
+}
+
 struct FramedBody {
     frames: VecDeque<Result<Frame<Bytes>, Infallible>>,
 }
