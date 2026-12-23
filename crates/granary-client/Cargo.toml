@@ -152,6 +152,7 @@ nix = { workspace = true, features = ["fs", "user"] }
 rustix = { version = "=1.1.6", features = ["fs"] }
 
 [dev-dependencies]
+granary-fuse = { path = "../granary-fuse", features = ["test-support"] }
 granary-net = { path = "../granary-net", features = ["connection-card-fixtures"] }
 # The stub servers the HttpStore suite drives: a real TLS listener that
 # answers the adversarial rows a conforming GranaryFS server never sends.

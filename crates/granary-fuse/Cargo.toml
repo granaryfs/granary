@@ -65,6 +65,9 @@ nix = { workspace = true, features = ["user", "fs"] }
 # surface composable with the rest of this file's ordinary std types.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"] }
+# `process`: an unmount test reaps a helper with `nix::sys::wait::waitpid`.
+# `fuser` already enables it, so this adds no package and no feature.
+nix = { workspace = true, features = ["process"] }
 
 # The differential oracle's should-fail rounds need a reader
 # that lies in seven specific, committed ways. Off by default —
@@ -78,6 +81,9 @@ rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"
 # stated, executed strength.
 [features]
 conformance-breakage = []
+# Exposes `within_wall_bound` to the test suites of dependent crates, which
+# enable it on a dev-dependency only.
+test-support = []
 
 [lints]
 workspace = true

@@ -41,6 +41,8 @@ mod source;
 pub(crate) mod test_cleanup_wait;
 #[cfg(test)]
 mod test_connection_abort;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 #[cfg(target_os = "linux")]
 mod unmount;
 // Conformance layer 2 — the FUSE-mechanism property tests. All test code;
@@ -80,6 +82,9 @@ pub use source::{
     MountWritability, OverlayCapacity, OverlayChildren, OverlayDirectory, OverlayMetadata,
     OverlayMutation, OverlayNode, SyncCompletion, ViewBoundary, WriteError,
 };
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use test_support::within_wall_bound;
 #[cfg(target_os = "linux")]
 pub use unmount::{
     DetachOutcome, FusermountAttempt, FusermountOutcome, UnmountError, detach_unmount,

@@ -5052,6 +5052,64 @@ fn coordinator_distinguishes_target_checks_from_detach_failures() {
     }
 }
 
+/// A detach helper that timed out may have detached the mount before it was
+/// killed. It is an ordinary failed detach, not a refused check, so the
+/// daemon's final reading of the mount table decides the guidance and the exit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_timed_out_detach_helper_leaves_the_exit_to_the_final_listing() {
+    for (ended, listed, guided, expected) in [
+        (true, Some(false), false, MountOutcome::Clean),
+        (false, Some(false), false, MountOutcome::CacheCloseFailed),
+        (true, Some(true), true, MountOutcome::RuntimeFailure),
+        (false, Some(true), true, MountOutcome::RuntimeFailure),
+        (true, None, true, MountOutcome::RuntimeFailure),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Exit::Signal("SIGTERM")).unwrap();
+        if ended {
+            tx.send(Exit::SessionEnded).unwrap();
+        }
+        let coordinated = run_coordinator(
+            &rx,
+            || Ok(UnmountAction::Proceed),
+            None,
+            None::<NoEngine>,
+            || Err(std::io::Error::from_raw_os_error(libc::EBUSY)),
+            || {
+                Err(granary_fuse::UnmountError::FusermountTimedOut {
+                    binary: "/usr/bin/fusermount3".into(),
+                    timeout: std::time::Duration::from_secs(10),
+                    attempts: Vec::new(),
+                    reap: Ok(()),
+                }
+                .into())
+            },
+            || Ok(Ok(())),
+            SHORT_GRACE,
+            || granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime),
+        );
+        assert!(!coordinated.refused);
+        let listing = || listed.ok_or_else(|| std::io::Error::other("unreadable"));
+        let guidance = unmount_guidance(Path::new("/mnt/gran"), &listing(), None);
+        let session = session_verdict(
+            coordinated.refused,
+            unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
+            coordinated.joined,
+            listing,
+            || None,
+        );
+        assert_eq!(
+            (
+                guidance.is_some(),
+                mount_shutdown_outcome(None, false, &session, None)
+            ),
+            (guided, expected),
+            "ended={ended} listed={listed:?}"
+        );
+    }
+}
+
 /// Two signals queued before the coordinator reads either: the first is
 /// the arm and starts the shutdown, the second expires it, and the start's
 /// outcome, queued behind both, is the report. A coordinator that drained

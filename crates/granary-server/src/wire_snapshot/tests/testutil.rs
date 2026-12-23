@@ -13,52 +13,13 @@
 //!
 //! A bounded call is required so a FIFO plant that regresses the
 //! `O_NONBLOCK` guard fails the test promptly instead of hanging the test
-//! process at 0% CPU. `within_wall_bound` keeps the contract of
-//! granary-client's `overlay_test_support::within_wall_bound`, which this
-//! crate cannot call: that item is `#[cfg(test)]` and visible only inside
-//! granary-client's own unit tests.
+//! process at 0% CPU.
 
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-// Adapted from granary-client's `overlay_test_support::within_wall_bound`.
-// Copyright 2026 Adrian Ana. Licensed under the Apache License, Version 2.0.
-/// Runs `body` on a worker thread and returns its result, failing the test if
-/// it does not finish within `bound`.
-///
-/// The outcomes stay apart: a returned value is handed back after the worker
-/// is joined, a worker panic is resumed with its own payload, a worker that
-/// ends without a result says so, and only an elapsed bound reports a
-/// timeout. On a timeout the worker is left running, because whatever holds
-/// it cannot be released from here; the test fails without waiting for it.
-pub(crate) fn within_wall_bound<T: Send + 'static>(
-    name: &str,
-    bound: Duration,
-    body: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let worker = std::thread::spawn(move || {
-        let _ = sender.send(body());
-    });
-    match receiver.recv_timeout(bound) {
-        Ok(value) => {
-            if let Err(payload) = worker.join() {
-                std::panic::resume_unwind(payload);
-            }
-            value
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            panic!("{name} exceeded its wall-clock failure bound")
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            if let Err(payload) = worker.join() {
-                std::panic::resume_unwind(payload);
-            }
-            panic!("{name} worker exited without results")
-        }
-    }
-}
+use granary_fuse::within_wall_bound;
 
 /// Runs a call that opens a planted FIFO within a 20-second wall-clock bound.
 ///

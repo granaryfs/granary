@@ -13,13 +13,17 @@
 //! while it keeps its path and declares `#[cfg(test)]
 //! mod tests;` — the sibling-directory form.
 
+use std::cell::Cell;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
+use nix::errno::Errno;
 use nix::mount::{MsFlags, mount};
-use nix::unistd::{Uid, setuid};
+use nix::sys::wait::waitpid;
+use nix::unistd::{Pid, Uid, setuid};
 
 use super::{FusermountOutcome, UnmountError, detach_unmount, mount_state};
 use crate::{DetachOutcome, UnmountAction};
@@ -681,6 +685,7 @@ fn eperm_routes_to_the_fusermount_fallback_and_reports_its_failure() {
                          non-swallowing half is NOT exercised by this run",
                         attempt.binary.display()
                     ),
+                    FusermountOutcome::Wait { .. } => panic!("unexpected wait failure: {attempt}"),
                 }
             }
         }
@@ -734,6 +739,7 @@ fn target_spelled_like_a_flag_does_not_report_false_success() {
                         "NOTE: {} not spawnable here ({outcome})",
                         attempt.binary.display()
                     ),
+                    FusermountOutcome::Wait { .. } => panic!("unexpected wait failure: {attempt}"),
                 }
             }
         }
@@ -876,6 +882,7 @@ fn a_bare_helper_name_is_never_spawned() {
     let scratch = scratch_dir("bare-name");
     let result = super::fusermount_lazy_unmount_with(
         &["fusermount3", "fusermount"],
+        super::FUSERMOUNT_TIMEOUT,
         &scratch.join("mnt"),
         || Ok(UnmountAction::Proceed),
     );
@@ -943,6 +950,7 @@ fn a_relative_helper_that_really_exists_is_never_spawned() {
     let result = if resolves {
         Some(super::fusermount_lazy_unmount_with(
             &[candidate],
+            super::FUSERMOUNT_TIMEOUT,
             &scratch.join("mnt"),
             || Ok(UnmountAction::Proceed),
         ))
@@ -1032,9 +1040,12 @@ fn no_candidate_existing_reports_which_paths_were_searched() {
         absent.to_str().expect("utf-8 scratch path"),
     ];
 
-    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"), || {
-        Ok(UnmountAction::Proceed)
-    });
+    let result = super::fusermount_lazy_unmount_with(
+        &candidates,
+        super::FUSERMOUNT_TIMEOUT,
+        &scratch.join("mnt"),
+        || Ok(UnmountAction::Proceed),
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 
     match result {
@@ -1078,8 +1089,12 @@ fn fusermount3_failing_falls_back_to_plain_fusermount_and_succeeds() {
     ];
 
     let target = scratch.join("mnt");
-    let result =
-        super::fusermount_lazy_unmount_with(&candidates, &target, || Ok(UnmountAction::Proceed));
+    let result = super::fusermount_lazy_unmount_with(
+        &candidates,
+        super::FUSERMOUNT_TIMEOUT,
+        &target,
+        || Ok(UnmountAction::Proceed),
+    );
     let invocations = std::fs::read_to_string(&log).unwrap();
     std::fs::remove_file(&log).unwrap();
     for action in [
@@ -1087,13 +1102,18 @@ fn fusermount3_failing_falls_back_to_plain_fusermount_and_succeeds() {
         Some(UnmountAction::LeaveReplacement),
         None,
     ] {
-        let stopped = super::fusermount_lazy_unmount_with(&candidates, &target, || {
-            if log.try_exists()? {
-                action.ok_or_else(|| std::io::Error::other("covered mount"))
-            } else {
-                Ok(UnmountAction::Proceed)
-            }
-        });
+        let stopped = super::fusermount_lazy_unmount_with(
+            &candidates,
+            super::FUSERMOUNT_TIMEOUT,
+            &target,
+            || {
+                if log.try_exists()? {
+                    action.ok_or_else(|| std::io::Error::other("covered mount"))
+                } else {
+                    Ok(UnmountAction::Proceed)
+                }
+            },
+        );
         match action {
             Some(_) => assert_eq!(stopped.unwrap(), DetachOutcome::AlreadyGone),
             None => assert!(matches!(stopped, Err(UnmountError::TargetCheck(_)))),
@@ -1135,9 +1155,12 @@ fn both_fusermount_binaries_failing_reports_both_failures() {
         fake.to_str().expect("utf-8 scratch path"),
     ];
 
-    let result = super::fusermount_lazy_unmount_with(&candidates, &scratch.join("mnt"), || {
-        Ok(UnmountAction::Proceed)
-    });
+    let result = super::fusermount_lazy_unmount_with(
+        &candidates,
+        super::FUSERMOUNT_TIMEOUT,
+        &scratch.join("mnt"),
+        || Ok(UnmountAction::Proceed),
+    );
 
     let invocations = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -1149,7 +1172,7 @@ fn both_fusermount_binaries_failing_reports_both_failures() {
                 .map(|attempt| {
                     let code = match &attempt.outcome {
                         FusermountOutcome::Failed(status) => status.code(),
-                        FusermountOutcome::Spawn(_) => None,
+                        FusermountOutcome::Spawn(_) | FusermountOutcome::Wait { .. } => None,
                     };
                     (attempt.binary.clone(), code)
                 })
@@ -1171,5 +1194,302 @@ fn both_fusermount_binaries_failing_reports_both_failures() {
         invocations, "fusermount3:3\nfusermount:5\n",
         "expected both fake helpers to be tried exactly once each; \
          invocation log was: {invocations:?}"
+    );
+}
+
+// ---- each helper run is bounded by a timeout -----------------------
+//
+// A helper that never exits must not hold up teardown. These rows drive
+// the same private seam with stub helpers in the test's own scratch
+// directory, and run it under `within_wall_bound`, so a missing timeout
+// fails the row instead of hanging the runner.
+
+/// Long enough for a stub shell script to start and exit, short enough
+/// that the hanging row finishes quickly.
+const STUB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a row waits for the seam to return before naming the hang.
+const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Writes an executable `/bin/sh` stand-in for a `fusermount` helper
+/// that appends `<name>:<pid>` to `log`, then runs `then` in its place.
+///
+/// `then` is `exec`ed with its standard streams on `/dev/null`, so the
+/// logged pid is the process the seam waits for, and a stub left running
+/// cannot hold the test runner's output pipe open.
+///
+/// `write_fake_helper` cannot stand in here: its helper logs an exit code
+/// and exits at once, and these rows need a known pid that keeps running.
+fn write_stub_helper(path: &Path, name: &str, log: &Path, then: &str) {
+    let script = format!(
+        "#!/bin/sh\nprintf '{name}:%s\\n' \"$$\" >> '{}'\nexec {then} </dev/null >/dev/null 2>&1\n",
+        log.display()
+    );
+    std::fs::write(path, script).expect("write the stub fusermount helper");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stub fusermount helper executable");
+}
+
+/// Drives `poll_within` on a fake clock until its timeout, with each wait
+/// taking `overrun` longer than asked. Returns the waits it asked for and
+/// the clock at each check.
+fn poll_to_timeout(timeout: Duration, overrun: Duration) -> (Vec<Duration>, Vec<Duration>) {
+    let clock = Cell::new(Duration::ZERO);
+    let mut waits = Vec::new();
+    let mut checks = Vec::new();
+    let found = super::poll_within(
+        timeout,
+        || {
+            checks.push(clock.get());
+            Ok(None::<()>)
+        },
+        || clock.get(),
+        |delay| {
+            waits.push(delay);
+            clock.set(clock.get() + delay + overrun);
+        },
+    )
+    .expect("the check never fails");
+    assert_eq!(found, None);
+    (waits, checks)
+}
+
+/// The last wait is cut to the time left, to the microsecond, and a last
+/// check follows once the timeout has elapsed.
+#[test]
+fn the_last_wait_is_cut_to_the_time_left() {
+    let us = Duration::from_micros;
+    for (timeout, waits, checks) in [
+        (us(0), vec![], vec![us(0)]),
+        (us(500), vec![us(500)], vec![us(0), us(500)]),
+        (
+            us(11_000),
+            vec![us(10_000), us(1_000)],
+            vec![us(0), us(10_000), us(11_000)],
+        ),
+    ] {
+        assert_eq!(
+            poll_to_timeout(timeout, Duration::ZERO),
+            (waits, checks),
+            "timeout {timeout:?}"
+        );
+    }
+}
+
+/// A wait that runs long uses up the timeout: waits that overrun by 15 ms
+/// leave a 30 ms timeout room for two, the second cut to 5 ms.
+#[test]
+fn a_wait_that_overruns_uses_up_the_timeout() {
+    let ms = Duration::from_millis;
+    assert_eq!(
+        poll_to_timeout(ms(30), ms(15)),
+        (vec![ms(10), ms(5)], vec![ms(0), ms(25), ms(45)])
+    );
+}
+
+/// An exit during the last wait is still reported, not taken for a timeout,
+/// and a failed check ends the polling with its own error.
+#[test]
+fn a_late_exit_and_a_failed_check_are_reported() {
+    let clock = Cell::new(Duration::ZERO);
+    let timeout = Duration::from_millis(11);
+    let exited = super::poll_within(
+        timeout,
+        || Ok((clock.get() >= timeout).then_some("exited")),
+        || clock.get(),
+        |delay| clock.set(clock.get() + delay),
+    );
+    assert_eq!(exited.expect("the check never fails"), Some("exited"));
+
+    let failed = super::poll_within(
+        timeout,
+        || Err::<Option<()>, _>(std::io::ErrorKind::PermissionDenied.into()),
+        || Duration::ZERO,
+        |_| panic!("a failed check must not be followed by a wait"),
+    );
+    assert_eq!(
+        failed.expect_err("the check fails").kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+}
+
+/// A helper that never exits is killed and reaped at its timeout, and
+/// the error names it and the timeout. The helper that failed before it
+/// is still reported, and the candidate after it is never run.
+#[test]
+fn a_hanging_helper_is_killed_and_reaped_at_its_timeout() {
+    let scratch = scratch_dir("hanging-helper");
+    let log = scratch.join("timeout_log");
+    let failing = scratch.join("failing-fusermount3");
+    let hanging = scratch.join("fusermount3");
+    let succeeding = scratch.join("fusermount");
+    write_fake_helper(&failing, "failing", &log, 3);
+    write_stub_helper(&hanging, "hanging", &log, "sleep 600");
+    write_stub_helper(&succeeding, "succeeding", &log, "true");
+    let candidates = [&failing, &hanging, &succeeding]
+        .map(|path| path.to_str().expect("utf-8 scratch path").to_owned());
+    let target = scratch.join("mnt");
+
+    let result = crate::within_wall_bound("the fusermount fallback", WATCHDOG, move || {
+        super::fusermount_lazy_unmount_with(
+            &candidates.each_ref().map(String::as_str),
+            STUB_TIMEOUT,
+            &target,
+            || Ok(UnmountAction::Proceed),
+        )
+    });
+
+    let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let hanging_pid = invocations
+        .lines()
+        .find_map(|line| line.strip_prefix("hanging:"))
+        .unwrap_or_else(|| panic!("the hanging stub never ran; invocation log: {invocations:?}"));
+    assert_eq!(
+        invocations,
+        format!("failing:3\nhanging:{hanging_pid}\n"),
+        "the failing helper runs, then the hanging one, and nothing after it"
+    );
+    assert!(
+        !Path::new("/proc").join(hanging_pid).exists(),
+        "the hanging helper (pid {hanging_pid}) is still running or was never reaped"
+    );
+    let error = result.expect_err("a helper that never exits must not report success");
+    let message = error.to_string();
+    match error {
+        UnmountError::FusermountTimedOut {
+            binary,
+            timeout,
+            attempts,
+            reap,
+        } => {
+            assert_eq!(binary, hanging);
+            assert_eq!(timeout, STUB_TIMEOUT);
+            reap.expect("the hanging helper is killed and reaped");
+            let earlier: Vec<(PathBuf, Option<i32>)> = attempts
+                .iter()
+                .map(|attempt| match &attempt.outcome {
+                    FusermountOutcome::Failed(status) => (attempt.binary.clone(), status.code()),
+                    FusermountOutcome::Spawn(_) | FusermountOutcome::Wait { .. } => {
+                        (attempt.binary.clone(), None)
+                    }
+                })
+                .collect();
+            assert_eq!(earlier, vec![(failing, Some(3))]);
+        }
+        other => panic!("expected FusermountTimedOut, got {other:?}"),
+    }
+    assert_eq!(
+        message,
+        format!(
+            "fusermount helper {} did not exit within 2s; it was killed and reaped; \
+             before it, {}/failing-fusermount3 exited with exit status: 3",
+            hanging.display(),
+            scratch.display()
+        )
+    );
+}
+
+/// When the first helper times out, the fallback stops there: the second
+/// helper is neither checked nor started.
+#[test]
+fn a_timeout_ends_the_fallback_before_the_next_check() {
+    let scratch = scratch_dir("timeout-ends-fallback");
+    let log = scratch.join("timeout_log");
+    let hanging = scratch.join("fusermount3");
+    let succeeding = scratch.join("fusermount");
+    write_stub_helper(&hanging, "hanging", &log, "sleep 600");
+    write_fake_helper(&succeeding, "succeeding", &log, 0);
+    let candidates =
+        [&hanging, &succeeding].map(|path| path.to_str().expect("utf-8 scratch path").to_owned());
+    let target = scratch.join("mnt");
+
+    let (result, checks) =
+        crate::within_wall_bound("the fusermount fallback", WATCHDOG, move || {
+            let checks = Cell::new(0);
+            let result = super::fusermount_lazy_unmount_with(
+                &candidates.each_ref().map(String::as_str),
+                STUB_TIMEOUT,
+                &target,
+                || {
+                    checks.set(checks.get() + 1);
+                    Ok(UnmountAction::Proceed)
+                },
+            );
+            (result, checks.get())
+        });
+
+    let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    assert!(
+        matches!(&result, Err(UnmountError::FusermountTimedOut { binary, .. }) if *binary == hanging),
+        "expected the first helper's timeout, got {result:?}"
+    );
+    assert_eq!(checks, 1, "only the first helper is checked");
+    assert_eq!(invocations.lines().count(), 1, "{invocations:?}");
+    assert!(invocations.starts_with("hanging:"), "{invocations:?}");
+}
+
+/// A helper that cannot be waited for is reported as that, and not as one
+/// that never started. This one was already reaped elsewhere, so the kill
+/// fails too, and its error is reported without a further wait.
+#[test]
+fn a_helper_that_cannot_be_waited_for_is_reported_as_that() {
+    let child = std::process::Command::new("/bin/true")
+        .spawn()
+        .expect("start a helper");
+    let pid = Pid::from_raw(i32::try_from(child.id()).expect("a pid fits in an i32"));
+    waitpid(pid, None).expect("reap the helper behind the child handle's back");
+
+    let outcome = match super::finish_helper(child, STUB_TIMEOUT) {
+        Err(super::HelperStop::Outcome(outcome)) => outcome,
+        other => panic!("expected a failed run, got {other:?}"),
+    };
+
+    let FusermountOutcome::Wait { source, reap } = &outcome else {
+        panic!("expected a failed wait, got {outcome:?}");
+    };
+    let reap = reap.as_ref().expect_err("a reaped helper cannot be killed");
+    assert_eq!(source.raw_os_error(), Some(Errno::ECHILD as i32));
+    assert_eq!(reap.raw_os_error(), Some(Errno::ESRCH as i32));
+    assert_eq!(
+        outcome.to_string(),
+        format!("could not be waited for: {source} (it could not be killed and reaped: {reap})")
+    );
+}
+
+/// A helper that takes several polls to exit, well inside its timeout,
+/// counts as detached: the timeout cuts only a helper that is still
+/// running when it expires.
+#[test]
+fn a_helper_that_succeeds_within_its_timeout_detaches() {
+    let scratch = scratch_dir("succeeding-helper");
+    let log = scratch.join("timeout_log");
+    let succeeding = scratch.join("fusermount3");
+    write_stub_helper(&succeeding, "succeeding", &log, "sleep 0.2");
+    let candidate = succeeding.to_str().expect("utf-8 scratch path").to_owned();
+    let target = scratch.join("mnt");
+
+    let result = crate::within_wall_bound("the fusermount fallback", WATCHDOG, move || {
+        super::fusermount_lazy_unmount_with(&[candidate.as_str()], STUB_TIMEOUT, &target, || {
+            Ok(UnmountAction::Proceed)
+        })
+    });
+
+    let invocations = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    if let Err(error) = result {
+        panic!("a helper exiting 0 within its timeout must detach; got {error:?}");
+    }
+    assert_eq!(
+        invocations
+            .lines()
+            .filter(|line| line.starts_with("succeeding:"))
+            .count(),
+        1,
+        "the helper runs exactly once; invocation log: {invocations:?}"
     );
 }
