@@ -63,6 +63,7 @@ struct Authority {
     cursor: u64,
     grants: BTreeMap<GrainId, Grant>,
     sends: Vec<Vec<u8>>,
+    register_response: Option<IntentReply>,
 }
 impl Authority {
     fn readback(&self) -> IntentReply {
@@ -179,6 +180,9 @@ impl Authority {
                 )
             }
             Operation::Register => {
+                if let Some(answer) = self.register_response.take() {
+                    return answer;
+                }
                 let decoded =
                     intent::decode_register(request.bytes(), request.volume(), |_, _| true)
                         .unwrap();
@@ -1529,17 +1533,28 @@ fn coordination_retired_reply_still_fences_current_ownership() {
         ..authority.row.unwrap()
     });
     let answer = authority.send(&low);
-    let result = client.complete(
-        &low,
-        Ok(&answer),
-        &Tick(13),
-        &mut SeededRng::new(1),
-        0,
-        None,
-    );
+    let events = LogCapture::default();
+    let result = tracing::subscriber::with_default(events.subscriber(), || {
+        client.complete(
+            &low,
+            Ok(&answer),
+            &Tick(13),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+    });
     assert!(
         matches!(result, Err(CoordinationError::Fenced { .. })),
         "retired displacement: {result:?}"
+    );
+    let failures = events.lines_of("op.failed");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures
+            .iter()
+            .all(|line| line.contains(r#""class":"conflict""#)),
+        "{failures:?}"
     );
     assert_eq!(client.snapshot().phase, Phase::Fenced);
 }
@@ -1584,20 +1599,31 @@ fn coordination_previous_owner_completion_cannot_fence_transferred_instance() {
         )
         .unwrap();
     let answer = authority.send(&previous);
-    let result = client.complete(
-        &previous,
-        Ok(&answer),
-        &Tick(14),
-        &mut SeededRng::new(1),
-        0,
-        None,
+    let error = client
+        .complete(
+            &previous,
+            Ok(&answer),
+            &Tick(14),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        (
+            crate::writable_start::coordination_class(&error),
+            crate::writable_start::write_error(&error).errno(),
+        ),
+        (
+            crate::FailureClass::Conflict,
+            granary_fuse::MountError::Stale.errno(),
+        ),
+        "{error}"
     );
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("IntentCompletionOwner")
-    );
+    assert!(matches!(
+        error,
+        CoordinationError::Refused("IntentTokenDisplaced")
+    ));
     assert_eq!(client.snapshot().phase, Phase::OwnedStart);
     register(&mut client, &mut authority, 3);
 }

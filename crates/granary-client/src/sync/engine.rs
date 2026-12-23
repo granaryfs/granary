@@ -90,33 +90,27 @@ pub(crate) fn failure_class(error: &CoordinationError) -> crate::observe::Failur
             _ => Class::Refused,
         },
         CoordinationError::Refused(reason) => match *reason {
-            "RecoveryResidualWorkspace" => Class::Io,
-            "SyncDeadline"
-            | "SyncCommitUnresolved"
-            | "IntentStartupAttemptsExhausted"
-            | "IntentRetryNotEligible"
-            | "SyncCommitRebaseUnavailable"
-            | "ViewRootUnavailable"
-            | "RecoveryResidualUnavailable"
-            | "WritableIntentUnavailable" => Class::Unavailable,
+            "SyncCommitUnresolved" | "SyncCommitRebaseUnavailable" | "ViewRootUnavailable" => {
+                Class::Unavailable
+            }
+            // Entropy failure and an exhausted retry horizon use the ordinary
+            // refusal cadence and keep their diagnostic names at startup.
+            "IntentEntropyUnavailable" | "IntentRetryDeadline" => Class::Refused,
             "SyncBase"
             | "SyncRechunkContent"
             | "SyncCommitSignature"
             | "SyncCommitManifest"
             | "SyncCommitRebaseManifest"
             | "SyncCommitContainment"
-            | "SyncProjectedBinding"
-            | "WritableIntentDiscoveryInvalid"
-            | "IntentLandedReplayInvalid" => Class::Corrupt,
+            | "SyncProjectedBinding" => Class::Corrupt,
             #[cfg(any(test, feature = "overlay-fault-tests"))]
             "SyncInjectedFault" => Class::Io,
-            "IntentPersistencePoisoned" | "IntentCapExhausted" => Class::Io,
             "SyncCompletionBinding"
             | "SyncSupervisorLost"
             | "SyncMaterializationLost"
             | "SyncLocalTransactionLost"
             | "SyncFaultSupervisorLost" => Class::Internal,
-            _ => Class::Refused,
+            _ => crate::writable_store::refusal_class(reason),
         },
         CoordinationError::Publication(_) => Class::Io,
         CoordinationError::Recovery(error) => match error {

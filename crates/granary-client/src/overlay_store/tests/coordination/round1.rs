@@ -177,6 +177,89 @@ fn coordination_round1_terminal_acquire_refusals_allow_retry_after_restart() {
 }
 
 #[test]
+fn acquire_selection_and_cursor_changes_report_consistent_conflicts() {
+    let failures: Vec<_> = ["IntentSelectionChanged", "IntentCursorChanged"]
+        .into_iter()
+        .map(|name| {
+            let (_scratch, _io, mut client) = writable_store_fixture_with_io(10);
+            let request = client.prepare_acquire(0, &Tick(1)).unwrap();
+            let mut authority = Authority {
+                cursor: 1,
+                ..Authority::default()
+            };
+            if name == "IntentSelectionChanged" {
+                authority.row = Some(Receipt {
+                    writer: client.writer_uuid(),
+                    epoch: 1,
+                    instance: [99; 16],
+                    generation: 0,
+                    state: ReceiptState::Released,
+                });
+            }
+            let events = LogCapture::default();
+            let _events = events.guard();
+            let result = exchange(&mut client, &mut authority, &request, 1);
+            assert!(matches!(result, Err(CoordinationError::Refused(actual)) if actual == name));
+            (name, events.lines_of("op.failed"))
+        })
+        .collect();
+    for (name, events) in &failures {
+        assert_eq!(events.len(), 2, "{name}: {failures:?}");
+        assert!(
+            ["session", "intent_register"].into_iter().all(|kind| {
+                let field = format!(r#""kind":"{kind}""#);
+                events
+                    .iter()
+                    .any(|event| event.contains(&field) && event.contains(r#""class":"conflict""#))
+            }),
+            "{failures:?}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_acquire_reply_leaves_an_undispatched_replacement_untouched() {
+    let (_scratch, _io, mut client) = writable_store_fixture_with_io(10);
+    let original = client.prepare_acquire(0, &Tick(1)).unwrap();
+    let refused = || reply(409, Some("intent-quota"), None, vec![]);
+    assert!(matches!(
+        exchange_with(&mut client, &original, 1, refused),
+        Err(CoordinationError::Refused("IntentOverQuota"))
+    ));
+
+    let replacement = client.prepare_acquire(0, &Tick(3)).unwrap();
+    assert_eq!(original.bytes(), replacement.bytes());
+    let before = client.snapshot().clone();
+    assert_eq!(before.pending.last().unwrap().attempts, 0);
+    let duplicate = client
+        .complete(
+            &original,
+            Ok(&refused()),
+            &Tick(4),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(client.snapshot(), &before);
+    assert_eq!(client.snapshot().pending.last().unwrap().attempts, 0);
+
+    let mut authority = Authority::default();
+    let result = exchange(&mut client, &mut authority, &replacement, 5);
+    assert_eq!(
+        result.unwrap(),
+        IntentCompletion::Accepted(authority.row.unwrap())
+    );
+    assert!(
+        matches!(
+            duplicate,
+            CoordinationError::Refused("IntentRequestRetired")
+        ),
+        "{duplicate}"
+    );
+}
+
+#[test]
 fn coordination_round1_unanswered_transport_errors_retain_exact_acquire() {
     for error in [
         IntentTransportError::InvalidRequest,

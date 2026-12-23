@@ -34,6 +34,31 @@ async fn drive_to_refresh(fixture: &Fixture) -> HeldDrive {
 }
 
 #[tokio::test]
+async fn rate_limited_refresh_past_retry_horizon_stalls_and_keeps_start_refusal() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    let driving = drive_to_refresh(&fixture).await;
+    let faults = fixture.store.lock().unwrap().fault_control();
+    let expires = fixture.pending_registrations()[0].expires;
+    let mut answer = reply(429, Some("rate-limited"), None, vec![]);
+    answer.retry_after = Some((expires / 1000 + 1).to_string());
+    fixture.remote.authority.lock().unwrap().register_response = Some(answer);
+    faults.resume();
+    let error = driving.await.unwrap_err();
+    assert!(matches!(
+        error,
+        CoordinationError::Refused("IntentRetryDeadline")
+    ));
+    assert_eq!(fixture.remote.attempts.lock().unwrap().len(), 1);
+    let pause = fixture.engine.live_refusal_pause_for_test(&error);
+    let start = crate::writable_start::shared_finish::finish_refusal_for_test(error, false);
+    assert_eq!(
+        (pause, start.name()),
+        (Some(Duration::from_millis(40)), "IntentRetryDeadline")
+    );
+}
+
+#[tokio::test]
 async fn live_lane_resumes_a_marked_refresh_interrupted_before_dispatch() {
     let fixture = Fixture::new().await;
     fixture.create("local", b"sealed");

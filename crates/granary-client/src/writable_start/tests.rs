@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{FailureClass, MountError, WritableStartError, check_mount_table_in};
+use super::{
+    CoordinationError, FailureClass, MountError, WritableStartError, check_mount_table_in, refusal,
+};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -78,6 +80,73 @@ fn mount_preflight_refuses_oversized_mountinfo_before_parsing() {
             FailureClass::Refused
         ))
     ));
+}
+
+#[test]
+fn coordination_refusal_names_report_their_failure_classes() {
+    use FailureClass::{Conflict, Corrupt, Internal, Io, Refused, Unavailable};
+
+    let mismatches: Vec<_> = [
+        ("IntentRetryDeadline", Unavailable),
+        ("IntentRetryNotEligible", Unavailable),
+        ("IntentStartupAttemptsExhausted", Unavailable),
+        ("IntentEntropyUnavailable", Unavailable),
+        ("IntentClockDomainChanged", Unavailable),
+        ("RecoveryResidualUnavailable", Unavailable),
+        ("WritableIntentUnavailable", Unavailable),
+        ("SyncDeadline", Unavailable),
+        ("IntentPersistencePoisoned", Io),
+        ("IntentCapExhausted", Io),
+        ("RecoveryResidualWorkspace", Io),
+        ("IntentSelectionChanged", Conflict),
+        ("IntentCursorChanged", Conflict),
+        ("IntentTokenDisplaced", Conflict),
+        ("IntentRequestRetired", Conflict),
+        ("IntentPreparedRoot", Corrupt),
+        ("IntentPreparedSignature", Corrupt),
+        ("IntentPendingSignature", Corrupt),
+        ("IntentCarrierChanged", Corrupt),
+        ("IntentLandedReplayInvalid", Corrupt),
+        ("WritableIntentDiscoveryInvalid", Corrupt),
+        ("IntentCompletionBinding", Internal),
+        ("IntentCompletionOwner", Internal),
+        ("IntentRequestNotRetained", Internal),
+        ("IntentVerdictMismatch", Internal),
+        ("IntentExpiredRegisterUnresolved", Refused),
+        ("IntentAttemptsExhausted", Refused),
+        ("other refusal", Refused),
+    ]
+    .into_iter()
+    .flat_map(|(name, expected)| {
+        let coordination = WritableStartError::from(CoordinationError::Refused(name));
+        let engine_expected = if matches!(name, "IntentEntropyUnavailable" | "IntentRetryDeadline")
+        {
+            Refused
+        } else {
+            expected
+        };
+        [
+            ("coordination", coordination.class(), expected),
+            (
+                "engine",
+                crate::sync::failure_class(&CoordinationError::Refused(name)),
+                engine_expected,
+            ),
+        ]
+        .into_iter()
+        .filter_map(move |(path, actual, expected)| {
+            (actual != expected).then_some((name, path, actual, expected))
+        })
+    })
+    .collect();
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+fn direct_refusal_uses_coordination_class() {
+    let error = refusal("IntentRequestNotRetained");
+    assert_eq!(error.class(), FailureClass::Internal);
+    assert_eq!(error.name(), "IntentRequestNotRetained");
 }
 
 #[test]

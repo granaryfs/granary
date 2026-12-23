@@ -310,20 +310,25 @@ fn failed_handshake_phase(fence: u8) -> Phase {
     }
 }
 
+/// Returns the failure class for a recorded coordination refusal name.
 #[expect(
     clippy::match_same_arms,
     reason = "recorded refusal names keep their failure-class mappings explicit"
 )]
-fn refused(reason: &'static str) -> CoordinationError {
-    let class = match reason {
+pub(super) fn refusal_class(reason: &str) -> FailureClass {
+    match reason {
         "IntentEntropyUnavailable"
         | "IntentRetryDeadline"
         | "IntentRetryNotEligible"
         | "IntentStartupAttemptsExhausted"
-        | "IntentClockDomainChanged" => FailureClass::Unavailable,
-        "IntentSelectionChanged" | "IntentCursorChanged" | "IntentTokenDisplaced" => {
-            FailureClass::Conflict
-        }
+        | "IntentClockDomainChanged"
+        | "RecoveryResidualUnavailable"
+        | "WritableIntentUnavailable"
+        | "SyncDeadline" => FailureClass::Unavailable,
+        "IntentSelectionChanged"
+        | "IntentCursorChanged"
+        | "IntentTokenDisplaced"
+        | "IntentRequestRetired" => FailureClass::Conflict,
         "IntentPreparedRoot"
         | "IntentPreparedSignature"
         | "IntentPendingSignature"
@@ -333,13 +338,17 @@ fn refused(reason: &'static str) -> CoordinationError {
         "IntentCompletionBinding"
         | "IntentCompletionOwner"
         | "IntentRequestNotRetained"
-        | "IntentAttemptNotStarted"
         | "IntentVerdictMismatch" => FailureClass::Internal,
-        "IntentPersistencePoisoned" | "IntentCapExhausted" => FailureClass::Io,
+        "IntentPersistencePoisoned" | "IntentCapExhausted" | "RecoveryResidualWorkspace" => {
+            FailureClass::Io
+        }
         "IntentExpiredRegisterUnresolved" => FailureClass::Refused,
         _ => FailureClass::Refused,
-    };
-    observe::op_failed(OperationKind::Session, class);
+    }
+}
+
+fn refused(reason: &'static str) -> CoordinationError {
+    observe::op_failed(OperationKind::Session, refusal_class(reason));
     CoordinationError::Refused(reason)
 }
 /// When an unchanged resend after `attempts` dispatches may go: exponential
@@ -1866,17 +1875,24 @@ impl<P: OverlayIo> WritableStore<P> {
             .collect()
     }
     fn locate(&self, request: &PendingIntent) -> Result<usize, CoordinationError> {
+        self.find_pending_index(request)
+            .map_err(refused)?
+            .ok_or_else(|| refused("IntentRequestRetired"))
+    }
+
+    /// Finds the retained slot for a locally bound request without reporting a failure.
+    fn find_pending_index(&self, request: &PendingIntent) -> Result<Option<usize>, &'static str> {
         if request.scope != self.carrier.scope
             || request.volume != self.carrier.volume
             || request.process != self.config.instance
         {
-            return Err(refused("IntentCompletionBinding"));
+            return Err("IntentCompletionBinding");
         }
-        self.carrier
+        Ok(self
+            .carrier
             .pending
             .iter()
-            .position(|p| p.operation == request.operation && p.body == request.body)
-            .ok_or_else(|| refused("IntentRequestNotRetained"))
+            .position(|p| p.operation == request.operation && p.body == request.body))
     }
     /// Persist attempt/backoff evidence before yielding bytes to the transport.
     /// A retry before its wall-clock eligibility returns an unavailable refusal
@@ -2009,7 +2025,7 @@ impl<P: OverlayIo> WritableStore<P> {
             .map_err(|(error, _)| error)
     }
 
-    /// The flag reports whether this completion emitted its `op.failed` event.
+    /// The flag reports whether completion emitted the judged result's `op.failed` event.
     pub(crate) fn complete_reported(
         &mut self,
         request: &PendingIntent,
@@ -2074,8 +2090,9 @@ impl<P: OverlayIo> WritableStore<P> {
             |reply| reply.status >= 500 || reply.status == 429,
         );
         let attempt = self
-            .locate(request)
+            .find_pending_index(request)
             .ok()
+            .flatten()
             .and_then(|index| self.carrier.pending.get(index))
             .map_or(0, |pending| pending.attempts);
         let key = granary_core::hash::GrainId::of(request.bytes());
@@ -2116,7 +2133,7 @@ impl<P: OverlayIo> WritableStore<P> {
         result
     }
 
-    /// Outer errors emit nothing; inner errors are judged failures already emitted.
+    /// Inner errors are judged failures already reported by this completion.
     /// For ownership and Release, a backend disagreement or a refusal of a
     /// replay keeps the request unresolved, and an unresolved handshake stays
     /// in `Handshake`. A kept disagreement updates retry eligibility, capped
@@ -2146,20 +2163,17 @@ impl<P: OverlayIo> WritableStore<P> {
         // A reclaimed registration can still carry authenticated displacement
         // evidence. The private request binding and current owner are checked
         // below; no other outcome may rely on a reclaimed slot.
-        let index = match self.locate(request) {
-            Ok(index) => index,
-            Err(CoordinationError::Refused("IntentRequestNotRetained"))
-                if request.operation == Operation::Register =>
-            {
-                self.carrier.pending.len()
-            }
-            Err(error) => return Err(error),
+        let index = match self.find_pending_index(request).map_err(refused)? {
+            Some(index) => index,
+            None if request.operation == Operation::Register => self.carrier.pending.len(),
+            None => return Err(refused("IntentRequestRetired")),
         };
         overlay_store::point(&self.faults, "intent.reply", "before", self.carrier.sent)?;
         let mut next = self.carrier.clone();
         let p = next.pending.get(index);
         if p.is_some_and(|p| p.attempts == 0) {
-            return Err(refused("IntentAttemptNotStarted"));
+            // A matching slot needs a recorded dispatch before it can own a completion.
+            return Err(refused("IntentRequestRetired"));
         }
         let mut grant = None;
         let verdict = match response {
@@ -2207,10 +2221,7 @@ impl<P: OverlayIo> WritableStore<P> {
         };
         // Retirement is a send decision. A valid current-owner displacement
         // still fences when its reply arrives after a higher generation proof.
-        if p.is_none() && !matches!(verdict, Verdict::Superseded(_) | Verdict::Absent) {
-            return Err(refused("IntentRequestNotRetained"));
-        }
-        if p.is_some_and(|p| p.terminal)
+        if p.is_none_or(|p| p.terminal)
             && !matches!(verdict, Verdict::Superseded(_) | Verdict::Absent)
         {
             return Err(refused("IntentRequestRetired"));
@@ -2233,7 +2244,7 @@ impl<P: OverlayIo> WritableStore<P> {
                 Operation::Ownership => return Err(refused("IntentVerdictMismatch")),
             };
             if (epoch, instance) != (current.epoch, current.instance) {
-                return Err(refused("IntentCompletionOwner"));
+                return Err(refused("IntentTokenDisplaced"));
             }
         }
         if verdict.resend() != Resend::Never {
@@ -2608,18 +2619,14 @@ impl<P: OverlayIo> WritableStore<P> {
                 }
             }
         }
-        if result.is_err() {
+        if let Err(error) = &result {
             observe::op_failed(
                 if request.operation == Operation::Release {
                     OperationKind::Unmount
                 } else {
                     OperationKind::IntentRegister
                 },
-                if matches!(result, Err(CoordinationError::Fenced { .. })) {
-                    FailureClass::Conflict
-                } else {
-                    FailureClass::Refused
-                },
+                crate::writable_start::coordination_class(error),
             );
         }
         Ok(result.map(|()| completion))

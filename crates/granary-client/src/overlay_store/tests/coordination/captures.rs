@@ -770,6 +770,7 @@ fn covering_answer_rejects_late_lower_receipt() {
         .prepare_captured_registration(&root, captured.clone(), grains, &Tick(10), |_, _| true)
         .unwrap();
     client.dispatch(&low, &Tick(10)).unwrap();
+    let low_reply = authority.send(&low);
     let middle = client
         .prepare_registration(&root, vec![], &Tick(10), |_, _| true)
         .unwrap();
@@ -784,20 +785,61 @@ fn covering_answer_rejects_late_lower_receipt() {
         .unwrap();
     client.dispatch(&high, &Tick(10)).unwrap();
     finish(&mut client, &high, &authority.send(&high));
-    assert!(
-        matches!(
-            client.complete(
-                &middle,
-                Ok(&late),
-                &Tick(21),
-                &mut SeededRng::new(1),
-                0,
-                None
-            ),
-            Err(CoordinationError::Refused("IntentRequestNotRetained"))
+    let events = LogCapture::default();
+    let error = tracing::subscriber::with_default(events.subscriber(), || {
+        client.complete(
+            &middle,
+            Ok(&late),
+            &Tick(21),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+    })
+    .unwrap_err();
+    let failures = events.lines_of("op.failed");
+    assert_eq!(
+        (
+            crate::writable_start::coordination_class(&error),
+            crate::writable_start::write_error(&error).errno(),
+            failures.len(),
         ),
-        "late lower accepted receipt is rejected before covering answers change"
+        (
+            crate::FailureClass::Conflict,
+            granary_fuse::MountError::Stale.errno(),
+            1,
+        ),
+        "{error}: {failures:?}"
     );
+    assert!(matches!(
+        error,
+        CoordinationError::Refused("IntentRequestRetired")
+    ));
+    assert!(
+        failures
+            .iter()
+            .all(|line| line.contains(r#""class":"conflict""#)),
+        "{failures:?}"
+    );
+    let retained_error = client
+        .complete(
+            &low,
+            Ok(&low_reply),
+            &Tick(21),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        retained_error,
+        CoordinationError::Refused("IntentRequestRetired")
+    ));
+    let lookup_error = client.sync_request_answered(&middle).unwrap_err();
+    assert!(matches!(
+        lookup_error,
+        CoordinationError::Refused("IntentRequestRetired")
+    ));
     let answer = &client
         .snapshot()
         .pending
