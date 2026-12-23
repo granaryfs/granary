@@ -505,17 +505,22 @@ The authority's intent operation kinds are defined in
 
 ### Diagnostic names
 
-Cache, store, transport and mount diagnostics are named
-`client.<area>.<what>`: the part of the client that reports it, then a short
-snake-case identifier for what happened, such as `client.mount.lazy_detach`.
-The message carries the explanation. A test refuses a registered name with more
-segments than that, more than seven words, or a word such as `the`, `was` or
-`not` that turns it into a sentence.
+Client diagnostics are named `client.<area>.<what>`: the part of the client that
+reports it, then a short identifier for what happened, such as
+`client.mount.lazy_detach`. `cache`, `mount`, `store` and `transport` are
+examples of areas; there are others. The message carries the explanation. A test
+requires exactly three segments, `client` first, each in lowercase snake case.
+It refuses more than seven words, and a word such as `the`, `was` or `not` that
+turns the name into a sentence.
 
 Earlier clients, `v0.0.1-trial.1` among them, wrote longer names that repeated
 the message. The table maps each to the name that replaced it;
 `client.structure.walk` kept its name. The support bundle record check accepts
 an earlier name and holds its record to the fields of the event that replaced
+it. A decoded bundle shows each name as it was written, earlier or current.
+
+A `gran` from before the current names refuses a support bundle that contains
+one of them. Read a bundle with a `gran` at least as new as the one that wrote
 it.
 
 | earlier name | current name |
@@ -547,9 +552,9 @@ it.
 | `client.cache.root.write.refused.by.the.free.space.watermark` | `client.cache.root_write_low_space` |
 | `client.cache.root.write.failed.to.create.its.volume.directory` | `client.cache.root_write_volume_create_failed` |
 | `client.cache.root.write.failed` | `client.cache.root_write_failed` |
-| `client.anchor.floor.candidate.is.an.absent.class.seq.refusing` | `client.anchor.floor_absent_class` |
-| `client.hint.token.is.empty.an.etag.less.backend.retaining` | `client.anchor.hint_token_empty` |
-| `client.hint.is.unpersistable.token.bytes.length.stamp.sign.or` | `client.anchor.hint_unpersistable` |
+| `client.anchor.floor.candidate.is.an.absent.class.seq.refusing` | `client.cache.anchor_floor_absent_class` |
+| `client.hint.token.is.empty.an.etag.less.backend.retaining` | `client.cache.anchor_hint_token_empty` |
+| `client.hint.is.unpersistable.token.bytes.length.stamp.sign.or` | `client.cache.anchor_hint_unpersistable` |
 | `client.cache.anchor.write.failed.to.create.its.directory` | `client.cache.anchor_dir_create_failed` |
 | `client.cache.anchor.write.failed` | `client.cache.anchor_write_failed` |
 | `client.mount.anchor.floor.candidate.is.an.absent.class.seq` | `client.mount.anchor_floor_absent_class` |

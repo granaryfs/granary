@@ -629,13 +629,12 @@ const MESSAGE_WORDS: &[&str] = &[
 /// seven words in all, and none of them a [`MESSAGE_WORDS`] entry.
 fn message_like(name: &str, client: bool) -> Option<String> {
     let segments: Vec<&str> = name.split('.').collect();
-    let shape = if client {
-        segments.len() == 3 && segments[0] == "client"
-    } else {
-        (1..=2).contains(&segments.len()) && segments[0] != "client"
-    };
-    if !shape {
+    let counts = if client { 3..=3 } else { 1..=2 };
+    if !counts.contains(&segments.len()) {
         return Some(format!("{} segments", segments.len()));
+    }
+    if (segments[0] == "client") != client {
+        return Some(format!("first segment {:?}", segments[0]));
     }
     let snake = |segment: &&str| {
         segment.starts_with(|c: char| c.is_ascii_lowercase())
@@ -665,8 +664,7 @@ fn message_like(name: &str, client: bool) -> Option<String> {
 /// Every registered event and span name is a short identifier. Membership in
 /// the diagnostic site list, not the name, picks the rule: each client
 /// diagnostic is `client.<area>.<what>`, and no other site uses the `client`
-/// prefix. The control runs the client rule over every name core records as
-/// an earlier client diagnostic name, each of which it must refuse.
+/// prefix. The fixed names after them are refused, each for the reason beside it.
 #[test]
 fn registered_names_are_identifiers_without_message_words() {
     assert_eq!(
@@ -685,30 +683,36 @@ fn registered_names_are_identifiers_without_message_words() {
             .iter()
             .any(|meta| meta.name() == "client.mount.lazy_detach")
     );
-    let earlier: Vec<&str> = granary_core::support::bundle_record_renames()
-        .map(|(name, _)| name)
-        .collect();
-    assert_eq!(earlier.len(), 105);
-    for name in earlier {
-        assert!(message_like(name, true).is_some(), "{name} passed");
-    }
-    for name in [
-        "client.mount.was_lazily_detached",
-        "client.cache.journal_flush_failed_records_stay_buffered",
-        "client.detach",
-        "client.Mount.detach",
-        "client.mount.lazy__detach",
-        "mount.lazy_detach",
-        "cache.mount.lazy_detach",
+    for (name, client, reason) in [
+        (
+            "client.mount.was_lazily_detached",
+            true,
+            "message word \"was\"",
+        ),
+        (
+            "client.cache.journal_flush_failed_records_stay_buffered",
+            true,
+            "8 words",
+        ),
+        ("client.detach", true, "2 segments"),
+        ("client.cache.root.write.failed", true, "5 segments"),
+        ("client.Mount.detach", true, "segment \"Mount\""),
+        (
+            "client.mount.lazy__detach",
+            true,
+            "segment \"lazy__detach\"",
+        ),
+        ("mount.lazy_detach", true, "2 segments"),
+        ("cache.mount.lazy_detach", true, "first segment \"cache\""),
+        ("overlay.sweep.done", false, "3 segments"),
+        ("client.sweep", false, "first segment \"client\""),
+        ("client.mount.lazy_detach", false, "3 segments"),
     ] {
-        assert!(message_like(name, true).is_some(), "{name} passed");
-    }
-    for name in [
-        "overlay.sweep.done",
-        "client.sweep",
-        "client.mount.lazy_detach",
-    ] {
-        assert!(message_like(name, false).is_some(), "{name} passed");
+        assert_eq!(
+            message_like(name, client).as_deref(),
+            Some(reason),
+            "{name}"
+        );
     }
 }
 

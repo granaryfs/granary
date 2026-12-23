@@ -201,11 +201,17 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
         &["message", "volume", "seq", "error"],
     ),
     (
-        "client.anchor.floor_absent_class",
+        "client.cache.anchor_floor_absent_class",
         &["message", "volume", "candidate"],
     ),
-    ("client.anchor.hint_token_empty", &["message", "volume"]),
-    ("client.anchor.hint_unpersistable", &["message", "volume"]),
+    (
+        "client.cache.anchor_hint_token_empty",
+        &["message", "volume"],
+    ),
+    (
+        "client.cache.anchor_hint_unpersistable",
+        &["message", "volume"],
+    ),
     (
         "client.cache.anchor_dir_create_failed",
         &["message", "volume", "error"],
@@ -467,7 +473,7 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
 /// Earlier client diagnostic names, each with the current event that replaces
 /// it. An archive an earlier client wrote names these, and such a record is held
 /// to the current event's key set. The operator document publishes the same
-/// table.
+/// table. A later change to a current name needs a new row here.
 const RENAMED_EVENTS: &[(&str, &str)] = &[
     (
         "client.cache.journal.is.broken.after.a.failed.reopen.mid",
@@ -579,15 +585,15 @@ const RENAMED_EVENTS: &[(&str, &str)] = &[
     ),
     (
         "client.anchor.floor.candidate.is.an.absent.class.seq.refusing",
-        "client.anchor.floor_absent_class",
+        "client.cache.anchor_floor_absent_class",
     ),
     (
         "client.hint.token.is.empty.an.etag.less.backend.retaining",
-        "client.anchor.hint_token_empty",
+        "client.cache.anchor_hint_token_empty",
     ),
     (
         "client.hint.is.unpersistable.token.bytes.length.stamp.sign.or",
-        "client.anchor.hint_unpersistable",
+        "client.cache.anchor_hint_unpersistable",
     ),
     (
         "client.cache.anchor.write.failed.to.create.its.directory",

@@ -447,7 +447,7 @@ static ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_REFUSING_SITE: DefaultCalls
     DefaultCallsite::new(&ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_REFUSING_META);
 pub(super) static ANCHOR_FLOOR_CANDIDATE_IS_AN_ABSENT_CLASS_SEQ_REFUSING_META: Metadata<'static> =
     Metadata::new(
-        "client.anchor.floor_absent_class",
+        "client.cache.anchor_floor_absent_class",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -463,7 +463,7 @@ static HINT_TOKEN_IS_EMPTY_AN_ETAG_LESS_BACKEND_RETAINING_SITE: DefaultCallsite 
     DefaultCallsite::new(&HINT_TOKEN_IS_EMPTY_AN_ETAG_LESS_BACKEND_RETAINING_META);
 pub(super) static HINT_TOKEN_IS_EMPTY_AN_ETAG_LESS_BACKEND_RETAINING_META: Metadata<'static> =
     Metadata::new(
-        "client.anchor.hint_token_empty",
+        "client.cache.anchor_hint_token_empty",
         "granary_client::event",
         Level::DEBUG,
         Some(file!()),
@@ -479,7 +479,7 @@ static HINT_IS_UNPERSISTABLE_TOKEN_BYTES_LENGTH_STAMP_SIGN_OR_SITE: DefaultCalls
     DefaultCallsite::new(&HINT_IS_UNPERSISTABLE_TOKEN_BYTES_LENGTH_STAMP_SIGN_OR_META);
 pub(super) static HINT_IS_UNPERSISTABLE_TOKEN_BYTES_LENGTH_STAMP_SIGN_OR_META: Metadata<'static> =
     Metadata::new(
-        "client.anchor.hint_unpersistable",
+        "client.cache.anchor_hint_unpersistable",
         "granary_client::event",
         Level::WARN,
         Some(file!()),
@@ -2116,7 +2116,7 @@ pub(in crate::observe::boundary) fn domain(
             "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
-        "client.anchor.floor_absent_class" => match name {
+        "client.cache.anchor_floor_absent_class" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "anchor floor candidate is an absent-class seq; refusing to persist it"
@@ -2124,7 +2124,7 @@ pub(in crate::observe::boundary) fn domain(
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.anchor.hint_token_empty" => match name {
+        "client.cache.anchor_hint_token_empty" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "hint token is empty (an ETag-less backend); retaining the prior persisted hint — expected, not a warning"
@@ -2132,7 +2132,7 @@ pub(in crate::observe::boundary) fn domain(
             "volume" => text == "<volume>",
             _ => false,
         },
-        "client.anchor.hint_unpersistable" => match name {
+        "client.cache.anchor_hint_unpersistable" => match name {
             "event" => text == meta.name(),
             "message" => {
                 text == "hint is unpersistable (token bytes/length, stamp sign, or absent-class seq); retaining the prior persisted hint instead — the floor still writes"

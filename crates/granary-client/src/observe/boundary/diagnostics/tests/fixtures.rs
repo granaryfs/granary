@@ -309,15 +309,15 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
         &["event", "message", "volume", "seq", "error"],
     ),
     (
-        "client.anchor.floor_absent_class",
+        "client.cache.anchor_floor_absent_class",
         &["event", "message", "volume", "candidate"],
     ),
     (
-        "client.anchor.hint_token_empty",
+        "client.cache.anchor_hint_token_empty",
         &["event", "message", "volume"],
     ),
     (
-        "client.anchor.hint_unpersistable",
+        "client.cache.anchor_hint_unpersistable",
         &["event", "message", "volume"],
     ),
     (

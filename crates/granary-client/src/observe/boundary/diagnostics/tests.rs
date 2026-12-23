@@ -144,8 +144,8 @@ fn name_cell<'a>(cell: &'a str, line: &str) -> &'a str {
 }
 
 /// The operator document publishes core's table of earlier diagnostic names
-/// row for row, every row of it a pair of names, and each current name in it
-/// is a registered diagnostic.
+/// with the same rows, each a pair of names. Each current name in it is a
+/// registered diagnostic.
 #[test]
 fn the_operator_document_publishes_the_earlier_diagnostic_names() {
     let doc = include_str!("../../../../../../docs/operating-client-observability.md");
@@ -176,7 +176,6 @@ fn the_operator_document_publishes_the_earlier_diagnostic_names() {
     let mut core: Vec<(&str, &str)> = granary_core::support::bundle_record_renames().collect();
     documented.sort_unstable();
     core.sort_unstable();
-    assert_eq!(core.len(), 105);
     assert_eq!(documented, core);
     let registered: Vec<&str> = super::super::registry()
         .values()

@@ -1517,14 +1517,17 @@ const EARLIER_KEY_SETS: [(&str, &str); 105] = [
 fn earlier_diagnostic_names_check_against_their_current_event() {
     let events: Vec<&str> = bundle_record_events().collect();
     let renames: Vec<(&str, &str)> = bundle_record_renames().collect();
-    assert_eq!(renames.len(), 105);
+    assert_eq!(renames.len(), EARLIER_KEY_SETS.len());
     let mut earlier: Vec<&str> = renames.iter().map(|(name, _)| *name).collect();
     let mut current: Vec<&str> = renames.iter().map(|(_, name)| *name).collect();
     earlier.sort_unstable();
     earlier.dedup();
     current.sort_unstable();
     current.dedup();
-    assert_eq!((earlier.len(), current.len()), (105, 105));
+    assert_eq!(
+        (earlier.len(), current.len()),
+        (renames.len(), renames.len())
+    );
     let pinned: Vec<&str> = EARLIER_KEY_SETS.iter().map(|(name, _)| *name).collect();
     assert_eq!(pinned, earlier, "every earlier name has a pinned key set");
     for (name, now) in &renames {
