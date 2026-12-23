@@ -6,6 +6,7 @@
 use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use granary_artifact_distribution::nix_release::stoppable_nix::{exit_status, stop_error};
 use nix::errno::Errno;
 use nix::libc;
 use nix::sys::signal::{SigSet, Signal};
@@ -62,12 +63,8 @@ impl Interrupts {
         if self.signal() == 0 {
             Ok(())
         } else {
-            Err(Self::stop_error())
+            Err(stop_error())
         }
-    }
-
-    pub(super) fn stop_error() -> io::Error {
-        io::Error::new(io::ErrorKind::Interrupted, "stop requested")
     }
 
     pub(super) fn claim_completion(&self) -> bool {
@@ -79,10 +76,6 @@ impl Interrupts {
             })
             .is_ok()
     }
-}
-
-pub(super) fn exit_status(signal: Signal) -> u8 {
-    u8::try_from(128 + signal as i32).unwrap_or(1)
 }
 
 static INTERRUPTS: Interrupts = Interrupts(AtomicI32::new(0));

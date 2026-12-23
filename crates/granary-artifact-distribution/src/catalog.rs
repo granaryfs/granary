@@ -106,6 +106,21 @@ impl Catalog {
     }
 }
 
+/// Reads `source` to its end or to one byte past `limit`.
+///
+/// A result longer than `limit` means that `source` exceeds it, which the
+/// caller refuses with its own diagnostic.
+///
+/// # Errors
+/// Returns an error if reading fails.
+pub fn read_one_past(source: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    source
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Read one bounded file from a trusted local directory.
 ///
 /// # Errors
@@ -115,8 +130,7 @@ pub fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 pub(crate) fn read_bounded_file(file: File) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    file.take(DATA_LIMIT + 1).read_to_end(&mut bytes)?;
+    let bytes = read_one_past(file, DATA_LIMIT)?;
     check_data_size(bytes.len())?;
     Ok(bytes)
 }
@@ -130,3 +144,6 @@ pub(crate) fn check_data_size(len: usize) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

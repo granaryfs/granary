@@ -154,6 +154,19 @@ fn refuses_crlf_and_other_control_bytes_in_cache_info() {
 }
 
 #[test]
+fn refuses_cache_info_over_its_size_limit() {
+    let (dir, plan) = cache();
+    for (len, reason) in [
+        (4096, "invalid nix-cache-info"),
+        (4097, "file exceeds 4096 bytes"),
+        (8192, "file exceeds 4096 bytes"),
+    ] {
+        fs::write(dir.0.join(CACHE_INFO), vec![b'x'; len]).unwrap();
+        assert_refusal(&dir.0, &plan, reason);
+    }
+}
+
+#[test]
 fn refuses_a_corrupted_signature_under_a_trusted_name() {
     let (dir, plan) = cache();
     let text = narinfo();
@@ -336,6 +349,30 @@ fn refuses_missing_extra_and_nonregular_entries_and_bad_bytes() {
         let (dir, plan) = cache();
         change(&dir.0);
         assert_refusal(&dir.0, &plan, reason);
+    }
+}
+
+#[test]
+fn a_regular_file_root_spelled_as_a_directory_keeps_the_os_error() {
+    let (dir, plan) = cache();
+    let file = dir.0.join("release-file");
+    fs::write(&file, b"").unwrap();
+    let not_a_directory = io::Error::from_raw_os_error(nix::libc::ENOTDIR).to_string();
+    for (spelling, reason) in [
+        (file.clone(), "expected a directory".to_owned()),
+        (dir.0.join("release-file/"), not_a_directory.clone()),
+        (dir.0.join("release-file/."), not_a_directory),
+    ] {
+        let error = run_check(&spelling, &plan).unwrap_err();
+        assert_eq!(
+            error.problems.first(),
+            Some(&ReleaseProblem {
+                path: ".".into(),
+                reason,
+            }),
+            "{}",
+            spelling.display()
+        );
     }
 }
 

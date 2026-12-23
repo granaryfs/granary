@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
@@ -15,7 +15,6 @@ use super::{
 };
 use crate::interrupts::tests::with_marker_observer;
 use granary_artifact_distribution::nix_release::release::DESCRIPTOR_FILE;
-use preflight::argv;
 
 #[path = "../../../nix_release/tests/cache_fixture.rs"]
 mod cache_fixture;
@@ -23,8 +22,12 @@ mod cache_fixture;
 #[path = "../../../nix_release/cache_url.rs"]
 mod cache_url;
 
-use cache_fixture::{NAME, NAR_BYTES, NAR_SRI, fake_nix_copy, trusted_public_key};
+#[path = "../../../nix_release/tests/scripted_nix.rs"]
+mod scripted_nix;
+
+use cache_fixture::{NAME, NAR_BYTES, fake_nix_copy, trusted_public_key};
 use cache_url::file_cache_url;
+use scripted_nix::{NixCase, ScriptedNix, path_info_answer};
 
 const ROOT_CLEANUP_ERROR: &str = "scripted root removal failure";
 const PATH_INFO_ERROR: &str = "scripted path-info failure";
@@ -551,20 +554,23 @@ impl ReleaseFixture {
         args: &mut Args,
         stop_after_dry_run: Option<&'a Interrupts>,
         verify: V,
-    ) -> Hosts<ScriptedNix<'a>, V> {
+    ) -> Hosts<ScriptedNix<PublisherCase<'a>>, V> {
         args.key_seed.clone_from(&self.seed);
         args.output_dir.clone_from(&self.out);
         args.roots = vec![StoreBasename::parse(NAME).unwrap()];
         args.trusted_public_keys = vec![trusted_public_key()];
         Hosts {
-            nix: ScriptedNix {
-                link: None,
-                release: self.out.join("release"),
-                leak: self.leak,
-                fail_dry_run: self.fail_dry_run,
-                stop_after_dry_run,
-                nix_version_runs: &self.nix_version_runs,
-            },
+            nix: ScriptedNix::new(
+                &args.roots,
+                path_info_answer(&[(NAME, &[NAME])]),
+                PublisherCase {
+                    release: self.out.join("release"),
+                    leak: self.leak,
+                    fail_dry_run: self.fail_dry_run,
+                    stop_after_dry_run,
+                    nix_version_runs: &self.nix_version_runs,
+                },
+            ),
             gran: GranProcess::new(self.gran.clone()),
             verify,
         }
@@ -595,8 +601,7 @@ fn only_gc_root(out: &Path) -> PathBuf {
 }
 
 #[derive(Clone)]
-struct ScriptedNix<'a> {
-    link: Option<PathBuf>,
+struct PublisherCase<'a> {
     release: PathBuf,
     leak: Option<PreflightPhase>,
     fail_dry_run: bool,
@@ -604,80 +609,28 @@ struct ScriptedNix<'a> {
     nix_version_runs: &'a Cell<usize>,
 }
 
-impl NixHost for ScriptedNix<'_> {
-    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
-        let root = StoreBasename::parse(NAME).unwrap();
-        let stdout = match (program, args.first().and_then(|arg| arg.to_str())) {
-            (Program::Nix | Program::NixStore, Some("--version")) => {
-                if program == Program::Nix {
-                    self.nix_version_runs.set(self.nix_version_runs.get() + 1);
-                }
-                return Ok(qualified_version(program, args));
-            }
-            (Program::NixStore, Some("--add-root")) => {
-                let link = PathBuf::from(args.get(1).unwrap());
-                assert_eq!(args, argv::add_root(&link, &root));
-                symlink(root.store_path(), &link)?;
-                let stdout = format!("{}\n", link.display());
-                assert!(self.link.replace(link).is_none());
-                stdout
-            }
-            (Program::NixStore, Some("--query")) => {
-                assert_eq!(args, argv::query_roots(&root));
-                format!(
-                    "{} -> {}\n",
-                    self.link.as_ref().unwrap().display(),
-                    root.store_path()
-                )
-            }
-            (Program::Nix, Some("path-info")) => {
-                assert_eq!(args, argv::path_info(&[root]));
-                if self.fail_dry_run {
-                    return Err(io::Error::other(PATH_INFO_ERROR));
-                }
-                serde_json::json!({
-                    "version": 2,
-                    "storeDir": "/nix/store",
-                    "info": {
-                        NAME: {
-                            "version": 2,
-                            "storeDir": "/nix/store",
-                            "narHash": NAR_SRI,
-                            "narSize": NAR_BYTES.len(),
-                            "references": [NAME],
-                        }
-                    }
-                })
-                .to_string()
-            }
-            (Program::Nix, Some("hash")) => {
-                let stage = self.release.with_file_name("stage");
-                assert_eq!(args, argv::hash_path(&stage.join(NAME)));
-                format!("{NAR_SRI}\n")
-            }
-            (Program::Nix, Some("copy")) => {
-                fake_nix_copy(&self.release, program, args);
-                String::new()
-            }
-            _ => panic!("unexpected {program:?} command: {args:?}"),
-        };
-        Ok(CommandOutput {
-            status: Some(0),
-            stdout: stdout.into_bytes(),
-            stderr: Vec::new(),
-        })
+impl NixCase for PublisherCase<'_> {
+    fn during(&mut self, program: Program, step: &str) -> io::Result<()> {
+        if program == Program::Nix && step == "--version" {
+            self.nix_version_runs.set(self.nix_version_runs.get() + 1);
+        }
+        if self.fail_dry_run && step == "path-info" {
+            return Err(io::Error::other(PATH_INFO_ERROR));
+        }
+        Ok(())
     }
 
-    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<u64> {
+    fn other(&mut self, program: Program, args: &[OsString]) {
+        fake_nix_copy(&self.release, program, args);
+    }
+
+    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<()> {
         assert_eq!(object.as_str(), NAME);
         assert_eq!(dest, self.release.with_file_name("stage").join(NAME));
-        fs::write(dest, NAR_BYTES)?;
-        Ok(u64::try_from(NAR_BYTES.len()).unwrap())
+        fs::write(dest, NAR_BYTES)
     }
 
     fn remove_root(&mut self, link: &Path) -> io::Result<()> {
-        let held = self.link.take().unwrap();
-        assert_eq!(held, link);
         let phase = if self.release.is_dir() {
             PreflightPhase::Stage
         } else {
