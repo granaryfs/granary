@@ -37,7 +37,7 @@ Run these from the repository root. See [development setup](docs/dev-environment
 
 ## Before you write a helper
 
-Implementers follow [rules 20–22](docs/coding-standards.md#must): reuse existing code, name new items for their contract and choose the function whose contract fits. Search before adding a function, type, trait or test helper. Search even for inline code in a function or test that builds a struct, maps an enum to names, or parses or formats a value. Those few lines are a helper too.
+Implementers follow [rules 20–22](docs/coding-standards.md#rule-20): reuse existing code, name new items for their contract and choose the function whose contract fits. Search before adding a function, type, trait or test helper. Search even for inline code in a function or test that builds a struct, maps an enum to names, or parses or formats a value. Those few lines are a helper too.
 
 - Search by the types the code takes or returns, not only by the name you would choose. Find
   candidate signatures with `rg -n -U '\bfn\s+\w+[^{;]*\bRequestHead\b' crates/ xtask/`. For a
@@ -97,7 +97,7 @@ Implementers follow [rules 20–22](docs/coding-standards.md#must): reuse existi
 
 Add a test for each behaviour change and show that it fails against the old behaviour and passes with the change. Run the local check and report any checks you could not run.
 
-Check your diff against [rules 18–22](docs/coding-standards.md#must). Put code with the invariant it maintains. Look for partial copies that skip a required step and follow the [helper reuse rules](#before-you-write-a-helper). For each new public or crate-visible name, show the closest existing names and explain any difference in the change report, as rule 21 asks. Check that each function you call or write meets rule 22. Check comments against current behaviour and follow the surrounding code's conventions.
+Check your diff against [rules 18–22](docs/coding-standards.md#rule-18). Put code with the invariant it maintains. Look for partial copies that skip a required step and follow the [helper reuse rules](#before-you-write-a-helper). For each new public or crate-visible name, show the closest existing names and explain any difference in the change report, as rule 21 asks. Check that each function you call or write meets rule 22. Check comments against current behaviour and follow the surrounding code's conventions.
 
 The CI-enforced consistency pass is being built in [issue #204](https://github.com/granaryfs/granary/issues/204). This file will point to its steps when it lands.
 
