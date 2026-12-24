@@ -96,7 +96,9 @@ fn tree(f: &Fixture, root: &[u8]) -> BTreeMap<String, Option<Vec<u8>>> {
     })
     .collect()
 }
-async fn sync(f: &Fixture, target: SyncTarget) -> Result<(), CoordinationError> {
+
+/// Wait for a sync of the target with the default options.
+pub(super) async fn sync(f: &Fixture, target: SyncTarget) -> Result<(), CoordinationError> {
     f.engine.sync(target, SyncOptions::default()).wait().await
 }
 

@@ -432,6 +432,8 @@ impl<P: OverlayIo> WritableStore<P> {
         Ok(())
     }
 
+    /// Release an unsent lane and its remaining reservations. Retention can
+    /// release the snapshot before recording the durable boundary.
     #[expect(
         clippy::redundant_closure_for_method_calls,
         reason = "the transaction facade requires a higher-ranked lifetime; a method pointer does not compile"
@@ -449,7 +451,13 @@ impl<P: OverlayIo> WritableStore<P> {
         {
             return Err(refused("SyncCommitUnresolved"));
         }
-        if let Some(snapshot) = snapshot {
+        if let Some(snapshot) = snapshot
+            && self
+                .overlay
+                .as_ref()
+                .ok_or_else(|| refused("IntentReplayPending"))?
+                .sync_boundary_held(snapshot)?
+        {
             self.release_sync_boundary(snapshot)?;
         }
         self.release_projected_commit(charge)?;

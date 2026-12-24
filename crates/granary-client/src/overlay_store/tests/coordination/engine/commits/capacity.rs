@@ -918,24 +918,25 @@ async fn a_cap_raised_after_a_refused_commit_makes_it_eligible_and_it_commits() 
     );
 }
 
-#[tokio::test]
-async fn a_commit_whose_capture_fits_but_whose_boundary_record_does_not_backs_off() {
+/// Fill the overlay with ordinary writes while construction is parked at
+/// the requested point. Optionally fail the next overlay charge measurement.
+async fn construct_while_filling_overlay(
+    point: (&'static str, &'static str),
+    room: u64,
+    fail_measurement: bool,
+) -> (Fixture, u64, Result<(), String>) {
     let f = Fixture::new().await;
     f.create("dirty", b"dirty bytes");
     let s = summary(&f);
-    // Room for the capture and its graph charge, plus room that writes in
-    // the capture window fill before the durable boundary is recorded.
-    reopen_capped(
-        &f,
-        s.charged_bytes + s.reserved_bytes + s.captured_bytes + 65_536,
-    );
+    let cap = s.charged_bytes + s.reserved_bytes + s.captured_bytes + room;
+    reopen_capped(&f, cap);
     let faults = f.store.lock().unwrap().fault_control();
-    faults.arm("sync.commit", "captured", 1, FaultAction::Block);
+    faults.arm(point.0, point.1, 1, FaultAction::Block);
     let mut constructing = Box::pin(
         f.engine
             .construct_commit(SyncOptions::default(), &mut Entropy(70)),
     );
-    let mut entered = Box::pin(fired(&faults, "sync.commit", "captured"));
+    let mut entered = Box::pin(fired(&faults, point.0, point.1));
     std::future::poll_fn(|cx| {
         assert!(constructing.as_mut().poll(cx).is_pending());
         entered.as_mut().poll(cx)
@@ -955,8 +956,20 @@ async fn a_commit_whose_capture_fits_but_whose_boundary_record_does_not_backs_of
             Err(error) => panic!("filler write: {error:?}"),
         }
     }
+    if fail_measurement {
+        f.io.0.lock().unwrap().fail = Some("entries");
+    }
     faults.resume();
-    let refused = constructing.await.map(|_| ()).map_err(|e| format!("{e:?}"));
+    let result = constructing.await.map(|_| ()).map_err(|e| format!("{e:?}"));
+    assert!(offset > 0, "filler wrote no bytes");
+    (f, cap, result)
+}
+
+/// Filling the overlay before payload verification backs off and releases the lane.
+#[tokio::test]
+async fn a_commit_refused_on_an_overlay_filled_after_its_capture_backs_off() {
+    let (f, cap, refused) =
+        construct_while_filling_overlay(("sync.commit", "captured"), 65_536, false).await;
     let now = TokioSyncRuntime.now();
     let state = coalesce(&f, now + Duration::from_mins(1));
     assert_eq!(
@@ -966,8 +979,160 @@ async fn a_commit_whose_capture_fits_but_whose_boundary_record_does_not_backs_of
             0,
             CoalesceState::WaitUntil(Some(now + Duration::from_mins(1) + BACKOFF)),
         ),
-        "filled {offset} bytes"
     );
+    let held = f.engine.workspace_held_for_test();
+    reopen_capped(&f, cap * 2);
+    assert_eq!((held, refused_commit(&f).await), (0, Ok(())));
+}
+
+/// After payload verification, releasing the snapshot frees room for the
+/// boundary. Measuring that room can still fail before the journal write.
+#[tokio::test]
+async fn a_failed_boundary_capacity_measurement_on_a_full_overlay_releases_the_lane() {
+    for fail in [false, true] {
+        let (f, cap, result) =
+            construct_while_filling_overlay(("sync.upload", "before"), 5 * 1_048_576, fail).await;
+        if fail {
+            let error = result.unwrap_err();
+            assert!(error.contains("model injected I/O"), "{error}");
+            let held = f.engine.workspace_held_for_test();
+            reopen_capped(&f, cap * 2);
+            assert_eq!((held, refused_commit(&f).await), (0, Ok(())));
+        } else {
+            result.unwrap();
+            assert_eq!(f.engine.commit_lane_for_test(), (false, true));
+        }
+    }
+}
+
+/// Count the writer reads up to the boundary append in a successful construction.
+async fn writer_reads_before_boundary() -> usize {
+    let f = Fixture::new().await;
+    f.create("dirty", b"uncommitted");
+    let journal = budget::paths(&f).0;
+    let writer = journal.with_file_name("writer");
+    f.io.0.lock().unwrap().trace.clear();
+    refused_commit(&f).await.unwrap();
+    assert_eq!(f.engine.commit_lane_for_test(), (false, true));
+    let model = f.io.0.lock().unwrap();
+    let append = model
+        .trace
+        .iter()
+        .rposition(|(op, path)| op == "write" && *path == journal)
+        .expect("boundary append");
+    model.trace[..append]
+        .iter()
+        .filter(|(op, path)| op == "read" && *path == writer)
+        .count()
+}
+
+/// The flush and the boundary append each check the writer, on opposite
+/// sides of snapshot release. Either read can fail without poisoning the store.
+async fn writer_read_error(after_release: bool) {
+    let reads = writer_reads_before_boundary().await;
+    let f = Fixture::new().await;
+    let stage = f.create("dirty", b"uncommitted");
+    let initial = projected::reservations(&f);
+    let journal = budget::paths(&f).0;
+    let read_from_end = if after_release { 1 } else { 2 };
+    {
+        let mut model = f.io.0.lock().unwrap();
+        model.trace.clear();
+        model.fail = Some("read");
+        model.fail_path = Some(journal.with_file_name("writer"));
+        model.fail_skip = reads.checked_sub(read_from_end).unwrap();
+    }
+    let error = refused_commit(&f).await.unwrap_err();
+    assert!(error.contains("model injected I/O"), "{error}");
+    // The journal sync ends the flush immediately before snapshot release.
+    // Cancellation reads the journal without syncing it.
+    let barrier = ("sync".into(), journal);
+    assert_eq!(
+        f.io.0.lock().unwrap().trace.contains(&barrier),
+        after_release
+    );
+    assert_eq!(
+        (
+            f.engine.workspace_held_for_test(),
+            projected::lane_closed(&f),
+            projected::reservations(&f)
+        ),
+        (0, false, initial)
+    );
+    complete_snapshot::sync(&f, SyncTarget::Stage(stage))
+        .await
+        .unwrap();
+    refused_commit(&f).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_writer_read_error_before_snapshot_release_frees_the_lane() {
+    writer_read_error(false).await;
+}
+
+#[tokio::test]
+async fn a_writer_read_error_after_snapshot_release_frees_the_lane() {
+    writer_read_error(true).await;
+}
+
+/// A foreign writer leaves the lane and its charge intact both before
+/// and after snapshot release.
+#[tokio::test]
+async fn cancelling_an_unsent_commit_after_snapshot_release_reopens_admission() {
+    let f = Fixture::new().await;
+    f.create("dirty", b"uncommitted");
+    let initial = projected::reservations(&f);
+    let mut previous = 0;
+    for released in [false, true] {
+        let mut local = f.store.lock().unwrap();
+        let serial = local.close_sync_admission().unwrap();
+        let (_, charge, snapshot) = local
+            .capture_commit(serial, SyncOptions::default().workspace_bytes, true)
+            .unwrap();
+        let boundary = snapshot.unwrap();
+        assert!(boundary.id() > previous);
+        previous = boundary.id();
+        if released {
+            local.release_sync_boundary(&boundary).unwrap();
+        }
+        let captured = local.overlay_captured_for_test().unwrap();
+        let mut foreign = boundary.clone();
+        foreign.header.writer = [99; 16];
+        let result = local.cancel_unsent_commit(serial, Some(&foreign), charge);
+        assert!(
+            matches!(
+                result,
+                Err(CoordinationError::Overlay(OverlayError::Refused(
+                    "sync boundary context"
+                )))
+            ),
+            "released={released}, foreign cancellation={result:?}"
+        );
+        local.check_commit_lane(serial).unwrap();
+        assert_eq!(local.overlay_captured_for_test(), Some(captured));
+        local
+            .cancel_unsent_commit(serial, Some(&boundary), charge)
+            .unwrap();
+        assert!(local.sync_admission_open().unwrap());
+        drop(local);
+        assert_eq!(projected::reservations(&f), initial);
+    }
+}
+
+#[tokio::test]
+async fn a_poisoned_snapshot_flush_keeps_the_commit_lane() {
+    let f = Fixture::new().await;
+    f.create("dirty", b"uncommitted");
+    let faults = f.store.lock().unwrap().fault_control();
+    faults.arm("overlay.journal.pre_sync", "before", 1, FaultAction::Fail);
+    assert!(refused_commit(&f).await.is_err());
+    assert_eq!(faults.fired().len(), 1);
+    assert!(matches!(
+        f.store.lock().unwrap().sync_admission_open(),
+        Err(CoordinationError::Refused("IntentPersistencePoisoned"))
+    ));
+    assert!(projected::lane_closed(&f));
+    assert!(f.engine.construction_for_test().is_some());
 }
 
 #[tokio::test]

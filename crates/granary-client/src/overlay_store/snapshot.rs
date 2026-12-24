@@ -1002,15 +1002,24 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.validate_sync_boundary(boundary)
     }
 
-    fn validate_sync_owner(&self, boundary: &SyncBoundary) -> Result<(), OverlayError> {
+    /// Check the seal's owner and report whether its id is still held.
+    /// An open overlay never reuses an issued capture id.
+    pub(crate) fn sync_boundary_held(&self, boundary: &SyncBoundary) -> Result<bool, OverlayError> {
         let journal = self.journal.lock().map_err(Self::lock_error)?;
         if boundary.incarnation != journal.incarnation
             || boundary.scope != self.scope
             || boundary.volume != self.config.volume
             || boundary.instance != self.config.instance
             || boundary.header.writer != self.writer.writer
-            || !self.versions.boundaries.contains_key(&boundary.id)
         {
+            return Err(OverlayError::refused("sync boundary context"));
+        }
+        Ok(self.versions.boundaries.contains_key(&boundary.id))
+    }
+
+    /// Check the seal's owner and live id even when the base has changed.
+    fn validate_sync_owner(&self, boundary: &SyncBoundary) -> Result<(), OverlayError> {
+        if !self.sync_boundary_held(boundary)? {
             return Err(OverlayError::refused("sync boundary context"));
         }
         Ok(())

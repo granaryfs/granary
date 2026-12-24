@@ -18,11 +18,12 @@ impl RecoveryDelay for CeilingDelay {
     }
 }
 
+/// The fixture's overlay journal and retained submission paths.
 #[expect(
     clippy::used_underscore_binding,
     reason = "the fixture retains its control root for the engine lifetime; evidence reads use that exact root"
 )]
-fn paths(f: &Fixture) -> (std::path::PathBuf, std::path::PathBuf) {
+pub(super) fn paths(f: &Fixture) -> (std::path::PathBuf, std::path::PathBuf) {
     let local = f.store.lock().unwrap();
     let scope = local.snapshot().scope.digest().unwrap();
     let volume = local.snapshot().volume.as_str();

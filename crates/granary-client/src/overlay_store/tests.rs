@@ -53,6 +53,7 @@ struct Model {
     trace: Vec<(String, PathBuf)>,
     fail: Option<&'static str>,
     fail_path: Option<PathBuf>,
+    fail_skip: usize,
     grow_after_read: Option<PathBuf>,
     short_read_at: Option<u64>,
     read_error_at: Option<u64>,
@@ -166,10 +167,15 @@ impl SimIo {
         let m = self.0.lock().unwrap();
         m.files.get(m.names.get(p).unwrap()).unwrap().0.clone()
     }
+    /// Trace the operation and fail once after skipping the requested matches.
     fn operation(&self, op: &str, p: &Path) -> io::Result<()> {
         let mut m = self.0.lock().unwrap();
         m.trace.push((op.into(), p.into()));
         if m.fail == Some(op) && m.fail_path.as_deref().is_none_or(|path| path == p) {
+            if m.fail_skip > 0 {
+                m.fail_skip -= 1;
+                return Ok(());
+            }
             m.fail = None;
             m.fail_path = None;
             return Err(io::Error::other("model injected I/O"));
