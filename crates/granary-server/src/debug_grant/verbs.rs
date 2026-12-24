@@ -184,14 +184,7 @@ pub(super) fn mutate_on(
     if decode_grant(encoded.as_bytes()).as_ref() != Ok(&grant) {
         return Err(Error::Refused("self-check"));
     }
-    protected_replace::publish(
-        ops,
-        &protected,
-        (TEMP, NAME),
-        encoded.as_bytes(),
-        current.is_none(),
-        &STAGES,
-    )?;
+    protected_replace::publish(ops, &protected, (TEMP, NAME), encoded.as_bytes(), &STAGES)?;
     drop(lock);
     Ok(grant)
 }

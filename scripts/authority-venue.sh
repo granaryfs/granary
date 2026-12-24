@@ -40,8 +40,8 @@
 #      f. the enrollment verbs' traced workload (a first mint, a revoke)
 #         under `strace -f -y`, checked by the same script's enrollment
 #         mode: ENROLLMENT.tmp created O_EXCL, written, synced, renamed
-#         over ENROLLMENT, the directory synced, the parent too on the
-#         first mint, and only then the verb's return;
+#         over ENROLLMENT, the directory synced, then its parent, and
+#         only then the verb's return;
 #      g. tmpfs: an enrollment directory on a tmpfs refused by the walk
 #         without the acknowledgement, and a tmpfs ancestor accepted;
 #      i. the shipped authority binary process suite, including a second

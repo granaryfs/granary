@@ -456,7 +456,15 @@ fn durable_faults() {
         let expected = match fault {
             1 => vec!["lock", "file-sync"],
             2 | 3 => vec!["lock", "file-sync", "rename"],
-            _ => vec!["lock", "file-sync", "rename", "directory-sync"],
+            4 => vec!["lock", "file-sync", "rename", "directory-sync"],
+            // The directory, then its parent.
+            _ => vec![
+                "lock",
+                "file-sync",
+                "rename",
+                "directory-sync",
+                "directory-sync",
+            ],
         };
         let locked = calls.iter().find_map(|call| {
             if let Call::Lock { ino } = call {

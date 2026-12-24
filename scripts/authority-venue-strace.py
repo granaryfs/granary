@@ -26,8 +26,7 @@ listed below.
                   then a revoke, with STATE_DIR the enrollment directory:
                   each verb creates ENROLLMENT.tmp with O_CREAT|O_EXCL,
                   writes it, syncs it, renames it over ENROLLMENT, syncs the
-                  directory, and (the first mint only, the file missing)
-                  then syncs the directory's parent; and returns only after
+                  directory, then the directory's parent; and returns only after
                   (the run marks each return by creating
                   `enroll-returned-<verb>` in its control directory).
                   ENROLLMENT is never written in place; every sync
@@ -233,8 +232,8 @@ def check_failed(events, state):
 
 RENAME = re.compile(r'^(-?\d+|AT_FDCWD)(?:<([^>]*)>)?, "((?:[^"\\]|\\.)*)", (-?\d+|AT_FDCWD)(?:<([^>]*)>)?, "((?:[^"\\]|\\.)*)"')
 RETURNED = "enroll-returned-"
-# The workload's verbs in order, and whether each found the file missing.
-ENROLL_VERBS = [("mint", True), ("revoke", False)]
+# The workload's verbs in order: the file is missing for the first only.
+ENROLL_VERBS = ["mint", "revoke"]
 
 
 def check_enrollment(events, d):
@@ -258,19 +257,16 @@ def check_enrollment(events, d):
             verb = next(p for p in e["paths"] if p.rsplit("/", 1)[-1].startswith(RETURNED)).rsplit("/", 1)[-1][len(RETURNED):]
             shown.append(f"{i:5} RETURNED {verb}")
             expected = next(verbs, None)
-            if expected is None or expected[0] != verb:
+            if expected != verb:
                 fail.append(f"verb {verb} returned at {i}; expected {expected}")
                 seg = fresh()
                 continue
-            first = expected[1]
             if seg["renamed"] is None:
                 fail.append(f"{verb}: returned at {i} with no rename of ENROLLMENT.tmp over ENROLLMENT")
             if seg["dir_synced"] is None:
                 fail.append(f"{verb}: returned at {i} before the enrollment directory's sync")
-            if first and seg["parent_synced"] is None:
-                fail.append(f"{verb}: the file was missing, and it returned at {i} before the parent's sync")
-            if not first and seg["parent_synced"] is not None:
-                fail.append(f"{verb}: the file existed, yet the parent was synced at {seg['parent_synced']}")
+            if seg["parent_synced"] is None:
+                fail.append(f"{verb}: returned at {i} before the parent's sync")
             done.append(verb)
             seg = fresh()
             continue
@@ -336,7 +332,7 @@ def check_enrollment(events, d):
                 if seg["dir_synced"] is not None or seg["renamed"] is not None:
                     fail.append(f"a second rename over ENROLLMENT in one verb, at {i}")
                 seg["renamed"] = i
-    left = [v for v, _ in verbs]
+    left = list(verbs)
     if left:
         fail.append(f"verbs that never returned: {left}")
     if seg["renamed"] is not None:

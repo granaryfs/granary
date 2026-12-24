@@ -3,7 +3,7 @@
 
 //! Descriptor-relative publication shared by local protected-file verbs.
 //! Policy and codec self-checks belong to the caller. The caller holds the
-//! directory flock through read, construction, publication and final sync.
+//! directory flock through read, construction, publication and final syncs.
 
 use std::fs::File;
 use std::io;
@@ -85,22 +85,16 @@ pub(crate) fn prepare(
     directory: &ProtectedDir,
     names: (&str, &str),
     stages: &Stages,
-) -> Result<bool, ReplaceError> {
-    let mut missing = false;
+) -> Result<(), ReplaceError> {
     for name in [names.0, names.1] {
         match ops.stat_at(&directory.dir, name) {
             Ok(stat) => judge_file(&stat, directory.owner())
                 .map_err(|_| unwritten(stages.cleanup)(io::Error::other("unsafe support name")))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if name == names.1 {
-                    missing = true;
-                }
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(unwritten(stages.cleanup)(error)),
         }
     }
-    cleanup(ops, directory, names.0, stages)?;
-    Ok(missing)
+    cleanup(ops, directory, names.0, stages)
 }
 
 pub(crate) fn cleanup(
@@ -119,12 +113,15 @@ pub(crate) fn cleanup(
 /// Publish bytes already self-checked by the caller, while it holds the lock.
 /// Rename errors are uncertain: an injected or filesystem error may follow
 /// the actual rename. Before rename, a failed temporary is removed best-effort.
+///
+/// Every publication syncs the parent too. A file already at the destination
+/// does not prove that the directory's own entry is durable: the publication
+/// that created the file may have failed, or been killed, before that sync.
 pub(crate) fn publish(
     ops: &impl DirOps,
     protected: &ProtectedDir,
     names: (&str, &str),
     bytes: &[u8],
-    was_missing: bool,
     stages: &Stages,
 ) -> Result<(), ReplaceError> {
     let (temp_name, name) = names;
@@ -153,11 +150,8 @@ pub(crate) fn publish(
     }
     ops.sync_dir(&protected.dir)
         .map_err(uncertain(stages.dir_sync))?;
-    if was_missing {
-        ops.sync_dir(&protected.parent)
-            .map_err(uncertain(stages.parent_sync))?;
-    }
-    Ok(())
+    ops.sync_dir(&protected.parent)
+        .map_err(uncertain(stages.parent_sync))
 }
 
 /// The effective uid was supplied through `DirOps` at the protected walk.
