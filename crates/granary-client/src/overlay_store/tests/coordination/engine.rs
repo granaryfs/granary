@@ -91,6 +91,9 @@ struct Content {
     /// is notified.
     hold_lost: AtomicBool,
     lost_release: Notify,
+    /// Hold the result of the nth blocking submission from now.
+    hold_blocking: AtomicU64,
+    blocking_hold: crate::overlay_store::tests::publish_hold::PublishHold,
 }
 
 type AfterSleep = Box<dyn FnMut() + Send>;
@@ -107,7 +110,9 @@ impl GrainSource for Content {
         if self.unavailable.load(Ordering::Relaxed) {
             return Err(GrainSourceError::Backend("unavailable fixture".into()));
         }
-        if let Some((entered, release)) = self.pause_get.lock().unwrap().take() {
+        // Drop the slot's guard before waiting, so other reads pass.
+        let pause = self.pause_get.lock().unwrap().take();
+        if let Some((entered, release)) = pause {
             entered.notify_one();
             let (lock, wake) = &*release;
             let ready = lock.lock().unwrap();
@@ -534,6 +539,7 @@ impl SyncRuntime for TrackedRuntime {
             result
         }
     }
+    /// Run the work on a blocking worker before any armed delay or panic.
     fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
@@ -546,8 +552,16 @@ impl SyncRuntime for TrackedRuntime {
             content.blocking_finished.notify_one();
             result
         });
+        let hold = self
+            .0
+            .hold_blocking
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            == Ok(1);
         async move {
             let result = blocking.await;
+            if hold {
+                panics.blocking_hold.hold().await;
+            }
             assert!(
                 !panics.panic_blocking.swap(false, Ordering::AcqRel),
                 "fixture operation panics"
@@ -2559,5 +2573,97 @@ async fn stage_floor_wait_refuses_expired_bound_even_when_floor_is_clear() {
     assert!(
         matches!(result, Err(CoordinationError::Refused("SyncDeadline"))),
         "expired wait succeeded on a clear floor: {result:?}"
+    );
+}
+
+/// Return B's result with A's reply held and C's receipt arriving either
+/// during B's validation or after B has replied.
+async fn overlapping_fsyncs(
+    during_validation: bool,
+    expire: bool,
+) -> Result<(), CoordinationError> {
+    let f = Fixture::new().await;
+    let [first, second, third] = ["a", "b", "c"].map(|name| f.create(name, name.as_bytes()));
+    let deadline = TokioSyncRuntime.now() + Duration::from_secs(5);
+    let held_sync = async |stage| {
+        f.remote.hold_first.store(true, Ordering::Relaxed);
+        let waiter = f
+            .engine
+            .sync(SyncTarget::Stage(stage), SyncOptions::default());
+        TokioSyncRuntime
+            .timeout_at(deadline, f.remote.entered.notified())
+            .await
+            .expect("registration sent");
+        waiter
+    };
+    let a = held_sync(first).await;
+    let b = held_sync(second).await;
+
+    // B covers A. Pause validation of their answers outside the store lock.
+    let paused = Arc::new(Notify::new());
+    let resume = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    *f.content.pause_get.lock().unwrap() = Some((paused.clone(), resume.clone()));
+    f.remote.release.notify_last();
+    TokioSyncRuntime
+        .timeout_at(deadline, paused.notified())
+        .await
+        .expect("B validating");
+
+    let c = held_sync(third).await;
+    if during_validation {
+        // The first job runs the `after_response` fault point. Hold the second
+        // job's result after it saves C's receipt so C cannot drain for B.
+        f.content.hold_blocking.store(2, Ordering::Release);
+        f.remote.release.notify_last();
+        TokioSyncRuntime
+            .timeout_at(deadline, f.content.blocking_hold.entered(1))
+            .await
+            .expect("C saved its receipt");
+        assert!(f.pending_registrations().is_empty());
+    }
+    f.content.expired.store(expire, Ordering::Relaxed);
+    *resume.0.lock().unwrap() = true;
+    resume.1.notify_one();
+
+    let result = TokioSyncRuntime
+        .timeout_at(deadline, b.wait())
+        .await
+        .expect("B replied");
+    if during_validation {
+        f.content.blocking_hold.release();
+    } else {
+        f.remote.release.notify_last();
+    }
+    TokioSyncRuntime
+        .timeout_at(deadline, c.wait())
+        .await
+        .expect("C replied")
+        .unwrap();
+    TokioSyncRuntime
+        .timeout_at(deadline, a.wait())
+        .await
+        .expect("A covered")
+        .unwrap();
+    f.remote.release.notify_one();
+    f.settled().await;
+    result
+}
+
+#[tokio::test]
+async fn overlapping_fsyncs_finish_when_the_newer_receipt_follows_validation() {
+    overlapping_fsyncs(false, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn overlapping_fsyncs_revalidate_a_newer_covering_receipt() {
+    overlapping_fsyncs(true, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn overlapping_fsyncs_stop_revalidation_at_the_original_deadline() {
+    let result = overlapping_fsyncs(true, true).await;
+    assert!(
+        matches!(result, Err(CoordinationError::Refused("SyncDeadline"))),
+        "expired completion retry: {result:?}"
     );
 }
