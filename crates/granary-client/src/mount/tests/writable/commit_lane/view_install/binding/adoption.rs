@@ -529,6 +529,70 @@ fn adoption_refuses_a_head_it_cannot_verify_or_serve_and_keeps_serving() {
     );
 }
 
+/// A head that adds 510 directories, held in fewer than 20 structure
+/// objects, is refused once its entries exceed the mount's workspace, with
+/// nothing changed and before the install gate is entered. The same head
+/// installs under the default workspace.
+/// Case count 2.
+#[test]
+fn adoption_refuses_a_head_whose_entries_exceed_the_workspace() {
+    fn nest(dir: &std::path::Path, levels: u32) {
+        if levels == 0 {
+            return;
+        }
+        for name in ["l", "r"] {
+            let child = dir.join(name);
+            std::fs::create_dir(&child).unwrap();
+            nest(&child, levels - 1);
+        }
+    }
+    let mut observed = Vec::new();
+    for workspace in [Some(65_536), None] {
+        let fixture = BoundMount::new();
+        publish_head(&fixture.tree, &fixture.runtime, FILE_CONTENT, |source| {
+            nest(source, 8);
+        });
+        let head = fixture.tree.seq + 1;
+        assert!(
+            structure_nodes(&fixture.tree, &fixture.runtime, head).len() < 20,
+            "premise: the 510 added directories share their nodes"
+        );
+        if let Some(bytes) = workspace {
+            fixture
+                .mediator()
+                .with(|local| {
+                    local.construction_workspace_bytes = bytes;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let before = fixture.untouched(head);
+        let result = fixture.adopt(head);
+        observed.push((
+            outcome(&result),
+            fixture.untouched(head) == before,
+            fixture.gate.attempts.load(Ordering::SeqCst) == 0,
+            fixture.read(b"sub/g.txt"),
+        ));
+    }
+    let served = || Some(Ok(FILE_CONTENT.to_vec()));
+    assert_eq!(
+        observed,
+        vec![
+            (
+                outcome(&Ok(Adopted::Refused {
+                    cause: crate::sync::refused("SyncWorkspaceExhausted")
+                })),
+                true,
+                true,
+                served(),
+            ),
+            (outcome(&Ok(Adopted::Installed)), false, false, served()),
+        ],
+        "(outcome, nothing changed, no gate attempt, a clean read served)"
+    );
+}
+
 /// Publish, at the seq after `seq`, the root at `seq` with a FIFO added to
 /// its root directory: a leaf new to every view, framed in a bin of its own
 /// that the head's binmap maps. Its seq.

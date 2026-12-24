@@ -1208,13 +1208,24 @@ pub(crate) fn build_landed_entries(
     entries: &[crate::OverlayEntry],
     source: &impl SyncContent,
 ) -> Result<Vec<crate::OverlayEntry>, CoordinationError> {
+    build_landed_entries_charged(root, entries, source, &mut |_| Ok(()))
+}
+
+/// [`build_landed_entries`], also giving `charge` each entry before it is
+/// kept, for a tree whose expansion nothing has bounded yet.
+pub(crate) fn build_landed_entries_charged(
+    root: GrainId,
+    entries: &[crate::OverlayEntry],
+    source: &impl SyncContent,
+    charge: &mut dyn FnMut(&crate::OverlayEntry) -> Result<(), CoordinationError>,
+) -> Result<Vec<crate::OverlayEntry>, CoordinationError> {
     granary_core::manifest::validate_dir_tree(&root, &|id| source.get(id).ok())
         .map_err(|_| refused("SyncCommitManifest"))?;
     let index: std::collections::BTreeMap<_, _> = entries
         .iter()
         .map(|entry| (entry.path.as_slice(), entry))
         .collect();
-    crate::writable_store::capture::overlay_base_entries(
+    crate::writable_store::capture::overlay_base_entries_charged(
         source,
         root,
         &|path, kind| {
@@ -1228,6 +1239,7 @@ pub(crate) fn build_landed_entries(
                 .map_err(|_| refused("SyncCommitManifest"))?;
             source.remember_payload(GrainId::of(&payload), size, grains)
         },
+        charge,
         &|| refused("SyncCommitNamespace"),
     )
 }

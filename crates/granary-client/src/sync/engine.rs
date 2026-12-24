@@ -3432,6 +3432,7 @@ mod commit;
 #[cfg(test)]
 pub(crate) use commit::Resumed;
 pub(crate) use commit::{
-    CommitDrive, RuntimeSeams, build_landed_entries, commit_send_budget, terminal_non_landing,
+    CommitDrive, RuntimeSeams, build_landed_entries_charged, commit_send_budget,
+    terminal_non_landing,
 };
 pub use commit::{LiveEnd, RetainedCommit};

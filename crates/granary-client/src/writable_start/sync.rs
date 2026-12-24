@@ -956,8 +956,10 @@ pub(crate) type AdoptionVerdict = Result<
 /// the store refused keeps the store's class: it says nothing of the head.
 ///
 /// # Errors
-/// The rebuild's own refusal, when the store still serves its base, and
-/// `SyncMaterializationLost` when the decode's worker is lost.
+/// The rebuild's own refusal, when the store still serves its base,
+/// `SyncWorkspaceExhausted` for a head whose base entries exceed the
+/// mount's workspace, and `SyncMaterializationLost` when the decode's
+/// worker is lost.
 pub(crate) async fn adoption_verdict<R, P, E>(
     root: &PublishedRoot,
     content: &MountSyncContent<R, P, E>,
@@ -989,9 +991,12 @@ where
         .as_ref()
         .ok_or_else(|| refused("SyncContentDeadlineRequired"))?;
     let manifest_root = walk.manifest_root;
+    let workspace_bytes = content
+        .mediator
+        .with(|store| Ok(store.construction_workspace_bytes))?;
     let (view, entries) = runtime
         .blocking(move || {
-            let entries = view.overlay_entries(manifest_root)?;
+            let entries = view.overlay_entries(manifest_root, workspace_bytes)?;
             Ok::<_, CoordinationError>((view, entries))
         })
         .await
@@ -1526,7 +1531,8 @@ where
 
     /// Rebuild the view for another writer's head, then wait for the
     /// adapter's slot and decide the adoption under the gate. A head that
-    /// fails verification is refused before the gate, and any other rebuild
+    /// fails verification, or whose entries exceed the mount's workspace, is
+    /// refused before the gate, and any other rebuild
     /// failure on a store still serving its base is "no answer yet".
     ///
     /// # Errors
@@ -1543,7 +1549,10 @@ where
             let content = self.content.with_deadline(self.runtime.clone(), deadline);
             match adoption_verdict(&root, &content).await {
                 Ok(verdict) => verdict,
-                Err(error @ CoordinationError::Refused("SyncBase")) => {
+                // The rebuild charges no workspace, so that refusal is the
+                // entries' own fresh budget: a retry of the same head would
+                // end the same way.
+                Err(error @ CoordinationError::Refused("SyncBase" | "SyncWorkspaceExhausted")) => {
                     return Ok((Ok(Adopted::Refused { cause: error }), None));
                 }
                 Err(error) => return Err(error),

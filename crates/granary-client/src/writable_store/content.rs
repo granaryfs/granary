@@ -117,9 +117,13 @@ impl ViewContext {
     /// view's nodes alone and decoded as a landing's are, each with inode 0
     /// and sorted by path. Nothing is fetched: a rebuild records every node
     /// it validated, so a node absent here is a view not rebuilt from that
-    /// root.
+    /// root. A directory named at several paths is expanded at each, so one
+    /// copy of the entries is charged against `workspace_bytes` as they are
+    /// built, and the expansion stops when that is used up.
     ///
     /// # Errors
+    /// `SyncWorkspaceExhausted` for a tree whose entries exceed
+    /// `workspace_bytes`.
     /// `SyncBase` for a node this view does not hold or does not decode,
     /// or an entry of a kind an overlay cannot hold. After a successful
     /// rebuild of `manifest_root` that arm is an equivalent mutant, named
@@ -127,15 +131,21 @@ impl ViewContext {
     pub(crate) fn overlay_entries(
         &self,
         manifest_root: GrainId,
+        workspace_bytes: u64,
     ) -> Result<Vec<crate::OverlayEntry>, CoordinationError> {
-        super::capture::overlay_base_entries(
+        let budget = crate::sync::Budget::new(&(), workspace_bytes, None);
+        super::capture::overlay_base_entries_charged(
             &VerifiedGrains::new(&self.pin_nodes),
             manifest_root,
             &|_, _| 0,
             &mut |_, _| Ok(()),
+            &mut |entry| budget.charge_reserved(crate::overlay_store::retained_entry_bytes(entry)),
             &|| crate::sync::refused("SyncBase"),
         )
-        .map_err(|_| crate::sync::refused("SyncBase"))
+        .map_err(|error| match error {
+            CoordinationError::Refused("SyncWorkspaceExhausted") => error,
+            _ => crate::sync::refused("SyncBase"),
+        })
     }
 }
 

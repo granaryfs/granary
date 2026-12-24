@@ -255,3 +255,57 @@ fn residual_namespace_over_budget_node_graph_has_its_own_refusal() {
         )
     );
 }
+
+/// A subtree of 17 nodes whose directories are each named twice holds 131070
+/// entries, and the preflight refuses the tree when its charge passes the
+/// workspace. It does so during the expansion: the directory expanded last
+/// holds a FIFO, which refuses with `SyncCommitNamespace` when the walk
+/// reaches it, as it does beside a tree of fewer levels. Case count 3.
+#[test]
+fn residual_namespace_stops_expanding_shared_directories_at_the_workspace() {
+    use granary_core::manifest::{DirEntry, EntryKind, Name, encode_dir_leaf};
+    let entry = |name: &[u8], kind| DirEntry {
+        name: Name::new(name.to_vec()).unwrap(),
+        kind,
+    };
+    let tree = PublishedTree::publish("v");
+    let mut rows = Vec::new();
+    for (levels, fifo_last) in [(2, false), (2, true), (16, true)] {
+        let paths = Paths::new();
+        let local = crate::Store::open(&paths.store).unwrap();
+        let put = |bytes: &[u8]| {
+            let child = GrainId::of(bytes);
+            local.put(&child, bytes).unwrap();
+            EntryKind::Dir { child }
+        };
+        let mut bytes = encode_dir_leaf(&[]).unwrap();
+        for _ in 0..levels {
+            let child = put(&bytes);
+            bytes = encode_dir_leaf(&[entry(b"l", child.clone()), entry(b"r", child)]).unwrap();
+        }
+        if fifo_last {
+            // The walk takes the last directory queued first.
+            let last = encode_dir_leaf(&[entry(b"fifo", EntryKind::Fifo)]).unwrap();
+            bytes = encode_dir_leaf(&[entry(b"a", put(&last)), entry(b"b", put(&bytes))]).unwrap();
+        }
+        rows.push(
+            local_namespace(
+                &tree,
+                &local,
+                &bytes,
+                crate::overlay_store::RESIDUAL_PREFLIGHT_WORKSPACE_BYTES,
+            )
+            .map(|namespace| namespace.entries.len())
+            .map_err(|e| e.to_string()),
+        );
+    }
+    let refused = |reason| Err(format!("intent refused: {reason}"));
+    assert_eq!(
+        rows,
+        vec![
+            Ok(6),
+            refused("SyncCommitNamespace"),
+            refused("RecoveryResidualWorkspace"),
+        ]
+    );
+}
