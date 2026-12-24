@@ -30,7 +30,7 @@
 //! `write`, `marker` and `index-load`.
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 // `PathBuf` appears only in `PathReadPostStatHook`, which is `#[cfg(test)]`.
 #[cfg(test)]
@@ -216,17 +216,18 @@ pub(crate) fn render_anchor_bytes(seq: u64, hint: Option<&PersistedHint>) -> Vec
 #[cfg(test)]
 pub(super) struct PathReadPostStatHook {
     pub(super) path: PathBuf,
-    pub(super) action: Box<dyn FnOnce() + Send>,
+    pub(super) action: Box<dyn FnOnce() -> io::Result<()> + Send>,
 }
 
 #[cfg(test)]
 pub(super) static PATH_READ_POST_STAT_HOOKS: std::sync::Mutex<Vec<PathReadPostStatHook>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Runs the next one-shot replacement or read fault for this path.
 #[cfg(test)]
-pub(super) fn run_path_read_post_stat_hook(path: &Path) {
+pub(super) fn run_path_read_post_stat_hook(path: &Path) -> io::Result<()> {
     let Ok(mut hooks) = PATH_READ_POST_STAT_HOOKS.lock() else {
-        return;
+        return Ok(());
     };
     let selected = hooks
         .iter()
@@ -234,77 +235,77 @@ pub(super) fn run_path_read_post_stat_hook(path: &Path) {
         .map(|position| hooks.swap_remove(position));
     drop(hooks);
     if let Some(hook) = selected {
-        (hook.action)();
+        (hook.action)()?;
     }
+    Ok(())
 }
 
-/// Bounded read of `anchors/<volume>`, shared by [`super::Cache::read_anchor`]
-/// and [`super::WriterState::raise_anchor`]'s own read-compare-rename cycle —
-/// same discipline as [`super::Cache::get_root_bytes`]: size checked BEFORE any
-/// content read, over-cap is the same untrustworthy class a failed parse
-/// is, never an unbounded read of attacker-writable disk.
-fn read_anchor_bytes_bounded(path: &Path) -> Option<Vec<u8>> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
+/// Reads either anchor within the size limit, propagating I/O failures.
+/// Missing, non-regular and oversized entries carry no floor.
+fn read_anchor_bytes_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    // Skip special files without opening them. The guarded open checks
+    // the descriptor again if the entry changes under us.
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Ok(None),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     }
+    #[cfg(test)]
+    run_path_read_post_stat_hook(path)?;
+    let f = match fsguard::open_regular_read(path) {
+        Ok(f) => f,
+        // The guard reports InvalidData for a non-regular descriptor.
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = f.metadata()?;
     if meta.len() > ANCHOR_FILE_MAX_BYTES {
         crate::observe::OperatorDiagnostic::cache_anchor_file_exceeds_the_size_bound_treating_it(
             meta.len(),
         )
         .emit();
-        return None;
+        return Ok(None);
     }
-    #[cfg(test)]
-    run_path_read_post_stat_hook(path);
     let mut buf = Vec::new();
-    let f = fsguard::open_regular_read(path).ok()?;
-    f.take(ANCHOR_FILE_MAX_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
+    f.take(ANCHOR_FILE_MAX_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > ANCHOR_FILE_MAX_BYTES {
         crate::observe::OperatorDiagnostic::cache_anchor_file_exceeds_the_size_bound_treating_it(
             (buf.len()) as u64,
         )
         .emit();
-        return None;
+        return Ok(None);
     }
-    Some(buf)
+    Ok(Some(buf))
 }
 
-/// Bounded read + strict parse of `anchors/<volume>`, with the shared
-/// "failed strict parse" warning — [`super::Cache::read_anchor`] and
-/// [`super::WriterState::raise_anchor`]'s own read-compare step both need this
-/// identical sequence.
-pub(super) fn read_and_parse_anchor(path: &Path) -> Option<HeadAnchor> {
-    let bytes = read_anchor_bytes_bounded(path)?;
+/// Reads the shared anchor, treating a failed strict parse as absence.
+pub(super) fn read_and_parse_anchor(path: &Path) -> io::Result<Option<HeadAnchor>> {
+    let Some(bytes) = read_anchor_bytes_bounded(path)? else {
+        return Ok(None);
+    };
     let parsed = parse_anchor_bytes(&bytes);
     if parsed.is_none() {
         crate::observe::OperatorDiagnostic::cache_anchor_file_failed_strict_parse_treating_it_as()
             .emit();
     }
-    parsed
+    Ok(parsed)
 }
 
-/// Bounded read + strict parse of `anchors/<volume>.mount`, reusing
-/// [`read_and_parse_anchor`]'s bounded read and strict grammar
-/// wholesale (do not copy the parser) — with one additional rule
-/// this file's own narrower grammar imposes: it is a floor and NEVER
-/// a hint, so a file that DOES carry a `hint` line is refused whole,
-/// exactly as any other grammar deviation degrades the whole file to
-/// absent. A hint line is not a value to silently drop while keeping
-/// the seq — this file was never a trusted mount-private floor to
-/// begin with if it carries one, the same "well-formed-looking with
-/// one bad field is exactly as untrustworthy as garbage" discipline
-/// [`parse_anchor_bytes`]'s own doc states for the shared anchor.
-pub(super) fn read_and_parse_mount_anchor(path: &Path) -> Option<u64> {
-    let anchor = read_and_parse_anchor(path)?;
+/// Reads the mount-private floor with the shared grammar, rejecting
+/// the entire record if it includes a hint.
+pub(super) fn read_and_parse_mount_anchor(path: &Path) -> io::Result<Option<u64>> {
+    let Some(anchor) = read_and_parse_anchor(path)? else {
+        return Ok(None);
+    };
     if anchor.hint.is_some() {
         crate::observe::OperatorDiagnostic::mount_anchor_file_carries_a_hint_line_which_its()
             .emit();
-        return None;
+        return Ok(None);
     }
-    Some(anchor.seq)
+    Ok(Some(anchor.seq))
 }
 
 #[cfg(test)]

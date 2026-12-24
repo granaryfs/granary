@@ -211,7 +211,7 @@ struct SyncMount {
 fn mount_floor(paths: &Paths, tree: &PublishedTree) -> Option<u64> {
     let start = input(tree, paths);
     let cache = crate::Cache::open(&paths.cache, start.cache_quota, &start.cache_origin).unwrap();
-    let floor = cache.read_mount_anchor(&tree.volume);
+    let floor = cache.read_mount_anchor(&tree.volume).unwrap();
     crate::Cache::close(cache).unwrap();
     floor
 }

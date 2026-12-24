@@ -142,6 +142,7 @@ impl WritableStartError {
             Self::Coordination(_) => "WritableRecoveryRequired",
         }
     }
+    /// Classifies a writable startup failure for reporting.
     #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
@@ -150,9 +151,11 @@ impl WritableStartError {
             Self::ReadView(
                 MountError::Runtime(_) | MountError::Resolve(crate::ResolveError::Remote(_)),
             ) => FailureClass::Unavailable,
-            Self::ReadView(MountError::Cache(_) | MountError::FloorNotPersisted { .. }) => {
-                FailureClass::Io
-            }
+            Self::ReadView(
+                MountError::Cache(_)
+                | MountError::Resolve(crate::ResolveError::Cache(_))
+                | MountError::FloorNotPersisted { .. },
+            ) => FailureClass::Io,
             Self::ReadView(MountError::Resolve(crate::ResolveError::NoHead)) => {
                 FailureClass::Refused
             }

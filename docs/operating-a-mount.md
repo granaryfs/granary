@@ -103,7 +103,7 @@ fenced. "Stopping a writable mount" below has the full table.
 The ownership and sequence options work as follows. `--uid`/`--gid`
 set the owner every synthesised attribute reports, defaulting to the mounting
 process — root, under the systemd unit. **On read-only mounts, `--seq N` pins a specific root sequence
-and is deliberately EXEMPT from the freshness floor** — the floor answers a STORE
+and skips the freshness floor comparison** — the floor answers a STORE
 lying about where the head is, and an operator naming a sequence is not that. That
 exemption is load-bearing: it is the documented escape hatch from a floor a
 stranger poisoned. See the `StaleHead` note near the end for when to reach for it
@@ -1354,6 +1354,28 @@ then remove it. Leaving it set clears the mount-private floor on every restart.
 The shared floor at `anchors/<volume>` requires a separate operator repair and
 is unaffected by `--reset-floor`. Retry discovery after the store and all
 affected floors are repaired.
+
+### If the cache cannot read a saved minimum
+
+In `--root-key` and `--trust-server` modes, discovery stops on a cache
+I/O error reading either saved minimum. On a read-only mount, look for
+`read mount-private floor`
+(`anchors/<volume>.mount`) or `read shared floor` (`anchors/<volume>`) and
+the operating system error. Writable startup can report
+`WritableReadViewRefused` without naming the file. Head discovery for
+`gran cat` with a cache also requires a successful shared floor read.
+An explicit mount with `--seq` skips the comparison but can still report
+that the mount-private freshness floor could not be persisted if it
+cannot read that file to update it.
+
+Check the cache filesystem and the mounting user's access to the file and
+its parent directories. Correct the permissions or repair the storage error,
+then retry with the saved files intact. Avoid deleting the files or using
+`--reset-floor` to work around a read error. That discards rollback protection.
+
+A missing, non-regular, oversized or malformed file supplies no minimum.
+A hint line also invalidates a mount-private file. A later raise may replace
+an invalid entry.
 
 ### If a mount refuses to start with `NoHead`
 

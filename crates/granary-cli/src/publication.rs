@@ -1218,6 +1218,7 @@ fn remote_state(what: &str) -> (Outcome, String) {
         ),
     )
 }
+/// Attempts cache repair for the winner and reports the read-back result.
 fn cache_winner(
     cache: Option<&mut Cache>,
     volume: &VolumeName,
@@ -1237,7 +1238,7 @@ fn cache_winner(
             cache.put_root_bytes(volume, seq, root);
             cache.raise_anchor(volume, Some(seq), HintUpdate::Unchanged);
             report.cache = if cache.get_root_bytes(volume, seq).as_deref() == Some(root)
-                && cache.read_anchor(volume).is_some_and(|a| a.seq >= seq)
+                && matches!(cache.read_anchor(volume), Ok(Some(a)) if a.seq >= seq)
             {
                 Advisory::new("written", None)
             } else {

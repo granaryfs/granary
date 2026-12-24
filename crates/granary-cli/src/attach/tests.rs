@@ -7118,7 +7118,7 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
             let error = MountError::StaleHead {
                 candidate: 17,
                 mount_floor,
-                shared_floor,
+                shared_floor: Some(shared_floor),
                 kind,
                 mode,
             };
@@ -7151,7 +7151,7 @@ fn mount_stale_head_retry_preserves_the_environment_prefetch_opt_out() {
     let error = MountError::StaleHead {
         candidate: 1,
         mount_floor: 2,
-        shared_floor: 0,
+        shared_floor: Some(0),
         kind: FloorKind::MountPrivate,
         mode: "--trust-server",
     };
@@ -7175,7 +7175,7 @@ fn mount_stale_head_falls_back_when_retry_arguments_cannot_be_safely_rendered() 
         let error = MountError::StaleHead {
             candidate: 17,
             mount_floor: 0,
-            shared_floor: 200,
+            shared_floor: Some(200),
             kind: FloorKind::Shared,
             mode: "--trust-server",
         };

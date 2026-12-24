@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2751
+// @file-disposition-lines: 2720
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -238,10 +238,7 @@ impl CacheOrigin {
     }
 }
 
-/// Cache failure. Every mutating cache operation past `open` is
-/// infallible by design (a cache is best-effort: a failed insert never
-/// fails the caller's read) — this type is reachable only from `open`,
-/// `close` and the roots API.
+/// A cache operation failed, including a required freshness floor read.
 #[derive(Debug)]
 pub enum CacheError {
     Io {
@@ -267,11 +264,9 @@ pub enum CacheError {
 /// together (the discovery flow uses both in the same few lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadAnchor {
-    /// The highest seq this cache dir has ever observed for the volume
-    /// through a SUCCESSFUL VERIFIED resolve. A discovery candidate
-    /// below this is a rollback, refused as `ResolveError::StaleHead`
-    /// — see [`Cache::raise_anchor`] for the one write site and why it
-    /// can only ever raise this value.
+    /// The saved minimum seq. Discovery refuses a lower candidate as
+    /// `ResolveError::StaleHead`. A failed raise can leave this behind
+    /// the latest verified head.
     pub seq: u64,
     /// The last hint the head-discovery poll persisted — absent until the first
     /// wire confirmation lands, and never touched by a candidate that
@@ -1427,19 +1422,13 @@ impl WriterState {
         Ok(())
     }
 
-    /// The one write site for `anchors/<volume>`. `candidate` is
-    /// `None` when this call carries no floor proposal at all (the
-    /// head-discovery poll persisting a wire-confirmed hint before the resolve it names
-    /// has verified — `head.rs`'s own doc explains why an unverified
-    /// wire value must never seed or raise the floor on its own).
-    ///
-    /// **The floor can only ever RISE.** `new_seq` is computed ONCE,
-    /// right here, as `existing.max(candidate)` when both are present,
-    /// `candidate` alone when there was no existing anchor, or the
-    /// existing value UNCHANGED when `candidate` is `None` — there is no
-    /// other arm and no other write site in this module that touches
-    /// this field (this function IS the single write site, and this
-    /// match IS its max).
+    /// Raises the shared floor and updates its hint under the writer lock.
+    /// This is the only writer of `anchors/<volume>`.
+    /// A hint-only update takes `candidate: None` because an unverified
+    /// hint must never establish or raise the floor.
+    /// A valid floor is kept or raised to the candidate, never lowered.
+    /// A missing or invalid record supplies no floor. A read error stops
+    /// the update, including a hint-only update.
     ///
     /// The read-compare-rename happens entirely inside this one
     /// `&mut self` call. The writer's exclusive `flock` already makes this the
@@ -1451,8 +1440,8 @@ impl WriterState {
     /// directory syncs can also be skipped once both have succeeded
     /// in this session since the last attempted anchor mutation.
     ///
-    /// **Exempt from the free-space watermark**, unlike every other
-    /// write under this cache root. See the write site's own comment.
+    /// Both floor files are exempt from the free-space watermark.
+    /// See the write site's own comment.
     fn raise_anchor(
         &mut self,
         root: &Path,
@@ -1461,7 +1450,13 @@ impl WriterState {
         hint: HintUpdate,
     ) {
         let path = anchor_path(root, volume);
-        let current = read_and_parse_anchor(&path);
+        let Ok(current) = read_and_parse_anchor(&path) else {
+            // The write-failure diagnostic also covers a raise skipped
+            // because the saved minimum could not be read.
+            crate::observe::OperatorDiagnostic::cache_anchor_write_failed(crate::FailureClass::Io)
+                .emit();
+            return;
+        };
         let existing_seq = current.as_ref().map(|a| a.seq);
         let existing_hint = current.and_then(|a| a.hint);
 
@@ -1513,8 +1508,7 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
             return;
         }
 
-        // Deliberately NOT behind `free_space_precheck`, unlike every
-        // other write under this cache root. The anchor is a BOUNDED
+        // Both floor writes bypass `free_space_precheck`. The anchor is a BOUNDED
         // (<= `ANCHOR_FILE_MAX_BYTES`) replace-in-place of the only
         // rollback defence in the unverified default — under a
         // full-LRU steady state (normal operation) the watermark refuses
@@ -1546,21 +1540,13 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
         }
     }
 
-    /// The mount-private counterpart to [`Self::raise_anchor`]:
-    /// the same monotonic-`max` floor, at `anchors/<volume>.mount`
-    /// instead of the shared `anchors/<volume>`, and with none of
-    /// the hint machinery — this file is a floor and NEVER a hint,
-    /// so there is no `HintUpdate` parameter to accept one
-    /// through. Reuses [`read_and_parse_mount_anchor`] (which
-    /// itself reuses [`read_and_parse_anchor`]'s bounded read and
-    /// strict parse) and [`render_anchor_bytes`] (called with
-    /// `hint: None`, always) — the same instruction not to keep a
-    /// second parser or renderer in step with this one.
+    /// Raises the mount-private floor under the writer lock.
+    /// This is the only writer of `anchors/<volume>.mount`. It shares
+    /// the bounded parser and renderer with [`Self::raise_anchor`] but
+    /// neither accepts nor stores a hint.
     ///
-    /// **The floor can only ever RISE**, by the identical reasoning
-    /// [`Self::raise_anchor`]'s own doc gives: `new_seq` is
-    /// `existing.max(candidate)`, computed once, and there is no other
-    /// write site for this field.
+    /// Keep the maximum of the candidate and any valid saved floor.
+    /// A read error stops the raise before any write or directory sync.
     ///
     /// An unchanged floor skips the rename. As in [`Self::raise_anchor`],
     /// skipping the directory syncs requires a synced writer session.
@@ -1576,7 +1562,8 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
         seq: u64,
     ) -> Result<(), String> {
         let path = mount_anchor_path(root, volume);
-        let existing = read_and_parse_mount_anchor(&path);
+        let existing = read_and_parse_mount_anchor(&path)
+            .map_err(|e| format!("cannot read the mount-private floor: {e}"))?;
 
         // Same absent-class refusal `Self::raise_anchor` applies to its
         // own candidate (seq 0 and the reserved
@@ -2070,7 +2057,7 @@ impl Cache {
         }
 
         #[cfg(test)]
-        run_path_read_post_stat_hook(root);
+        run_path_read_post_stat_hook(root).map_err(io_err("stat marker"))?;
         // O_NOFOLLOW on every structural open below: the cache never
         // creates a symlink at `lock`, `guard`, or a txn/ staging name,
         // so one there is foreign — following it would let `open`
@@ -2232,7 +2219,7 @@ impl Cache {
         // Production opens first; the hook lets the negative test prove
         // that this OPEN itself refuses the replacement.
         #[cfg(test)]
-        run_path_read_post_stat_hook(&path);
+        run_path_read_post_stat_hook(&path).ok()?;
         let f = fsguard::open_regular_read(&path).ok()?;
         // Size comes from the opened descriptor, never a path stat that
         // could describe a different entry from the one subsequently read.
@@ -2353,22 +2340,15 @@ impl Cache {
         w.put_root_bytes(&root, volume, seq, bytes);
     }
 
-    /// Raise the per-volume floor (max semantics, never lowered)
-    /// and/or replace the persisted head-discovery hint — writer only, a silent
-    /// no-op in read-only-degraded mode (matches `insert`'s pattern: a
-    /// degraded reader never mutates the cache dir at all). UNLIKE every
-    /// other cache write, this one is EXEMPT from the free-space
-    /// precheck (a bounded replace-in-place of the only rollback defence).
-    /// A writer-mode I/O failure warns and leaves the caller running.
-    /// A failed directory sync can leave the new floor visible on disk
-    /// while its durability is unconfirmed.
+    /// Raises the shared floor and/or replaces the persisted head hint.
+    /// A writer takes the maximum of the valid saved floor and `candidate`.
+    /// With no candidate, a hint update requires an existing valid floor.
+    /// A missing or invalid record supplies no floor.
     ///
-    /// `candidate` is the floor VALUE this call proposes (never lowered
-    /// — this method's own internal `max` is the one write site for the
-    /// field, and its `max` is the whole story); `None` proposes no
-    /// floor change at all — the shape the head-discovery poll uses to persist a
-    /// wire-confirmed hint on its own, before (or entirely apart from)
-    /// any resolve that would raise the floor.
+    /// This bounded replacement skips the free-space precheck. A degraded
+    /// reader does nothing. A writer warns on I/O failure and lets the
+    /// caller continue. A failed read prevents replacement, while a failed
+    /// directory sync can leave a new floor visible with durability unconfirmed.
     pub fn raise_anchor(&mut self, volume: &VolumeName, candidate: Option<u64>, hint: HintUpdate) {
         let root = self.root.clone();
         let Mode::Writer(w) = &mut self.mode else {
@@ -2418,35 +2398,26 @@ impl Cache {
         w.anchor_sync_fail = path;
     }
 
-    /// Read the per-volume anchor + persisted hint (both modes) — see
-    /// [`HeadAnchor`]. Untrusted disk input: any parse deviation
-    /// degrades the WHOLE file to `None` (absent), warned,
-    /// never a hard error — extending the malformed-hint rule that
-    /// invalid advisory input is treated as absent.
-    #[must_use]
-    pub fn read_anchor(&self, volume: &VolumeName) -> Option<HeadAnchor> {
-        let path = anchor_path(&self.root, volume);
-        read_and_parse_anchor(&path)
-    }
-
-    /// Raise the mount-private floor at `anchors/<volume>.mount` — max
-    /// semantics, never lowered, writer only, a silent no-op in
-    /// read-only-degraded mode. Same mechanism [`Self::raise_anchor`]
-    /// uses to detect degraded mode (`Mode::Writer` vs
-    /// `Mode::ReadOnlyDegraded`), so the two anchors can never diverge
-    /// on what "degraded" means. Unlike [`Self::raise_anchor`] there
-    /// is no hint to update and no `None`-candidate shape: this floor
-    /// exists for exactly one mount session's own resolve, so every
-    /// call proposes a concrete seq.
+    /// Reads the shared floor and hint in either cache mode.
+    /// A missing, non-regular, oversized or malformed record yields `Ok(None)`.
     ///
     /// # Errors
-    /// The reason the floor could not be persisted. **This one is not
-    /// best-effort**, unlike the cache's ordinary mutators: in the two modes
-    /// that keep a floor it is the only rollback defence there is, and a
-    /// mount that accepted seq N while silently storing nothing leaves the
-    /// next discovery free to accept an authentic older seq. That is the
-    /// same principle that applies to the degraded cache —
-    /// *a mount that cannot persist its floor must not pretend to have one*.
+    /// Returns [`CacheError::Io`] if the anchor cannot be inspected or read.
+    pub fn read_anchor(&self, volume: &VolumeName) -> Result<Option<HeadAnchor>, CacheError> {
+        let path = anchor_path(&self.root, volume);
+        read_and_parse_anchor(&path).map_err(io_err("read shared floor"))
+    }
+
+    /// Raises the mount-private floor to the maximum of the valid saved
+    /// floor and `seq`. Missing or invalid records supply no floor.
+    /// Read-only-degraded mode is a no-op.
+    ///
+    /// # Errors
+    /// A mount that relies on this floor must refuse if it cannot persist
+    /// it, or the next discovery could accept an older head.
+    /// A writer reports a failed read or persistence failure. It never
+    /// replaces the file after a read error. A failed directory sync can
+    /// leave the new floor visible with durability unconfirmed.
     pub fn raise_mount_anchor(&mut self, volume: &VolumeName, seq: u64) -> Result<(), String> {
         let root = self.root.clone();
         let Mode::Writer(w) = &mut self.mode else {
@@ -2516,17 +2487,15 @@ impl Cache {
         WriterState::evict_root_bytes(&root, volume, seq);
     }
 
-    /// Read the mount-private floor (both modes) — see
-    /// [`Self::raise_mount_anchor`]. `None` for an absent file,
-    /// a file over `ANCHOR_FILE_MAX_BYTES`, a file that fails
-    /// the shared anchor's strict grammar, OR a file that
-    /// parses but carries a `hint` line — this floor is never a
-    /// hint, so a hint's PRESENCE is itself a grammar deviation
-    /// for this file (see `read_and_parse_mount_anchor`).
-    #[must_use]
-    pub fn read_mount_anchor(&self, volume: &VolumeName) -> Option<u64> {
+    /// Reads the mount-private floor in either cache mode.
+    /// The same entries as [`Self::read_anchor`] yield `Ok(None)`, as does
+    /// a record containing a hint line.
+    ///
+    /// # Errors
+    /// Returns [`CacheError::Io`] if the anchor cannot be inspected or read.
+    pub fn read_mount_anchor(&self, volume: &VolumeName) -> Result<Option<u64>, CacheError> {
         let path = mount_anchor_path(&self.root, volume);
-        read_and_parse_mount_anchor(&path)
+        read_and_parse_mount_anchor(&path).map_err(io_err("read mount-private floor"))
     }
 
     /// Read a cached root's raw bytes (both modes). The cache stores
@@ -2551,7 +2520,7 @@ impl Cache {
     pub fn get_root_bytes(&self, volume: &VolumeName, seq: u64) -> Option<Vec<u8>> {
         let path = root_bytes_path(&self.root, volume, seq);
         #[cfg(test)]
-        run_path_read_post_stat_hook(&path);
+        run_path_read_post_stat_hook(&path).ok()?;
         let f = fsguard::open_regular_read(&path).ok()?;
         let meta = f.metadata().ok()?;
         if meta.len() > ROOT_MAX_BYTES {

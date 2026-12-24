@@ -1262,7 +1262,7 @@ async fn completion_winner_drives_cache_anchor_hint_and_redisplay_without_post()
     )
     .unwrap();
     assert_eq!(cache.get_root_bytes(&a.volume, 4).unwrap(), winner);
-    assert_eq!(cache.read_anchor(&a.volume).unwrap().seq, 4);
+    assert_eq!(cache.read_anchor(&a.volume).unwrap().unwrap().seq, 4);
     cache.close().unwrap();
     assert_eq!(*peer.hints.lock().unwrap(), vec![4, 4]);
     assert_eq!(peer.posts.load(Ordering::SeqCst), 0);
@@ -1304,7 +1304,7 @@ async fn excluded_old_winner_skips_cache_and_keeps_higher_floor_but_repairs_hint
     )
     .unwrap();
     assert!(cache.get_root_bytes(&a.volume, 1).is_none());
-    assert_eq!(cache.read_anchor(&a.volume).unwrap().seq, 99);
+    assert_eq!(cache.read_anchor(&a.volume).unwrap().unwrap().seq, 99);
     cache.close().unwrap();
 }
 #[test]
@@ -2036,7 +2036,7 @@ async fn degraded_cache_skips_winner_writes_but_keeps_landing_and_hint() {
     assert_eq!(report.cache.result, "skipped");
     assert_eq!(report.hint.result, "written");
     assert!(held.get_root_bytes(&a.volume, 1).is_none());
-    assert!(held.read_anchor(&a.volume).is_none());
+    assert!(held.read_anchor(&a.volume).unwrap().is_none());
     assert_eq!(*peer.hints.lock().unwrap(), vec![1]);
     held.close().unwrap();
 }

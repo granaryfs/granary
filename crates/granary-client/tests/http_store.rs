@@ -4530,7 +4530,7 @@ async fn wire_429_never_serves_stale_anchor() {
     cache.insert(&doc.sheaf_head, &sheaf_bytes);
     cache.put_root_bytes(&volume(), 1, &root_bytes);
     cache.raise_anchor(&volume(), Some(1), HintUpdate::Unchanged);
-    assert_eq!(cache.read_anchor(&volume()).unwrap().seq, 1);
+    assert_eq!(cache.read_anchor(&volume()).unwrap().unwrap().seq, 1);
     assert_eq!(cache.get_root_bytes(&volume(), 1).unwrap(), root_bytes);
     let mut emitted = 0;
     let result = resolve_head_verified(

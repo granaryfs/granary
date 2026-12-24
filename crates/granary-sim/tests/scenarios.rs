@@ -1912,7 +1912,10 @@ fn cached_read(
 /// The cache dir's freshness floor for the scenario volume.
 fn floor_of(scratch: &ScratchDir) -> Option<u64> {
     let cache = server_down_fresh_cache(scratch);
-    let floor = cache.read_anchor(&scenario::volume()).map(|a| a.seq);
+    let floor = cache
+        .read_anchor(&scenario::volume())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .map(|a| a.seq);
     cache.close().unwrap_or_else(|e| panic!("{e}"));
     floor
 }
