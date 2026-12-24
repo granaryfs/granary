@@ -700,6 +700,11 @@ impl<P: OverlayIo> OverlayStore<P> {
         content: &mut impl ContentSource,
         retire_fault: &'static str,
     ) -> Result<(), OverlayError> {
+        // Callers have checked that retired stages have no handles or captures.
+        // Carried stages keep their block epochs, and the epoch counter stays intact.
+        let retired = image.retired.iter().copied().collect();
+        self.versions
+            .discard_stage_versions(&self.namespace.stages, &retired);
         self.namespace = image.namespace;
         self.base = entries;
         self.history =

@@ -1759,5 +1759,6 @@ fn a_stage_opened_between_prepare_and_install_is_not_retired() {
         } else {
             assert_eq!(f.io.length(&path).unwrap(), None, "the stage is unlinked");
         }
+        assert_eq!(f.overlay.versions.current_block_count(), usize::from(hold));
     }
 }
