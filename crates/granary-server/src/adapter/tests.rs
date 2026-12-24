@@ -26,6 +26,7 @@ use super::{
 use crate::admission::{Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead, admit};
 use crate::config::STORE_DISPATCH_DEADLINE;
 use crate::fake::FakeSeam;
+use crate::loopback::{not_a_decodable_bin, target_for, valid_bin};
 use crate::policy::VerifyPolicy;
 use crate::wire::{
     Allow, CacheControl, ContentType, ETag, ErrorToken, Outcome, PublishConflict, PublishRefusal,
@@ -68,6 +69,11 @@ fn block_on<F: Future>(future: F) -> F::Output {
         Poll::Ready(value) => value,
         Poll::Pending => panic!("a Full body never yields"),
     }
+}
+
+/// Wrap request bytes in a single full body.
+fn body(bytes: Vec<u8>) -> Full<Bytes> {
+    Full::new(Bytes::from(bytes))
 }
 
 /// The rendered response's body, collected.
@@ -1735,13 +1741,13 @@ async fn a_fast_drip_overflows_on_the_whole_wait_and_not_before() {
 
 // -- the dispatch deadline --------------------------------------------
 
-/// A seam that NEVER answers. Every method parks forever, which is
-/// what a network store that has stopped answering looks like from
-/// this layer — not an `Err`, which the handlers already have a
-/// status for, but a future that is never `Ready`.
+/// A seam that parks every call unless the row supplies an answer for
+/// bin writes after the first. The first bin write always parks.
 #[derive(Debug, Default)]
 struct StalledSeam {
     range_read_polls: AtomicUsize,
+    bin_writes: AtomicUsize,
+    later_bin_reply: Option<Result<bool, RootStoreError>>,
 }
 
 impl RootStore for StalledSeam {
@@ -1776,11 +1782,17 @@ impl RootStore for StalledSeam {
 }
 
 impl BinStore for StalledSeam {
+    /// Count entries so a pending upload can be distinguished from a queued one.
     async fn put_bin(
         &self,
         _digest: &[u8; DIGEST_LEN],
         _bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
+        if self.bin_writes.fetch_add(1, Ordering::Relaxed) > 0
+            && let Some(reply) = &self.later_bin_reply
+        {
+            return reply.clone();
+        }
         std::future::pending().await
     }
     async fn put_meta(
@@ -1806,6 +1818,99 @@ impl BinStore for StalledSeam {
         })
         .await
     }
+}
+
+/// A complete bin upload with a matching address, even for malformed content.
+fn bin_request(bytes: Vec<u8>) -> Request<Full<Bytes>> {
+    controls::request(Method::PUT, &target_for(&bytes), None, body(bytes))
+}
+
+/// A verified upload keeps its byte charge while a second upload verifies and finishes.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_bin_write_releases_the_verify_permit() {
+    let store = Arc::new(StalledSeam {
+        later_bin_reply: Some(Ok(true)),
+        ..StalledSeam::default()
+    });
+    let service = GrainService::with_deadline(
+        Arc::clone(&store),
+        "",
+        TEST_WORKER_THREADS,
+        Some(STORE_DISPATCH_DEADLINE),
+    );
+    assert_eq!(service.verify_permits_available(), 1);
+    {
+        let mut first = pin!(service.request_for_test(bin_request(valid_bin())));
+        // Time out the borrow, leaving the write parked past the queue bound.
+        assert!(timeout(VERIFY_PERMIT_MAX_WAIT, &mut first).await.is_err());
+        assert_eq!(store.bin_writes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            service.write_budget().in_flight(),
+            WRITE_BUDGET_GRANULE_BYTES
+        );
+
+        let second = timeout(
+            SHUTDOWN_DEADLINE,
+            service.request_for_test(bin_request(valid_bin())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.status(), StatusCode::CREATED);
+        assert_eq!(store.bin_writes.load(Ordering::Relaxed), 2);
+        assert_eq!(service.verify_permits_available(), 1);
+        assert_eq!(
+            service.write_budget().in_flight(),
+            WRITE_BUDGET_GRANULE_BYTES
+        );
+    }
+    assert_eq!(service.verify_permits_available(), 1);
+    assert_eq!(service.write_budget().in_flight(), 0);
+}
+
+/// A busy verifier makes the upload queue. Refusal, cancellation and a
+/// backend error must each leave the next upload its full allowance.
+#[tokio::test(start_paused = true)]
+async fn the_verify_permit_returns_after_refusal_cancellation_and_store_failure() {
+    let store = Arc::new(StalledSeam {
+        later_bin_reply: Some(Err(RootStoreError::Backend("write failed".to_owned()))),
+        ..StalledSeam::default()
+    });
+    let service = GrainService::new(Arc::clone(&store), "", TEST_WORKER_THREADS);
+    // Hold the verifier's slot directly. Inline verification has no await
+    // where a test could park it for the full queue wait.
+    let held = service.verify_permits_handle().acquire().await.unwrap();
+    assert_eq!(service.verify_permits_available(), 0);
+    let mut queued = pin!(service.request_for_test(bin_request(valid_bin())));
+    let before_limit = VERIFY_PERMIT_MAX_WAIT
+        .checked_sub(Duration::from_millis(10))
+        .unwrap();
+    assert!(timeout(before_limit, &mut queued).await.is_err());
+    let shed = timeout(Duration::from_millis(20), queued).await.unwrap();
+    assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(token(&shed).as_deref(), Some("unavailable"));
+    assert_eq!(service.write_budget().in_flight(), 0);
+    drop(held);
+    assert_eq!(service.verify_permits_available(), 1);
+
+    let refused = service
+        .request_for_test(bin_request(not_a_decodable_bin()))
+        .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(token(&refused).as_deref(), Some("verify-failed"));
+    assert_eq!(store.bin_writes.load(Ordering::Relaxed), 0);
+    assert_eq!(service.verify_permits_available(), 1);
+
+    let first = service.request_for_test(bin_request(valid_bin()));
+    assert!(timeout(VERIFY_PERMIT_MAX_WAIT, first).await.is_err());
+    assert_eq!(store.bin_writes.load(Ordering::Relaxed), 1);
+    assert_eq!(service.verify_permits_available(), 1);
+    assert_eq!(service.write_budget().in_flight(), 0);
+    let failed = service.request_for_test(bin_request(valid_bin())).await;
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(token(&failed).as_deref(), Some("internal"));
+    assert_eq!(store.bin_writes.load(Ordering::Relaxed), 2);
+    assert_eq!(service.verify_permits_available(), 1);
+    assert_eq!(service.write_budget().in_flight(), 0);
 }
 
 /// Sixty-four lowercase hex digits, which is what §4.3's

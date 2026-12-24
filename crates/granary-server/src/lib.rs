@@ -55,9 +55,9 @@
 //! policy, resolves a configured write principal, applies its controls,
 //! bounds the request content, and transcribes the [`Outcome`]. For the
 //! requests [`dispatch`] serves, it calls the router behind [`dispatch`],
-//! which differs only in taking an optional range reader: a service built
-//! with `with_shielded_delivery` reads admitted bin ranges through the
-//! store's pin-issuing reader instead of `BinStore::get_bin_range`.
+//! passing the verify permit for bin uploads and an optional range reader.
+//! A service built with `with_shielded_delivery` reads admitted bin ranges
+//! through the store's pin-issuing reader instead of `BinStore::get_bin_range`.
 //! Authority operations never reach [`dispatch`]; the service answers
 //! them through its configured authority. No hyper type reaches [`admit`]
 //! or the handlers through it.

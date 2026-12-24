@@ -18,9 +18,9 @@
 //! defensible and an accept set that depends on which check ran first is
 //! not an accept set (§7.1).
 //!
-//! **No hyper type and no tokio primitive.** Every parameter is a `&str`,
-//! a plain value, an owned `Vec<u8>`, or an optional range reader (a
-//! plain function pointer), and the only awaits are on the seam's own
+//! **No dependency on hyper or tokio here.** The verify permit is an
+//! opaque guard that the handler only drops. The optional range reader
+//! is a function pointer. The only awaits are on the seam's own
 //! futures or the boxed store future that reader returns — so the same
 //! functions serve the HTTP adapter, an in-process embedding and the
 //! simulator without any of them inheriting a runtime choice. Both seam traits are RPITIT and therefore
@@ -56,6 +56,14 @@ pub(crate) type RangeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ResponseBody, RootStoreError>> + Send + 'a>>;
 pub(crate) type RangeReader<R> =
     for<'a> fn(&'a R, &'a [u8; DIGEST_LEN], u64, u32) -> RangeFuture<'a>;
+
+/// A guard passed by value so dropping it releases any verification slot.
+pub(crate) trait VerifyPermit: Send {}
+
+/// Direct dispatch and handler tests run without a concurrency limit.
+struct NoPermit;
+
+impl VerifyPermit for NoPermit {}
 
 // --------------------------------------------------------- shared decisions
 
@@ -525,10 +533,11 @@ fn cached_validator(value: &str) -> Option<HintToken> {
 
 // ------------------------------------------------------------------- bins
 
-/// `PUT {base}/bin/{digest}` — §5.1.
+/// Check a bin and store it under its digest (`PUT {base}/bin/{digest}`, §5.1).
 ///
 /// Cap first (`413`), then the address (`400` + `address-mismatch`), then
-/// the seam: `Ok(true)` is `201` and `Ok(false)` is `200`, because an
+/// any required sum and grain checks. Release the verify permit before
+/// the seam call. `Ok(true)` is `201` and `Ok(false)` is `200`, because an
 /// existing content-addressed object holds the same bytes the caller was
 /// about to write.
 ///
@@ -539,11 +548,16 @@ fn cached_validator(value: &str) -> Option<HintToken> {
 /// the ceiling and the token mapping are this crate's. §13.5's two
 /// profiles both run: the shipped server verifies, and the seam-only
 /// profile a conformance run declares does not.
+///
+/// # Cancellation safety
+/// Verification runs synchronously. Dropping the future releases any
+/// permit it still holds. A store write already issued may still land.
 pub(crate) async fn put_bin<R: RootStore + BinStore>(
     store: &R,
     digest: &[u8; DIGEST_LEN],
     body: Vec<u8>,
     policy: VerifyPolicy,
+    verify_permit: impl VerifyPermit,
 ) -> Outcome {
     if !within_cap(&body, BIN_MAX_BYTES) {
         return Outcome::too_large();
@@ -582,6 +596,7 @@ pub(crate) async fn put_bin<R: RootStore + BinStore>(
             BinVerifyError::Codec(codec) => codec_failure(&codec.to_string()),
         };
     }
+    drop(verify_permit);
     match store.put_bin(digest, body).await {
         Ok(true) => Outcome::created(),
         Ok(false) => Outcome::already_present(),
@@ -992,16 +1007,10 @@ pub(crate) async fn write_hint<R: RootStore + BinStore>(
 /// have none (§4.2) and ignore it, so an adapter hands over an empty
 /// `Vec` — which allocates nothing.
 ///
-/// **A Part-I composition root routes through [`GrainService`], never
-/// here.** This function's write arms are LIVE — they reach the seam
-/// with no ingest grain verification and take an already-accumulated body — and
-/// both of those are exactly what §13.5 rule 1 and the streaming-cap
-/// obligation forbid a production path until the ingest task lands
-/// them. It stays exported because the sim edge and the in-process
-/// embeddings are callers too, and because Part II replaces the
-/// read-only router with this one; what may call it from a shipped
-/// binary is the ingest task's decision, not a property this crate can
-/// enforce from here.
+/// This entry point takes an already accumulated body and applies
+/// `policy` without a concurrency limit. The shipped server routes
+/// through [`GrainService`], which charges the body as it arrives and
+/// supplies a permit for inline bin verification.
 ///
 /// Bin ranges use [`BinStore::get_bin_range`] and return owned bytes.
 ///
@@ -1016,20 +1025,21 @@ pub async fn dispatch<R: RootStore + BinStore>(
     body: Vec<u8>,
     policy: VerifyPolicy,
 ) -> Outcome {
-    dispatch_with_reader(store, admitted, body, policy, None).await
+    dispatch_with_reader(store, admitted, body, policy, None, NoPermit).await
 }
 
-/// The service selects a reader only for admitted bin ranges.
+/// Route an admitted operation with the caller's range reader and verify guard.
 ///
 /// # Cancellation safety
-/// Dropping the dispatch drops the active store future and any pin
-/// it holds. A write may already have reached the store.
+/// Dropping the dispatch releases any verify permit still held and drops
+/// the active store future and its pins. A write may already have reached the store.
 pub(crate) async fn dispatch_with_reader<R: RootStore + BinStore>(
     store: &R,
     admitted: Admitted<'_>,
     body: Vec<u8>,
     policy: VerifyPolicy,
     range_reader: Option<RangeReader<R>>,
+    verify_permit: impl VerifyPermit,
 ) -> Outcome {
     // No wildcard arm: a new operation is routed here or does not
     // compile.
@@ -1038,7 +1048,7 @@ pub(crate) async fn dispatch_with_reader<R: RootStore + BinStore>(
         Operation::Intent { .. } | Operation::Publish { .. } | Operation::VolumeStatus { .. } => {
             Outcome::unknown_target().refused_on(admitted.resource())
         }
-        Operation::PutBin { digest } => put_bin(store, digest, body, policy).await,
+        Operation::PutBin { digest } => put_bin(store, digest, body, policy, verify_permit).await,
         Operation::GetBinRange {
             digest,
             offset,

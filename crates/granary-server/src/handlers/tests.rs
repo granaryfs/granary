@@ -158,8 +158,8 @@ fn every_500_this_module_builds_goes_through_one_of_the_three_funnels() {
 }
 
 use super::{
-    SeamContract, dispatch, get_bin_range, get_meta, get_root, max_seq, put_bin, put_meta,
-    put_root, read_hint, seam_read_bound, validator, within_cap, write_hint,
+    NoPermit, SeamContract, dispatch, get_bin_range, get_meta, get_root, max_seq, put_bin,
+    put_meta, put_root, read_hint, seam_read_bound, validator, within_cap, write_hint,
 };
 use crate::admission::{Admitted, Conditionals, INGEST_UNPACKED_SUM_MAX, RequestHead, admit};
 use crate::policy::VerifyPolicy;
@@ -414,7 +414,7 @@ fn put_bin_answers_201_when_novel_and_200_when_present() {
     let digest = digest_of(&body);
 
     let store = Fake::default();
-    let outcome = block_on(put_bin(&store, &digest, body.clone(), SEAM_ONLY));
+    let outcome = block_on(put_bin(&store, &digest, body.clone(), SEAM_ONLY, NoPermit));
     assert_eq!(outcome.status(), Status::Created);
     assert_eq!(
         store.calls(),
@@ -429,7 +429,7 @@ fn put_bin_answers_201_when_novel_and_200_when_present() {
         ..Fake::default()
     };
     assert_eq!(
-        block_on(put_bin(&store, &digest, body, SEAM_ONLY)).status(),
+        block_on(put_bin(&store, &digest, body, SEAM_ONLY, NoPermit)).status(),
         Status::Ok,
         "§5.1: an existing content-addressed object is success"
     );
@@ -443,6 +443,7 @@ fn put_bin_verifies_the_address_before_storing() {
         &WRONG_DIGEST,
         b"not those bytes".to_vec(),
         SEAM_ONLY,
+        NoPermit,
     ));
     assert_eq!(outcome.status(), Status::BadRequest);
     assert_eq!(outcome.error(), Some(ErrorToken::AddressMismatch));
@@ -480,7 +481,7 @@ fn a_near_miss_address_is_refused_at_every_byte_of_the_digest() {
             rows += 1;
 
             let store = Fake::default();
-            let outcome = block_on(put_bin(&store, &near, body.clone(), SEAM_ONLY));
+            let outcome = block_on(put_bin(&store, &near, body.clone(), SEAM_ONLY, NoPermit));
             assert_eq!(
                 (outcome.status(), outcome.error()),
                 (Status::BadRequest, Some(ErrorToken::AddressMismatch)),
@@ -511,7 +512,7 @@ fn a_near_miss_address_is_refused_at_every_byte_of_the_digest() {
     // corpus above is a NEAR MISS and not a blanket refusal.
     let store = Fake::default();
     assert_eq!(
-        block_on(put_bin(&store, &digest, body.clone(), SEAM_ONLY)).status(),
+        block_on(put_bin(&store, &digest, body.clone(), SEAM_ONLY, NoPermit)).status(),
         Status::Created
     );
     let store = Fake::default();
@@ -531,7 +532,13 @@ fn a_near_miss_address_is_refused_at_every_byte_of_the_digest() {
 fn the_body_cap_runs_before_the_address_check() {
     let over = usize::try_from(BIN_MAX_BYTES + 1).unwrap_or(usize::MAX);
     let store = Fake::default();
-    let outcome = block_on(put_bin(&store, &WRONG_DIGEST, vec![0u8; over], SEAM_ONLY));
+    let outcome = block_on(put_bin(
+        &store,
+        &WRONG_DIGEST,
+        vec![0u8; over],
+        SEAM_ONLY,
+        NoPermit,
+    ));
     assert_eq!(outcome.status(), Status::ContentTooLarge);
     assert_eq!(outcome.error(), Some(ErrorToken::TooLarge));
     assert!(store.calls().is_empty());
@@ -558,7 +565,7 @@ fn the_bin_cap_is_bin_max_bytes_and_not_a_smaller_one() {
     let digest = digest_of(&body);
     let store = Fake::default();
     assert_eq!(
-        block_on(put_bin(&store, &digest, body, SEAM_ONLY)).status(),
+        block_on(put_bin(&store, &digest, body, SEAM_ONLY, NoPermit)).status(),
         Status::Created
     );
 }
@@ -1865,7 +1872,7 @@ fn no_response_ever_relays_a_store_key() {
         let outcomes = vec![
             (
                 internal,
-                block_on(put_bin(&store, &digest, body.clone(), SEAM_ONLY)),
+                block_on(put_bin(&store, &digest, body.clone(), SEAM_ONLY, NoPermit)),
             ),
             (
                 internal,
@@ -1999,7 +2006,13 @@ fn ingest_verification_answers_both_section_13_5_profiles() {
     let digest = digest_of_body(&not_a_bin);
 
     let store = Fake::default();
-    let refused = block_on(put_bin(&store, &digest, not_a_bin.clone(), VERIFYING));
+    let refused = block_on(put_bin(
+        &store,
+        &digest,
+        not_a_bin.clone(),
+        VERIFYING,
+        NoPermit,
+    ));
     assert_eq!(
         (refused.status(), refused.error()),
         (Status::BadRequest, Some(ErrorToken::VerifyFailed)),
@@ -2013,7 +2026,14 @@ fn ingest_verification_answers_both_section_13_5_profiles() {
 
     let store = Fake::default();
     assert_eq!(
-        block_on(put_bin(&store, &digest, not_a_bin.clone(), SEAM_ONLY)).status(),
+        block_on(put_bin(
+            &store,
+            &digest,
+            not_a_bin.clone(),
+            SEAM_ONLY,
+            NoPermit
+        ))
+        .status(),
         Status::Created,
         "§13.4: the seam-only profile answers 201 on the same bytes"
     );
@@ -2027,7 +2047,7 @@ fn ingest_verification_answers_both_section_13_5_profiles() {
         ..Fake::default()
     };
     assert_eq!(
-        block_on(put_bin(&occupied, &digest, not_a_bin, SEAM_ONLY)).status(),
+        block_on(put_bin(&occupied, &digest, not_a_bin, SEAM_ONLY, NoPermit)).status(),
         Status::Ok,
         "§13.4: and 200 on the repeat"
     );
@@ -2038,7 +2058,13 @@ fn ingest_verification_answers_both_section_13_5_profiles() {
     lying[last] ^= 0xff;
     let lying_digest = digest_of_body(&lying);
     let store = Fake::default();
-    let refused = block_on(put_bin(&store, &lying_digest, lying.clone(), VERIFYING));
+    let refused = block_on(put_bin(
+        &store,
+        &lying_digest,
+        lying.clone(),
+        VERIFYING,
+        NoPermit,
+    ));
     assert_eq!(
         (refused.status(), refused.error()),
         (Status::BadRequest, Some(ErrorToken::VerifyFailed)),
@@ -2052,7 +2078,14 @@ fn ingest_verification_answers_both_section_13_5_profiles() {
     let good_digest = digest_of_body(&good);
     let store = Fake::default();
     assert_eq!(
-        block_on(put_bin(&store, &good_digest, good.clone(), VERIFYING)).status(),
+        block_on(put_bin(
+            &store,
+            &good_digest,
+            good.clone(),
+            VERIFYING,
+            NoPermit
+        ))
+        .status(),
         Status::Created,
         "a bin a conforming packer emitted must be stored"
     );
@@ -2062,7 +2095,7 @@ fn ingest_verification_answers_both_section_13_5_profiles() {
         ..Fake::default()
     };
     assert_eq!(
-        block_on(put_bin(&occupied, &good_digest, good, VERIFYING)).status(),
+        block_on(put_bin(&occupied, &good_digest, good, VERIFYING, NoPermit)).status(),
         Status::Ok,
         "a bin already present is success, never an error (§5.1)"
     );
@@ -2092,7 +2125,7 @@ fn a_declared_sum_past_the_ingest_limit_is_413_too_large_and_not_verify_failed()
     let digest = digest_of_body(&bomb);
 
     let store = Fake::default();
-    let refused = block_on(put_bin(&store, &digest, bomb.clone(), VERIFYING));
+    let refused = block_on(put_bin(&store, &digest, bomb.clone(), VERIFYING, NoPermit));
     assert_eq!(
         (refused.status(), refused.error()),
         (Status::ContentTooLarge, Some(ErrorToken::TooLarge)),
@@ -2104,7 +2137,7 @@ fn a_declared_sum_past_the_ingest_limit_is_413_too_large_and_not_verify_failed()
     // §13.4: the seam-only profile answers 201 on the same request.
     let store = Fake::default();
     assert_eq!(
-        block_on(put_bin(&store, &digest, bomb, SEAM_ONLY)).status(),
+        block_on(put_bin(&store, &digest, bomb, SEAM_ONLY, NoPermit)).status(),
         Status::Created,
         "the limit is an admission-layer refusal, not a decode bound"
     );
@@ -2117,7 +2150,7 @@ fn a_declared_sum_past_the_ingest_limit_is_413_too_large_and_not_verify_failed()
 fn the_cap_and_the_address_still_precede_verification() {
     let store = Fake::default();
     let bomb = declared_sum_bomb();
-    let mismatched = block_on(put_bin(&store, &WRONG_DIGEST, bomb, VERIFYING));
+    let mismatched = block_on(put_bin(&store, &WRONG_DIGEST, bomb, VERIFYING, NoPermit));
     assert_eq!(
         (mismatched.status(), mismatched.error()),
         (Status::BadRequest, Some(ErrorToken::AddressMismatch)),
@@ -2128,7 +2161,14 @@ fn the_cap_and_the_address_still_precede_verification() {
     let over = usize::try_from(BIN_MAX_BYTES).unwrap_or(usize::MAX) + 1;
     let huge = vec![0_u8; over];
     assert_eq!(
-        block_on(put_bin(&store, &digest_of_body(&huge), huge, VERIFYING)).status(),
+        block_on(put_bin(
+            &store,
+            &digest_of_body(&huge),
+            huge,
+            VERIFYING,
+            NoPermit
+        ))
+        .status(),
         Status::ContentTooLarge,
         "the body cap is step 7 and runs before everything here"
     );
@@ -2146,7 +2186,7 @@ fn every_handler_future_is_send() {
     let body = b"x".to_vec();
     let digest = digest_of(&body);
     let id = GrainId::of(&body);
-    assert_send(put_bin(&store, &digest, body.clone(), SEAM_ONLY));
+    assert_send(put_bin(&store, &digest, body.clone(), SEAM_ONLY, NoPermit));
     assert_send(get_bin_range(&store, &digest, 0, 1, None));
     assert_send(put_meta(&store, "v1", &id, body.clone()));
     assert_send(get_meta(&store, "v1", &id));
