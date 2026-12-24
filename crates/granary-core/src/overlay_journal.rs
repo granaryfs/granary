@@ -95,6 +95,8 @@ pub const GENERATION_MAX: u64 = u64::MAX - 1;
 pub const STAGING_HEADER_LEN: usize = 160;
 /// Bytes of the synced-mark block inside the staging header.
 pub const STAGING_MARK_LEN: usize = 8 + GRAIN_ID_BINARY_LEN + 8 + CHECK_LEN;
+/// Byte range of the synced mark in an encoded [`StagingHeader`].
+pub const STAGING_MARK_RANGE: std::ops::Range<usize> = MARK_OFFSET..MARK_OFFSET + STAGING_MARK_LEN;
 
 const WRITER_FIXED_LEN: usize = 8 + 2 + 2 + WRITER_ID_LEN + 8 + 1 + CHECK_LEN;
 pub(crate) const STAGING_IDENTITY_LEN: usize = 8 + 2 + 2 + WRITER_ID_LEN + 8;
@@ -110,7 +112,7 @@ pub(crate) const EXTENT_CONTEXT: &str = "granary overlay extent v1";
 const _: () = assert!(JOURNAL_HEADER_LEN == 8 + 2 + 2 + 16 + 33 + 8 + 8 + 8 + 32);
 const _: () = assert!(LEN_MAX as usize == LEN_MIN as usize + PAYLOAD_MAX);
 const _: () = assert!(STAGING_MARK_LEN == 81);
-const _: () = assert!(MARK_OFFSET + STAGING_MARK_LEN <= STAGING_HEADER_LEN);
+const _: () = assert!(STAGING_MARK_RANGE.end <= STAGING_HEADER_LEN);
 const _: () = assert!(VOLUME_NAME_MAX == 63);
 
 /// A bounds-checked reader over a byte slice; every read is `None` when the

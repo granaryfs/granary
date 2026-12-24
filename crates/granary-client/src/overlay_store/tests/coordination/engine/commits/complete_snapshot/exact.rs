@@ -115,8 +115,8 @@ fn payload(f: &Fixture, bytes: &[u8]) -> GrainId {
     content
 }
 
-/// A prior clean checkpoint, seeded through the same capture/mark seam as the
-/// overlay fixtures; this is not a new fsync through the poisoned namespace.
+/// Seed a prior clean checkpoint through the overlay fixture's capture and mark steps.
+/// This is not a new fsync through the poisoned namespace.
 fn checkpoint(f: &Fixture, stage: u64) -> crate::DurableFile {
     let mut local = f.store.lock().unwrap();
     let capture = crate::overlay_store::tests::coordination::captures::capture(&mut local, stage);
@@ -143,9 +143,7 @@ fn checkpoint(f: &Fixture, stage: u64) -> crate::DurableFile {
         .find(|p| p.content == content)
         .unwrap()
         .clone();
-    local
-        .overlay_transaction(|t| t.release_sync_boundary(&boundary))
-        .unwrap();
+    local.release_sync_boundary(&boundary).unwrap();
     marked
 }
 
@@ -347,6 +345,7 @@ async fn witness(case: Case) -> Witness {
     }
 }
 
+/// Check the scoped projection's entries and excluded namespace effects.
 fn check_scoped(w: &Witness) {
     let target = w
         .selected
@@ -411,7 +410,8 @@ fn check_scoped(w: &Witness) {
         .collect();
     assert_eq!(mask, w.excluded, "namespace exclusion mask");
     check_image(&actual, &w.scoped);
-    transaction(&w.fixture, |t| t.release_sync_boundary(&boundary));
+    let mut local = w.fixture.store.lock().unwrap();
+    local.release_sync_boundary(&boundary).unwrap();
 }
 
 async fn complete(case: Case) {

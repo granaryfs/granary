@@ -56,14 +56,18 @@ fn stage_appended_before_and_after_rebased_replace_landed_replays_against_landed
             fixture.store.lock().unwrap().immutable_content().unwrap()
                 .remember_payload(GrainId::of(&manifest::node::file_payload(0, &FileGrains::Inline(vec![])).unwrap()),
                     0, &FileGrains::Inline(vec![])).unwrap();
-            let after = fixture.store.lock().unwrap().overlay_transaction(|t| {
-                let id = t.copy_up(at("remote"))?;
-                t.write(id, 0, b"after")?;
-                let boundary = t.seal_sync(SyncTarget::Tree)?;
-                t.flush_sync_boundary(&boundary)?;
-                t.release_sync_boundary(&boundary)?;
-                Ok(id)
-            }).unwrap();
+            let after = {
+                let mut store = fixture.store.lock().unwrap();
+                let (id, boundary) = store.overlay_transaction(|t| {
+                    let id = t.copy_up(at("remote"))?;
+                    t.write(id, 0, b"after")?;
+                    let boundary = t.seal_sync(SyncTarget::Tree)?;
+                    t.flush_sync_boundary(&boundary)?;
+                    Ok((id, boundary))
+                }).unwrap();
+                store.release_sync_boundary(&boundary).unwrap();
+                id
+            };
             fixture.replay_landed(&done.root, base);
             let replayed = fixture.store.lock().unwrap().overlay_transaction(|t| {
                 Ok((t.read_stage(stage, 0, 6)?, t.read_stage(suffix, 0, 7)?, t.read_stage(after, 0, 5)?))

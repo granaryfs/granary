@@ -1648,10 +1648,7 @@ fn facade_verified_range_generation_exhaustion_poison_is_sticky() {
     cache_generation_exhaustion(true);
 }
 
-#[expect(
-    clippy::redundant_closure_for_method_calls,
-    reason = "the method item cannot satisfy the transaction facade's higher-ranked borrow"
-)]
+/// Check that exhausting the cache generation poisons the mediator even with resident data.
 fn cache_generation_exhaustion(through_facade: bool) {
     let (_scratch, _io, mut client, _authority, _content) = clean_file();
     let path = vec![Name::new(b"file".to_vec()).unwrap()];
@@ -1664,7 +1661,11 @@ fn cache_generation_exhaustion(through_facade: bool) {
     );
     client.clean_generation_for_test(18_446_744_073_709_551_615);
     let invalidated = if through_facade {
-        client.overlay_transaction(|t| t.invalidate_clean_content())
+        client.overlay_transaction(|t| {
+            let result = t.invalidate_clean_content();
+            assert!(matches!(t.entries(), Err(OverlayError::Poisoned)));
+            result
+        })
     } else {
         client.invalidate_clean_content()
     };

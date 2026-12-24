@@ -784,9 +784,9 @@ impl<P: OverlayIo> OverlayStore<P> {
         point(&self.faults, seam, "before", 0)?;
         self.io.write_at(
             &self.stage_path(id),
-            68,
+            codec::STAGING_MARK_RANGE.start as u64,
             bytes
-                .get(68..149)
+                .get(codec::STAGING_MARK_RANGE)
                 .ok_or_else(|| OverlayError::refused("retirement mark range"))?,
         )?;
         self.io.sync(&self.stage_path(id))?;
