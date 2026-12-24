@@ -46,7 +46,7 @@ pub(crate) fn parse(
     let mut positional = Vec::new();
     let mut writer = None;
     let mut construction_workspace_bytes = granary_client::SyncOptions::default().workspace_bytes;
-    let mut overlay_cap_bytes = 134_217_728;
+    let mut overlay_cap_bytes = crate::attach::DEFAULT_OVERLAY_CAP_BYTES;
     let mut acknowledge_takeover = None;
     let mut acknowledge_resend = None;
     let mut endpoint = None;
