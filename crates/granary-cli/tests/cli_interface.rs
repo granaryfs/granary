@@ -109,21 +109,35 @@ fn gran_mount_honors_no_manifest_prefetch() {
     );
 }
 
+/// The helper reaches mount preflight without a read-only notice by default.
 #[cfg(not(feature = "conformance-breakage"))]
 #[test]
 fn mount_gran_argv0_dispatches_by_default() {
-    assert_mount_gran_reaches_preflight(&[]);
+    assert_mount_gran_reaches_preflight(&[], 0);
 }
 
+/// The helper reaches preflight when the manifest prefetch is disabled.
 #[cfg(not(feature = "conformance-breakage"))]
 #[test]
 fn mount_gran_argv0_dispatches_with_prefetch_opt_out() {
-    assert_mount_gran_reaches_preflight(&["no_manifest_prefetch"]);
+    assert_mount_gran_reaches_preflight(&["no_manifest_prefetch"], 0);
 }
 
+/// The helper reports read-only mode once when bare `rw` is supplied.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn mount_gran_reports_read_only_for_rw() {
+    for options in [&["ro"][..], &["defaults"]] {
+        assert_mount_gran_reaches_preflight(options, 0);
+    }
+    assert_mount_gran_reaches_preflight(&["rw"], 1);
+    assert_mount_gran_reaches_preflight(&["rw", "rw", "ro", "defaults"], 1);
+}
+
+/// Checks helper dispatch and stderr at a deliberately missing mountpoint.
 #[cfg(not(feature = "conformance-breakage"))]
 #[track_caller]
-fn assert_mount_gran_reaches_preflight(options: &[&str]) {
+fn assert_mount_gran_reaches_preflight(options: &[&str], notice_count: usize) {
     let home = Home::new();
     let mountpoint = home.0.join("missing-mountpoint");
     let pin = granary_net::config::render_tls_pin(&[7; 32]);
@@ -142,6 +156,15 @@ fn assert_mount_gran_reaches_preflight(options: &[&str]) {
             "gran mount: {}: no such directory",
             mountpoint.display()
         )),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| *line
+                == "mount.gran: rw is ignored; this helper always mounts read-only (use -o ro)")
+            .count(),
+        notice_count,
         "{stderr}"
     );
 }
@@ -343,6 +366,7 @@ fn help_reports_another_stdout_write_failure() {
     }
 }
 
+/// Checks that version and command help requests write their output to stdout.
 #[test]
 fn help_and_version_succeed_on_stdout() {
     let help = stdout(run(&["--help"]));
@@ -392,7 +416,8 @@ fn help_and_version_succeed_on_stdout() {
     assert!(!overlay.contains("--store-dir"), "{overlay}");
     assert_eq!(stdout(run(&["help", "overlay"])), overlay);
     let umount = stdout(run(&["umount", "--help"]));
-    assert!(umount.contains("Detach a GranaryFS mount"), "{umount}");
+    assert!(umount.contains("For the mount owner"), "{umount}");
+    assert_eq!(stdout(run(&["help", "umount"])), umount);
 }
 
 #[test]

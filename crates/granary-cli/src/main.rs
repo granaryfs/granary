@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2390
+// @file-disposition-lines: 2396
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the `GranaryFS` CLI. `gran thresh <file>` prints the grain
@@ -1821,6 +1821,7 @@ fn cmd_mount_gran(args: &[OsString], log: &mut dyn granary_client::LocalReporter
     cmd_mount_gran_with_support(args, log, None)
 }
 
+/// Dispatches the helper to the native mount command after reporting its read-only mode for `rw`.
 fn cmd_mount_gran_with_support(
     args: &[OsString],
     log: &mut dyn granary_client::LocalReporter,
@@ -1828,6 +1829,11 @@ fn cmd_mount_gran_with_support(
 ) -> ExitCode {
     match parse_mount_gran(args) {
         Ok(mut margs) => {
+            if margs.mount_gran_rw {
+                terminal::write_line(format_args!(
+                    "mount.gran: rw is ignored; this helper always mounts read-only (use -o ro)"
+                ));
+            }
             if let Some((settings, history)) = support {
                 margs.arm_support(settings, history);
             }

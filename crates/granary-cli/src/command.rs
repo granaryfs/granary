@@ -92,11 +92,10 @@ const PUBLISH_HELP: &str = "gran publish <store-dir> <source-dir> <volume> \
          \x20        This flag requires authority publication, which trusts only the signing\n\
          \x20        key by default. An explicit set must include the signing key.";
 const UMOUNT_HELP: &str = "gran umount <mountpoint>\n\
-         \x20        Detach a GranaryFS mount from a DIFFERENT process than the one \
-         serving\n\
-         \x20        it: closes nothing itself, detaches the kernel mount, then \
-         verifies\n\
-         \x20        it is actually gone. Linux only.";
+         \x20        For the mount owner, request shutdown and wait for the result.\n\
+         \x20        A writable mount may publish pending changes during shutdown.\n\
+         \x20        Root detaches another user's mount without requesting or waiting for shutdown.\n\
+         \x20        Linux only.";
 const SUPPORT_HELP: &str = "gran support-bundle <mountpoint> --output <file>\n\
          gran support-bundle --output <file> --offline \
          --cache-dir <dir|none> --overlay-dir <dir|none> \

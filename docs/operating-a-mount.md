@@ -589,7 +589,7 @@ the shared floor, reset writer identity, discard the overlay or settle publicati
 Remove the planted root first; use this option only after investigating the floor.
 See [StaleHead recovery](#if-a-mount-refuses-to-start-with-stalehead).
 
-`mount.gran` accepts only read-only mounts. See the [fstab limitation](#what-a-mount-does-not-do).
+`mount.gran` always mounts read-only. See the [fstab limitation](#what-a-mount-does-not-do).
 The systemd unit forwards native flags through `GRAN_MOUNT_EXTRA`.
 For opt-in, put only file paths and the context in its private environment file:
 
@@ -1360,11 +1360,15 @@ signature and complete structure can be checked before it serves requests.
   log-redirection contract, so a supervisor holds the mount or nothing does.
 - **`mount.gran` runs in the foreground.** To install it, create
   `/sbin/mount.gran` as a symlink to `gran`.
-  It translates `-o` options into the same daemon — `endpoint=`, `pin=`,
-  `root_key=`, `manifest_root=`, `cache_dir=`, `seq=`, `uid=`, `gid=`,
-  and the valueless `allow_other`, `foreground`, `reset_floor`, `force`, and
-  `no_manifest_prefetch` ([#246]). It also accepts `ro`, which is already the
-  helper's mount mode.
+  It accepts `-o endpoint=`, `pin=`, `root_key=`, `cache_dir=`, `seq=`,
+  `uid=`, `gid=`, and bare `allow_other`, `foreground`, `reset_floor`,
+  `force`, and `no_manifest_prefetch` ([#246]).
+  It also accepts bare `ro`, `rw`, `defaults`, `_netdev`, `nofail`,
+  `nosuid`, and `nodev`. The helper always mounts read-only with `nosuid` and `nodev`.
+  `defaults`, `_netdev`, and `nofail` require no action by the helper. If `rw` is
+  supplied, including by `mount` itself, the helper prints a read-only notice
+  to stderr. Use `ro` to state the mode explicitly. Other options, including
+  `noexec`, `noatime`, and `user`, are refused.
   **`trust_server` and `manifest_root` are REFUSED on this entry point**
   (it is machine-wide, so publisher authentication with `--root-key`
   is required). The helper refuses startup without `-o foreground`. With

@@ -21,7 +21,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4666
+// @file-disposition-lines: 4676
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -273,6 +273,8 @@ pub(crate) struct MountArgs {
     force: bool,
     /// Temporary read-only opt-out (`#246`).
     no_manifest_prefetch: bool,
+    /// Whether the mount helper received bare `rw` and should report its read-only mode.
+    pub(super) mount_gran_rw: bool,
     writable: bool,
     /// Each sync answers on its own publication rather than on its
     /// durable registration. Valueless, and only with `--writable`.
@@ -742,6 +744,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         support_context: None,
         force,
         no_manifest_prefetch,
+        mount_gran_rw: false,
         writable,
         commit_on_sync,
         shutdown_bound: shutdown_bound.unwrap_or(DEFAULT_SHUTDOWN_BOUND_SECS),
@@ -1037,6 +1040,8 @@ fn parse_mount_gran_argv(args: &[OsString]) -> Result<MountGranInvocation, Strin
 /// arrived as `mount.gran` rather than a native `gran mount`
 /// invocation; `parse_mount` itself has no argv\[0\] to consult.
 ///
+/// The helper mounts read-only and records whether `rw` was supplied.
+///
 /// # Errors
 /// Whatever [`parse_mount_gran_argv`] or [`parse_mount`] reports, an
 /// unrecognised or malformed `-o` option, or a trust mode other than `--root-key`.
@@ -1047,14 +1052,16 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
     // `--cache-dir` is `cache_dir`. `allow_other` additionally matches
     // libfuse's own spelling, which is what an operator coming from any
     // other FUSE filesystem will already type.
-    //
-    // The standard `ro` option needs no native flag because this entry
-    // point only accepts read-only mounts.
     let invocation = parse_mount_gran_argv(args)?;
     let mut native: Vec<OsString> = vec![invocation.device, invocation.dir];
+    let mut mount_gran_rw = false;
     for (key, value) in invocation.options {
         match (key.as_str(), value) {
-            ("ro", None) => {}
+            // mount(8) can supply rw by default. Record it for the notice.
+            ("rw", None) => mount_gran_rw = true,
+            // The FUSE session already sets ro, nosuid and nodev.
+            // defaults, _netdev and nofail require no action by the helper.
+            ("ro" | "defaults" | "_netdev" | "nofail" | "nosuid" | "nodev", None) => {}
             ("trust_server", None) => native.push(OsString::from("--trust-server")),
             ("allow_other", None) => native.push(OsString::from("--allow-other")),
             ("foreground", None) => native.push(OsString::from("--foreground")),
@@ -1096,6 +1103,12 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
             }
             (
                 "ro"
+                | "rw"
+                | "defaults"
+                | "_netdev"
+                | "nofail"
+                | "nosuid"
+                | "nodev"
                 | "trust_server"
                 | "allow_other"
                 | "foreground"
@@ -1116,7 +1129,7 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
             (other, _) => return Err(format!("mount.gran: unknown -o option {other}")),
         }
     }
-    let parsed = parse_mount(&native)?;
+    let mut parsed = parse_mount(&native)?;
     if parsed.trust_server || parsed.manifest_root.is_some() {
         return Err(
             "mount.gran: --trust-server and --manifest-root are refused for this entry point \
@@ -1124,6 +1137,7 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
                 .to_owned(),
         );
     }
+    parsed.mount_gran_rw = mount_gran_rw;
     Ok(parsed)
 }
 
@@ -1254,19 +1268,15 @@ fn mount_preflight(mountpoint: &Path, force: bool) -> Result<(), MountPreflightE
     Ok(())
 }
 
-/// The mountpoint's emptiness has no `fsguard` primitive — that module
-/// answers "does this exist, is it a directory, is it a symlink" but
-/// not "how many entries does it have", and `mount_preflight`'s own
-/// `symlink_metadata` check already answered those three, immediately
-/// before this runs. `mountpoint` is re-resolved by this call, which is
-/// the same accepted second check-then-use
-/// [`refuse_if_already_mounted`]'s doc comment names.
+/// Refuses a mountpoint whose directory has entries or cannot be enumerated.
+///
+/// Like [`refuse_if_already_mounted`], this check resolves the path again
+/// after `mount_preflight` checked its final component. Replacing a path
+/// component between resolutions can change which directory is checked or mounted.
 #[expect(
     clippy::disallowed_methods,
-    reason = "no fsguard primitive lists directory entries; mountpoint was already proved to \
-              be a real, non-symlink directory by symlink_metadata in mount_preflight \
-              immediately before this call — this is a second, accepted check-then-use, not \
-              the first resolution of an unvalidated path"
+    reason = "no fsguard primitive lists directory entries; read_dir resolves the mountpoint \
+              again after mount_preflight checked its final component"
 )]
 fn refuse_if_nonempty(mountpoint: &Path) -> Result<(), MountPreflightError> {
     let mut entries = std::fs::read_dir(mountpoint).map_err(|e| MountPreflightError::Io {
