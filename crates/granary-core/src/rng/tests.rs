@@ -165,8 +165,7 @@ fn below_rejects_the_low_zone_and_returns_the_high_half() {
 /// `ProcessRng` and `SeededRng` share ONE mixing algorithm and
 /// differ only in where the seed comes from. Struct-literal
 /// construction (same module tree, private fields reachable), so
-/// no ambient entropy is involved and a divergent edit to either
-/// copy of the splitmix64 body fails here.
+/// no ambient entropy is involved. Compare the streams from the same state.
 #[test]
 fn process_and_seeded_rng_share_the_mixer() {
     let mut p = ProcessRng {

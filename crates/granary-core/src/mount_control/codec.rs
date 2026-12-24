@@ -4,8 +4,8 @@
 //! Symmetric, bounded body codec and frame-prefix validation.
 
 use super::{
-    Error, FailureClass, Hello, Instance, MAGIC, MAX_BODY, MAX_STORE_PATH, Message, Mode, MountKey,
-    Reject, Report, ReportKind, Residue, ResultKind, VERSION, invalid,
+    Error, FailureClass, Hello, Instance, MAGIC, MAX_BODY, Message, Mode, MountKey, Reject, Report,
+    ReportKind, Residue, ResultKind, VERSION, invalid,
 };
 use crate::encoding::{Cursor, DecodeError};
 
@@ -125,16 +125,10 @@ pub fn decode(bytes: &[u8]) -> Result<Message, Error> {
             let store = c.take(c.remaining())?;
             let mode = match mode {
                 1 if bound_seconds == 0 && store.is_empty() => Mode::ReadOnly,
-                2 if (1..=3600).contains(&bound_seconds)
-                    && !store.is_empty()
-                    && store.len() <= MAX_STORE_PATH
-                    && !store.contains(&0) =>
-                {
-                    Mode::Writable {
-                        bound_seconds,
-                        store: store.to_vec(),
-                    }
-                }
+                2 if Mode::valid_writable_fields(bound_seconds, store) => Mode::Writable {
+                    bound_seconds,
+                    store: store.to_vec(),
+                },
                 _ => return Err(invalid("mount control mode/bound/store")),
             };
             Message::Hello(Hello {

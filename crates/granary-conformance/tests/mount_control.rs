@@ -153,6 +153,7 @@ fn mount_control_vectors() {
     assert_eq!(cases, 26);
 }
 
+/// Pin wire refusals and check writable modes independently of the encoder's decode.
 #[test]
 fn mount_control_reject_vectors() {
     let mut cases = 0;
@@ -196,7 +197,9 @@ fn mount_control_reject_vectors() {
             store: b"s\0tore".to_vec(),
         },
     ];
+    let reason = "invalid mount control mode/bound/store";
     for mode in invalid_modes {
+        assert_eq!(mode.validate().unwrap_err().to_string(), reason);
         assert_eq!(
             encode(&Message::Hello(Hello {
                 instance: [7; 16],
@@ -205,7 +208,7 @@ fn mount_control_reject_vectors() {
             }))
             .unwrap_err()
             .to_string(),
-            "invalid mount control mode/bound/store"
+            reason
         );
     }
 }

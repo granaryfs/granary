@@ -733,6 +733,26 @@ fn a_corrupted_length_field_running_past_later_marks_refuses() {
     );
 }
 
+/// A valid mark must bind the record even when epoch, sequence and tag match.
+#[test]
+fn a_mark_with_the_wrong_record_check_refuses() {
+    let envelope = test_envelope();
+    let (decision, _) = standard_decision(&envelope, 1);
+    let append = encode_append(&envelope, &decision).unwrap();
+    let mark = codec::build_mark(envelope.epoch(), 1, TAG_DECISION, [0; 32]);
+    let mut out = encode_envelope(&envelope).as_bytes().to_vec();
+    let offset = out.len();
+    out.extend_from_slice(append.record());
+    out.extend_from_slice(&mark);
+    assert_eq!(
+        classify(&out, envelope.volume()),
+        Err(LogError {
+            offset,
+            reason: LogErrorReason::DamagedCommittedHistory,
+        })
+    );
+}
+
 #[test]
 fn another_epochs_record_with_an_intact_mark_refuses() {
     let envelope = test_envelope();
