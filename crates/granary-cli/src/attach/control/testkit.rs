@@ -10,10 +10,38 @@ use std::{
     collections::VecDeque,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     task::{Context, Poll, Waker},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+pub(super) struct BlockingDrop {
+    entered: Option<mpsc::Sender<()>>,
+    release: mpsc::Receiver<()>,
+}
+impl Drop for BlockingDrop {
+    /// Signals entry and waits for the test to send or drop the release handle.
+    fn drop(&mut self) {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
+        let _ = self.release.recv();
+    }
+}
+
+/// Returns a guard and the handles to observe and release its blocked drop.
+pub(super) fn blocking_drop() -> (BlockingDrop, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, entering) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    (
+        BlockingDrop {
+            entered: Some(entered),
+            release: released,
+        },
+        entering,
+        release,
+    )
+}
 
 #[derive(Default)]
 pub(super) struct Script {

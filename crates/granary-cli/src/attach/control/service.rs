@@ -316,6 +316,18 @@ impl Drop for DoneGuard {
     }
 }
 
+/// Joins the worker if it signals completion within `DONE_BOUND`. The caller has already told it to stop.
+/// Otherwise dropping the handle detaches the worker, which may still own the endpoint.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn join_after_failed_start(
+    finished: &mpsc::Receiver<()>,
+    thread: std::thread::JoinHandle<()>,
+) {
+    if finished.recv_timeout(DONE_BOUND).is_ok() {
+        let _ = thread.join();
+    }
+}
+
 pub(in crate::attach) struct Control {
     state: watch::Sender<State>,
     done: mpsc::Receiver<()>,
@@ -347,6 +359,8 @@ impl Control {
             UnixListener::from_std(endpoint.take_listener()?)
         })
     }
+    /// Starts the control worker. If readiness fails, requests shutdown and
+    /// waits up to `DONE_BOUND` for the worker.
     #[cfg(any(target_os = "linux", test))]
     fn start_with_listener<E: Send + 'static, L: Listener>(
         owner: u32,
@@ -403,6 +417,7 @@ impl Control {
             })
         } else {
             state.send_replace(State::Closing);
+            join_after_failed_start(&finished, thread);
             Err(io::Error::other(
                 "control service startup failed or timed out",
             ))
