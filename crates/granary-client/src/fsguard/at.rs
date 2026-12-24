@@ -24,7 +24,7 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -167,7 +167,7 @@ pub(crate) fn search_directory(parent: &File, name: &OsStr) -> io::Result<File> 
 /// # Errors
 /// Whatever `openat` reports, including `NotFound` and `ENOTDIR` for a
 /// regular file or, on Linux and macOS, a symlink.
-pub(crate) fn directory(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(crate) fn directory(parent: &impl AsFd, name: &OsStr) -> io::Result<File> {
     Ok(File::from(retrying(|| {
         openat(
             parent,

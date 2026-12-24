@@ -887,6 +887,7 @@ fn unmerged_disk_deadline_and_header_skip_rows() {
     );
 }
 
+/// Check which directory and leaf states the disk inventory accepts or refuses.
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -903,6 +904,8 @@ fn unmerged_disk_custody_adversarial_rows() {
         "owner",
         "mode",
         "directory-mode",
+        "directory-symlink",
+        "directory-missing",
         "symlink",
         "swap",
         "grow",
@@ -925,6 +928,14 @@ fn unmerged_disk_custody_adversarial_rows() {
                 std::fs::Permissions::from_mode(0o750),
             )
             .unwrap(),
+            "directory-symlink" | "directory-missing" => {
+                let directory = area.join("unmerged");
+                let held = area.join("held");
+                std::fs::rename(&directory, &held).unwrap();
+                if case == "directory-symlink" {
+                    std::os::unix::fs::symlink(&held, &directory).unwrap();
+                }
+            }
             "symlink" => {
                 std::fs::remove_file(&leaf).unwrap();
                 std::os::unix::fs::symlink(area.join("writer"), &leaf).unwrap();
@@ -976,6 +987,17 @@ fn unmerged_disk_custody_adversarial_rows() {
             _ => {}
         }
         let result = disk.unmerged_inventory(&area, 1024);
+        if matches!(case, "directory-mode" | "directory-symlink") {
+            assert_eq!(
+                result.as_ref().unwrap_err().to_string(),
+                "unmerged directory custody refused"
+            );
+            assert_custody_refusal(&mut disk, &area);
+        }
+        if case == "directory-missing" {
+            let inventory = result.as_ref().unwrap();
+            assert!(!inventory.present && inventory.entries.is_empty());
+        }
         rows.push((case, result.is_ok()));
     }
     assert_eq!(
@@ -986,6 +1008,8 @@ fn unmerged_disk_custody_adversarial_rows() {
                 ("owner", false),
                 ("mode", false),
                 ("directory-mode", false),
+                ("directory-symlink", false),
+                ("directory-missing", true),
                 ("symlink", false),
                 ("swap", false),
                 ("grow", false),
@@ -996,7 +1020,7 @@ fn unmerged_disk_custody_adversarial_rows() {
                 ("acl", cfg!(not(target_vendor = "apple"))),
                 ("directory-acl", cfg!(not(target_vendor = "apple"))),
             ],
-            13,
+            15,
         )
     );
 }

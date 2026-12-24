@@ -145,8 +145,10 @@ fn check_directory(dir: &OwnedFd, path: &Path, euid: u32) -> io::Result<FileStat
     Ok(stat)
 }
 
+/// Open a child directory and check custody on the descriptor returned to the caller.
 fn open_directory(parent: &OwnedFd, name: &CStr, path: &Path, euid: u32) -> io::Result<OwnedFd> {
-    let dir = openat(parent, name, DIRECTORY_FLAGS, Mode::empty()).map_err(io_error)?;
+    let name = OsStr::from_bytes(name.to_bytes());
+    let dir = OwnedFd::from(crate::fsguard::at::directory(parent, name)?);
     check_directory(&dir, path, euid)?;
     Ok(dir)
 }
