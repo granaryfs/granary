@@ -4,7 +4,7 @@
 #![cfg(test)]
 
 use super::*;
-use crate::attach::control::testkit::{Script, ScriptedListener, ScriptedStream};
+use crate::attach::control::testkit::{Script, ScriptedListener, ScriptedStream, blocking_drop};
 use granary_client::{
     BundleHistory, ClientEvent, ClientMetrics, CorrelationId, FailureClass, LocalConflictStatus,
     LogFormat, LogPaths, OperationKind, RecordWriter,
@@ -71,32 +71,6 @@ impl Listener for PanicListener {
     fn poll_accept(&self, _: &mut std::task::Context<'_>) -> Poll<io::Result<Self::Stream>> {
         panic!("injected support loop panic");
     }
-}
-
-struct BlockingDrop {
-    entered: Option<mpsc::Sender<()>>,
-    release: mpsc::Receiver<()>,
-}
-impl Drop for BlockingDrop {
-    fn drop(&mut self) {
-        if let Some(entered) = self.entered.take() {
-            let _ = entered.send(());
-        }
-        let _ = self.release.recv();
-    }
-}
-
-fn blocking_drop() -> (BlockingDrop, mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (entered, entering) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    (
-        BlockingDrop {
-            entered: Some(entered),
-            release: released,
-        },
-        entering,
-        release,
-    )
 }
 
 #[derive(Clone, Default)]

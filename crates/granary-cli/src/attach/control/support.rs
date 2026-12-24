@@ -5,7 +5,9 @@
 
 use super::{
     peer_admitted,
-    service::{ACCEPT_BACKOFF, DONE_BOUND, DoneGuard, fatal_listener_error},
+    service::{
+        ACCEPT_BACKOFF, DONE_BOUND, DoneGuard, fatal_listener_error, join_after_failed_start,
+    },
     transport::{Listener, Stream, malformed},
 };
 use granary_client::{SyncRuntime, TokioSyncRuntime};
@@ -501,6 +503,8 @@ impl Support {
         })
     }
 
+    /// Starts the support worker. If readiness fails, requests shutdown and
+    /// waits up to `DONE_BOUND` for the worker.
     #[cfg(any(test, target_os = "linux"))]
     fn start_with_listener<E: Send + 'static, L: Listener>(
         owner: u32,
@@ -542,9 +546,7 @@ impl Support {
             })
         } else {
             closing.send_replace(true);
-            if finished.recv_timeout(DONE_BOUND).is_ok() {
-                let _ = thread.join();
-            }
+            join_after_failed_start(&finished, thread);
             Err(io::Error::other(
                 "support service startup failed or timed out",
             ))

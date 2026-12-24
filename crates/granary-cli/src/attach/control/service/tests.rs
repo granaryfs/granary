@@ -4,7 +4,7 @@
 #![cfg(test)]
 
 use super::super::{
-    testkit::{ScriptedListener, ScriptedStream},
+    testkit::{ScriptedListener, ScriptedStream, blocking_drop},
     tests::hello,
 };
 use super::*;
@@ -109,6 +109,53 @@ async fn control_transient_accept_errors_retry() {
         cases += 1;
     }
     assert_eq!(cases, 7);
+}
+
+/// Checks that startup waits for socket closure when cleanup finishes within the bound.
+#[test]
+fn control_startup_error_waits_for_endpoint_drop() {
+    use std::{io::Read as _, os::unix::net::UnixStream};
+
+    let (guard, entered, release) = blocking_drop();
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let (send, receive) = mpsc::channel();
+    let (returned, return_state) = mpsc::channel();
+    let starter = std::thread::spawn(move || {
+        let result = Control::start_with_listener::<_, ScriptedListener>(
+            0,
+            hello().instance,
+            hello().mode,
+            send,
+            (guard, socket),
+            |_| Err(io::Error::other("injected detail")),
+        );
+        let error = result.err().map(|error| error.to_string());
+        let read = peer.read(&mut [0]).map_err(|error| error.kind());
+        let _ = returned.send((error, read));
+    });
+    entered.recv_timeout(IO_BOUND).unwrap();
+    assert_eq!(
+        receive.try_recv(),
+        Ok(Exit::ControlError {
+            kind: io::ErrorKind::Other,
+            fatal: true,
+        })
+    );
+    assert_eq!(
+        return_state.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        return_state.recv_timeout(IO_BOUND).unwrap(),
+        (
+            Some("control service startup failed or timed out".to_owned()),
+            Ok(0)
+        )
+    );
+    assert_eq!(receive.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    starter.join().unwrap();
 }
 
 #[test]
