@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod file_lengths;
+mod namespace_cost;
 
 use std::collections::BTreeMap;
 use std::future::{pending, ready};

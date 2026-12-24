@@ -6,14 +6,16 @@ use granary_core::manifest::{
     DirEntry, EntryKind, FileGrains, GrainRef, Name, build_dir, build_grain_list,
 };
 
-struct Head {
-    candidate: ValidationCandidate,
-    digests: Vec<Digest>,
-    rows: Vec<ShardEntry>,
+/// A publication fixture with its validation candidate, bin digests and grain mappings.
+pub(super) struct Head {
+    pub(super) candidate: ValidationCandidate,
+    pub(super) digests: Vec<Digest>,
+    pub(super) rows: Vec<ShardEntry>,
     width: u8,
 }
 
-fn file(name: &str, bytes: &[u8]) -> (DirEntry, PackedFrame) {
+/// Builds a single-grain file entry and its frame.
+pub(super) fn file(name: &str, bytes: &[u8]) -> (DirEntry, PackedFrame) {
     let packed = frame(bytes);
     (
         DirEntry {
@@ -46,7 +48,8 @@ fn publish(
     )
 }
 
-fn publish_at_width(
+/// Builds and stores a publication at the given binmap width, keeping any prior bins and mappings.
+pub(super) fn publish_at_width(
     store: &mut Objects,
     prior: Option<&Head>,
     entries: &[DirEntry],
@@ -248,15 +251,24 @@ async fn shared_spill_root_under_two_files_checks_each_declared_size() {
     }
 }
 
-async fn min_steps(store: &Objects, candidate: &ValidationCandidate) -> u64 {
-    let (mut low, mut high) = (0u64, 1_000_000u64);
+/// Finds the smallest passing step limit and panics if the candidate fails at the defaults.
+pub(super) async fn min_steps(
+    store: &Objects,
+    candidate: &ValidationCandidate,
+    parent: Option<&VerifiedContent>,
+) -> u64 {
+    let defaults = ValidationLimits::default();
+    validate(store, candidate, parent, defaults)
+        .await
+        .expect("the candidate must pass at the default step ceiling");
+    let (mut low, mut high) = (0, defaults.steps);
     while low < high {
         let mid = low + (high - low) / 2;
         let limits = ValidationLimits {
             steps: mid,
-            ..ValidationLimits::default()
+            ..defaults
         };
-        match validate(store, candidate, None, limits).await {
+        match validate(store, candidate, parent, limits).await {
             Ok(_) => high = mid,
             Err(WorkLimit) => low = mid + 1,
             Err(other) => panic!("unexpected {other:?} at {mid} steps"),
@@ -298,7 +310,7 @@ async fn repeated_file_edges_to_one_grain_are_each_charged() {
             }],
             payloads,
         );
-        let exact = min_steps(&store, &head.candidate).await;
+        let exact = min_steps(&store, &head.candidate, None).await;
         let at = ValidationLimits {
             steps: exact,
             ..ValidationLimits::default()
