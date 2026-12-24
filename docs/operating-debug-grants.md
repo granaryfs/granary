@@ -133,13 +133,13 @@ not report capture activation or live remaining budgets.
 Enrollment and grant mutations flock the **same directory descriptor**.
 Revision comparison happens inside that lock, after reading and validating
 the existing grant. Two writers with one expected revision cannot both
-publish. The lock remains held through the final directory sync.
+publish. The lock remains held through the final parent directory sync.
 
 The transaction constructs and encodes the replacement, decodes those bytes
 and checks equality, exclusively creates `DEBUG-GRANT.tmp`, explicitly sets
 its mode to `0600`, writes all bytes,
-syncs the temporary, renames it over `DEBUG-GRANT`, and syncs the directory.
-First creation also syncs the parent directory. A leftover temporary is
+syncs the temporary, renames it over `DEBUG-GRANT`, and syncs the directory
+and its parent directory. A leftover temporary is
 removed under the lock before the read. Failures before rename remove the
 temporary best-effort; no grant is published.
 

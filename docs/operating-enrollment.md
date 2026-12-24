@@ -68,7 +68,7 @@ acknowledgement. macOS is a development venue; the protection rule is not
 claimed there.
 
 **Durability of the directory itself is yours.** The verbs sync the file, the
-directory and, when they create the first file, the directory's parent. The
+directory and the directory's parent on every change. The
 ancestors above the parent are the operator's provisioning: create them on a
 filesystem that has made them durable before the first enrollment.
 

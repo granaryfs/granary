@@ -11,7 +11,7 @@
 //!
 //! A mutating verb takes an exclusive `flock` on the enrollment directory
 //! itself, through the descriptor the walk holds, and keeps it from before
-//! it reads the set until after the directory sync. No lock file is
+//! it reads the set until after the last sync. No lock file is
 //! created, opened or consulted (a file named `LOCK` left by an earlier
 //! build is ignored), so there is nothing a crashed verb can leave behind
 //! to block the next one: the kernel drops the lock with the process. The
@@ -28,9 +28,8 @@
 //!    read;
 //! 3. write it all and sync it;
 //! 4. `renameat` it over `ENROLLMENT`;
-//! 5. sync the directory; when the file was missing before (the first
-//!    mint, or a mint after the file was lost), also sync the directory's
-//!    parent, through the descriptor the walk held;
+//! 5. sync the directory, then the directory's parent, through the
+//!    descriptors the walk held;
 //! 6. release the lock and return.
 //!
 //! An I/O failure before step 4 changed nothing: the verb reports it as
@@ -462,20 +461,20 @@ fn mutate<T>(
     let (protected, lock) =
         protected_replace::locked(ops, dir, options.accept_unsupported_filesystem, &STAGES)?;
     protected_replace::cleanup(ops, &protected, TEMP_NAME, &STAGES)?;
-    let (mut set, was_missing) = match read_set(ops, &protected.dir, protected.owner()) {
-        ReadOutcome::Missing if allow_missing => (EnrollmentSet::empty(), true),
+    let mut set = match read_set(ops, &protected.dir, protected.owner()) {
+        ReadOutcome::Missing if allow_missing => EnrollmentSet::empty(),
         ReadOutcome::Missing => return Err(refused(VerbRefusal::NoSet)),
         ReadOutcome::Link => return Err(refused(VerbRefusal::Unprotected(FileRuleBroken::Link))),
         ReadOutcome::Io(e) => return Err(unwritten("reading ENROLLMENT")(e)),
         ReadOutcome::Loaded { verdict, .. } => match verdict {
-            Verdict::Set(set) => (Arc::unwrap_or_clone(set), false),
+            Verdict::Set(set) => Arc::unwrap_or_clone(set),
             Verdict::Unprotected(rule) => return Err(refused(VerbRefusal::Unprotected(rule))),
             Verdict::Oversize { size } => return Err(refused(VerbRefusal::Oversize { size })),
             Verdict::Corrupt(e) => return Err(refused(VerbRefusal::Corrupt(e))),
         },
     };
     let value = change(&mut set).map_err(refused)?;
-    replace(ops, &protected, &set, was_missing)?;
+    replace(ops, &protected, &set)?;
     drop(lock);
     Ok(value)
 }
@@ -485,7 +484,6 @@ fn replace(
     ops: &impl DirOps,
     protected: &ProtectedDir,
     set: &EnrollmentSet,
-    was_missing: bool,
 ) -> Result<(), VerbError> {
     let encoded = encode_set(set);
     match decode_set(encoded.as_bytes()) {
@@ -497,7 +495,6 @@ fn replace(
         protected,
         (TEMP_NAME, SET_NAME),
         encoded.as_bytes(),
-        was_missing,
         &STAGES,
     )
     .map_err(VerbError::from)

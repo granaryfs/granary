@@ -344,13 +344,18 @@ fn debug_grant_publication_order_lock_and_leftover_cleanup() {
         &NOW,
     )
     .unwrap();
+    let synced: Vec<_> = rec
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, Call::SyncDir { .. }))
+        .collect();
     assert_eq!(
-        rec.calls()
-            .iter()
-            .filter(|c| matches!(c, Call::SyncDir { .. }))
-            .count(),
-        1,
-        "present file needs no parent sync"
+        synced,
+        vec![
+            Call::SyncDir { ino: ino(&fx.dir) },
+            Call::SyncDir { ino: ino(&fx.base) }
+        ],
+        "a present file's replacement syncs the parent too"
     );
 }
 
@@ -439,6 +444,17 @@ fn debug_grant_each_publication_failure_has_the_correct_exit_boundary() {
     .unwrap_err();
     assert_eq!(error_exit(&e), 74);
     assert!(fx.bytes().is_some());
+    // The file is there now, but the parent sync is still owed.
+    let e = mutate_on(
+        &rec,
+        &fx.dir,
+        OPTIONS,
+        expected(1),
+        &Mutation::Revoke { generation: 1 },
+        &NOW,
+    )
+    .unwrap_err();
+    assert_eq!(error_exit(&e), 74);
 }
 
 #[test]

@@ -456,7 +456,6 @@ fn the_write_is_temp_synced_renamed_then_the_directory_synced_then_the_return() 
             Call::SyncFile { ino: set_ino },
             Call::RenameAt(temp(), super::super::SET_NAME.to_owned()),
             Call::SyncDir { ino: ino(&fx.dir) },
-            // The file was missing: the parent too.
             Call::SyncDir { ino: ino(&fx.base) },
         ],
         "bootstrap: temp, file sync, rename, directory sync, parent sync, and nothing after"
@@ -474,9 +473,48 @@ fn the_write_is_temp_synced_renamed_then_the_directory_synced_then_the_return() 
             Call::SyncFile { ino: set_ino },
             Call::RenameAt(temp(), super::super::SET_NAME.to_owned()),
             Call::SyncDir { ino: ino(&fx.dir) },
+            Call::SyncDir { ino: ino(&fx.base) },
         ],
-        "a present file: no parent sync, nothing after the directory sync"
+        "a present file: the same order, the parent sync included"
     );
+}
+
+/// The file is there after a failed parent sync, but the parent sync is
+/// still owed: a later verb must make it, and fail while it fails.
+#[test]
+fn a_verb_after_a_failed_parent_sync_syncs_the_parent_before_success() {
+    let fx = Fx::new("enr-parentsync");
+    let parent = Call::SyncDir { ino: ino(&fx.base) };
+    let rec = Recorder::new();
+    let failing = parent.clone();
+    rec.set_hook(move |call, phase| {
+        if *call == failing && phase == Phase::Before {
+            Err(std::io::Error::other("injected"))
+        } else {
+            Ok(())
+        }
+    });
+    let mint = |spki, random| {
+        mint_on(
+            &rec,
+            &fx.dir,
+            OPTS,
+            &tenant("x"),
+            digest(spki),
+            &mut Door::of(&[random]),
+        )
+    };
+    for attempt in 1..=2 {
+        match mint(attempt, attempt) {
+            Err(VerbError::Io { during, .. }) => assert!(during.contains("parent"), "{during}"),
+            other => panic!("attempt {attempt}: {other:?}"),
+        }
+        assert!(fx.set_path().exists());
+    }
+    rec.set_hook(|_, _| Ok(()));
+    rec.clear_calls();
+    mint(3, 3).unwrap();
+    assert!(rec.calls().contains(&parent));
 }
 
 #[test]

@@ -238,9 +238,9 @@ impl Publisher {
                 bytes
             }
         };
-        let missing = protected_replace::prepare(ops, &directory, kind.names(), &STAGES)
+        protected_replace::prepare(ops, &directory, kind.names(), &STAGES)
             .map_err(|_| SupportError("support name refused"))?;
-        protected_replace::publish(ops, &directory, kind.names(), &bytes, missing, &STAGES).map_err(
+        protected_replace::publish(ops, &directory, kind.names(), &bytes, &STAGES).map_err(
             |error| match error {
                 protected_replace::ReplaceError::Io { .. } => {
                     SupportError("support publication uncertain")
