@@ -185,7 +185,8 @@ as well as initial selection; it does not relax custody or scope checks.
 ## Recovery and local abandonment
 
 Capacity-exhausted Unresolved and persistently open Pending both retain candidates.
-Use the same original store and scope flags:
+Both `--recover` and `--abandon` require the existing store. Use the original
+scope flags.
 
 ```sh
 gran publish /absolute/store - vol --endpoint https://server --pin sha256/... \

@@ -977,7 +977,9 @@ EXPECTED_LICENSED_SITES=232
 # The load-only seed fixture in keys/tests.rs reuses `SeedScratchDir`, so its
 # own pid licence for a scratch-directory name goes: 62 - 1.
 # Seed and sidecar staging use guarded client operations: 61 - 2.
-EXPECTED_CLI_LICENSED_SITES=59
+# Two selection tests inspect and change the lock file of their own scratch
+# stores: 59 + 2 = 61.
+EXPECTED_CLI_LICENSED_SITES=61
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

@@ -406,17 +406,25 @@ fn overlay_config(
     }
 }
 
-/// The locked store and its overlay io at the root the store resolved. A
-/// store directory that does not exist is created only for an acknowledged
-/// takeover; without one the run only reports its selection.
+/// Open the locked store and its overlay I/O at the root the store resolved.
+/// A missing store leaves recovery with no local store unless takeover was acknowledged.
 fn local(args: &RecoverArgs, euid: u32) -> Result<Option<(Store, OverlayDisk)>, String> {
-    if args.acknowledge_takeover != Some(args.writer)
-        && std::fs::symlink_metadata(&args.store_dir)
+    let store = if args.acknowledge_takeover == Some(args.writer) {
+        Store::open(&args.store_dir)
+    } else {
+        // The marker check opens the parent for reading, which a parent that
+        // can only be searched refuses. A missing path needs no such open.
+        if std::fs::symlink_metadata(&args.store_dir)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Ok(None);
+        {
+            return Ok(None);
+        }
+        match Store::open_existing_for_write(&args.store_dir) {
+            Err(granary_client::StoreError::MissingStore { .. }) => return Ok(None),
+            result => result,
+        }
     }
-    let store = Store::open(&args.store_dir).map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?;
     let io = OverlayDisk::new(store.publication_root(), euid);
     Ok(Some((store, io)))
 }

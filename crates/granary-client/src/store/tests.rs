@@ -240,6 +240,90 @@ fn marker_tamper_rejected() {
     assert!(matches!(err, StoreError::Incompatible { .. }));
 }
 
+/// Reject a marker that does not identify a store before changing the store path.
+#[test]
+fn a_required_marker_is_identified_before_any_change() {
+    let dir = ScratchDir::new();
+    drop(Store::open(&dir.0).unwrap());
+    drop(Store::open_existing_for_write(&dir.0).unwrap());
+
+    let mut failures = Vec::new();
+    for case in [
+        "absent",
+        "directory",
+        "symlink",
+        "fifo",
+        "foreign",
+        "utf-8",
+        "oversized",
+    ] {
+        let dir = ScratchDir::new();
+        let marker = dir.0.join(MARKER_NAME);
+        match case {
+            "directory" => fs::create_dir(&marker).unwrap(),
+            "symlink" => std::os::unix::fs::symlink("absent", &marker).unwrap(),
+            "fifo" => mkfifo(&marker),
+            "foreign" => fs::write(&marker, b"user file").unwrap(),
+            "utf-8" => fs::write(&marker, [0xff]).unwrap(),
+            "oversized" => {
+                let size = usize::try_from(MARKER_MAX_BYTES + 1).unwrap();
+                fs::write(&marker, "x".repeat(size)).unwrap();
+            }
+            _ => {}
+        }
+        let lock = dir.0.join("lock");
+        fs::write(&lock, b"user lock").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        let root = fsguard::open_directory(&dir.0).unwrap();
+        let mut before = at::names(&root).unwrap();
+        before.sort();
+        let required = Store::open_existing_for_write(&dir.0).unwrap_err();
+        let bytes = fs::read(&lock).unwrap();
+        let mode = fs::metadata(&lock).unwrap().mode() & 0o777;
+        let mut after = at::names(&root).unwrap();
+        after.sort();
+        let expected = if matches!(case, "absent" | "foreign") {
+            matches!(&required, StoreError::MissingStore { path } if *path == dir.0)
+        } else {
+            let ordinary = Store::open(&dir.0).unwrap_err();
+            matches!(required, StoreError::Incompatible { .. })
+                && ordinary.to_string() == required.to_string()
+        };
+        if !expected || bytes != b"user lock" || mode != 0o644 || before != after {
+            failures.push((case, required, bytes, mode, after));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+
+    let scratch = ScratchDir::new();
+    let file = scratch.0.join("file");
+    let link = scratch.0.join("link");
+    let missing = scratch.0.join("missing");
+    fs::write(&file, b"user file").unwrap();
+    std::os::unix::fs::symlink("missing", &link).unwrap();
+    for path in [&file, &link] {
+        let error = Store::open_existing_for_write(path).unwrap_err();
+        assert!(matches!(error, StoreError::Incompatible { .. }), "{error}");
+    }
+    let error = Store::open_existing_for_write(&missing.join("store")).unwrap_err();
+    assert!(matches!(error, StoreError::MissingStore { .. }), "{error}");
+    assert_eq!(fs::read(&file).unwrap(), b"user file");
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(!missing.exists());
+
+    for marker in [
+        format!("{MARKER_KEY}future\nchunker {CHUNKER_SPEC}\nhash blake3\n"),
+        marker_contents().replace("hash blake3", "hash other"),
+    ] {
+        let dir = ScratchDir::new();
+        fs::write(dir.0.join(MARKER_NAME), marker).unwrap();
+        let ordinary = Store::open(&dir.0).unwrap_err();
+        let required = Store::open_existing_for_write(&dir.0).unwrap_err();
+        assert!(matches!(required, StoreError::Incompatible { .. }));
+        assert_eq!(required.to_string(), ordinary.to_string());
+    }
+}
+
 /// The flock must gate EVERY store mutation — a second opener
 /// racing a fresh store must lose cleanly (`Locked`) without
 /// writing a marker or sweeping a live writer's txn/ files.
@@ -1334,6 +1418,14 @@ fn a_store_error_reports_the_class_its_own_variant_names() {
         incompatible.failure_class(),
         FailureClass::Refused,
         "store error class: incompatible"
+    );
+    assert_eq!(
+        StoreError::MissingStore {
+            path: PathBuf::new(),
+        }
+        .failure_class(),
+        FailureClass::Refused,
+        "store error class: missing store"
     );
     assert_eq!(
         corrupt.failure_class(),
