@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2717
+// @file-disposition-lines: 2751
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -28,9 +28,8 @@
 //! (`verify_reports_adopted_and_dropped_without_touching_the_index`,
 //! in the `verify` module's tests, is the row for it, not this module).
 //!
-//! **A read-only-filesystem mount is unsupported.** `open` always
-//! creates the layout scaffolding and the `lock` file unconditionally,
-//! for winner and loser alike, before deciding writer-vs-degraded —
+//! **A read-only-filesystem mount is unsupported.** `open` needs write
+//! access to `lock` before deciding writer-vs-degraded —
 //! read-only-degraded mode exists for LOCK CONTENTION (another process
 //! already holds it), not for read-only media; a genuinely read-only
 //! mount fails `open` with an I/O error rather than degrading.
@@ -46,7 +45,7 @@
 //!
 //! **Use this cache in the operator's own trust domain.** Opening checks
 //! the resolved root's owner and Unix write mode bits. A root this call
-//! creates requests mode `0700`, and opened `lock` and `guard` files use
+//! creates requests mode `0700`. The writer sets `lock` and `guard` to
 //! mode `0600`. The operator must also protect the ancestors and the cache
 //! subtree, including access granted by filesystem ACLs. A symlinked root
 //! requires trusted paths to both the link and its target.
@@ -54,6 +53,7 @@
 //! The root mode check reinforces the trust requirement for these paths.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::DirBuilderExt as _;
@@ -74,6 +74,15 @@ use crate::lock::LockedFile;
 /// Not part of the curated crate surface (unlike `store::MARKER_NAME`)
 /// — nothing outside this module needs the marker's file name today.
 pub(crate) const MARKER_NAME: &str = "granary-cache";
+
+/// Directories a first writer can create before staging the marker.
+const STRUCTURAL_DIRS: [(&str, &str); 5] = [
+    ("objects", "create objects/"),
+    ("txn", "create txn/"),
+    ("index", "create index/"),
+    ("anchors", "create anchors/"),
+    ("roots", "create roots/"),
+];
 
 /// Persistent cache-marker format version exported for support metadata.
 pub const CACHE_MARKER_VERSION: u32 = marker::CACHE_VERSION;
@@ -239,9 +248,8 @@ pub enum CacheError {
         context: String,
         source: io::Error,
     },
-    /// The marker's tuple or origin line disagrees with this build/this
-    /// invocation's `CacheOrigin` — a mismatch on ANY line, in either
-    /// writer or read-only-degraded mode.
+    /// The marker or origin is incompatible, or the directory cannot
+    /// be initialized or used without a marker.
     Incompatible {
         detail: String,
     },
@@ -348,8 +356,8 @@ use write::{
 mod marker;
 pub(crate) use marker::probe_cache_marker_at;
 use marker::{
-    check_marker, check_marker_for_verify, marker_contents, sweep_orphaned_txn_files,
-    validate_origin_grammar,
+    check_marker, check_marker_for_verify, check_unmarked_root, marker_contents,
+    sweep_orphaned_txn_files, validate_origin_grammar,
 };
 
 mod anchor;
@@ -1983,11 +1991,18 @@ impl Cache {
     /// unlink the writer could not perform, which the accounting
     /// under-counts until a cold rebuild re-adopts it.
     ///
+    /// A new cache needs a missing or empty directory. An interrupted
+    /// first open may leave any subset of the empty directories `objects`,
+    /// `txn`, `index`, `anchors`, `roots` and an empty, singly linked regular
+    /// file named `lock`.
+    ///
     /// # Errors
     /// [`CacheError::Incompatible`] when `origin.endpoint_url` is empty
     /// or contains a byte that would corrupt the marker's line-based
     /// grammar (checked before any disk touch), or when the marker's
     /// tuple or origin line disagrees with `origin` (in either mode).
+    /// Also returned for other entries in an unmarked directory or
+    /// if a read-only-degraded opener finds no marker.
     ///
     /// [`CacheError::Io`] with [`io::ErrorKind::PermissionDenied`] if the
     /// resolved cache directory is owned by neither the effective user nor
@@ -2011,7 +2026,7 @@ impl Cache {
     /// Same as [`Self::open`].
     #[expect(
         clippy::disallowed_methods,
-        reason = "root itself may be a symlink (see the in-body comment just below): a \
+        reason = "root itself may be a symlink: a \
                   symlinked --cache-dir is the caller's own explicit choice, so its metadata is \
                   read through the link by check_cache_root rather than by an O_NOFOLLOW open, \
                   and the publish path separately refuses one nested with the source via \
@@ -2035,24 +2050,27 @@ impl Cache {
             .create(root)
             .map_err(io_err(format!("create {}", root.display())))?;
         check_cache_root(&fs::metadata(root).map_err(io_err(format!("stat {}", root.display())))?)?;
-        // Structural SUBDIRS refuse a pre-planted symlink (create_dir_all
-        // would follow one into a dir outside the cache root) — see
-        // `create_structural_dir`. `root` itself is not guarded here: a
-        // symlinked `--cache-dir` is the caller's explicit choice, and the
-        // publish path additionally refuses a cache dir nested with the
-        // source via `refuse_cache_dir_nesting` (which canonicalizes it).
-        //
-        // Every structural directory, including txn/, shares the same
-        // pre-existing-symlink refusal. The sweep rechecks txn/ after the
-        // writer lock is acquired; these checks leave open only an ACTIVE
-        // replacement between a successful check and subsequent use.
-        create_structural_dir(&root.join("objects"), "create objects/")?;
-        create_structural_dir(&root.join("txn"), "create txn/")?;
-        create_structural_dir(&root.join("index"), "create index/")?;
-        create_structural_dir(&root.join("anchors"), "create anchors/")?;
-        create_structural_dir(&root.join("roots"), "create roots/")?;
-
+        let directory = fsguard::at::anchor(root, true).map_err(io_err("open cache root"))?;
+        let marker = root.join(MARKER_NAME);
         let expected_marker = marker_contents(origin);
+        let marker_was_present = entry_present(&marker, "stat marker")?;
+        // Keep the structural symlink checks before the lock open for
+        // marked caches. Only the first writer needs to create a new layout.
+        let create_dirs = || {
+            STRUCTURAL_DIRS
+                .into_iter()
+                .try_for_each(|(name, context)| create_structural_dir(&root.join(name), context))
+        };
+        if marker_was_present {
+            // The name alone does not authorize changes to this directory.
+            check_marker(root, &expected_marker, false)?;
+            create_dirs()?;
+        } else {
+            check_unmarked_root(root, &directory, false)?;
+        }
+
+        #[cfg(test)]
+        run_path_read_post_stat_hook(root);
         // O_NOFOLLOW on every structural open below: the cache never
         // creates a symlink at `lock`, `guard`, or a txn/ staging name,
         // so one there is foreign — following it would let `open`
@@ -2064,8 +2082,11 @@ impl Cache {
         // could open `lock` for reading could hold it forever and force
         // every later open into `ReadOnlyDegraded`, which root-key and
         // trust-server mounts refuse.
-        let lock_file = fsguard::create_regular_lock(&root.join("lock"), true)
-            .map_err(io_err("create lock"))?;
+        // Keep an existing lock intact until the writer has rechecked
+        // the layout. A competing first open may have left staging in txn/.
+        let lock_file =
+            fsguard::at::regular_write(&directory, OsStr::new("lock"), &root.join("lock"), false)
+                .map_err(io_err("create lock"))?;
 
         match lock_file.try_lock() {
             Ok(()) => {
@@ -2074,7 +2095,20 @@ impl Cache {
                 // releases the lock explicitly (`LockedFile`'s drop),
                 // not by close alone.
                 let lock = LockedFile::new(lock_file);
-                check_marker(root, &expected_marker, true)?;
+                let marker_present = entry_present(&marker, "stat marker")?;
+                if marker_present {
+                    check_marker(root, &expected_marker, false)?;
+                } else {
+                    check_unmarked_root(root, &directory, true)?;
+                }
+                if !marker_was_present {
+                    create_dirs()?;
+                }
+                fsguard::normalize_regular_lock(lock.file(), true)
+                    .map_err(io_err("normalize lock"))?;
+                if !marker_present {
+                    check_marker(root, &expected_marker, true)?;
+                }
                 let state = build_writer_state(root, quota_bytes, free_space, lock)?;
                 Ok(Self {
                     root: root.to_owned(),

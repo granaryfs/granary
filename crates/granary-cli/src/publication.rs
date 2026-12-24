@@ -498,6 +498,7 @@ fn route_diagnostic(error: &RouteError) -> String {
     }
 }
 
+/// Open the optional publication cache once and report local failures.
 fn open_cache(
     args: &PublishArgs,
     signer: &SigningKey,
@@ -520,10 +521,19 @@ fn open_cache(
                 ),
             )
             .map_err(|error| {
-                report.fail(Outcome::LocalError, match &error {
-                    granary_client::CacheError::Incompatible { .. } => "incompatible cache marker or origin; use a cache compatible with this route".into(),
-                    granary_client::CacheError::Io { .. } => error.to_string(),
-                });
+                report.fail(
+                    Outcome::LocalError,
+                    match &error {
+                        // A marker mismatch can include file contents and endpoint
+                        // URLs. Keep them out of both stderr and the JSON report.
+                        granary_client::CacheError::Incompatible { .. } => "incompatible cache. \
+                        If another GranaryFS process is starting here, try again. \
+                        Use a matching cache or an empty folder. Keep the old cache \
+                        for its saved minimum versions"
+                            .into(),
+                        granary_client::CacheError::Io { .. } => error.to_string(),
+                    },
+                );
             })?,
         );
     }

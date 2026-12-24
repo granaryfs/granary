@@ -442,8 +442,7 @@ pub fn open_sole_regular_read(path: &Path, what: &str) -> io::Result<File> {
     reason = "the guarded LOCK primitive: deliberately NOT .truncate(true), because O_TRUNC acts at \
               open and would empty a hard-linked victim before any check could refuse it. The \
               file is opened intact, fstatted for regular-and-sole-link, and only then set_len(0). \
-              Private locks (the store's, and the cache's lock and guard files) use mode 0600 at \
-              creation and descriptor chmod on reopen"
+              Private locks use mode 0600 at creation and descriptor chmod on reopen"
 )]
 pub(crate) fn create_regular_lock(path: &Path, private: bool) -> io::Result<File> {
     // NOT `.truncate(true)`: `O_TRUNC` acts at OPEN, so a hard link
@@ -456,11 +455,16 @@ pub(crate) fn create_regular_lock(path: &Path, private: bool) -> io::Result<File
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let f = refuse_non_sole_regular(f, path, "a writable structural file")?;
+    normalize_regular_lock(&f, private)?;
+    Ok(f)
+}
+
+/// Empties a guarded lock descriptor, first setting mode 0600 if private.
+pub(crate) fn normalize_regular_lock(f: &File, private: bool) -> io::Result<()> {
     if private {
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    f.set_len(0)?;
-    Ok(f)
+    f.set_len(0)
 }
 
 /// Open an EXISTING file for appending with the same discipline. The

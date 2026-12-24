@@ -109,7 +109,24 @@ exemption is load-bearing: it is the documented escape hatch from a floor a
 stranger poisoned. See the `StaleHead` note near the end for when to reach for it
 and what it costs.
 
-`--cache-dir` is required and has no default.
+`--cache-dir` is required and has no default. Choose a missing or empty
+directory, or an existing cache for this origin. A symlink to the directory
+or a mount point is fine. If a new ext4 filesystem contains `lost+found`,
+use an empty folder inside it.
+
+Without a `granary-cache` marker, GranaryFS accepts only what can remain
+before the first writer stages the marker. Any subset of `objects/`, `txn/`,
+`index/`, `anchors/` and `roots/` may exist as real, empty directories.
+`lock` may exist as an empty regular file with exactly one link. Anything
+else, including `.DS_Store`, `lost+found` or a staged marker in `txn/`,
+causes a refusal. If another writer is starting, retry after it finishes
+initializing the cache.
+
+**Do not delete a cache that has lost its marker.** Its saved minimum
+versions protect against replay of an old version. You can point
+`--cache-dir` at a new, empty folder, but that cache starts without the
+saved minimum versions.
+
 Use a cache path whose ancestors and cache contents can be modified only by
 trusted users. For a cache path that is a symlink, protect both the path to the
 link and the path to the target. Check filesystem ACLs as well as Unix mode bits,
@@ -118,8 +135,8 @@ including extended ACLs on macOS.
 GranaryFS checks the resolved root's Unix owner and mode bits. The owner must be
 the running user or root, and the group and other write bits must be clear. The
 running user also needs access to create and update the cache files. GranaryFS
-requests `0700` when creating a cache root and sets `lock` and `guard` to `0600`
-when opened for writing. An existing root keeps its mode. A `0755` cache can
+requests `0700` when creating a cache root. The cache writer sets `lock`
+and `guard` to `0600`. An existing root keeps its mode. A `0755` cache can
 still expose its contents to other local users. For a private cache, restrict
 the directory's mode and check ACLs that could grant additional access.
 

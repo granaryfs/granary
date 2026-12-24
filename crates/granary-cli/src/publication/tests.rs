@@ -850,6 +850,34 @@ fn route_diagnostics_name_missing_aws_configuration_without_values() {
     );
 }
 
+/// An unmarked cache needs safe advice in both text and JSON reports.
+#[test]
+fn an_unmarked_cache_refusal_explains_how_to_start_fresh() {
+    let (dir, mut a, _store, key, _) = setup();
+    let path = dir.0.join("cache");
+    mkdir(&path);
+    write(&path.join("PRIVATE_SENTINEL"), b"keep");
+    a.cache_dir = Some(path);
+    let mut report = InvocationReport::new(Some(a.volume.clone()));
+    assert!(open_cache(&a, &key, &mut CacheOnDrop(None), &mut report).is_err());
+    assert_eq!(report.outcome, Outcome::LocalError);
+    let diagnostic = report.diagnostic.as_deref().unwrap();
+    assert!(diagnostic.contains("empty folder"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("saved minimum versions"),
+        "{diagnostic}"
+    );
+    let json = report.json();
+    assert!(json.contains(diagnostic));
+    assert!(!json.contains("PRIVATE_SENTINEL"));
+    let mut err = Vec::new();
+    assert_eq!(
+        report.render(false, &mut Vec::new(), &mut err),
+        std::process::ExitCode::FAILURE
+    );
+    assert!(String::from_utf8(err).unwrap().contains(diagnostic));
+}
+
 #[test]
 fn local_marker_diagnostics_never_echo_private_contents_or_url_userinfo() {
     let (dir, mut a, store, key, _) = setup();
