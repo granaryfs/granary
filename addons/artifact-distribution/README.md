@@ -91,6 +91,12 @@ Keep the receipt contract provisional while qualifying the supported
 platforms and service lifecycle.
 [RFC 7617](https://www.rfc-editor.org/rfc/rfc7617)
 
+The gateway matches `/releases/RECEIPT_ID/` literally and decodes percent
+escapes in the artifact path once. For example, APT can send `%2b` for `+`
+and `%7e` for `~`. Slashes between path components must be literal. Each
+decoded component must be nonempty, differ from `.` and `..`, and contain
+only ASCII letters, digits, or `._-+=~`.
+
 For an opt-in Linux service deployment, use the [systemd instructions](systemd.md)
 to install and start the 0.4 units. The handoff and restart checks below
 can also run inside a disposable Linux mount namespace.
