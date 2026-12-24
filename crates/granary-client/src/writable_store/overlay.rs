@@ -374,6 +374,9 @@ impl<P: OverlayIo> WritableOverlay<'_, P> {
     ) -> Result<OverlayQuery<Option<OverlayEntry>>, OverlayError> {
         self.run(|o, s, p| o.query_inode_change(s, p, expected))
     }
+    pub(crate) fn query_stage_size(&mut self, stage: u64) -> Result<u64, OverlayError> {
+        self.run(|o, s, p| o.query_stage_size(s, p, stage))
+    }
     /// Validate a parent and query one child.
     /// # Errors
     /// Readiness, custody or index-consistency failure.
