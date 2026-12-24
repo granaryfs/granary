@@ -1418,6 +1418,70 @@ fn captured_report(hint_written: bool, cache_write_skipped: bool) -> (String, St
     )
 }
 
+/// Rendering the invocation keeps the summary's detailed warnings and stdout record.
+#[test]
+fn publish_report_prints_each_summary_advisory_once() {
+    use publication_report::{Advisory, InvocationReport, Outcome, Route};
+
+    let mut report = InvocationReport::new(Some(vol("report-publish-test")));
+    report.route = Some(Route::DirectS3);
+    report.outcome = Outcome::Landed;
+    report.summary = Some(dummy_publish_summary(false));
+    report.hint = Advisory::new("failed", Some("readers forward-probe"));
+    report.cache = Advisory::new("skipped", Some("cache lock is held"));
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(report.render(true, &mut out, &mut err), ExitCode::SUCCESS);
+    assert_eq!(out, report.json().as_bytes());
+    assert!(err.is_empty());
+
+    out.clear();
+    let (summary, warnings) = captured_report(false, true);
+    assert_eq!(report.render(false, &mut out, &mut err), ExitCode::SUCCESS);
+    assert_eq!(out, summary.as_bytes());
+    let err = String::from_utf8(err).unwrap();
+    let hints = err.lines().filter(|line| line.contains("hint")).count();
+    let caches = err.lines().filter(|line| line.contains("cache")).count();
+    assert_eq!((hints, caches), (1, 1), "stderr: {err}");
+    assert_eq!(err, warnings);
+}
+
+/// A missing volume prevents summary rendering, and a rendered summary
+/// can still leave both warnings to the invocation report.
+#[test]
+fn publish_report_keeps_advisories_the_summary_does_not_print() {
+    use publication_report::{Advisory, InvocationReport, Outcome};
+
+    for (volume, summary, cache) in [
+        (Some(vol("vol")), None, "skipped"),
+        (None, Some(dummy_publish_summary(false)), "skipped"),
+        (
+            Some(vol("vol")),
+            Some(dummy_publish_summary(true)),
+            "failed",
+        ),
+    ] {
+        let mut report = InvocationReport::new(volume);
+        report.outcome = Outcome::Landed;
+        report.summary = summary;
+        report.cache = Advisory::new(cache, Some("cache reason"));
+        report.hint = Advisory::new("failed", Some("hint reason"));
+        let mut err = Vec::new();
+        assert_eq!(
+            report.render(false, &mut Vec::new(), &mut err),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            format!(
+                "gran publish: cache {cache}: cache reason (advisory)\n\
+                 gran publish: hint failed: hint reason (advisory)\n"
+            )
+        );
+    }
+}
+
 /// The cache-skip warning's required substance ON STDERR: the
 /// lock-contention cause, the remedy naming `gran cat` AND the
 /// `--cache-dir` it has to be given, the freshness floor, and the

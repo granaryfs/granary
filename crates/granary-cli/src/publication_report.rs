@@ -407,21 +407,22 @@ impl InvocationReport {
             std::process::exit(1);
         }
     }
+    /// Writes the human report without repeating advisories covered by the summary.
     #[expect(
         clippy::too_many_lines,
         reason = "one renderer covers success, retained stops, abandonment and advisory output"
     )]
     fn human(&self, out: &mut dyn Write, err: &mut dyn Write) -> std::io::Result<()> {
+        let mut summary_warned_cache = false;
+        let mut summary_warned_hint = false;
         if let Some(s) = &self.summary {
             let mut bytes = Vec::new();
             if let Some(volume) = &self.volume {
-                let _ = crate::report_publish(
-                    volume,
-                    s,
-                    self.cache.result == "skipped",
-                    &mut bytes,
-                    err,
-                );
+                // Only a direct publication has a summary, and there a skipped
+                // cache always means a held lock, the reason the summary prints.
+                summary_warned_cache = self.cache.result == "skipped";
+                summary_warned_hint = !s.hint_written;
+                let _ = crate::report_publish(volume, s, summary_warned_cache, &mut bytes, err);
             }
             let text = String::from_utf8_lossy(&bytes);
             if self.route == Some(Route::ServerSeam) {
@@ -517,8 +518,11 @@ impl InvocationReport {
                 }
             }
         }
-        for (name, advisory) in [("cache", &self.cache), ("hint", &self.hint)] {
-            if matches!(advisory.result, "failed" | "skipped") {
+        for (name, advisory, warned) in [
+            ("cache", &self.cache, summary_warned_cache),
+            ("hint", &self.hint, summary_warned_hint),
+        ] {
+            if !warned && matches!(advisory.result, "failed" | "skipped") {
                 let _ = writeln!(
                     err,
                     "gran publish: {name} {}: {} (advisory)",
