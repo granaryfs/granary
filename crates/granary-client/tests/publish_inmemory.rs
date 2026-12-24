@@ -438,8 +438,14 @@ impl World {
 /// each one fetched back through a range GET and hashed.
 #[tokio::test]
 async fn first_publish_lands_and_reads_back() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let w = World::new();
     build_tree(&w.source());
+    let store = w.store_dir();
+    std::fs::create_dir(&store).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("{e}"));
 
     let summary = w.publish_ok(1_760_000_000, Policy::default()).await;
     assert_eq!(summary.seq, 1);

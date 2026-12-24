@@ -7187,3 +7187,31 @@ fn mount_stale_head_falls_back_when_retry_arguments_cannot_be_safely_rendered() 
         );
     }
 }
+
+/// Quotes the chmod argument and omits commands for root and multiline paths.
+#[test]
+fn writable_start_diagnostic_quotes_store_path() {
+    use granary_client::WritableStartError;
+
+    let diagnostic = |path: &str, mode| {
+        super::writable_start_diagnostic(&WritableStartError::StoreRootMode {
+            path: path.into(),
+            mode,
+        })
+    };
+    for (mode, name) in [
+        (0o755, "unmerged custody"),
+        (0o775, "WritableStoreInputRefused"),
+    ] {
+        assert_eq!(
+            diagnostic("/store with 'space'", mode),
+            format!(
+                "{name}: store root \"/store with \\'space\\'\" has mode {mode:04o}. A writable mount requires mode 0700 to protect unpublished file contents. Run `chmod 700 '/store with '\\''space'\\'''`"
+            )
+        );
+    }
+    assert!(!diagnostic("/store", 0o500).contains("unpublished file contents"));
+    let multiline = diagnostic("/store\nname", 0o755);
+    assert!(multiline.contains(r"/store\nname") && !multiline.contains("chmod"));
+    assert!(!diagnostic("/", 0o755).contains("chmod"));
+}

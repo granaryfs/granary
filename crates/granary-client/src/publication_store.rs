@@ -134,6 +134,7 @@ fn judge_ancestor(uid: u32, mode: u32, euid: u32) -> Result<(), Broken> {
     }
     Ok(())
 }
+/// Requires the effective UID to own the root and forbids group and other writes.
 fn judge_root(uid: u32, mode: u32, euid: u32) -> Result<(), Broken> {
     if uid != euid {
         return Err(Broken::RootOwner);
@@ -938,14 +939,44 @@ pub(crate) enum ControlRootOpen {
     RequireMarker,
 }
 
-/// Open the root under custody, applying the selected creation and sync policy.
-/// A device change or an unreadable parent ends the existing private suffix
-/// eligible for syncing. Creation syncs each new name before descending.
+/// A store root mode refusal or an ordinary store failure.
+#[derive(Debug)]
+pub(crate) enum StoreOpenError {
+    RootMode { path: PathBuf, mode: u32 },
+    Store(StoreError),
+}
+
+impl From<StoreError> for StoreOpenError {
+    /// Wraps an ordinary store failure without changing its details.
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Opens the control root under ordinary store custody rules.
 pub(crate) fn open_control_root(
     root: &Path,
     euid: u32,
     mode: ControlRootOpen,
 ) -> Result<File, StoreError> {
+    match walk_control_root(root, euid, mode) {
+        Ok((directory, _)) => Ok(directory),
+        Err(StoreOpenError::RootMode { path, .. }) => {
+            Err(control_refusal(&path, &Broken::RootWritable.reason(&path)))
+        }
+        Err(StoreOpenError::Store(error)) => Err(error),
+    }
+}
+
+/// Open the root under custody, applying the selected creation and sync policy.
+/// A device change or an unreadable parent ends the existing private suffix
+/// eligible for syncing. Creation syncs each new name before descending.
+/// Returns the held root and the metadata used to check it.
+pub(crate) fn walk_control_root(
+    root: &Path,
+    euid: u32,
+    mode: ControlRootOpen,
+) -> Result<(File, fs::Metadata), StoreOpenError> {
     judge_shape(root).map_err(|broken| control_refusal(root, &broken.reason(root)))?;
     let mut prefix = PathBuf::from("/");
     let mut components = root.components().skip(1).peekable();
@@ -956,7 +987,7 @@ pub(crate) fn open_control_root(
         at::anchor(&prefix, false)
     }
     .map_err(|err| control_open_error(root, &prefix, err))?;
-    let mut parent_device = check_control_directory(&directory, &prefix, is_root, euid)?.dev();
+    let mut metadata = check_control_directory(&directory, &prefix, is_root, euid)?;
     let mut pending = Vec::new();
     while let Some(component) = components.next() {
         prefix.push(component);
@@ -978,7 +1009,7 @@ pub(crate) fn open_control_root(
                 sync_existing_parents(&mut pending, parent_path)?;
                 create_control_child(&directory, leaf, &prefix, |parent| {
                     let child = open_child(parent).map_err(open_error)?;
-                    parent_device = check_control_directory(&child, &prefix, is_root, euid)?.dev();
+                    metadata = check_control_directory(&child, &prefix, is_root, euid)?;
                     Ok(child)
                 })?
             }
@@ -988,9 +1019,10 @@ pub(crate) fn open_control_root(
             {
                 return Err(StoreError::MissingStore {
                     path: root.to_owned(),
-                });
+                }
+                .into());
             }
-            Err(err) => return Err(open_error(err)),
+            Err(err) => return Err(open_error(err).into()),
             Ok(child) => {
                 let meta = check_control_directory(&child, &prefix, is_root, euid)?;
                 // A previous creator may have stopped between mkdir and fsync.
@@ -998,10 +1030,10 @@ pub(crate) fn open_control_root(
                 let parent = if mode == ControlRootOpen::Existing {
                     None
                 } else {
-                    existing_parent(&directory, parent_device, &meta, euid)
+                    existing_parent(&directory, metadata.dev(), &meta, euid)
                         .map_err(|source| open_parent_error(parent_path, source))?
                 };
-                parent_device = meta.dev();
+                metadata = meta;
                 match parent {
                     Some(parent) => pending.push(parent),
                     None => pending.clear(),
@@ -1016,7 +1048,7 @@ pub(crate) fn open_control_root(
     if mode != ControlRootOpen::Existing {
         sync_existing_parents(&mut pending, root)?;
     }
-    Ok(directory)
+    Ok((directory, metadata))
 }
 
 /// Create a store path component with the failing operation and path in each I/O error.
@@ -1024,22 +1056,28 @@ fn create_control_child(
     parent: &File,
     leaf: &std::ffi::OsStr,
     path: &Path,
-    open_checked: impl FnOnce(&File) -> Result<File, StoreError>,
-) -> Result<File, StoreError> {
+    open_checked: impl FnOnce(&File) -> Result<File, StoreOpenError>,
+) -> Result<File, StoreOpenError> {
     let parent_path = path.parent().unwrap_or(path);
     at::create_child(
         parent,
         leaf,
         open_checked,
-        |source| open_parent_error(parent_path, source),
-        |source| StoreError::Io {
-            context: format!("create {}", path.display()),
-            source,
+        |source| open_parent_error(parent_path, source).into(),
+        |source| {
+            StoreError::Io {
+                context: format!("create {}", path.display()),
+                source,
+            }
+            .into()
         },
         |parent| {
-            at::sync_parent_all(parent).map_err(|source| StoreError::Io {
-                context: format!("sync {}", parent_path.display()),
-                source,
+            at::sync_parent_all(parent).map_err(|source| {
+                StoreError::Io {
+                    context: format!("sync {}", parent_path.display()),
+                    source,
+                }
+                .into()
             })
         },
     )
@@ -1091,7 +1129,7 @@ fn check_control_directory(
     path: &Path,
     is_root: bool,
     euid: u32,
-) -> Result<fs::Metadata, StoreError> {
+) -> Result<fs::Metadata, StoreOpenError> {
     let metadata = directory.metadata().map_err(|source| StoreError::Io {
         context: format!("inspect {}", path.display()),
         source,
@@ -1107,7 +1145,13 @@ fn check_control_directory(
             "a store ancestor",
         )
     };
-    judgment.map_err(|broken| control_refusal(path, &broken.reason(path)))?;
+    judgment.map_err(|broken| match broken {
+        Broken::RootWritable => StoreOpenError::RootMode {
+            path: path.to_owned(),
+            mode: metadata.mode() & 0o777,
+        },
+        _ => control_refusal(path, &broken.reason(path)).into(),
+    })?;
     custody::refuse_granting_directory_acl_on_fd(directory.as_fd(), path, what)
         .map_err(|reason| control_refusal(path, &reason))?;
     Ok(metadata)

@@ -21,7 +21,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4676
+// @file-disposition-lines: 4700
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -2378,6 +2378,28 @@ fn escaped_path(path: &[u8]) -> String {
         .collect()
 }
 
+/// Renders writable startup errors with a shell-quoted chmod command when possible.
+fn writable_start_diagnostic(error: &granary_client::WritableStartError) -> String {
+    use std::fmt::Write as _;
+
+    let granary_client::WritableStartError::StoreRootMode { path, mode } = error else {
+        return error.to_string();
+    };
+    let path_text = escaped_path(path.as_os_str().as_encoded_bytes());
+    let mut diagnostic = format!(
+        "{error}: store root \"{path_text}\" has mode {mode:04o}. A writable mount requires mode 0700"
+    );
+    if mode & 0o077 != 0 {
+        diagnostic.push_str(" to protect unpublished file contents");
+    }
+    if path.parent().is_some_and(Path::is_absolute)
+        && let Some(word) = shell_word(path.as_os_str())
+    {
+        let _ = write!(diagnostic, ". Run `chmod 700 {word}`");
+    }
+    diagnostic
+}
+
 #[cfg(any(test, target_os = "linux"))]
 fn mount_status_line(
     command: &str,
@@ -3240,6 +3262,7 @@ fn sync_profile(args: &MountArgs) -> granary_client::SyncProfile {
     }
 }
 
+/// Starts and serves the writable mount after the native preflight.
 #[expect(
     clippy::too_many_lines,
     reason = "ordered startup keeps admission, engine attachment and kernel handoff visible"
@@ -3321,7 +3344,8 @@ fn writable_mount_attempt(
     let proof = match proof {
         Ok(proof) => proof,
         Err(error) => {
-            report(format_args!("gran mount: {error}"));
+            let diagnostic = writable_start_diagnostic(&error);
+            report(format_args!("gran mount: {diagnostic}"));
             return Err(MountRefusal::Writable);
         }
     };

@@ -228,12 +228,14 @@ fn attempt(
     });
     (result, state, loads)
 }
+/// Verifies successful admission and handoff with a mount-created store.
 fn successful_control(tree: &PublishedTree) {
     let paths = Paths::new();
     let input = input(tree, &paths);
     let (result, state, loads) = attempt(&input, tree, "valid", &Events::default());
     let proof =
         result.unwrap_or_else(|error| panic!("successful writable control refused: {error}"));
+    assert_eq!(paths.store.metadata().unwrap().mode() & 0o777, 0o700);
     assert_eq!(proof.verified_base().1, tree.seq);
     assert_eq!(proof.owner().1, 1);
     let attached = proof.attach();
@@ -247,6 +249,48 @@ fn successful_control(tree: &PublishedTree) {
     );
     assert_eq!((loads, state.lock().unwrap().calls), (1, [1, 2, 2, 0]));
 }
+
+/// Refuses store root access bits other than 0700 before creating scaffolding.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "create and inspect the fixture-owned store before writable startup"
+)]
+fn writable_start_reports_store_root_mode_other_than_0700() {
+    let tree = PublishedTree::publish("v");
+    successful_control(&tree);
+    let paths = Paths::new();
+    let input = input(&tree, &paths);
+    let store = &paths.store;
+    std::fs::create_dir(store).unwrap();
+
+    for (mode, name) in [
+        (0o755, "unmerged custody"),
+        (0o775, "WritableStoreInputRefused"),
+        (0o777, "WritableStoreInputRefused"),
+        (0o500, "WritableStoreInputRefused"),
+        (0o600, "WritableStoreInputRefused"),
+    ] {
+        std::fs::set_permissions(store, std::fs::Permissions::from_mode(mode)).unwrap();
+        let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
+        let error = result.err().unwrap();
+        assert_eq!(error.name(), name, "store root mode {mode:04o}");
+        assert!(
+            matches!(error, WritableStartError::StoreRootMode { path, mode: found }
+                if &path == store && found == mode)
+        );
+        assert!(std::fs::read_dir(store).unwrap().next().is_none());
+    }
+    #[cfg(target_os = "linux")]
+    let mode = 0o2700;
+    #[cfg(not(target_os = "linux"))]
+    let mode = 0o1700;
+    std::fs::set_permissions(store, std::fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(store.metadata().unwrap().mode() & 0o7777, mode);
+    let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
+    result.unwrap();
+}
+
 #[test]
 fn writable_start_posture_pairs_preserve_refusal_precedence() {
     let mut tree = PublishedTree::publish("v");
