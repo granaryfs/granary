@@ -37,6 +37,8 @@ pub(crate) struct AuthorityState {
     pub(crate) calls: [u64; 4],
     /// Runtime facades minted from this authority.
     pub(crate) runtime_facades: usize,
+    /// The facade that carried each readback and root probe, 0 for the first authority.
+    pub(crate) unretried_facades: Vec<usize>,
     /// Every bin range read, as `(bin digest, offset, length)`.
     pub(crate) ranges: Vec<([u8; DIGEST_LEN], u64, u32)>,
     pub(crate) cursor: u64,
@@ -286,6 +288,7 @@ pub struct Authority {
     metrics: Option<crate::ClientMetrics>,
     publish: bool,
     range_pause: Option<Arc<RangeReadPause>>,
+    facade: usize,
 }
 
 #[cfg(test)]
@@ -496,6 +499,7 @@ impl Authority {
             metrics: None,
             publish: false,
             range_pause: None,
+            facade: 0,
         }
     }
     #[cfg(test)]
@@ -683,8 +687,12 @@ impl WritableAuthority for Authority {
         reason = "the fixture authority state is unpoisoned before a runtime facade is minted"
     )]
     fn read_facade(&self) -> Self {
-        self.state.lock().unwrap().runtime_facades += 1;
-        self.clone()
+        let mut state = self.state.lock().unwrap();
+        state.runtime_facades += 1;
+        Self {
+            facade: state.runtime_facades,
+            ..self.clone()
+        }
     }
     #[expect(
         clippy::unwrap_used,
@@ -731,6 +739,7 @@ impl WritableAuthority for Authority {
     ) -> Result<IntentReply, IntentTransportError> {
         let mut state = self.state.lock().unwrap();
         state.calls[1] += 1;
+        state.unretried_facades.push(self.facade);
         let rule = state.next_readback_rule.take().unwrap_or(self.rule);
         if rule == "family_unjudged" {
             return Err(IntentTransportError::Unjudged);
@@ -1209,11 +1218,20 @@ impl AuthorityTransport for Authority {
             .unwrap(),
         )
     }
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the fixture authority state is unpoisoned before a root probe"
+    )]
     async fn probe_root_once(
         &self,
         volume: &str,
         seq: u64,
     ) -> Result<Option<Vec<u8>>, RootStoreError> {
+        self.state
+            .lock()
+            .unwrap()
+            .unretried_facades
+            .push(self.facade);
         self.get_root(volume, seq).await
     }
 }

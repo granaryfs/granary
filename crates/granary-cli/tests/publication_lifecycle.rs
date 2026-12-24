@@ -10,15 +10,25 @@
 
 use granary_client::Store;
 use granary_core::{
+    authlog::Epoch,
+    authority_answer::{self, VolumeStatus},
     retained_submission::{self, Submission},
     root::VolumeName,
 };
+use granary_net::http_fixture::{LoopbackTls, client_identity_pem, loopback_runtime};
+use http_body_util::Full;
+use hyper::{Response, StatusCode, body::Bytes, header::CONTENT_TYPE};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
+use tokio::sync::Semaphore;
 struct Fixture {
     path: PathBuf,
     store: PathBuf,
@@ -277,4 +287,109 @@ fn binary_new_and_direct_selections_cannot_bypass_incomplete_state_or_read_sourc
             .candidates,
         fixture.record.candidates
     );
+}
+
+/// The status request after the harvest is sent once and must not reuse the
+/// connection that reading the source left undriven. That connection must end
+/// without waiting for an answer, because a server at its connection limit
+/// admits the new one only then.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "write generated keys and a source file under the fixture roots"
+)]
+fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::new("ready");
+    let source = fixture.path.join("tree");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("file"), b"content").unwrap();
+    let (certificate, key) = client_identity_pem();
+    let private = |name: &str, bytes: &[u8]| {
+        let path = fixture.home.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+    let (certificate, key, seed) = (
+        private("client.pem", certificate.as_bytes()),
+        private("client.key", key.as_bytes()),
+        private("seed", &[9; 32]),
+    );
+
+    // Every request the peer receives, as its connection number and path.
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (received, connections) = (Arc::clone(&requests), AtomicUsize::new(0));
+    // The first connection's handler holds this slot until the connection ends.
+    let slot = Arc::new(Semaphore::new(1));
+    let first_ended = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&first_ended);
+    let runtime = loopback_runtime();
+    let peer = LoopbackTls::start(&runtime, move || {
+        let connection = connections.fetch_add(1, Ordering::SeqCst);
+        let received = Arc::clone(&received);
+        let (slot, ended) = (Arc::clone(&slot), Arc::clone(&ended));
+        let held = Arc::clone(&slot).try_acquire_owned().ok();
+        move |request| {
+            let mut log = received.lock().unwrap();
+            log.push((connection, request.uri().path().to_owned()));
+            let first = log.len() == 1;
+            let response = if first {
+                let status = authority_answer::encode_status(VolumeStatus {
+                    epoch: Epoch::from_bytes([1; 16]),
+                    head: None,
+                    open: None,
+                });
+                Response::builder()
+                    .header(CONTENT_TYPE, "application/vnd.granary.volume-status.v1")
+                    .body(Full::new(Bytes::from(status.unwrap())))
+            } else {
+                // Stops the publication before its upload.
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("granary-error", "unavailable")
+                    .body(Full::new(Bytes::new()))
+            };
+            let (slot, ended, free) = (Arc::clone(&slot), Arc::clone(&ended), held.is_some());
+            async move {
+                if !first {
+                    let released = free
+                        || tokio::time::timeout(Duration::from_secs(10), slot.acquire())
+                            .await
+                            .is_ok();
+                    ended.store(released, Ordering::SeqCst);
+                }
+                response
+            }
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+        .env_clear()
+        .env("HOME", &fixture.home)
+        .arg("publish")
+        .arg(fixture.path.join("fresh-store"))
+        .arg(&source)
+        .args(["vol", "--publish-mode", "authority", "--endpoint"])
+        .arg(&peer.endpoint)
+        .args(["--pin", &granary_net::config::render_tls_pin(&peer.pin)])
+        .args(["--credential-context", "writer", "--key-seed"])
+        .arg(&seed)
+        .arg("--client-cert")
+        .arg(&certificate)
+        .arg("--client-key")
+        .arg(&key)
+        .output()
+        .unwrap();
+    let status = "/volume/vol/status".to_owned();
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [(0, status.clone()), (1, status)],
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        first_ended.load(Ordering::SeqCst),
+        "the first connection stayed open"
+    );
+    assert_ne!(output.status.code(), Some(0));
 }
