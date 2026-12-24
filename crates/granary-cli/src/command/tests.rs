@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 98
+// @file-disposition-lines: 107
 
 #![cfg(test)]
 
@@ -34,17 +34,26 @@ fn profile_cat_refuses_every_trust_option_in_the_catalog() {
     }
 }
 
+/// Mount help is registered, and unmount help distinguishes owner shutdown from root detach.
 #[test]
 fn catalog_includes_mount_and_umount_help() {
     assert_eq!(
         super::help_for(&[OsString::from("mount")]).as_deref(),
         Some(MOUNT_HELP)
     );
-    assert!(
-        super::help_for(&[OsString::from("umount")])
-            .unwrap()
-            .contains("gran umount <mountpoint>")
-    );
+    let help = super::help_for(&[OsString::from("umount")]).unwrap();
+    assert!(help.starts_with("gran umount <mountpoint>"), "{help}");
+    assert!(help.contains("Linux only."), "{help}");
+    for description in [
+        "For the mount owner, request shutdown and wait for the result.",
+        "A writable mount may publish pending changes during shutdown.",
+        "Root detaches another user's mount without requesting or waiting for shutdown.",
+    ] {
+        assert!(
+            help.contains(description),
+            "missing {description:?}: {help}"
+        );
+    }
 }
 
 #[test]

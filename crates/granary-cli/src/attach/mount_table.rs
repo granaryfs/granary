@@ -190,25 +190,15 @@ const MOUNTINFO_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// resolved path has a mount.
 #[cfg(target_os = "linux")]
 pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<(), MountPreflightError> {
-    // `mountpoint` was already proved to EXIST (and not be a symlink) by
-    // `symlink_metadata` in `mount_preflight`, immediately before this
-    // call — `canonicalize` here resolves its real absolute path so it
-    // can be compared against mountinfo's own field 5, which the kernel
-    // reports fully resolved. This is a SECOND check-then-use, not a
-    // closure of the window the earlier check opened: the eventual
-    // `mount(2)`/`umount2` re-resolves the path itself and fails safely
-    // if the target moved in between. This pre-flight accepts
-    // that check-then-use window rather than
-    // defending against it.
+    // `mount_preflight` checked the final component with `symlink_metadata`.
+    // `canonicalize` resolves the path for comparison with mountinfo's
+    // resolved target. If a path component is replaced between resolutions,
+    // the checks and the eventual mount can use different directories.
     #[expect(
         clippy::disallowed_methods,
-        reason = "READ-ONLY path resolution of a mountpoint already proved to exist by \
-                  symlink_metadata in the parent's mount_preflight, immediately before it \
-                  calls this function; needed to compare against mountinfo's own \
-                  fully-resolved field 5. This arm moved into a child module, so \
-                  \"immediately above\" became a relative anchor into another file and is \
-                  named by module here instead"
+        reason = "read-only path resolution for comparison with mountinfo's resolved target"
     )]
+    // Resolves the target and reports a path-specific preflight I/O error on failure.
     fn canonical(path: &Path) -> Result<PathBuf, MountPreflightError> {
         std::fs::canonicalize(path).map_err(|e| MountPreflightError::Io {
             path: path.to_owned(),

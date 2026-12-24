@@ -1986,6 +1986,34 @@ fn parse_mount_gran_ro_with_value_reports_that_ro_takes_no_value() {
     );
 }
 
+/// Generic default options preserve the helper's read-only mode.
+#[test]
+fn parse_mount_gran_generic_defaults_keep_mount_read_only() {
+    let control = parse_mount_gran(&fixed_mount_gran_argv(&["ro"])).unwrap();
+    assert!(!control.writable);
+
+    assert_eq!(
+        [&["rw"][..], &["defaults"], &["rw", "defaults"]].map(|options| {
+            parse_mount_gran(&fixed_mount_gran_argv(options)).map(|args| args.writable)
+        }),
+        [Ok(false), Ok(false), Ok(false)]
+    );
+    assert_eq!(
+        ["_netdev", "nofail", "nosuid", "nodev"].map(|option| {
+            parse_mount_gran(&fixed_mount_gran_argv(&[option]))
+                .map(|args| (args.writable, args.mount_gran_rw))
+        }),
+        [const { Ok((false, false)) }; 4]
+    );
+    for option in ["noexec", "noatime", "user", "x-systemd.automount"] {
+        assert_eq!(
+            parse_mount_gran(&fixed_mount_gran_argv(&[option])).unwrap_err(),
+            format!("mount.gran: unknown -o option {option}")
+        );
+    }
+}
+
+/// The helper names each malformed value shape in its refusal.
 #[test]
 fn parse_mount_gran_value_shape_mismatches_are_named() {
     // A valueless option given a value.
@@ -2009,6 +2037,14 @@ fn parse_mount_gran_value_shape_mismatches_are_named() {
         err.contains("endpoint") && err.contains("needs a value"),
         "got: {err}"
     );
+
+    for option in ["rw", "defaults", "_netdev", "nofail", "nosuid", "nodev"] {
+        let value = format!("{option}=1");
+        assert_eq!(
+            parse_mount_gran(&fixed_mount_gran_argv(&[&value])).unwrap_err(),
+            format!("mount.gran: -o {option} takes no value")
+        );
+    }
 }
 
 // -------------------------------------------------- Step 3: pre-flight
