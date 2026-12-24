@@ -23,7 +23,7 @@ type Parked = Arc<Mutex<Option<(SlotBusy, Action)>>>;
 type Log = Arc<Mutex<Vec<&'static str>>>;
 
 /// A bounded wait for the other thread; a hang fails the row instead.
-const BOUND: Duration = Duration::from_secs(10);
+pub(super) const BOUND: Duration = Duration::from_secs(10);
 const CONTENTION_WINDOW: Duration = Duration::from_millis(200);
 
 fn key(parts: &[&[u8]]) -> PathKey {
@@ -43,14 +43,20 @@ fn node(parts: &[&[u8]], kind: NodeKind, size: u64) -> crate::OverlayNode {
     }
 }
 
-fn with<R>(
+/// Runs a fixture action with the adapter state present under the gate.
+pub(super) fn with<R>(
     fs: &GranaryFs<MutableBackend>,
     action: impl FnOnce(&mut MountInner<MutableBackend>) -> R,
 ) -> R {
     action(fs.inner.lock().unwrap().as_mut().unwrap())
 }
 
-fn open_file(fs: &GranaryFs<MutableBackend>, parent: u64, name: &[u8]) -> (u64, FileHandle) {
+/// Creates a file open for reading and writing under `parent`.
+pub(super) fn open_file(
+    fs: &GranaryFs<MutableBackend>,
+    parent: u64,
+    name: &[u8],
+) -> (u64, FileHandle) {
     let (attr, fh) = fs
         .create_overlay(
             INodeNo(parent),
@@ -133,7 +139,8 @@ fn counted_waker(handle: &ViewHandle<MutableBackend>) -> Arc<AtomicUsize> {
     wakes
 }
 
-fn signal_waits(fs: &GranaryFs<MutableBackend>) -> mpsc::Receiver<()> {
+/// Signals when a thread reaches the slot's condition variable.
+pub(super) fn signal_waits(fs: &GranaryFs<MutableBackend>) -> mpsc::Receiver<()> {
     let (waiting, waited) = mpsc::channel();
     *fs.view_slot.wait_hook.lock().unwrap() = Some(Box::new(move || {
         let _ = waiting.send(());

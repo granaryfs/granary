@@ -241,6 +241,7 @@ where
     })
 }
 
+/// Builds floor retries whose replies can wait for the adapter off the executor.
 fn mount_shrink_jobs<P, R, S, C, M, E>(engine: Arc<SyncEngine<P, R, S, C, M, E>>) -> ShrinkJobs<P>
 where
     P: OverlayIo + Send + 'static,
@@ -285,8 +286,14 @@ where
                     }
                 };
                 drop(retained_action);
-                completion(result.map_err(|error| sync_mount_error(&error)));
-                drop(admitted);
+                // Keep the reply counted through delivery even if the executor
+                // shuts down after the blocking work has started.
+                let _ = task_runtime
+                    .blocking(move || {
+                        completion(result.map_err(|error| sync_mount_error(&error)));
+                        drop(admitted);
+                    })
+                    .await;
             }));
         })))
     })

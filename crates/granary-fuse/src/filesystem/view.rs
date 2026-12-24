@@ -10,7 +10,7 @@
 //! while it holds the gate.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::SystemTime;
 
 use fuser::{OpenAccMode, OpenFlags};
@@ -51,13 +51,14 @@ pub enum SlotBusy {
 #[derive(Debug, Default)]
 struct SlotState {
     install_waiting: bool,
+    return_waiting: bool,
     abandoned: bool,
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
-/// The slot protocol between preparations, which take the adapter state out
-/// of its gate across a network wait, and an install, which needs it present.
+/// Preparations take the adapter state out of its gate across a network
+/// wait. Installs and deferred shrink replies need it present.
 #[derive(Default)]
 pub(super) struct ViewSlot {
     state: Mutex<SlotState>,
@@ -91,9 +92,36 @@ impl ViewSlot {
     /// waits for the slot. Bounded by the install's own exit, which always
     /// clears the flag.
     pub(super) fn wait_for_install(&self) {
-        let state = self.state();
+        self.wait_while(self.state(), |state| state.install_waiting);
+    }
+
+    /// Waits for the adapter state and returns with its gate held.
+    /// A later preparation can take it again before a woken reply gets the gate.
+    pub(super) fn wait_for_return<'a, B>(
+        &self,
+        gate: &'a Mutex<Option<MountInner<B>>>,
+    ) -> Result<MutexGuard<'a, Option<MountInner<B>>>, fuser::Errno> {
+        loop {
+            let guard = gate.lock().map_err(|_| fuser::Errno::EIO)?;
+            let mut state = self.state.lock().map_err(|_| fuser::Errno::EIO)?;
+            if state.abandoned {
+                return Err(fuser::Errno::EIO);
+            }
+            if guard.is_some() {
+                return Ok(guard);
+            }
+            // Register under the gate. A return clears this flag under the
+            // same mutex the condition variable releases as we go to sleep.
+            state.return_waiting = true;
+            drop(guard);
+            self.wait_while(state, |state| state.return_waiting);
+        }
+    }
+
+    /// Waits without the adapter gate until the claim clears or the mount goes away.
+    fn wait_while(&self, state: MutexGuard<'_, SlotState>, pending: impl Fn(&SlotState) -> bool) {
         #[cfg(test)]
-        if state.install_waiting
+        if pending(&state)
             && let Some(hook) = self
                 .wait_hook
                 .lock()
@@ -104,13 +132,14 @@ impl ViewSlot {
         }
         drop(
             self.cleared
-                .wait_while(state, |state| state.install_waiting && !state.abandoned)
+                .wait_while(state, |state| pending(state) && !state.abandoned)
                 .unwrap_or_else(PoisonError::into_inner),
         );
     }
 
-    /// A preparation restored the adapter state.
+    /// Wakes installs and replies after a preparation restores the adapter state.
     pub(super) fn returned(&self) {
+        self.state().return_waiting = false;
         self.wake();
     }
 

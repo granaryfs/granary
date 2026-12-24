@@ -240,80 +240,114 @@ fn pending_setattr_invalid_modes_never_reach_retry() {
     }
 }
 
+/// Defers a path shrink and models its effect or a replacement at that path.
+fn pending_setattr(
+    fs: &GranaryFs<MutableBackend>,
+    replace: bool,
+) -> (
+    crate::SyncCompletion,
+    std::sync::mpsc::Receiver<Result<u64, fuser::Errno>>,
+) {
+    let (ino, fh) = view::open_file(fs, 1, b"retry");
+    let ino = INodeNo(ino);
+    fs.write_overlay(ino, fh, 0, b"retained").unwrap();
+    view::with(fs, |inner| inner.backend.shrink_floor = 8);
+    let inode = match fs.setattr_result(ino, None, Some(0), false, None) {
+        Err(ReplyError::PendingShrink(inode)) => inode,
+        other => panic!("pending premise: {other:?}"),
+    };
+    let path = vec![Name::new(b"retry".to_vec()).unwrap()];
+    if replace {
+        view::with(fs, |inner| {
+            let node = inner.backend.nodes.get_mut(&path).unwrap();
+            node.stage = Some(inode + 1);
+            node.size = 77;
+        });
+    }
+    let (send, reply) = std::sync::mpsc::channel();
+    fs.resume_setattr_with(
+        ino,
+        None,
+        None,
+        Some(0),
+        super::super::sync::SetattrRetry {
+            inode,
+            observation: None,
+        },
+        move |result| {
+            let _ = send.send(result.map(|attr| attr.size));
+        },
+    );
+    let completion = view::with(fs, |inner| {
+        let backend = &mut inner.backend;
+        assert_eq!(backend.shrink_requests.last().unwrap().inode, inode);
+        if !replace {
+            backend.nodes.get_mut(&path).unwrap().size = 0;
+        }
+        backend
+            .pending_syncs
+            .as_ref()
+            .unwrap()
+            .0
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+    });
+    (completion, reply)
+}
+
+/// A returned slot supplies fresh attributes only for the original identity.
 #[test]
 fn pending_setattr_keeps_identity_through_admission_and_final_attributes() {
     for replace in [false, true] {
         let fs = bound_adapter();
-        let (attr, fh) = fs
-            .create_overlay(
-                INodeNo::ROOT,
-                b"retry",
-                NodeKind::File,
-                0o644,
-                Some(fuser::OpenFlags(2)),
-            )
-            .unwrap();
-        let ino = INodeNo(attr.ino);
-        fs.write_overlay(ino, fh.unwrap(), 0, b"retained").unwrap();
-        fs.write_inner(|inner| {
-            inner.backend.shrink_floor = 8;
-            Ok(())
-        })
-        .unwrap();
-        let pending = fs.setattr_result(ino, None, Some(0), false, None);
-        let inode = match pending {
-            Err(ReplyError::PendingShrink(inode)) => inode,
-            other => panic!("pending premise: {other:?}"),
-        };
-        let before = *fs.getattr_attr(ino).unwrap();
-        fs.write_inner(|inner| {
-            if replace {
-                let node = inner
-                    .backend
-                    .nodes
-                    .get_mut(&vec![Name::new(b"retry".to_vec()).unwrap()])
-                    .unwrap();
-                node.stage = Some(inode + 1);
-                node.size = 77;
-            }
-            Ok(())
-        })
-        .unwrap();
-        let _job = fs
-            .prepare_setattr_retry(ino, None, None, Some(0), inode)
-            .unwrap();
-        let (requested, sampled) = fs
-            .write_inner(|inner| {
-                let requested = inner.backend.shrink_requests.last().unwrap().inode;
-                if !replace {
-                    inner
-                        .backend
-                        .nodes
-                        .get_mut(&vec![Name::new(b"retry".to_vec()).unwrap()])
-                        .unwrap()
-                        .size = 0;
-                }
-                let sampled = GranaryFs::<MutableBackend>::retry_setattr_attr(
-                    inner, ino, None, inode, before,
-                )
-                .map(|attr| attr.size)
-                .map_err(ReplyError::errno);
-                Ok((requested, sampled))
-            })
-            .unwrap();
+        let (completion, reply) = pending_setattr(&fs, replace);
+        std::thread::spawn(move || completion(Ok(())));
         assert_eq!(
-            (requested, sampled),
-            (
-                inode,
-                if replace {
-                    Err(fuser::Errno::ESTALE)
-                } else {
-                    Ok(0)
-                }
-            ),
-            "retry must neither rebind its request nor sample replacement attrs, replace={replace}"
+            reply.recv_timeout(view::BOUND).unwrap(),
+            if replace {
+                Err(fuser::Errno::ESTALE)
+            } else {
+                Ok(0)
+            },
+            "replace={replace}"
         );
     }
+}
+
+/// A write preparing another file delays the reply until the slot returns.
+#[test]
+fn pending_setattr_waits_for_preparation_before_refreshing_attributes() {
+    let fs = bound_adapter();
+    let (completion, reply) = pending_setattr(&fs, false);
+    let (other, fh) = view::open_file(&fs, 1, b"other");
+    let waited = view::signal_waits(&fs);
+    let pending = Mutex::new(Some((completion, waited)));
+    let (send, prepared) = std::sync::mpsc::channel();
+    view::with(&fs, |inner| {
+        inner.backend.prepare_hook = Some(view::PrepareHook(Arc::new(move || {
+            let (completion, waited) = pending.lock().unwrap().take().unwrap();
+            std::thread::spawn(move || completion(Ok(())));
+            let _ = send.send(waited.recv_timeout(view::BOUND));
+        })));
+    });
+    std::thread::spawn(move || fs.write_overlay(INodeNo(other), fh, 0, b"x").unwrap());
+    let wait = prepared.recv_timeout(view::BOUND * 2).unwrap();
+    assert_eq!((reply.recv_timeout(view::BOUND), wait), (Ok(Ok(0)), Ok(())));
+}
+
+/// Destroy wakes a waiting reply even if no preparation restores the slot.
+#[test]
+fn pending_setattr_fails_when_destroy_abandons_the_slot() {
+    let mut fs = bound_adapter();
+    let (completion, reply) = pending_setattr(&fs, false);
+    let waited = view::signal_waits(&fs);
+    let _taken = fs.inner.lock().unwrap().take().unwrap();
+    std::thread::spawn(move || completion(Ok(())));
+    waited.recv_timeout(view::BOUND).unwrap();
+    std::thread::spawn(move || Filesystem::destroy(&mut fs));
+    assert_eq!(reply.recv_timeout(view::BOUND), Ok(Err(fuser::Errno::EIO)));
 }
 
 #[test]

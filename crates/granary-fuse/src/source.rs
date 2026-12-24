@@ -113,8 +113,10 @@ pub struct MountShrinkRequest {
 /// The sole terminal result of an owned sync job.
 pub type SyncCompletion = Box<dyn FnOnce(Result<(), MountSyncError>) + Send>;
 
-/// Admission retains resources; starting work never borrows the adapter.
+/// An admitted operation that owns the resources it needs to start.
 pub trait MountSyncJob: Send {
+    /// Starts work outside the adapter gate. A successful shrink's completion
+    /// may block to reacquire the adapter and must run off async workers.
     fn start(self: Box<Self>, completion: SyncCompletion);
 }
 
@@ -391,6 +393,8 @@ pub trait MountBackend: GrainFetch + 'static {
     ) -> Result<Box<dyn MountSyncJob>, MountSyncError>;
 
     /// Retain a pending shrink and retry it outside the adapter gate.
+    /// Release the store lock and stage hold before reporting success.
+    /// The completion waits for any preparation holding the adapter state.
     /// # Errors
     /// Invalid binding, readiness, missing engine or stage hold failure.
     fn prepare_shrink_retry(
