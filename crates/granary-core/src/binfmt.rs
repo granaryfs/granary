@@ -403,7 +403,7 @@ pub fn decode_bin(bytes: &[u8]) -> Result<Vec<BinIndexEntry>, DecodeError> {
             cap: BIN_MAX_BYTES,
         });
     }
-    let (entries, expected_offset) = read_bin_index(bytes, false)?;
+    let (entries, expected_offset) = read_bin_index(bytes)?;
     // The frames region must end exactly at the bin's last byte: SHORTER
     // is a truncated bin (bytes missing), LONGER is trailing bytes after
     // the last frame (bytes extra) — distinct rejects, so the two
@@ -424,25 +424,15 @@ pub fn decode_bin(bytes: &[u8]) -> Result<Vec<BinIndexEntry>, DecodeError> {
         let frame = frame_bytes(bytes, e)?;
         decode_frame_header(frame)?;
     }
-    // c intentionally not finish()ed against the index cursor: the
+    // `read_bin_index` intentionally does not finish() its cursor: the
     // frames region was length-checked absolutely above; the index
     // cursor stopped at the frames boundary by construction.
     Ok(entries)
 }
 
-/// Decode the header and index prefix of a bin. Callers must authenticate the
-/// prefix against evidence from a full [`decode_bin`] before trusting it.
-///
-/// # Errors
-/// A malformed index, truncated prefix, or trailing bytes after the index.
-pub fn decode_bin_index(bytes: &[u8]) -> Result<Vec<BinIndexEntry>, DecodeError> {
-    read_bin_index(bytes, true).map(|(entries, _)| entries)
-}
-
-fn read_bin_index(
-    bytes: &[u8],
-    index_only: bool,
-) -> Result<(Vec<BinIndexEntry>, u64), DecodeError> {
+/// Decode a bin's header and index. Returns the entries and the offset at
+/// which the last frame must end; the frames themselves are not checked.
+fn read_bin_index(bytes: &[u8]) -> Result<(Vec<BinIndexEntry>, u64), DecodeError> {
     let (ty, mut c) = encoding::open_envelope(bytes)?;
     if ty != ObjectType::Bin {
         return Err(DecodeError::Invalid {
@@ -510,9 +500,6 @@ fn read_bin_index(
             offset,
             comp_len,
         });
-    }
-    if index_only {
-        c.finish()?;
     }
     Ok((entries, expected_offset))
 }
