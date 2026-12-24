@@ -3,7 +3,7 @@
 
 //! Bounded finishing of a replayed store on its authenticated recorded base.
 
-use super::{drive, invalid, refusal, unavailable, verifies};
+use super::{drive, invalid, refusal, unavailable};
 use crate::observe::FailureClass;
 use crate::sync::{Cause, CommitDrive, Outcome, RuntimeSeams, refused};
 use crate::writable_store::sync_engine::CoalesceState;
@@ -19,7 +19,7 @@ use granary_core::{
     root::{self, RootSig},
     secure_random::SecureRandom,
 };
-use granary_store::crypto::{SigningKey, TrustedKeys};
+use granary_store::crypto::{SigningKey, TrustedKeys, check_signatures};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -96,7 +96,6 @@ where
     } = inputs;
     let settle_prepared = selection_transport.is_some();
     let workspace_bytes = mediator.construction_workspace_bytes;
-    let public = *key.public_key();
     let scope = mediator.snapshot().scope.clone();
     let volume = mediator.snapshot().volume.clone();
     let reason = std::cell::Cell::new("obligations");
@@ -137,7 +136,7 @@ where
                 runtime,
                 &scope,
                 &request,
-                &public,
+                &keys,
                 clock.as_ref(),
                 rng,
                 Some(deadline),
@@ -179,8 +178,7 @@ where
     // An authenticated journal base can itself prove a selected root whose
     // signed tree is exactly that base's tree. The existing boundary lane then
     // proves the replacement candidate; no new selected content is invented.
-    let base_equivalent =
-        selected_evidence && selected_is_base_equivalent(&mediator, base, &public);
+    let base_equivalent = selected_evidence && selected_is_base_equivalent(&mediator, base, &keys);
     if base_equivalent {
         mediator.retire_proved_ordinary_recovery_evidence()?;
     }
@@ -378,7 +376,7 @@ where
                                 &handoff,
                                 vec![],
                                 clock.as_ref(),
-                                |doc, prefix| verifies(&public, doc, prefix),
+                                |doc, prefix| check_signatures(doc, prefix, &keys).is_ok(),
                             )?;
                             let generation =
                                 crate::writable_store::sync_engine::generation(&request)?;
@@ -389,7 +387,7 @@ where
                                 runtime,
                                 &scope,
                                 &request,
-                                &public,
+                                &keys,
                                 clock.as_ref(),
                                 rng,
                                 Some(deadline),
@@ -475,7 +473,7 @@ where
             };
             let request =
                 mediator.prepare_registration(&bytes, vec![], clock.as_ref(), |doc, prefix| {
-                    verifies(&public, doc, prefix)
+                    check_signatures(doc, prefix, &keys).is_ok()
                 })?;
             drive(
                 &mut mediator,
@@ -483,7 +481,7 @@ where
                 runtime,
                 &scope,
                 &request,
-                &public,
+                &keys,
                 clock.as_ref(),
                 rng,
                 Some(deadline),
@@ -1037,7 +1035,7 @@ where
 fn selected_is_base_equivalent<P: OverlayIo>(
     mediator: &WritableStore<P>,
     base: (GrainId, u64),
-    public: &[u8; 32],
+    keys: &TrustedKeys,
 ) -> bool {
     let Some(pin) = mediator.mount_pin() else {
         return false;
@@ -1045,13 +1043,11 @@ fn selected_is_base_equivalent<P: OverlayIo>(
     if (pin.base_id, pin.base_seq) != base || GrainId::of(&pin.base_bytes) != base.0 {
         return false;
     }
-    let Ok(selected) = root::decode_root(&mediator.snapshot().root) else {
+    let bytes = &mediator.snapshot().root;
+    let Ok(selected) = root::decode_root(bytes) else {
         return false;
     };
     let Ok(published_base) = root::decode_root(&pin.base_bytes) else {
-        return false;
-    };
-    let Ok(prefix) = root::signing_prefix_of(&selected) else {
         return false;
     };
     base.1
@@ -1059,7 +1055,7 @@ fn selected_is_base_equivalent<P: OverlayIo>(
         .is_some_and(|next| next < u64::MAX && selected.seq == next)
         && selected.parent == Some(base.0)
         && selected.writer_uuid == mediator.writer_uuid()
-        && verifies(public, &selected, &prefix)
+        && check_signatures(&selected, bytes, keys).is_ok()
         && super::same_tree(&selected, &published_base)
 }
 

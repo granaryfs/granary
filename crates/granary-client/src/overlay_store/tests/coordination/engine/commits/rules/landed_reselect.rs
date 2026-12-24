@@ -152,7 +152,7 @@ fn landed_reselection_is_admitted_by_the_store_before_dispatch() {
     let scope = local.snapshot().scope.clone();
     let volume = local.snapshot().volume.clone();
     let reply = runtime
-        .block_on(cut.remote.writable_readback(&scope, &volume, &[0; 32]))
+        .block_on(cut.remote.writable_readback(&scope, &volume, &trusted()))
         .unwrap();
     let selection =
         crate::SelectedRecovery::from_readback(scope, volume, cut.writer, &reply, |_, _| true)

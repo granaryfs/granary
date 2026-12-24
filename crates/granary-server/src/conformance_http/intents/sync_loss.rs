@@ -1151,14 +1151,15 @@ impl granary_client::WritableAuthority for Cut {
     async fn writable_status(&self, volume: &VolumeName) -> Result<StatusResponse, AuthorityError> {
         self.inner.status_once(volume.as_str()).await
     }
+    /// Count the readback and apply any scheduled race after verification.
     async fn writable_readback(
         &self,
         scope: &Scope,
         volume: &VolumeName,
-        public: &[u8; 32],
+        trusted: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         self.recovery_reads.fetch_add(1, Ordering::Relaxed);
-        let reply = self.inner.writable_readback(scope, volume, public).await?;
+        let reply = self.inner.writable_readback(scope, volume, trusted).await?;
         let race = self.recovery_race.lock().unwrap().take();
         if let Some((operation, bytes)) = race {
             let raced = match operation {
@@ -1188,17 +1189,18 @@ impl granary_client::WritableAuthority for Cut {
         }
         Ok(reply)
     }
+    /// Record the exact request and optionally lose the verified reply.
     async fn writable_send(
         &self,
         scope: &Scope,
         request: &PendingIntent,
-        public: &[u8; 32],
+        trusted: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         self.recovery_sends
             .lock()
             .unwrap()
             .push(request.bytes().to_vec());
-        let reply = self.inner.writable_send(scope, request, public).await?;
+        let reply = self.inner.writable_send(scope, request, trusted).await?;
         if request.operation() == granary_core::overlay_ownership::Operation::Release
             && self.lose_release.swap(false, Ordering::Relaxed)
         {

@@ -224,6 +224,48 @@ fn dirty_restart_can_finish_a_selected_root_equal_to_authenticated_base() {
     assert_eq!(publications(&stopped), 1);
 }
 
+/// A selected copy of the base tree needs no publication witness while its signer is trusted.
+#[test]
+fn recovery_after_publisher_rotation_finishes_a_selected_root_equal_to_the_base() {
+    let stopped = selected_pending_dirty_fixture(false);
+    let writer = stopped.state.lock().unwrap().row.unwrap().writer;
+    let (current, seed) = SigningKey::generate().unwrap();
+    let recover = |keys| {
+        recover_with_keys(
+            &stopped,
+            writer,
+            Some(writer),
+            130,
+            crate::FaultControl::default(),
+            &seed,
+            keys,
+        )
+    };
+    let before = sends(&stopped);
+    let current_only = granary_store::crypto::TrustedKeys::new([*current.public_key()]).unwrap();
+    assert!(matches!(
+        recover(&current_only),
+        Err(crate::RecoveryCommandError::Coordination(
+            crate::CoordinationError::Refused("IntentPreparedSignature")
+        ))
+    ));
+    assert_eq!(sends(&stopped), before);
+    assert_eq!(publications(&stopped), 0);
+
+    let both = granary_store::crypto::TrustedKeys::new([
+        *current.public_key(),
+        *stopped.tree.key.public_key(),
+    ])
+    .unwrap();
+    assert_eq!(
+        recover(&both).unwrap(),
+        crate::RecoveryOutcome::JournalFinished {
+            base_seq: stopped.tree.seq + 1,
+        }
+    );
+    assert_eq!(publications(&stopped), 1);
+}
+
 #[test]
 fn accepted_registration_after_proved_base_resumes_across_another_restart() {
     let stopped = selected_pending_dirty_fixture(false);

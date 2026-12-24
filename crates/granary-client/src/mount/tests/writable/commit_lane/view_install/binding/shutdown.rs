@@ -476,7 +476,7 @@ fn start_readmission_requires_a_monotonic_deadline() {
                     &runtime,
                     &scope,
                     &request,
-                    fixture.tree.key.public_key(),
+                    &trusted(&fixture.tree),
                     &wall,
                     &mut granary_core::rng::SeededRng::new(1),
                     false,

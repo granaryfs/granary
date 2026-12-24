@@ -117,20 +117,22 @@ impl WritableAuthority for RecoveryRemote {
     async fn writable_status(&self, v: &VolumeName) -> Result<StatusResponse, AuthorityError> {
         self.0.status_once(v.as_str()).await
     }
+    /// Return the fixture snapshot for the caller to judge.
     async fn writable_readback(
         &self,
         _: &Scope,
         _: &VolumeName,
-        _: &[u8; 32],
+        _: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         let bytes = self.0.authority.lock().unwrap().readback();
         Ok(reply(200, None, Some(intent::MEDIA_READBACK), bytes))
     }
+    /// Apply one retained request to the fixture authority.
     async fn writable_send(
         &self,
         _: &Scope,
         r: &PendingIntent,
-        _: &[u8; 32],
+        _: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         Ok(self.0.authority.lock().unwrap().send(r))
     }

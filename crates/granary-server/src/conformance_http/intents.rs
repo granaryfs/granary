@@ -190,6 +190,7 @@ impl ObjectStore for ReadCountingStore {
 }
 
 struct Fixture {
+    additional_publisher: Option<[u8; 32]>,
     dir: PathBuf,
     state: PathBuf,
     enrollment: PathBuf,
@@ -204,6 +205,7 @@ struct Fixture {
     tap: Option<PathBuf>,
 }
 impl Fixture {
+    /// Create a fresh authority fixture with one publisher.
     fn new(backend: Option<Arc<dyn object_store::ObjectStore>>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let scratch = std::fs::canonicalize(std::env::temp_dir()).unwrap();
@@ -273,6 +275,7 @@ impl Fixture {
         }
         let backend = backend.unwrap_or_else(|| Arc::new(object_store::memory::InMemory::new()));
         Self {
+            additional_publisher: None,
             dir,
             state,
             enrollment,
@@ -287,6 +290,7 @@ impl Fixture {
             tap: None,
         }
     }
+    /// Reopen a crash fixture with the default publisher.
     #[cfg(feature = "crash-points")]
     fn existing(dir: PathBuf, backend: Arc<dyn object_store::ObjectStore>) -> Self {
         let certs = CertificateDer::pem_file_iter(dir.join("server.pem"))
@@ -316,6 +320,7 @@ impl Fixture {
         .unwrap();
         let principals = set.principals().map(|(id, _, _)| id).collect();
         Self {
+            additional_publisher: None,
             dir,
             state,
             enrollment,
@@ -385,6 +390,7 @@ impl Fixture {
         self.start_on_log(boot, controls, provision, addr, accept, log, intents)
             .await
     }
+    /// Start the driver and HTTP service with the same publisher keys.
     #[expect(
         clippy::too_many_arguments,
         reason = "fixture inputs keep log and intent persistence on the same held directory"
@@ -399,6 +405,9 @@ impl Fixture {
         log: L,
         intents: Arc<crate::authority::intent::persistence::IntentStore>,
     ) -> Server {
+        let mut publishers = vec![*SigningKey::from_seed(&[23; 32]).unwrap().public_key()];
+        publishers.extend(self.additional_publisher);
+        let keys = granary_store::crypto::TrustedKeys::new(publishers.iter().copied()).unwrap();
         let (handle, driver) = crate::start(
             AuthorityParts {
                 admission: crate::Admission::chain_fixture(),
@@ -410,7 +419,7 @@ impl Fixture {
                 pause: Pause,
             },
             BootId::from_bytes([boot; 16]),
-            vec![VolumeConfig::new(self.volume(), wire_fixture::keys()).with_intents(intents)],
+            vec![VolumeConfig::new(self.volume(), keys).with_intents(intents)],
         )
         .await
         .unwrap();
@@ -424,12 +433,7 @@ impl Fixture {
             state_dir: self.state.clone(),
             enrollment_dir: self.enrollment.clone(),
             client_ca: self.dir.join("unused-ca"),
-            volumes: [(
-                self.volume(),
-                vec![*SigningKey::from_seed(&[23; 32]).unwrap().public_key()],
-            )]
-            .into_iter()
-            .collect(),
+            volumes: [(self.volume(), publishers)].into_iter().collect(),
             accept_unsupported_filesystem: true,
             controls,
         };
