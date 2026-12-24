@@ -2275,12 +2275,15 @@ impl MountBackend for MutableBackend {
             .cloned()
             .ok_or(crate::WriteError::Missing)
     }
+    /// Records the admitted identity and leaves delivery to the test.
     fn prepare_shrink_retry(
         &mut self,
         request: crate::MountShrinkRequest,
     ) -> Result<Box<dyn crate::MountSyncJob>, crate::MountSyncError> {
         self.shrink_requests.push(request);
-        Ok(Box::new(sync::Job))
+        Ok(Box::new(sync::DeferredJob(
+            self.pending_syncs.get_or_insert_default().clone(),
+        )))
     }
 
     fn prepare_sync(

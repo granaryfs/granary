@@ -150,6 +150,7 @@ impl<B: MountBackend> GranaryFs<B> {
         Ok(attr)
     }
 
+    /// Sends a deferred shrink's refreshed attributes or error to the kernel.
     pub(super) fn resume_setattr(
         &self,
         ino: INodeNo,
@@ -157,7 +158,23 @@ impl<B: MountBackend> GranaryFs<B> {
         mode: Option<u32>,
         size: Option<u64>,
         reply: fuser::ReplyAttr,
+        retry: SetattrRetry,
+    ) {
+        self.resume_setattr_with(ino, fh, mode, size, retry, move |result| match result {
+            Ok(attr) => reply.attr(&Duration::ZERO, &to_file_attr(&attr)),
+            Err(error) => reply.error(error),
+        });
+    }
+
+    /// Starts a deferred shrink and refreshes attributes on success.
+    pub(super) fn resume_setattr_with(
+        &self,
+        ino: INodeNo,
+        fh: Option<FileHandle>,
+        mode: Option<u32>,
+        size: Option<u64>,
         mut retry: SetattrRetry,
+        deliver: impl FnOnce(Result<super::Bent, fuser::Errno>) + Send + 'static,
     ) {
         let admission = self.prepare_setattr_retry(ino, fh, mode, size, retry.inode);
         let (job, mut attr) = match admission {
@@ -169,18 +186,19 @@ impl<B: MountBackend> GranaryFs<B> {
                 if let Some(observer) = &self.observer {
                     observer.deferred_completed(crate::Callback::Setattr, error.outcome());
                 }
-                reply.error(error.errno());
+                deliver(Err(error.errno()));
                 return;
             }
         };
         let inner = self.inner.clone();
+        let slot = self.view_slot.clone();
         let observer = self.observer.clone();
         #[cfg(feature = "conformance-breakage")]
         let breakage = self.breakage;
         let completion = SyncReply {
             terminal: Some(Box::new(move |result| {
                 let result = result.map_err(ReplyError::from).and_then(|()| {
-                    let mut guard = inner.lock().map_err(|_| fuser::Errno::EIO)?;
+                    let mut guard = slot.wait_for_return(&inner)?;
                     let inner = guard.as_mut().ok_or(fuser::Errno::EIO)?;
                     attr = Self::retry_setattr_attr(inner, ino, fh, retry.inode, attr)?;
                     let (path, _, _) = inner.inodes.resolve(u64::from(ino)).map_err(errno)?;
@@ -210,10 +228,7 @@ impl<B: MountBackend> GranaryFs<B> {
                             .map_or(crate::CallbackOutcome::Ok, ReplyError::outcome),
                     );
                 }
-                match result {
-                    Ok(attr) => reply.attr(&Duration::ZERO, &to_file_attr(&attr)),
-                    Err(error) => reply.error(error.errno()),
-                }
+                deliver(result.map_err(ReplyError::errno));
             })),
             observer: None,
             callback: crate::Callback::Setattr,

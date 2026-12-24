@@ -781,6 +781,7 @@ fn sync_lease_seal_refuses_base_change_inside_guarded_acquisition() {
     );
 }
 
+/// A floor retry finishes off the current-thread executor so its reply can wait.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -862,7 +863,10 @@ fn pending_shrink_retries_after_floor_without_holding_adapter_or_restarting_boun
             exec: Some(true),
         })
         .unwrap();
-    let mut reply = start_job(retry);
+    let (sender, mut reply) = tokio::sync::oneshot::channel();
+    retry.start(Box::new(move |result| {
+        let _ = sender.send((result, std::thread::current().id()));
+    }));
     runtime.block_on(fired(&faults, "sync.floor", "checked"));
     let pending = reply.try_recv();
     assert!(
@@ -884,8 +888,18 @@ fn pending_shrink_retries_after_floor_without_holding_adapter_or_restarting_boun
     })
     .unwrap();
     faults.resume();
-    assert_eq!(runtime.block_on(sync).unwrap(), Ok(()));
-    assert_eq!(runtime.block_on(reply).unwrap(), Ok(()));
+    let deadline = crate::TokioSyncRuntime.now() + std::time::Duration::from_secs(10);
+    let (synced, (result, thread)) = runtime
+        .block_on(crate::TokioSyncRuntime.timeout_at(deadline, async {
+            (sync.await.unwrap(), reply.await.unwrap())
+        }))
+        .unwrap();
+    assert_eq!((synced, result), (Ok(()), Ok(())));
+    assert_ne!(
+        thread,
+        std::thread::current().id(),
+        "shrink reply ran on the executor"
+    );
     let node = backend.overlay_object(object).unwrap();
     assert_eq!(
         (
