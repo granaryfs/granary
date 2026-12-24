@@ -44,6 +44,7 @@
 use std::collections::BTreeMap;
 
 use crate::authlog::{Principal, Tenant};
+use crate::encoding::{ParseHexError, parse_hex};
 use crate::secure_random::{EntropyUnavailable, SecureRandom};
 
 /// The set's magic.
@@ -151,15 +152,6 @@ impl std::fmt::Display for WrittenFormError {
 
 impl std::error::Error for WrittenFormError {}
 
-/// The value of one lowercase hex digit, or `None` for anything else.
-const fn lower_hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
 /// The lowercase hex digit for one nibble (`0..=15`).
 const fn hex_digit(nibble: u8) -> char {
     match nibble {
@@ -192,24 +184,12 @@ fn parse_prefixed_hex<const N: usize>(
     let hex = s
         .strip_prefix(prefix)
         .ok_or(WrittenFormError::WrongPrefix { expected: prefix })?;
-    let expected = N.saturating_mul(2);
-    if hex.len() != expected {
-        return Err(WrittenFormError::WrongLength {
-            expected,
-            len: hex.len(),
-        });
-    }
-    let mut out = [0u8; N];
-    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-        let [hi, lo] = *pair else {
-            return Err(WrittenFormError::NotLowercaseHex);
-        };
-        match (lower_hex_val(hi), lower_hex_val(lo)) {
-            (Some(hi), Some(lo)) => *byte = (hi << 4) | lo,
-            _ => return Err(WrittenFormError::NotLowercaseHex),
+    parse_hex(hex).map_err(|error| match error {
+        ParseHexError::WrongLength { expected, len } => {
+            WrittenFormError::WrongLength { expected, len }
         }
-    }
-    Ok(out)
+        ParseHexError::InvalidDigit { .. } => WrittenFormError::NotLowercaseHex,
+    })
 }
 
 // ============================================================ values

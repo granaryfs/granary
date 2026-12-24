@@ -1514,6 +1514,23 @@ fn a_corrupt_object_whose_unlink_fails_is_still_evicted_and_refunded() {
     restored.unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// The cache names even reserved sequences without filtering them.
+#[test]
+fn root_bytes_path_keeps_the_volume_and_twenty_digit_leaf() {
+    let root = Path::new("cache");
+    let volume = vol("alpha");
+    for (seq, leaf) in [
+        (0, "00000000000000000000"),
+        (42, "00000000000000000042"),
+        (u64::MAX, "18446744073709551615"),
+    ] {
+        assert_eq!(
+            root_bytes_path(root, &volume, seq),
+            root.join("roots/alpha").join(leaf)
+        );
+    }
+}
+
 #[test]
 fn roots_put_get_roundtrip_with_the_20_digit_leaf() {
     let dir = ScratchDir::new();
@@ -5051,9 +5068,7 @@ fn root_eviction_refuses_a_symlinked_volume_directory() {
     // hand-typed literal of the wrong width makes the unlink a no-op and
     // the test passes whether the guard exists or not — which is exactly
     // what the mutation probe caught on the first attempt.
-    let victim = outside
-        .0
-        .join(format!("{:0width$}", 7, width = paths::ROOT_SEQ_WIDTH));
+    let victim = outside.0.join(granary_core::rootstore::format_hint_body(7));
     std::fs::write(&victim, b"a file that belongs to someone else")
         .unwrap_or_else(|e| panic!("{e}"));
 

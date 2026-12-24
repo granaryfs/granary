@@ -12,6 +12,8 @@
 use core::fmt;
 use core::str::FromStr;
 
+use crate::encoding::{self, ParseHexError};
+
 /// Digest width in bytes. Hashes are stored full-width; truncation is
 /// never a format feature.
 pub const DIGEST_LEN: usize = 32;
@@ -149,12 +151,7 @@ impl GrainId {
     /// is NOT included; the store marker pins the algorithm.
     #[must_use]
     pub fn digest_hex(&self) -> String {
-        use core::fmt::Write as _;
-        let mut out = String::with_capacity(DIGEST_LEN * 2);
-        for b in self.digest() {
-            let _ = write!(out, "{b:02x}");
-        }
-        out
+        encoding::hex(self.digest())
     }
 
     /// Canonical binary form: tag byte, then the digest bytes.
@@ -210,31 +207,18 @@ impl fmt::Debug for GrainId {
 impl FromStr for GrainId {
     type Err = ParseGrainIdError;
 
+    /// Parse the algorithm before checking the digest width and digits.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (name, hex) = s
             .split_once(':')
             .ok_or(ParseGrainIdError::MissingSeparator)?;
         let algorithm =
             HashAlgorithm::from_name(name).ok_or(ParseGrainIdError::UnknownAlgorithm)?;
-        if hex.len() != 2 * DIGEST_LEN {
-            return Err(ParseGrainIdError::BadLength);
-        }
-        let mut digest = [0u8; DIGEST_LEN];
-        for (out, pair) in digest.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-            let [hi, lo] = pair else {
-                return Err(ParseGrainIdError::BadHex); // unreachable: chunks_exact(2)
-            };
-            *out = (hex_val(*hi)? << 4) | hex_val(*lo)?;
-        }
+        let digest = encoding::parse_hex(hex).map_err(|error| match error {
+            ParseHexError::WrongLength { .. } => ParseGrainIdError::BadLength,
+            ParseHexError::InvalidDigit { .. } => ParseGrainIdError::BadHex,
+        })?;
         Ok(Self { algorithm, digest })
-    }
-}
-
-const fn hex_val(b: u8) -> Result<u8, ParseGrainIdError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        _ => Err(ParseGrainIdError::BadHex),
     }
 }
 

@@ -55,23 +55,7 @@ impl ArchiveName {
             .strip_prefix(if settled { "settled-" } else { "abandoned-" })
             .and_then(|s| s.strip_suffix(".sub"))
             .ok_or(InvalidArchiveName)?;
-        if hex.len() != 32 {
-            return Err(InvalidArchiveName);
-        }
-        let mut publication_id = [0; 16];
-        for (out, pair) in publication_id
-            .iter_mut()
-            .zip(hex.as_bytes().chunks_exact(2))
-        {
-            let nibble = |b: u8| match b {
-                b'0'..=b'9' => Ok(b - b'0'),
-                b'a'..=b'f' => Ok(b - b'a' + 10),
-                _ => Err(InvalidArchiveName),
-            };
-            let hi = nibble(*pair.first().ok_or(InvalidArchiveName)?)?;
-            let lo = nibble(*pair.get(1).ok_or(InvalidArchiveName)?)?;
-            *out = hi * 16 + lo;
-        }
+        let publication_id = crate::encoding::parse_hex(hex).map_err(|_| InvalidArchiveName)?;
         Ok(Some(Self {
             volume,
             publication_id,

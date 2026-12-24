@@ -51,6 +51,8 @@ fn v1_selection_and_text_vectors() {
 /// writes; every other spelling of the same bytes is refused.
 #[test]
 fn parse_hex_accepts_only_exact_width_lowercase() {
+    assert_eq!(hex(&[]), "");
+    assert_eq!(parse_hex::<0>(""), Ok([]));
     let bytes = [0x00, 0x9a, 0xff];
     let text = hex(&bytes);
     assert_eq!(text, "009aff");

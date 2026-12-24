@@ -64,28 +64,10 @@ pub(crate) enum Selection {
     Recover([u8; 16]),
     Abandon([u8; 16]),
 }
+/// Parse a publication ID from exactly 32 lowercase hexadecimal digits.
 pub(crate) fn parse_id(value: &str) -> Result<[u8; 16], String> {
-    if value.len() != 32
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("publication ID must contain exactly 32 lowercase hexadecimal digits".into());
-    }
-    let mut id = [0; 16];
-    for (slot, pair) in id.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
-        let digit = |b: u8| {
-            if b.is_ascii_digit() {
-                b - b'0'
-            } else {
-                b - b'a' + 10
-            }
-        };
-        if let [a, b] = pair {
-            *slot = digit(*a) * 16 + digit(*b);
-        }
-    }
-    Ok(id)
+    granary_core::encoding::parse_hex(value)
+        .map_err(|_| "publication ID must contain exactly 32 lowercase hexadecimal digits".into())
 }
 fn acknowledgement(selection: Selection) -> Option<MayLandAcknowledgement> {
     (selection == Selection::New).then_some(MayLandAcknowledgement::Acknowledged)

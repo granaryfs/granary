@@ -19,8 +19,7 @@
 //! [`refuse_symlinked_structural_dir`], [`refuse_foreign_object_fanout`],
 //! [`unlink_object_leaf`]). It also owns the four path constructors
 //! ([`object_path`], [`root_bytes_path`], [`anchor_path`],
-//! [`mount_anchor_path`]) with the leaf width one of them renders
-//! ([`ROOT_SEQ_WIDTH`]), the lower-hex vocabulary the layout's names are
+//! [`mount_anchor_path`]), the lower-hex vocabulary the layout's names are
 //! spelled in ([`hex32`], [`is_lower_hex`], [`decode_hex_digest`]), and
 //! [`io_err`], the one constructor every helper here reports through.
 //! It does NOT own [`super::CacheError`] itself — an error enum REPORTS
@@ -38,12 +37,9 @@ use std::path::{Path, PathBuf};
 
 use granary_core::hash::{DIGEST_LEN, GrainId, HashAlgorithm};
 use granary_core::root::VolumeName;
+use granary_core::rootstore::format_hint_body;
 
 use super::CacheError;
-
-/// `roots/<volume>/<seq>` leaf width: 20 zero-padded digits (`u64::MAX`
-/// is 20 digits).
-pub(super) const ROOT_SEQ_WIDTH: usize = 20;
 
 pub(super) fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> CacheError {
     let context = context.into();
@@ -319,13 +315,9 @@ pub(super) fn unlink_object_leaf(path: &Path, context: &'static str) {
     }
 }
 
+/// Render a 32-byte cache marker field as 64 lowercase hex digits.
 pub(super) fn hex32(bytes: &[u8; 32]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    granary_core::encoding::hex(bytes)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -350,17 +342,7 @@ pub(crate) fn is_lower_hex(s: &str, len: usize) -> bool {
 /// attacker-controlled filenames. `pub(crate)`: shared with `verify.rs`
 /// for the same reason [`is_lower_hex`] is.
 pub(crate) fn decode_hex_digest(s: &str) -> Option<[u8; DIGEST_LEN]> {
-    if s.len() != DIGEST_LEN * 2 {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut out = [0u8; DIGEST_LEN];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(*bytes.get(i * 2)?)?;
-        let lo = hex_nibble(*bytes.get(i * 2 + 1)?)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
+    granary_core::encoding::parse_hex(s).ok()
 }
 
 /// Builds the shared object path `objects/<2hex>/<64hex>` under `root`.
@@ -382,7 +364,7 @@ pub(crate) fn object_path(root: &Path, id: &GrainId) -> PathBuf {
 pub(super) fn root_bytes_path(root: &Path, volume: &VolumeName, seq: u64) -> PathBuf {
     root.join("roots")
         .join(volume.as_str())
-        .join(format!("{seq:0ROOT_SEQ_WIDTH$}"))
+        .join(format_hint_body(seq))
 }
 
 /// `anchors/<volume>` — one file per volume, holding [`super::HeadAnchor`]'s

@@ -821,28 +821,9 @@ impl Extent {
 
 // ------------------------------------------------------- the seq body
 
-/// Digits in a `max-seq` or hint body (§5.7, §5.8).
-const SEQ_DIGITS: usize = 20;
-
-const _: () = {
-    // 20 is exactly what `u64::MAX` needs (`18446744073709551615`), so
-    // the padding is lossless and the fixed-width parse on the other
-    // side stays total. One fewer would truncate a legitimate seq.
-    assert!(u64::MAX.ilog10() as usize + 1 == SEQ_DIGITS);
-};
-
-/// Render a seq as §5.7's and §5.8's body: exactly [`SEQ_DIGITS`] ASCII
-/// digits, zero-padded, no newline, no sign.
-///
-/// **This rendering and this width MUST agree with `granary-core`'s
-/// `rootstore::format_hint_body` and `rootstore::SEQ_KEY_DIGITS`**, which
-/// are what the client parses and what the object-store key layout uses.
-/// This crate takes no dependency on `granary-core`, so the agreement
-/// cannot be asserted from here; the task that adds the dependency owes
-/// a test comparing the two over a value set that includes `u64::MAX`.
+/// Render the nonzero sequence as the canonical 20-digit body for §5.7 and §5.8.
 fn seq_body(seq: NonZeroU64) -> Vec<u8> {
-    let value = seq.get();
-    format!("{value:0SEQ_DIGITS$}").into_bytes()
+    granary_core::rootstore::format_hint_body(seq.get()).into_bytes()
 }
 
 // --------------------------------------------------------------- outcome
@@ -1108,8 +1089,8 @@ impl Outcome {
     /// 20 zero-padded ASCII digits with no newline and states that "the
     /// server MUST NOT answer `0`" as a MUST both sides enforce, so
     /// neither the shape nor the forbidden value is left to a caller: a
-    /// [`NonZeroU64`] cannot be `0`, and `seq_body` is the only thing
-    /// that writes the digits.
+    /// [`NonZeroU64`] cannot be `0`, and `seq_body` uses the root store's
+    /// canonical rendering.
     ///
     /// **Where the `0` case lands now.** `RootStore::max_seq` answers
     /// `Ok(Some(seq))` with a plain `u64`, so its caller converts —

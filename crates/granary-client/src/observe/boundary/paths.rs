@@ -5,7 +5,6 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -143,6 +142,7 @@ impl PathSlot<'_> {
     }
 }
 
+/// Apply redaction and the source length limit before escaping a path or name.
 fn project_bytes(source: &OsStr, class: &'static str, policy: LogPaths) -> Scalar {
     if policy == LogPaths::Redacted {
         return Scalar::text(class);
@@ -153,16 +153,7 @@ fn project_bytes(source: &OsStr, class: &'static str, policy: LogPaths) -> Scala
         return Scalar::Text(format!("{class}:path_too_large"));
     }
     let mut out = String::with_capacity(bytes.len());
-    for byte in bytes {
-        match byte {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x20..=0x7e => out.push(char::from(*byte)),
-            byte => {
-                let _ = write!(out, "\\x{byte:02x}");
-            }
-        }
-    }
+    crate::local_report::escaped_path(&mut out, Path::new(source));
     Scalar::Text(out)
 }
 

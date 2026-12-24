@@ -3,8 +3,9 @@
 
 //! Canonical names, selection digest and operator output for overlay discard v1.
 
+pub use crate::encoding::hex;
 use crate::root::VolumeName;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidDiscard;
@@ -15,32 +16,12 @@ impl fmt::Display for InvalidDiscard {
 }
 impl std::error::Error for InvalidDiscard {}
 
-/// Decode exact lowercase hexadecimal.
+/// Decode exactly `N` bytes from unprefixed lowercase hexadecimal.
+///
 /// # Errors
 /// The width or digits are noncanonical.
 pub fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N], InvalidDiscard> {
-    if text.len() != N.saturating_mul(2)
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(InvalidDiscard);
-    }
-    let mut bytes = [0; N];
-    for (out, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        let pair = std::str::from_utf8(pair).map_err(|_| InvalidDiscard)?;
-        *out = u8::from_str_radix(pair, 16).map_err(|_| InvalidDiscard)?;
-    }
-    Ok(bytes)
-}
-
-#[must_use]
-pub fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    crate::encoding::parse_hex(text).map_err(|_| InvalidDiscard)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

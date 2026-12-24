@@ -16,6 +16,7 @@
 
 use crate::b64::{self, B64Error};
 use crate::pin::{PIN_LEN, SpkiPin};
+use granary_core::encoding::{ParseHexError, parse_hex};
 
 /// Width of a raw Ed25519 public key, in bytes.
 pub const SIGNING_KEY_LEN: usize = 32;
@@ -72,12 +73,8 @@ pub enum KeyParseError {
         /// The offending byte.
         byte: u8,
     },
-    /// An internal invariant of the hex decoder did not hold: a pair
-    /// `chunks_exact(2)` did not produce two bytes for.
-    ///
-    /// **Unreachable, and REFUSED rather than skipped.** The length
-    /// check makes a short pair impossible. Refusing an invariant
-    /// failure prevents returning a partially written key as `Ok`.
+    /// A decoder invariant failed. The fixed-size digit pairs used by
+    /// the decoder make this variant unreachable.
     Invariant,
 }
 
@@ -175,33 +172,12 @@ pub fn parse_key_set(list: &str) -> Result<Vec<[u8; SIGNING_KEY_LEN]>, KeyParseE
         .collect()
 }
 
+/// Decode 32 bytes of unprefixed lowercase hex, reporting the first bad byte.
 pub(crate) fn decode_hex32(s: &str) -> Result<[u8; SIGNING_KEY_LEN], KeyParseError> {
-    let b = s.as_bytes();
-    if b.len() != SIGNING_KEY_LEN * 2 {
-        return Err(KeyParseError::HexLength { got: b.len() });
-    }
-    let mut out = [0_u8; SIGNING_KEY_LEN];
-    for (slot, pair) in out.iter_mut().zip(b.chunks_exact(2)) {
-        let (Some(&h), Some(&l)) = (pair.first(), pair.get(1)) else {
-            // NOT `continue`: the zipped slot would stay at its
-            // initialised zero and the walk would carry on, so this
-            // would return `Ok` with a DIFFERENT KEY. See
-            // [`KeyParseError::Invariant`].
-            return Err(KeyParseError::Invariant);
-        };
-        *slot = (nibble(h)? << 4) | nibble(l)?;
-    }
-    Ok(out)
-}
-
-fn nibble(c: u8) -> Result<u8, KeyParseError> {
-    match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        // Uppercase is NOT here: the canonical rendering is lowercase,
-        // and a second rendering of one anchor is accept-set blindness.
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        _ => Err(KeyParseError::HexChar { byte: c }),
-    }
+    parse_hex(s).map_err(|error| match error {
+        ParseHexError::WrongLength { len, .. } => KeyParseError::HexLength { got: len },
+        ParseHexError::InvalidDigit { byte } => KeyParseError::HexChar { byte },
+    })
 }
 
 #[cfg(test)]
