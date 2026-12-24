@@ -149,6 +149,7 @@ mod frozen;
 mod lost;
 mod mount_owned;
 mod probe;
+mod selected_history;
 pub(crate) mod support;
 mod workspace;
 use crate::{Policy, PublishResponse, ServiceReason, StatusResponse};

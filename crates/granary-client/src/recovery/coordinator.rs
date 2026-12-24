@@ -136,11 +136,24 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
 /// Foreign writer/base, invalid signatures or closure, unresolved publication,
 /// entropy, transport or persistence failure.
 pub async fn begin_exact_publication<T: AuthorityTransport, J: PublicationJournal>(
+    p: RecoveryParts<'_, T, J>,
+    scope: Scope,
+    volume: VolumeName,
+    writer: [u8; 16],
+    bytes: Vec<u8>,
+) -> Result<PublicationResult, RecoveryError> {
+    begin_exact_publication_with_history(p, scope, volume, writer, bytes, None).await
+}
+
+/// Submits the exact prepared root after verifying its parent against the current
+/// head. A prior walk that ended at the same head is not repeated.
+async fn begin_exact_publication_with_history<T: AuthorityTransport, J: PublicationJournal>(
     mut p: RecoveryParts<'_, T, J>,
     scope: Scope,
     volume: VolumeName,
     writer: [u8; 16],
     bytes: Vec<u8>,
+    prior: Option<&preparation::VerifiedHistory>,
 ) -> Result<PublicationResult, RecoveryError> {
     scope.digest()?;
     if p.journal
@@ -157,7 +170,7 @@ pub async fn begin_exact_publication<T: AuthorityTransport, J: PublicationJourna
         return Err(RecoveryError::Invalid("exact prepared writer"));
     }
     let status = bootstrap_publication(p.transport, &volume).await?;
-    let base = preparation::verify_base(p.transport, &volume, p.publisher_keys)
+    let base = preparation::verify_base_with_history(p.transport, &volume, p.publisher_keys, prior)
         .await?
         .into_state();
     if doc.seq != base.seq || doc.parent != base.parent {
@@ -243,7 +256,12 @@ pub async fn begin_selected_publication<T: AuthorityTransport, J: PublicationJou
     {
         return Err(RecoveryError::Invalid("publication is not complete"));
     }
-    let (prepared, head, relation) = selected_relation(
+    let SelectedRelation {
+        prepared,
+        head,
+        relation,
+        history,
+    } = selected_relation(
         p.transport,
         &mut *p.journal,
         p.publisher_keys,
@@ -265,7 +283,15 @@ pub async fn begin_selected_publication<T: AuthorityTransport, J: PublicationJou
             Err(RecoveryError::RemoteIntegrity("prepared root ancestry"))
         }
         crate::HeadRelation::NeedsRebase { chain } if chain.is_empty() => {
-            let result = begin_exact_publication(p, scope, volume, writer, bytes).await?;
+            let result = begin_exact_publication_with_history(
+                p,
+                scope,
+                volume,
+                writer,
+                bytes,
+                Some(&history),
+            )
+            .await?;
             report_landing(&result, None);
             Ok(SelectedPublication::Driven(Box::new(result)))
         }
@@ -338,6 +364,15 @@ pub(super) fn subsumed_event(
     RecoverEvent::Subsumed(relation, by_seq)
 }
 
+/// The selected candidate's relation to the verified head.
+#[derive(Debug)]
+pub(super) struct SelectedRelation {
+    pub(super) prepared: OwnedCandidate,
+    pub(super) head: Option<u64>,
+    pub(super) relation: crate::HeadRelation,
+    history: preparation::VerifiedHistory,
+}
+
 /// Classify the selected prepared root without creating a publication. The
 /// head's structure and ancestor roots share the publication path's verification.
 pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJournal>(
@@ -347,7 +382,7 @@ pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJourn
     volume: &VolumeName,
     writer: [u8; 16],
     bytes: &[u8],
-) -> Result<(OwnedCandidate, Option<u64>, crate::HeadRelation), RecoveryError> {
+) -> Result<SelectedRelation, RecoveryError> {
     let doc = granary_core::root::decode_root(bytes)
         .map_err(|_| RecoveryError::Invalid("exact prepared root"))?;
     granary_store::crypto::check_head(bytes, volume.as_str(), doc.seq, keys)
@@ -357,9 +392,9 @@ pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJourn
     }
     let prepared = OwnedCandidate::new(volume.as_str(), bytes.to_vec().into())
         .map_err(|_| RecoveryError::Invalid("exact prepared candidate"))?;
-    let state = preparation::verify_base(transport, volume, keys)
+    let (state, history) = preparation::verify_base(transport, volume, keys)
         .await?
-        .into_state();
+        .into_state_and_history();
     let head = state.seq.checked_sub(1);
     let relation = match (state.parent, head) {
         (Some(head_id), Some(head_seq)) => {
@@ -398,7 +433,12 @@ pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJourn
             ));
         }
     };
-    Ok((prepared, head, relation))
+    Ok(SelectedRelation {
+        prepared,
+        head,
+        relation,
+        history,
+    })
 }
 
 /// Continue the exact publication selected by its local handle. Completion is

@@ -66,6 +66,8 @@ pub(crate) struct Remote {
     pub(super) range_corrupt: bool,
     pub(super) land_on_upload: Option<(u64, Vec<u8>)>,
     pub(super) roots_on_probe: Vec<(u64, Vec<u8>)>,
+    pub(super) roots_on_status: Option<BTreeMap<u64, Vec<u8>>>,
+    pub(super) corrupt_meta_on_status: Option<GrainId>,
     pub(super) roots_on_send: Vec<(u64, Vec<u8>)>,
     pub(super) range_wrong_hash: bool,
     pub(super) range_overdeclared: bool,
@@ -438,9 +440,16 @@ impl AuthorityTransport for Transport {
         };
         validate_publish_answer(req, status, token, &authority_answer::encode(wire).unwrap())
     }
+    /// Answers bootstrap after applying any scripted catalogue updates.
     async fn status_once(&self, _v: &str) -> Result<StatusResponse, AuthorityError> {
         let mut r = self.remote.lock().unwrap();
         r.status_calls += 1;
+        if let Some(roots) = r.roots_on_status.take() {
+            r.roots = roots;
+        }
+        if let Some(id) = r.corrupt_meta_on_status.take() {
+            r.meta.insert(id, vec![0]);
+        }
         if let Some(s) = r.status {
             return Ok(s);
         }
