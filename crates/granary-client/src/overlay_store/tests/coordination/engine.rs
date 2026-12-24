@@ -2505,6 +2505,52 @@ async fn fence_at_deadline_preserves_conflict_during_verification() {
     );
 }
 
+/// A local refusal wakes the live wait to reread a still clean store.
+/// A poisoned lock wakes it to report the failure.
+#[tokio::test]
+async fn local_errors_wake_the_live_floor_wait() {
+    let fixture = Fixture::new().await;
+    let engine = &fixture.engine;
+    let mut wait = std::pin::pin!(engine.live_wait_for_test(SyncOptions::default()));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+    let reread = Arc::new(AtomicBool::new(false));
+    let observed = reread.clone();
+    engine.after_live_read_for_test(move || observed.store(true, Ordering::Relaxed));
+    assert!(engine.quiescent().unwrap());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert!(!reread.load(Ordering::Relaxed));
+
+    assert!(matches!(
+        engine.recover_commit(SyncOptions::default()),
+        Err(CoordinationError::Refused("SyncCommitNotRetained"))
+    ));
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    let refused = reread.load(Ordering::Relaxed);
+
+    let store = &fixture.store;
+    let injected = std::panic::catch_unwind(|| {
+        let _guard = store.lock().unwrap();
+        panic!("injected store poison");
+    });
+    assert!(injected.is_err());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        engine.quiescent(),
+        Err(CoordinationError::Refused("SyncMediatorPoisoned"))
+    ));
+    let poisoned = wait.as_mut().poll(&mut cx);
+    assert!(
+        refused
+            && matches!(
+                poisoned,
+                std::task::Poll::Ready(Err(CoordinationError::Refused("SyncMediatorPoisoned")))
+            ),
+        "reread after refusal: {refused}, wait after poison: {poisoned:?}"
+    );
+}
+
 #[tokio::test]
 async fn stage_floor_wait_keeps_wakeup_between_check_and_await() {
     let fixture = Fixture::new().await;
