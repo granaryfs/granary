@@ -193,6 +193,19 @@ fn signing_key_rejects_uppercase() {
     );
 }
 
+/// Width takes precedence even when the first digit is invalid.
+#[test]
+fn signing_key_checks_width_before_reporting_the_first_bad_byte() {
+    assert_eq!(
+        parse_signing_key(&format!("ed25519:Z{TV1_HEX}")),
+        Err(KeyParseError::HexLength { got: 65 })
+    );
+    assert_eq!(
+        parse_signing_key(&GOLDEN_KEY.replacen("d75", "dZX", 1)),
+        Err(KeyParseError::HexChar { byte: b'Z' })
+    );
+}
+
 #[test]
 fn signing_key_rejects_wrong_length() {
     assert_eq!(

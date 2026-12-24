@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unit tests for `crate::encoding` — the object envelope and strict decode cursor for hashed formats.
+//! Unit tests for `crate::encoding` — lowercase hexadecimal, the object envelope and
+//! the strict decode cursor for hashed formats.
 //!
 //! Out-of-line: `granary-core`'s non-test artifact has workspace consumers
 //! (`granary-bench`, `granary-cli`, `granary-client`, `granary-conformance`,
@@ -165,4 +166,34 @@ fn envelope_roundtrip_and_rejects() {
         open_envelope(b"GRANARY\0\x01\x02").map(|_| ()),
         Err(DecodeError::UnknownVersion { version: 0x02 })
     );
+}
+
+/// The error names the width or the first bad byte. Its text never shows that byte.
+#[test]
+fn parse_hex_reports_width_then_the_first_bad_byte() {
+    assert_eq!(hex(&[0x00, 0x9a, 0xff]), "009aff");
+    assert_eq!(parse_hex("009aff"), Ok([0x00, 0x9a, 0xff]));
+    for (text, error, message) in [
+        (
+            "Z09af",
+            ParseHexError::WrongLength {
+                expected: 6,
+                len: 5,
+            },
+            "expected 6 hex digits, found 5 bytes",
+        ),
+        (
+            "00ZaYf",
+            ParseHexError::InvalidDigit { byte: b'Z' },
+            "expected a lowercase hex digit",
+        ),
+        (
+            "0A9aff",
+            ParseHexError::InvalidDigit { byte: b'A' },
+            "expected a lowercase hex digit",
+        ),
+    ] {
+        assert_eq!(parse_hex::<3>(text), Err(error), "{text}");
+        assert_eq!(error.to_string(), message);
+    }
 }

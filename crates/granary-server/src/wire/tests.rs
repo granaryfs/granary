@@ -432,6 +432,10 @@ fn max_seq_answers_200_no_store_with_twenty_digits() {
 /// than one convenient value.
 #[test]
 fn the_seq_body_is_twenty_ascii_digits_at_every_magnitude() {
+    assert_eq!(
+        Outcome::max_seq(seq(u64::MAX)).body(),
+        b"18446744073709551615"
+    );
     let mut values = vec![1_u64, 42, u64::MAX, u64::MAX - 1, 1_234_567_890];
     let mut decade = 1_u64;
     while let Some(next) = decade.checked_mul(10) {

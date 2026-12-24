@@ -13,6 +13,7 @@ use crate::http_store::{
     CT_ROOT, GRANARY_ERROR, HttpStore, RetryPolicy, is_token_shaped, seam_deadline, under_deadline,
 };
 use granary_core::authority_answer::{self as codec, Bound, Position, PublishAnswer};
+use granary_core::encoding::hex;
 use granary_core::root::ROOT_MAX_BYTES;
 use granary_core::rootstore::{RootStoreError, format_hint_body};
 use hyper::{
@@ -454,14 +455,6 @@ where
             token.filter(|token| is_token_shaped(token))
         ))),
     }
-}
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 async fn deadline<T>(
     budget: Duration,

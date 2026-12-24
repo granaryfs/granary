@@ -474,7 +474,9 @@ impl LocalConflictStatus {
             .emit_paths(&[crate::observe::PathSlot::Path("path", self.log_path())]);
     }
 }
-fn escaped_path(out: &mut String, path: &Path) {
+
+/// Append the escaped path bytes without applying a disclosure policy or size limit.
+pub(crate) fn escaped_path(out: &mut String, path: &Path) {
     use std::os::unix::ffi::OsStrExt as _;
     for byte in path.as_os_str().as_bytes() {
         match byte {

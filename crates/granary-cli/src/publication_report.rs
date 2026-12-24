@@ -4,6 +4,7 @@
 //! One invocation result across publication routes and all failure boundaries.
 
 use granary_client::{PinDifference, PublishResponse, PublishSummary, StatusResponse};
+pub(crate) use granary_core::encoding::hex;
 use granary_core::{
     hash::GrainId,
     retained_submission::Completion,
@@ -535,14 +536,6 @@ impl InvocationReport {
     }
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut output = String::new();
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
-}
 fn null() -> String {
     "null".into()
 }

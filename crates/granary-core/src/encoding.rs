@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Object envelope + strict decode cursor for hashed formats.
-//! Big-endian fixed-width
-//! integers only; every read is bounds-checked; no allocation before
-//! its length is validated against a cap.
+//! Lowercase hexadecimal and the binary envelope and cursor for hashed objects.
+//! The cursor reads fixed-width big-endian integers and bounds-checks each read.
+//! Binary decoders must validate lengths against a cap before allocating.
 
 /// 8-byte object magic (`GRANARY\0`; renamed from the pre-naming
 /// `ANA\x01` at the v1 envelope freeze). Eight bytes ending in NUL
@@ -260,6 +259,71 @@ pub fn open_envelope(bytes: &[u8]) -> Result<(ObjectType, Cursor<'_>), DecodeErr
         return Err(DecodeError::UnknownVersion { version });
     }
     Ok((ty, c))
+}
+
+/// Render two lowercase hexadecimal digits per byte, without a prefix.
+///
+/// # Panics
+/// Panics if the output length exceeds `isize::MAX` bytes.
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Why a fixed-width lowercase hexadecimal string failed to parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseHexError {
+    /// The input has the wrong byte length.
+    WrongLength { expected: usize, len: usize },
+    /// The first byte outside `0-9a-f`.
+    InvalidDigit { byte: u8 },
+}
+
+impl std::fmt::Display for ParseHexError {
+    /// Describe the failure without echoing the offending byte.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongLength { expected, len } => {
+                write!(f, "expected {expected} hex digits, found {len} bytes")
+            }
+            Self::InvalidDigit { .. } => f.write_str("expected a lowercase hex digit"),
+        }
+    }
+}
+
+impl std::error::Error for ParseHexError {}
+
+/// Decode one lowercase hex digit, preserving the offending byte on failure.
+const fn lower_hex_val(b: u8) -> Result<u8, ParseHexError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(ParseHexError::InvalidDigit { byte: b }),
+    }
+}
+
+/// Decode exactly `N` bytes from unprefixed lowercase hexadecimal.
+///
+/// # Errors
+/// Checks the byte length before reporting the first invalid digit.
+pub fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N], ParseHexError> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if pairs.len() != N || !remainder.is_empty() {
+        return Err(ParseHexError::WrongLength {
+            expected: N.saturating_mul(2),
+            len: text.len(),
+        });
+    }
+    let mut out = [0; N];
+    for (slot, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        *slot = (lower_hex_val(hi)? << 4) | lower_hex_val(lo)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
