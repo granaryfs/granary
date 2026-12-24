@@ -1454,8 +1454,9 @@ fn a_pre_engine_retry_wait_uses_the_finish_bound() {
     // it up ends the test first.
     const FINISH_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
     const RETRY_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
-    // Tokio rounds a timer up to its next millisecond.
-    const TIMER_STEP: std::time::Duration = std::time::Duration::from_millis(1);
+    // Tokio rounds a deadline up to a whole millisecond and the current time
+    // down to one, so a paused clock can pass a deadline by almost 2 ms.
+    const TIMER_ROUNDING: std::time::Duration = std::time::Duration::from_millis(2);
     // A missing bound must fail this test without releasing the held wait.
     let (result, endings, report, wait_cut_by_bound, engine_bounded, observed_wait) =
         within_wall_bound("pre-engine retry test", HANG, || {
@@ -1503,7 +1504,7 @@ fn a_pre_engine_retry_wait_uses_the_finish_bound() {
                     .unwrap_or_default();
                 let remaining = FINISH_BOUND.saturating_sub(spent);
                 wait_started + waited >= started + FINISH_BOUND
-                    && waited <= remaining.saturating_add(TIMER_STEP)
+                    && waited <= remaining.saturating_add(TIMER_ROUNDING)
             });
             (
                 outcome(&result),
