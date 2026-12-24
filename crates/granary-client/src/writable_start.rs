@@ -27,7 +27,7 @@ use granary_core::{
     rootstore::RootStore,
     secure_random::SecureRandom,
 };
-use granary_store::crypto::{self, SigningKey};
+use granary_store::crypto::{self, SigningKey, TrustedKeys};
 use std::path::Path;
 
 mod finish;
@@ -365,21 +365,23 @@ pub trait WritableAuthority: RootStore + BinStore + MountMetrics + Send {
     /// # Errors
     /// Checked status or transport failure.
     async fn writable_status(&self, volume: &VolumeName) -> Result<StatusResponse, AuthorityError>;
+    /// Read the live rows once, checking every root against the supplied publisher keys.
     /// # Errors
     /// Bounded authenticated readback failure.
     fn writable_readback(
         &self,
         scope: &Scope,
         volume: &VolumeName,
-        public: &[u8; 32],
+        trusted: &TrustedKeys,
     ) -> impl std::future::Future<Output = Result<IntentReply, IntentTransportError>> + Send;
+    /// Send a retained request once, checking a Register against the supplied publisher keys.
     /// # Errors
     /// One retained request's uncertain transport outcome.
     fn writable_send(
         &self,
         scope: &Scope,
         request: &PendingIntent,
-        public: &[u8; 32],
+        trusted: &TrustedKeys,
     ) -> impl std::future::Future<Output = Result<IntentReply, IntentTransportError>> + Send;
     fn writable_wait(&self, milliseconds: u64) -> impl std::future::Future<Output = ()> + Send;
 }
@@ -395,20 +397,21 @@ impl WritableAuthority for HttpStore {
     async fn writable_status(&self, volume: &VolumeName) -> Result<StatusResponse, AuthorityError> {
         self.status_once(volume.as_str()).await
     }
+    /// Use the live sync verifier for the same authenticated snapshot.
     async fn writable_readback(
         &self,
         scope: &Scope,
         volume: &VolumeName,
-        public: &[u8; 32],
+        trusted: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
-        self.intent_readback_once(scope, volume, |doc, prefix| verifies(public, doc, prefix))
-            .await
+        crate::SyncRemote::readback_once(self, scope, volume, trusted).await
     }
+    /// Send the retained bytes in the supplied scope, checking root signatures only for Register.
     async fn writable_send(
         &self,
         scope: &Scope,
         request: &PendingIntent,
-        public: &[u8; 32],
+        trusted: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         match request.operation() {
             Operation::Ownership => {
@@ -427,7 +430,7 @@ impl WritableAuthority for HttpStore {
                     scope,
                     request.volume(),
                     request.bytes(),
-                    |doc, prefix| verifies(public, doc, prefix),
+                    |doc, prefix| crypto::check_signatures(doc, prefix, trusted).is_ok(),
                 )
                 .await
             }
@@ -1599,6 +1602,7 @@ where
     result
 }
 
+/// Admit a writable mount using the single root key bound to its signer.
 #[expect(
     clippy::too_many_lines,
     reason = "one visible ordered admission sequence with explicit deterministic seams"
@@ -1661,9 +1665,10 @@ where
         }
         _ => return Err(invalid("WritableDiscoveryInvalid")),
     }
+    let keys = TrustedKeys::new([public]).map_err(|_| invalid("SyncBase"))?;
     {
-        let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
-        judge_readback(&reply, &input.volume, &public)?;
+        let reply = readback(&remote, runtime, scope, &input.volume, &keys, None)?;
+        judge_readback(&reply, &input.volume, &keys)?;
     }
     if input.reset_floor {
         let mut cache = Cache::open(cache_path, input.cache_quota, &input.cache_origin)
@@ -1694,7 +1699,6 @@ where
         |doc, prefix| verifies(&public, doc, prefix),
     )?;
     mediator.check_refusal_report_custody()?;
-    let keys = crypto::TrustedKeys::new([public]).map_err(|_| invalid("SyncBase"))?;
     crate::recovery::preflight_residual(&mut mediator, &remote, &keys, runtime, || {
         crate::TokioSyncRuntime
             .now()
@@ -1713,7 +1717,7 @@ where
             runtime,
             scope,
             request,
-            &public,
+            &keys,
             clock,
             rng,
             landed_replay,
@@ -1728,8 +1732,8 @@ where
     let mut fresh_succession = false;
     if mediator.has_unresolved_ordinary_registration() {
         let prepare = |mediator: &mut WritableStore<P>, attempted: Option<u64>| {
-            let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
-            let observed = scoped_readback(&reply, scope, &input.volume, &public)?;
+            let reply = readback(&remote, runtime, scope, &input.volume, &keys, None)?;
+            let observed = scoped_readback(&reply, scope, &input.volume, &keys)?;
             let row = unique_writer_row(&observed.rows, mediator.writer_uuid())?;
             if let Some(generation) = attempted {
                 if row.is_none_or(|row| row.generation <= generation) {
@@ -1768,7 +1772,7 @@ where
             runtime,
             scope,
             &request,
-            &public,
+            &keys,
             clock,
             rng,
             None,
@@ -1786,7 +1790,7 @@ where
                 runtime,
                 scope,
                 &retry,
-                &public,
+                &keys,
                 clock,
                 rng,
                 None,
@@ -1804,7 +1808,7 @@ where
             runtime,
             scope,
             &request,
-            &public,
+            &keys,
             clock,
             rng,
             None,
@@ -1818,8 +1822,8 @@ where
         {
             return Err(refusal("WritableRecoveryRequired"));
         }
-        let reply = readback(&remote, runtime, scope, &input.volume, &public, None)?;
-        let observed = scoped_readback(&reply, scope, &input.volume, &public)?;
+        let reply = readback(&remote, runtime, scope, &input.volume, &keys, None)?;
+        let observed = scoped_readback(&reply, scope, &input.volume, &keys)?;
         if observed
             .rows
             .iter()
@@ -1834,7 +1838,7 @@ where
             runtime,
             scope,
             &request,
-            &public,
+            &keys,
             clock,
             rng,
             None,
@@ -1918,7 +1922,7 @@ where
             runtime,
             scope,
             &request,
-            &public,
+            &keys,
             clock,
             rng,
             None,
@@ -1952,7 +1956,7 @@ where
         runtime,
         scope,
         &request,
-        &public,
+        &keys,
         clock,
         rng,
         None,
@@ -2113,18 +2117,19 @@ fn published_read_refusal(error: &CoordinationError) -> WritableStartError {
     }
 }
 
+/// Read the authority snapshot within the remaining budget.
 fn readback<R: WritableAuthority>(
     remote: &R,
     runtime: &tokio::runtime::Runtime,
     scope: &Scope,
     volume: &VolumeName,
-    public: &[u8; 32],
+    trusted: &TrustedKeys,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<IntentReply, WritableStartError> {
     run_before(
         runtime,
         deadline,
-        remote.writable_readback(scope, volume, public),
+        remote.writable_readback(scope, volume, trusted),
     )?
     .map_err(crate::writable_store::readback_transport_error)
     .map_err(readback_error)
@@ -2139,24 +2144,26 @@ fn readback_error(error: CoordinationError) -> WritableStartError {
     }
 }
 
+/// Judge the snapshot and require it to belong to this scope and volume.
 fn scoped_readback<'a>(
     reply: &'a IntentReply,
     scope: &Scope,
     volume: &VolumeName,
-    public: &[u8; 32],
+    trusted: &TrustedKeys,
 ) -> Result<intent::Readback<'a>, WritableStartError> {
-    let observed = judge_readback(reply, volume, public)?;
+    let observed = judge_readback(reply, volume, trusted)?;
     crate::writable_store::check_readback_scope(reply, scope, volume).map_err(readback_error)?;
     Ok(observed)
 }
 
+/// Verify every live row before exposing any of the snapshot.
 fn judge_readback<'a>(
     reply: &'a IntentReply,
     volume: &VolumeName,
-    public: &[u8; 32],
+    trusted: &TrustedKeys,
 ) -> Result<intent::Readback<'a>, WritableStartError> {
     crate::writable_store::judge_readback(reply, volume, |doc, prefix| {
-        verifies(public, doc, prefix)
+        crypto::check_signatures(doc, prefix, trusted).is_ok()
     })
     .map_err(readback_error)
 }
@@ -2172,6 +2179,8 @@ pub(crate) fn unique_writer_row<'rows, 'root>(
     }
     Ok(row)
 }
+
+/// Settle a retained request outside landed replay.
 #[expect(
     clippy::too_many_arguments,
     reason = "retained request and deterministic clock/RNG/transport seams"
@@ -2182,13 +2191,13 @@ fn drive<R: WritableAuthority, P: OverlayIo>(
     runtime: &tokio::runtime::Runtime,
     scope: &Scope,
     request: &PendingIntent,
-    public: &[u8; 32],
+    trusted: &TrustedKeys,
     clock: &impl Clock,
     rng: &mut impl Rng,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(), WritableStartError> {
     drive_inner(
-        mediator, remote, runtime, scope, request, public, clock, rng, false, deadline,
+        mediator, remote, runtime, scope, request, trusted, clock, rng, false, deadline,
     )
 }
 
@@ -2246,7 +2255,7 @@ pub fn recovery_prologue<R: WritableAuthority, P: OverlayIo>(
     remote: &R,
     runtime: &tokio::runtime::Runtime,
     scope: &Scope,
-    public: &[u8; 32],
+    trusted: &TrustedKeys,
     clock: &impl Clock,
     rng: &mut impl Rng,
 ) -> Result<(), WritableStartError> {
@@ -2257,7 +2266,7 @@ pub fn recovery_prologue<R: WritableAuthority, P: OverlayIo>(
             runtime,
             scope,
             request,
-            public,
+            trusted,
             clock,
             rng,
             landed_replay,
@@ -2334,7 +2343,7 @@ pub(crate) fn drive_inner<R: WritableAuthority, P: OverlayIo>(
     runtime: &tokio::runtime::Runtime,
     scope: &Scope,
     request: &PendingIntent,
-    public: &[u8; 32],
+    trusted: &TrustedKeys,
     clock: &impl Clock,
     rng: &mut impl Rng,
     landed_replay: bool,
@@ -2394,10 +2403,10 @@ pub(crate) fn drive_inner<R: WritableAuthority, P: OverlayIo>(
         );
         let now = now_millis()?;
         if landed_replay && now >= expires {
-            let reply = readback(remote, runtime, scope, request.volume(), public, deadline)?;
+            let reply = readback(remote, runtime, scope, request.volume(), trusted, deadline)?;
             crate::writable_store::check_readback_scope(&reply, request.scope(), request.volume())
                 .map_err(readback_error)?;
-            let observed = judge_readback(&reply, request.volume(), public)?;
+            let observed = judge_readback(&reply, request.volume(), trusted)?;
             let row = unique_writer_row(&observed.rows, mediator.writer_uuid())?;
             mediator.settle_expired_landed_replay(
                 classification
@@ -2441,7 +2450,7 @@ pub(crate) fn drive_inner<R: WritableAuthority, P: OverlayIo>(
         let answer = run_before(
             runtime,
             deadline,
-            remote.writable_send(scope, request, public),
+            remote.writable_send(scope, request, trusted),
         )?;
         let delay = answer
             .as_ref()

@@ -20,8 +20,9 @@ use granary_core::hash::{DIGEST_LEN, GrainId};
 use granary_core::intent::{self, Grant, Receipt, ReceiptState};
 use granary_core::overlay_ownership::Operation;
 use granary_core::retained_submission::Scope;
-use granary_core::root::{RootDoc, Timestamp, VolumeName};
+use granary_core::root::{Timestamp, VolumeName};
 use granary_core::rootstore::{RootStore, RootStoreError};
+use granary_store::crypto::{TrustedKeys, check_signatures};
 use object_store::memory::InMemory;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -639,6 +640,7 @@ impl Authority {
             }
         }
     }
+    /// Check a fixture registration and record its live receipt.
     #[expect(
         clippy::unwrap_used,
         reason = "decode and encode only requests produced by the checked fixture engine"
@@ -647,9 +649,12 @@ impl Authority {
         &self,
         state: &mut AuthorityState,
         request: &PendingIntent,
-        verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+        trusted: &TrustedKeys,
     ) -> IntentReply {
-        let decoded = intent::decode_register(request.bytes(), request.volume(), verify).unwrap();
+        let decoded = intent::decode_register(request.bytes(), request.volume(), |doc, prefix| {
+            check_signatures(doc, prefix, trusted).is_ok()
+        })
+        .unwrap();
         let receipt = Receipt {
             writer: decoded.writer,
             epoch: decoded.epoch,
@@ -713,6 +718,7 @@ impl WritableAuthority for Authority {
             .unwrap(),
         })
     }
+    /// Return the fixture snapshot for the caller to judge.
     #[expect(
         clippy::unwrap_used,
         reason = "encode the fixture authority's in-memory checked readback"
@@ -721,7 +727,7 @@ impl WritableAuthority for Authority {
         &self,
         _: &Scope,
         _: &VolumeName,
-        _: &[u8; 32],
+        _: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         let mut state = self.state.lock().unwrap();
         state.calls[1] += 1;
@@ -772,6 +778,7 @@ impl WritableAuthority for Authority {
             }
         })
     }
+    /// Apply one retained request to the fixture authority.
     #[expect(
         clippy::unwrap_used,
         reason = "decode and encode only requests produced by the checked fixture engine"
@@ -784,7 +791,7 @@ impl WritableAuthority for Authority {
         &self,
         _: &Scope,
         request: &PendingIntent,
-        public: &[u8; 32],
+        trusted: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         #[cfg(test)]
         if request.operation() == Operation::Release {
@@ -942,11 +949,7 @@ impl WritableAuthority for Authority {
                 ))
             }
             Operation::Register => {
-                let reply = self.register_receipt(&mut state, request, |doc, prefix| {
-                    doc.sigs.iter().any(|signature| {
-                        granary_store::crypto::verify(public, prefix, &signature.sig).is_ok()
-                    })
-                });
+                let reply = self.register_receipt(&mut state, request, trusted);
                 #[cfg(test)]
                 let delay = state.intent_reply_block.take();
                 drop(state);
@@ -995,15 +998,17 @@ impl WritableAuthority for Authority {
     }
 }
 impl crate::SyncRemote for Authority {
+    /// Use the same fixture snapshot as writable startup.
     async fn readback_once(
         &self,
         scope: &Scope,
         volume: &VolumeName,
-        _trusted: &granary_store::crypto::TrustedKeys,
+        trusted: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
-        crate::writable_start::WritableAuthority::writable_readback(self, scope, volume, &[0; 32])
+        crate::writable_start::WritableAuthority::writable_readback(self, scope, volume, trusted)
             .await
     }
+    /// Register once with the live sync fault controls.
     #[expect(
         clippy::unwrap_used,
         reason = "the fixture authority state is unpoisoned before a generated registration"
@@ -1011,7 +1016,7 @@ impl crate::SyncRemote for Authority {
     async fn register_once(
         &self,
         request: &PendingIntent,
-        trusted: &granary_store::crypto::TrustedKeys,
+        trusted: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         let mut state = self.state.lock().unwrap();
         state.calls[2] += 1;
@@ -1022,9 +1027,7 @@ impl crate::SyncRemote for Authority {
             }
             *served -= 1;
         }
-        let reply = self.register_receipt(&mut state, request, |doc, prefix| {
-            granary_store::crypto::check_signatures(doc, prefix, trusted).is_ok()
-        });
+        let reply = self.register_receipt(&mut state, request, trusted);
         if std::mem::take(&mut state.backend_registration_once) {
             Err(IntentTransportError::Backend)
         } else if state.lose_registration_replies {

@@ -424,6 +424,25 @@ fn registered_root(state: &Arc<Mutex<AuthorityState>>) -> Vec<u8> {
     state.lock().unwrap().root.clone()
 }
 
+/// A writable restart trusts only the signing key for live intent rows.
+#[test]
+fn writable_restart_refuses_a_row_signed_by_another_publisher() {
+    let tree = PublishedTree::publish("v");
+    let paths = Paths::new();
+    let input = input(&tree, &paths);
+    let state = first_start(&tree, &input, |_, _| ());
+    let original = registered_root(&state);
+    let other = SigningKey::from_seed(&[41; 32]).unwrap();
+    state.lock().unwrap().root =
+        granary_store::testkit::sign_root(root::decode_root(&original).unwrap(), &other);
+    assert_eq!(
+        outcome(&restart(&input, &tree, &state)),
+        "WritableIntentDiscoveryInvalid"
+    );
+    state.lock().unwrap().root = original;
+    assert!(restart(&input, &tree, &state).is_ok());
+}
+
 /// Make `bytes` the registered prepared root, in the mount's carrier and in
 /// the authority's live receipt alike.
 pub(super) fn plant_registered_root(

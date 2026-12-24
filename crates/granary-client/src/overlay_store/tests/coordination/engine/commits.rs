@@ -323,6 +323,11 @@ impl AuthorityTransport for Remote {
     }
 }
 
+/// The publisher keys for the commit fixtures.
+fn trusted() -> TrustedKeys {
+    TrustedKeys::new([*selected::signer().public_key()]).unwrap()
+}
+
 fn with_recovery_command_fixture<T>(
     scratch: &Scratch,
     io: Option<SimIo>,
@@ -1146,7 +1151,7 @@ async fn expired_fenced_takeover_skips_retained_release_and_landed_refresh() {
         let volume = local.snapshot().volume.clone();
         let writer = local.writer_uuid();
         let observed =
-            crate::WritableAuthority::writable_readback(&*remote, &scope, &volume, &[0; 32])
+            crate::WritableAuthority::writable_readback(&*remote, &scope, &volume, &trusted())
                 .await
                 .unwrap();
         let selected =

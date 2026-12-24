@@ -1083,7 +1083,6 @@ fn stored_landing_recovery_prologue_replays_before_succession_or_reports_ownersh
                 });
             }
             let scope = local.snapshot().scope.clone();
-            let key = SigningKey::from_seed(&[39; 32]).unwrap();
             let pending = local
                 .snapshot()
                 .pending
@@ -1112,7 +1111,7 @@ fn stored_landing_recovery_prologue_replays_before_succession_or_reports_ownersh
                     remote.as_ref(),
                     &runtime,
                     &scope,
-                    key.public_key(),
+                    &trusted(),
                     &Tick(replay_at),
                     &mut SeededRng::new(1),
                 )

@@ -3380,13 +3380,12 @@ fn settle_expired_landed_replay_prologue_arm_advances_without_a_send() {
     .root;
     let sends = remote.authority.lock().unwrap().sends.len();
     let scope = local.snapshot().scope.clone();
-    let key = selected::signer();
     let settled = crate::recovery_prologue(
         &mut local,
         remote.as_ref(),
         &runtime,
         &scope,
-        key.public_key(),
+        &trusted(),
         &Tick(replay.expires()),
         &mut SeededRng::new(1),
     )
@@ -3411,6 +3410,72 @@ fn settle_expired_landed_replay_prologue_arm_advances_without_a_send() {
             Some("WritableRecoveryRequired"),
         ),
         "(prologue result, sends, replay cleared, root advanced, rule, refusal)"
+    );
+}
+
+/// Recovery can settle an expired refresh by readback or register the retained
+/// root while finishing a dirty journal after a signing key rotation.
+#[test]
+fn recovery_after_publisher_rotation_settles_the_old_registration() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut results = Vec::new();
+    for (phase, rotated) in [
+        ("landed_refresh", false),
+        ("boundary_recorded", false),
+        ("landed_refresh", true),
+        ("boundary_recorded", true),
+    ] {
+        let fixture = runtime.block_on(cut_at(phase, phase == "boundary_recorded"));
+        let (scratch, io, remote, mut local) = fixture.reload_carrier();
+        if phase == "landed_refresh" {
+            let replay = retain_lost_landed_refresh(&mut local, &remote);
+            remote
+                .time
+                .wall
+                .store(replay.expires().div_ceil(1000), Ordering::Relaxed);
+        }
+        let writer = local.writer_uuid();
+        drop(local);
+        io.crash();
+        let result = with_recovery_command(
+            &scratch,
+            &io,
+            &remote,
+            &runtime,
+            writer,
+            FaultControl::default(),
+            |command, key, mut entropy, rng| {
+                if rotated {
+                    let signer = || SigningKey::from_seed(&[40; 32]).unwrap();
+                    let current = signer();
+                    let keys =
+                        TrustedKeys::new([*current.public_key(), *key.public_key()]).unwrap();
+                    crate::RecoveryCommand {
+                        signer: &current,
+                        publisher_keys: &keys,
+                        ..command
+                    }
+                    .run(&remote.time, signer(), &mut entropy, rng)
+                } else {
+                    command.run(&remote.time, key, &mut entropy, rng)
+                }
+            },
+        );
+        results.push(result.map(|_| ()).map_err(|e| e.to_string()));
+    }
+    assert_eq!(results, [Ok(()), Ok(()), Ok(()), Ok(())]);
+}
+
+/// A shaped reply still fails if a trusted signature on its root is damaged.
+#[test]
+fn expired_landed_replay_refuses_a_bad_signature() {
+    assert_expired_landed_replay_refused(
+        |reply| *reply.body.last_mut().unwrap() ^= 1,
+        |tick| tick,
+        (
+            "WritableIntentDiscoveryInvalid",
+            crate::FailureClass::Corrupt,
+        ),
     );
 }
 
@@ -3511,6 +3576,7 @@ impl Clock for ReplayClock {
     }
 }
 
+/// Check the named refusal and durable retention of the exact replay.
 #[track_caller]
 fn assert_expired_landed_replay_refused<C: Clock>(
     change_reply: impl FnOnce(&mut IntentReply),
@@ -3528,7 +3594,6 @@ fn assert_expired_landed_replay_refused<C: Clock>(
     change_reply(&mut readback);
     *remote.readback_response.lock().unwrap() = Some(readback);
     let before = local.snapshot().clone();
-    let key = selected::signer();
     let request = replay.request();
     let events = super::selected::Events::default();
     let result = tracing::subscriber::with_default(events.subscriber(), || {
@@ -3538,7 +3603,7 @@ fn assert_expired_landed_replay_refused<C: Clock>(
             &runtime,
             request.scope(),
             request,
-            key.public_key(),
+            &trusted(),
             &clock(Tick(replay.expires())),
             &mut SeededRng::new(1),
             true,
@@ -3725,11 +3790,12 @@ impl crate::WritableAuthority for Remote {
     async fn writable_status(&self, _: &VolumeName) -> Result<StatusResponse, AuthorityError> {
         self.status_once("v").await
     }
+    /// Return the fixture snapshot for the caller to judge.
     async fn writable_readback(
         &self,
         _: &granary_core::retained_submission::Scope,
         _: &VolumeName,
-        _: &[u8; 32],
+        _: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         self.recovery_reads.fetch_add(1, Ordering::Relaxed);
         crate::TokioSyncRuntime
@@ -3756,11 +3822,12 @@ impl crate::WritableAuthority for Remote {
         }
         Ok(response)
     }
+    /// Apply one retained request to the fixture authority.
     async fn writable_send(
         &self,
         _: &granary_core::retained_submission::Scope,
         request: &PendingIntent,
-        _: &[u8; 32],
+        _: &TrustedKeys,
     ) -> Result<IntentReply, IntentTransportError> {
         self.recovery_sends.fetch_add(1, Ordering::Relaxed);
         Ok(self.authority.lock().unwrap().send(request))

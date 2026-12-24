@@ -107,6 +107,7 @@ pub(in crate::conformance_http::intents) async fn land(
     );
 }
 
+/// Run recovery with the writer fixture's signer and trust set.
 async fn command(
     fx: &Fixture,
     addr: SocketAddr,
@@ -115,11 +116,26 @@ async fn command(
     writer: [u8; 16],
     acknowledge_takeover: Option<[u8; 16]>,
 ) -> Result<(), String> {
+    command_with_keys(fx, addr, remote, path, writer, acknowledge_takeover, signer).await
+}
+
+/// Run recovery with the supplied signing identity and publisher trust.
+async fn command_with_keys(
+    fx: &Fixture,
+    addr: SocketAddr,
+    remote: Arc<Cut>,
+    path: PathBuf,
+    writer: [u8; 16],
+    acknowledge_takeover: Option<[u8; 16]>,
+    signer: impl Fn() -> (SigningKey, TrustedKeys),
+) -> Result<(), String> {
     let scope = fx.scope(addr, 0);
     let volume = fx.volume();
     let clock = fx.clock.clone();
     *remote.recovery_clock.lock().unwrap() = Some(clock.clone());
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let (key, keys) = signer();
+    let landing_key = signer().0;
     tokio::task::spawn_blocking(move || {
         let _dispatch = tracing::dispatcher::set_default(&dispatch);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -127,8 +143,6 @@ async fn command(
             .build()
             .unwrap();
         let disk = Store::open(&path).unwrap();
-        let (key, keys) = signer();
-        let landing_key = signer().0;
         RecoveryCommand {
             construction_workspace_bytes: granary_client::SyncOptions::default().workspace_bytes,
             acknowledge_resend: None,
@@ -324,6 +338,199 @@ fn phase(fx: &Fixture, addr: SocketAddr, label: &str) -> Phase {
     .unwrap()
     .snapshot()
     .phase
+}
+
+/// The same retained Register can be sent after rotation only with the old key trusted.
+#[tokio::test]
+async fn recovery_resends_the_old_publishers_registration() {
+    use granary_client::WritableAuthority as _;
+
+    let fx = Fixture::new(None);
+    let server = fx.start(1, roomy(), true, None).await;
+    let (writer, _, _) = writer_at(&fx, server.addr, "retained").await;
+    let root = recorded(&writer).root;
+    let (old, keys) = signer();
+    let request = {
+        let mut local = writer.local.lock().unwrap();
+        let request = local
+            .prepare_registration(&root, vec![], &fx.clock, verifies(&keys))
+            .unwrap();
+        local.dispatch(&request, &fx.clock).unwrap();
+        request
+    };
+    let http = fx.client(server.addr, 0);
+    let current = SigningKey::from_seed(&[24; 32]).unwrap();
+    let send =
+        async |trusted: &TrustedKeys| http.writable_send(request.scope(), &request, trusted).await;
+    let current_only = TrustedKeys::new([*current.public_key()]).unwrap();
+    let both = TrustedKeys::new([*current.public_key(), *old.public_key()]).unwrap();
+    assert_eq!(
+        send(&current_only).await.unwrap_err(),
+        IntentTransportError::InvalidRequest
+    );
+    assert_eq!(send(&keys).await.unwrap().status(), 200);
+    assert_eq!(send(&both).await.unwrap().status(), 200);
+    writer.crash().await;
+    server.stop().await;
+}
+
+/// The server knows only the old key. Recovery must also check the new slot
+/// when the operator trusts both, even though the old signature verifies.
+#[tokio::test]
+async fn recovery_refuses_a_bad_second_publisher_signature() {
+    let fx = Fixture::new(None);
+    let server = fx.start(1, roomy(), true, None).await;
+    let (lost, _) = lost(&fx, server.addr, &[("a", b"prepared a")]).await;
+    let other = SigningKey::from_seed(&[24; 32]).unwrap();
+    let (key, old) = signer();
+    let mut doc = granary_core::root::decode_root(&lost.root).unwrap();
+    doc.sigs.push(RootSig {
+        key_id: other.key_id(),
+        sig: [0; 64],
+    });
+    let root = granary_core::root::encode_root(&doc).unwrap();
+    let row = lost.receipt;
+    let register = intent::encode_register(
+        &row.writer,
+        row.epoch,
+        &row.instance,
+        row.generation + 1,
+        &root,
+    )
+    .unwrap();
+    let http = fx.client(server.addr, 0);
+    let reply = http
+        .intent_register_once(
+            &fx.scope(server.addr, 0),
+            &fx.volume(),
+            &register,
+            verifies(&old),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(
+        selected_root(&fx, server.addr, row.writer).await,
+        Some(root)
+    );
+    let keys = TrustedKeys::new([*key.public_key(), *other.public_key()]).unwrap();
+    let remote = Arc::new(Cut::new(http));
+    let result = command_with_keys(
+        &fx,
+        server.addr,
+        remote.clone(),
+        fx.dir.join("recovered"),
+        row.writer,
+        Some(row.writer),
+        || (signer().0, keys.clone()),
+    )
+    .await;
+    assert_eq!(result, Err("WritableIntentDiscoveryInvalid".into()));
+    assert!(remote.recovery_sends.lock().unwrap().is_empty());
+    server.stop().await;
+}
+
+/// A lost store's root remains recoverable after rotation only while its key is trusted.
+#[tokio::test]
+async fn recovery_after_publisher_rotation_lands_the_old_root() {
+    let mut fx = Fixture::new(None);
+    let rotated = || SigningKey::from_seed(&[24; 32]).unwrap();
+    let public = *rotated().public_key();
+    fx.additional_publisher = Some(public);
+    let server = fx.start(1, roomy(), true, None).await;
+    let (lost, _) = lost(&fx, server.addr, &[("a", b"prepared a")]).await;
+    let remote = Arc::new(Cut::new(fx.client(server.addr, 0)));
+    let recover = async |keys: TrustedKeys| {
+        command_with_keys(
+            &fx,
+            server.addr,
+            remote.clone(),
+            fx.dir.join("recovered"),
+            lost.writer,
+            Some(lost.writer),
+            || (rotated(), keys.clone()),
+        )
+        .await
+    };
+    assert_eq!(
+        recover(TrustedKeys::new([public]).unwrap()).await,
+        Err("WritableIntentDiscoveryInvalid".into())
+    );
+    assert!(remote.recovery_sends.lock().unwrap().is_empty());
+    let keys = TrustedKeys::new([public, *signer().0.public_key()]).unwrap();
+    assert_eq!(recover(keys).await, Ok(()));
+    assert_eq!(head(&fx, server.addr).await, lost.root);
+    assert_eq!(live_rows(&fx, server.addr).await, 0);
+    server.stop().await;
+}
+
+/// Every writer on the principal must pass the recovering writer's trust policy.
+#[tokio::test]
+async fn recovery_with_a_second_publisher_leaves_the_other_writer_live() {
+    let mut fx = Fixture::new(None);
+    let other = SigningKey::from_seed(&[24; 32]).unwrap();
+    fx.additional_publisher = Some(*other.public_key());
+    let server = fx.start(1, roomy(), true, None).await;
+    let (lost, _) = lost(&fx, server.addr, &[("a", b"prepared a")]).await;
+    let http = fx.client(server.addr, 0);
+    let scope = fx.scope(server.addr, 0);
+    let volume = fx.volume();
+    let cursor = readback(&fx, server.addr).await.0;
+    let reply = http
+        .intent_acquire_once(&scope, &volume, &acquire(77, 2, cursor))
+        .await
+        .unwrap();
+    let row = granted(&reply).receipt;
+    let doc = granary_core::root::decode_root(&wire_fixture::root(77, &volume)).unwrap();
+    let root = granary_store::testkit::sign_root(doc, &other);
+    let register =
+        intent::encode_register(&row.writer, row.epoch, &row.instance, 1, &root).unwrap();
+    let keys = TrustedKeys::new([*signer().0.public_key(), *other.public_key()]).unwrap();
+    let reply = http
+        .intent_register_once(&scope, &volume, &register, verifies(&keys))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    let remote = Arc::new(Cut::new(http));
+    let path = fx.dir.join("recovered");
+    let writer = lost.writer;
+    assert_eq!(
+        command(
+            &fx,
+            server.addr,
+            remote.clone(),
+            path.clone(),
+            writer,
+            Some(writer)
+        )
+        .await,
+        Err("WritableIntentDiscoveryInvalid".into())
+    );
+    assert!(remote.recovery_sends.lock().unwrap().is_empty());
+    let result = command_with_keys(
+        &fx,
+        server.addr,
+        remote.clone(),
+        path,
+        writer,
+        Some(writer),
+        || (signer().0, keys.clone()),
+    )
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(head(&fx, server.addr).await, lost.root);
+    let reply = remote
+        .inner
+        .intent_readback_once(&scope, &volume, verifies(&keys))
+        .await
+        .unwrap();
+    let observed = intent::decode_readback(reply.body(), &volume, verifies(&keys)).unwrap();
+    assert_eq!(observed.rows.len(), 1);
+    assert_eq!(
+        (observed.rows[0].writer, observed.rows[0].root),
+        (row.writer, root.as_slice())
+    );
+    server.stop().await;
 }
 
 #[tokio::test]

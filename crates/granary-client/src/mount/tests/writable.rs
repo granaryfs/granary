@@ -1450,7 +1450,7 @@ fn writable_selected_prepared_root_requires_recovery_without_replacement() {
             .block_on(authority.writable_send(
                 input.scope.as_ref().unwrap(),
                 &request,
-                tree.key.public_key(),
+                &trusted(&tree),
             ))
             .unwrap();
         proof

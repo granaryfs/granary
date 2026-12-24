@@ -73,6 +73,7 @@ fn recover_stopped_with_ack(
     recover_stopped_outcome(stopped, faults, acknowledge_takeover).map(|_| ())
 }
 
+/// Run recovery with the stopped mount's signing key and fault controls.
 fn recover_with_faults(
     stopped: &Stopped,
     writer: [u8; 16],
@@ -80,13 +81,33 @@ fn recover_with_faults(
     entropy: u8,
     faults: crate::FaultControl,
 ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
+    recover_with_keys(
+        stopped,
+        writer,
+        acknowledge,
+        entropy,
+        faults,
+        &stopped.tree.seed,
+        &trusted(&stopped.tree),
+    )
+}
+
+/// Run recovery with both signing keys derived from the supplied seed.
+fn recover_with_keys(
+    stopped: &Stopped,
+    writer: [u8; 16],
+    acknowledge: Option<[u8; 16]>,
+    entropy: u8,
+    faults: crate::FaultControl,
+    seed: &[u8; 32],
+    keys: &granary_store::crypto::TrustedKeys,
+) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
     let input = input(&stopped.tree, &stopped.paths);
     let runtime = runtime();
     let store = Store::open(&stopped.paths.store).unwrap();
     let io = OverlayDisk::new(store.publication_root(), input.euid);
     let authority = Authority::new(&stopped.tree, &stopped.state).with_publication();
-    let key = SigningKey::from_seed(&stopped.tree.seed).unwrap();
-    let keys = granary_store::crypto::TrustedKeys::new([*key.public_key()]).unwrap();
+    let key = SigningKey::from_seed(seed).unwrap();
     crate::RecoveryCommand {
         construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
         local: Some((store, io)),
@@ -101,7 +122,7 @@ fn recover_with_faults(
         transport: &authority,
         runtime: &runtime,
         signer: &key,
-        publisher_keys: &keys,
+        publisher_keys: keys,
         writer,
         acknowledge_takeover: acknowledge,
         acknowledge_resend: None,
@@ -109,7 +130,7 @@ fn recover_with_faults(
     }
     .run(
         &Arc::new(Time(stopped.state.clone())),
-        SigningKey::from_seed(&stopped.tree.seed).unwrap(),
+        SigningKey::from_seed(seed).unwrap(),
         &mut Entropy(entropy),
         granary_core::rng::SeededRng::new(2),
     )

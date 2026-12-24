@@ -395,7 +395,7 @@ impl<
                         self.runtime,
                         &scope,
                         request,
-                        self.signer.public_key(),
+                        self.publisher_keys,
                         clock.as_ref(),
                         rng,
                         landed,
@@ -1110,6 +1110,7 @@ impl<
         )?)
     }
 
+    /// Read all live rows under the same publisher trust used for selection.
     fn readback(
         &self,
         scope: &granary_core::retained_submission::Scope,
@@ -1118,7 +1119,7 @@ impl<
     ) -> Result<IntentReply, RecoveryCommandError> {
         let readback = self
             .transport
-            .writable_readback(scope, volume, self.signer.public_key());
+            .writable_readback(scope, volume, self.publisher_keys);
         let reply = if let Some(deadline) = deadline {
             self.runtime
                 .block_on(async { tokio::time::timeout_at(deadline, readback).await })
