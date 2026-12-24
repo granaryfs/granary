@@ -30,6 +30,8 @@ use crate::manifest::{
 };
 use std::collections::BTreeMap;
 
+mod changed;
+
 fn name(s: &str) -> Name {
     Name::new(s.as_bytes().to_vec()).unwrap_or_else(|e| panic!("{e}"))
 }

@@ -25,8 +25,8 @@ pub mod tree;
 // Named, not `pub use tree::*;` — same reason as node's, above.
 pub use tree::{
     BuiltTree, HINT_WORK_MAX, Hints, PREFETCH_HINT_MAX, Step, TreeCursor, TreeSource, TreeStats,
-    ValidateError, build_dir, build_grain_list, structure_children, validate_dir_btree,
-    validate_dir_btree_seeded, validate_dir_tree,
+    ValidateError, ValidatedTree, build_dir, build_grain_list, structure_children,
+    validate_changed_dirs, validate_dir_btree, validate_dir_btree_seeded, validate_dir_tree,
 };
 
 /// Max entries per directory leaf (`C`). Format constant —

@@ -258,8 +258,11 @@ pub fn manifest_decode_probe(data: &[u8]) {
 /// reference to a fabricated child is simply missing. The one-shot over
 /// the whole map, the cursor fetching needs from the map, and the cursor
 /// fetching hints too must agree exactly — `Ok(stats)` equal or the same
-/// first error — for every input.
+/// first error — for every input. The incremental check, which returns no
+/// stats, must give the same verdict and first error without a base and with
+/// every valid tree in the map as its base.
 pub fn manifest_walk_probe(data: &[u8]) {
+    use crate::manifest::tree::validate_changed_resident;
     use crate::manifest::{PREFETCH_HINT_MAX, Step, TreeCursor, ValidateError, validate_dir_tree};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -362,6 +365,15 @@ pub fn manifest_walk_probe(data: &[u8]) {
             }
         };
         assert_eq!(got, reference, "hints={hints}");
+    }
+    let fetch = |id: &GrainId| store.get(id).cloned();
+    let verdict = reference.map(|_| ());
+    let whole = validate_changed_resident(root, None, &fetch);
+    assert_eq!(whole.as_ref(), Some(&verdict), "without a base");
+    for id in &order {
+        if let Some(got) = validate_changed_resident(root, Some(*id), &fetch) {
+            assert_eq!(got, verdict, "base {id}");
+        }
     }
 }
 
