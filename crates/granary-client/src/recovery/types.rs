@@ -22,14 +22,33 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 pub(crate) const DISPATCH_ATTEMPTS: u32 = 8;
 pub(crate) const MAX_UNAVAILABLE_EXEMPTIONS: u16 = 64;
 
-pub(crate) fn charged_attempts(attempts: u64, attempts_at_start: u64, record: &Submission) -> u64 {
-    let credit = u64::from(
-        record
+/// The durable attempt and exemption counts at the start of a mount commit drive.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommitAttemptBudget {
+    attempts: u64,
+    exemptions: u16,
+}
+
+impl CommitAttemptBudget {
+    /// Captures the counts before the drive reserves another attempt.
+    pub(crate) fn new(attempts: u64, record: &Submission) -> Self {
+        Self {
+            attempts,
+            exemptions: record.unavailable_exemptions,
+        }
+    }
+
+    /// Counts durable attempts after crediting eligible unavailable answers.
+    pub(crate) fn charged_attempts(self, attempts: u64, record: &Submission) -> u64 {
+        let exemptions = record
             .unavailable_exemptions
-            .min(MAX_UNAVAILABLE_EXEMPTIONS),
-    )
-    .min(attempts_at_start);
-    attempts.saturating_sub(credit)
+            .min(MAX_UNAVAILABLE_EXEMPTIONS);
+        // Excess saved exemptions cannot credit new sends in this drive.
+        let saved_credit = u64::from(exemptions.min(self.exemptions)).min(self.attempts);
+        let new_credit = u64::from(exemptions.saturating_sub(self.exemptions))
+            .min(attempts.saturating_sub(self.attempts));
+        attempts.saturating_sub(saved_credit + new_credit)
+    }
 }
 
 /// Evidence that a validated retained generation rules out every candidate write.

@@ -75,7 +75,7 @@ pub use types::{
     PublicationResult, RecoveredObjects, RecoveryBackoff, RecoveryDelay, RecoveryError,
     RecoveryIntent, RecoveryParts, RejectionProof,
 };
-pub(crate) use types::{DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS, charged_attempts};
+pub(crate) use types::{CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS};
 
 use granary_core::hash::GrainId;
 use granary_core::retained_submission::{Completion, Phase, Probe, ProbeReason, Role, Submission};

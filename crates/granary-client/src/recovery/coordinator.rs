@@ -5,7 +5,7 @@ use super::{
     AuthorityTransport, PublicationHandle, PublicationJournal, PublicationOutcome,
     PublicationResult, RecoveryError, RecoveryIntent, RecoveryParts, clear_pruned_response,
     compare, deferred_answer_pending, preparation, probe, retire,
-    types::{DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS, charged_attempts},
+    types::{CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS},
 };
 use crate::{
     AuthorityError, CheckedConflict, OwnedCandidate, Policy, PublishRefusal, PublishRequest,
@@ -118,7 +118,15 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
     p.journal.begin(&record)?;
     #[cfg(feature = "publish-restart-tests")]
     restart_point("begin", "after", &record)?;
-    drive(&mut p, &mut record, false, None, RecoveryIntent::Continue).await
+    drive(
+        &mut p,
+        &mut record,
+        false,
+        None,
+        RecoveryIntent::Continue,
+        None,
+    )
+    .await
 }
 
 /// Retain and submit an already signed prepared root without constructing a
@@ -180,7 +188,15 @@ pub async fn begin_exact_publication<T: AuthorityTransport, J: PublicationJourna
         unavailable_exemptions: 0,
     };
     p.journal.begin(&record)?;
-    drive(&mut p, &mut record, true, None, RecoveryIntent::Continue).await
+    drive(
+        &mut p,
+        &mut record,
+        true,
+        None,
+        RecoveryIntent::Continue,
+        None,
+    )
+    .await
 }
 
 /// What an explicit recovery of a selected prepared root found or drove.
@@ -285,6 +301,7 @@ pub async fn begin_selected_publication<T: AuthorityTransport, J: PublicationJou
                 false,
                 Some(writer),
                 RecoveryIntent::ExplicitRecovery,
+                None,
             )
             .await?;
             report_landing(&result, Some(chain.len()));
@@ -398,7 +415,7 @@ pub async fn resume_publication<T: AuthorityTransport, J: PublicationJournal>(
     handle: &PublicationHandle,
     intent: RecoveryIntent,
 ) -> Result<PublicationResult, RecoveryError> {
-    resume_publication_mode(p, handle, intent, false, None).await
+    resume_publication_mode(p, handle, intent, false, None, None).await
 }
 
 /// Resume an exact prepared candidate; changed parents require a separate
@@ -410,24 +427,28 @@ pub async fn resume_exact_publication<T: AuthorityTransport, J: PublicationJourn
     handle: &PublicationHandle,
     intent: RecoveryIntent,
 ) -> Result<PublicationResult, RecoveryError> {
-    resume_publication_mode(p, handle, intent, true, None).await
+    resume_publication_mode(p, handle, intent, true, None, None).await
 }
 
+/// Resumes a retained store publication for the given writer.
 pub(crate) async fn resume_store_publication<T: AuthorityTransport, J: PublicationJournal>(
     p: RecoveryParts<'_, T, J>,
     handle: &PublicationHandle,
     intent: RecoveryIntent,
     writer: [u8; 16],
+    budget: Option<CommitAttemptBudget>,
 ) -> Result<PublicationResult, RecoveryError> {
-    resume_publication_mode(p, handle, intent, false, Some(writer)).await
+    resume_publication_mode(p, handle, intent, false, Some(writer), budget).await
 }
 
+/// Loads and verifies the retained publication before driving it.
 async fn resume_publication_mode<T: AuthorityTransport, J: PublicationJournal>(
     mut p: RecoveryParts<'_, T, J>,
     handle: &PublicationHandle,
     intent: RecoveryIntent,
     exact: bool,
     writer: Option<[u8; 16]>,
+    budget: Option<CommitAttemptBudget>,
 ) -> Result<PublicationResult, RecoveryError> {
     let mut record = p
         .journal
@@ -468,7 +489,7 @@ async fn resume_publication_mode<T: AuthorityTransport, J: PublicationJournal>(
     if record.is_complete() {
         return Ok(result(&record, PublicationOutcome::Pending, None, None));
     }
-    Box::pin(drive(&mut p, &mut record, exact, writer, intent)).await
+    Box::pin(drive(&mut p, &mut record, exact, writer, intent, budget)).await
 }
 
 fn draw<T, J>(p: &mut RecoveryParts<'_, T, J>) -> Result<[u8; 16], RecoveryError> {
@@ -1297,13 +1318,13 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
     exact: bool,
     writer: Option<[u8; 16]>,
     intent: RecoveryIntent,
+    budget: Option<CommitAttemptBudget>,
 ) -> Result<PublicationResult, RecoveryError> {
     let mut resume = Some(intent);
     let mut sends = 0_u32;
     let mut bound = None;
     let mut response = None;
     let mut retry_reason = crate::RetryReason::Transient;
-    let mut attempts_at_start = None;
     loop {
         if record.is_complete() {
             return Ok(result(record, PublicationOutcome::Pending, response, None));
@@ -1312,10 +1333,9 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
         let saved_refusal =
             saved_admission_refusal(record).map(|(refusal, _)| PublishResponse::Refused(refusal));
         let attempts = p.journal.commit_attempts(record.publication_id)?;
-        let attempts_at_start = *attempts_at_start.get_or_insert(attempts.unwrap_or(0));
         let charged = if let Some(attempts) = attempts {
             sends = u32::try_from(attempts).unwrap_or(u32::MAX);
-            charged_attempts(attempts, attempts_at_start, record)
+            budget.map_or(attempts, |budget| budget.charged_attempts(attempts, record))
         } else {
             u64::from(sends)
         };

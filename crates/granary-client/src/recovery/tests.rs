@@ -194,6 +194,7 @@ fn recovery_entry_futures_stay_small_on_worker_stack() {
         &publication,
         RecoveryIntent::ExplicitRecovery,
         retained.frozen.writer_identity,
+        None,
     );
     let store_resume = std::mem::size_of_val(&future);
     drop(future);

@@ -752,6 +752,7 @@ impl<
                                     &handle,
                                     RecoveryIntent::ExplicitRecovery,
                                     self.writer,
+                                    None,
                                 ),
                             )??;
                             if let Some(error) = result.admission_error() {
