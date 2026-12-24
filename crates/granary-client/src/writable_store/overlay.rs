@@ -703,10 +703,12 @@ fn content_corrupt() -> OverlayError {
     OverlayError::ContentCorrupt
 }
 
+/// Map an object access error to the overlay's content error.
 pub(super) fn content_error(error: crate::store::StoreError) -> OverlayError {
     match error {
         crate::store::StoreError::Io { source, .. } => source.into(),
         crate::store::StoreError::Corrupt { .. }
+        | crate::store::StoreError::MissingStore { .. }
         | crate::store::StoreError::Incompatible { .. }
         | crate::store::StoreError::Locked => content_corrupt(),
     }

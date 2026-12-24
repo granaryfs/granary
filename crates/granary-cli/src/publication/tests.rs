@@ -1342,6 +1342,198 @@ fn local_abandon_survives_pin_change_without_loading_credentials_or_source() {
     assert!(text.contains("all candidates retained"));
 }
 
+/// Explicit selections require a store and exclude another process.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "inspect and set the generated lock file's bytes and mode under the scratch root"
+)]
+fn explicit_selection_requires_an_existing_store() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bytes = b"user file";
+    let (dir, mut a, mut store, key, _) = setup();
+    let r = record(&a, &key, Some(Phase::Ready));
+    persist(&mut store, &r);
+    a.selection = Selection::Abandon(r.publication_id);
+    if crate::tests::in_test_child(
+        "publication::tests::explicit_selection_requires_an_existing_store",
+        |child| {
+            child.env("GRANARY_TEST_LOCKED_STORE", &a.store_dir);
+        },
+    ) {
+        a.store_dir = std::env::var_os("GRANARY_TEST_LOCKED_STORE")
+            .unwrap()
+            .into();
+        for selection in [
+            Selection::Abandon(r.publication_id),
+            Selection::Recover(r.publication_id),
+        ] {
+            a.selection = selection;
+            let report = invoke(&a, &process_credentials());
+            assert_eq!(report.outcome, Outcome::LocalError);
+            assert_eq!(
+                report.diagnostic,
+                Some("store is locked by another harvest".into())
+            );
+        }
+        return;
+    }
+    drop(store);
+    assert_eq!(
+        invoke(&a, &process_credentials()).outcome,
+        Outcome::Abandoned
+    );
+    a.selection = Selection::Recover(r.publication_id);
+    let report = invoke(&a, &process_credentials());
+    assert_eq!(report.outcome, Outcome::Refused);
+    assert_eq!(
+        report.diagnostic.as_deref(),
+        Some("abandoned or missing publication; explicit new acknowledgement required")
+    );
+
+    let mut failures = Vec::new();
+    for (label, selection) in [
+        ("abandon", Selection::Abandon(r.publication_id)),
+        ("recover", Selection::Recover(r.publication_id)),
+    ] {
+        a.selection = selection;
+        for case in ["missing", "empty", "user-lock"] {
+            a.store_dir = dir.0.join(format!("{label}-{case}"));
+            let lock = a.store_dir.join("lock");
+            if case != "missing" {
+                mkdir(&a.store_dir);
+            }
+            if case == "user-lock" {
+                write(&lock, bytes);
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let report = invoke(&a, &process_credentials());
+            let diagnostic = report.diagnostic.as_deref().unwrap_or_default();
+            let unchanged = match case {
+                "missing" => fs::symlink_metadata(&a.store_dir)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "empty" => directory_entries(&a.store_dir).is_empty(),
+                _ => {
+                    fs::read(&lock).unwrap() == bytes
+                        && fs::metadata(&lock).unwrap().permissions().mode() & 0o777 == 0o644
+                        && directory_entries(&a.store_dir) == ["lock"]
+                }
+            };
+            if report.outcome != Outcome::LocalError
+                || !diagnostic.contains("no store was found")
+                || !diagnostic.contains(a.store_dir.to_str().unwrap())
+                || !unchanged
+            {
+                failures.push((
+                    label,
+                    case,
+                    report.outcome,
+                    diagnostic.to_owned(),
+                    unchanged,
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "(selection, path, outcome, diagnostic, unchanged): {failures:?}"
+    );
+}
+
+/// Explicit recovery reports a missing store even when the source overlaps it.
+#[test]
+fn explicit_recovery_reports_a_missing_store_at_the_source() {
+    let (_dir, mut a, store, key, _) = setup();
+    let r = record(&a, &key, Some(Phase::Ready));
+    drop(store);
+    a.store_dir = a.source.clone();
+    write(&a.store_dir.join(granary_client::MARKER_NAME), b"user file");
+    let entries = directory_entries(&a.store_dir);
+    let credentials = process_credentials();
+    let ordinary = invoke(&a, &credentials);
+    assert_eq!(ordinary.outcome, Outcome::LocalError);
+    assert!(ordinary.diagnostic.unwrap().contains("must not nest"));
+    assert_eq!(directory_entries(&a.store_dir), entries);
+
+    a.selection = Selection::Recover(r.publication_id);
+    let recovery = invoke(&a, &credentials);
+    assert_eq!(recovery.outcome, Outcome::LocalError);
+    assert_eq!(
+        (recovery.diagnostic, directory_entries(&a.store_dir)),
+        (
+            Some(format!("no store was found at {}", a.store_dir.display())),
+            entries,
+        )
+    );
+}
+
+/// Explicit selections normalize the writer lock and sweep established stores.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "vary the lock file and inspect staging files under the scratch root"
+)]
+fn explicit_selection_repairs_and_sweeps_the_store() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut failures = Vec::new();
+    for abandon in [true, false] {
+        for case in ["clean", "public-lock", "missing-lock", "staged"] {
+            let (_dir, mut a, mut store, key, _) = setup();
+            let r = record(&a, &key, Some(Phase::Ready));
+            persist(&mut store, &r);
+            drop(store);
+            let lock = a.store_dir.join("lock");
+            let staged = a.store_dir.join("txn/staged");
+            match case {
+                "public-lock" => {
+                    write(&lock, b"old lock contents");
+                    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                "missing-lock" => fs::remove_file(&lock).unwrap(),
+                "staged" => write(&staged, b"orphan staging"),
+                _ => {}
+            }
+            remove(&a.source);
+            let expected = if abandon {
+                a.selection = Selection::Abandon(r.publication_id);
+                Outcome::Abandoned
+            } else {
+                a.selection = Selection::Recover(r.publication_id);
+                a.mode = PublishMode::LegacyServer;
+                Outcome::Refused
+            };
+            let report = invoke(&a, &process_credentials());
+            let mode = fs::metadata(&lock)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777);
+            let swept = fs::symlink_metadata(&staged)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if report.outcome != expected
+                || (!abandon
+                    && report.diagnostic.as_deref()
+                        != Some("retained publication requires authority recovery"))
+                || mode != Some(0o600)
+                || !fs::read(&lock).is_ok_and(|bytes| bytes.is_empty())
+                || !swept
+            {
+                failures.push((
+                    a.selection,
+                    case,
+                    report.outcome,
+                    report.diagnostic,
+                    mode,
+                    swept,
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 #[test]
 fn parser_ids_modes_acknowledgement_and_json_option_position() {
     use std::ffi::OsString;

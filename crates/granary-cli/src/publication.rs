@@ -269,12 +269,20 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
             return report;
         }
     };
+    let existing_only = matches!(
+        args.selection,
+        Selection::Abandon(_) | Selection::Recover(_)
+    );
+    // Abandonment uses the journal alone. Explicit recovery resumes retained
+    // state and checks for an identifying store marker before writer preparation.
+    // Fresh source checks protect the path that can initialize a store.
     if !matches!(args.selection, Selection::Abandon(_)) {
         let checks = managed_path_checks(args).and_then(|()| {
-            // Only an established Store can hold retained recovery state.
-            // A fresh/mistargeted root must pass source separation before
-            // Store::open creates even its lock or structural directories.
-            if granary_client::is_store_marker(&args.store_dir.join(granary_client::MARKER_NAME)) {
+            if existing_only
+                || granary_client::is_store_marker(
+                    &args.store_dir.join(granary_client::MARKER_NAME),
+                )
+            {
                 Ok(())
             } else {
                 fresh_source_checks(args)
@@ -285,7 +293,12 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
             return report;
         }
     }
-    let mut store = match Store::open(&args.store_dir) {
+    let opened = if existing_only {
+        Store::open_existing_for_write(&args.store_dir)
+    } else {
+        Store::open(&args.store_dir)
+    };
+    let mut store = match opened {
         Ok(store) => store,
         Err(error) => {
             report.fail(

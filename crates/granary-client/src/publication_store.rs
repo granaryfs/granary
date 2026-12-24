@@ -14,7 +14,7 @@ use granary_core::retained_submission::{self as codec, Scope, Submission};
 use granary_core::root::VolumeName;
 
 use crate::fsguard::at;
-use crate::store::{Store, StoreError};
+use crate::store::{Store, StoreError, check_store_marker};
 use crate::{custody, fsguard};
 
 use self::archive::{archive_read_error, require_settled_archives};
@@ -927,10 +927,25 @@ fn ancestor_read_requirement(root: &Path, ancestor: &Path) -> Option<&'static st
     }
 }
 
-/// Walk the store path on held descriptors. Creation syncs the parents of
-/// the existing private suffix and each new name before descending further.
-/// A device change or an unreadable parent ends the suffix.
-pub(crate) fn open_control_root(root: &Path, euid: u32, create: bool) -> Result<File, StoreError> {
+/// Admission policy for the descriptor-relative store path walk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlRootOpen {
+    /// Create missing path components and sync their parents.
+    Create,
+    /// Open the existing directory without syncing its parents.
+    Existing,
+    /// Open the existing directory and sync its parents after identifying a store marker.
+    RequireMarker,
+}
+
+/// Open the root under custody, applying the selected creation and sync policy.
+/// A device change or an unreadable parent ends the existing private suffix
+/// eligible for syncing. Creation syncs each new name before descending.
+pub(crate) fn open_control_root(
+    root: &Path,
+    euid: u32,
+    mode: ControlRootOpen,
+) -> Result<File, StoreError> {
     judge_shape(root).map_err(|broken| control_refusal(root, &broken.reason(root)))?;
     let mut prefix = PathBuf::from("/");
     let mut components = root.components().skip(1).peekable();
@@ -957,7 +972,9 @@ pub(crate) fn open_control_root(root: &Path, euid: u32, create: bool) -> Result<
         let parent_path = prefix.parent().unwrap_or(&prefix);
         let open_error = |err| control_open_error(root, &prefix, err);
         directory = match open_child(&directory) {
-            Err(err) if create && err.kind() == io::ErrorKind::NotFound => {
+            Err(err)
+                if mode == ControlRootOpen::Create && err.kind() == io::ErrorKind::NotFound =>
+            {
                 sync_existing_parents(&mut pending, parent_path)?;
                 create_control_child(&directory, leaf, &prefix, |parent| {
                     let child = open_child(parent).map_err(open_error)?;
@@ -965,16 +982,24 @@ pub(crate) fn open_control_root(root: &Path, euid: u32, create: bool) -> Result<
                     Ok(child)
                 })?
             }
+            Err(err)
+                if mode == ControlRootOpen::RequireMarker
+                    && err.kind() == io::ErrorKind::NotFound =>
+            {
+                return Err(StoreError::MissingStore {
+                    path: root.to_owned(),
+                });
+            }
             Err(err) => return Err(open_error(err)),
             Ok(child) => {
                 let meta = check_control_directory(&child, &prefix, is_root, euid)?;
                 // A previous creator may have stopped between mkdir and fsync.
                 // Keep only the suffix it could have made, pinned in walk order.
-                let parent = if create {
+                let parent = if mode == ControlRootOpen::Existing {
+                    None
+                } else {
                     existing_parent(&directory, parent_device, &meta, euid)
                         .map_err(|source| open_parent_error(parent_path, source))?
-                } else {
-                    None
                 };
                 parent_device = meta.dev();
                 match parent {
@@ -985,7 +1010,10 @@ pub(crate) fn open_control_root(root: &Path, euid: u32, create: bool) -> Result<
             }
         };
     }
-    if create {
+    if mode == ControlRootOpen::RequireMarker {
+        check_store_marker(&directory, root)?;
+    }
+    if mode != ControlRootOpen::Existing {
         sync_existing_parents(&mut pending, root)?;
     }
     Ok(directory)

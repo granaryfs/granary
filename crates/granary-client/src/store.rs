@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::fsguard::{self, MarkerProbe, at, file_identity};
 use crate::lock::LockedFile;
+use crate::publication_store::ControlRootOpen;
 
 use granary_core::grainsource::{GrainSource, GrainSourceError};
 use granary_core::hash::GrainId;
@@ -38,7 +39,11 @@ pub enum StoreError {
         context: String,
         source: io::Error,
     },
-    /// Marker missing or its recorded tuple/version disagrees.
+    /// The directory is missing or has no identifying store marker.
+    MissingStore {
+        path: PathBuf,
+    },
+    /// Store custody or marker validation refused the open.
     Incompatible {
         detail: String,
     },
@@ -52,9 +57,11 @@ pub enum StoreError {
 }
 
 impl std::fmt::Display for StoreError {
+    /// Render the store error for an operator.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io { context, source } => write!(f, "{context}: {source}"),
+            Self::MissingStore { path } => write!(f, "no store was found at {}", path.display()),
             Self::Incompatible { detail } => write!(f, "incompatible store: {detail}"),
             Self::Locked => write!(f, "store is locked by another harvest"),
             Self::Corrupt { id } => write!(f, "stored bytes for {id} fail hash verification"),
@@ -70,7 +77,7 @@ impl StoreError {
         match self {
             Self::Io { .. } => crate::FailureClass::Io,
             Self::Locked => crate::FailureClass::Conflict,
-            Self::Incompatible { .. } => crate::FailureClass::Refused,
+            Self::Incompatible { .. } | Self::MissingStore { .. } => crate::FailureClass::Refused,
             Self::Corrupt { .. } => crate::FailureClass::Corrupt,
         }
     }
@@ -134,27 +141,24 @@ pub(crate) fn probe_store_marker_at(root: &File, display_root: &Path) -> MarkerP
     marker_probe(read_marker_bounded_at(root, display_root))
 }
 
-fn marker_probe(read: io::Result<MarkerRead>) -> MarkerProbe {
+/// Require an identifying marker on the held root before writer preparation.
+pub(crate) fn check_store_marker(root: &File, display_root: &Path) -> Result<(), StoreError> {
+    match read_marker_bounded_at(root, display_root)? {
+        Some(found) if has_marker_key(&found) => Ok(()),
+        _ => Err(StoreError::MissingStore {
+            path: display_root.to_owned(),
+        }),
+    }
+}
+
+/// Classify a bounded marker read for callers that only need identification.
+fn marker_probe(read: Result<Option<String>, StoreError>) -> MarkerProbe {
     match read {
-        Ok(MarkerRead::Present(found)) => {
-            if found
-                .lines()
-                .next()
-                .is_some_and(|l| l.starts_with(MARKER_KEY))
-            {
-                MarkerProbe::Present
-            } else {
-                // A readable, in-bounds file that is simply not this
-                // marker. Not being a marker is a different answer from
-                // not being readable, and conflating them would make a
-                // stray file in a cache root refuse the whole root.
-                MarkerProbe::Absent
-            }
-        }
-        Ok(MarkerRead::Absent) => MarkerProbe::Absent,
-        Ok(MarkerRead::NotUtf8 | MarkerRead::OverCap | MarkerRead::NotRegular) | Err(_) => {
-            MarkerProbe::Unreadable
-        }
+        Ok(Some(found)) if has_marker_key(&found) => MarkerProbe::Present,
+        // A readable file that is not this marker counts as absent. As
+        // unreadable, a stray file in a cache root would refuse the root.
+        Ok(_) => MarkerProbe::Absent,
+        Err(_) => MarkerProbe::Unreadable,
     }
 }
 
@@ -162,31 +166,16 @@ fn marker_probe(read: io::Result<MarkerRead>) -> MarkerProbe {
 /// `GranaryFS` store marker regardless of which build wrote it.
 const MARKER_KEY: &str = "granary-store-version ";
 
-/// One bounded read attempt of the marker file, keeping every
-/// classification [`Store::open`] already distinguishes (absent /
-/// non-UTF-8 / a genuine I/O error / present) plus one more: over
-/// [`MARKER_MAX_BYTES`] is the SAME
-/// untrustworthy class a
-/// tampered marker already is, refused before the content is ever
-/// compared or echoed into a diagnostic — never an unbounded read of
-/// attacker-writable disk (mirrors the cache module's identical
-/// `read_index_file_bounded` (`cache/index_load.rs`) / `check_marker`
-/// (`cache/marker.rs`) discipline).
-enum MarkerRead {
-    Absent,
-    NotUtf8,
-    OverCap,
-    /// Something is at the marker's name that is not a regular file — a
-    /// FIFO, a socket, a directory, or a symlink. Its OWN variant and
-    /// never folded into [`Self::Absent`]: `Store::open`'s `Absent` arm
-    /// is the CREATE path, and a FIFO planted at the marker name must
-    /// not be able to drive store creation in a directory this build
-    /// has to refuse.
-    NotRegular,
-    Present(String),
+/// Identify a store marker independently of its version or tuple.
+fn has_marker_key(contents: &str) -> bool {
+    contents
+        .lines()
+        .next()
+        .is_some_and(|line| line.starts_with(MARKER_KEY))
 }
 
-fn read_marker_bounded(path: &Path) -> io::Result<MarkerRead> {
+/// Read a marker through the guarded path open and enforce its byte bound.
+fn read_marker_bounded(path: &Path) -> Result<Option<String>, StoreError> {
     // `fsguard`, not a bare `File::open`: a marker name is a path this
     // process rebuilds under a directory it may not own, so the open
     // must refuse a symlink and must not BLOCK on a FIFO. See that
@@ -196,7 +185,7 @@ fn read_marker_bounded(path: &Path) -> io::Result<MarkerRead> {
 
 /// [`read_marker_bounded`] under an anchored root: the marker is opened
 /// relative to the held descriptor, never by a path resolved again.
-fn read_marker_bounded_at(root: &File, display_root: &Path) -> io::Result<MarkerRead> {
+fn read_marker_bounded_at(root: &File, display_root: &Path) -> Result<Option<String>, StoreError> {
     read_opened_marker(fsguard::at::regular_read(
         root,
         std::ffi::OsStr::new(MARKER_NAME),
@@ -204,45 +193,44 @@ fn read_marker_bounded_at(root: &File, display_root: &Path) -> io::Result<Marker
     ))
 }
 
-/// Classify one marker open and read it bounded. Shared by the path and
-/// descriptor forms so the two cannot drift on what counts as absent,
-/// foreign or unreadable.
-fn read_opened_marker(opened: io::Result<File>) -> io::Result<MarkerRead> {
+/// Read a guarded marker with a byte cap, distinguishing absence from refusal.
+fn read_opened_marker(opened: io::Result<File>) -> Result<Option<String>, StoreError> {
     let f = match opened {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(MarkerRead::Absent),
-        // BOTH spellings of "this is not a regular file". `fsguard`
-        // synthesizes `InvalidData` after an fstat refuses a FIFO,
-        // socket or directory; a SYMLINK never gets that far — the
-        // `O_NOFOLLOW` open itself fails ELOOP. Without this second
-        // arm a symlinked marker is still refused, but as a bare I/O
-        // error rather than the marker-shaped `Incompatible` an
-        // operator can act on.
-        //
-        // The ELOOP half is matched on the RAW ERRNO, not on
-        // `ErrorKind::FilesystemLoop`: that variant is still unstable
-        // on this workspace's pinned 1.97.1 (`io_error_more`, rust
-        // #86442). Checked by compiling, not assumed.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // `fsguard` reports InvalidData when it opens a non-regular
+        // file. A symlink fails the O_NOFOLLOW open with ELOOP, whose
+        // corresponding ErrorKind is unstable on the pinned toolchain.
+        // Neither counts as absent: `Store::open` creates a store when
+        // the marker is absent.
         Err(e)
             if e.kind() == io::ErrorKind::InvalidData || e.raw_os_error() == Some(libc::ELOOP) =>
         {
-            return Ok(MarkerRead::NotRegular);
+            return Err(StoreError::Incompatible {
+                detail: "marker is not a regular file".to_owned(),
+            });
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(io_err("read marker")(e)),
     };
     let mut buf = Vec::new();
     // `take(CAP + 1)`: bounds the bytes actually read regardless of the
     // file's real size, and the `+ 1` is what lets the check below tell
-    // "exactly CAP" (legal) from "over" (foreign) without ever reading
+    // "exactly CAP" (legal) from "over" (incompatible) without reading
     // past CAP + 1 bytes.
-    f.take(MARKER_MAX_BYTES + 1).read_to_end(&mut buf)?;
+    f.take(MARKER_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(io_err("read marker"))?;
     if buf.len() as u64 > MARKER_MAX_BYTES {
-        return Ok(MarkerRead::OverCap);
+        // The text has a fixed size and never repeats the file's content.
+        return Err(StoreError::Incompatible {
+            detail: format!("marker exceeds {MARKER_MAX_BYTES} bytes"),
+        });
     }
-    match String::from_utf8(buf) {
-        Ok(s) => Ok(MarkerRead::Present(s)),
-        Err(_) => Ok(MarkerRead::NotUtf8),
-    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| StoreError::Incompatible {
+            detail: "marker is not utf-8".to_owned(),
+        })
 }
 
 /// An open store with the exclusive writer lock held (flock via
@@ -343,8 +331,9 @@ fn absolute_store_root(root: &Path) -> io::Result<PathBuf> {
     Ok(absolute)
 }
 
-fn open_control_root(root: &Path, create: bool) -> Result<File, StoreError> {
-    crate::publication_store::open_control_root(root, nix::unistd::geteuid().as_raw(), create)
+/// Open the control root with the caller's creation and marker policy.
+fn open_control_root(root: &Path, mode: ControlRootOpen) -> Result<File, StoreError> {
+    crate::publication_store::open_control_root(root, nix::unistd::geteuid().as_raw(), mode)
 }
 
 fn lock_exclusive(lock: &File) -> Result<(), StoreError> {
@@ -375,6 +364,23 @@ impl Store {
     /// [`StoreError::Incompatible`] for a custody or marker refusal, or
     /// [`StoreError::Io`] if a filesystem operation fails.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
+        Self::open_writer(root, ControlRootOpen::Create)
+    }
+
+    /// Open a marked store with the same lock, repairs and sweep as [`Self::open`].
+    ///
+    /// # Errors
+    /// [`StoreError::MissingStore`] if the directory or the marker is absent,
+    /// or the marker is a bounded UTF-8 file without the identifying key,
+    /// [`StoreError::Locked`] if another writer holds the lock,
+    /// [`StoreError::Incompatible`] for a custody or marker refusal, or
+    /// [`StoreError::Io`] if a filesystem operation fails.
+    pub fn open_existing_for_write(root: &Path) -> Result<Self, StoreError> {
+        Self::open_writer(root, ControlRootOpen::RequireMarker)
+    }
+
+    /// Prepare the store for writes after applying the root admission policy.
+    fn open_writer(root: &Path, mode: ControlRootOpen) -> Result<Self, StoreError> {
         #[cfg(test)]
         OPENS.set(OPENS.get() + 1);
         if root.as_os_str().is_empty() {
@@ -387,7 +393,7 @@ impl Store {
             .map_err(io_err("current directory"))?
             .components()
             .collect();
-        let directory = open_control_root(&root, true)?;
+        let directory = open_control_root(&root, mode)?;
         let txn_path = root.join("txn");
         let txn = create_structural_dir(&directory, OsStr::new("txn"))
             .map_err(io_err(format!("open {}", txn_path.display())))?;
@@ -404,16 +410,17 @@ impl Store {
             .and_then(|()| lock.file().set_len(0))
             .map_err(io_err(format!("normalize {}", lock_path.display())))?;
         let expected = marker_contents();
-        let create = match read_marker_bounded_at(&directory, &root)
-            .map_err(io_err("read marker"))?
-        {
-            MarkerRead::Present(found) if found == expected => false,
-            MarkerRead::Present(found) => {
+        let create = match read_marker_bounded_at(&directory, &root)? {
+            Some(found) if found == expected => false,
+            Some(found) => {
                 return Err(StoreError::Incompatible {
                     detail: format!("marker mismatch:\n--- store\n{found}--- expected\n{expected}"),
                 });
             }
-            MarkerRead::Absent => {
+            None if mode == ControlRootOpen::RequireMarker => {
+                return Err(StoreError::MissingStore { path: root });
+            }
+            None => {
                 // No marker: create a store here only if the location
                 // is fresh. Pre-existing objects mean a foreign
                 // directory or a store whose marker was lost/tampered —
@@ -431,30 +438,6 @@ impl Store {
                     });
                 }
                 true
-            }
-            // A torn/tampered marker is an incompatibility diagnosis.
-            MarkerRead::NotUtf8 => {
-                return Err(StoreError::Incompatible {
-                    detail: "marker is not utf-8".to_owned(),
-                });
-            }
-            // over MARKER_MAX_BYTES is the same untrustworthy
-            // class — refused with a FIXED-size message, never by
-            // echoing the unbounded content into the diagnostic (which
-            // the ordinary mismatch arm above would otherwise do).
-            MarkerRead::OverCap => {
-                return Err(StoreError::Incompatible {
-                    detail: format!("marker exceeds {MARKER_MAX_BYTES} bytes"),
-                });
-            }
-            // NOT folded into the `Absent` arm above, which is the
-            // CREATE path: a FIFO or a directory at the marker's name
-            // must refuse this root, never license creating a store on
-            // top of whatever else is in it.
-            MarkerRead::NotRegular => {
-                return Err(StoreError::Incompatible {
-                    detail: "marker is not a regular file".to_owned(),
-                });
             }
         };
         if create {
@@ -490,7 +473,7 @@ impl Store {
             )));
         }
         let uid = nix::unistd::geteuid().as_raw();
-        let directory = open_control_root(&root, false)?;
+        let directory = open_control_root(&root, ControlRootOpen::Existing)?;
         let open = |leaf, mode| {
             let fd = nix::fcntl::openat(
                 &directory,
@@ -613,7 +596,8 @@ impl Store {
     ///
     /// # Errors
     /// [`StoreError::Incompatible`] when the marker is absent, over the
-    /// size bound, not UTF-8, or disagrees with this build's store version, chunker specification or hash algorithm;
+    /// size bound, not a regular file, not UTF-8, or disagrees with this
+    /// build's store version, chunker specification or hash algorithm;
     /// [`StoreError::Io`] for anything else, including a symlinked
     /// `objects/`.
     ///
@@ -621,31 +605,16 @@ impl Store {
     /// descriptor; `display_root` only names it in diagnostics.
     pub(crate) fn open_for_verify(root: &File, display_root: &Path) -> Result<(), StoreError> {
         let expected = marker_contents();
-        match read_marker_bounded_at(root, display_root).map_err(io_err("read marker"))? {
-            MarkerRead::Present(found) if found == expected => {}
-            MarkerRead::Present(found) => {
+        match read_marker_bounded_at(root, display_root)? {
+            Some(found) if found == expected => {}
+            Some(found) => {
                 return Err(StoreError::Incompatible {
                     detail: format!("marker mismatch:\n--- store\n{found}--- expected\n{expected}"),
                 });
             }
-            MarkerRead::Absent => {
+            None => {
                 return Err(StoreError::Incompatible {
                     detail: "marker absent (no writer has initialized this store)".to_owned(),
-                });
-            }
-            MarkerRead::NotUtf8 => {
-                return Err(StoreError::Incompatible {
-                    detail: "marker is not utf-8".to_owned(),
-                });
-            }
-            MarkerRead::OverCap => {
-                return Err(StoreError::Incompatible {
-                    detail: format!("marker exceeds {MARKER_MAX_BYTES} bytes"),
-                });
-            }
-            MarkerRead::NotRegular => {
-                return Err(StoreError::Incompatible {
-                    detail: "marker is not a regular file".to_owned(),
                 });
             }
         }
@@ -954,8 +923,7 @@ fn io_kind_name(kind: io::ErrorKind) -> &'static str {
 ///
 /// Two properties this exists to hold, neither of which
 /// `Backend(e.to_string())` would: `Missing` stays REACHABLE (the io
-/// kind is the only thing that distinguishes an absent object, since
-/// `StoreError` has no `Missing` variant), and no filesystem path
+/// kind is what distinguishes an absent object), and no filesystem path
 /// reaches the rendering — the mapping reads `source.kind()` and the
 /// id, never `context` and never `io::Error`'s own `Display`, whose text
 /// is locale-sensitive on glibc.
@@ -972,10 +940,8 @@ fn grain_source_error(id: &GrainId, e: &StoreError) -> GrainSourceError {
             io::ErrorKind::NotFound => GrainSourceError::Missing(*id),
             kind => GrainSourceError::Backend(format!("{} reading {id}", io_kind_name(kind))),
         },
-        // Neither is reachable through `get` — both come from `open` —
-        // and both carry detail a fixed description replaces rather
-        // than renders, so no new text can reach the artifact by way of
-        // a variant growing a field.
+        // Open errors use fixed descriptions to keep filesystem detail out of artifacts.
+        StoreError::MissingStore { .. } => GrainSourceError::Backend("store is missing".to_owned()),
         StoreError::Incompatible { .. } => {
             GrainSourceError::Backend("incompatible store".to_owned())
         }

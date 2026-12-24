@@ -985,6 +985,104 @@ fn an_unacknowledged_run_on_a_missing_store_creates_nothing() {
     );
 }
 
+/// A missing store is reported as such when its parent can only be searched.
+#[test]
+fn unacknowledged_recovery_finds_no_store_below_an_unreadable_parent() {
+    let scratch = crate::tests::ScratchDir::new();
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    args.store_dir = scratch.0.join("store");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o300);
+    let result = local(&args, process_credentials().euid).map(|opened| opened.is_some());
+    set_mode(0o700);
+    assert_eq!(result, Ok(false));
+}
+
+/// A markerless directory leaves recovery without a local store.
+#[test]
+fn unacknowledged_recovery_leaves_markerless_directories_untouched() {
+    let scratch = crate::tests::ScratchDir::new();
+    let euid = process_credentials().euid;
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    args.store_dir = scratch.0.join("store");
+    drop(Store::open(&args.store_dir).unwrap());
+    assert!(local(&args, euid).unwrap().is_some());
+
+    let mut failures = Vec::new();
+    for case in ["empty", "user-lock"] {
+        args.store_dir = scratch.0.join(case);
+        std::fs::create_dir(&args.store_dir).unwrap();
+        let lock = args.store_dir.join("lock");
+        if case == "user-lock" {
+            std::fs::write(&lock, b"user file").unwrap();
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let result = local(&args, euid).map(|opened| opened.is_some());
+        let mut entries = std::fs::read_dir(&args.store_dir).unwrap();
+        let unchanged = if case == "user-lock" {
+            entries
+                .next()
+                .is_some_and(|entry| entry.unwrap().file_name() == "lock")
+                && entries.next().is_none()
+                && std::fs::read(&lock).unwrap() == b"user file"
+                && std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777 == 0o644
+        } else {
+            entries.next().is_none()
+        };
+        if !matches!(result, Ok(false)) || !unchanged {
+            failures.push((case, result, unchanged));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// An established store gets the ordinary writer-open preparation without consent.
+#[test]
+fn unacknowledged_recovery_repairs_and_sweeps_the_store() {
+    let scratch = crate::tests::ScratchDir::new();
+    let euid = process_credentials().euid;
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    let mut failures = Vec::new();
+    for case in ["clean", "public-lock", "missing-lock", "staged"] {
+        args.store_dir = scratch.0.join(case);
+        let store = Store::open(&args.store_dir).unwrap();
+        if case == "clean" {
+            assert_eq!(
+                local(&args, euid).unwrap_err(),
+                "store is locked by another harvest"
+            );
+        }
+        drop(store);
+        let lock = args.store_dir.join("lock");
+        let staged = args.store_dir.join("txn/staged");
+        match case {
+            "public-lock" => {
+                std::fs::write(&lock, b"old lock contents").unwrap();
+                std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            "missing-lock" => std::fs::remove_file(&lock).unwrap(),
+            "staged" => std::fs::write(&staged, b"orphan staging").unwrap(),
+            _ => {}
+        }
+        let result = local(&args, euid).map(|opened| opened.is_some());
+        let mode = std::fs::metadata(&lock)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777);
+        let swept = std::fs::symlink_metadata(&staged)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if !matches!(result, Ok(true))
+            || mode != Some(0o600)
+            || !std::fs::read(&lock).is_ok_and(|bytes| bytes.is_empty())
+            || !swept
+        {
+            failures.push((case, result, mode, swept));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 #[test]
 fn the_overlay_io_shares_the_root_a_leading_parent_store_resolves() {
     use granary_client::OverlayIo;

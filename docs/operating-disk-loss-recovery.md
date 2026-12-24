@@ -42,7 +42,7 @@ The optional flags are:
 |---|---|
 | `--construction-workspace-mib N` | Local construction budget, 1024 through 16384 MiB; default 1024. Supply the same policy again on a retry. |
 | `--overlay-cap-bytes N` | Runtime overlay cap in bytes, at least 44,938,292; default 134,217,728. It is not persisted, so supply it again on a retry. |
-| `--acknowledge-takeover "$WRITER"` | Consent to take over the exact authority row selected by `--writer`. The values must match. Without consent, recovery reports the selected epoch, generation, root and parent sequence for a proposed takeover and does not create a missing store. Inspect those public identifiers before retrying with consent. In an existing store, the separate reporting pass can durably acknowledge refusal reports without consent, even on `NothingOwed`. |
+| `--acknowledge-takeover "$WRITER"` | Consent to take over the exact authority row selected by `--writer`. The values must match. Without consent, recovery leaves a missing directory or a directory without a store marker untouched and reports the selected epoch, generation, root and parent sequence if readback finds a proposed takeover. Inspect those public identifiers before retrying with consent. In an existing store, the separate reporting pass can durably acknowledge refusal reports without consent, even on `NothingOwed`. |
 | `--acknowledge-resend "$PUBLICATION_ID"` | Permit one exact resend of the named live publication after `RecoveryUnresolved` or `missing-reference`. Archived evidence is ineligible. Any existing fence still requires settlement. |
 
 `gran recover --help`, `gran recover -h` and `gran help recover` print the

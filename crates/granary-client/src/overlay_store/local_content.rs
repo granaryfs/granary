@@ -207,6 +207,7 @@ impl ContentSource for LocalContent<'_> {
     }
 }
 
+/// Read a verified object and record its ID if it is absent.
 fn object(
     store: &Store,
     id: GrainId,
@@ -218,9 +219,10 @@ fn object(
             OverlayError::ContentUnavailable
         }
         StoreError::Io { source, .. } => OverlayError::Io(source),
-        StoreError::Corrupt { .. } | StoreError::Incompatible { .. } | StoreError::Locked => {
-            OverlayError::ContentCorrupt
-        }
+        StoreError::Corrupt { .. }
+        | StoreError::MissingStore { .. }
+        | StoreError::Incompatible { .. }
+        | StoreError::Locked => OverlayError::ContentCorrupt,
     });
     #[cfg(test)]
     LOCAL_READ_WORK.with(|cell| {
