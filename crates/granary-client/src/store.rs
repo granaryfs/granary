@@ -363,9 +363,12 @@ impl Store {
         &self.root
     }
 
-    /// Create or open a store under verified path custody. Missing directories
-    /// are created relative to held parent descriptors. Existing directory
-    /// permissions and the on-disk format are preserved.
+    /// Create or open a store under verified path custody. Each missing path
+    /// component requires a readable parent, which is synced before descent.
+    /// To cover interrupted creation, also sync the parents of the existing
+    /// suffix owned by the effective uid with no group or other permissions.
+    /// An unreadable parent or a change of device between parent and child
+    /// ends that suffix. Existing permissions and the on-disk format are preserved.
     ///
     /// # Errors
     /// [`StoreError::Locked`] if another writer holds the lock,

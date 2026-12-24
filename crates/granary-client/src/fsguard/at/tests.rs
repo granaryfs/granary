@@ -93,6 +93,49 @@ enum Interrupt {
 
 std::thread_local! {
     static INTERRUPT_NEXT: std::cell::Cell<Option<Interrupt>> = const { std::cell::Cell::new(None) };
+    static CAPTURE: std::cell::Cell<Option<ParentSync>> = const { std::cell::Cell::new(None) };
+    pub(crate) static PARENT_SYNCS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static FAIL_PARENT_SYNC: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParentSync {
+    Fsync,
+    SyncAll,
+}
+
+impl ParentSync {
+    /// Record parent syncs on this thread and check the requested operation.
+    #[track_caller]
+    pub(crate) fn capture(self) -> impl Drop {
+        struct Guard(std::marker::PhantomData<std::rc::Rc<()>>);
+        impl Drop for Guard {
+            /// Disarm the fault and discard unconsumed events even during unwinding.
+            fn drop(&mut self) {
+                CAPTURE.set(None);
+                FAIL_PARENT_SYNC.set(None);
+                PARENT_SYNCS.take();
+            }
+        }
+        assert!(CAPTURE.get().is_none());
+        CAPTURE.set(Some(self));
+        Guard(std::marker::PhantomData)
+    }
+}
+
+/// Record the held parent and fail once at the selected directory.
+pub(super) fn before_parent_sync(parent: &fs::File, operation: ParentSync) -> io::Result<()> {
+    let Some(expected) = CAPTURE.get() else {
+        return Ok(());
+    };
+    assert_eq!(operation, expected);
+    let identity = crate::fsguard::file_identity(parent)?;
+    PARENT_SYNCS.with_borrow_mut(|log| log.push(identity));
+    if FAIL_PARENT_SYNC.get() == Some(identity) {
+        FAIL_PARENT_SYNC.set(None);
+        return Err(Errno::EIO.into());
+    }
+    Ok(())
 }
 
 fn interrupt_once(call: impl FnOnce() -> nix::Result<()>) -> nix::Result<()> {

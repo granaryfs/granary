@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use granary_core::retained_submission::{self as codec, Scope, Submission};
 use granary_core::root::VolumeName;
 
+use crate::fsguard::at;
 use crate::store::{Store, StoreError};
 use crate::{custody, fsguard};
 
@@ -891,7 +892,9 @@ fn ancestor_read_requirement(root: &Path, ancestor: &Path) -> Option<&'static st
     }
 }
 
-/// Walk the store path on held descriptors, optionally creating missing directories.
+/// Walk the store path on held descriptors. Creation syncs the parents of
+/// the existing private suffix and each new name before descending further.
+/// A device change or an unreadable parent ends the suffix.
 pub(crate) fn open_control_root(root: &Path, euid: u32, create: bool) -> Result<File, StoreError> {
     judge_shape(root).map_err(|broken| control_refusal(root, &broken.reason(root)))?;
     let mut prefix = PathBuf::from("/");
@@ -900,48 +903,132 @@ pub(crate) fn open_control_root(root: &Path, euid: u32, create: bool) -> Result<
     let mut directory = if is_root || ancestor_read_requirement(root, &prefix).is_some() {
         fsguard::open_directory(&prefix)
     } else {
-        fsguard::at::anchor(&prefix, false)
+        at::anchor(&prefix, false)
     }
     .map_err(|err| control_open_error(root, &prefix, err))?;
-    check_control_directory(&directory, &prefix, is_root, euid)?;
+    let mut parent_device = check_control_directory(&directory, &prefix, is_root, euid)?.dev();
+    let mut pending = Vec::new();
     while let Some(component) = components.next() {
         prefix.push(component);
         let is_root = components.peek().is_none();
-        let open_child = || {
+        let leaf = component.as_os_str();
+        let open_child = |parent: &File| {
             if is_root || ancestor_read_requirement(root, &prefix).is_some() {
-                fsguard::at::directory(&directory, component.as_os_str())
+                at::directory(parent, leaf)
             } else {
-                fsguard::at::search_directory(&directory, component.as_os_str())
+                at::search_directory(parent, leaf)
             }
         };
-        let child = match open_child() {
+        let parent_path = prefix.parent().unwrap_or(&prefix);
+        let open_error = |err| control_open_error(root, &prefix, err);
+        directory = match open_child(&directory) {
             Err(err) if create && err.kind() == io::ErrorKind::NotFound => {
-                fsguard::at::make_directory(
-                    &directory,
-                    component.as_os_str(),
-                    nix::sys::stat::Mode::S_IRWXU,
-                )
-                .map_err(|source| StoreError::Io {
-                    context: format!("create {}", prefix.display()),
-                    source,
-                })?;
-                open_child()
+                sync_existing_parents(&mut pending, parent_path)?;
+                create_control_child(&directory, leaf, &prefix, |parent| {
+                    let child = open_child(parent).map_err(open_error)?;
+                    parent_device = check_control_directory(&child, &prefix, is_root, euid)?.dev();
+                    Ok(child)
+                })?
             }
-            found => found,
-        }
-        .map_err(|err| control_open_error(root, &prefix, err))?;
-        check_control_directory(&child, &prefix, is_root, euid)?;
-        directory = child;
+            Err(err) => return Err(open_error(err)),
+            Ok(child) => {
+                let meta = check_control_directory(&child, &prefix, is_root, euid)?;
+                // A previous creator may have stopped between mkdir and fsync.
+                // Keep only the suffix it could have made, pinned in walk order.
+                let parent = if create {
+                    existing_parent(&directory, parent_device, &meta, euid)
+                        .map_err(|source| open_parent_error(parent_path, source))?
+                } else {
+                    None
+                };
+                parent_device = meta.dev();
+                match parent {
+                    Some(parent) => pending.push(parent),
+                    None => pending.clear(),
+                }
+                child
+            }
+        };
+    }
+    if create {
+        sync_existing_parents(&mut pending, root)?;
     }
     Ok(directory)
 }
 
+/// Create a store path component with the failing operation and path in each I/O error.
+fn create_control_child(
+    parent: &File,
+    leaf: &std::ffi::OsStr,
+    path: &Path,
+    open_checked: impl FnOnce(&File) -> Result<File, StoreError>,
+) -> Result<File, StoreError> {
+    let parent_path = path.parent().unwrap_or(path);
+    at::create_child(
+        parent,
+        leaf,
+        open_checked,
+        |source| open_parent_error(parent_path, source),
+        |source| StoreError::Io {
+            context: format!("create {}", path.display()),
+            source,
+        },
+        |parent| {
+            at::sync_parent_all(parent).map_err(|source| StoreError::Io {
+                context: format!("sync {}", parent_path.display()),
+                source,
+            })
+        },
+    )
+}
+
+/// Identify the readable reopen that precedes a parent sync.
+fn open_parent_error(path: &Path, source: io::Error) -> StoreError {
+    StoreError::Io {
+        context: format!("open {} for sync", path.display()),
+        source,
+    }
+}
+
+/// Open the parent for syncing if the walk could have made this existing child.
+fn existing_parent(
+    parent: &File,
+    parent_device: u64,
+    child: &fs::Metadata,
+    euid: u32,
+) -> io::Result<Option<File>> {
+    if child.dev() != parent_device || child.uid() != euid || child.mode() & 0o077 != 0 {
+        return Ok(None);
+    }
+    at::readable_parent(parent)
+}
+
+/// Sync held parents from the outermost through the parent of `last_child`.
+fn sync_existing_parents(parents: &mut Vec<File>, last_child: &Path) -> Result<(), StoreError> {
+    let mut pending = parents.drain(..);
+    while let Some(parent) = pending.next() {
+        at::sync_parent_all(&parent).map_err(|source| {
+            let path = last_child
+                .ancestors()
+                .skip(1)
+                .nth(pending.len())
+                .unwrap_or(last_child);
+            StoreError::Io {
+                context: format!("sync {}", path.display()),
+                source,
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Check directory custody and return the metadata used for the judgment.
 fn check_control_directory(
     directory: &File,
     path: &Path,
     is_root: bool,
     euid: u32,
-) -> Result<(), StoreError> {
+) -> Result<fs::Metadata, StoreError> {
     let metadata = directory.metadata().map_err(|source| StoreError::Io {
         context: format!("inspect {}", path.display()),
         source,
@@ -959,7 +1046,8 @@ fn check_control_directory(
     };
     judgment.map_err(|broken| control_refusal(path, &broken.reason(path)))?;
     custody::refuse_granting_directory_acl_on_fd(directory.as_fd(), path, what)
-        .map_err(|reason| control_refusal(path, &reason))
+        .map_err(|reason| control_refusal(path, &reason))?;
+    Ok(metadata)
 }
 
 fn control_refusal(path: &Path, reason: &str) -> StoreError {

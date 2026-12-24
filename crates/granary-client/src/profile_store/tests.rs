@@ -14,9 +14,10 @@ use nix::sys::stat::{Mode, fchmod};
 use nix::unistd::{UnlinkatFlags, geteuid, linkat, mkdir, symlinkat, unlinkat};
 
 use super::{ProfileLocation, ProfileMatches, ProfileStore, ProfileStoreError, SaveFault};
+use crate::fsguard::at::{FAIL_PARENT_SYNC, PARENT_SYNCS, ParentSync};
 #[cfg(target_vendor = "apple")]
 use crate::fsguard::testutil::{add_acl, remove_acl};
-use crate::fsguard::testutil::{mkfifo, within_deadline};
+use crate::fsguard::testutil::{directory_identity, mkfifo, within_deadline};
 use crate::overlay_test_support::ScratchDir;
 
 use granary_net::connection_card::fixtures::fixture;
@@ -598,6 +599,40 @@ fn profile_store_refuses_busy_lock() {
     drop(holder);
     first.save(&name, &next, Some(&initial)).unwrap();
     assert_eq!(read(&target), record(&fixture("expiry-v1")));
+}
+
+/// A parent sync failure names the child and stops the save before descent.
+#[test]
+fn profile_store_syncs_managed_directories_in_order() {
+    let _capture = ParentSync::Fsync.capture();
+    let scratch = ScratchDir::new();
+    let home = store(ProfileLocation::Home(scratch.0.clone()));
+    let config = scratch.0.join(".config");
+    let granary = config.join("granary");
+    let name = alias();
+    let card = decode(&fixture("demo-v1")).unwrap();
+    let parent = directory_identity(&scratch.0);
+    // Exercise both creation and the retry through an existing directory.
+    for _ in 0..2 {
+        FAIL_PARENT_SYNC.set(Some(parent));
+        assert!(matches!(
+            home.save(&name, &card, None),
+            Err(ProfileStoreError::PreRenameIo { path, source })
+                if path == config && source.raw_os_error() == Some(libc::EIO)
+        ));
+        assert_eq!(PARENT_SYNCS.take(), [parent]);
+        assert_mode(&config, 0o700);
+        assert_absent(&granary);
+    }
+    home.save(&name, &card, None).unwrap();
+    assert_eq!(
+        PARENT_SYNCS.take(),
+        [
+            parent,
+            directory_identity(&config),
+            directory_identity(&granary)
+        ]
+    );
 }
 
 #[test]
