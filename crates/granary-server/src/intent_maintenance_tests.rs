@@ -31,14 +31,21 @@ impl io::Write for Captured {
 }
 
 impl Captured {
+    /// Returns the log in emission order, including the readiness message.
+    fn output(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Selects structured events by their exact event field.
     fn events(&self, event: &str) -> Vec<String> {
-        String::from_utf8(self.0.lock().unwrap().clone())
-            .unwrap()
+        self.output()
             .lines()
             .filter(|line| line.contains(&format!("event=\"{event}\"")))
             .map(str::to_owned)
             .collect()
     }
+
+    /// Selects the per-volume failure events.
     fn lines(&self) -> Vec<String> {
         self.events("intent_maintenance_failed")
     }
@@ -46,19 +53,40 @@ impl Captured {
 
 #[tokio::test]
 async fn split_round1_maintenance_reports_every_failing_volume() {
-    maintenance_schedule(true, false).await;
+    maintenance_schedule(Schedule::Failing).await;
 }
 
 #[tokio::test]
 async fn maintenance_ticks_never_initialise_fresh_or_orphan_volumes() {
-    maintenance_schedule(false, false).await;
+    maintenance_schedule(Schedule::Normal).await;
 }
 
+#[tokio::test]
+async fn stalled_startup_maintenance_allows_readiness_and_reads() {
+    maintenance_schedule(Schedule::Stalled).await;
+}
+
+#[tokio::test]
+async fn shutdown_during_stalled_startup_maintenance_skips_readiness() {
+    maintenance_schedule(Schedule::Shutdown).await;
+}
+
+enum Schedule {
+    Normal,
+    Failing,
+    Stopped,
+    Stalled,
+    Shutdown,
+}
+
+/// Drives startup and periodic maintenance against real volume snapshots.
 #[expect(
     clippy::too_many_lines,
     reason = "one product schedule drives normal states, all volume failures and recovery"
 )]
-async fn maintenance_schedule(failing: bool, stopped: bool) {
+async fn maintenance_schedule(schedule: Schedule) {
+    let failing = matches!(schedule, Schedule::Failing);
+    let stalled = matches!(schedule, Schedule::Stalled | Schedule::Shutdown);
     let scratch_dir = scratch("granary-intent-maintenance");
     // The protected-directory walk refuses a symbolic link at any component.
     let dir = scratch_dir.path().canonicalize().unwrap();
@@ -123,6 +151,13 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
     std::fs::remove_file(state_dir.join("vol-c.log")).unwrap();
     let orphan = std::fs::read(state_dir.join("vol-c.intent")).unwrap();
     let log = FileLog::new(&state_dir, true).unwrap();
+    if stalled {
+        // This skip witnesses successful enrollment in the same poll that
+        // submits maintenance for vol-a, the next volume in sorted order.
+        config
+            .volumes
+            .insert(VolumeName::new("vol-0".into()).unwrap(), vec![key]);
+    }
     if failing {
         use granary_core::decisionlog::DecisionLog as _;
         let damaged = VolumeName::new("vol-d".into()).unwrap();
@@ -167,20 +202,19 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
     )
     .await
     .unwrap();
-    let service = GrainService::new(store, "", 1).with_authority_writes(
-        reader,
+    let service = GrainService::new(store.clone(), "", 1).with_authority_writes(
+        reader.clone(),
         Arc::new(PrincipalControls::new(config.controls, Arc::new(WallClock))),
         Arc::new(granary_server::refusals::RefusalCounters::default()),
         &config,
         handle.clone(),
     );
-    let mut tasks = tokio::task::JoinSet::new();
-    #[expect(clippy::disallowed_methods, reason = "drive the real authority worker")]
-    tasks.spawn(driver.run());
-    handle
-        .initialise(&VolumeName::new("vol-a".into()).unwrap())
-        .await
-        .unwrap();
+    let mut driver = Box::pin(driver.run());
+    let volume = VolumeName::new("vol-a".into()).unwrap();
+    match race::race(std::pin::pin!(handle.initialise(&volume)), driver.as_mut()).await {
+        race::Raced::First(result) => result.unwrap(),
+        race::Raced::Second(end) => panic!("driver ended during initialise: {end:?}"),
+    };
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing::Dispatch::new(
@@ -195,11 +229,96 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
     let healthy_path = state_dir.join("vol-a.intent");
     let healthy = std::fs::read(&healthy_path).unwrap();
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    // A normal startup pass skips fresh/orphan volumes and permits readiness.
-    let maintenance = intent_maintenance(service.clone(), receiver)
-        .with_subscriber(subscriber.clone())
-        .await
+    let host =
+        granary_server::DebugGrantHost::new(&mut SeededSecureRandom::from_key([4; 32])).unwrap();
+    let startup = intent_maintenance(&service, receiver, &host, tests::BOUND_ADDR.into())
         .with_subscriber(subscriber.clone());
+    tokio::pin!(startup);
+    let mut tasks = tokio::task::JoinSet::new();
+    let skipped = 2 + usize::from(stalled);
+    let maintenance = if stalled {
+        // Hold the driver after initialise so vol-a cannot reply.
+        drive_until(startup.as_mut(), "startup enrollment", || {
+            captured.events("intent_maintenance_uninitialised").len() == 1
+        })
+        .await;
+        assert!(!captured.output().contains("listening"));
+        if matches!(schedule, Schedule::Shutdown) {
+            shutdown.send(true).unwrap();
+        } else {
+            tick(STARTUP_MAINTENANCE_WAIT).await;
+        }
+        tokio::time::timeout(Duration::from_secs(1), startup)
+            .await
+            .expect("startup still waiting for a stalled volume")
+    } else {
+        match race::race(startup, driver.as_mut()).await {
+            race::Raced::First(maintenance) => maintenance,
+            race::Raced::Second(end) => panic!("driver ended during startup: {end:?}"),
+        }
+    }
+    .with_subscriber(subscriber.clone());
+    tokio::pin!(maintenance);
+    let sequence = reader.snapshot().sequence;
+    if matches!(schedule, Schedule::Stalled) {
+        assert!(captured.output().contains("listening"));
+        let bytes = b"independent metadata";
+        let id = granary_core::hash::GrainId::of(bytes);
+        store.put_meta("vol-b", &id, bytes.to_vec()).await.unwrap();
+        let request = hyper::Request::get(format!("/volume/vol-b/meta/{id}"))
+            .header(hyper::header::HOST, "localhost")
+            .body(http_body_util::Full::default())
+            .unwrap();
+        let read = async {
+            // Allow time for two more passes while the first reply is outstanding.
+            tick(Duration::from_mins(2)).await;
+            tests::through(service.clone(), request).await
+        };
+        let response = match race::race(maintenance.as_mut(), std::pin::pin!(read)).await {
+            race::Raced::First(()) => panic!("maintenance stopped while serving"),
+            race::Raced::Second(response) => response.unwrap(),
+        };
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        assert_eq!(response.body().as_ref(), bytes);
+        assert_eq!(std::fs::read(&healthy_path).unwrap(), healthy);
+    }
+    #[expect(clippy::disallowed_methods, reason = "drive the real authority worker")]
+    tasks.spawn(driver);
+    let stop = async {
+        assert_eq!(handle.stop().await, RunEnd::Stopped);
+        assert_eq!(tasks.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
+    };
+    if matches!(schedule, Schedule::Shutdown) {
+        assert!(!captured.output().contains("listening"));
+        assert!(captured.events("intent_maintenance_timeout").is_empty());
+        stop.await;
+        return;
+    }
+    let output = captured.output();
+    let (before_ready, _) = output
+        .split_once("listening")
+        .expect("readiness announcement");
+    if stalled {
+        assert!(before_ready.contains("intent_maintenance_timeout"));
+        drive_until(maintenance.as_mut(), "resumed startup pass", || {
+            captured.events("intent_maintenance_uninitialised").len() == skipped
+        })
+        .await;
+        assert_eq!(
+            reader.snapshot().sequence,
+            sequence,
+            "startup pass restarted"
+        );
+    } else {
+        assert!(before_ready.contains("volume=\"vol-c\""));
+        if failing {
+            assert!(before_ready.contains("volume=\"vol-e\""));
+        }
+    }
+    assert_eq!(
+        captured.events("intent_maintenance_timeout").len(),
+        usize::from(stalled)
+    );
     let failures = usize::from(failing) * 2;
     assert_eq!(captured.lines().len(), failures);
     if failing {
@@ -209,12 +328,11 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
         assert!(captured.lines()[1].contains("reason=\"unknown-volume\""));
     }
     let normal = captured.events("intent_maintenance_uninitialised");
-    assert_eq!(normal.len(), 2);
+    assert_eq!(normal.len(), skipped);
     assert!(normal.iter().any(|line| line.contains("volume=\"vol-b\"")));
     assert!(normal.iter().any(|line| line.contains("volume=\"vol-c\"")));
-    if stopped {
-        assert_eq!(handle.stop().await, RunEnd::Stopped);
-        assert_eq!(tasks.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
+    if matches!(schedule, Schedule::Stopped) {
+        stop.await;
         assert_eq!(
             service
                 .maintain_intents()
@@ -249,7 +367,6 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
         );
     };
     unchanged();
-    tokio::pin!(maintenance);
     std::future::poll_fn(|cx| {
         assert!(maintenance.as_mut().poll(cx).is_pending());
         std::task::Poll::Ready(())
@@ -266,7 +383,7 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
     })
     .await;
     std::fs::write(&set, b"corrupt enrollment").unwrap();
-    tick().await;
+    tick(Duration::from_mins(1)).await;
     drive_until(maintenance.as_mut(), "failed enrollment", || {
         captured.lines().len() == failures + 1
     })
@@ -284,7 +401,7 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
     )
     .unwrap();
     let before = std::fs::read(&healthy_path).unwrap();
-    tick().await;
+    tick(Duration::from_mins(1)).await;
     drive_until(maintenance.as_mut(), "restored enrollment", || {
         std::fs::read(&healthy_path).unwrap() != before
             && captured.lines().len() == failures * 2 + 1
@@ -298,7 +415,10 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
         .with_subscriber(subscriber.clone())
         .await
         .ok();
-    assert_eq!(captured.events("intent_maintenance_uninitialised").len(), 2);
+    assert_eq!(
+        captured.events("intent_maintenance_uninitialised").len(),
+        skipped
+    );
     unchanged();
     handle
         .initialise(&VolumeName::new("vol-b".into()).unwrap())
@@ -310,7 +430,7 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
         .unwrap();
     let created = state_dir.join("vol-b.intent");
     let empty = std::fs::read(&created).unwrap();
-    tick().await;
+    tick(Duration::from_mins(1)).await;
     drive_until(
         maintenance.as_mut(),
         "maintenance after explicit initialise",
@@ -318,7 +438,10 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
     )
     .await;
     assert_eq!(captured.lines().len(), failures * 4 + 1);
-    assert_eq!(captured.events("intent_maintenance_uninitialised").len(), 2);
+    assert_eq!(
+        captured.events("intent_maintenance_uninitialised").len(),
+        skipped
+    );
     // Readback for the newly enrolled principal proves the maintenance population.
     let read = handle
         .intent(
@@ -337,25 +460,25 @@ async fn maintenance_schedule(failing: bool, stopped: bool) {
             .all(|line| !line.contains("provision="))
     );
     shutdown.send(true).unwrap();
-    tick().await;
+    tick(Duration::from_mins(1)).await;
     maintenance.await;
-    assert_eq!(handle.stop().await, RunEnd::Stopped);
-    assert_eq!(tasks.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
+    stop.await;
 }
 
 #[tokio::test]
 async fn split_round1_maintenance_does_not_hide_stopped_uninitialised_volumes() {
-    maintenance_schedule(false, true).await;
+    maintenance_schedule(Schedule::Stopped).await;
 }
 
-async fn tick() {
-    // Resume real time before enrollment's blocking filesystem work runs.
+/// Advances the runtime clock without pausing subsequent filesystem work.
+async fn tick(gap: Duration) {
     tokio::time::pause();
-    tokio::time::advance(Duration::from_mins(1)).await;
+    tokio::time::advance(gap).await;
     tokio::time::resume();
 }
 
-async fn drive_until<F: std::future::Future<Output = ()>>(
+/// Polls maintenance until the observation holds, rejecting premature completion.
+async fn drive_until<F: std::future::Future>(
     mut maintenance: std::pin::Pin<&mut F>,
     phase: &str,
     done: impl Fn() -> bool,
@@ -373,6 +496,6 @@ async fn drive_until<F: std::future::Future<Output = ()>>(
     .await;
     assert!(
         driven.is_ok(),
-        "periodic intent maintenance did not reach the expected state: {phase}"
+        "intent maintenance did not reach the expected state: {phase}"
     );
 }

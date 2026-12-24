@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 
 /// Which of a [`race`]'s two futures finished first.
 #[derive(Debug)]
-pub(crate) enum Raced<A, B> {
+pub enum Raced<A, B> {
     /// The first.
     First(A),
     /// The second.
@@ -21,7 +21,7 @@ pub(crate) enum Raced<A, B> {
 /// that did not finish stays where its owner pinned it, to be polled
 /// again or driven to its end. The fixed order makes a run a function of
 /// the schedule alone.
-pub(crate) struct Race<'a, A: Future, B: Future> {
+pub struct Race<'a, A: Future, B: Future> {
     first: Pin<&'a mut A>,
     second: Pin<&'a mut B>,
 }
@@ -34,7 +34,8 @@ impl<A: Future, B: Future> std::fmt::Debug for Race<'_, A, B> {
 
 /// Race `first` against `second` (see [`Race`]). Neither may have
 /// finished already.
-pub(crate) const fn race<'a, A: Future, B: Future>(
+#[must_use]
+pub const fn race<'a, A: Future, B: Future>(
     first: Pin<&'a mut A>,
     second: Pin<&'a mut B>,
 ) -> Race<'a, A, B> {

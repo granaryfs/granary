@@ -282,7 +282,15 @@ are disposable until the format is frozen.
 Every configured volume finishes classification and recovery before the listener
 binds or emits `listening`. A missing log remains `no-log`; startup never
 initialises it. The engine and synchronous log operations run on a dedicated
-thread. On the first shutdown cause, HTTP drain and engine stop share one
+thread.
+
+After binding, the server waits up to two seconds for the first pass over
+enrollment cursors and released intent rows. If the wait expires, the server
+logs `intent_maintenance_timeout` once and starts serving while the same pass
+continues. A stalled pass delays later volumes and the next minute's pass.
+Shutdown during the wait skips the `listening` announcement.
+
+On the first shutdown cause, HTTP drain and engine stop share one
 budget: `granary-net`'s `SHUTDOWN_DEADLINE` (ten seconds). The accept loop has the
 same deadline; later causes do not restart the host budget. Every cause cancels
 writes before forwarding transport shutdown. The process exits with the host's
