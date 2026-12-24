@@ -1812,6 +1812,8 @@ pub(crate) enum PublishPlan {
     DelayedLand,
     Internal,
     RateLimited,
+    /// Proves no write and always uses up an attempt.
+    EnrollmentUnavailable,
     Reject,
     StaleForeign,
     StaleForeignUnreadable,
@@ -1952,6 +1954,9 @@ impl AuthorityTransport for Remote {
             }
             PublishPlan::RateLimited => {
                 return validate_publish_answer(request, 429, Some("rate-limited"), &[]);
+            }
+            PublishPlan::EnrollmentUnavailable => {
+                return validate_publish_answer(request, 503, Some("enrollment-unavailable"), &[]);
             }
             PublishPlan::Reject => {
                 return validate_publish_answer(request, 400, Some("invalid-candidate"), &[]);

@@ -1060,8 +1060,8 @@ fn shutdown_release_refused_without_a_fence_emits_one_unmount_failure() {
     assert_eq!(cases, 10);
 }
 
-/// A commit the authority refuses outright, or rate-limits through its
-/// whole dispatch budget, fences the mount before any Release is sent.
+/// A commit the authority refuses outright, or answers with a counted 503
+/// through its whole dispatch budget, fences the mount before any Release is sent.
 #[test]
 fn shutdown_commit_rejected_or_exhausted_is_fenced() {
     let mut cases = 0;

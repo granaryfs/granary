@@ -688,7 +688,7 @@ fn script_exhaustion(f: &Fixture, case: &str) -> u64 {
     let mut plan = f.remote.publication_plan.lock().unwrap();
     match case {
         "exhausted" => {
-            plan.extend([PublishPlan::RateLimited; 8]);
+            plan.extend([COUNTED_NO_WRITE; 8]);
             30
         }
         "stalled first" => {
@@ -696,7 +696,7 @@ fn script_exhaustion(f: &Fixture, case: &str) -> u64 {
             2
         }
         _ => {
-            plan.extend([PublishPlan::RateLimited; 7]);
+            plan.extend([COUNTED_NO_WRITE; 7]);
             plan.push_back(held_send);
             10
         }

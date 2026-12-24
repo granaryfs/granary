@@ -119,7 +119,7 @@ fn completion_decode_failure_keeps_manifest_and_root_epoch_unavailable() {
 fn checked_answer_identification_keeps_service_reasons_and_uncertainty() {
     use granary_client::{PublishResponse, ServiceReason};
     for response in [
-        PublishResponse::RateLimited,
+        PublishResponse::RateLimited { retry_after: None },
         PublishResponse::ServiceUnavailable(ServiceReason::Unavailable),
         PublishResponse::ServiceUnavailable(ServiceReason::EnrollmentUnavailable),
         PublishResponse::ServiceUnavailable(ServiceReason::Fenced),

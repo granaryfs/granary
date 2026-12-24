@@ -74,7 +74,8 @@ pub(crate) struct AuthorityState {
     /// Monotonic clock and start token for the first blocked test probe.
     #[cfg(test)]
     pub(crate) probe_wait_started: Option<(InstantClock, MonotonicToken)>,
-    /// Refuse this many publications as rate limited before answering any.
+    /// Refuse this many publications as `503 enrollment-unavailable`, which
+    /// proves no write and uses up an attempt, before answering any.
     pub(crate) publish_refusals: usize,
     #[cfg(test)]
     pub(crate) publish_timeouts: usize,
@@ -1140,7 +1141,7 @@ impl AuthorityTransport for Authority {
             }
             if state.publish_refusals > 0 {
                 state.publish_refusals -= 1;
-                return validate_publish_answer(request, 429, Some("rate-limited"), &[]);
+                return validate_publish_answer(request, 503, Some("enrollment-unavailable"), &[]);
             }
             if state.reject_publications {
                 return validate_publish_answer(request, 400, Some("invalid-candidate"), &[]);

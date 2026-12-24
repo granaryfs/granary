@@ -75,7 +75,9 @@ pub use types::{
     PublicationResult, RecoveredObjects, RecoveryBackoff, RecoveryDelay, RecoveryError,
     RecoveryIntent, RecoveryParts, RejectionProof,
 };
-pub(crate) use types::{CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS};
+pub(crate) use types::{
+    CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS, backed_exemptions,
+};
 
 use granary_core::hash::GrainId;
 use granary_core::retained_submission::{Completion, Phase, Probe, ProbeReason, Role, Submission};
@@ -100,6 +102,16 @@ fn clear_pruned_response(record: &mut Submission) {
     {
         record.last_response = None;
     }
+}
+
+/// A commit that waits before its next send, reported from its saved record.
+pub(crate) fn waiting_result(record: &Submission) -> PublicationResult {
+    coordinator::result(record, PublicationOutcome::Pending, None, None)
+}
+
+/// Whether the record is landed or refused, so that a drive sends nothing more.
+pub(crate) fn sends_nothing(record: &Submission) -> bool {
+    record.is_complete() || coordinator::saved_admission_refusal(record).is_some()
 }
 
 pub(crate) fn deferred_answer_pending(record: &Submission) -> bool {

@@ -581,6 +581,7 @@ fn fsync_waits_for_inflight_commit() {
                     PublishPlan::DelayedLand => PublishPlan::DelayedLand,
                     PublishPlan::Internal => PublishPlan::Internal,
                     PublishPlan::RateLimited => PublishPlan::RateLimited,
+                    PublishPlan::EnrollmentUnavailable => PublishPlan::EnrollmentUnavailable,
                     PublishPlan::Reject => PublishPlan::Reject,
                     PublishPlan::StaleForeign => PublishPlan::StaleForeign,
                     PublishPlan::StaleForeignUnreadable => PublishPlan::StaleForeignUnreadable,

@@ -114,7 +114,7 @@ impl Identification {
                 PublishResponse::Open(_) => "open",
                 PublishResponse::Conflict(_) => "conflict",
                 PublishResponse::Refused(_) => "refused",
-                PublishResponse::RateLimited => "rate-limited",
+                PublishResponse::RateLimited { .. } => "rate-limited",
                 PublishResponse::ServiceUnavailable(_) => "service-unavailable",
                 PublishResponse::Internal => "internal",
             },

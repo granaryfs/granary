@@ -19,7 +19,7 @@ use granary_core::rootstore::{RootStoreError, format_hint_body};
 use hyper::{
     HeaderMap, Method, Response,
     body::{Body, Bytes},
-    header::CONTENT_TYPE,
+    header::{CONTENT_TYPE, RETRY_AFTER},
 };
 use std::future::Future;
 use std::time::Duration;
@@ -334,8 +334,22 @@ where
         return checked_bytes(request, status, headers, token, &bytes);
     }
     // Error text is diagnostic only. Dropping it avoids both parsing and draining.
-    identified_publish_response(status, token)
-        .ok_or_else(|| backend(status, headers, "unexpected publish status/token"))
+    let mut answer = identified_publish_response(status, token)
+        .ok_or_else(|| backend(status, headers, "unexpected publish status/token"))?;
+    if let PublishResponse::RateLimited { retry_after } = &mut answer {
+        *retry_after = retry_after_header(headers);
+    }
+    Ok(answer)
+}
+/// Reads a single decimal `Retry-After`; any other form counts as absent,
+/// because the field only advises when to send again.
+fn retry_after_header(headers: &HeaderMap) -> Option<Duration> {
+    let mut values = headers.get_all(RETRY_AFTER).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().map(Duration::from_secs)
 }
 fn identified_publish_response(status: u16, token: Option<&str>) -> Option<PublishResponse> {
     match (status, token) {
@@ -365,7 +379,7 @@ fn identified_publish_response(status: u16, token: Option<&str>) -> Option<Publi
             Some(PublishResponse::Refused(PublishRefusal::MethodNotAllowed))
         }
         (413, Some("too-large")) => Some(PublishResponse::Refused(PublishRefusal::TooLarge)),
-        (429, Some("rate-limited")) => Some(PublishResponse::RateLimited),
+        (429, Some("rate-limited")) => Some(PublishResponse::RateLimited { retry_after: None }),
         (503, Some("unavailable")) => Some(PublishResponse::ServiceUnavailable(
             ServiceReason::Unavailable,
         )),

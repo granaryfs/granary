@@ -4,6 +4,8 @@
 
 use super::*;
 
+mod waiting_answers;
+
 type Times = Arc<Mutex<Vec<tokio::time::Instant>>>;
 
 fn watch_sends(remote: &Arc<Remote>, times: &Times) {
@@ -349,15 +351,12 @@ async fn start_saves_slow_503_exemptions_and_fences_at_eight_charged_attempts() 
     }
 }
 
-/// A format-valid record (count <= 1024) whose count exceeds the policy cap.
-#[tokio::test]
-async fn outage_format_valid_count_above_policy_cap() {
+/// Drives a format-valid record (count <= 1024) whose count exceeds the policy
+/// cap: every answer is charged, and the saved surplus credits none of them.
+async fn count_above_policy_cap(rows: &[(u16, u64, usize)], answer: PublishPlan) {
     let waits = [80, 160, 320, 640, 1280, 2560, 5000].map(Duration::from_millis);
-    for (count, attempts_at_start, expected_waits) in [
-        (65, 0, &waits[..]),
-        (1024, 0, &waits[..]),
-        (65, 68, &waits[4..]),
-    ] {
+    for &(count, attempts_at_start, charged_at_start) in rows {
+        let expected_waits = &waits[charged_at_start..];
         let f = Fixture::new().await;
         f.create("dirty", b"uncommitted");
         let options = SyncOptions::default();
@@ -383,7 +382,7 @@ async fn outage_format_valid_count_above_policy_cap() {
             .publication_plan
             .lock()
             .unwrap()
-            .extend([PublishPlan::Unavailable; 40]);
+            .extend([answer; 40]);
         let mut delay = CeilingDelay::default();
         let result = Box::pin(f.engine.drive_commit(
             &lane,
@@ -416,6 +415,18 @@ async fn outage_format_valid_count_above_policy_cap() {
             "count={count}, attempts_at_start={attempts_at_start}: outcome, sends, waits and progress"
         );
     }
+}
+
+#[tokio::test]
+async fn outage_format_valid_count_above_policy_cap() {
+    count_above_policy_cap(&[(65, 65, 1), (65, 68, 4)], PublishPlan::Unavailable).await;
+}
+
+/// More exemptions than attempts: the drive lowers the count first, so a 503
+/// could earn a new exemption here. Timeouts show that the surplus buys none.
+#[tokio::test]
+async fn outage_impossible_count_credits_no_send() {
+    count_above_policy_cap(&[(65, 0, 0), (1024, 0, 0)], PublishPlan::Timeout).await;
 }
 
 #[cfg(feature = "publish-restart-tests")]

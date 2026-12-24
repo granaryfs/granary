@@ -192,8 +192,10 @@ resulting head.
 A finish that cannot complete refuses and keeps the remaining work for the
 next start. During a `503 unavailable` outage, saving a checked 503 answer
 durably exempts that attempt from the charged budget, up to 64 exemptions
-across starts. Further 503s are charged. A single start can spend several
-attempts, and the store fences at the eighth charged attempt.
+across starts. Checked `429 rate-limited` and `202` answers are exempt in the
+same way and share that limit. Further answers of these kinds are charged. A
+single start can spend several attempts, and the store fences at the eighth
+charged attempt.
 A start that finishes such work can therefore run for over three minutes, longer
 than systemd's default 90 s stop timeout. A stop that kills the start while its
 publish is in flight charges that attempt, so let a finishing start end on its own
@@ -450,25 +452,44 @@ with the number of tries; each failed try is logged as well. Without an interven
 answer, a grown outage retries about once every two minutes (no sooner than 96
 seconds); when reads answer but publication still fails, an answer can shorten the
 pause, but never below one second. Answers do not shorten a stalled commit's
-10-minute pause. The first checked `503 unavailable` starts a 31-minute window
-for that retained commit in this process. Each checked `503 unavailable` that
-arrives within the window is exempt from the eight-attempt budget, up to 64
-persisted exemptions. The next poll waits at least a jittered 30–60 seconds.
-A restart gets a fresh window and keeps the spent exemptions. A crash before the
-answer is saved leaves that attempt charged. The default background drive gets
+10-minute pause.
+
+Three checked answers ask the mount to try again later: `503 unavailable`, `429
+rate-limited`, and `202`, which says that the authority has durably recorded the
+publication and not yet recorded its outcome. The first of them starts a 31-minute
+window for that retained commit in this process. Each one that arrives within the
+window is exempt from the eight-attempt budget, up to 64 persisted exemptions
+for all three together. After a 503, the next poll waits at least a jittered 30–60
+seconds. The first seven exempt 429 or 202 answers for the commit in this process
+are retried after the drive's short pauses of at most 5 seconds, and later ones wait
+at least 30–60 seconds as well. A 202 is charged if the check before that send found
+another publication at its position.
+After a 429 with one `Retry-After` in decimal seconds, this process does not send that
+publication again before the time given, or for 31 minutes if that is shorter. Any other
+form of that header is ignored. The wait does not delay
+the fence after the eighth charged attempt. A restart gets a fresh window and seven
+more quick retries and keeps the spent exemptions, but not the `Retry-After` time. A
+crash before the answer is saved leaves that attempt charged. The default background drive gets
 a fresh 167-second bound after construction and at each takeover. It includes
 the size-scaled 45–46-second publish deadline, time for a status read and root
-probe, and time for local verification and saves. The drive checks that the
-publish deadline still fits before it reserves an attempt. Explicit shorter
-drive bounds and enclosing deadlines still apply.
+probe, and time for local verification and saves. While the window is open and below
+the cap, the background drive checks that the publish deadline still fits before it
+reserves an attempt. A drive that finishes work at start always checks this.
+Explicit shorter drive bounds and enclosing deadlines still apply.
 
-While the window is open and below the cap, published fsync and shutdown under
-their normal bounds send nothing for the retained commit. Published fsync
+A published fsync or shutdown that takes over the retained commit under its normal
+bound while the window is open and below the cap sends nothing for it. It still
+installs a landing that this mount has already recorded, and reports a recorded refusal
+of the content (`missing-reference`, `invalid-reference` or `publish-work-limit`). If the
+authority finishes a 202 during the wait, the mount learns that only from the next
+check, and a new fsync until then still reports the commit as unresolved. A call that
+is already sending when a 429 or 202 opens the window can still make its quick retries
+within its bound. Published fsync
 reports `SyncCommitUnresolved` (class `unavailable`). Shutdown can report
 incomplete if publication remains pending or its deadline expires while a
 background drive holds the lane. Their bounds and mount-control's Final
 deadline still apply. After any pending poll wait, expiry or the cap returns
-further `503 unavailable` answers to the charged budget.
+further answers of all three kinds to the charged budget.
 At eight charged attempts the mount is fenced, later writes and syncs fail with
 `ESTALE`, and the retained work can be settled with `gran recover`.
 Extra attempt frames use ordinary overlay capacity. A capacity refusal leaves
@@ -581,7 +602,7 @@ once its publication is fenced; neither is a success, and the work stays in the
 overlay. EIO does not prove the work unpublished: the authority may already
 hold the landing, and the call failed reading it back, refreshing or installing
 it. ESTALE is sticky: once the publication's attempts are exhausted (for
-example by repeated rate limiting) the mount is fenced, and later writes and
+example by repeated timeouts) the mount is fenced, and later writes and
 syncs also fail with ESTALE. Closing a file (flush and release) does not sync.
 
 The flag is accepted only with `--writable`, and `mount.gran` does not take it:

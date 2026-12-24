@@ -521,6 +521,36 @@ async fn error_bodies_are_never_polled() {
     assert!(later.request_wrote_nothing());
 }
 #[tokio::test]
+async fn publish_reads_one_decimal_retry_after() {
+    let r = request();
+    let s = store();
+    for (values, expected) in [
+        (&["5"][..], Some(5)),
+        (&["0"], Some(0)),
+        (&["4294967295"], Some(4_294_967_295)),
+        (&[], None),
+        (&[""], None),
+        (&["+5"], None),
+        (&["1.5"], None),
+        (&["99999999999999999999"], None),
+        (&["Wed, 21 Oct 2026 07:28:00 GMT"], None),
+        (&["1", "2"], None),
+    ] {
+        let mut resp = response(429, Some("rate-limited"), None, vec![]);
+        for value in values {
+            resp.headers_mut()
+                .append("retry-after", value.parse().unwrap());
+        }
+        assert_eq!(
+            publish_response(&s, &r, resp).await,
+            Ok(PublishResponse::RateLimited {
+                retry_after: expected.map(Duration::from_secs)
+            }),
+            "{values:?}"
+        );
+    }
+}
+#[tokio::test]
 async fn status_guards_and_read_only_mapping() {
     let s = store();
     let status = VolumeStatus {
