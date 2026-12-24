@@ -13,7 +13,7 @@ manage the authority log. Unknown commands exit with a usage error.
 The server reads named environment variables at startup. Restart it to apply
 configuration changes.
 
-Exit codes: **0** drained cleanly or shielded startup was canceled before readiness · **1** serving failed · **2** startup refused
+Exit codes: **0** drained cleanly, or a signal canceled startup before readiness: shielded startup, or an authority server still opening its enrollment directory · **1** serving failed · **2** startup refused
 (nothing was served; every refusal, including a host refusal, carries
 `startup failed: <reason>` on stderr naming what is at fault; the write waits
 at most 250 ms, so a wedged stderr, or a machine too loaded to run the writer
@@ -290,6 +290,11 @@ or an unfenced refusal. A successfully initialised fresh directory therefore
 admits a server start; uncertain publishing I/O requires reboot and unfence.
 The client retained-submission journal is a pre-release format. Its records
 are disposable until the format is frozen.
+
+The server opens the enrollment directory before it starts the engine. If that
+directory's filesystem stalls, startup waits. On SIGTERM or SIGINT during this
+wait the server requests exit with code 0 without waiting for the directory.
+Uninterruptible kernel I/O can still delay process termination.
 
 Every configured volume finishes classification and recovery before the listener
 binds or emits `listening`. A missing log remains `no-log`; startup never

@@ -216,6 +216,8 @@ impl EnrollmentReader {
         path: &Path,
         accept_unsupported_filesystem: bool,
     ) -> Result<Self, ReaderStartError> {
+        #[cfg(feature = "crash-points")]
+        crate::authority::crash::hold_enrollment_walk();
         ReaderOn::open(NixOps, path, accept_unsupported_filesystem, LOOKUP_DEADLINE).map(Self)
     }
 

@@ -40,7 +40,9 @@ use crate::wire_snapshot::write_server_snapshot;
 #[cfg(all(test, unix))]
 mod tests;
 
-/// The drain completed, or shielded startup was canceled before readiness.
+/// The drain completed, or a signal canceled startup before readiness:
+/// shielded startup, or an authority server still opening its enrollment
+/// directory.
 ///
 /// A completed drain means every connection finished before the deadline.
 ///

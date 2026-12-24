@@ -202,6 +202,52 @@ async fn signal_during_held_startup_never_serves() {
     assert_eq!(fx.marker(), RunMarker::Clean);
 }
 
+/// A stalled directory read is never released here: only the signal can end
+/// the process.
+#[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "production authority boot identity requires Linux"
+)]
+async fn signal_during_a_stalled_enrollment_walk_exits_before_the_engine_starts() {
+    for walk in [1, 2] {
+        let fx = Fixture::new(0);
+        let state = fx.state_bytes();
+        let mut cmd = fx.command();
+        fx.plan(&mut cmd, "HostEnrollmentWalk", walk, false);
+        let mut process = Process::spawn(&mut cmd);
+        fx.reached(&format!("REACHED HostEnrollmentWalk {walk}"))
+            .await;
+        process.signal("TERM");
+        process.exit(EXIT_DRAINED, WAIT).await;
+        assert!(!process.output().contains("listening"));
+        assert_eq!(fx.state_bytes(), state, "the engine started");
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "production authority boot identity requires Linux"
+)]
+async fn directory_lost_before_the_grant_walk_refuses_before_the_engine_starts() {
+    let fx = Fixture::new(0);
+    let state = fx.state_bytes();
+    let mut cmd = fx.command();
+    fx.plan(&mut cmd, "HostEnrollmentWalk", 2, false);
+    let mut process = Process::spawn(&mut cmd);
+    fx.reached("REACHED HostEnrollmentWalk 2").await;
+    std::fs::rename(&fx.enrollment, fx.dir.join("moved")).unwrap();
+    fx.release();
+    process.exit(EXIT_STARTUP_FAILED, WAIT).await;
+    assert_refusal(&process, &["GRANARY_AUTHORITY_ENROLLMENT_DIR: "]);
+    assert!(!process.output().contains("listening"));
+    // A clean stop would restore the marker's bytes, but not remove its note.
+    let notes = fx.notes();
+    assert!(!notes.contains("MARKER running"), "engine ran: {notes}");
+    assert_eq!(fx.state_bytes(), state, "the engine started");
+}
+
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),

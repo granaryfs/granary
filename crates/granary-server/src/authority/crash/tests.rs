@@ -81,6 +81,8 @@ fn reply_plan_never_fabricates_a_failure() {
         !valid_host_plan(HostSite::Reply, 1, true, false),
         "infallible reply plan admitted synthetic failure"
     );
+    assert!(valid_host_plan(HostSite::EnrollmentWalk, 1, false, false));
+    assert!(!valid_host_plan(HostSite::EnrollmentWalk, 1, true, false));
     assert!(!valid_host_plan(HostSite::Reply, 0, false, false));
     assert!(!valid_host_plan(HostSite::Reply, 1, false, true));
     assert!(valid_host_plan(HostSite::LogRead, 1, true, false));
