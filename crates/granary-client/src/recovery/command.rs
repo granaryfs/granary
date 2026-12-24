@@ -671,7 +671,7 @@ impl<
                 tokio::time::timeout_at(deadline, async {
                     let selected = store.snapshot().root.clone();
                     let writer = store.writer_uuid();
-                    let (_, _, relation) = super::coordinator::selected_relation(
+                    let selection = super::coordinator::selected_relation(
                         self.transport,
                         &mut RecoveryJournal::new(store, self.transport, self.publisher_keys),
                         self.publisher_keys,
@@ -686,7 +686,7 @@ impl<
                         }
                         error => RecoveryCommandError::from(error),
                     })?;
-                    match relation {
+                    match selection.relation {
                         crate::HeadRelation::Subsumed { .. } => (),
                         crate::HeadRelation::NeedsRebase { .. } if covered => (),
                         crate::HeadRelation::Corrupt => {

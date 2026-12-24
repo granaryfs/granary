@@ -204,7 +204,12 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         let volume = self.store.snapshot().volume.clone();
         let selected = self.store.snapshot().root.clone();
         let writer = self.store.writer_uuid();
-        let (prepared, head, relation) = super::coordinator::selected_relation(
+        let super::coordinator::SelectedRelation {
+            prepared,
+            head,
+            relation,
+            ..
+        } = super::coordinator::selected_relation(
             self.transport,
             self,
             self.keys,
