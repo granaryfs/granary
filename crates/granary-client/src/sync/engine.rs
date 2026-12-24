@@ -3324,6 +3324,8 @@ where
         Err(expired)
     }
 
+    /// Complete ready registrations in order. If apply rejects a stale plan,
+    /// validate the current ready prefix again under the original deadline.
     async fn drain_completions(
         self: &Arc<Self>,
         deadline: tokio::time::Instant,
@@ -3349,9 +3351,19 @@ where
                 })
                 .await
                 .map_err(|_| refused("SyncMaterializationLost"))??;
-            let completed = self
+            let completed = match self
                 .transaction(move |local| local.apply_capture_completions(plan))
-                .await?;
+                .await
+            {
+                Ok(completed) => completed,
+                Err(CoordinationError::Refused("IntentCaptureCompletionStale")) => {
+                    if self.runtime.now() >= deadline {
+                        return Err(refused("SyncDeadline"));
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             for completion in completed {
                 let retained = self
                     .state
