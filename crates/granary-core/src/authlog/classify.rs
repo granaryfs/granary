@@ -115,11 +115,7 @@ struct PairAccepted {
 /// absent/torn mark, or a mark that does not name this exact record —
 /// and `pos` becomes the tail's start.
 fn try_pair(bytes: &[u8], pos: usize, envelope: &Envelope) -> Option<PairAccepted> {
-    let rest = bytes.get(pos..)?;
-    let decoded = decode_record(rest, envelope.volume())?;
-    if decoded.version != envelope.version() || decoded.epoch != envelope.epoch() {
-        return None;
-    }
+    let decoded = tail_leads_with_same_epoch_record(bytes, pos, envelope)?;
     let mark_start = pos.checked_add(decoded.consumed)?;
     let mark_end = mark_start.checked_add(MARK_LEN)?;
     let mark_bytes = bytes.get(mark_start..mark_end)?;
@@ -143,15 +139,11 @@ fn try_pair(bytes: &[u8], pos: usize, envelope: &Envelope) -> Option<PairAccepte
     })
 }
 
-/// Does the tail begin with a COMPLETE record
-/// of this log's own version and epoch,
-/// whose check holds and whose body
-/// decodes strictly by its tag? `None` covers every way it does not —
-/// short, a check mismatch, a body that fails to decode, or a version
-/// or epoch that differs — the same "not accepted" shape [`try_pair`]
-/// uses for a pair, reused here because a record this decodes was
-/// synced before any mark byte could follow it, whatever the mark
-/// search finds or fails to find.
+/// Decode a complete record of this log's version and epoch at `pos`.
+/// Return `None` on a check mismatch or a body that fails strict decoding.
+/// Only [`try_pair`] requires a matching mark. A record this decodes was
+/// synced before any mark byte could follow it, whatever the search for
+/// its mark finds.
 fn tail_leads_with_same_epoch_record(
     bytes: &[u8],
     pos: usize,

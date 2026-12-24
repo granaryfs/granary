@@ -37,6 +37,14 @@ pub enum Mode {
     Writable { bound_seconds: u32, store: Vec<u8> },
 }
 impl Mode {
+    /// Check the bound and store path of a writable Hello. Borrows the path,
+    /// so the decoder can check it before copying it.
+    fn valid_writable_fields(bound_seconds: u32, store: &[u8]) -> bool {
+        (1..=3600).contains(&bound_seconds)
+            && (1..=MAX_STORE_PATH).contains(&store.len())
+            && !store.contains(&0)
+    }
+
     /// Validate reporting parameters before endpoint setup or allocation.
     ///
     /// # Errors
@@ -46,10 +54,7 @@ impl Mode {
             bound_seconds,
             store,
         } = self
-            && (!(1..=3600).contains(bound_seconds)
-                || store.is_empty()
-                || store.len() > MAX_STORE_PATH
-                || store.contains(&0))
+            && !Self::valid_writable_fields(*bound_seconds, store)
         {
             return Err(invalid("mount control mode/bound/store"));
         }
