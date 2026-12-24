@@ -171,7 +171,8 @@ if [ "${EXCLUSIONS_OVERRIDE+set}" = set ]; then
     [ -n "$_ex_row" ] && EXCLUSIONS+=("$_ex_row")
   done <<<"$EXCLUSIONS_OVERRIDE"
 else
-  # A sourced fixture with no shebang by design.
+  # Sourced files with no shebang by design.
+  EXCLUSIONS+=("scripts/gran-version.sh||bash")                                     # sourced, no shebang by design
   EXCLUSIONS+=("scripts/vfs-scratch-fixture.sh||bash")                              # sourced, no shebang by design
   EXCLUSIONS+=("scripts/authority-venue.sh|SC1087:1,SC2016:4,SC2329:1|")
   EXCLUSIONS+=("scripts/bench/dedup-bench-crosscheck.sh|SC2034:3,SC2206:2|")

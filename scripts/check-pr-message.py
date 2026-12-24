@@ -245,7 +245,9 @@ def check_layout(body, *, final=False, roots=None):
         _, class_code = trailers[class_at]
         _, assistance = trailers[class_at + 1]
         # Draft and squash checks have source text. The ready check also
-        # compares the rendered trailers with the source.
+        # compares the rendered trailers with the source. It refuses square
+        # brackets in any trailer, so it also refuses `[](x)`. The same rule
+        # here would refuse values accepted in a draft, such as `[Codex](x)`.
         if not visible_assistance(html.unescape(assistance)):
             raise ValueError("Assisted-by needs a visible value")
     elif "class" in keys:

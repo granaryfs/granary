@@ -113,11 +113,12 @@ Exit status is 0 for no findings, 1 for findings including manual review, and 2 
 could not finish. No gate or CI job runs it. Run the [tests](test-check-consistency.py) with
 `python3 -I scripts/test-check-consistency.py`.
 
-## A library, not a script
+## Libraries, not scripts
 
 [`vfs-scratch-fixture.sh`](vfs-scratch-fixture.sh) is **sourced**, not run: [`check-vfs-deps.sh`](check-vfs-deps.sh) and
 [`check-vfs-purity.sh`](check-vfs-purity.sh) both pull it in for the scratch fixture. It would break
-if invoked directly.
+if invoked directly. [`gran-version.sh`](gran-version.sh) is sourced by [`stack.sh`](stack.sh) and
+[`linux-container.sh`](linux-container.sh), which use it to check the output of `gran --version`.
 
 ## Data a script reads
 

@@ -14,6 +14,9 @@ use granary_net::{
     secure_random::OsSecureRandom,
 };
 
+/// Asserts that a command exited with `code`, wrote nothing to stdout and
+/// wrote exactly `line` and a newline to stderr.
+#[track_caller]
 pub(super) fn assert_refusal(output: &Output, code: i32, line: &str) {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");

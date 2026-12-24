@@ -117,9 +117,11 @@ DOCTEST = "run: cargo test --doc --locked" + NIX_FEATURE
 LINUX_DOCTEST = DOCTEST + "\n        if: matrix.partition == 2"
 MAC_DOCTEST = DOCTEST + "\n        if: matrix.partition == 1"
 
-# Workflow-level and job-level env, byte for byte. Any other env at those
-# levels, or a change to these, refuses: such env reaches every step,
-# including the pinned test steps below, without changing their text.
+# Workflow-level and job-level env, as exact text once line endings are read
+# as LF and comment and blank lines at the end of a block are dropped. Any
+# other env at those levels, or a change to these, refuses: such env reaches
+# every step, including the pinned test steps below, without changing their
+# text.
 WORKFLOW_ENV = (
     "  CARGO_BUILD_WARNINGS: deny        # covers clippy too; cache-safe\n"
     "  CARGO_PROFILE_DEV_DEBUG: line-tables-only\n"
@@ -202,9 +204,11 @@ def inventory(workflow, workers, detector=None, public=False):
                     raise ValueError("candidate identity must use the exact relative witness")
             elif re.findall(r"(?m)^    runs-on: (.*)$", job) != ["macos-26" if name == "test-macos" else "ubuntu-24.04"]:
                 raise ValueError("public worker runner differs")
-    # nextest reads NEXTEST_* from the environment ahead of the profile, so one
-    # such variable anywhere (workflow, job or step env, or a GITHUB_ENV write)
-    # would override retries = 0 without touching a pinned step.
+    # nextest reads several settings from NEXTEST_* variables ahead of the
+    # profile. NEXTEST_RETRIES would override retries = 0 in a pinned step
+    # that it reaches: from workflow or job env, or from a GITHUB_ENV write in
+    # an earlier step of the job. This does not work out what a variable
+    # reaches: ci.yml needs none of them, so every such name refuses.
     if re.search(r"(?i)nextest_", text):
         raise ValueError("ci.yml must not set NEXTEST_* variables")
     # A double-quoted key may spell any name with escapes ("\\x4eEXTEST_..."),

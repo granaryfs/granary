@@ -2275,7 +2275,12 @@ fn when_only_the_shared_floor_blocks_discovery() {
                 Some(2)
             );
             assert_eq!(cache.read_mount_anchor(&tree.volume).unwrap(), None);
+            cache.close().unwrap_or_else(|e| panic!("{e}"));
         }
+        assert!(
+            !cache_dir.0.join("guard").exists(),
+            "the seeded cache must be closed cleanly before the mount opens it"
+        );
 
         let error = MountSession::open(
             remote_handle(&tree.mem),

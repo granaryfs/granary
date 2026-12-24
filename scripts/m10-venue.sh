@@ -35,7 +35,7 @@
 #   * a binary that does not EXECUTE on the guest. `+x` is a mode bit; a
 #     wrong-architecture file keeps it and fails at exec(2). Both probes
 #     demand a diagnostic only that binary emits, the same way
-#     stack.sh:344-382 does.
+#     `start_stack` in stack.sh does.
 #
 # Refusal checks recorded on 2026-09-09:
 #   * unreachable venue -- EXERCISED. `provision ... nobody@10.255.255.1` →

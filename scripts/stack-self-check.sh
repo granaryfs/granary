@@ -68,7 +68,7 @@ pid_is_dead() {
 stage_stack_fixture() {
   local repo="$1"
   mkdir -p "$repo/scripts" "$repo/target/debug"
-  cp "$STACK_SCRIPT" "$repo/scripts/"
+  cp "$STACK_SCRIPT" "$REPO_ROOT/scripts/gran-version.sh" "$repo/scripts/"
 }
 
 assert "implementation exists and is executable" test -x "$STACK_SCRIPT"
@@ -1069,10 +1069,12 @@ else
   pass "mount scanner ignores a comment that says mount"
 fi
 
-if scan_for_mount_command "$STACK_SCRIPT"; then
-  fail "no mount or unmount command appears in the implementation's non-comment lines"
-else
-  pass "no mount or unmount command appears in the implementation's non-comment lines"
-fi
+# Status 1 means that the file was read and nothing matched.
+for implementation in stack.sh gran-version.sh; do
+  scan_rc=0
+  scan_for_mount_command "$REPO_ROOT/scripts/$implementation" || scan_rc=$?
+  assert "no mount or unmount command appears in the non-comment lines of $implementation" \
+    test "$scan_rc" -eq 1
+done
 
 echo "stack self-check: PASS ($CHECKS checks)"
