@@ -70,6 +70,7 @@ all shield variables unset for ordinary serving. A shield variable without
 | `GRANARY_SHIELD_CEILING_BYTES` | when enabled | positive decimal byte ceiling for shared payloads and verification scratch |
 | `GRANARY_SHIELD_RETAIN_BYTES` | in `retain` only | positive decimal retained-byte limit at or below the ceiling. In `collapse` mode, leave this variable unset. An empty setting also prevents startup |
 | `GRANARY_SHIELD_MAX_WORK` | when enabled | decimal eligibility-walk budget from 1 to 2^64 − 2. The walk charges binmap reads and entries, manifest traversal, and related validation |
+| `GRANARY_SHIELD_DELIVERY_PIN_CAP_BYTES` | optional | positive decimal byte limit at or below the ceiling for shared frames that responses hold instead of copying. When it is unset, the limit is zero and every shared frame is copied. Responses that share one fill or one retained copy count it once; a later fill of the same frame counts again. When a frame does not fit under the limit, its response is copied. A held frame stays charged to the ceiling until every response holding it is sent or abandoned, and eviction cannot free it sooner. With a limit close to the ceiling, slow clients can therefore leave no room for new fills, and those reads go to the origin unshared. Leave room below the ceiling. An empty setting also prevents startup |
 
 Startup verifies the release signature and walks its binmap and manifest
 before binding. A missing or untrusted release, an unexpected signed root,

@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use granary_server::EXIT_DRAINED;
 use granary_server::config::shield::{
-    ENV_SHIELD, ENV_SHIELD_CEILING_BYTES, ENV_SHIELD_EXPECT_ROOT, ENV_SHIELD_MAX_WORK,
-    ENV_SHIELD_PUBLISHER_KEYS, ENV_SHIELD_RETAIN_BYTES, ENV_SHIELD_SEQ, ENV_SHIELD_VOLUME,
+    ENV_SHIELD, ENV_SHIELD_CEILING_BYTES, ENV_SHIELD_DELIVERY_PIN_CAP_BYTES,
+    ENV_SHIELD_EXPECT_ROOT, ENV_SHIELD_MAX_WORK, ENV_SHIELD_PUBLISHER_KEYS,
+    ENV_SHIELD_RETAIN_BYTES, ENV_SHIELD_SEQ, ENV_SHIELD_VOLUME,
 };
 use granary_store::crypto::TrustedKeys;
 use http_body_util::Full;
@@ -78,7 +79,7 @@ fn shipped_shield_refuses_a_parameter_without_mode() -> std::io::Result<()> {
     let invalid_pem = Path::new("/");
     for name in REQUIRED_SHIELD_PARAMETERS
         .into_iter()
-        .chain([ENV_SHIELD_RETAIN_BYTES])
+        .chain([ENV_SHIELD_RETAIN_BYTES, ENV_SHIELD_DELIVERY_PIN_CAP_BYTES])
     {
         assert_startup_refusal(
             memory_server_command(invalid_pem, invalid_pem).env(name, ""),
@@ -117,6 +118,7 @@ fn shipped_shield_refuses_invalid_volume_and_limits() -> std::io::Result<()> {
         ("collapse", ENV_SHIELD_CEILING_BYTES),
         ("collapse", ENV_SHIELD_MAX_WORK),
         ("retain", ENV_SHIELD_RETAIN_BYTES),
+        ("collapse", ENV_SHIELD_DELIVERY_PIN_CAP_BYTES),
     ] {
         let expected =
             format!("startup failed: {name}: expected a positive decimal integer that fits in u64");
@@ -144,6 +146,7 @@ fn shipped_shield_refuses_non_utf8_settings() -> std::io::Result<()> {
         ("collapse", ENV_SHIELD_CEILING_BYTES),
         ("collapse", ENV_SHIELD_MAX_WORK),
         ("retain", ENV_SHIELD_RETAIN_BYTES),
+        ("collapse", ENV_SHIELD_DELIVERY_PIN_CAP_BYTES),
     ] {
         assert_startup_refusal(
             shield_refusal_command()
@@ -569,6 +572,7 @@ fn assert_retain_startup_log(log: &str, root: GrainId, retain_bytes: u64) {
         &format!(r#""publisher_keys":"{keys:?}""#),
         r#""ceiling_bytes":1048576"#,
         &format!(r#""retain_bytes":{retain_bytes}"#),
+        r#""delivery_pin_cap_bytes":0"#,
         r#""max_work":100"#,
         r#""max_extent_bytes":8421385"#,
         r#""max_fills":64"#,
