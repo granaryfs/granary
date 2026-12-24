@@ -25,7 +25,7 @@ mod live;
 mod projected;
 mod rebase;
 mod reporting;
-pub(crate) use driver::{RuntimeSeams, build_landed_entries};
+pub(crate) use driver::{RuntimeSeams, build_landed_entries_charged};
 pub use live::LiveEnd;
 #[cfg(test)]
 pub(crate) use projected::Resumed;

@@ -744,12 +744,36 @@ fn reserve_total(terms: &observe::OverlayOwed) -> Result<u64, OverlayError> {
 pub(crate) fn commit_graph_charge_of<'a>(
     entries: impl IntoIterator<Item = &'a OverlayEntry>,
 ) -> Option<u64> {
-    entries.into_iter().try_fold(4096_u64, |total, entry| {
-        let path = entry.path.iter().try_fold(0_u64, |bytes, name| {
-            bytes.checked_add(name.as_bytes().len() as u64 + 64)
-        })?;
-        total.checked_add(path.checked_mul(4)?.checked_add(1024)?)
-    })
+    entries
+        .into_iter()
+        .try_fold(COMMIT_GRAPH_BASE_CHARGE, |total, entry| {
+            total.checked_add(commit_graph_entry_charge(entry)?)
+        })
+}
+
+/// What [`commit_graph_charge_of`] charges before its first entry.
+pub(crate) const COMMIT_GRAPH_BASE_CHARGE: u64 = 4096;
+
+/// What [`commit_graph_charge_of`] charges for one entry.
+pub(crate) fn commit_graph_entry_charge(entry: &OverlayEntry) -> Option<u64> {
+    let path = entry.path.iter().try_fold(0_u64, |bytes, name| {
+        bytes.checked_add(name.as_bytes().len() as u64 + 64)
+    })?;
+    path.checked_mul(4)?.checked_add(1024)
+}
+
+/// Bytes one copy of `entry` holds in memory: the entry, its path and its
+/// symlink target, without allocator overhead. A mount that only follows a
+/// tree is charged this. [`commit_graph_entry_charge`] also prices the
+/// copies a commit makes, and would refuse trees a mount can follow.
+pub(crate) fn retained_entry_bytes(entry: &OverlayEntry) -> u64 {
+    let names = entry.path.capacity() * std::mem::size_of::<granary_core::manifest::Name>();
+    let text: usize = entry.path.iter().map(|name| name.as_bytes().len()).sum();
+    let target = match &entry.kind {
+        OverlayKind::Symlink { target } => target.as_bytes().len(),
+        OverlayKind::File { .. } | OverlayKind::Directory => 0,
+    };
+    (std::mem::size_of::<OverlayEntry>() + names + text + target) as u64
 }
 
 impl<P: OverlayIo> OverlayStore<P> {

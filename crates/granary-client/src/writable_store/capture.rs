@@ -185,29 +185,56 @@ pub(crate) fn overlay_base_entries(
     file: &mut dyn FnMut(u64, &FileGrains) -> Result<(), CoordinationError>,
     unknown: &dyn Fn() -> CoordinationError,
 ) -> Result<Vec<OverlayEntry>, CoordinationError> {
+    overlay_base_entries_charged(source, root, inode, file, &mut |_| Ok(()), unknown)
+}
+
+/// [`overlay_base_entries`], also giving `charge` each entry before it, or
+/// the directory it names, is queued or kept. A directory named at several
+/// paths is expanded at each of them, so the entries of a tree are not
+/// bounded by the size of its nodes: a caller that reads a tree another
+/// writer made stops the walk through `charge`, whose refusal ends it.
+///
+/// `charge` limits the entries, not all the memory in use. The directory
+/// being read is decoded whole before its first entry is charged, and the
+/// queued paths, the spare capacity of the result and its sort come on top.
+pub(crate) fn overlay_base_entries_charged(
+    source: &dyn GrainSource,
+    root: GrainId,
+    inode: &dyn Fn(&[Name], &crate::OverlayKind) -> u64,
+    file: &mut dyn FnMut(u64, &FileGrains) -> Result<(), CoordinationError>,
+    charge: &mut dyn FnMut(&OverlayEntry) -> Result<(), CoordinationError>,
+    unknown: &dyn Fn() -> CoordinationError,
+) -> Result<Vec<OverlayEntry>, CoordinationError> {
     let mut result = Vec::new();
     let mut work = vec![(root, Vec::new())];
     while let Some((id, prefix)) = work.pop() {
         for leaf in entries(source, id, 1)? {
-            let mut path = prefix.clone();
+            let mut path = Vec::with_capacity(prefix.len() + 1);
+            path.extend_from_slice(&prefix);
             path.push(leaf.name);
-            if let EntryKind::Dir { child } = &leaf.kind {
-                work.push((*child, path.clone()));
-            }
+            let child = match &leaf.kind {
+                EntryKind::Dir { child } => Some(*child),
+                _ => None,
+            };
             if let EntryKind::File { size, grains, .. } = &leaf.kind {
                 file(*size, grains)?;
             }
             let (kind, size, exec) =
                 crate::OverlayKind::from_manifest(leaf.kind).ok_or_else(unknown)?;
             let inode = inode(&path, &kind);
-            result.push(OverlayEntry {
+            let entry = OverlayEntry {
                 path,
                 inode,
                 kind,
                 stage_id: None,
                 size,
                 exec,
-            });
+            };
+            charge(&entry)?;
+            if let Some(child) = child {
+                work.push((child, entry.path.clone()));
+            }
+            result.push(entry);
         }
     }
     result.sort_by(|a, b| a.path.cmp(&b.path));

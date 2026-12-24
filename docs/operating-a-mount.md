@@ -516,7 +516,14 @@ held open, such as an editor's or a log's, therefore delays pickup until it
 closes. The first call that defers logs
 `mount.view` with `cause=adopted` and `outcome=deferred`. A head the mount
 cannot verify or serve is refused with a `mount.view` warning, and the mount
-keeps serving its view.
+keeps serving its view. The same happens to a head whose tree is too large for
+the construction workspace. The mount counts the memory that one copy of the
+tree's entries takes, with a folder that the tree names at several paths counted
+at each. When that count passes the workspace, the mount also emits
+`sync.workspace_exhausted`. It does not try that head again; it tries the next
+one another writer publishes. If the 30-second limit for adopting a head ends
+first, the refusal is not recorded and the head can be tried again. Mount with a
+larger `--construction-workspace-mib` value to follow larger trees.
 
 **When the authority cannot be reached.** A call that asks for the head still waits at most 2 seconds. When the
 answer shows the connection is down, the mount enters the *unreachable* state: at once when the connection is

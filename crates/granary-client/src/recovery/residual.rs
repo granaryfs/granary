@@ -6,8 +6,8 @@
 use super::{
     AuthorityTransport, RecoveryCommandError, RecoveryError, RecoveryJournal, preparation, probe,
 };
-use crate::overlay_store::LandedJournal;
-use crate::sync::{Budget, build_landed_entries, refused};
+use crate::overlay_store::{COMMIT_GRAPH_BASE_CHARGE, LandedJournal, commit_graph_entry_charge};
+use crate::sync::{Budget, build_landed_entries_charged, refused};
 use crate::{
     CoordinationError, LandedProof, OverlayError, OverlayIo, SyncContent, SyncRuntime,
     TokioSyncRuntime, WritableStore,
@@ -191,7 +191,17 @@ async fn namespace<T: AuthorityTransport + Sync>(
         budget,
         payloads: Mutex::default(),
     };
-    let entries = build_landed_entries(manifest, previous, &content)?;
+    // The graph is charged as it grows: a directory named at several paths
+    // is expanded at each, so its entries can far outnumber its nodes.
+    let charge = |bytes: Option<u64>| {
+        bytes
+            .and_then(|bytes| budget.charge_reserved(bytes).ok())
+            .ok_or_else(|| refused("RecoveryResidualWorkspace"))
+    };
+    charge(Some(COMMIT_GRAPH_BASE_CHARGE))?;
+    let entries = build_landed_entries_charged(manifest, previous, &content, &mut |entry| {
+        charge(commit_graph_entry_charge(entry))
+    })?;
     let payloads = content
         .payloads
         .into_inner()
@@ -301,13 +311,6 @@ pub(crate) async fn authenticate_residual_sources<
         &budget,
     )
     .await?;
-    for graph in [&base_entries.entries, &captured.entries, &entries.entries] {
-        let bytes = crate::overlay_store::commit_graph_charge_of(graph)
-            .ok_or_else(|| refused("RecoveryResidualWorkspace"))?;
-        budget
-            .charge_reserved(bytes)
-            .map_err(|_| refused("RecoveryResidualWorkspace"))?;
-    }
     budget
         .charge_reserved(
             u64::try_from(source.len()).map_err(|_| refused("RecoveryResidualWorkspace"))?,
