@@ -46,6 +46,10 @@ pub(crate) fn commit_send_budget() -> Duration {
     seam_deadline(0) + seam_deadline(ROOT_MAX_BYTES) * 2 + SAVE_MARGIN
 }
 
+/// The longest a sync waits for the commit lane before it reads the store's
+/// state again: not every way to lose ownership wakes it.
+const ADMISSION_RECHECK: Duration = Duration::from_secs(5);
+
 fn startup_retry_ceiling(attempt: u32) -> u64 {
     (40_u64 << attempt.min(7)).min(5_000)
 }
@@ -397,33 +401,49 @@ where
         state.commit_workspace = Some(workspace);
         Ok(lane)
     }
+    /// Wait until the commit lane is open, or until `deadline`.
+    /// # Errors
+    /// Cancellation, a closed store, or `SyncCommitUnresolved` when the lane
+    /// is still held at `deadline`.
     pub(super) async fn wait_for_commit(
         &self,
         reply: &Reply,
         deadline: tokio::time::Instant,
     ) -> Result<(), CoordinationError> {
-        let mut rng = RuntimeRng(self.runtime.as_ref());
-        for attempt in 0..crate::STARTUP_ATTEMPTS {
-            self.check_waiter(reply, deadline)?;
+        loop {
+            // Registered before the state is read, so that no change is missed.
+            let mut changed = std::pin::pin!(self.sync_admission_changed.notified());
+            changed.as_mut().enable();
+            let expired = match self.check_waiter(reply, deadline) {
+                Ok(()) => false,
+                Err(CoordinationError::Refused("SyncDeadline")) => true,
+                Err(error) => return Err(error),
+            };
             if self.local(|local| local.sync_admission_open())? {
                 return Ok(());
             }
+            if expired {
+                return Err(refused("SyncCommitUnresolved"));
+            }
             self.fault("sync.commit_wait", "before", 0, None, "none")
                 .await?;
-            let ceiling = startup_retry_ceiling(attempt);
-            let delay = Duration::from_millis(rng.below(ceiling + 1));
-            before_send(
+            let recheck = self
+                .runtime
+                .now()
+                .checked_add(ADMISSION_RECHECK)
+                .map_or(deadline, |recheck| recheck.min(deadline));
+            let waited = before_send(
                 self.runtime.as_ref(),
                 reply,
                 deadline,
-                self.runtime.sleep(delay),
+                self.runtime.timeout_at(recheck, changed),
             )
-            .await?;
-        }
-        if self.local(|local| local.sync_admission_open())? {
-            Ok(())
-        } else {
-            Err(refused("SyncCommitUnresolved"))
+            .await;
+            match waited {
+                // The next pass reads the state, also at the deadline.
+                Ok(_) | Err(CoordinationError::Refused("SyncDeadline")) => {}
+                Err(error) => return Err(error),
+            }
         }
     }
 

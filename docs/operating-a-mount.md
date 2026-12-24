@@ -503,6 +503,17 @@ resend. An invalid reference or a work-limit refusal against this head rejects
 the commit once the retained evidence rules out earlier decisions. Recovery
 reports the token and requires existing non-landing proof before archiving.
 
+On a ready mount with the default sync profile, an fsync that arrives while a commit
+is being built, uploaded or retried waits until the commit ends, for at most 30
+seconds from the start of the fsync. If the commit is still running then, the fsync fails with
+`EIO` (`SyncCommitUnresolved`); the change stays in the local overlay and the
+program can call fsync again. When the commit ends in time, the fsync goes on
+with the time that remains, so it can still fail at its limit. A conflict with
+another writer and lost ownership end the wait early. A signal may cause the fsync
+to return `EINTR`, and the mount may still finish the sync; a signal does not
+guarantee an immediate return. A shutdown does not end the wait: the fsync keeps
+its own limit, and `--shutdown-bound` still ends the shutdown.
+
 While a commit is stalled, writes still land in the local
 overlay and `fsync` fails with `EIO` (capacity refusals use `ENOSPC`); a restart finishes the commit. A commit still
 in flight when the mount is stopped is waited for within `--shutdown-bound`; one

@@ -350,6 +350,7 @@ impl<P: OverlayIo> WritableStore<P> {
             commit_serial: 0,
             commit_landings: 0,
             floor_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+            sync_admission_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
             coalesce_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
             coalesce_clock: None,
             object_leases: std::collections::BTreeMap::new(),

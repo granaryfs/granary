@@ -77,18 +77,21 @@ impl<P: OverlayIo> SharedWritableStore<P> {
     }
 
     /// Run one mediator transaction. On poison or any error, wake the floor
-    /// waiters while the lock is still held.
+    /// and admission waiters while the lock is still held.
     pub(crate) fn locked<T>(
         store: &Mutex<WritableStore<P>>,
         action: impl FnOnce(&mut WritableStore<P>) -> Result<T, CoordinationError>,
     ) -> Result<T, CoordinationError> {
         let mut guard = store.lock().map_err(|poisoned| {
-            poisoned.get_ref().floor_changed.notify_waiters();
+            let store = poisoned.get_ref();
+            store.floor_changed.notify_waiters();
+            store.sync_admission_changed.notify_waiters();
             refused("SyncMediatorPoisoned")
         })?;
         let result = action(&mut guard);
         if result.is_err() {
             guard.floor_changed.notify_waiters();
+            guard.sync_admission_changed.notify_waiters();
         }
         result
     }

@@ -2101,6 +2101,21 @@ fn fired_points(faults: &crate::FaultControl) -> Vec<(&'static str, &'static str
         .collect()
 }
 
+/// Fsync `file`, and report whether it reached the commit wait. With `waits`,
+/// a fault ends that wait at once: it would last as long as the lane may retry.
+fn fsync_behind_lane(
+    file: &std::fs::File,
+    faults: &crate::FaultControl,
+    waits: bool,
+) -> (Result<(), Option<i32>>, bool) {
+    let wait = ("sync.commit_wait", "before", 1);
+    if waits {
+        faults.arm(wait.0, wait.1, wait.2, crate::FaultAction::Fail);
+    }
+    let result = file.sync_all().map_err(|error| error.raw_os_error());
+    (result, fired_points(faults).contains(&wait))
+}
+
 /// Hold an fsync at the commit wait behind a captured commit, release the
 /// commit, and require the fsync to register only then.
 fn commit_wait_holds_then_releases(
@@ -2296,7 +2311,7 @@ fn writable_linux_commit_captured_readback_refresh_and_replace_faults() {
         // A pending landed refresh leaves the mount unready (EACCES before the
         // engine is asked); any other retained lane, its submission settled or
         // not, still holds sync admission closed, so the fsync reaches the
-        // engine's commit wait and gives up (EIO). The replace point comes after the
+        // engine's commit wait and fails (EIO). The replace point comes after the
         // landed refresh is registered, so that route has registered once.
         let (expected_fsync, expected_registered, expected_outcomes) =
             match (route.phase, route.serving) {
@@ -2305,11 +2320,13 @@ fn writable_linux_commit_captured_readback_refresh_and_replace_faults() {
                 (_, true) => (Err(Some(5)), 0, (0, 1)),
                 (_, false) => (Err(Some(13)), 0, (0, 0)),
             };
-        let fsync = file.sync_all().map_err(|error| error.raw_os_error());
+        let fired = fired_points(&faults);
+        let waits = expected_fsync == Err(Some(5));
+        let fsync = fsync_behind_lane(&file, &faults, waits);
         assert_eq!(
             (
                 error.is_some_and(|error| error.to_string().contains("SyncInjectedFault")),
-                fired_points(&faults),
+                fired,
                 fixture.remote_seq(),
                 fsync,
                 fixture.registrations() - registered,
@@ -2319,7 +2336,7 @@ fn writable_linux_commit_captured_readback_refresh_and_replace_faults() {
                 true,
                 vec![(route.name, route.phase, 1)],
                 route.remote_seq,
-                expected_fsync,
+                (expected_fsync, waits),
                 expected_registered,
                 expected_outcomes,
             ),

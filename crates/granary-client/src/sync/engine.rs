@@ -525,6 +525,27 @@ mod tests {
         assert!(text.contains("granary_client_syncs_total{outcome=\"cancelled\"} 0\n"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_after_the_flag_was_read_ends_the_wait() {
+        let (reply, _receiver, _metrics) = reply();
+        // The notification without the flag: a poll that read the flag before
+        // the cancel set it sees exactly this.
+        reply.cancellation.notify_one();
+        let started = TokioSyncRuntime.now();
+        let result = before_send(
+            &TokioSyncRuntime,
+            &reply,
+            started + Duration::from_secs(30),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CoordinationError::Refused("SyncCancelled"))),
+            "{result:?}"
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
     #[test]
     fn closed_receiver_is_counted_cancelled_even_before_waiter_drop() {
         let (reply, receiver, metrics) = reply();
@@ -1162,6 +1183,7 @@ pub struct SyncEngine<P: OverlayIo, R, S, C, M, E = TokioSyncRuntime> {
     faults: crate::FaultControl,
     completion: AsyncMutex<()>,
     floor_changed: Arc<Notify>,
+    sync_admission_changed: Arc<Notify>,
     coalesce_wake: Arc<Notify>,
     /// Holders of the commit driver: a driving caller, and an install that
     /// outlives it.
@@ -1490,7 +1512,11 @@ async fn before_send<T: Send>(
         if reply.cancelled.load(Ordering::Acquire) {
             return std::task::Poll::Ready(Err(refused("SyncCancelled")));
         }
-        let _ = cancelled.as_mut().poll(cx);
+        // A ready notification is spent by this poll, so it must end the wait
+        // even when the flag was read before it was set.
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(refused("SyncCancelled")));
+        }
         work.as_mut()
             .poll(cx)
             .map(|result| result.map_err(|_| refused("SyncDeadline")))
@@ -1762,7 +1788,7 @@ where
         }
         let base = base?;
         let clock_runtime = runtime.clone();
-        let (faults, post_generation, floor_changed, coalesce_wake) = {
+        let (faults, post_generation, floor_changed, sync_admission_changed, coalesce_wake) = {
             let mut local = store.lock().map_err(|_| refused("SyncMediatorPoisoned"))?;
             local.check_sync_base(base.bytes(), base.seq())?;
             let post_generation = match mount_binding {
@@ -1777,6 +1803,7 @@ where
                 local.fault_control(),
                 post_generation,
                 local.floor_changed.clone(),
+                local.sync_admission_changed.clone(),
                 coalesce_wake,
             )
         };
@@ -1802,6 +1829,7 @@ where
                 admission: AsyncMutex::new(()),
                 completion: AsyncMutex::new(()),
                 floor_changed,
+                sync_admission_changed,
                 coalesce_wake,
                 commit_driver: Arc::new(AtomicUsize::new(0)),
                 workspace_ledger: Arc::new(AtomicU64::new(0)),
