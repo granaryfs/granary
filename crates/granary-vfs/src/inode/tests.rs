@@ -14,7 +14,7 @@ use granary_core::hash::GrainId;
 
 use crate::NodeKind;
 
-use super::InodeTable;
+use super::{DETACH_VISITS, InodeTable, subtree_bounds};
 
 fn path(parts: &[&[u8]]) -> Vec<Vec<u8>> {
     parts.iter().map(|part| part.to_vec()).collect()
@@ -23,9 +23,8 @@ fn path(parts: &[&[u8]]) -> Vec<Vec<u8>> {
 /// The oracle for the root number being an ARGUMENT rather than a
 /// constant, and the only test in this module that does not pass 1.
 ///
-/// Every other test here — and every one of the other 26
-/// `InodeTable::new` sites in this crate (re-counted after the
-/// engine's own extraction) — supplies the FUSE root id,
+/// Every other test here — and every other `InodeTable::new`
+/// site in this crate — supplies the FUSE root id,
 /// because they assert FUSE behaviour and a different number would make
 /// their expectations meaningless. That is correct for them and leaves
 /// this parameterisation completely unasserted: a mutation check proved it
@@ -685,6 +684,75 @@ fn detach_path_returns_only_the_associations_it_removed() {
             vec![(path(&[b"a"]), dir), (path(&[b"a", b"b"]), later)],
             true
         )
+    );
+}
+
+// Byte prefixes of the last component are siblings; only component prefixes are ancestors.
+#[test]
+fn path_key_orders_a_subtree_contiguously() {
+    let mut paths = [
+        path(&[b"parent", b"a\xff\0"]),
+        path(&[b"parent", b"a\xff", b"\xff"]),
+        path(&[b"parent", b"a"]),
+        path(&[b"parent", b"a\xff"]),
+        path(&[b"parent", b"a\xff", b"z", b"child"]),
+    ];
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            path(&[b"parent", b"a"]),
+            path(&[b"parent", b"a\xff"]),
+            path(&[b"parent", b"a\xff", b"z", b"child"]),
+            path(&[b"parent", b"a\xff", b"\xff"]),
+            path(&[b"parent", b"a\xff\0"]),
+        ]
+    );
+    let keys: std::collections::BTreeSet<_> = paths.iter().cloned().collect();
+    assert!(
+        keys.range(subtree_bounds(&path(&[b"parent", b"a\xff"])))
+            .eq(paths[1..4].iter())
+    );
+    assert!(keys.range(subtree_bounds(&path(&[]))).eq(paths.iter()));
+
+    // PathKey itself can hold components that a manifest Name rejects.
+    for (component, sibling) in [(b"".as_slice(), b"\0".as_slice()), (b"a\0b", b"a\0b\0")] {
+        let folder = path(&[b"parent", component]);
+        let child = path(&[b"parent", component, b"child"]);
+        let keys = std::collections::BTreeSet::from([
+            path(&[b"parent", sibling]),
+            child.clone(),
+            folder.clone(),
+        ]);
+        assert!(keys.range(subtree_bounds(&folder)).eq([&folder, &child]));
+    }
+}
+
+// Count candidate rows during removal, with the returned associations as a control.
+#[test]
+fn detach_path_visits_only_the_removed_subtree() {
+    let root = GrainId::of(b"root");
+    let mut table = InodeTable::new(root, 3, 1);
+    for index in 0u32..4096 {
+        table
+            .lookup(
+                path(&[b"unrelated", &index.to_be_bytes()]),
+                root,
+                NodeKind::File,
+            )
+            .unwrap();
+    }
+    let tree = path(&[b"tree"]);
+    let child = path(&[b"tree", b"child"]);
+    let (dir, _) = table.lookup(tree.clone(), root, NodeKind::Dir).unwrap();
+    let (file, _) = table.lookup(child.clone(), root, NodeKind::File).unwrap();
+    DETACH_VISITS.with(|count| count.set(0));
+    assert_eq!(table.detach_path(&tree), vec![(tree, dir), (child, file)]);
+    assert_eq!(table.by_path.len(), 4097);
+    assert_eq!(
+        DETACH_VISITS.with(std::cell::Cell::get),
+        2,
+        "path rows visited"
     );
 }
 

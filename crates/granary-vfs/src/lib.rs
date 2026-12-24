@@ -49,7 +49,7 @@ mod source;
 
 pub use attr::{Attr, NodeKind, permission_mode};
 pub use handle::{HandleKind, HandleTable};
-pub use inode::{InodeTable, PathKey};
+pub use inode::{InodeTable, PathKey, subtree_bounds};
 pub use listing::dir_and_parent;
 pub use read::{GrainSlice, READ_MAX_BYTES, READ_MAX_GRAINS};
 pub use snapshot::{

@@ -581,10 +581,7 @@ fn rekeyed_path_gets_a_fresh_inode_and_old_handle_stays_detached() {
 
     let held_dir = fs.getattr_attr(INodeNo(dir_h)).map(|attr| attr.kind);
     fs.release_handle(h_fh, HandleKind::Directory).unwrap();
-    with(&fs, |inner| {
-        inner.inodes.forget(dir_h, 1);
-        inner.view.prune(&inner.inodes);
-    });
+    fs.forget_inode(INodeNo(dir_h), 1);
     assert_eq!(
         (held_dir, fs.getattr_attr(INodeNo(dir_h)).is_err()),
         (Ok(NodeKind::Dir), true),
@@ -829,6 +826,96 @@ fn untouched_file_keeps_its_time_across_an_advance() {
     for fh in [fresh_fh, kept_fh] {
         fs.release_handle(fh, HandleKind::File).unwrap();
     }
+}
+
+// Forget and release each remove the matching record even with another orphan present.
+#[test]
+fn forget_and_release_prune_only_the_reclaimed_inode() {
+    let fs = bound_adapter();
+    let forgotten = make(&fs, 1, b"forgotten", NodeKind::File);
+    let (released, fh) = open_file(&fs, 1, b"released");
+    let orphan = make(&fs, 1, b"orphan", NodeKind::File);
+    for name in [b"forgotten".as_slice(), b"released", b"orphan"] {
+        fs.remove_overlay(INodeNo::ROOT, name, false).unwrap();
+    }
+    fs.forget_inode(INodeNo(released), 1);
+    let records = || {
+        with(&fs, |inner| {
+            [forgotten, released, orphan].map(|ino| inner.view.detached(ino).is_some())
+        })
+    };
+    assert_eq!(records(), [true; 3], "the handle keeps its inode resident");
+
+    // Bypass pruning to leave an unrelated orphan that a full sweep would drop.
+    with(&fs, |inner| inner.inodes.forget(orphan, 1));
+    fs.forget_inode(INodeNo(forgotten), 1);
+    let after_forget = records();
+    fs.release_handle(fh, HandleKind::File).unwrap();
+    let after_release = records();
+    assert_eq!(&after_forget[..2], &[false, true]);
+    assert_eq!(&after_release[..2], &[false; 2]);
+    assert_eq!(
+        [after_forget[2], after_release[2]],
+        [true; 2],
+        "unrelated record"
+    );
+}
+
+// Moving and detaching a folder carries its times without touching byte-prefix siblings.
+#[test]
+fn subtree_times_leave_component_prefix_siblings_alone() {
+    let fs = bound_adapter();
+    let folder = make(&fs, 1, b"a", NodeKind::Dir);
+    make(&fs, folder, b"child", NodeKind::File);
+    make(&fs, 1, b"ax", NodeKind::File);
+    make(&fs, 1, b"bx", NodeKind::File);
+    let start = fs.mount_time;
+    let stamped = start + Duration::from_secs(1);
+    let paths = [key(&[b"a", b"child"]), key(&[b"ax"]), key(&[b"bx"])];
+    rekey(
+        &fs.view_handle(),
+        &paths.map(|path| (path, true)),
+        &[],
+        stamped,
+    );
+    let folder = lookup(&fs, 1, b"a");
+    let child = lookup(&fs, folder, b"child");
+    let ax = lookup(&fs, 1, b"ax");
+    let bx = lookup(&fs, 1, b"bx");
+    assert_eq!(
+        [folder, child, ax, bx].map(|ino| time(&fs, ino)),
+        [stamped; 4]
+    );
+
+    with(&fs, |inner| {
+        let source = key(&[b"a"]);
+        let moved = key(&[b"b"]);
+        inner.view.move_paths(&source, &moved);
+        inner.inodes.move_path(&source, &moved);
+        let moved_child = key(&[b"b", b"child"]);
+        let source_sibling = key(&[b"ax"]);
+        let target_sibling = key(&[b"bx"]);
+        assert_eq!(
+            inner.view.time(&inner.inodes, 1, &source),
+            start,
+            "the old path loses its time"
+        );
+        let paths = [&moved, &moved_child, &source_sibling, &target_sibling];
+        let path_times =
+            |inner: &MountInner<_>| paths.map(|path| inner.view.time(&inner.inodes, 1, path));
+        assert_eq!(path_times(inner), [stamped; 4]);
+        assert_eq!(
+            inner
+                .view
+                .detach_resident(&mut inner.inodes, &moved, &|_| None),
+            [folder, child]
+        );
+        assert_eq!(path_times(inner), [start, start, stamped, stamped]);
+        assert_eq!(
+            [folder, child].map(|ino| inner.view.time(&inner.inodes, ino, &key(&[]))),
+            [stamped; 2]
+        );
+    });
 }
 
 struct TimedSink {

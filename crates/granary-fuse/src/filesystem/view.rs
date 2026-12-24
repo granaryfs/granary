@@ -499,9 +499,14 @@ impl WritableView {
         self.detached.get_mut(&ino)
     }
 
-    /// Drops the records of inodes the table has reclaimed.
-    pub(super) fn prune(&mut self, inodes: &InodeTable) {
-        self.detached.retain(|ino, _| inodes.resolve(*ino).is_ok());
+    /// Drops the record for `ino` if the table has reclaimed it.
+    ///
+    /// Call this after any operation that can reclaim an inode with a
+    /// detached record, passing the inode whose references were dropped.
+    pub(super) fn prune(&mut self, inodes: &InodeTable, ino: u64) {
+        if inodes.resolve(ino).is_err() {
+            self.detached.remove(&ino);
+        }
     }
 
     /// Detaches every inode attached at or under `path`, recording for each
@@ -527,7 +532,9 @@ impl WritableView {
             );
             detached.push(ino);
         }
-        self.paths.retain(|key, _| !key.starts_with(path));
+        self.paths
+            .extract_if(granary_vfs::subtree_bounds(path), |_, _| true)
+            .for_each(drop);
         detached
     }
 
@@ -535,11 +542,8 @@ impl WritableView {
     pub(super) fn move_paths(&mut self, from: &PathKey, to: &PathKey) {
         let moved: Vec<_> = self
             .paths
-            .iter()
-            .filter(|(path, _)| path.starts_with(from))
-            .map(|(path, time)| (path.clone(), *time))
+            .extract_if(granary_vfs::subtree_bounds(from), |_, _| true)
             .collect();
-        self.paths.retain(|path, _| !path.starts_with(from));
         for (old, time) in moved {
             let mut new = to.clone();
             new.extend(old.iter().skip(from.len()).cloned());
