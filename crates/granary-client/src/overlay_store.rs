@@ -2511,6 +2511,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         }
         result
     }
+    /// Sync the stage mark before appending the capture's file-synced record.
     /// # Errors
     /// Refuses invalid context, pending readiness, custody or persistence failures,
     /// and admission beyond the configured bounds. Evidence is preserved.
@@ -2562,7 +2563,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             .encode()
             .map_err(|_| OverlayError::refused("mark encode"))?;
         let block = bytes
-            .get(68..149)
+            .get(codec::STAGING_MARK_RANGE)
             .ok_or_else(|| OverlayError::refused("mark block"))?;
         let path = self.stage_path(id);
         let result = (|| {
@@ -2571,7 +2572,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 &self.faults,
                 "overlay.mark.write",
                 &path,
-                68,
+                codec::STAGING_MARK_RANGE.start as u64,
                 block,
                 receipt.capture.through_seq,
             )?;

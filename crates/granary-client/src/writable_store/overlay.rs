@@ -252,6 +252,7 @@ impl<P: OverlayIo> WritableOverlay<'_, P> {
         self.invalidate_clean_content()?;
         self.run(|o, s, p| o.replace_recovered_suffix(s, p, witness, suffix))
     }
+    /// Run an action that does not need the verified range cache.
     fn run<R>(
         &mut self,
         action: impl FnOnce(
@@ -260,11 +261,7 @@ impl<P: OverlayIo> WritableOverlay<'_, P> {
             &OwnershipStatus,
         ) -> Result<R, OverlayError>,
     ) -> Result<R, OverlayError> {
-        self.check_poison()?;
-        let result = action(self.overlay, self.store, &self.permission)
-            .inspect_err(|error| error.invalidate_bundle(self.bundle_overlay));
-        *self.poisoned |= self.overlay.readiness() == OverlayReadiness::Poisoned;
-        result
+        self.run_cached(|o, s, p, _| action(o, s, p))
     }
     fn run_cached<R>(
         &mut self,
@@ -494,14 +491,6 @@ impl<P: OverlayIo> WritableOverlay<'_, P> {
     /// Refuses stale captures, unavailable service or persistence uncertainty.
     pub fn flush_sync_boundary(&mut self, boundary: &SyncBoundary) -> Result<(), OverlayError> {
         self.run(|o, s, p| o.flush_sync_boundary(s, p, boundary))
-    }
-    /// Explicitly dispose of local references without inventing file marks.
-    /// # Errors
-    /// Refuses a stale or already completed boundary.
-    pub fn release_sync_boundary(&mut self, boundary: &SyncBoundary) -> Result<(), OverlayError> {
-        self.overlay
-            .release_sync_boundary(boundary)
-            .inspect_err(|error| error.invalidate_bundle(self.bundle_overlay))
     }
     /// # Errors
     /// Refuses unavailable service, custody, stale capture or persistence.

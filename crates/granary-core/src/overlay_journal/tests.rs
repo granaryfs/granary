@@ -177,6 +177,7 @@ fn bounds_have_their_documented_values() {
     assert_eq!(GENERATION_MAX, 18_446_744_073_709_551_614);
     assert_eq!(STAGING_HEADER_LEN, 160);
     assert_eq!(STAGING_MARK_LEN, 81);
+    assert_eq!(STAGING_MARK_RANGE, 68..149);
 }
 
 // ---- goldens ---------------------------------------------------------
