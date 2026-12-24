@@ -227,7 +227,7 @@ pub use protected_dir::{
 };
 pub use serve::{
     EXIT_DEADLINE_EXPIRED, EXIT_DRAINED, EXIT_FENCED, EXIT_SERVE_FAILED, EXIT_STARTUP_FAILED,
-    WireSnapshotRequest, serve_and_exit,
+    WireSnapshotRequest, report_bounded, serve_and_exit,
 };
 pub use sink::{LossyStderr, lossy_stderr};
 pub use support::{

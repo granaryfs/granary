@@ -93,8 +93,8 @@ use granary_server::config::shield::{Shield, ShieldOrigin};
 use granary_server::{
     AuthorityParts, EXIT_STARTUP_FAILED, EnrollmentReader, FileLog, GrainService, Pause,
     PrincipalControls, VolumeConfig, WireSnapshotRequest, config, host_boot_id, race,
-    run_authority_host, run_command_line, run_debug_grant_command_line, serve_and_exit,
-    shutdown_trigger, worker_threads,
+    report_bounded, run_authority_host, run_command_line, run_debug_grant_command_line,
+    serve_and_exit, shutdown_trigger, worker_threads,
 };
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::TrustedKeys;
@@ -632,8 +632,7 @@ fn main() {
             } else {
                 format!("authority host stopped (exit {}): {reason}\n", exit.code)
             };
-            // Consistent with the host's immediate-exit contract: only a std
-            // helper writes, with a wait capped at STARTUP_REPORT_BOUND (250 ms).
+            // Only the bounded diagnostic wait precedes the host's immediate exit.
             // No join, runtime destruction or snapshot write delays process exit.
             report_bounded(line);
         }
@@ -971,22 +970,6 @@ fn private_key(path: &str) -> PrivateKeyDer<'static> {
     }
 }
 
-/// How long [`report_bounded`] waits for a failure reason to reach stderr
-/// before the caller exits without it.
-///
-/// **Enormous against the write, invisible against a person.** The write
-/// is a single unbuffered `write(2)` of well under a kilobyte — tens of
-/// microseconds even on a loaded machine, four orders of magnitude inside
-/// this figure, so nothing short of an actual BLOCK can reach the bound.
-/// Against an operator it is below what anyone reads as a pause, and a
-/// supervisor that respawns on exit `2` spends a quarter second inside
-/// the noise of its own backoff.
-///
-/// **If the helper thread is not scheduled inside it** — a machine loaded
-/// enough that a freshly spawned thread does not run for a quarter second
-/// — the line is lost and the caller still exits with its chosen code.
-const STARTUP_REPORT_BOUND: Duration = Duration::from_millis(250);
-
 /// Refuse to start, saying why.
 ///
 /// **The reason is written DIRECTLY to stderr, and deliberately NOT
@@ -1024,96 +1007,11 @@ const STARTUP_REPORT_BOUND: Duration = Duration::from_millis(250);
 /// and an operator reading why a server would not boot is reading
 /// stderr.
 ///
-/// **The sink's rationale is not evaded here, it is BOUNDED.** The sink
-/// exists for one stated reason (`sink`'s module docs): a synchronous
-/// write to a backpressured stderr blocks the thread doing it, and on a
-/// runtime worker enough of those strand the time driver, so the drain
-/// deadline never fires and the process is unkillable short of SIGKILL.
-/// None of that machinery is running yet — every call site here is on the
-/// MAIN thread, before `serve_and_exit`, before a connection has ever
-/// been accepted, so there is no worker to strand, no deadline to arm and
-/// no peer able to provoke this line. But a blocked write is a blocked
-/// PROCESS whichever thread it sits on, and that half does reach this
-/// path: written synchronously and unbounded, a server that cannot start
-/// HANGS on a wedged stderr instead of exiting, a supervisor watching for
-/// the exit code sees a live process and never backs off, and an operator
-/// sees a server that appears to be running and is not. Measured, stderr
-/// a pipe holding 64 KiB someone else wrote with its reader open and
-/// idle: queued through the sink, `exit=2` in 0.00 s with the line lost;
-/// written synchronously, still running at 10 s and killed. Neither is
-/// the answer, so the write goes on a helper thread and the WAIT for it
-/// carries [`STARTUP_REPORT_BOUND`].
-///
-/// **The three properties that shape has to have.**
-/// 1. *The normal case is unchanged.* `Stderr` is unbuffered, the line is
-///    one syscall, it lands, the helper signals, and the wait returns
-///    immediately — nothing is delayed and no clock is read. The 200-spawn
-///    parallel counts stay at 200/200.
-/// 2. *The wedged case is bounded.* A full pipe with a stalled reader
-///    costs the bound and then exits [`EXIT_STARTUP_FAILED`] anyway — the
-///    pre-regression behaviour with the line lost, which is the correct
-///    trade: an exit code can be read off a process that exited and
-///    nothing at all can be read off one that hangs. `std::process::exit`
-///    takes the writer thread with it.
-/// 3. *The exit code is the outcome record on every branch.* A refused
-///    thread, a failed write, a failed send and a timed-out wait are all
-///    best-effort; nothing here panics, because a panic would replace a
-///    named refusal with `101` and a backtrace.
-///
-/// **Neither lint is dodged.** `std::thread::sleep` IS denied
-/// workspace-wide ("wall time in disguise; use the Clock seam"), so
-/// a watchdog that slept would need an `#[expect]` in the composition
-/// root; `Receiver::recv_timeout` carries no such ban, and it is
-/// legitimate here for the same reason `clippy.toml` deliberately leaves
-/// `tokio::time::timeout` unbanned — a bound on how long a WAIT may take
-/// reads no clock the caller can observe, and `main` is never driven by
-/// the simulator. The std thread API is not banned either: the concurrency
-/// bans are on `tokio::spawn` and its method forms, because the sim
-/// cannot sequence runtime-ordered tasks, and a plain std thread is
-/// outside the runtime by construction — which is why `sink.rs` already
-/// runs its writer on one. Checked against `clippy.toml` rather than
-/// remembered: `disallowed-methods` carries `std::thread::sleep` and the
-/// six tokio spawn entries, and nothing from `std::thread`'s spawn side.
+/// [`report_bounded`] limits the wait for stderr so a full pipe cannot
+/// keep a failed startup from reaching the exit below.
 fn startup_failure(reason: &str) -> ! {
     report_bounded(format!("startup failed: {reason}\n"));
     std::process::exit(EXIT_STARTUP_FAILED)
-}
-
-/// Write a final diagnostic on a std thread, waiting at most
-/// [`STARTUP_REPORT_BOUND`]. The caller exits immediately afterward, taking
-/// any blocked writer with it; this function never joins the thread.
-fn report_bounded(line: String) {
-    // ONE `write_all` of a PRE-FORMATTED line, not a `writeln!` with
-    // arguments: the latter issues a write per fragment, and a fragmented
-    // line is one anything else sharing this stderr can interleave with —
-    // the lossy sink's writer thread holds the very same handle.
-    let (done, waited) = std::sync::mpsc::channel();
-    // The write happens HERE, on a thread the process is free to walk
-    // away from. Best-effort throughout: there is nowhere better to
-    // report a failed write to than the exit code the caller ends on.
-    //
-    // `Builder::spawn` and NOT `thread::spawn`, which is the same rule as
-    // everything else on this path rather than a preference: the free
-    // function PANICS when the OS refuses a thread, and a panic here
-    // would replace the named refusal with `101` and a backtrace. On
-    // `Err` the closure is dropped with the sender in it, so the wait
-    // below returns `Disconnected` at once and the process exits
-    // with its chosen code having lost only the line — and if a future
-    // std held the closure instead of dropping it, the wait is bounded
-    // anyway and the exit is the same.
-    let _writer = std::thread::Builder::new().spawn(move || {
-        let mut stderr = std::io::stderr().lock();
-        let _written = stderr.write_all(line.as_bytes());
-        // A no-op today — `Stderr` is unbuffered — and kept because that
-        // is a property of the handle, not a promise this function
-        // extracted. It sits inside the bound along with the write.
-        let _flushed = stderr.flush();
-        let _signalled = done.send(());
-    });
-    // Returns the moment the line has landed, and costs the full bound
-    // only when stderr is wedged. Both outcomes fall through to the same
-    // exit; the `Err` arm is simply the one where the reason was lost.
-    let _bounded = waited.recv_timeout(STARTUP_REPORT_BOUND);
 }
 
 /// The production Clock seam; consumers never read wall time themselves.

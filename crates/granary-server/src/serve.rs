@@ -249,56 +249,37 @@ where
     }
 }
 
-/// How long [`write_wire_snapshot`] waits for its diagnostic line to
-/// reach stderr before giving up on it.
+/// Report a preformatted diagnostic directly to stderr before process exit.
 ///
-/// This uses the SAME bound and the SAME reasoning as
-/// `main.rs`'s own `STARTUP_REPORT_BOUND`, at the OTHER end of the
-/// process — see that constant's doc for the measurement behind the
-/// figure. It is not reused directly only because `main.rs` is a
-/// SEPARATE crate (the `[[bin]]` target) from this `[lib]` and the
-/// constant is private to it.
-const WIRE_SNAPSHOT_REPORT_BOUND: Duration = Duration::from_millis(250);
+/// The caller supplies any trailing newline. One `write_all` under the
+/// stderr lock keeps the line apart from the log sink's lines. It bypasses
+/// the sink, whose queued lines can be lost at exit.
+///
+/// A separate thread writes, so a full pipe cannot block the exit. The
+/// caller waits up to 250 ms and never joins the writer: call this only
+/// just before process exit, which ends a blocked writer. The line can
+/// be lost if the thread does not finish in time. Spawn and I/O failures
+/// are ignored to preserve the caller's exit code.
+pub fn report_bounded(line: String) {
+    const REPORT_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// The snapshot write, on the ONLY arm that calls it.
+    let (done, waited) = std::sync::mpsc::channel();
+    // `std::thread::spawn` panics if the OS refuses the thread; Builder
+    // returns an error. Dropping the closure then disconnects the receiver.
+    let _writer = std::thread::Builder::new().spawn(move || {
+        let mut stderr = std::io::stderr().lock();
+        let _written = stderr.write_all(line.as_bytes());
+        let _flushed = stderr.flush();
+        let _signalled = done.send(());
+    });
+    let _bounded = waited.recv_timeout(REPORT_TIMEOUT);
+}
+
+/// Write the requested snapshot after a clean drain.
 ///
-/// **A refused write does not change the exit code.** The write is
-/// auxiliary instrumentation an operator opted into by setting all
-/// three `GRANARY_WIRE_*` variables; the service itself drained
-/// cleanly, which is what [`EXIT_DRAINED`] records, and a misconfigured
-/// run id or role — the harness's own bug, not this process's — does
-/// not turn a successful drain into a reported failure. The reason is
-/// written DIRECTLY to stderr, the same reasoning `main.rs`'s
-/// `startup_failure` uses for its own exit-adjacent line: nothing here
-/// runs inside the drain race any more (this is strictly AFTER
-/// `block_on` returned, with every worker idle), so the backpressure
-/// argument that keeps ordinary request logging off this path does not
-/// apply.
-///
-/// **The write is BOUNDED, not merely
-/// synchronous.** Written directly on this thread, unbounded, it could
-/// stall: if stderr were a full pipe with no reader draining
-/// it — or if the lossy sink's OWN writer thread held the very same
-/// handle at a bad moment — this thread would BLOCK inside
-/// `write_all`, and since this runs on the thread that is about to call
-/// `std::process::exit`, a blocked write here means the process never
-/// reaches that exit at all: a clean drain that earned
-/// [`EXIT_DRAINED`] would instead hang forever, indistinguishable from
-/// a wedged server to anything watching the process. **A pre-existing
-/// snapshot destination is enough to reach this path** — an ordinary
-/// operator mistake, not a privileged one — so "this line is rare" was
-/// never a reason to leave it unbounded.
-///
-/// This follows `main.rs`'s `startup_failure` precedent exactly: the
-/// write happens on a helper thread the process is free to walk away
-/// from, and this thread waits [`WIRE_SNAPSHOT_REPORT_BOUND`] for it to
-/// land before falling through to the exit that already follows this
-/// call. **Do NOT simply delete the diagnostic instead** — a refused
-/// snapshot write does not change the exit code (see above), so this
-/// line is the ONLY signal anything went wrong; losing it to a wedged
-/// stderr is one failure, but losing it BY DELETING THE LINE ON
-/// PURPOSE, on every run, is strictly worse, and blocking the exit
-/// forever on a rare wedge would have been worse still.
+/// A refusal leaves [`EXIT_DRAINED`] unchanged, so the diagnostic is
+/// the only signal that the snapshot failed. A full stderr pipe must
+/// still let the process exit.
 fn write_wire_snapshot(request: &WireSnapshotRequest) {
     let totals = request.handle.totals();
     if let Err(error) = write_server_snapshot(
@@ -308,22 +289,6 @@ fn write_wire_snapshot(request: &WireSnapshotRequest) {
         &request.listen_addr,
         totals,
     ) {
-        let line = format!("wire-snapshot not written: {error}\n");
-        let (done, waited) = std::sync::mpsc::channel();
-        // `Builder::spawn`, not `std::thread::spawn`: the free function
-        // PANICS when the OS refuses a thread, and a panic on this
-        // exit-adjacent path would replace the named refusal with `101`
-        // and a backtrace — the same reasoning `startup_failure` states
-        // for its own identical spawn. On `Err` the closure (and the
-        // `done` sender inside it) is simply dropped, so the recv below
-        // returns `Disconnected` immediately rather than waiting out
-        // the bound.
-        let _writer = std::thread::Builder::new().spawn(move || {
-            let mut stderr = std::io::stderr().lock();
-            let _written = stderr.write_all(line.as_bytes());
-            let _flushed = stderr.flush();
-            let _signalled = done.send(());
-        });
-        let _bounded = waited.recv_timeout(WIRE_SNAPSHOT_REPORT_BOUND);
+        report_bounded(format!("wire-snapshot not written: {error}\n"));
     }
 }
