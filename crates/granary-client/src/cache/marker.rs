@@ -40,7 +40,7 @@ use crate::fsguard::{self, MarkerProbe};
 
 use super::paths::{hex32, io_err, is_lower_hex, refuse_symlinked_structural_dir};
 use super::write::atomic_write;
-use super::{CacheError, CacheOrigin, MARKER_MAX_BYTES, MARKER_NAME};
+use super::{CacheError, CacheOrigin, MARKER_MAX_BYTES, MARKER_NAME, entry_present};
 
 /// Cache marker format version (bump = migration event, same discipline
 /// as `store::STORE_VERSION`).
@@ -114,6 +114,46 @@ pub(super) fn marker_contents(origin: &CacheOrigin) -> String {
     s
 }
 
+const STARTUP_RETRY: &str = "If another GranaryFS process is starting here, try again.";
+
+/// Refuses an unmarked root containing more than an interrupted first open can leave.
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "escape control characters and non-UTF-8 bytes in both names without losing printable Unicode"
+)]
+pub(super) fn check_unmarked_root(
+    root: &Path,
+    directory: &fs::File,
+    lock_opened: bool,
+) -> Result<(), CacheError> {
+    let marker = root.join(MARKER_NAME);
+    let unexpected = fsguard::at::find_unexpected_initial_entry(
+        directory,
+        &super::STRUCTURAL_DIRS.map(|(name, _)| name),
+    )
+    .map_err(io_err("inspect unmarked cache directory"))?;
+    // Another writer may have installed the marker during the scan. In
+    // that case the usual marker handshake decides, even for a bad marker.
+    if let Some(entry) = unexpected
+        && !entry_present(&marker, "stat marker")?
+    {
+        let effect = if lock_opened {
+            ". A lock file may have been created"
+        } else {
+            ", so nothing was changed"
+        };
+        return Err(CacheError::Incompatible {
+            detail: format!(
+                "{root:?} contains {entry:?} without a {MARKER_NAME} marker{effect}. \
+                 {STARTUP_RETRY} Otherwise use an empty folder. Please do not delete a \
+                 cache that lost its marker. Its saved minimum versions protect against \
+                 replay of an old version"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Compare (or, for a fresh writer, create) the marker file byte-exactly
 /// against `expected`. `allow_create` is true only on the writer path —
 /// a read-only-degraded opener that finds no marker cannot verify what
@@ -142,7 +182,7 @@ pub(super) fn check_marker(
                 Ok(())
             } else {
                 Err(CacheError::Incompatible {
-                    detail: "marker absent (no writer has initialized this cache dir)".to_owned(),
+                    detail: format!("marker absent. {STARTUP_RETRY}"),
                 })
             };
         }

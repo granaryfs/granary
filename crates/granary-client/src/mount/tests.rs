@@ -2312,6 +2312,7 @@ fn when_only_the_shared_floor_blocks_discovery() {
 fn a_floor_that_cannot_be_persisted_refuses_the_mount() {
     let tree = PublishedTree::publish("floor-not-persisted");
     let cache_dir = scratch_cache_dir();
+    crate::cache::tests::close_with_inserts(&cache_dir.0, []);
     // A DIRECTORY where the floor file belongs: the write cannot land.
     let planted = cache_dir
         .0
@@ -3118,6 +3119,7 @@ fn reserved_seq_refusal_leaves_no_guard_file() {
 fn floor_not_persisted_refusal_leaves_no_guard_file() {
     let tree = PublishedTree::publish("floor-refusal-no-guard");
     let cache_dir = scratch_cache_dir();
+    crate::cache::tests::close_with_inserts(&cache_dir.0, []);
     // A DIRECTORY where the floor file belongs: the write cannot land.
     let planted = cache_dir
         .0

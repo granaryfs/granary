@@ -26,7 +26,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use granary_dir_stream::DirStream;
 use nix::errno::Errno;
@@ -257,7 +257,7 @@ pub(super) fn regular_write_with_mode(
         flags |= OFlag::O_EXCL;
     }
     let fd = retrying(|| openat(parent, name, flags, mode))?;
-    super::refuse_non_sole_regular(File::from(fd), display, "a writable store file")
+    super::refuse_non_sole_regular(File::from(fd), display, "a writable structural file")
 }
 
 /// An interrupted mutation may already have consumed the source name.
@@ -443,6 +443,43 @@ pub(crate) fn is_symlink(parent: &File, name: &OsStr) -> io::Result<bool> {
 /// Its independent open file description leaves the held handle's offset alone.
 pub(crate) fn entry_names(parent: &File) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
     Ok(stream::entries(DirStream::open_fresh(parent)?).map(|entry| entry.map(|entry| entry.name)))
+}
+
+/// Finds the first entry outside an unmarked root's initial layout.
+/// Only empty structural directories and an empty, singly linked regular
+/// `lock` may precede the marker. Report a directory's first occupant by name.
+pub(crate) fn find_unexpected_initial_entry(
+    root: &File,
+    directories: &[&str],
+) -> io::Result<Option<PathBuf>> {
+    for name in entry_names(root)? {
+        let name = name?;
+        #[cfg(test)]
+        super::before_directory_open(Path::new(&name));
+        let metadata = match stat(root, &name) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if name == "lock" {
+            if stat_kind(&metadata) == EntryKind::Regular
+                && metadata.st_nlink == 1
+                && metadata.st_size == 0
+            {
+                continue;
+            }
+        } else if directories.iter().any(|dir| name == *dir)
+            && stat_kind(&metadata) == EntryKind::Directory
+        {
+            let child = directory(root, &name)?;
+            if let Some(entry) = entry_names(&child)?.next() {
+                return Ok(Some(Path::new(&name).join(entry?)));
+            }
+            continue;
+        }
+        return Ok(Some(name.into()));
+    }
+    Ok(None)
 }
 
 /// Collect the entries of a pinned directory without their metadata.

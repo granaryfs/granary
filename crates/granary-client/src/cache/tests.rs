@@ -128,6 +128,303 @@ fn a_new_cache_root_is_owner_only_and_lock_and_guard_stay_private() {
     }
 }
 
+/// Verify that a foreign marker protects the entire folder, including a writable lock.
+#[track_caller]
+fn assert_foreign_marker_refused(contents: Option<&str>) {
+    let dir = ScratchDir::new();
+    let lock = dir.0.join("lock");
+    fs::write(&lock, b"user data").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    let marker = dir.0.join(MARKER_NAME);
+    if let Some(text) = contents {
+        fs::write(&marker, text).unwrap();
+    } else {
+        fs::create_dir(&marker).unwrap();
+    }
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode();
+    let modes = || [mode(&dir.0), mode(&marker), mode(&lock)];
+    let before = modes();
+    let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("foreign marker");
+    if let Some(text) = contents {
+        assert!(matches!(err, CacheError::Incompatible { .. }), "{err}");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), text);
+    } else {
+        assert!(matches!(err, CacheError::Io { .. }), "{err}");
+        assert!(fs::read_dir(&marker).unwrap().next().is_none());
+    }
+    assert_eq!(fs::read(&lock).unwrap(), b"user data");
+    assert_eq!(modes(), before);
+    let root = fsguard::at::anchor(&dir.0, true).unwrap();
+    let mut names = fsguard::at::names(&root).unwrap();
+    names.sort();
+    assert_eq!(names, [MARKER_NAME, "lock"]);
+}
+
+#[test]
+fn a_directory_at_the_marker_name_leaves_the_folder_untouched() {
+    assert_foreign_marker_refused(None);
+}
+
+#[test]
+fn another_origins_marker_leaves_the_folder_untouched() {
+    let mut other = origin();
+    other.endpoint_url.push_str("/other");
+    assert_foreign_marker_refused(Some(&marker_contents(&other)));
+}
+
+/// A single regular lock with contents cannot be first-open scaffolding.
+#[test]
+fn an_unmarked_cache_refuses_a_nonempty_lock_alone() {
+    let dir = ScratchDir::new();
+    let lock = dir.0.join("lock");
+    fs::write(&lock, b"keep").unwrap();
+    let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("nonempty lock");
+    assert!(matches!(err, CacheError::Incompatible { .. }), "{err}");
+    assert_eq!(fs::read(lock).unwrap(), b"keep");
+    assert!(!dir.0.join(MARKER_NAME).exists());
+}
+
+/// The first writer publishes its marker while the other opener scans txn/.
+#[test]
+fn a_marker_installed_during_the_scan_allows_a_matching_writer() {
+    let dir = ScratchDir::new();
+    let txn = dir.0.join("txn");
+    fs::create_dir(&txn).unwrap();
+    let marker = dir.0.join(MARKER_NAME);
+    let staged = StagedWrite::stage(
+        &dir.0,
+        marker_contents(&origin()).as_bytes(),
+        &AtomicU64::new(0),
+        0o644,
+    )
+    .unwrap();
+    fsguard::DIRECTORY_OPEN_HOOK.with_borrow_mut(|hook| {
+        *hook = Some((
+            "txn".into(),
+            Box::new(move || {
+                staged.rename_into(&marker).unwrap();
+                fs::write(txn.join("12345-1"), b"orphan").unwrap();
+            }),
+        ));
+    });
+    let cache = open(&dir.0, 1_000_000);
+    assert!(fsguard::DIRECTORY_OPEN_HOOK.with_borrow(Option::is_none));
+    assert!(!cache.is_read_only_degraded());
+    assert!(!dir.0.join("txn/12345-1").exists());
+}
+
+/// Accept every subset of the directories and lock, including an empty root.
+#[test]
+fn an_unmarked_cache_accepts_each_partial_layout() {
+    let dirs = ["objects", "txn", "index", "anchors", "roots"];
+    for mask in 0..(1 << (dirs.len() + 1)) {
+        let dir = ScratchDir::new();
+        for (bit, name) in dirs.iter().enumerate() {
+            if mask & (1 << bit) != 0 {
+                fs::create_dir(dir.0.join(name)).unwrap();
+            }
+        }
+        if mask & (1 << dirs.len()) != 0 {
+            fs::write(dir.0.join("lock"), b"").unwrap();
+        }
+        let cache = open(&dir.0, 1_000_000);
+        assert!(!cache.is_read_only_degraded());
+        assert!(dir.0.join(MARKER_NAME).is_file());
+    }
+}
+
+/// A mistaken cache path must leave every user file and its mode intact.
+#[test]
+fn an_unmarked_cache_refuses_user_files_before_creating_anything() {
+    let dir = ScratchDir::new();
+    fs::create_dir(dir.0.join("txn")).unwrap();
+    let files = ["lock", "guard", "txn/notes", "other"];
+    for name in files {
+        let path = dir.0.join(name);
+        fs::write(&path, name).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let root = fsguard::at::anchor(&dir.0, true).unwrap();
+    let mut before = fsguard::at::names(&root).unwrap();
+    before.sort();
+    assert_eq!(before, ["guard", "lock", "other", "txn"]);
+
+    let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("user files must be refused");
+    assert!(matches!(err, CacheError::Incompatible { .. }), "{err}");
+    assert_eq!(err.failure_class(), crate::FailureClass::Refused);
+    let mut after = fsguard::at::names(&root).unwrap();
+    after.sort();
+    assert_eq!(after, before);
+    for name in files {
+        let path = dir.0.join(name);
+        assert_eq!(fs::read(&path).unwrap(), name.as_bytes());
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+}
+
+/// The structural names alone do not make an interrupted first open.
+#[test]
+fn an_unmarked_cache_checks_entry_kinds_and_lock_links() {
+    let outside = ScratchDir::new();
+    let target = outside.0.join("empty");
+    fs::write(&target, b"").unwrap();
+    for name in ["lock", "index", "guard", ".DS_Store", "lost+found"] {
+        let dir = ScratchDir::new();
+        let path = dir.0.join(name);
+        match name {
+            "lock" => fs::hard_link(&target, &path).unwrap(),
+            "index" => std::os::unix::fs::symlink(&outside.0, &path).unwrap(),
+            "lost+found" => fs::create_dir(&path).unwrap(),
+            _ => fs::write(&path, b"").unwrap(),
+        }
+        assert!(fs::symlink_metadata(&path).is_ok());
+        let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("foreign entry");
+        assert!(matches!(err, CacheError::Incompatible { .. }), "{err}");
+        assert!(err.to_string().contains(name), "{err}");
+        assert!(!dir.0.join("objects").exists());
+    }
+}
+
+/// An object needs a marker even when its bytes match its name.
+#[test]
+fn an_unmarked_cache_refuses_a_cached_object() {
+    let dir = ScratchDir::new();
+    let (id, bytes) = id_of(1);
+    plant_unindexed_object(&dir.0, &id, &bytes);
+    let path = object_path(&dir.0, &id);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("must not adopt objects");
+    assert!(matches!(err, CacheError::Incompatible { .. }), "{err}");
+    assert!(err.to_string().contains("objects/"), "{err}");
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(!dir.0.join(MARKER_NAME).exists());
+    assert!(!dir.0.join("lock").exists());
+}
+
+/// Losing the marker must not bind an existing freshness floor to another origin.
+#[test]
+fn an_unmarked_cache_preserves_the_saved_minimum() {
+    let dir = ScratchDir::new();
+    let volume = vol("saved-floor");
+    let mut cache = open(&dir.0, 1_000_000);
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    assert_eq!(cache.read_anchor(&volume).map(|a| a.seq), Some(5));
+    cache.close().unwrap();
+    let path = anchor_path(&dir.0, &volume);
+    let saved = fs::read(&path).unwrap();
+    fs::remove_file(dir.0.join(MARKER_NAME)).unwrap();
+
+    let mut other = origin();
+    other.endpoint_url.push_str("/other");
+    let err = open_with(&dir.0, 1_000_000, &other).expect_err("must not replace a lost marker");
+    let CacheError::Incompatible { detail } = err else {
+        panic!("{err}");
+    };
+    for part in [
+        "nothing was changed",
+        "empty folder",
+        "saved minimum versions",
+        "replay",
+        "do not delete",
+    ] {
+        assert!(detail.contains(part), "{detail}");
+    }
+    assert_eq!(fs::read(path).unwrap(), saved);
+    assert!(!dir.0.join(MARKER_NAME).exists());
+    assert!(!dir.0.join("guard").exists());
+}
+
+/// A contender cannot initialize the cache or change the first writer's lock.
+#[test]
+fn an_unmarked_cache_with_a_busy_lock_refuses_without_chmod() {
+    let dir = ScratchDir::new();
+    let lock = dir.0.join("lock");
+    let holder = File::create(&lock).unwrap();
+    holder
+        .set_permissions(fs::Permissions::from_mode(0o640))
+        .unwrap();
+    holder.try_lock().unwrap();
+    let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("marker absent");
+    assert!(matches!(err, CacheError::Incompatible { .. }), "{err}");
+    assert!(err.to_string().contains("marker absent"), "{err}");
+    assert!(err.to_string().contains("try again"), "{err}");
+    assert!(!dir.0.join(MARKER_NAME).exists());
+    assert_eq!(
+        fs::metadata(lock).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+/// The second check can refuse after this opener has created the lock.
+#[test]
+fn an_unmarked_cache_recheck_accounts_for_a_new_lock() {
+    let dir = ScratchDir::new();
+    let lock = dir.0.join("lock");
+    assert!(!lock.exists());
+    let guard = dir.0.join("guard");
+    let planted = guard.clone();
+    PATH_READ_POST_STAT_HOOKS
+        .lock()
+        .unwrap()
+        .push(PathReadPostStatHook {
+            path: dir.0.clone(),
+            action: Box::new(move || fs::write(planted, b"keep").unwrap()),
+        });
+    let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("late guard");
+    assert!(matches!(err, CacheError::Incompatible { .. }), "{err}");
+    assert!(lock.is_file());
+    assert_eq!(fs::read(guard).unwrap(), b"keep");
+    assert!(!err.to_string().contains("nothing was changed"), "{err}");
+    assert!(err.to_string().contains("try again"), "{err}");
+}
+
+/// Simulate a first writer leaving staging between the initial check and flock.
+#[test]
+fn an_unmarked_cache_rechecks_under_lock_before_normalizing_it() {
+    let dir = ScratchDir::new();
+    fs::create_dir(dir.0.join("txn")).unwrap();
+    let lock = dir.0.join("lock");
+    fs::write(&lock, b"").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(
+        fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let staged = dir.0.join("txn/12345-0");
+    let staging = staged.clone();
+    PATH_READ_POST_STAT_HOOKS
+        .lock()
+        .unwrap()
+        .push(PathReadPostStatHook {
+            path: dir.0.clone(),
+            action: Box::new(move || fs::write(staging, marker_contents(&origin())).unwrap()),
+        });
+
+    let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("must not sweep staged marker");
+    assert!(matches!(err, CacheError::Incompatible { .. }), "{err}");
+    assert!(
+        err.to_string().contains(&dir.0.display().to_string()),
+        "{err}"
+    );
+    assert!(err.to_string().contains("txn/12345-0"), "{err}");
+    assert!(err.to_string().contains("try again"), "{err}");
+    assert!(!dir.0.join("objects").exists());
+    assert_eq!(
+        fs::read_to_string(staged).unwrap(),
+        marker_contents(&origin())
+    );
+    assert_eq!(
+        fs::metadata(lock).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(!dir.0.join(MARKER_NAME).exists());
+    assert!(!dir.0.join("guard").exists());
+}
+
 #[test]
 fn a_cache_root_must_belong_to_the_effective_user_or_root() {
     use paths::check_cache_root_permissions;
@@ -492,7 +789,8 @@ pub(super) fn flush_and_drop_inserts<const N: usize>(root: &Path, seeds: [u8; N]
     ids
 }
 
-pub(super) fn close_with_inserts<const N: usize>(root: &Path, seeds: [u8; N]) -> [GrainId; N] {
+/// Opens a fixture cache, inserts the seeded objects and closes it cleanly.
+pub(crate) fn close_with_inserts<const N: usize>(root: &Path, seeds: [u8; N]) -> [GrainId; N] {
     let mut cache = open(root, 1_000_000);
     let ids = insert_fixture_objects(&mut cache, seeds);
     cache.close().unwrap_or_else(|e| panic!("{e}"));
@@ -664,10 +962,8 @@ fn open_refuses_a_symlinked_structural_dir() {
     let scratch = ScratchDir::new();
     let cache_root = scratch.0.join("cache");
     let elsewhere = scratch.0.join("elsewhere");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&cache_root)
-        .unwrap_or_else(|e| panic!("{e}"));
+    close_with_inserts(&cache_root, []);
+    remove_index_directory(&cache_root.join("index"));
     fs::create_dir_all(&elsewhere).unwrap_or_else(|e| panic!("{e}"));
     // `cache/index -> ../elsewhere` — a symlink to a real dir, exactly
     // what `create_dir_all` would follow and return `Ok` for.
@@ -1201,9 +1497,11 @@ fn presence_probe_reports_absence_links_and_stat_errors() {
     }
 }
 
+/// A marked cache reaches the guarded open even with a dangling guard symlink.
 #[test]
 fn startup_refuses_a_symlinked_guard_at_the_guard_open() {
     let dir = ScratchDir::new();
+    close_with_inserts(&dir.0, []);
     let guard = dir.0.join("guard");
     std::os::unix::fs::symlink("guard", &guard).unwrap();
 
@@ -1356,6 +1654,7 @@ fn the_marker_handshake_refuses_a_foreign_tuple() {
     );
 }
 
+/// Origin mismatches are refused whether the lock is free or held.
 #[test]
 fn a_foreign_origin_is_refused() {
     let dir = ScratchDir::new();
@@ -1365,21 +1664,18 @@ fn a_foreign_origin_is_refused() {
         ..origin()
     };
 
-    // Writer mode: a fresh solo opener with a different origin.
     drop(open_with(&dir.0, 1_000_000, &a).unwrap_or_else(|e| panic!("{e}")));
     let err =
-        open_with(&dir.0, 1_000_000, &b).expect_err("a foreign origin must be refused (writer)");
+        open_with(&dir.0, 1_000_000, &b).expect_err("a foreign origin must be refused (lock free)");
     assert!(
         matches!(err, CacheError::Incompatible { .. }),
         "got {err:?}"
     );
 
-    // Read-only-degraded mode: a second opener while the first
-    // (origin A) still holds the lock.
     let dir2 = ScratchDir::new();
     let _writer_a = open_with(&dir2.0, 1_000_000, &a).unwrap_or_else(|e| panic!("{e}"));
-    let err2 =
-        open_with(&dir2.0, 1_000_000, &b).expect_err("a foreign origin must be refused (degraded)");
+    let err2 = open_with(&dir2.0, 1_000_000, &b)
+        .expect_err("a foreign origin must be refused (lock held)");
     assert!(
         matches!(err2, CacheError::Incompatible { .. }),
         "got {err2:?}"
@@ -2527,16 +2823,9 @@ fn an_insert_declined_for_size_never_reaches_the_rename_that_replaces_the_leaf()
         "control: the object must be larger than the whole quota"
     );
 
-    let victim = dir.0.join("victim");
-    fs::write(&victim, b"the planted link's target").unwrap_or_else(|e| panic!("{e}"));
-    let dest = object_path(&dir.0, &huge_id);
-    let fanout = dest
-        .parent()
-        .unwrap_or_else(|| panic!("an object path always has a fanout parent"));
-    fs::create_dir_all(fanout).unwrap_or_else(|e| panic!("{e}"));
-    std::os::unix::fs::symlink(&victim, &dest).unwrap_or_else(|e| panic!("{e}"));
-
     let mut cache = open(&dir.0, quota);
+    let victim = dir.0.join("victim");
+    let dest = symlink_object_leaf(&dir.0, &huge_id, &victim, b"the planted link's target");
     cache.insert(&small_id, &small_bytes);
     cache.insert(&huge_id, &huge_bytes);
 
@@ -2568,15 +2857,6 @@ fn a_root_write_refused_by_the_watermark_never_reaches_the_rename_that_replaces_
     let v = vol("root-replace-order");
     let bytes = b"a verified root document".to_vec();
 
-    let victim = dir.0.join("victim");
-    fs::write(&victim, b"the planted link's target").unwrap_or_else(|e| panic!("{e}"));
-    let dest = root_bytes_path(&dir.0, &v, 7);
-    let volume_dir = dest
-        .parent()
-        .unwrap_or_else(|| panic!("a root path always has a volume parent"));
-    fs::create_dir_all(volume_dir).unwrap_or_else(|e| panic!("{e}"));
-    std::os::unix::fs::symlink(&victim, &dest).unwrap_or_else(|e| panic!("{e}"));
-
     // Free space sitting exactly ON the watermark: any write at all
     // is refused.
     let capacity_bytes = 40 * WATERMARK_MIN_BYTES;
@@ -2595,6 +2875,13 @@ fn a_root_write_refused_by_the_watermark_never_reaches_the_rename_that_replaces_
         panic!("expected writer mode");
     }
 
+    let victim = dir.0.join("victim");
+    let dest = root_bytes_path(&dir.0, &v, 7);
+    let volume_dir = dest
+        .parent()
+        .unwrap_or_else(|| panic!("a root path always has a volume parent"));
+    fs::create_dir_all(volume_dir).unwrap_or_else(|e| panic!("{e}"));
+    plant_file_symlink(&dest, &victim, b"the planted link's target");
     cache.put_root_bytes(&v, 7, &bytes);
 
     assert!(

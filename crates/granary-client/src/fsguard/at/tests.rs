@@ -264,6 +264,22 @@ fn held(root: &ScratchDir) -> fs::File {
     directory(&parent, name).unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// An entry removed after listing no longer occupies the unmarked root.
+#[test]
+fn initial_layout_skips_a_directory_that_vanishes_before_stat() -> io::Result<()> {
+    let root = ScratchDir::new();
+    let txn = root.0.join("txn");
+    fs::create_dir(&txn)?;
+    let dir = held(&root);
+    assert_eq!(names(&dir)?, ["txn"]);
+    crate::fsguard::DIRECTORY_OPEN_HOOK.with_borrow_mut(|hook| {
+        *hook = Some(("txn".into(), Box::new(move || fs::remove_dir(txn).unwrap())));
+    });
+    assert_eq!(super::find_unexpected_initial_entry(&dir, &["txn"])?, None);
+    assert!(names(&dir)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn name_listings_use_independent_readers_of_the_pinned_directory() -> io::Result<()> {
     let root = ScratchDir::new();
