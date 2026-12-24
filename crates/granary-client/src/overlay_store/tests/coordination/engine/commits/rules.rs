@@ -3127,6 +3127,21 @@ async fn cut_at(phase: &'static str, landed_before: bool) -> Fixture {
     fixture
 }
 
+/// The recorded boundary keeps the lane even before submission retention.
+#[tokio::test]
+async fn cancelling_an_unsent_commit_refuses_a_recorded_boundary() {
+    let f = cut_at("boundary_recorded", false).await;
+    let serial = f.engine.construction_for_test().unwrap();
+    assert!(matches!(
+        f.store
+            .lock()
+            .unwrap()
+            .cancel_unsent_commit(serial, None, 0),
+        Err(CoordinationError::Refused("SyncCommitUnresolved"))
+    ));
+    assert!(projected::lane_closed(&f));
+}
+
 /// The refusal a classification is admitted with, or `None`.
 fn admitted(rule: RecoveryRule) -> Option<&'static str> {
     match rule.admitted() {
