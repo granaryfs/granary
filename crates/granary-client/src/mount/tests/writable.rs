@@ -1607,6 +1607,19 @@ fn writable_sync_remote_is_a_runtime_facade() {
     );
 }
 
+/// The base session opens on its own runtime and can outlast the server's
+/// keep-alive. The readback after it is sent once, so it needs a connection
+/// that was not left undriven meanwhile.
+#[test]
+fn writable_start_reads_back_on_a_new_facade_after_the_base_session() {
+    let tree = PublishedTree::publish("v");
+    let paths = Paths::new();
+    let (result, state, _) = attempt(&input(&tree, &paths), &tree, "valid", &Events::default());
+    assert!(result.is_ok(), "{:?}", result.as_ref().err());
+    // Facade 1 belongs to the session.
+    assert_eq!(state.lock().unwrap().unretried_facades, [0, 2]);
+}
+
 #[test]
 fn writable_mountpoint_without_leaf_is_refused_before_requests() {
     let tree = PublishedTree::publish("v");

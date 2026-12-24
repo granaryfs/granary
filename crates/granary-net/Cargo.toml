@@ -35,7 +35,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [features]
 connection-card-fixtures = []
-http-test-fixtures = ["dep:http-body-util", "dep:rcgen", "tokio/rt-multi-thread"]
+http-test-fixtures = ["dep:http-body-util", "dep:rcgen", "rcgen/pem", "tokio/rt-multi-thread"]
 fips = ["rustls/fips"]
 
 [lints]

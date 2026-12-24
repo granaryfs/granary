@@ -24,7 +24,7 @@ use granary_client::{
     PublicationOutcome, PublicationResult, PublicationStore, PublicationStoreError,
     PublicationStoreErrorKind, PublishError, PublishFields, PublishRoute, RecoveryBackoff,
     RecoveryError, RecoveryIntent, RecoveryParts, RouteError, StatusRefusal, StatusResponse, Store,
-    begin_publication, bootstrap_publication, commit, harvest_excluding_files,
+    WritableAuthority, begin_publication, bootstrap_publication, commit, harvest_excluding_files,
     open_publish_route_with_client_credential, prepare_excluding_files, resume_publication,
     write_client_snapshot,
 };
@@ -434,12 +434,18 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
     };
     let protected = PublishConfiguration::protected_files(key.seed_identity, tls_identity);
     let mut cache = CacheOnDrop(None);
-    match &route {
+    match route {
         PublishRoute::Server(remote) => {
+            // Reading the source leaves the preflight's connection undriven,
+            // so the server may close it before the client can see that. The
+            // requests after it use new connections, and the old one must not
+            // keep a second server slot.
+            let publishing = WritableAuthority::read_facade(remote.as_ref());
+            drop(remote);
             runtime.block_on(server(
                 args,
                 credentials.euid,
-                remote.as_ref(),
+                &publishing,
                 &mut store,
                 &key.key,
                 &protected,
@@ -449,8 +455,8 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
                 &mut cache,
                 &mut report,
             ));
-            report.response_bytes = remote.wire_bytes().total();
-            snapshot(args, &report, remote.wire_bytes().total());
+            report.response_bytes = publishing.wire_bytes().total();
+            snapshot(args, &report, publishing.wire_bytes().total());
         }
         PublishRoute::DirectS3(remote) => {
             report.route = Some(Route::DirectS3);

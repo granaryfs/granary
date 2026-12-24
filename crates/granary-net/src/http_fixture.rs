@@ -68,6 +68,21 @@ pub fn serving_key() -> (TlsAcceptor, SpkiPin) {
     (TlsAcceptor::from(Arc::new(tls)), pin)
 }
 
+/// Generate a self-signed client identity as a PEM certificate and private key.
+///
+/// # Panics
+/// Panics if certificate generation fails.
+#[must_use]
+pub fn client_identity_pem() -> (String, String) {
+    let key = rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("keypair: {error}"));
+    let mut params = rcgen::CertificateParams::default();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let cert = params
+        .self_signed(&key)
+        .unwrap_or_else(|error| panic!("self-sign: {error}"));
+    (cert.pem(), key.serialize_pem())
+}
+
 /// An HTTP peer bound to IPv4 loopback with an ephemeral TLS identity.
 pub struct LoopbackTls {
     /// Base URL with the assigned port.

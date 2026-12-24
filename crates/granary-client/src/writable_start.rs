@@ -359,7 +359,9 @@ impl WritableStart<'_> {
     reason = "status is awaited inline; deadline-bounded operations state their Send contract"
 )]
 pub trait WritableAuthority: RootStore + BinStore + MountMetrics + Send {
-    /// A transport facade for a distinct runtime ownership domain.
+    /// A transport facade with connections of its own, for a distinct runtime
+    /// ownership domain or for requests after work that left this facade's
+    /// connections undriven.
     #[must_use]
     fn read_facade(&self) -> Self;
     /// # Errors
@@ -1637,7 +1639,7 @@ where
         .ok_or_else(|| refusal("WritableCredentialsRequired"))?;
     crate::RootVerifier::trusting(public)
         .map_err(|error| WritableStartError::ReadView(MountError::Anchor(error)))?;
-    let (key, spare, remote) = load()?;
+    let (key, spare, mut remote) = load()?;
     if key.public_key() != &public {
         return Err(refusal("WritableKeyMismatch"));
     }
@@ -1681,6 +1683,9 @@ where
     // The head and the cache are checked before the authority sees an
     // ownership change.
     let mut session = open_base_session(&remote, input, public, None, cache_path, sink)?;
+    // The session opened on a runtime of its own while nothing drove these
+    // connections, so the server may have closed them unseen.
+    remote = remote.read_facade();
     let store = Store::open(store_path).map_err(|_| refusal("WritableStoreInputRefused"))?;
     let io = io(&store);
     let mut mediator = WritableStore::new(

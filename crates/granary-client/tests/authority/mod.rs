@@ -3,7 +3,7 @@
 
 use super::*;
 use granary_client::{
-    AuthorityError, OwnedCandidate, PublishRequest, PublishResponse, StatusResponse,
+    AuthorityError, OwnedCandidate, PublishRequest, PublishResponse, StatusRefusal, StatusResponse,
 };
 use granary_core::authlog::Epoch;
 use granary_core::authority_answer::{
@@ -487,6 +487,111 @@ async fn idle_pool_reuses_at_239_seconds_and_expires_after_240() {
         None
     );
     assert_eq!(peer.connections.load(Ordering::SeqCst), 2);
+}
+
+/// Serve status reads over raw h2. The first connection sends `GOAWAY` and
+/// closes when `closing` fires, then reports through `closed`. Returns the stub,
+/// its dial count and its request count.
+async fn h2_stub_status_closing_first_connection(
+    closing: tokio::sync::oneshot::Receiver<()>,
+    closed: std::sync::mpsc::Sender<()>,
+) -> (H2Stub, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (listener, acceptor, pin) = h2_only_listener().await;
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("local_addr: {e}"));
+    let dials = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (task_dials, task_requests) = (Arc::clone(&dials), Arc::clone(&requests));
+    let accepting = spawn_accepting(move |accept_error| async move {
+        let mut first = Some((closing, closed));
+        loop {
+            let sock = accept(&listener, &accept_error).await;
+            task_dials.fetch_add(1, Ordering::SeqCst);
+            let tls = acceptor
+                .accept(sock)
+                .await
+                .unwrap_or_else(|e| panic!("TLS accept: {e}"));
+            let mut conn = h2::server::handshake(tls)
+                .await
+                .unwrap_or_else(|e| panic!("h2 handshake: {e}"));
+            let mut close = first.take();
+            while let Some(Ok((_request, mut respond))) = std::future::poll_fn(|cx| {
+                if let Some((closing, _)) = &mut close
+                    && Pin::new(closing).poll(cx).is_ready()
+                {
+                    return Poll::Ready(None);
+                }
+                conn.poll_accept(cx)
+            })
+            .await
+            {
+                task_requests.fetch_add(1, Ordering::SeqCst);
+                let response = Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .header("granary-error", "unknown-volume")
+                    .body(())
+                    .unwrap_or_else(|e| panic!("response: {e}"));
+                h2_send(&mut respond, response, Vec::new());
+            }
+            conn.abrupt_shutdown(h2::Reason::NO_ERROR);
+            while conn.accept().await.is_some() {}
+            drop(conn);
+            if let Some((_, closed)) = close {
+                closed
+                    .send(())
+                    .unwrap_or_else(|e| panic!("report the close: {e}"));
+            }
+        }
+    });
+    (
+        H2Stub {
+            addr,
+            pin,
+            _accepting: accepting,
+        },
+        dials,
+        requests,
+    )
+}
+
+/// The peer closes the only connection while nothing drives the client. A
+/// status read is not repeated after a connection failure, so the next one
+/// goes through a new facade, which dials.
+#[test]
+fn a_new_facade_does_not_use_a_connection_closed_while_undriven() {
+    let server = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (close, closing) = tokio::sync::oneshot::channel();
+    let (closed, wait_closed) = std::sync::mpsc::channel();
+    let (peer, dials, requests) =
+        server.block_on(h2_stub_status_closing_first_connection(closing, closed));
+    let store = peer.store();
+    let status = async |store: &HttpStore| {
+        let answer = guarded(store.status_once(VOLUME)).await;
+        assert!(
+            matches!(
+                answer,
+                Ok(StatusResponse::Refused(StatusRefusal::UnknownVolume))
+            ),
+            "status was not answered: {answer:?}"
+        );
+    };
+    client.block_on(status(&store));
+
+    // Nothing drives the client between two `block_on` calls.
+    close.send(()).unwrap();
+    wait_closed.recv_timeout(GUARD).unwrap();
+    client.block_on(status(&store.read_facade()));
+    assert_eq!(dials.load(Ordering::SeqCst), 2);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
 }
 
 #[test]
