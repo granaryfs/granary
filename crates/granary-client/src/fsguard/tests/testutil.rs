@@ -9,6 +9,12 @@
 use std::path::Path;
 use std::time::Duration;
 
+/// Identify the directory whose descriptor should reach fsync.
+pub(crate) fn directory_identity(path: &Path) -> (u64, u64) {
+    let directory = crate::fsguard::open_directory(path).unwrap();
+    crate::fsguard::file_identity(&directory).unwrap()
+}
+
 /// A blocking FIFO open would hang the test if `O_NONBLOCK` regressed.
 pub(crate) fn within_deadline<T: Send + 'static>(
     what: &str,

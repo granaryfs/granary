@@ -7,8 +7,10 @@
 )]
 
 use super::*;
+use crate::fsguard::at::{FAIL_PARENT_SYNC, PARENT_SYNCS, ParentSync};
 #[cfg(target_vendor = "apple")]
 use crate::fsguard::testutil::add_acl;
+use crate::fsguard::testutil::directory_identity;
 use granary_core::{
     authority_answer::{self, Head, PublishAnswer},
     hash::GrainId,
@@ -1169,6 +1171,189 @@ fn trust_missing_ancestors_are_private() {
             path.display()
         );
     }
+}
+
+/// New names and names left by an interrupted creator need the same barriers.
+#[test]
+fn trust_store_syncs_parents_in_order() {
+    let _capture = ParentSync::SyncAll.capture();
+    let scratch = Scratch::new();
+    let base = scratch.0.join("shared");
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+    let a = base.join("a");
+    let b = a.join("b");
+    let root = b.join("root");
+    drop(Store::open(&root).unwrap());
+    let expected = [base.as_path(), &a, &b].map(directory_identity);
+    assert_eq!(PARENT_SYNCS.take(), expected);
+    drop(Store::open(&root).unwrap());
+    assert_eq!(PARENT_SYNCS.take(), expected);
+    drop(Store::open_existing(&root).unwrap());
+    assert!(PARENT_SYNCS.take().is_empty());
+}
+
+/// An interrupted walk can leave just the private ancestors, without a store.
+#[test]
+fn trust_store_syncs_existing_private_ancestors() {
+    let _capture = ParentSync::SyncAll.capture();
+    let scratch = Scratch::new();
+    let a = scratch.0.join("a");
+    let b = a.join("b");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&b)
+        .unwrap();
+    let _store = Store::open(&b.join("root")).unwrap();
+    let expected = [scratch.0.as_path(), &a, &b].map(directory_identity);
+    assert!(PARENT_SYNCS.take().ends_with(&expected));
+}
+
+/// A failed parent sync stops descent and leaves the visible name for retry.
+#[test]
+fn trust_store_retries_failed_parent_sync() {
+    let _capture = ParentSync::SyncAll.capture();
+    let scratch = Scratch::new();
+    let a = scratch.0.join("a");
+    let root = a.join("root");
+    let parent = directory_identity(&scratch.0);
+    FAIL_PARENT_SYNC.set(Some(parent));
+    let error = Store::open(&root).expect_err("parent sync must fail");
+    assert!(matches!(error, StoreError::Io { context, source }
+        if context == format!("sync {}", scratch.0.display()) && source.raw_os_error() == Some(libc::EIO)));
+    assert!(a.is_dir());
+    assert!(!root.try_exists().unwrap());
+    assert_eq!(PARENT_SYNCS.take().last(), Some(&parent));
+    // The same parent is now pending while the store root is still missing.
+    FAIL_PARENT_SYNC.set(Some(parent));
+    let StoreError::Io { context, source } = Store::open(&root).unwrap_err() else {
+        panic!("expected a pending parent sync error");
+    };
+    assert_eq!(source.raw_os_error(), Some(libc::EIO));
+    assert_eq!(context, format!("sync {}", scratch.0.display()));
+    assert!(!root.try_exists().unwrap());
+    assert_eq!(PARENT_SYNCS.take().last(), Some(&parent));
+    let _store = Store::open(&root).unwrap();
+    assert!(
+        PARENT_SYNCS
+            .take()
+            .ends_with(&[parent, directory_identity(&a)])
+    );
+}
+
+/// An error on any held parent of an existing store must name that parent.
+#[test]
+fn trust_store_names_each_failed_parent_of_an_existing_store() {
+    let _capture = ParentSync::SyncAll.capture();
+    let scratch = Scratch::new();
+    let a = scratch.0.join("a");
+    let b = a.join("b");
+    let root = b.join("root");
+    drop(Store::open(&root).unwrap());
+    for parent in [scratch.0.as_path(), &a, &b] {
+        FAIL_PARENT_SYNC.set(Some(directory_identity(parent)));
+        let StoreError::Io { context, source } = Store::open(&root).unwrap_err() else {
+            panic!("expected a parent sync error");
+        };
+        assert_eq!(source.raw_os_error(), Some(libc::EIO));
+        assert_eq!(context, format!("sync {}", parent.display()));
+    }
+    drop(Store::open(&root).unwrap());
+}
+
+/// A private mount point cannot be a directory created under the held parent.
+#[test]
+fn trust_store_stops_at_device_change() {
+    let scratch = Scratch::new();
+    let parent = fsguard::open_directory(scratch.0.parent().unwrap()).unwrap();
+    let child = fs::metadata(&scratch.0).unwrap();
+    let device = child.dev();
+    assert!(
+        existing_parent(&parent, device, &child, scratch.uid())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        existing_parent(&parent, device ^ 1, &child, scratch.uid())
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Opens outside the capture scope must leave nothing for a later test.
+#[test]
+fn trust_store_sync_capture_is_scoped() {
+    let scratch = Scratch::new();
+    let root = scratch.0.join("root");
+    drop(Store::open(&root).unwrap());
+    assert!(PARENT_SYNCS.take().is_empty());
+    let parent = directory_identity(&scratch.0);
+    let payload = std::panic::catch_unwind(|| {
+        let _capture = ParentSync::SyncAll.capture();
+        drop(Store::open(&root).unwrap());
+        FAIL_PARENT_SYNC.set(Some(parent));
+        std::panic::panic_any(parent);
+    })
+    .unwrap_err()
+    .downcast::<(u64, u64)>()
+    .unwrap();
+    assert_eq!(*payload, parent);
+    assert_eq!(FAIL_PARENT_SYNC.get(), None);
+    assert!(PARENT_SYNCS.take().is_empty());
+    let _capture = ParentSync::SyncAll.capture();
+    drop(Store::open(&root).unwrap());
+    assert_eq!(PARENT_SYNCS.take().last(), Some(&parent));
+}
+
+/// Failure to reopen the parent must name the open step, before mkdir.
+#[test]
+fn trust_store_reports_parent_open_before_creation() {
+    let scratch = Scratch::new();
+    if scratch.uid() == 0 {
+        return;
+    }
+    let parent = at::anchor(&scratch.0, false).unwrap();
+    let path = scratch.0.join("missing");
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o300)).unwrap();
+    let leaf = path.file_name().unwrap();
+    let result = create_control_child(&parent, leaf, &path, |_| unreachable!());
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let StoreError::Io { context, source } = result.unwrap_err() else {
+        panic!("expected a parent open error");
+    };
+    assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!path.try_exists().unwrap());
+    assert_eq!(context, format!("open {} for sync", scratch.0.display()));
+}
+
+/// An unreadable higher ancestor can only be traversed where ACL policy allows it.
+#[test]
+fn trust_store_search_only_ancestor() {
+    let scratch = Scratch::new();
+    if scratch.uid() == 0 {
+        return;
+    }
+    let root = scratch.0.join("parent/root");
+    drop(Store::open(&root).unwrap());
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o300)).unwrap();
+    let existing = Store::open(&root);
+    let missing = Store::open(&scratch.0.join("missing/root"));
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(target_vendor = "apple")]
+    for result in [existing, missing] {
+        assert!(
+            matches!(result, Err(StoreError::Incompatible { detail }) if detail.contains("ACL"))
+        );
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        drop(existing.unwrap());
+        assert!(matches!(missing, Err(StoreError::Io { context, source })
+            if context == format!("open {} for sync", scratch.0.display())
+                && source.kind() == io::ErrorKind::PermissionDenied));
+    }
+    assert!(!scratch.0.join("missing").try_exists().unwrap());
 }
 
 #[test]

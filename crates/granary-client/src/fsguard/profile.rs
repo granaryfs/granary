@@ -278,6 +278,7 @@ fn open_base(
     }
 }
 
+/// Open and check a managed directory, syncing its name on saves when possible.
 fn open_child(
     parent: &File,
     leaf: &OsStr,
@@ -292,9 +293,9 @@ fn open_child(
             if create {
                 // Another importer may have made this link visible before
                 // syncing it, or stopped before syncing it at all.
-                if let Some(sync_dir) = readable_parent(parent, path)? {
-                    at::retrying(|| fsync(&sync_dir))
-                        .map_err(|error| pre_rename_io(path, error))?;
+                let io = |error| pre_rename_io(path, error);
+                if let Some(sync_dir) = at::readable_parent(parent).map_err(io)? {
+                    at::sync_parent(&sync_dir).map_err(io)?;
                 }
             }
             Ok(Some(file))
@@ -310,6 +311,7 @@ fn open_child(
     }
 }
 
+/// Create a profile directory and check its custody before syncing its name.
 fn create_child(
     parent: &File,
     leaf: &OsStr,
@@ -317,25 +319,20 @@ fn create_child(
     euid: u32,
     mask: u32,
 ) -> Result<File, ProfileStoreError> {
-    // Pin a syncable parent before making a new link visible. This also
-    // handles the override's parent, which was initially opened for search.
-    let parent =
-        at::directory(parent, OsStr::new(".")).map_err(|error| pre_rename_io(path, error))?;
-    at::make_directory(&parent, leaf, Mode::S_IRWXU).map_err(|error| pre_rename_io(path, error))?;
-    let file = at::directory(&parent, leaf).map_err(|error| unsafe_location(path, &error))?;
-    check_directory(&file, path, euid, mask)?;
-    at::retrying(|| fsync(&parent)).map_err(|error| pre_rename_io(path, error))?;
-    Ok(file)
-}
-
-fn readable_parent(parent: &File, path: &Path) -> Result<Option<File>, ProfileStoreError> {
-    match at::directory(parent, OsStr::new(".")) {
-        Ok(reader) => Ok(Some(reader)),
-        // An existing override can have a search-only parent. Creation
-        // requires a readable parent so it can sync the newly made link.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
-        Err(error) => Err(pre_rename_io(path, error)),
-    }
+    let io = |error| pre_rename_io(path, error);
+    at::create_child(
+        parent,
+        leaf,
+        |parent| {
+            let file =
+                at::directory(parent, leaf).map_err(|error| unsafe_location(path, &error))?;
+            check_directory(&file, path, euid, mask)?;
+            Ok(file)
+        },
+        io,
+        io,
+        |parent| at::sync_parent(parent).map_err(io),
+    )
 }
 
 /// Flush the links of an existing XDG suffix that another save could have
@@ -364,7 +361,7 @@ fn sync_xdg_parents(base: &File, path: &Path, euid: u32) -> Result<(), ProfileSt
         {
             return Ok(());
         }
-        at::retrying(|| fsync(&parent)).map_err(|error| pre_rename_io(path, error))?;
+        at::sync_parent(&parent).map_err(|error| pre_rename_io(path, error))?;
         ancestor = Some(parent);
     }
 }

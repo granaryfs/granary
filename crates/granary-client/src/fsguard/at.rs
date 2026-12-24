@@ -42,6 +42,9 @@ use tests::{renameat, unlinkat};
 
 mod stream;
 
+#[cfg(test)]
+pub(crate) use tests::{FAIL_PARENT_SYNC, PARENT_SYNCS, ParentSync};
+
 const NOFOLLOW: OFlag = OFlag::O_NOFOLLOW.union(OFlag::O_CLOEXEC).union(LARGEFILE);
 
 /// 32-bit glibc's `openat` is the narrow-offset ABI: without
@@ -182,6 +185,46 @@ pub(crate) fn make_directory(parent: &File, name: &OsStr, mode: Mode) -> io::Res
         Ok(()) | Err(Errno::EEXIST) => Ok(()),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Create a private directory, open and check it, then run the caller's parent sync.
+/// Pin a readable parent before mkdir even when the walk holds only search access.
+pub(crate) fn create_child<E>(
+    parent: &File,
+    leaf: &OsStr,
+    open_checked: impl FnOnce(&File) -> Result<File, E>,
+    open_parent_error: impl FnOnce(io::Error) -> E,
+    create_error: impl FnOnce(io::Error) -> E,
+    sync: impl FnOnce(&File) -> Result<(), E>,
+) -> Result<File, E> {
+    let parent = directory(parent, OsStr::new(".")).map_err(open_parent_error)?;
+    make_directory(&parent, leaf, Mode::S_IRWXU).map_err(create_error)?;
+    let file = open_checked(&parent)?;
+    sync(&parent)?;
+    Ok(file)
+}
+
+/// Open a held parent for syncing an existing name, allowing search-only access.
+pub(crate) fn readable_parent(parent: &File) -> io::Result<Option<File>> {
+    match directory(parent, OsStr::new(".")) {
+        Ok(reader) => Ok(Some(reader)),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Sync profile directory entries with plain fsync, including on Apple.
+pub(super) fn sync_parent(parent: &File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::before_parent_sync(parent, ParentSync::Fsync)?;
+    Ok(retrying(|| nix::unistd::fsync(parent))?)
+}
+
+/// Sync directory entries with the same barrier as a store publication.
+pub(crate) fn sync_parent_all(parent: &File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::before_parent_sync(parent, ParentSync::SyncAll)?;
+    parent.sync_all()
 }
 
 /// Open or create a singly linked writable file at a held directory.
