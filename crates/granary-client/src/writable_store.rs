@@ -955,6 +955,7 @@ impl<P: OverlayIo> WritableStore<P> {
         self.check_readiness_inner(true)
     }
 
+    /// Check view or commit-content admission without taking ownership of a publication.
     fn check_readiness_inner(&mut self, commit_content: bool) -> Result<(), CoordinationError> {
         let sync_open = self.sync_admission_open()?;
         let permission = self.permission();
@@ -981,7 +982,11 @@ impl<P: OverlayIo> WritableStore<P> {
                         Operation::Ownership | Operation::Release => true,
                     }
             })
-            || (sync_open && self.publication_unsettled()?)
+            || (sync_open
+                && self
+                    .store
+                    .publications_read_only(self.config.euid)?
+                    .observe_unsettled(&self.config.scope, &self.config.volume)?)
         {
             return Err(refused("WritableRecoveryRequired"));
         }

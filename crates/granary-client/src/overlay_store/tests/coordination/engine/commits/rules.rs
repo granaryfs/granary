@@ -137,6 +137,111 @@ fn abandon_boundary(
         .unwrap();
 }
 
+/// Readiness agrees with durable admission on retained work and invalid evidence.
+#[test]
+fn publication_readiness_keeps_selection_refusals() {
+    use crate::PublicationStoreErrorKind::{Abandoned, Refused, Selection};
+    for case in [
+        "incomplete",
+        "archive",
+        "damage",
+        "foreign",
+        "exhausted",
+        "marker",
+        "archive-marker",
+        "hard-link",
+    ] {
+        let (scratch, _, mut local, _) = serving();
+        local.check_initial_state().unwrap();
+        local.check_readiness().unwrap();
+        let mut record = submission(
+            local.snapshot().scope.clone(),
+            local.writer_uuid(),
+            local.snapshot().root.clone(),
+        );
+        if case == "foreign" {
+            record.scope.credential_context.push(b'x');
+        }
+        local.publication_transaction(|p| p.begin(&record)).unwrap();
+        let expected = match case {
+            "incomplete" => {
+                for result in [
+                    local.check_readiness(),
+                    local.check_initial_state(),
+                    local.check_quiescent(),
+                ] {
+                    assert!(matches!(
+                        result,
+                        Err(CoordinationError::Refused("WritableRecoveryRequired"))
+                    ));
+                }
+                continue;
+            }
+            "archive" => {
+                abandon_boundary(&mut local, &record);
+                (
+                    Abandoned,
+                    "abandoned publication; explicit new acknowledgement required",
+                )
+            }
+            "damage" => {
+                let path = &publication_files(&scratch.0)[0].0;
+                crate::OverlayDisk::new(&scratch.0, config(&scratch.0).euid)
+                    .write_at(path, 0, b"bad")
+                    .unwrap();
+                (Refused, "invalid retained submission: magic")
+            }
+            "foreign" => (Selection, "non-complete publication under another scope"),
+            "marker" | "archive-marker" | "hard-link" => {
+                if case == "archive-marker" {
+                    abandon_boundary(&mut local, &record);
+                }
+                let files = publication_files(&scratch.0);
+                assert_eq!(files.len(), 1, "{case}: publication file count");
+                let path = &files[0].0;
+                if case == "hard-link" {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "plant a second link outside the scratch publication tree"
+                    )]
+                    std::fs::hard_link(path, scratch.0.join("live-record-link")).unwrap();
+                } else {
+                    let dir = crate::fsguard::open_directory(&scratch.0).unwrap();
+                    crate::fsguard::at::unlink_file(&dir, crate::store::MARKER_NAME.as_ref())
+                        .unwrap();
+                }
+                for result in [local.check_readiness(), local.check_initial_state()] {
+                    let Err(CoordinationError::Publication(error)) = result else {
+                        panic!("{case}: {result:?}");
+                    };
+                    assert_eq!((error.kind, &error.path), (Refused, path), "{case}");
+                }
+                continue;
+            }
+            "exhausted" => {
+                record.generation = u64::MAX;
+                local
+                    .publication_transaction(|p| {
+                        p.inject_selected_for_test(&record.scope, &record.volume, Some(&record))
+                    })
+                    .unwrap();
+                (Refused, "generation exhausted")
+            }
+            _ => unreachable!(),
+        };
+        for result in [
+            local.check_readiness(),
+            local.check_initial_state(),
+            local.check_quiescent(),
+        ] {
+            let Err(CoordinationError::Publication(error)) = result else {
+                panic!("{case}: {result:?}");
+            };
+            assert_eq!((error.kind, error.reason.as_str()), expected, "{case}");
+        }
+    }
+}
+
 fn recover_boundary(
     mut local: WritableStore<SimIo>,
     io: &SimIo,

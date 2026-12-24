@@ -1611,6 +1611,65 @@ async fn landed_replay_store() -> (Scratch, Vec<u8>, WritableStore<SimIo>) {
     (scratch, landed, local)
 }
 
+/// Land one publication with the engine still attached and admission open.
+async fn completed_commit() -> Fixture {
+    let f = Fixture::new().await;
+    f.create("file", b"data");
+    published::commit_all(&f, 70).await;
+    assert!(budget::saved(&f).is_complete());
+    assert!(f.store.lock().unwrap().sync_admission_open().unwrap());
+    f
+}
+
+/// Readiness must leave both the completed generation and leftover temporaries untouched.
+#[tokio::test]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "compare publication files in the fixture's scratch root"
+)]
+async fn publication_readiness_preserves_the_completed_record() {
+    use crate::publication_store::PUBLICATION_SYNC_COUNT;
+    let f = completed_commit().await;
+    let record = budget::saved(&f);
+    let leftover = publication_files(&f._scratch.0)[0]
+        .0
+        .with_extension("sub.tmp-9");
+    crate::overlay_discard::tests::put(&leftover, b"leftover");
+    let before = publication_files(&f._scratch.0);
+    let mut local = f.store.lock().unwrap();
+    let syncs = PUBLICATION_SYNC_COUNT.get();
+    for _ in 0..200 {
+        local.check_readiness().unwrap();
+    }
+    drop(local);
+    let after = budget::saved(&f);
+    assert_eq!(
+        (after.generation, PUBLICATION_SYNC_COUNT.get() - syncs),
+        (record.generation, 0)
+    );
+    assert!(changed_files(&before, &publication_files(&f._scratch.0)).is_empty());
+    f.store.lock().unwrap().check_quiescent().unwrap();
+    assert!(PUBLICATION_SYNC_COUNT.get() > syncs);
+}
+
+/// A failed durability barrier must still stop shutdown but cannot poison a readiness read.
+#[tokio::test]
+async fn publication_readiness_needs_no_file_sync() {
+    let f = completed_commit().await;
+    let mut local = f.store.lock().unwrap();
+    local.check_readiness().unwrap();
+    local.fail_publication_file_sync_for_test(true);
+    let ready = local.check_readiness();
+    local.fail_publication_file_sync_for_test(false);
+    let retry = local.check_readiness();
+    assert!(
+        ready.is_ok() && retry.is_ok(),
+        "ready={ready:?}, retry={retry:?}"
+    );
+    local.fail_publication_file_sync_for_test(true);
+    assert_eq!(sync_failure(local.check_quiescent()), Some((false, true)));
+}
+
 type Classified = (Result<bool, String>, Result<bool, String>);
 
 /// What one pass of the landed-replay wait loop and one landing refresh each
