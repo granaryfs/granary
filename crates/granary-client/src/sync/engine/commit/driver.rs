@@ -14,7 +14,8 @@ use crate::{
     AuthorityTransport, CommitResult, PublicationHandle, PublicationJournal, PublicationOutcome,
     PublicationResult, PublicationStoreError, PublicationStoreErrorKind, PublishResponse,
     RecoveryDelay, RecoveryError, RecoveryIntent, RecoveryParts, ServiceReason,
-    http_store::seam_deadline, recovery::MAX_UNAVAILABLE_EXEMPTIONS,
+    http_store::seam_deadline,
+    recovery::{CommitAttemptBudget, MAX_UNAVAILABLE_EXEMPTIONS},
 };
 use granary_core::{
     grainsource::GrainSourceError,
@@ -951,15 +952,13 @@ where
         self.verify_commit_record(&record, &lane.entries, deadline, conflict, None)
             .await
             .map_err(|error| self.commit_error(error, lane))?;
-        let attempts_at_start = if record.is_complete() {
+        let budget = if record.is_complete() {
             // Landing readback can resume after the attempt frames have been retired.
-            0
+            None
         } else {
-            self.local(|local| {
-                Ok(local
-                    .commit_progress(lane.serial, lane.publication)?
-                    .attempts)
-            })?
+            let progress =
+                self.local(|local| local.commit_progress(lane.serial, lane.publication))?;
+            Some(CommitAttemptBudget::new(progress.attempts, &record))
         };
         let intent = match drive {
             CommitDrive::Direct(intent)
@@ -981,7 +980,7 @@ where
             self.runtime.as_ref(),
             deadline,
             Box::pin(crate::recovery::resume_store_publication(
-                parts, &handle, intent, writer,
+                parts, &handle, intent, writer, budget,
             )),
         )
         .await?
@@ -1026,17 +1025,16 @@ where
         let retained = self.local(|local| local.commit_record(lane.serial, lane.publication))?;
         if result.admission_error().is_none()
             && !crate::recovery::deferred_answer_pending(&retained)
-            && crate::recovery::charged_attempts(
-                self.local(|local| {
-                    Ok(local
-                        .commit_progress(lane.serial, lane.publication)?
-                        .attempts)
-                })?,
-                attempts_at_start,
-                &retained,
-            ) >= u64::from(crate::recovery::DISPATCH_ATTEMPTS)
         {
-            result.outcome = PublicationOutcome::Exhausted;
+            let attempts = self
+                .local(|local| local.commit_progress(lane.serial, lane.publication))?
+                .attempts;
+            let charged = budget.map_or(attempts, |budget| {
+                budget.charged_attempts(attempts, &retained)
+            });
+            if charged >= u64::from(crate::recovery::DISPATCH_ATTEMPTS) {
+                result.outcome = PublicationOutcome::Exhausted;
+            }
         }
         let terminal = if result.outcome == PublicationOutcome::Exhausted {
             self.local(|local| local.exhaust_commit(lane.serial, lane.boundary, lane.publication))?;

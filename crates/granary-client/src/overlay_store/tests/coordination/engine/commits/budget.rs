@@ -322,49 +322,107 @@ async fn commit_outage_window_gates_repeated_published_fsync_and_shutdown_takeov
     }
 }
 
+/// Checks the eight-charge fence across outage replies, restarts and window expiry.
 #[tokio::test]
-async fn commit_outage_window_expires_across_takeover_and_reaches_charged_fence() {
-    let f = Fixture::new().await;
+async fn commit_unavailable_exemptions_preserve_eight_charged_attempts() {
     let options = super::published::bounded(Duration::from_mins(40));
-    let lane = f
-        .engine
-        .construct_commit(options, &mut Entropy(70))
-        .await
-        .unwrap();
-    f.remote
-        .publication_plan
-        .lock()
-        .unwrap()
-        .extend([PublishPlan::Unavailable; 17]);
-    for _ in 0..8 {
-        let result = drive(&f, &lane, &mut Delay).await;
-        assert_eq!(result.outcome, PublicationOutcome::Pending);
-        advance_outage(Duration::from_mins(1)).await;
+    for (label, timeouts_before_503, restart, expire) in [
+        ("expired window", &[0; 8][..], false, true),
+        ("saved and new exemptions", &[0, 7][..], false, false),
+        ("one drive", &[7][..], false, false),
+        ("restart after the answer", &[7][..], true, false),
+        (
+            "503s before, between and after timeouts",
+            &[0, 3, 4][..],
+            false,
+            false,
+        ),
+    ] {
+        let mut f = Fixture::new().await;
+        let mut lane = f
+            .engine
+            .construct_commit(options, &mut Entropy(70))
+            .await
+            .unwrap();
+        let mut sent = 0;
+        for (index, &timeouts) in timeouts_before_503.iter().enumerate() {
+            {
+                let mut plan = f.remote.publication_plan.lock().unwrap();
+                plan.extend(std::iter::repeat_n(PublishPlan::Timeout, timeouts));
+                plan.push_back(PublishPlan::Unavailable);
+            }
+            let result = drive(&f, &lane, &mut Delay).await;
+            sent += timeouts + 1;
+            let record = saved(&f);
+            assert_eq!(
+                (
+                    result.outcome,
+                    f.remote.publication_sends.lock().unwrap().len(),
+                    usize::from(record.unavailable_exemptions),
+                    record
+                        .last_response
+                        .as_ref()
+                        .map(|a| (a.status, a.token.as_slice())),
+                    journal(&f).state.commit_progress(&record.publication_id),
+                    f.store.lock().unwrap().sync_admission_open().is_ok(),
+                ),
+                (
+                    PublicationOutcome::Pending,
+                    sent,
+                    index + 1,
+                    Some((503, b"unavailable".as_slice())),
+                    Some(codec::CommitProgress {
+                        attempts: u64::try_from(sent).unwrap(),
+                        fenced: false,
+                    }),
+                    true,
+                ),
+                "{label}: saved 503 after {sent} sends"
+            );
+            advance_outage(Duration::from_mins(1)).await;
+        }
+        if restart {
+            f = f.restart().await;
+            lane = f.engine.recover_commit(options).unwrap();
+        }
+        if expire {
+            advance_outage(Duration::from_mins(23)).await;
+        }
+        let (answer, waits) = if expire {
+            (PublishPlan::Unavailable, 7)
+        } else {
+            (PublishPlan::Timeout, 0)
+        };
+        f.remote
+            .publication_plan
+            .lock()
+            .unwrap()
+            .extend([answer; 9]);
+        let mut delay = CeilingDelay::default();
+        let result = drive(&f, &lane.clone(), &mut delay).await;
+        let record = saved(&f);
+        let fence_at = timeouts_before_503.len() + 8;
+        assert_eq!(
+            (
+                result.outcome,
+                usize::from(record.unavailable_exemptions),
+                f.remote.publication_sends.lock().unwrap().len(),
+                delay.0.len(),
+                journal(&f).state.commit_progress(&record.publication_id),
+            ),
+            (
+                PublicationOutcome::Exhausted,
+                timeouts_before_503.len(),
+                fence_at,
+                waits,
+                Some(codec::CommitProgress {
+                    attempts: u64::try_from(fence_at).unwrap(),
+                    fenced: true,
+                })
+            ),
+            "{label}: eighth charged attempt"
+        );
     }
-    advance_outage(Duration::from_mins(23)).await;
-    let mut delay = CeilingDelay::default();
-    let result = drive(&f, &lane.clone(), &mut delay).await;
-    let record = saved(&f);
-    assert_eq!(
-        (
-            outcome(&result),
-            record.unavailable_exemptions,
-            f.remote.publication_sends.lock().unwrap().len(),
-            delay.0.len(),
-            journal(&f).state.commit_progress(&record.publication_id)
-        ),
-        (
-            "Exhausted".to_owned(),
-            8,
-            16,
-            7,
-            Some(codec::CommitProgress {
-                attempts: 16,
-                fenced: true
-            })
-        ),
-        "expiry checked on the cloned lane after eight exempt sends"
-    );
 }
 
 #[tokio::test]

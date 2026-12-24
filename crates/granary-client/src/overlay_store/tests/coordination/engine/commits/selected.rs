@@ -1247,6 +1247,7 @@ async fn resume(
         &handle,
         RecoveryIntent::ExplicitRecovery,
         WRITER,
+        None,
     )
     .await
 }
