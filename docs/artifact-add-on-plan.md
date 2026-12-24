@@ -196,8 +196,8 @@ rerun all gates together on the final binary, bundle and deployment
 configuration.
 
 Have an independent reviewer check the final commit and another check the
-combined evidence before declaring the pilot supported. Link dependencies
-on [versioned mounts #132](https://github.com/granaryfs/granary/issues/132).
+combined evidence before declaring the pilot supported. The pilot serves
+pinned releases and does not depend on versioned mounts.
 Keep fleet load and measurement reproducibility under
 [#157](https://github.com/granaryfs/granary/issues/157) and
 [#153](https://github.com/granaryfs/granary/issues/153), respectively.

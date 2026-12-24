@@ -22,7 +22,8 @@ development may change.
 
 - Clients mount on Linux today, read-only or writable. The `gran` CLI also
   builds and runs on macOS, without mounting.
-- Each server names its own volumes. A shared namespace is exploratory.
+- Each server names its own volumes. Common mount paths from local configuration
+  are planned; server discovery is exploratory.
 - A read-only mount serves the publication selected at startup until you
   remount it. Use `--seq` to select a specific publication.
 - The mount handles one filesystem request at a time.
@@ -32,8 +33,9 @@ development may change.
   endpoints serving a pinned release. [#175](https://github.com/granaryfs/granary/issues/175)
   Automated regional replication is exploratory.
 - Operators can configure an origin shield for standalone, read-only S3
-  serving. The open issue tracks enabling it by configuration in the shipped
-  `granary-server` and reproducing measurements from a clean release checkout.
+  serving. It uses one signed release, chosen at server start. The open issue
+  tracks publishing the benchmark and reproducing the results from a clean
+  release checkout.
   [Origin shield setup](docs/operating-the-server.md#origin-shield)
   · [#199](https://github.com/granaryfs/granary/issues/199)
 - Conservative collection of unreferenced data is tracked for qualification on
@@ -62,24 +64,41 @@ development may change.
   [Milestone #6](https://github.com/granaryfs/granary/milestone/6)
   · [#108](https://github.com/granaryfs/granary/issues/108)
 
+- **Browse published revisions in `gran explore`.** Open a chosen published
+  sequence in a terminal without mounting it, with trust and history
+  indicators, folder navigation and on-demand file previews.
+  [#93](https://github.com/granaryfs/granary/issues/93)
+  · [Milestone #9](https://github.com/granaryfs/granary/milestone/9) stays open
+  for one Escape key bug, [#374](https://github.com/granaryfs/granary/issues/374).
+
 ### Next
 
-1. **Pilot versioned read-only mounts.** Establish the Linux baseline and
-   qualify opt-in access to newer signed publications through `latest` and to
-   retained sequences through `@seq`. Check coherent open traversals, refusal
-   of unverified or conflicting heads and stale reporting when the mount
-   serves last-verified data during an outage. Ordinary read-only mounts stay
-   pinned.
-   [Milestone #8](https://github.com/granaryfs/granary/milestone/8)
-   · [#132](https://github.com/granaryfs/granary/issues/132)
-2. **Browse published revisions in `gran explore`.** Qualify selection of a
-   published sequence, trust and history indicators, folder navigation and
-   on-demand file previews in a terminal without mounting the revision.
-   [Milestone #9](https://github.com/granaryfs/granary/milestone/9)
-   · [#93](https://github.com/granaryfs/granary/issues/93)
+1. **Scale volumes to millions of files.** Measure where publishing and
+   mounting fail as file counts, folder sizes, new data and history grow. Then
+   reduce repeated checks of unchanged data and bound the memory that publishing
+   needs.
+   [#369](https://github.com/granaryfs/granary/issues/369)
+2. **Serve concurrent verified reads.** Check bounded concurrency and
+   independent cancellation while preserving coherent open views and keeping
+   cached reads and metadata responsive during blocked cold reads.
+   [Milestone #15](https://github.com/granaryfs/granary/milestone/15)
+   · [#217](https://github.com/granaryfs/granary/issues/217)
+3. **Common mount paths.** Let each Linux machine mount its configured read-only
+   volumes at `/gran/<organization>/<volume>`, such as `/gran/example.com/tools`.
+   Organization names, server addresses, TLS pins and publisher keys come from
+   local configuration.
+   [Milestone #25](https://github.com/granaryfs/granary/milestone/25)
 
 ### Planned
 
+- **Pilot versioned read-only mounts.** Establish the Linux baseline and
+  qualify opt-in access to newer signed publications through `latest` and to
+  retained sequences through `@seq`. Check coherent open traversals, refusal
+  of unverified or conflicting heads and stale reporting when the mount
+  serves last-verified data during an outage. Ordinary read-only mounts stay
+  pinned.
+  [Milestone #8](https://github.com/granaryfs/granary/milestone/8)
+  · [#132](https://github.com/granaryfs/granary/issues/132)
 - **Qualify read performance on Linux.** Reproduce cold, warm and sparse
   reads of signed, pinned artifacts. Check output correctness, compatibility and
   resource limits, and record rollout decisions for read and cache changes.
@@ -87,7 +106,7 @@ development may change.
 - **Pilot opt-in Linux artifact distribution.** Qualify pinned HTTPS releases
   with stock Nix and APT clients using their native trust checks. Rehearse
   rollout, rollback, manually switched read endpoints and restoration of a
-  single active publication authority. The pilot depends on versioned mounts.
+  single active publication authority.
   [Milestone #11](https://github.com/granaryfs/granary/milestone/11)
 - **Baseline hardening and operator consistency.** Verify safe directory
   iteration, fix shared behavior and validation needed for release, record
@@ -103,10 +122,6 @@ development may change.
   release meets the gates for packages, provenance, support, upgrade and
   rollback, restoration, endurance and required CI.
   [Milestone #14](https://github.com/granaryfs/granary/milestone/14)
-- **Serve concurrent verified reads.** Check bounded concurrency and independent
-  cancellation while preserving coherent open views and keeping cached reads
-  and metadata responsive during blocked cold reads.
-  [Milestone #15](https://github.com/granaryfs/granary/milestone/15)
 - **Native mount feasibility.** Use filesystem mechanisms provided by the
   target operating system. Evaluate Windows SMB routing and containment, FSKit
   packaging, entitlements and helper communication, and the macOS inbox NFS
@@ -157,10 +172,11 @@ development may change.
   publication, revocation and recovery has no milestone yet. Tracked work
   covers [enrollment and revocation](https://github.com/granaryfs/granary/milestone/17)
   and [manual authority restoration](https://github.com/granaryfs/granary/issues/175).
-- **Shared namespace and cells.** Exploratory, with no milestone yet. A cell
-  could give an organisation common mount paths such as
-  `/gran/example.com/<volume>/`, with DNS SVCB for server discovery and a pinned
-  Ed25519 cell key.
+- **Server discovery and cells.** Exploratory, with no milestone yet. A cell
+  could let clients find an organization's servers through DNS SVCB records and
+  trust them through a pinned Ed25519 cell key.
+  [Common mount paths](https://github.com/granaryfs/granary/milestone/25) do not
+  depend on it.
 - **Shared-write ACLs.** Exploratory, with no milestone yet. Directory ACLs
   would control what independently enrolled writers can change on a volume.
 - **Broader Active Directory integration.** Exploratory, with no milestone yet.
