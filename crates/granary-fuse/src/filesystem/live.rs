@@ -52,7 +52,8 @@ fn directory_rows<B: MountBackend>(
 type CookieRow<'a> = (u64, Vec<u8>, &'a OverlayMetadata);
 
 impl<B: MountBackend> GranaryFs<B> {
-    fn live_path(inner: &MountInner<B>, ino: u64) -> Result<Vec<Name>, ReplyError> {
+    /// Resolves an attached inode to its validated path components.
+    pub(super) fn live_path(inner: &MountInner<B>, ino: u64) -> Result<Vec<Name>, ReplyError> {
         let (path, _, _) = inner.inodes.resolve(ino).map_err(errno)?;
         if !inner.inodes.attached(ino) {
             return Err(fuser::Errno::ENOENT.into());

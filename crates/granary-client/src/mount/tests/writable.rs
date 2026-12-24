@@ -3089,6 +3089,7 @@ fn writable_owned_query_seam_matches_whole_tree_projection_without_namespace_cop
     backend.overlay_close(object).unwrap();
 }
 
+/// Checks target admission, journal capture and replay of opaque symlink bytes.
 #[test]
 fn writable_objects_symlink_capture_target_and_replay() {
     use granary_core::overlay_journal::{CreateKind, Record};
@@ -3119,14 +3120,16 @@ fn writable_objects_symlink_capture_target_and_replay() {
         proof.backend_for_test().overlay_readlink(&path).unwrap(),
         target.as_bytes()
     );
-    assert_eq!(
-        proof.backend_for_test().overlay_mutate(M::Symlink {
-            path: &path,
-            target: &target
-        }),
-        Err(granary_fuse::WriteError::Exists)
-    );
     let over = granary_core::manifest::SymlinkTarget::new(vec![b'x'; 4096]).unwrap();
+    for target in [&target, &over] {
+        assert_eq!(
+            proof.backend_for_test().overlay_mutate(M::Symlink {
+                path: &path,
+                target
+            }),
+            Err(granary_fuse::WriteError::Exists)
+        );
+    }
     assert_eq!(
         proof.backend_for_test().overlay_mutate(M::Symlink {
             path: &handler_path(b"over"),
@@ -3152,6 +3155,14 @@ fn writable_objects_symlink_capture_target_and_replay() {
         proof.backend_for_test().overlay_readlink(&path).unwrap(),
         target.as_bytes(),
         "replay must retain exact opaque target bytes"
+    );
+    let limit = granary_core::manifest::SymlinkTarget::new(vec![b'x'; 4095]).unwrap();
+    assert_eq!(
+        proof.backend_for_test().overlay_mutate(M::Symlink {
+            path: &handler_path(b"limit"),
+            target: &limit,
+        }),
+        Ok(())
     );
 }
 
