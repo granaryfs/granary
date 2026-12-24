@@ -140,52 +140,18 @@ REQUIRED_SOURCES=(
   "$SRC/sink.rs"
 )
 
-# The ONLY two files permitted to hold a real standard-stream handle, each
-# with the reason it is permitted. A file is named here or it fails — this
-# is not an occurrence COUNT, because a count is satisfied by a new write
-# appearing in an old file, which is precisely the regression that matters
-# most. The list is named for stderr because stderr is what both files
-# actually hold; it governs `io::stdout` too, and neither file has one.
+# Only these files may hold a real standard-stream handle. The list
+# covers both stderr and stdout. It names files instead of counting
+# handles, because a count still matches when a new write replaces an old one.
 #
-#   sink.rs   the lossy sink itself. Its writer thread is the one place in
-#             the process that may block on stderr, and it is a plain
-#             `std::thread` outside the runtime for exactly that reason.
-#   main.rs   `startup_failure` only. It writes DIRECTLY and deliberately
-#             (see its own doc comment): every startup failure exits the
-#             same EXIT_STARTUP_FAILED, so the reason string is the only
-#             discriminator an operator has, and `std::process::exit` kills
-#             the sink's queued line with the process. Bounded on a helper
-#             thread so a wedged stderr cannot hang a server that never
-#             served. Shutdown observability is the exit CODE;
-#             this diagnostic reports a startup failure.
-#   serve.rs  `write_wire_snapshot`, on the SAME `startup_failure`
-#             reasoning at the OTHER end of the process: it runs strictly
-#             AFTER `runtime.block_on` returns — every worker is idle, so
-#             the backpressure rule keeping ordinary request logging off
-#             the direct stderr path does not apply here — and strictly
-#             BEFORE `std::process::exit`, which kills the sink's queued
-#             line with the process exactly as it does at startup. A
-#             refused wire-snapshot write does not change the exit code
-#             (the drain itself succeeded, which is what `EXIT_DRAINED`
-#             records), so this line is the only place the reason is
-#             visible at all.
-#
-#             It is now HELPER-THREAD-BOUNDED, the
-#             same `STARTUP_REPORT_BOUND` shape `main.rs`'s own write
-#             uses, and for the same reason rather than a copied
-#             mechanism. Sitting "behind an operator-supplied path that
-#             must already exist as a directory" does not make the write
-#             safe unbounded: a PRE-EXISTING SNAPSHOT DESTINATION is
-#             exactly the input that reaches this line at all (`write_
-#             server_snapshot` refuses `AlreadyExists`), and that is an
-#             ordinary operator mistake, not a privileged one; nothing
-#             about "operator-supplied" bounds how full stderr's pipe
-#             is when the write happens. Unbounded, a wedged stderr here
-#             does not just lose the diagnostic — it blocks the thread
-#             that was about to call `std::process::exit`, so a drain
-#             that earned `EXIT_DRAINED` would hang instead of exiting.
-#             Bounded, the wedged case still costs only the bound before
-#             falling through to the same exit.
+#   sink.rs   The lossy tracing sink drains its queue on a dedicated
+#             thread so backpressure cannot block a runtime worker.
+#   main.rs   The command line supplies the verbs' standard streams
+#             and writes demo output before serving.
+#   serve.rs  `report_bounded` writes final diagnostics on a separate
+#             thread. Process exit can lose a queued line, and a full
+#             pipe must not hold up exit indefinitely. This includes
+#             snapshot refusals, which leave the clean drain code intact.
 ALLOWED_STDERR=(
   "$SRC/sink.rs"
   "$SRC/main.rs"
@@ -449,11 +415,9 @@ done
 echo "   ok: ${#REQUIRED_SOURCES[@]} named files present"
 
 # ---- 1. no direct standard-stream macro anywhere in the crate ------------
-# No allowlist and no exceptions. Nothing in this crate has ever needed one,
-# `startup_failure` included — it holds a handle explicitly so the write can
-# be put on a thread the process may walk away from, which `eprintln!`
-# cannot do. The needle set and its two deliberate omissions are argued in
-# the header; read that before adding or removing one.
+# No allowlist and no exceptions. Even final diagnostics use an explicit
+# handle so the writer can ignore I/O failures and the caller can bound
+# its wait. The header explains the needles and deliberate omissions.
 #
 # `eprint!` is a substring of nothing here but contains `print!`, so the
 # `print!` needle would find it anyway. Both are listed because a gate that
