@@ -447,7 +447,7 @@ async fn plant(store: &FakeSeam) {
 /// right, the body is far inside the cap, the target parses — so the
 /// only thing that can separate the two profiles' answers is the one
 /// §13.5 says separates them.
-fn not_a_decodable_bin() -> Vec<u8> {
+pub(crate) fn not_a_decodable_bin() -> Vec<u8> {
     vec![0xa5_u8; 100]
 }
 
@@ -466,8 +466,8 @@ fn bin_of(grains: &[Vec<u8>]) -> Vec<u8> {
     encode_bin(&frames).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// A small valid bin: the router-switch row's positive.
-fn valid_bin() -> Vec<u8> {
+/// A small valid bin with three grains.
+pub(crate) fn valid_bin() -> Vec<u8> {
     bin_of(&[
         b"the first grain of a real bin".to_vec(),
         b"the second grain of a real bin".to_vec(),
@@ -533,7 +533,8 @@ fn heavy_bin() -> Vec<u8> {
     bin_of(&grains)
 }
 
-fn target_for(body: &[u8]) -> String {
+/// The bin target addressed by the body's own digest.
+pub(crate) fn target_for(body: &[u8]) -> String {
     format!("/bin/{}", GrainId::of(body).digest_hex())
 }
 

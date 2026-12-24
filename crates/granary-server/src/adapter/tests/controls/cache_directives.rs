@@ -78,10 +78,6 @@ fn with_epoch<B>(mut request: Request<B>, epoch_hex: &str) -> Request<B> {
     request
 }
 
-fn body(bytes: Vec<u8>) -> Full<Bytes> {
-    Full::new(Bytes::from(bytes))
-}
-
 /// The authority venue's served volume, under the adapter's empty base.
 fn target(suffix: &str) -> String {
     format!("/volume/{}/{suffix}", fixture::volume().as_str())

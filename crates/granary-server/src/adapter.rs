@@ -255,7 +255,7 @@ use crate::admission::{
     AdmissionMode, Admitted, Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead,
     admit_service, is_authority_target, is_intent_target, is_publish_target, is_status_target,
 };
-use crate::handlers::{RangeFuture, RangeReader, dispatch_with_reader};
+use crate::handlers::{RangeFuture, RangeReader, VerifyPermit, dispatch_with_reader};
 use crate::policy::VerifyPolicy;
 use crate::wire::{Outcome, Resource, ResponseBody, Status};
 
@@ -475,26 +475,19 @@ pub(crate) const WRITE_BODY_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// relations are asserted below rather than remembered.
 pub(crate) const WRITE_BUDGET_GRANULE_BYTES: u64 = 64 * 1024;
 
-/// How long an admitted write may wait for a verify permit before it is
-/// shed `503` + `unavailable` (§5.10).
+/// How long an admitted bin upload may wait for a verify permit before
+/// it is shed `503` + `unavailable` (§5.10). The read pool uses the same wait.
 ///
-/// **An acquire with no bound is not a bound.** The permit is
-/// deliberately smaller than the connection count, so a saturated server
-/// makes the next write queue — and the queue is drawn from every write
-/// the budget admits, which is thousands once the charge is what
-/// arrived rather than the kind's worst case. A request parked there
-/// holds the bytes it already read, its connection and its place in the
-/// drain, for however long the whole queue ahead of it takes.
+/// Thousands of small bins can fit in the write budget. Each queued
+/// upload holds its bytes and connection while it waits for a verifier.
 ///
-/// **Half [`SHUTDOWN_DEADLINE`], and that is the derivation.**
-/// Verification is bounded work (the ingest decompressed-sum limit sees
-/// to that), so a write that takes the permit at the last legal moment
-/// still has the other half of the deadline for the verify that follows.
-/// A queue that has not cleared in five seconds is a server that is CPU
-/// saturated rather than momentarily busy, and §5.10's `unavailable` is
-/// the honest answer to that — telling the client to come back costs it
-/// a re-upload, and waiting costs it the same re-upload after a much
-/// longer silence.
+/// The queue gets half [`SHUTDOWN_DEADLINE`]. Even a request that takes
+/// its permit at the last moment has the other half for the work that
+/// follows. Five seconds in the verify queue signals CPU saturation.
+/// Refusing now costs the client the same re-upload, only sooner.
+///
+/// Verification and storage share the dispatch deadline. The queue
+/// and dispatch each race the drain.
 pub(crate) const VERIFY_PERMIT_MAX_WAIT: Duration = Duration::from_secs(5);
 
 const _: () = {
@@ -513,8 +506,8 @@ const _: () = {
     // is derived from rather than restated as a number.
     assert!(
         VERIFY_PERMIT_MAX_WAIT.as_secs() <= SHUTDOWN_DEADLINE.as_secs() / 2,
-        "a write that takes the permit at the last legal moment must still \
-         have the deadline's other half for the verify that follows"
+        "a request that takes its permit at the last moment must still \
+         have the shutdown deadline's other half for the work that follows"
     );
 };
 
@@ -778,6 +771,9 @@ const _: () = {
     );
 };
 
+// Move the permit itself into the handler so it can release the slot before storage.
+impl VerifyPermit for Option<SemaphorePermit<'_>> {}
+
 /// The ceiling on [`verify_permits`],
 /// however many workers a host has.
 ///
@@ -796,9 +792,13 @@ pub(crate) const VERIFY_PERMITS_MAX: usize = 4;
 /// connection's worker — `spawn_blocking` is banned and there
 /// is no clock the hashing loop could read to yield against — so a
 /// verify OCCUPIES a worker for as long as it runs, up to a few seconds
-/// on a maximal bin. The write-body budget bounds the MEMORY eight concurrent
-/// writes hold and says nothing about the CPU they occupy; on a
-/// small-vCPU host every worker can be inside a verify at once, and then
+/// on a maximal bin. The write-body budget bounds the bytes held through
+/// storage, including up to eight maximal bins. After the permit returns,
+/// the S3 client synchronously hashes the whole payload with SHA-256 for
+/// signing, bounded by that byte budget and the worker count.
+///
+/// Without a separate CPU bound on verification, every worker on a
+/// small-vCPU host can be inside a verify at once, and then
 /// nothing answers a read, nothing fires a timer, and both ten-second
 /// deadlines in `granary_net::accept` burn while the process looks
 /// healthy.
@@ -1806,13 +1806,8 @@ struct Bounds<'a> {
     /// Also separate from the verify permit above — that one bounds
     /// inline CPU, this one bounds uncharged buffers.
     read_permits: &'a Semaphore,
-    /// How long a write may wait for one of them.
-    ///
-    /// ONE wait for BOTH queues, and the derivation is the same for each:
-    /// half the shutdown deadline, so a request that takes its permit at
-    /// the last legal moment still has the deadline's other half for the
-    /// work that follows. A second constant would only be a second thing
-    /// to get out of step.
+    /// Both queues use the same wait so even a last-moment acquisition
+    /// leaves half the shutdown deadline for the read or write.
     permit_wait: Duration,
     /// How long ONE seam dispatch may take, or `None` for a store
     /// that cannot stop answering. Carried here rather than as a ninth
@@ -1879,7 +1874,7 @@ pub struct GrainService<R> {
     verify_permits: Arc<Semaphore>,
     /// SHARED: how many ranged reads are inside the store at once.
     read_permits: Arc<Semaphore>,
-    /// How long a write may wait for one of them before it is shed. A
+    /// How long a request may wait in either queue before it is shed. A
     /// field only so a row can drive the shed without spending the
     /// shipped bound; the production constructor names the constant.
     permit_wait: Duration,
@@ -2187,8 +2182,8 @@ impl<R> GrainService<R> {
     /// stop answering".** An in-process store answers from a `BTreeMap`
     /// and a deadline on it would fire on a loaded test machine and on
     /// nothing else; a NETWORK store can hang indefinitely, and a
-    /// request that hangs with it holds a connection, a write charge and
-    /// a verify permit for as long as the peer will wait. The
+    /// stalled upload holds a connection and its write charge even
+    /// after the handler releases the verify permit. The
     /// composition root that CHOSE the store supplies the value, because
     /// that is the only layer that knows which of the two it built.
     ///
@@ -2933,6 +2928,7 @@ where
     .await
 }
 
+/// Route an admitted request under the read or write bounds for its operation.
 #[expect(
     clippy::too_many_arguments,
     reason = "Admitted request parts share the adapter lifetime"
@@ -3082,11 +3078,7 @@ where
             // that stopped answering — and reads are the arm an
             // unauthenticated peer reaches most cheaply.
             let outcome = dispatch_within(
-                store,
-                range_reader,
-                admitted,
-                Vec::new(),
-                policy,
+                dispatch_with_reader(store, admitted, Vec::new(), policy, range_reader, None),
                 bounds.dispatch_deadline,
                 &mut bounds.draining,
             )
@@ -3287,7 +3279,7 @@ async fn shed_then_drain<T, B: Body + Unpin>(
 ///    into the forced exit.
 /// 5. Publish submits to the authority under the dispatch deadline and
 ///    the drain race, then returns its answer. Other writes acquire the
-///    verify permit only where a verify will happen, AFTER
+///    verify permit only where verification is required, AFTER
 ///    the content is in hand and BEFORE the seam call — and bounded,
 ///    because a queue drawn from every write the budget admits is not
 ///    something a request may join indefinitely while holding its bytes.
@@ -3296,9 +3288,9 @@ async fn shed_then_drain<T, B: Body + Unpin>(
 ///    seam and not the one inside it, and a store that stops answering
 ///    is exactly where a request is parked when a SIGTERM arrives.
 ///
-/// **Everything acquired is RAII.** The charge and the permit are
-/// locals; every one of this function's exits — including the future
-/// being dropped mid-await when the peer disappears — releases both.
+/// The write charge stays here through dispatch. The bin handler owns
+/// the verify permit through verification and releases it before storage.
+/// Dropping the request releases whichever guards it still holds.
 ///
 /// **The tear-down signal is on exactly the arms that leave content
 /// UNREAD**, which is §5.5's own rule and not a per-status table: a
@@ -3460,8 +3452,8 @@ where
         return render(outcome.refused_on(resource), Drain::Drained);
     }
 
-    // 5 — the verify permit, on exactly the requests that verify.
-    let _permit = if verifies(admitted, policy) {
+    // 5 — the verify permit, on requests subject to verification.
+    let verify_permit = if verifies(admitted, policy) {
         match timeout(
             bounds.permit_wait,
             until_draining(&mut bounds.draining, bounds.permits.acquire()),
@@ -3483,11 +3475,7 @@ where
     };
 
     let outcome = dispatch_within(
-        store,
-        None,
-        write.admitted,
-        content,
-        policy,
+        dispatch_with_reader(store, write.admitted, content, policy, None, verify_permit),
         bounds.dispatch_deadline,
         &mut bounds.draining,
     )
@@ -3579,22 +3567,15 @@ pub(crate) async fn publication_reply(
     clippy::disallowed_methods,
     reason = "dispatch expiry uses the same monotonic clock as the runtime timer"
 )]
-async fn dispatch_within<R: RootStore + BinStore>(
-    store: &R,
-    range_reader: Option<RangeReader<R>>,
-    admitted: Admitted<'_>,
-    content: Vec<u8>,
-    policy: VerifyPolicy,
+async fn dispatch_within(
+    dispatch: impl Future<Output = Outcome>,
     deadline: Option<Duration>,
     draining: &mut watch::Receiver<bool>,
 ) -> Outcome {
     // The race is INSIDE the clock, the same nesting the accept uses: a
     // `None` deadline is a store that cannot stop answering, and it is
     // not a licence to outlive the drain.
-    let raced = until_draining(
-        draining,
-        dispatch_with_reader(store, admitted, content, policy, range_reader),
-    );
+    let raced = until_draining(draining, dispatch);
     let Some(deadline) = deadline else {
         return raced.await.unwrap_or_else(Outcome::unavailable);
     };
@@ -3624,9 +3605,8 @@ async fn dispatch_within<R: RootStore + BinStore>(
     }
 }
 
-/// Will this request run `verify_bin`? The verify permit is acquired for
-/// exactly these and for nothing else — a `PUT root` waiting behind a
-/// verify would be a bound on the wrong thing.
+/// Does this request need a verify permit? If the body exceeds the cap
+/// or the address is wrong, the handler returns the permit without verifying the bin.
 fn verifies(admitted: &Admitted<'_>, policy: VerifyPolicy) -> bool {
     policy.verifies() && matches!(admitted.operation(), Operation::PutBin { .. })
 }

@@ -53,6 +53,18 @@ harness instrumentation, all three or none outside authority mode; setting any
 of them in authority mode refuses startup because wire snapshots are not
 available there. A deployment sets none of them.
 
+## Bin uploads
+
+The limit on concurrent bin verifications is the worker thread count
+minus one, with a minimum of 1 and a maximum of 4. After receiving a bin,
+the server waits up to 5 seconds for a verification permit before answering
+`503 unavailable`.
+
+With `s3:`, verification and the store write share a single 30-second
+deadline that starts after the permit wait. The server releases the permit
+after verification, before writing to the store. Uploads waiting on storage
+still count against the server's 2 GiB budget for in-flight write bodies.
+
 ## Origin shield
 
 The origin shield is opt-in for standalone, read-only `s3:` serving. Leave
@@ -222,7 +234,7 @@ publication they read.
 
 A server whose store stops answering keeps its client connections open. It
 holds each store request for up to 30 seconds before it answers
-`503 unavailable`. Eight permits cover metadata and content requests. When all
+`503 unavailable`. Eight read permits cover metadata and bin range reads. When all
 eight are in use, further such requests wait up to 5 seconds for a permit, and
 the server answers `503 unavailable` if none becomes available. A client keeps
 using its open connection, so an established reader such as a `gran mount`
