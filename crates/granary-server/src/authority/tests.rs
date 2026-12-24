@@ -57,6 +57,7 @@ mod notice;
 mod observation;
 mod publication;
 mod report;
+mod stop;
 mod sweep;
 
 /// A reply a worker sends, as [`ReplyHook`] sees it.

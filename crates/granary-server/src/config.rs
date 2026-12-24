@@ -438,4 +438,4 @@ pub(crate) fn positive_decimal(value: &str) -> Result<u64, &'static str> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

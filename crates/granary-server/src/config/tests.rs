@@ -531,7 +531,7 @@ async fn first<L: std::future::Future, R: std::future::Future>(
 }
 
 /// Polls both futures to completion in one task, `left` first each time.
-async fn both<L: std::future::Future, R: std::future::Future>(
+pub(crate) async fn both<L: std::future::Future, R: std::future::Future>(
     left: L,
     right: R,
 ) -> (L::Output, R::Output) {

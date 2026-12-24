@@ -228,7 +228,8 @@ pub enum Answer {
     UnconfiguredVolume,
     /// The engine is fenced.
     Fenced,
-    /// The engine is stopping or has stopped.
+    /// The engine is stopping or has stopped. This submission wrote
+    /// nothing, but an earlier one of the same candidate may be recorded.
     Stopped,
 }
 
