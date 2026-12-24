@@ -577,7 +577,7 @@ The systemd unit forwards native flags through `GRAN_MOUNT_EXTRA`.
 For opt-in, put only file paths and the context in its private environment file:
 
 ```text
-GRAN_MOUNT_EXTRA="--writable --key-seed /etc/gran/signing/volume.seed --store-dir /var/lib/gran/writable-volume --client-cert /etc/gran/client.crt --client-key /etc/gran/client.key --credential-context mount-service"
+GRAN_MOUNT_EXTRA="--writable --key-seed /etc/granary/signing/volume.seed --store-dir /var/lib/granary/writable-volume --client-cert /etc/granary/client.crt --client-key /etc/granary/client.key --credential-context mount-service"
 ```
 
 Keep seed bytes in the separate 0600 file owned by the unit's service identity,
@@ -1112,7 +1112,9 @@ Install:
    Relocating the binary is a drop-in (`ExecStart=` to clear, then `ExecStart=…`).
 2. Write `/etc/granary/mounts/<volume>.env`. The four lines `stack.sh start`
    emits are already the right shape; add `GRAN_MOUNTPOINT=` and, only if the mount
-   is meant to serve the whole machine, `GRAN_MOUNT_EXTRA=--allow-other`. Nothing
+   is meant to serve the whole machine, `GRAN_MOUNT_EXTRA=--allow-other`.
+   [What reads the environment file](#what-reads-the-environment-file), below,
+   says which names the unit expands and which `gran` reads. Nothing
    in this file is secret — an endpoint, a public SPKI pin, a public signing key and
    a volume name — so 0644 root-owned is fine, and it is worth saying so rather than
    leaving someone to guess that the "key" is private.
@@ -1189,6 +1191,60 @@ To relocate the binary, drop in
 `Restart=` stays `no` on purpose: a daemon killed after the stop timeout leaves a
 disconnected mount at the mountpoint, and the next start refuses while that row
 exists, so restarting would only flap.
+
+### What reads the environment file
+
+systemd loads the variables in `/etc/granary/mounts/<volume>.env` into the
+daemon's environment. Two readers take values from it, and they use different
+names.
+
+- The unit's `ExecStart=` expands the `GRAN_*` names. `${GRAN_MOUNTPOINT}`,
+  `${GRAN_ENDPOINT}`, `${GRAN_PIN}` and `${GRAN_ROOT_KEY}` each become exactly one
+  argument. `$GRAN_MOUNT_EXTRA` is split at whitespace into zero or more
+  arguments. `gran` itself reads no `GRAN_*` name. `GRAN_VOLUME`, which
+  `stack.sh start` also prints, is not used: the instance name selects the
+  volume. `${CACHE_DIRECTORY}` comes from the unit's `CacheDirectory=`, not from
+  this file.
+- `gran` reads its own variables directly, and the unit expands none of them.
+  On the `gran mount` path, GranaryFS's own code, built without its
+  test-harness features, reads:
+  - `GRANARY_LOG_FORMAT`, `GRANARY_LOG_FILE`, `GRANARY_LOG_FILTER`,
+    `GRANARY_LOG_CONFIG`, `GRANARY_LOG_PATHS` and `RUST_LOG`, before the mount
+    starts ([`operating-client-observability.md`](operating-client-observability.md)).
+    The log filter is the first of these that is set: the `--log-filter` flag,
+    `GRANARY_LOG_FILTER`, `filter` in the logging configuration file, then
+    `RUST_LOG`. With none of them, or with `RUST_LOG` empty, it is `info`. A
+    `RUST_LOG` that cannot be read as a filter also gives `info`, with a
+    `log.filter_rejected` event. The unit passes no logging flags, and
+    `GRAN_MOUNT_EXTRA` cannot add one, because those flags go before the `mount`
+    command. A set-ID run ignores all of these variables.
+  - `GRANARY_NO_MANIFEST_PREFETCH` ([Manifest prefetch](#manifest-prefetch)).
+    A writable mount refuses it when set to `1`.
+  - `GRANARY_BENCH_MERGE_EXACT_READS`, the read-only benchmark opt-in that
+    [Manifest prefetch](#manifest-prefetch) mentions.
+  - `NO_COLOR` and `TERM`, only when standard error is a terminal and the
+    color setting is `auto`. Under the unit, standard error is the journal.
+  - `HOME`, on a writable mount, to decide where the `--key-seed` ancestor
+    check stops.
+
+  Test-harness builds also read `GRANARY_STDERR_PANIC`, `GRANARY_STDERR_PROBE`
+  and the `GRANARY_RESTART_*` names. The features that add them do not compile
+  when debug assertions are off, as they are in the release profile by default.
+  Libraries that `gran` depends on may read variables of their own, which this
+  list does not cover.
+
+`gran mount` does not read `GRANARY_TLS_PINS`. The unit passes
+`--pin ${GRAN_PIN}`, and it appends `$GRAN_MOUNT_EXTRA` after its own operands.
+`gran mount` accepts `--pin` more than once and trusts every pin it is given,
+so a `--pin` in `GRAN_MOUNT_EXTRA` adds to the pin from `GRAN_PIN`. When you
+rotate pins, check `GRAN_MOUNT_EXTRA` as well as `GRAN_PIN`.
+
+The unit keeps the `GRAN_*` names because systemd expands them directly in
+`ExecStart=` and cannot fall back from one name to another. A name with the
+wrong prefix is never reported: systemd loads it and nothing reads it. If one
+of the four required `GRAN_*` names is missing, `gran` gets an empty argument
+and refuses it. `GRAN_MOUNT_EXTRA` with the wrong prefix, or a `GRANARY_*`
+setting written as `GRAN_*`, is silently not applied.
 
 ## Recovering a wedged mount
 
