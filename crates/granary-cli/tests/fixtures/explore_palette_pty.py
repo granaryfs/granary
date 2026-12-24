@@ -277,19 +277,26 @@ def stall(term):
     return mark
 
 
-def stalled(term, mark):
+def stalled(term, mark, resumed=False):
     """Check the output bound and balanced frame markers. Queued input
-    can suppress redraws, so the byte count cannot establish queue fullness."""
+    can suppress redraws, so the byte count cannot establish queue fullness.
+    Unless the terminal resumed reading, a final whole repaint may lack its
+    end if the console did not leave the alternate screen after it."""
     received = len(term.screen) - mark
     assert 0 < received < 100_000, ("terminal output did not stall", received)
     updates = term.screen[mark:]
+    earlier, _, last = updates.rpartition(BEGIN_FRAME)
+    if not resumed and CLEAR in last and END_FRAME not in last and LEAVE not in last:
+        updates = earlier
     assert updates.count(BEGIN_FRAME) == updates.count(END_FRAME), updates[-800:]
 
 
 def palette_stalled_output():
     """A terminal that stopped reading cannot hold an interrupt back."""
     # Two changed rows and the cursor fit in one write at 32 columns, so
-    # every update that starts can finish even with no further POLLOUT.
+    # such an update can finish once it starts, even with no further POLLOUT.
+    # A key that arrives before one starts cancels it, and the whole repaint
+    # drawn next can stall partway through.
     term = Terminal(["explore"], env(NO_COLOR="1"), cols=32)
     term.expect(b"thresh")
     # Send selection changes while leaving the terminal output unread.
@@ -327,7 +334,7 @@ def palette_stalled_output():
     mark = stall(term)
     os.kill(term.gran, signal.SIGTERM)
     assert term.finish() == "exit 143 restored"
-    stalled(term, mark)
+    stalled(term, mark, resumed=True)
     assert term.screen.endswith(LEAVE), term.screen[-200:]
 
 
