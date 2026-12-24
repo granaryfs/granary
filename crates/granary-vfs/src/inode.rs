@@ -5,6 +5,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use granary_core::hash::GrainId;
 
@@ -15,6 +16,27 @@ use crate::{NodeKind, ReaderError};
 /// names are arbitrary bytes and the map outlives any borrow of a
 /// decoded node.
 pub type PathKey = Vec<Vec<u8>>;
+
+/// Returns the ordered map bounds for a path and all its descendants.
+#[must_use]
+pub fn subtree_bounds(path: &PathKey) -> (Bound<PathKey>, Bound<PathKey>) {
+    let mut upper = path.clone();
+    let end = match upper.last_mut() {
+        Some(component) => {
+            // Appending the least byte gives the immediate successor component.
+            // Every descendant still has the original component at this depth.
+            component.push(0);
+            Excluded(upper)
+        }
+        None => Unbounded,
+    };
+    (Included(path.clone()), end)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DETACH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug)]
 pub struct InodeTable {
@@ -243,15 +265,13 @@ impl InodeTable {
     /// under `path`, each with the path it was attached at. An inode detached
     /// earlier has no association left, so it is never returned again.
     pub fn detach_path(&mut self, path: &PathKey) -> Vec<(PathKey, u64)> {
-        let mut removed = Vec::new();
-        self.by_path.retain(|name, ino| {
-            let keep = !name.starts_with(path);
-            if !keep {
-                removed.push((name.clone(), *ino));
-            }
-            keep
-        });
-        removed
+        self.by_path
+            .extract_if(subtree_bounds(path), |_, _| {
+                #[cfg(test)]
+                DETACH_VISITS.set(DETACH_VISITS.get() + 1);
+                true
+            })
+            .collect()
     }
 
     /// Relocate referenced descendants and detach a displaced destination.
@@ -259,8 +279,7 @@ impl InodeTable {
     pub fn move_path(&mut self, from: &PathKey, to: &PathKey) {
         let moved: Vec<_> = self
             .by_path
-            .iter()
-            .filter(|(path, _)| path.starts_with(from))
+            .range(subtree_bounds(from))
             .map(|(path, ino)| (path.clone(), *ino))
             .collect();
         self.detach_path(to);

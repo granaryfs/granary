@@ -1064,6 +1064,16 @@ impl<B: MountBackend> GranaryFs<B> {
         .map_err(|error| ReplyError::from(errno(error)))
     }
 
+    /// Drops kernel lookup credits and prunes reclaimed view metadata.
+    fn forget_inode(&self, ino: INodeNo, nlookup: u64) {
+        let _ = self.with_inner(|inner| {
+            let ino = u64::from(ino);
+            inner.inodes.forget(ino, nlookup);
+            inner.view.prune(&inner.inodes, ino);
+            Ok(())
+        });
+    }
+
     /// `release`/`releasedir`'s shared logic uses the handle's own inode
     /// BY CONSTRUCTION: this function takes no `ino`
     /// parameter at all, so there is no request-carried ino here for a
@@ -1074,6 +1084,7 @@ impl<B: MountBackend> GranaryFs<B> {
     /// which is the exactly-one-release-per-open guarantee.
     /// Cleanup failure is replied and observed even when the kernel discards
     /// the release errno instead of surfacing it to close.
+    /// A reclaimed inode's detached record is pruned.
     fn release_handle(&self, fh: FileHandle, kind: HandleKind) -> Result<(), ReplyError> {
         self.write_inner(|inner| {
             if let Some(released_ino) = inner.handles.release(u64::from(fh), kind) {
@@ -1094,7 +1105,7 @@ impl<B: MountBackend> GranaryFs<B> {
                     Ok(())
                 };
                 inner.inodes.release(released_ino);
-                inner.view.prune(&inner.inodes);
+                inner.view.prune(&inner.inodes, released_ino);
                 return result;
             }
             Ok(())
@@ -1548,11 +1559,7 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
     }
 
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
-        let _ = self.with_inner(|inner| {
-            inner.inodes.forget(u64::from(ino), nlookup);
-            inner.view.prune(&inner.inodes);
-            Ok(())
-        });
+        self.forget_inode(ino, nlookup);
         // Not `batch_forget`: `ForgetOne` is not re-exported from `fuser`,
         // so the type cannot be named from this crate. The default fans out
         // to this method, which is the one the forget-accounting rows drive.
