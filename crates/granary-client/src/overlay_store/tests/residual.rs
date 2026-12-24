@@ -835,6 +835,301 @@ fn a_replace_over_a_dead_omitted_file_replays_as_a_move() {
     );
 }
 
+/// A step of `a_projected_residual_drops_only_a_superseded_rollback`.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Write(u64, &'static [u8]),
+    Truncate(u64),
+    Sync,
+    /// A sync whose capture comes before this write.
+    SyncBefore(u64, &'static [u8]),
+    /// Return the file to its checkpoint, as a start does.
+    Rollback,
+}
+
+impl Step {
+    /// Apply this step to stage `y`; each sync takes the next `generation`.
+    fn apply(self, f: &mut Fixture, y: u64, generation: &mut u64) {
+        match self {
+            Step::Write(offset, bytes) => {
+                f.overlay
+                    .write(&mut f.store, &f.owner, y, offset, bytes)
+                    .unwrap();
+            }
+            Step::Truncate(size) => {
+                f.overlay.truncate(&mut f.store, &f.owner, y, size).unwrap();
+            }
+            Step::Sync => {
+                *generation += 1;
+                f.sync(y, *generation);
+            }
+            Step::SyncBefore(offset, bytes) => {
+                *generation += 1;
+                let capture = f.overlay.capture(&mut f.store, &f.owner, y).unwrap();
+                f.overlay
+                    .write(&mut f.store, &f.owner, y, offset, bytes)
+                    .unwrap();
+                f.overlay
+                    .flush_boundary(&mut f.store, &f.owner, &capture)
+                    .unwrap();
+                let captured = capture.chunks.concat();
+                let content = GrainId::of(&captured);
+                f.source.0.insert(content, captured);
+                f.overlay
+                    .record_file_synced(
+                        &mut f.store,
+                        &f.owner,
+                        &RegisteredCapture {
+                            capture,
+                            writer: [17; 16],
+                            generation: *generation,
+                            prepared_root: grain(2),
+                            content,
+                        },
+                    )
+                    .unwrap();
+            }
+            Step::Rollback => {
+                let stage = &f.overlay.namespace.stages[&y];
+                let (content, size) = stage.checkpoint();
+                let record = Record::StageRollback {
+                    stage_id: y,
+                    old_size: stage.size,
+                    anchor: content.map(|content| codec::RecreateAnchor { content, size }),
+                    discarded_bytes: 0,
+                };
+                f.overlay.append(&record).unwrap();
+                f.reopen().unwrap();
+            }
+        }
+    }
+}
+
+/// Each case: its steps, and how many leading payload records leave.
+const SUPERSEDED_ROLLBACKS: [(&str, &[Step], usize); 9] = [
+    (
+        "no rollback",
+        &[Step::Write(0, b"AAAA"), Step::Sync, Step::Write(1, b"z")],
+        0,
+    ),
+    (
+        "no receipt",
+        &[
+            Step::Write(0, b"AAAA"),
+            Step::Rollback,
+            Step::Write(1, b"z"),
+        ],
+        0,
+    ),
+    (
+        "receipt before the rollback",
+        &[
+            Step::Write(0, b"AAAA"),
+            Step::Sync,
+            Step::Write(0, b"XX"),
+            Step::Rollback,
+            Step::Write(1, b"z"),
+        ],
+        0,
+    ),
+    (
+        "receipt between two rollbacks",
+        &[
+            Step::Write(0, b"AAAA"),
+            Step::Rollback,
+            Step::Write(0, b"BBBB"),
+            Step::Sync,
+            Step::Write(0, b"XXXX"),
+            Step::Rollback,
+            Step::Write(1, b"z"),
+        ],
+        0,
+    ),
+    (
+        "receipt after the rollback",
+        &[
+            Step::Write(0, b"AAAA"),
+            Step::Rollback,
+            Step::Write(0, b"BBBB"),
+            Step::Sync,
+            Step::Write(1, b"z"),
+        ],
+        2,
+    ),
+    (
+        "receipts after both rollbacks",
+        &[
+            Step::Write(0, b"AAAA"),
+            Step::Rollback,
+            Step::Write(0, b"BBBB"),
+            Step::Sync,
+            Step::Write(0, b"XXXX"),
+            Step::Rollback,
+            Step::Write(0, b"CCCC"),
+            Step::Sync,
+            Step::Write(1, b"z"),
+        ],
+        5,
+    ),
+    (
+        "growth before the receipt",
+        &[
+            Step::Write(0, b"AAAA"),
+            Step::Sync,
+            Step::Write(0, b"XXXX"),
+            Step::Rollback,
+            Step::Truncate(110),
+            Step::Write(120, b"hole"),
+            Step::Sync,
+            Step::Write(1, b"z"),
+        ],
+        3,
+    ),
+    (
+        "shrink before the receipt",
+        &[
+            Step::Write(0, b"AAAA"),
+            Step::Rollback,
+            Step::Truncate(3),
+            Step::Sync,
+            Step::Write(5, b"z"),
+        ],
+        2,
+    ),
+    (
+        "writes behind the capture",
+        &[
+            Step::Write(0, b"AAAA"),
+            Step::Rollback,
+            Step::Write(0, b"BBBB"),
+            Step::SyncBefore(2, b"CCCC"),
+            Step::Write(1, b"z"),
+        ],
+        2,
+    ),
+];
+
+/// The residual keeps a carried file's payload records in order from the first
+/// one, or from behind its last rollback once a later receipt supersedes it.
+/// Every other journal keeps each record. `install` ends with a restart, after
+/// which the file reads as before.
+#[test]
+fn a_projected_residual_drops_only_a_superseded_rollback() {
+    let payload = |f: &Fixture, id: u64| -> Vec<Record> {
+        journal_records(f)
+            .into_iter()
+            .filter(|record| {
+                matches!(record, Record::WriteExtent { stage_id, .. }
+                    | Record::Truncate { stage_id, .. }
+                    | Record::StageRollback { stage_id, .. } if *stage_id == id)
+            })
+            .collect()
+    };
+    for (case, steps, dropped) in SUPERSEDED_ROLLBACKS {
+        for created in [false, true] {
+            let mut f = if created {
+                Fixture::new()
+            } else {
+                with_files(&[("y", &[b'y'; 100])])
+            };
+            let y = if created {
+                create_at(&mut f, at("y"), b"")
+            } else {
+                f.overlay
+                    .copy_up(&mut f.store, &f.owner, at("y"), &mut f.source)
+                    .unwrap()
+            };
+            let mut generation = 0;
+            for step in steps {
+                step.apply(&mut f, y, &mut generation);
+            }
+            let x = create_at(&mut f, at("x"), b"x");
+            let (before, want) = (payload(&f, y), bytes_at(&mut f, "y"));
+            let boundary = publish(&mut f, Some(x), generation + 1);
+            install(&mut f, boundary).unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(
+                (payload(&f, y).as_slice(), bytes_at(&mut f, "y")),
+                (&before[dropped..], want),
+                "{case}, created={created}"
+            );
+        }
+    }
+}
+
+/// The newest receipt recorded between the boundary and the install, for a file
+/// whose rollback the residual leaves out, installs only if it names the content
+/// the file is already re-bound to. Any other content, the dropped rollback's or a
+/// new one, refuses the landing: the residual carries no receipt, so it would
+/// lose that sync. The old journal stays and keeps it. A mount records no
+/// receipt there: a commit waits for admitted syncs, and later ones wait for it.
+#[test]
+fn a_receipt_before_the_install_must_name_the_new_base_of_a_dropped_rollback() {
+    for (bytes, installs) in [(b"AAAA", false), (b"CCCC", false), (b"BBBB", true)] {
+        let mut f = Fixture::new();
+        let y = create_at(&mut f, at("y"), b"");
+        let mut generation = 0;
+        for step in [
+            Step::Write(0, b"AAAA"),
+            Step::Sync,
+            Step::Rollback,
+            Step::Write(0, b"BBBB"),
+            Step::Sync,
+        ] {
+            step.apply(&mut f, y, &mut generation);
+        }
+        let x = create_at(&mut f, at("x"), b"x");
+        let boundary = publish(&mut f, Some(x), generation + 1);
+        f.write(y, bytes);
+        f.sync(y, generation + 2);
+        let proof = land(&mut f, boundary);
+        let before = f.journal_and_stages();
+        let installed = f
+            .overlay
+            .replace_landed(&mut f.store, &f.owner, proof)
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        if installs {
+            installed.unwrap();
+            f.reopen().unwrap();
+        } else {
+            assert_eq!(
+                installed,
+                Err("overlay refused: projected residual unsupported".to_owned()),
+            );
+            assert_eq!(f.journal_and_stages(), before);
+        }
+        assert_eq!(bytes_at(&mut f, "y"), bytes);
+    }
+}
+
+/// A rolled back and synced file that is deleted and closed before the
+/// boundary leaves no trace in the residual.
+#[test]
+fn a_deleted_file_with_a_superseded_rollback_is_retired() {
+    let mut f = Fixture::new();
+    let y = create_at(&mut f, at("y"), b"AAAA");
+    f.overlay
+        .append(&Record::StageRollback {
+            stage_id: y,
+            old_size: 4,
+            anchor: None,
+            discarded_bytes: 4,
+        })
+        .unwrap();
+    f.reopen().unwrap();
+    f.write(y, b"BBBB");
+    f.sync(y, 1);
+    unlink(&mut f, "y", y);
+    let x = create_at(&mut f, at("x"), b"x");
+    let boundary = publish(&mut f, Some(x), 2);
+    assert_eq!(install(&mut f, boundary).unwrap(), [y, x]);
+    assert!(
+        journal_records(&f)
+            .iter()
+            .all(|r| reference_of(r) != Some(y))
+    );
+}
+
 /// y is written before the boundary and synced after it, with nothing
 /// later. Its live checkpoint is not the projection's payload for it, so it
 /// is carried with its write rather than retired to the projection's older
