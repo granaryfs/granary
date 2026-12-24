@@ -96,6 +96,23 @@ does. Absence from gates and CI therefore does not make them closed harnesses.
 [`linux-container.sh`](linux-container.sh) is itself not CI-invoked; its [`.github/`](../.github/) reference is
 a comment, which does not count as an invocation.
 
+## An advisory report
+
+[`check-consistency.py`](check-consistency.py) (#204) compares a change with its base and lists evidence
+for a review against rules 18-22 of the [coding standards](../docs/coding-standards.md). Run
+`python3 -I scripts/check-consistency.py --base HEAD^ --head HEAD` to review the last commit.
+Omit `--head` to include staged, unstaged and new files. The default base is the merge base of
+`origin/main` and the requested head (or `HEAD`).
+
+The report lists recognised item changes, likely copies, possible callers, unused helpers and
+references in comments and documents. Check the manual review section for gaps, including
+unchanged files the parser skipped. A clean result can miss small copies and indirect calls.
+Caller counts are name matches and can include unrelated uses. See `--help` for limits by rule.
+
+Exit status is 0 for no findings, 1 for findings including manual review, and 2 if the report
+could not finish. No gate or CI job runs it. Run the [tests](test-check-consistency.py) with
+`python3 -I scripts/test-check-consistency.py`.
+
 ## A library, not a script
 
 [`vfs-scratch-fixture.sh`](vfs-scratch-fixture.sh) is **sourced**, not run: [`check-vfs-deps.sh`](check-vfs-deps.sh) and
