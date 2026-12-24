@@ -107,10 +107,18 @@ pub(super) fn mount(file: &File) -> Result<u64, Error> {
     Ok(file.metadata().map_err(|_| Error::Io)?.dev())
 }
 
+/// Check discard custody and return the link count.
+/// Like the live overlay, accept 0700 directories regardless of special bits
+/// because directories can inherit setgid. Files must be exactly 0600.
 pub(super) fn protected(file: &File, device: u64, directory: bool) -> Result<u64, Error> {
     let m = file.metadata().map_err(|_| Error::Io)?;
+    let (mask, expected) = if directory {
+        (0o777, 0o700)
+    } else {
+        (0o7777, 0o600)
+    };
     if m.uid() != nix::unistd::geteuid().as_raw()
-        || m.mode() & 0o7777 != if directory { 0o700 } else { 0o600 }
+        || m.mode() & mask != expected
         || (directory && !m.is_dir())
         || (!directory && !m.is_file())
         || mount(file)? != device

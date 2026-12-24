@@ -8,25 +8,9 @@ use nix::{
 };
 use std::os::unix::fs::PermissionsExt as _;
 
-fn foreign(plant: impl FnOnce(&Path)) {
-    let (_scratch, root, area, volume, _) = fixture();
-    let plan = discard_overlay(&root, [1; 32], &volume, None).unwrap();
-    plant(&area);
-    refuses_unchanged(&root, &volume, &plan);
-}
-
-fn refuses_unchanged(root: &Path, volume: &VolumeName, plan: &Row) {
-    let before = snapshot(root);
-    assert_eq!(
-        discard_overlay(
-            root,
-            [1; 32],
-            volume,
-            Some((plan.name.writer, plan.name.incarnation))
-        ),
-        Err(DiscardError(FOREIGN))
-    );
-    assert_eq!(snapshot(root), before);
+#[test]
+fn discard_accepts_private_setgid_directories() {
+    discard_accepts_special_mode_directories(0o2000);
 }
 
 #[test]

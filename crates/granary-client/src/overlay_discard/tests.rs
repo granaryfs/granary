@@ -269,6 +269,77 @@ fn discard_plan_scans_cross_scope_claims_from_held_root() {
     );
 }
 
+/// Plant foreign evidence after planning and check the acknowledged discard.
+#[track_caller]
+fn foreign(plant: impl FnOnce(&Path)) {
+    let (_scratch, root, area, volume, _) = fixture();
+    let plan = discard_overlay(&root, [1; 32], &volume, None).unwrap();
+    plant(&area);
+    refuses_unchanged(&root, &volume, &plan);
+}
+
+/// Check that foreign custody stops discard without changing the store.
+#[track_caller]
+fn refuses_unchanged(root: &Path, volume: &VolumeName, plan: &Row) {
+    let before = snapshot(root);
+    assert_eq!(
+        discard_overlay(
+            root,
+            [1; 32],
+            volume,
+            Some((plan.name.writer, plan.name.incarnation))
+        ),
+        Err(DiscardError(FOREIGN))
+    );
+    assert_eq!(snapshot(root), before);
+}
+
+/// Set the fixture mode and check that the filesystem retained the special bits.
+#[track_caller]
+fn set_mode(file: &File, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+        .unwrap();
+    assert_eq!(file.metadata().unwrap().mode() & 0o7777, mode);
+}
+
+#[test]
+fn discard_refuses_a_special_bit_on_the_journal() {
+    foreign(|area| {
+        let journal = fsguard::open_regular_read(&area.join("journal")).unwrap();
+        set_mode(&journal, 0o1600);
+    });
+}
+
+#[test]
+fn discard_accepts_private_sticky_directories() {
+    discard_accepts_special_mode_directories(0o1000);
+}
+
+/// Check that discard accepts the same private directories as the live overlay.
+#[track_caller]
+fn discard_accepts_special_mode_directories(special: u32) {
+    foreign(|area| {
+        let staging = fsguard::open_directory(&area.join("staging")).unwrap();
+        set_mode(&staging, special | 0o750);
+    });
+
+    let (_scratch, root, area, volume, _) = fixture();
+    let scope = area.parent().unwrap();
+    let staging = area.join("staging");
+    for path in [&root, &root.join("overlay"), scope, &area, &staging] {
+        set_mode(&fsguard::open_directory(path).unwrap(), special | 0o700);
+    }
+    OverlayDisk::new(&root, nix::unistd::geteuid().as_raw())
+        .directory(&staging)
+        .unwrap();
+    let plan = discard_overlay(&root, [1; 32], &volume, None).unwrap();
+    let tuple = Some((plan.name.writer, plan.name.incarnation));
+    let moved = discard_overlay(&root, [1; 32], &volume, tuple).unwrap();
+    assert_eq!(moved.outcome, Outcome::Moved);
+}
+
 #[test]
 fn discard_rechecks_widened_root_mode_before_writing() {
     use nix::sys::stat::{Mode, fchmod};
