@@ -3331,6 +3331,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         (staged, result)
     }
 
+    /// Applies an overlay mutation after checking the mount view.
     #[expect(
         clippy::too_many_lines,
         reason = "validate each supported operation before its mediated journal effect"
@@ -3342,7 +3343,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         use granary_core::overlay_journal::{
             CreateKind, DeleteKind, EXTENT_LEN_MAX, Record, SIZE_MAX,
         };
-        use granary_fuse::{OverlayMutation as M, WriteError as E};
+        use granary_fuse::{FUSE_SERVE_LIMITS, OverlayMutation as M, WriteError as E};
         use granary_vfs::NodeKind;
         self.check_mount_view()?;
         match operation {
@@ -3360,7 +3361,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
                 if existing.is_some() {
                     return Err(E::Exists);
                 }
-                if target.as_bytes().len() > 4095 {
+                if target.as_bytes().len() > FUSE_SERVE_LIMITS.readlink_target_max_bytes {
                     return Err(E::Invalid);
                 }
                 self.mediator

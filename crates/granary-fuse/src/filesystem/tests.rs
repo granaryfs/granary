@@ -3402,6 +3402,29 @@ fn writable_objects_symlink_adapter_target_boundaries_and_ro_pair() {
     assert_eq!(cases, 8);
 }
 
+/// Distinguishes unknown and detached inodes from an attached path with an invalid name.
+#[test]
+fn writable_readlink_checks_resolution_then_attachment_then_names() {
+    let fs = mutable_adapter(true);
+    let path = vec![b".".to_vec()];
+    let (ino, _) = fs
+        .with_inner(|inner| {
+            inner
+                .inodes
+                .lookup(path.clone(), fs.snapshot.manifest_root(), NodeKind::Symlink)
+        })
+        .unwrap();
+    let readlink = |ino| {
+        fs.readlink_bytes(INodeNo(ino))
+            .map_err(super::ReplyError::errno)
+    };
+    assert_eq!(readlink(u64::MAX), Err(fuser::Errno::EIO));
+    assert_eq!(readlink(ino), Err(fuser::Errno::EINVAL));
+    fs.with_inner(|inner| Ok(inner.inodes.detach_path(&path)))
+        .unwrap();
+    assert_eq!(readlink(ino), Err(fuser::Errno::ENOENT));
+}
+
 #[test]
 fn writable_objects_lookup_only_detachment_keeps_metadata_without_retargeting() {
     let fs = mutable_adapter(true);

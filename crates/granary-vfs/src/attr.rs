@@ -68,18 +68,16 @@ impl Snapshot {
     /// the snapshot's directory index, or [`ReaderError::UnsupportedEntry`]
     /// for a reserved FIFO or socket entry.
     pub fn attr_for(&self, entry: &Entry, ino: u64, generation: u64) -> Result<Attr, ReaderError> {
-        let (kind, perm, nlink, size) = match &entry.kind {
+        let (kind, exec, nlink, size) = match &entry.kind {
             EntryKind::Dir { child } => (
                 NodeKind::Dir,
-                0o555,
+                false,
                 2_u32.saturating_add(self.dir_subdirs(child)?),
                 DIRECTORY_SIZE,
             ),
-            EntryKind::File { exec, size, .. } => {
-                (NodeKind::File, if *exec { 0o555 } else { 0o444 }, 1, *size)
-            }
+            EntryKind::File { exec, size, .. } => (NodeKind::File, *exec, 1, *size),
             EntryKind::Symlink { target } => {
-                (NodeKind::Symlink, 0o777, 1, u64::from(target.wire_len()))
+                (NodeKind::Symlink, false, 1, u64::from(target.wire_len()))
             }
             EntryKind::Fifo | EntryKind::Socket => {
                 return Err(ReaderError::UnsupportedEntry);
@@ -90,7 +88,7 @@ impl Snapshot {
             ino,
             generation,
             kind,
-            perm,
+            perm: permission_mode(false, kind, exec),
             nlink,
             uid: policy.uid,
             gid: policy.gid,

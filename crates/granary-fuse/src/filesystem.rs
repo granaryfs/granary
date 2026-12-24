@@ -891,28 +891,19 @@ impl<B: MountBackend> GranaryFs<B> {
         .map_err(|error| ReplyError::from(errno(error)))
     }
 
-    /// `readlink`'s logic. `Snapshot::readlink` borrows from its `Entry`
-    /// argument, which is local to the closure, so the target is copied
-    /// out to an owned `Vec` before the closure (and the borrow) ends.
+    /// Returns the symlink target bytes from the live overlay or the snapshot.
+    ///
+    /// `Snapshot::readlink` borrows from the closure's local `Entry`, so
+    /// the target is copied into an owned `Vec` before the closure returns.
     fn readlink_bytes(&self, ino: INodeNo) -> Result<Vec<u8>, ReplyError> {
         if self.writability == crate::MountWritability::Writable && !self.snapshot_fixture {
-            let result = self.write_inner(|inner| {
-                let (path, _, _) = inner.inodes.resolve(u64::from(ino)).map_err(errno)?;
-                if !inner.inodes.attached(u64::from(ino)) {
-                    return Err(fuser::Errno::ENOENT.into());
-                }
-                let path = path
-                    .iter()
-                    .map(|part| {
-                        Name::new(part.clone()).map_err(|_| ReplyError::from(fuser::Errno::EINVAL))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+            return self.write_inner(|inner| {
+                let path = Self::live_path(inner, u64::from(ino))?;
                 inner
                     .backend
                     .overlay_readlink(&path)
                     .map_err(ReplyError::from)
             });
-            return result;
         }
         self.with_inner(|inner| {
             let entry = self.resolve_own_entry(&inner.inodes, u64::from(ino))?;
