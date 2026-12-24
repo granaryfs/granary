@@ -2301,15 +2301,14 @@ where
             }
         }
     }
+
+    /// Run one synchronous engine transaction under the mediator lock.
+    /// A failure wakes the floor waiters.
     fn local<T>(
         &self,
         f: impl FnOnce(&mut WritableStore<P>) -> Result<T, CoordinationError>,
     ) -> Result<T, CoordinationError> {
-        let mut local = self
-            .store
-            .lock()
-            .map_err(|_| refused("SyncMediatorPoisoned"))?;
-        f(&mut local)
+        crate::SharedWritableStore::locked(&self.store, f)
     }
 
     #[cfg_attr(

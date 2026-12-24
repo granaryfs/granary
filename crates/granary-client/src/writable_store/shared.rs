@@ -70,17 +70,19 @@ impl<P: OverlayIo> SharedWritableStore<P> {
     ) -> Result<T, CoordinationError> {
         #[cfg(test)]
         begin_acquisition();
-        let result = self.locked(action);
+        let result = Self::locked(&self.0, action);
         #[cfg(test)]
         release_acquisition();
         result
     }
 
-    fn locked<T>(
-        &self,
+    /// Run one mediator transaction. On poison or any error, wake the floor
+    /// waiters while the lock is still held.
+    pub(crate) fn locked<T>(
+        store: &Mutex<WritableStore<P>>,
         action: impl FnOnce(&mut WritableStore<P>) -> Result<T, CoordinationError>,
     ) -> Result<T, CoordinationError> {
-        let mut guard = self.0.lock().map_err(|poisoned| {
+        let mut guard = store.lock().map_err(|poisoned| {
             poisoned.get_ref().floor_changed.notify_waiters();
             refused("SyncMediatorPoisoned")
         })?;
