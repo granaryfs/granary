@@ -13,11 +13,16 @@ use crate::manifest::node::{
 use crate::manifest::{
     DEPTH_MAX, DIR_INTERIOR_MAX_CHILDREN, DIR_LEAF_MAX_ENTRIES, EncodeNodeError,
     FILE_INLINE_MAX_REFS, GRAINLIST_INDEX_MAX_CHILDREN, GRAINLIST_LEAF_MAX_REFS,
-    MANIFEST_NODE_MAX_BYTES,
+    MANIFEST_NODE_MAX_BYTES, Name,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
+
+mod changed;
+use changed::BaseDir;
+pub(crate) use changed::validate_changed_resident;
+pub use changed::{ValidatedTree, validate_changed_dirs};
 
 /// A built tree: every encoded node of ONE directory's B-tree (or one
 /// grain-list tree), root LAST; `root` is its id.
@@ -328,6 +333,60 @@ struct DirWalk<'a> {
     leaf_facts: &'a mut BTreeMap<GrainId, LeafFacts>,
     /// The decoded entries, in canonical order, when the caller asked for them.
     entries: Option<Vec<DirEntry>>,
+    /// The directory at this path in an already validated tree. When present
+    /// it takes the child directories instead of `todo`.
+    base: Option<&'a mut BaseDir>,
+}
+
+impl DirWalk<'_> {
+    /// Queues a child directory, unless the base has it under this name.
+    async fn push_dir(
+        &mut self,
+        name: &Name,
+        id: GrainId,
+        source: &mut impl TreeSource,
+    ) -> Result<(), ValidateError> {
+        match self.base.as_deref_mut() {
+            Some(base) => base.push_dir(name, id, source).await?,
+            None => self.todo.push(id),
+        }
+        Ok(())
+    }
+
+    /// Checks a file's grains, unless the base has the same spilled list
+    /// under this name.
+    async fn check_file(
+        &mut self,
+        name: &Name,
+        size: u64,
+        grains: &FileGrains,
+        source: &mut impl TreeSource,
+    ) -> Result<(), ValidateError> {
+        if let Some(base) = self.base.as_deref_mut()
+            && base.has_spill(name, size, grains, source).await?
+        {
+            return Ok(());
+        }
+        validate_file_grains(size, grains, source, self.spill_seen, self.leaf_facts).await
+    }
+
+    /// Charges for and reports a leaf that [`BaseDir::has_leaf`] shows to be
+    /// unchanged.
+    async fn has_unchanged_leaf(
+        &mut self,
+        child: &InteriorChild,
+        next: Option<&InteriorChild>,
+        source: &mut impl TreeSource,
+    ) -> Result<bool, ValidateError> {
+        let Some(base) = self.base.as_deref_mut() else {
+            return Ok(false);
+        };
+        let unchanged = base.has_leaf(child, next, source).await?;
+        if unchanged {
+            source.charge(1).await?;
+        }
+        Ok(unchanged)
+    }
 }
 
 /// Validate the whole directory tree rooted at `root` and return its totals.
@@ -619,6 +678,7 @@ impl TreeCursor {
                         &mut self.spill_seen,
                         &mut self.leaf_facts,
                         false,
+                        None,
                     )
                     .await
                     {
@@ -1532,17 +1592,22 @@ fn validate_one_dir(
         spill_seen,
         leaf_facts,
         false,
+        None,
     ))
     .map(|(frame, _)| frame)
 }
 
-/// [`validate_one_dir`], optionally also returning the decoded entries.
+/// [`validate_one_dir`], optionally also returning the decoded entries, and
+/// optionally skipping what `base` shows to be unchanged. With a `base` the
+/// child directories to check go to it, the frame's `todo` stays empty and its
+/// totals leave out the skipped leaves.
 async fn validate_one_dir_with(
     id: &GrainId,
     source: &mut impl TreeSource,
     spill_seen: &mut BTreeSet<(GrainId, u64, u32)>,
     leaf_facts: &mut BTreeMap<GrainId, LeafFacts>,
     collect: bool,
+    base: Option<&mut BaseDir>,
 ) -> Result<(DirFrame, Vec<DirEntry>), ValidateError> {
     let mut shape = Shape::default();
     let mut walk = DirWalk {
@@ -1551,6 +1616,7 @@ async fn validate_one_dir_with(
         spill_seen,
         leaf_facts,
         entries: collect.then(Vec::new),
+        base,
     };
     let (_span, total) = walk_dir(id, source, 1, &mut walk, &mut shape).await?;
     source.charge(shape.work()).await?;
@@ -1614,6 +1680,7 @@ pub fn validate_dir_btree_seeded(
         &mut spill_seen,
         &mut leaf_facts,
         true,
+        None,
     ))?;
     // `validate_one_dir_with` leaves the worklist reversed for popping.
     frame.todo.reverse();
@@ -1643,6 +1710,9 @@ async fn walk_dir(
     if GrainId::of(&bytes) != *id {
         return Err(ValidateError::CorruptObject { id: *id });
     }
+    if let Some(base) = walk.base.as_deref_mut() {
+        base.allow_reads();
+    }
     let (ty, cursor) = encoding::open_envelope(&bytes)?;
     match ty {
         ObjectType::DirLeaf => {
@@ -1667,7 +1737,7 @@ async fn walk_dir(
                         // goes on the caller's WORKLIST. Descending
                         // here put the format's deliberately uncapped
                         // nesting axis on the native stack.
-                        walk.todo.push(*child);
+                        walk.push_dir(&e.name, *child, source).await?;
                     }
                     EntryKind::File { size, grains, .. } => {
                         walk.stats.files = walk.stats.files.saturating_add(1);
@@ -1681,14 +1751,7 @@ async fn walk_dir(
                             .grains
                             .saturating_add(u64::from(grains.grain_count()));
                         walk.stats.bytes = walk.stats.bytes.saturating_add(*size);
-                        validate_file_grains(
-                            *size,
-                            grains,
-                            source,
-                            walk.spill_seen,
-                            walk.leaf_facts,
-                        )
-                        .await?;
+                        walk.check_file(&e.name, *size, grains, source).await?;
                     }
                     EntryKind::Symlink { .. } => {
                         walk.stats.symlinks = walk.stats.symlinks.saturating_add(1);
@@ -1712,9 +1775,20 @@ async fn walk_dir(
             let mut total: u64 = 0;
             let mut prev_last: Option<Vec<u8>> = None;
             let mut first_of_node: Option<Vec<u8>> = None;
-            for ch in &children {
+            let mut rest = children.iter().peekable();
+            while let Some(ch) = rest.next() {
+                let next = rest.peek().copied();
+                // Children of a node at the depth limit are refused unread.
                 let (span, count) =
-                    Box::pin(walk_dir(&ch.child, source, depth + 1, walk, shape)).await?;
+                    if depth < DEPTH_MAX && walk.has_unchanged_leaf(ch, next, source).await? {
+                        // The leaf's last name is before the next first key, so
+                        // its first name can stand in for it below.
+                        shape.leaves.push((depth + 1, ch.subtree_entry_count));
+                        let first = ch.first_key.as_bytes().to_vec();
+                        (Some((first.clone(), first)), ch.subtree_entry_count)
+                    } else {
+                        Box::pin(walk_dir(&ch.child, source, depth + 1, walk, shape)).await?
+                    };
                 // An empty child is never canonical under a parent.
                 let (first, last) = span.ok_or(ValidateError::FillNotCanonical)?;
                 // ORDER IS LOAD-BEARING ACROSS RESUMES: every
