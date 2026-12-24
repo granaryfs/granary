@@ -1953,6 +1953,7 @@ fn an_unreadable_archive_is_refused_not_retried_as_io() {
     );
 }
 
+/// An unreadable live record retains load's failure kind when observed for admission.
 #[test]
 fn an_unreadable_live_record_is_refused_by_inspection_and_retried_by_load() {
     let scratch = Scratch::new();
@@ -1960,6 +1961,7 @@ fn an_unreadable_live_record_is_refused_by_inspection_and_retried_by_load() {
     let mut p = store.publications(scratch.uid()).unwrap();
     let s = fixture("ready");
     p.begin(&s).unwrap();
+    assert!(p.observe_unsettled(&s.scope, &s.volume).unwrap());
     let live = p.path(&s.scope, &s.volume).unwrap();
     #[expect(
         clippy::disallowed_methods,
@@ -1976,7 +1978,12 @@ fn an_unreadable_live_record_is_refused_by_inspection_and_retried_by_load() {
         return;
     }
     let inspected = p.inspect_selected(&s.scope, &s.volume).unwrap_err();
+    let observed = p.observe_unsettled(&s.scope, &s.volume).unwrap_err();
     let loaded = p.load(&s.scope, &s.volume).unwrap_err();
+    assert_eq!(
+        observed.kind, loaded.kind,
+        "admission must classify as load"
+    );
     assert_eq!(
         (
             (inspected.kind, inspected.path),

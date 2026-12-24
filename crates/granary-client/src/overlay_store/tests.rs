@@ -4146,8 +4146,9 @@ fn overlay_readiness_result_requires_use() {
     );
 }
 
+/// Keep the durable publication open in one place for initial admission and shutdown.
 #[test]
-fn admission_checks_share_publication_settlement() {
+fn initial_admission_and_shutdown_share_publication_open() {
     let source = include_str!("../writable_store.rs");
     let checks = source
         .split("pub(crate) fn check_initial_state(")
@@ -4159,6 +4160,6 @@ fn admission_checks_share_publication_settlement() {
     assert_eq!(
         checks.matches(".publications(self.config.euid)?").count(),
         1,
-        "initial and serving admission must share the publication settlement check"
+        "initial admission and shutdown must share the durable publication open"
     );
 }

@@ -945,7 +945,8 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # before opening it for fsync. Thus 231 + 1 = 232.
 # Writer startup uses symlink_metadata for guard presence, which needs no licence:
 # 232 - 1 = 231.
-EXPECTED_LICENSED_SITES=231
+# The readiness parity test plants one hard link in its scratch store: 231 + 1 = 232.
+EXPECTED_LICENSED_SITES=232
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's
 # checked directory creation, lock open and inode-owned cleanup. The recovery

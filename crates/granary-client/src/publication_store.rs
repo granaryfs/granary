@@ -62,8 +62,7 @@ fn error(path: &Path, reason: impl std::fmt::Display) -> PublicationStoreError {
     }
 }
 
-/// Classifies a failed read of a record: `retained_read_error` for the paths
-/// that retry transient failures, `archive_read_error` for the inspection.
+/// Classifies record read failures under the retained-load or stricter custody policy.
 type ReadFailure = fn(&Path, &io::Error) -> PublicationStoreError;
 
 fn retained_read_error(path: &Path, error: &io::Error) -> PublicationStoreError {
@@ -534,20 +533,56 @@ impl PublicationStore<'_> {
         scope: &Scope,
         volume: &VolumeName,
     ) -> Result<Option<Submission>, PublicationStoreError> {
+        self.inspect_selected_with(scope, volume, true)
+    }
+
+    /// Check for incomplete live work without crossing a durability barrier.
+    /// Only admission may rely on this observation. Acting on a record requires a load.
+    pub(crate) fn observe_unsettled(
+        &mut self,
+        scope: &Scope,
+        volume: &VolumeName,
+    ) -> Result<bool, PublicationStoreError> {
+        Ok(self
+            .inspect_selected_with(scope, volume, false)?
+            .is_some_and(|record| !record.is_complete()))
+    }
+
+    /// Validate the selection, optionally re-establishing durability for landed replay.
+    fn inspect_selected_with(
+        &mut self,
+        scope: &Scope,
+        volume: &VolumeName,
+        resync: bool,
+    ) -> Result<Option<Submission>, PublicationStoreError> {
         self.ready()?;
         self.guard_discard(volume)?;
         let path = self.path(scope, volume)?;
-        let retained = self.inspect(scope, volume, archive_read_error)?;
+        let failure: ReadFailure = if resync {
+            archive_read_error
+        } else {
+            // Admission preserves load's classification of live record read failures.
+            retained_read_error
+        };
+        let retained = self.inspect(scope, volume, failure)?;
         if let Some(record) = &retained {
             record
                 .generation
                 .checked_add(1)
                 .ok_or_else(|| error(&path, "generation exhausted"))?;
         }
-        let archives = self.inspect_selection_archives(volume, None, None, archive_read_error)?;
-        let mut resynced: Vec<&Path> = archives.iter().map(|a| a.path.as_path()).collect();
-        resynced.extend(retained.as_ref().map(|_| path.as_path()));
-        self.resync_records(&resynced)?;
+        let archives = self.inspect_selection_archives(volume, None, None, failure)?;
+        if resync {
+            let mut resynced: Vec<&Path> = archives.iter().map(|a| a.path.as_path()).collect();
+            resynced.extend(retained.as_ref().map(|_| path.as_path()));
+            self.resync_records(&resynced)?;
+        } else if !archives.is_empty() || retained.is_some() {
+            // A load checks marker custody at its first barrier, archives before live.
+            let first = archives.first().map_or(&path, |archive| &archive.path);
+            self.disk
+                .open_marker(self.root())
+                .map_err(|e| error(first, e))?;
+        }
         if retained.is_none() {
             require_settled_archives(archives.iter().map(|a| (a.path.as_path(), a.settled)))?;
         }
@@ -1097,6 +1132,12 @@ pub(crate) fn check_control_root(root: &Path, euid: u32) -> Result<(), Publicati
     .walk_root(root)
 }
 impl Disk {
+    /// Open the singly linked store marker under a checked root.
+    fn open_marker(&self, root: &Path) -> io::Result<File> {
+        self.directory(root, false)?;
+        fsguard::open_sole_regular_read(&root.join(crate::store::MARKER_NAME), "the store marker")
+    }
+
     fn walk_root(&self, root: &Path) -> Result<(), PublicationStoreError> {
         judge_shape(root).map_err(|broken| error(root, broken.reason(root)))?;
         let mut prefix = PathBuf::new();
@@ -1178,19 +1219,23 @@ impl Disk {
         Ok(file)
     }
 }
+#[cfg(test)]
+std::thread_local! {
+    /// Publication barriers attempted on this thread, including marker and directory syncs.
+    pub(crate) static PUBLICATION_SYNC_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Persistence for Disk {
     type File = File;
+    /// Sync the store marker under the checked root.
     fn sync_marker(&mut self, root: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        PUBLICATION_SYNC_COUNT.set(PUBLICATION_SYNC_COUNT.get() + 1);
         #[cfg(test)]
         if self.fail_marker_sync {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
-        self.directory(root, false)?;
-        let marker = fsguard::open_sole_regular_read(
-            &root.join(crate::store::MARKER_NAME),
-            "the store marker",
-        )?;
-        marker.sync_all()
+        self.open_marker(root)?.sync_all()
     }
     #[expect(
         clippy::disallowed_methods,
@@ -1205,7 +1250,10 @@ impl Persistence for Disk {
         self.directory(path, true)?;
         Ok(())
     }
+    /// Sync the directory entries at a publication barrier.
     fn sync_directory(&mut self, path: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        PUBLICATION_SYNC_COUNT.set(PUBLICATION_SYNC_COUNT.get() + 1);
         #[cfg(test)]
         if self.fail_directory_sync.as_deref() == Some(path) {
             return Err(io::Error::from_raw_os_error(libc::EIO));
@@ -1234,7 +1282,10 @@ impl Persistence for Disk {
     fn write(&mut self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)
     }
+    /// Sync a staged submission or a reopened record.
     fn sync_file(&mut self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        PUBLICATION_SYNC_COUNT.set(PUBLICATION_SYNC_COUNT.get() + 1);
         #[cfg(test)]
         if self.fail_file_sync {
             return Err(io::Error::from_raw_os_error(libc::EIO));
