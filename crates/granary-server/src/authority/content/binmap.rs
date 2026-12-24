@@ -134,6 +134,22 @@ impl Cache {
     }
 }
 
+/// Records the remaining counters at a named validation checkpoint.
+#[cfg(test)]
+macro_rules! trace_remaining_budget {
+    ($name:literal, $work:expr) => {{
+        let left = $work.remaining();
+        tracing::trace!(
+            name: $name,
+            reads_left = left.reads,
+            bytes_left = left.bytes,
+            expansion_left = left.expansion,
+            steps_left = left.steps,
+        );
+    }};
+}
+
+/// Checks the additive map, verifies new mappings and walks a changed manifest.
 pub(super) async fn validate(
     work: &mut ValidationAttempt,
     source: &impl ValidationRead,
@@ -214,12 +230,16 @@ pub(super) async fn validate(
         .then(|| Shards::new(work, &index))
         .transpose()?;
     let (additions, root_shard) = map.compare(work, source, shards.as_mut()).await?;
+    #[cfg(test)]
+    trace_remaining_budget!("map_compared", work);
     let lengths = parent
         .map(|proof| proof.lengths.clone())
         .unwrap_or_default();
     let facts = frames::Facts::new(lengths, work.length_allocation()?);
     let mut facts =
         frames::verify(work, source, &table, map.old_table_len, additions, facts).await?;
+    #[cfg(test)]
+    trace_remaining_budget!("grains_verified", work);
     if let Some(shards) = shards {
         let map = manifest::Map {
             index: &index,
@@ -227,6 +247,8 @@ pub(super) async fn validate(
             shards,
         };
         manifest::walk(work, source, root, map, &mut facts, true).await?;
+        #[cfg(test)]
+        trace_remaining_budget!("manifest_walked", work);
     }
     Ok((Cache::new(index, table, root_shard), facts.into_lengths()))
 }

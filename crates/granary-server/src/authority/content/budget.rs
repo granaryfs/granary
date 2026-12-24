@@ -226,6 +226,12 @@ impl ValidationAttempt {
         self.memory_bytes
     }
 
+    /// Returns the current budget counters for validation traces.
+    #[cfg(test)]
+    pub(super) fn remaining(&self) -> ValidationLimits {
+        self.work.remaining
+    }
+
     fn start_deadline(&mut self) {
         self.work.started = nanos(self.work.clock.now());
         self.deadline = Some(Box::pin(timeout(self.work.remaining.wall_time, pending())));
