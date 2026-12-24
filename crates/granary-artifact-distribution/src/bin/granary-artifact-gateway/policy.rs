@@ -105,6 +105,7 @@ fn authorization_digest(authorization: &str, tls_edge: bool) -> Option<blake3::H
     token_digest(decoded.strip_prefix(LOGIN)?)
 }
 
+/// Checks the forwarded URI against the release prefix and artifact name rules.
 fn artifact_path(id: &str, uri: &str) -> bool {
     let Some(path) = uri
         .strip_prefix("/releases/")
@@ -113,7 +114,31 @@ fn artifact_path(id: &str, uri: &str) -> bool {
     else {
         return false;
     };
-    relative_artifact_path(path)
+    if !path.contains('%') {
+        return relative_artifact_path(path);
+    }
+    percent_decode_path(path).is_some_and(|path| relative_artifact_path(&path))
+}
+
+/// Decodes path escapes once, refusing malformed escapes and encoded separators.
+fn percent_decode_path(path: &str) -> Option<String> {
+    let mut parts = path.split('%');
+    let mut decoded = Vec::with_capacity(path.len());
+    decoded.extend_from_slice(parts.next()?.as_bytes());
+    for part in parts {
+        let (digits, rest) = part.split_at_checked(2)?;
+        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let byte = u8::from_str_radix(digits, 16).ok()?;
+        // Only literal slashes may separate components in the forwarded path.
+        if byte == b'/' {
+            return None;
+        }
+        decoded.push(byte);
+        decoded.extend_from_slice(rest.as_bytes());
+    }
+    String::from_utf8(decoded).ok()
 }
 
 #[cfg(test)]

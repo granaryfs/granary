@@ -335,7 +335,7 @@ https://localhost:{port} {{
                     headers=("If-None-Match: *",), no_open=True)
             json_file(creds, grants, EDGE, 0o600)
             request("wrong-root", "Caddy route configured with wrong pin", 403, no_open=True)
-            request("b", "noncanonical encoded file", 400, path="%70ayload.txt", no_open=True)
+            request("b", "encoded path separator", 400, path="nested%2fpayload.txt", no_open=True)
             request("b", "restricted method with forged forwarded GET", 405, method="POST",
                     headers=("X-Forwarded-Method: GET",), no_open=True)
             request("b", "directory index unavailable", 404, path="nested")
