@@ -57,6 +57,12 @@
 #![deny(clippy::disallowed_types)]
 
 mod demo;
+/// The integration tests' exclusive scratch guard: `scratch` claims a fresh
+/// directory with `mkdtemp`, and the guard removes only that directory when
+/// dropped, including on unwind. `tests/scratch_guard.rs` tests the guard.
+#[cfg(test)]
+#[path = "../tests/support/scratch.rs"]
+mod scratch;
 mod shield_stats;
 #[cfg(test)]
 #[path = "../tests/fixtures/shield_release.rs"]

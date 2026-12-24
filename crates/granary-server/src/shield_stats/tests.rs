@@ -2,25 +2,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::collections::BTreeMap;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Mutex;
 use std::task::Poll;
 
-use granary_core::{binstore::BinStore as _, hash::GrainId};
+use granary_core::rootstore::RootStoreError;
+use granary_core::{
+    binstore::BinStore as _,
+    hash::{DIGEST_LEN, GrainId},
+};
 use granary_store::crypto::TrustedKeys;
-use granary_store::shield::{ShieldConfig, ShieldMode};
-use object_store::ObjectStoreExt as _;
+use granary_store::shield::{DeliveryPin, ShieldConfig, ShieldMode, ShieldStats};
 use object_store::limit::LimitStore;
 use object_store::memory::InMemory;
 use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt as _};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
 use super::*;
+use crate::scratch::scratch;
 use crate::shield_test_release as release;
 
-type Counters = BTreeMap<&'static str, u64>;
+type Counters = BTreeMap<String, u64>;
 type Samples = Arc<Mutex<Vec<(Level, Counters)>>>;
 
 struct Reports(Samples);
@@ -32,7 +37,7 @@ impl Visit for NumericFields {
     fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.0.insert(field.name(), value);
+        self.0.insert(field.name().to_owned(), value);
     }
 }
 
@@ -112,12 +117,7 @@ async fn shield_stats_reports_completed_collapse_at_info() -> Result<(), Box<dyn
     let held = origin.get(&gate).await?;
     let mut leader = pin!(store.get_bin_range(id.digest(), 0, 5));
     let mut follower = pin!(store.get_bin_range(id.digest(), 0, 5));
-    std::future::poll_fn(|cx| {
-        assert!(leader.as_mut().poll(cx).is_pending());
-        assert!(follower.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    park([leader.as_mut(), follower.as_mut()]).await;
     assert_eq!(store.stats().active_waiters(), 1);
     drop(held);
     assert_eq!(leader.await?, data);
@@ -217,11 +217,257 @@ async fn shield_stats_reports_fill_rejection_eviction_and_budget_bypass_at_info(
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn shield_stats_reports_every_field_as_sampled() -> Result<(), Box<dyn std::error::Error>> {
+    let mut reports = Vec::new();
+    let (delivery, origin, pin, unread) = delivery_scenario().await?;
+    // Report while a fill and its two waiters are registered and the pin is held.
+    let held = origin.get(&Path::from("held-read")).await?;
+    let mut leader = pin!(delivery.get_bin_range(&unread, 0, 20));
+    let mut follower = pin!(delivery.get_bin_range(&unread, 0, 20));
+    let mut second_follower = pin!(delivery.get_bin_range(&unread, 0, 20));
+    park([leader.as_mut(), follower.as_mut(), second_follower.as_mut()]).await;
+    let stats = delivery.stats();
+    assert_eq!((stats.active_fills(), stats.active_waiters()), (1, 2));
+    reports.push(assert_report_matches_stats(&delivery).await);
+
+    // Releasing the pin separates the current pinned bytes from their peak.
+    drop(pin);
+    let stats = delivery.stats();
+    assert_eq!(
+        (
+            stats.delivery_pinned_bytes(),
+            stats.peak_delivery_pinned_bytes()
+        ),
+        (0, 100)
+    );
+    reports.push(assert_report_matches_stats(&delivery).await);
+
+    // Completing the reads clears both gauges and moves the totals on.
+    drop(held);
+    leader.await?;
+    follower.await?;
+    second_follower.await?;
+    reports.push(assert_report_matches_stats(&delivery).await);
+
+    let dir = scratch("shield-stats-fields");
+    let origin = Arc::new(InMemory::new());
+    let seeded = release::seed(origin.clone(), dir.path()).await?;
+    let verification = verification_scenario(origin, seeded).await?;
+    reports.push(assert_report_matches_stats(&verification).await);
+
+    // Each field moves, and no two hold the same value in every report, so
+    // the event cannot carry one field's value under another's name.
+    let fields: Vec<_> = stats_fields(&ShieldStats::default()).into_keys().collect();
+    for (index, field) in fields.iter().enumerate() {
+        assert!(
+            reports.iter().any(|report| report[field] > 0),
+            "{field} never moved"
+        );
+        for other in fields.iter().skip(index + 1) {
+            assert!(
+                reports.iter().any(|report| report[field] != report[other]),
+                "{field} and {other} are equal in every report"
+            );
+        }
+    }
+    Ok(())
+}
+
+type Delivered = (
+    Arc<ShieldedStore<ShieldOrigin>>,
+    Arc<dyn ObjectStore>,
+    DeliveryPin,
+    [u8; DIGEST_LEN],
+);
+
+/// Moves every unverified counter above zero and returns a held delivery
+/// pin and an unread bin.
+async fn delivery_scenario() -> Result<Delivered, Box<dyn std::error::Error>> {
+    let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let origin: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(memory, 1));
+    let store = Arc::new(
+        ShieldedStore::builder(
+            ShieldOrigin::new(origin.clone()),
+            ShieldConfig {
+                max_fills: 2,
+                max_waiters_per_fill: 2,
+                retain_max_bytes: 1024,
+                retain_max_entries: 1,
+                ..config(ShieldMode::Retain)
+            },
+        )
+        .memory_ceiling(250)
+        .delivery_pin_cap(100)
+        .build(),
+    );
+    let mut bins = Vec::new();
+    for (byte, len) in [(1, 100), (2, 100), (3, 200), (4, 20), (5, 20)] {
+        let data = vec![byte; len];
+        let digest = *GrainId::of(&data).digest();
+        store.put_bin(&digest, data.clone()).await?;
+        bins.push((digest, data));
+    }
+    let [pinned, copied, refused, collapsed, parked] = bins.as_slice() else {
+        unreachable!("five bins were planted");
+    };
+    let gate = Path::from("held-read");
+    origin.put(&gate, b"gate".as_slice().into()).await?;
+
+    // The first fill takes the whole pin cap, so the second allocation's
+    // deliveries fall back to copies, once as a fill and once as a hit.
+    let pin = store
+        .get_bin_range_body(&pinned.0, 0, 100)
+        .await?
+        .try_into_pin()
+        .map_err(|_| "the first fill was not pinned")?;
+    for _ in 0..2 {
+        let body = store.get_bin_range_body(&copied.0, 0, 100).await?;
+        assert_eq!(body.as_ref(), copied.1.as_slice());
+    }
+    // The pinned 100 bytes stay, so 200 more cannot fit under 250 even if
+    // the retained 100 were evicted.
+    for _ in 0..3 {
+        assert_eq!(store.get_bin_range(&refused.0, 0, 200).await?, refused.1);
+    }
+
+    // The unconsumed response holds the sole origin permit while the reads overlap.
+    let held = origin.get(&gate).await?;
+    let (leader, follower) = {
+        let mut leader = pin!(store.get_bin_range(&collapsed.0, 0, 20));
+        let mut follower = pin!(store.get_bin_range(&collapsed.0, 0, 20));
+        park([leader.as_mut(), follower.as_mut()]).await;
+        drop(held);
+        (leader.await?, follower.await?)
+    };
+    assert_eq!(
+        (leader, follower),
+        (collapsed.1.clone(), collapsed.1.clone())
+    );
+
+    Ok((store, origin, pin, parked.0))
+}
+
+/// Poll each read once, in order, and require it to be pending.
+async fn park<F: Future, const N: usize>(mut reads: [Pin<&mut F>; N]) {
+    std::future::poll_fn(|cx| {
+        for read in &mut reads {
+            assert!(read.as_mut().poll(cx).is_pending());
+        }
+        Poll::Ready(())
+    })
+    .await;
+}
+
+/// Rejects a damaged fill three times, admits two verified fills so the
+/// second's reservation leaves no room for the first's decode scratch, then
+/// verifies the first alone.
+async fn verification_scenario(
+    origin: Arc<InMemory>,
+    (root, manifest): (GrainId, GrainId),
+) -> Result<Arc<ShieldedStore<ShieldOrigin>>, Box<dyn std::error::Error>> {
+    let manifest = release::frame(&origin, manifest).await?;
+    let content = release::frame(&origin, GrainId::of(release::CONTENT)).await?;
+    let keys = TrustedKeys::new([*release::signer().public_key()])?;
+    let limited: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(
+        Arc::clone(&origin) as Arc<dyn ObjectStore>,
+        1,
+    ));
+    let build = |ceiling| {
+        ShieldedStore::builder(
+            ShieldOrigin::new(limited.clone()),
+            ShieldConfig {
+                max_fills: 2,
+                retain_max_bytes: 1024,
+                retain_max_entries: 2,
+                ..config(ShieldMode::Retain)
+            },
+        )
+        .memory_ceiling(ceiling)
+        .build_verified_pinned(release::VOLUME, 1, &keys, root, 100, 0)
+    };
+    // A verified fill charges its frame and decoded scratch at once.
+    let probe = build(1 << 20).await?;
+    assert_eq!(read(&probe, &manifest).await?, manifest.bytes);
+    let manifest_peak = probe.stats().peak_charged_bytes();
+    let content_peak = u64::from(content.len) + u64::try_from(release::CONTENT.len())?;
+    assert!(
+        u64::from(manifest.len) + content_peak <= manifest_peak,
+        "the content fill must fit beside the manifest fill"
+    );
+    let store = Arc::new(build(manifest_peak).await?);
+
+    // Damage the content, keeping its length, so that verification rejects it.
+    let original = origin.get(&content.location).await?.bytes().await?;
+    origin
+        .put(&content.location, vec![0; original.len()].into())
+        .await?;
+    let len = usize::try_from(content.len)?;
+    for _ in 0..3 {
+        assert_eq!(read(&store, &content).await?, vec![0; len]);
+    }
+    origin.put(&content.location, original.into()).await?;
+
+    let gate = Path::from("held-read");
+    origin.put(&gate, b"gate".as_slice().into()).await?;
+    let held = limited.get(&gate).await?;
+    {
+        let mut first = pin!(read(&store, &manifest));
+        let mut second = pin!(read(&store, &content));
+        park([first.as_mut(), second.as_mut()]).await;
+        drop(held);
+        assert_eq!(first.await?, manifest.bytes);
+        assert_eq!(store.stats().decode_scratch_denied(), 1);
+        assert_eq!(second.await?, content.bytes);
+    }
+    // Alone, the manifest fill has room for its scratch.
+    assert_eq!(read(&store, &manifest).await?, manifest.bytes);
+    Ok(store)
+}
+
+async fn read(
+    store: &ShieldedStore<ShieldOrigin>,
+    frame: &release::Frame,
+) -> Result<Vec<u8>, RootStoreError> {
+    store
+        .get_bin_range(frame.bin.digest(), frame.offset, frame.len)
+        .await
+}
+
+/// Assert that the report carries exactly the sampled snapshot's fields
+/// and values, and return them.
+async fn assert_report_matches_stats(store: &Arc<ShieldedStore<ShieldOrigin>>) -> Counters {
+    let reported = info_report(Arc::clone(store)).await;
+    assert_eq!(reported, stats_fields(&store.stats()));
+    reported
+}
+
+/// Every [`ShieldStats`] field with its value, read from the derived `Debug`
+/// form. A field added to the struct is therefore expected in the event.
+fn stats_fields(stats: &ShieldStats) -> Counters {
+    let debug = format!("{stats:?}");
+    debug
+        .strip_prefix("ShieldStats { ")
+        .and_then(|fields| fields.strip_suffix(" }"))
+        .unwrap_or_else(|| panic!("unexpected debug form: {debug}"))
+        .split(", ")
+        .map(|field| {
+            let (name, value) = field
+                .split_once(": ")
+                .unwrap_or_else(|| panic!("unexpected field: {field}"));
+            let value = value
+                .parse()
+                .unwrap_or_else(|error| panic!("{field}: {error}"));
+            (name.to_owned(), value)
+        })
+        .collect()
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the paused runtime drives the report interval"
 )]
-async fn assert_info_report(store: Arc<ShieldedStore<ShieldOrigin>>, expected: &[(&str, u64)]) {
+async fn info_report(store: Arc<ShieldedStore<ShieldOrigin>>) -> Counters {
     let reports = Samples::default();
     let subscriber = tracing_subscriber::registry().with(Reports(reports.clone()));
     let _default = tracing::subscriber::set_default(subscriber);
@@ -231,7 +477,12 @@ async fn assert_info_report(store: Arc<ShieldedStore<ShieldOrigin>>, expected: &
         panic!("expected one shield stats event, got {reports:?}");
     };
     assert_eq!(*level, Level::INFO);
+    counters.clone()
+}
+
+async fn assert_info_report(store: Arc<ShieldedStore<ShieldOrigin>>, expected: &[(&str, u64)]) {
+    let counters = info_report(store).await;
     for (field, value) in expected {
-        assert_eq!(counters.get(field), Some(value), "{field}: {counters:?}");
+        assert_eq!(counters.get(*field), Some(value), "{field}: {counters:?}");
     }
 }
