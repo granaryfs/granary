@@ -353,6 +353,19 @@ pub(super) struct Versions {
     flushed: BTreeSet<u64>,
 }
 impl Versions {
+    /// Counts blocks with assigned epochs.
+    #[cfg(test)]
+    pub(super) fn current_block_count(&self) -> usize {
+        self.current.len()
+    }
+
+    /// Borrows the bytes already buffered for a captured block.
+    #[cfg(test)]
+    pub(super) fn buffered_block(&self, file: &CapturedFile, offset: u64) -> Option<&[u8]> {
+        let key = file.blocks.get(&offset)?;
+        self.buffers.get(key)?.bytes.as_deref().map(Vec::as_slice)
+    }
+
     /// Positions the block counter near exhaustion without writing every epoch.
     #[cfg(test)]
     pub(super) fn set_last_epoch_for_test(&mut self, epoch: u64) {
@@ -394,6 +407,7 @@ impl Versions {
             !version.users.is_empty()
         });
     }
+    /// Marks captures on discarded stages lost and removes their buffered blocks and epochs.
     pub(super) fn discard_stage_versions(
         &mut self,
         stages: &BTreeMap<u64, super::state::Stage>,

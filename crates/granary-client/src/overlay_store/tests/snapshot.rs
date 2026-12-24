@@ -226,16 +226,18 @@ fn seal_reads_no_staging_content_and_writers_progress_between_ranges() {
     );
 }
 
-/// A carried write and a later overwrite can end at the same journal cursor.
+/// Retiring a neighboring stage leaves distinct buffer versions at a reused cursor.
 #[test]
 fn captures_keep_distinct_bytes_after_journal_replacement() {
     // Control one record past the original cursor, then hit it exactly.
-    for extra in [1, 0] {
+    let counts = [1, 0].map(|extra| {
         let mut f = Fixture::new();
         let stage = f.create();
         f.write(stage, b"one");
         f.write(stage, b"two");
         f.sync(stage, 1);
+        let retired = super::projection::create_at(&mut f, "retired", b"x");
+        f.sync(retired, 2);
         let proof = f.boundary_proof();
         f.write(stage, b"old");
         let target = f.overlay.journal_cursor().unwrap() + extra;
@@ -248,6 +250,10 @@ fn captures_keep_distinct_bytes_after_journal_replacement() {
             .overlay
             .seal_sync(&mut f.store, &f.owner, SyncTarget::Stage(stage))
             .unwrap();
+        assert_eq!(
+            materialize(&mut f, &first, &first.files()[0]).concat(),
+            b"old"
+        );
         // Advance another file to leave one record for the equal-size overwrite.
         let other = super::projection::create_at(&mut f, "other", b"x");
         for _ in f.overlay.journal_cursor().unwrap() + 1..target {
@@ -269,6 +275,95 @@ fn captures_keep_distinct_bytes_after_journal_replacement() {
         );
         f.overlay.release_sync_boundary(&first).unwrap();
         f.overlay.release_sync_boundary(&second).unwrap();
+        assert!(!f.overlay.namespace.stages.contains_key(&retired));
+        f.overlay.versions.current_block_count()
+    });
+    assert_eq!(
+        counts,
+        [2, 2],
+        "only the carried and newly written blocks should remain"
+    );
+}
+
+/// Repeated sync and landing retire every epoch of each deleted stage.
+#[test]
+fn stage_retirement_bounds_current_block_count() {
+    let mut f = Fixture::new();
+    let bytes = vec![1; BUFFER + 1];
+    let mut counts = Vec::new();
+    for round in 0..32 {
+        let id = f.create();
+        f.write(id, &bytes);
+        let seal = f
+            .overlay
+            .seal_sync(&mut f.store, &f.owner, SyncTarget::Stage(id))
+            .unwrap();
+        assert_eq!(materialize(&mut f, &seal, &seal.files()[0]).concat(), bytes);
+        f.overlay.release_sync_boundary(&seal).unwrap();
+        let generation = 2 * round + 1;
+        f.sync(id, generation);
+        super::residual::unlink(&mut f, "f", id);
+        let mut proof = f.boundary_proof();
+        proof.landed_seq += round;
+        f.overlay
+            .record_landed(&mut f.store, &f.owner, &proof)
+            .unwrap();
+        f.overlay
+            .record_intent_registered(
+                &mut f.store,
+                &f.owner,
+                generation + 1,
+                proof.landed_root,
+                codec::IntentCause::LandedRefresh,
+            )
+            .unwrap();
+        f.overlay
+            .replace_landed(&mut f.store, &f.owner, proof)
+            .unwrap();
+        assert!(f.overlay.namespace.stages.is_empty());
+        counts.push(f.overlay.versions.current_block_count());
+    }
+    assert_eq!(counts, [0; 32], "epochs retained after each landing");
+}
+
+/// An unpublished capture holds its stage across landing and retains dirty bytes on overwrite.
+#[test]
+fn unpublished_capture_keeps_stage_epochs() {
+    for dirty_suffix in [false, true] {
+        let mut f = Fixture::new();
+        let id = f.create();
+        f.write(id, b"landed");
+        let proof = f.boundary_proof();
+        let proof = f.landing(proof);
+        let plan = f
+            .overlay
+            .prepare_replacement(&mut f.store, &f.owner, proof)
+            .unwrap();
+        if dirty_suffix {
+            f.write(id, b"before");
+        }
+        let seal = f
+            .overlay
+            .seal_sync(&mut f.store, &f.owner, SyncTarget::Stage(id))
+            .unwrap();
+        let file = &seal.files()[0];
+        assert!(file.needs_mark());
+        let token = file.capture_token().unwrap();
+        f.overlay
+            .install_replacement(&mut f.store, &f.owner, plan)
+            .unwrap();
+        f.overlay.validate_capture(token).unwrap();
+        assert_eq!(f.overlay.versions.current_block_count(), 1);
+        if dirty_suffix {
+            // Landing invalidates the seal's read context, so inspect its retained buffer.
+            assert_eq!(f.overlay.versions.buffered_block(file, 0), None);
+            f.write(id, b"edited");
+            assert_eq!(
+                f.overlay.versions.buffered_block(file, 0),
+                Some(&b"before"[..])
+            );
+        }
+        f.overlay.release_sync_boundary(&seal).unwrap();
     }
 }
 
