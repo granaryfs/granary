@@ -92,9 +92,9 @@ use granary_server::config::ENV_ALLOW_UNAUTHENTICATED_WRITES;
 use granary_server::config::shield::{Shield, ShieldOrigin};
 use granary_server::{
     AuthorityParts, EXIT_STARTUP_FAILED, EnrollmentReader, FileLog, GrainService, Pause,
-    PrincipalControls, VolumeConfig, WireSnapshotRequest, config, host_boot_id, run_authority_host,
-    run_command_line, run_debug_grant_command_line, serve_and_exit, shutdown_trigger,
-    worker_threads,
+    PrincipalControls, VolumeConfig, WireSnapshotRequest, config, host_boot_id, race,
+    run_authority_host, run_command_line, run_debug_grant_command_line, serve_and_exit,
+    shutdown_trigger, worker_threads,
 };
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::TrustedKeys;
@@ -300,6 +300,7 @@ fn startup_log_filter(value: Option<&OsStr>) -> Result<EnvFilter, &'static str> 
         .map_err(|_| "malformed RUST_LOG: invalid filter directive")
 }
 
+/// Starts the selected server or runs the requested command.
 #[expect(
     clippy::too_many_lines,
     reason = "composition preserves startup ordering and ownership across the two host branches"
@@ -578,9 +579,8 @@ fn main() {
                 Ok::<_, std::io::Error>(async move {
                     #[cfg(feature = "crash-points")]
                     granary_server::hold_host_test_worker();
-                    let maintenance = intent_maintenance(service.clone(), shutdown.clone()).await;
-                    // Readiness proceeds even if intents are unavailable; publish is independent.
-                    grant_host.ready(addr);
+                    let maintenance =
+                        intent_maintenance(&service, shutdown.clone(), &grant_host, addr).await;
                     let support_shutdown = shutdown.clone();
                     let sampling = async move {
                         if let Some(writer) = support {
@@ -602,7 +602,7 @@ fn main() {
                         );
                         let _sent = transport.send(true);
                     };
-                    let serving = serve(listener, tls, service, transport_shutdown, accept);
+                    let serving = serve(listener, tls, service.clone(), transport_shutdown, accept);
                     tokio::pin!(serving, forward, sampling, maintenance);
                     let mut sampled = false;
                     let mut forwarded = false;
@@ -796,17 +796,48 @@ async fn shutdown_is_ready(
     std::future::poll_fn(|cx| Poll::Ready(signalled.as_mut().poll(cx).is_ready())).await
 }
 
+/// How long readiness waits for the whole startup maintenance pass. A pass
+/// over many volumes may take longer; it then finishes beside serving.
+const STARTUP_MAINTENANCE_WAIT: Duration = Duration::from_secs(2);
+
 /// Run enrollment and retention maintenance at startup and every minute.
+/// Bound the wait for readiness. The returned future finishes any pending
+/// startup pass before starting the timer, so passes never overlap.
+///
+/// # Cancellation safety
+/// Dropping this future, or the one it returns, abandons the pass. Dropping the reply cannot
+/// cancel a mutation the worker has taken.
 async fn intent_maintenance<R>(
-    service: GrainService<R>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
+    service: &GrainService<R>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    grant_host: &granary_server::DebugGrantHost,
+    addr: std::net::SocketAddr,
 ) -> impl std::future::Future<Output = ()> {
-    // The service reports enrollment failures and every volume's failure.
-    let _result = service.maintain_intents().await;
+    // Only the wait expires: the same pass is polled on beside serving. A
+    // closed shutdown channel skips readiness too, as `forward` treats it as
+    // shutdown.
+    let mut first = Box::pin(service.maintain_intents());
+    let mut pending = None;
+    let wait = tokio::time::timeout(STARTUP_MAINTENANCE_WAIT, first.as_mut());
+    if let race::Raced::Second(result) = race::race(
+        std::pin::pin!(shutdown.wait_for(|stop| *stop)),
+        std::pin::pin!(wait),
+    )
+    .await
+    {
+        if result.is_err() {
+            tracing::warn!(event = "intent_maintenance_timeout");
+            pending = Some(first);
+        }
+        grant_host.ready(addr);
+    }
     async move {
+        if let Some(first) = pending {
+            let _result = first.await;
+        }
         let mut interval = tokio::time::interval(Duration::from_mins(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await; // startup pass already completed
+        interval.tick().await; // skip the immediate tick
         loop {
             interval.tick().await;
             if *shutdown.borrow() {

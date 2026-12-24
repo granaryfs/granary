@@ -16,7 +16,7 @@ use granary_server::config::shield::{
     ENV_SHIELD_PUBLISHER_KEYS, ENV_SHIELD_SEQ, ENV_SHIELD_VOLUME,
 };
 use granary_store::shield::{ShieldConfig, ShieldMode, ShieldedStore};
-use http_body_util::Full;
+use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, header};
 use hyper_util::rt::TokioIo;
@@ -41,13 +41,40 @@ mod shield_config;
 mod wire_snapshot;
 
 const READINESS: &str = "\"message\":\"listening\"";
-const BOUND_ADDR: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 9000);
+pub(super) const BOUND_ADDR: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 9000);
 
-#[tokio::test]
+/// Sends one HTTP request through the service over an in-memory connection.
 #[expect(
     clippy::disallowed_methods,
     reason = "the HTTP connection tasks drive both sides of the in-memory transport"
 )]
+pub(super) async fn through<R: super::RootStore + super::BinStore + 'static>(
+    service: GrainService<R>,
+    request: Request<Full<Bytes>>,
+) -> Result<hyper::Response<Bytes>, Box<dyn std::error::Error>> {
+    let (client, server) = tokio::io::duplex(4096);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(server), service),
+        );
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(client)).await?;
+        tasks.spawn(connection);
+        let (parts, body) = sender.send_request(request).await?.into_parts();
+        let body = body.collect().await?.to_bytes();
+        while let Some(result) = tasks.join_next().await {
+            result??;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(hyper::Response::from_parts(parts, body))
+    })
+    .await?
+}
+
+/// Shielded delivery refuses anonymous metadata writes without storing bytes.
+#[tokio::test]
 async fn standalone_write_policy_refuses_put_on_shielded_delivery()
 -> Result<(), Box<dyn std::error::Error>> {
     let origin = Arc::new(InMemory::new());
@@ -64,7 +91,6 @@ async fn standalone_write_policy_refuses_put_on_shielded_delivery()
     ));
     let service = GrainService::with_deadline(store, BASE, 2, None).with_shielded_delivery();
     let service = standalone_write_policy(service, false);
-    let (client, server) = tokio::io::duplex(4096);
     let bytes = Bytes::from_static(b"metadata to write");
     let id = GrainId::of(&bytes);
     let request = Request::builder()
@@ -72,23 +98,7 @@ async fn standalone_write_policy_refuses_put_on_shielded_delivery()
         .uri(format!("/volume/shield-test/meta/{id}"))
         .header(header::HOST, "localhost")
         .body(Full::new(bytes))?;
-    let response = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(
-            hyper::server::conn::http1::Builder::new()
-                .keep_alive(false)
-                .serve_connection(TokioIo::new(server), service),
-        );
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(client)).await?;
-        tasks.spawn(connection);
-        let response = sender.send_request(request).await?;
-        while let Some(result) = tasks.join_next().await {
-            result??;
-        }
-        Ok::<_, Box<dyn std::error::Error>>(response)
-    })
-    .await??;
+    let response = through(service, request).await?;
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(
         response

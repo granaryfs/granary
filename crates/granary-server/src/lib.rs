@@ -22,13 +22,14 @@
 //! that server logic never migrates INTO an Apache-licensed crate; a
 //! library target inside this crate migrates nothing.
 //!
-//! **The surface below is CURATED, not `pub mod wire;`.** The modules
-//! stay `pub(crate)`; only the items named in the `pub use` block escape,
+//! **The surface below is CURATED, not `pub mod wire;`.** Apart from
+//! [`config`], [`race`] and [`refusals`], the modules stay `pub(crate)`;
+//! only the items named in the `pub use` block escape,
 //! so what a caller outside this crate may depend on is decided here in
 //! one place rather than by whichever item happened to need `pub` for a
 //! sibling module.
 //!
-//! **[`config`] is the ONE `pub mod`, and the exception is deliberate.**
+//! **[`config`] is a `pub mod` on purpose.**
 //! It is a SCHEMA — variable names, the two store discriminants, the
 //! seam-dispatch deadline, the authority's variables and the constructors
 //! that read them — so every item in
@@ -150,7 +151,7 @@ pub(crate) mod policy;
 pub(crate) mod principal;
 pub(crate) mod protected_dir;
 pub(crate) mod protected_replace;
-mod race;
+pub mod race;
 pub(crate) mod serve;
 pub(crate) mod sink;
 pub(crate) mod support;
