@@ -15,7 +15,9 @@ use crate::{
     PublicationResult, PublicationStoreError, PublicationStoreErrorKind, PublishResponse,
     RecoveryDelay, RecoveryError, RecoveryIntent, RecoveryParts, ServiceReason,
     http_store::seam_deadline,
-    recovery::{CommitAttemptBudget, MAX_UNAVAILABLE_EXEMPTIONS},
+    recovery::{
+        CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS, backed_exemptions,
+    },
 };
 use granary_core::{
     grainsource::GrainSourceError,
@@ -30,6 +32,9 @@ use tracing::Instrument as _;
 
 const OUTAGE_WINDOW: Duration = Duration::from_mins(31);
 const MIN_OUTAGE_POLL: Duration = Duration::from_secs(30);
+/// Rate-limited and open answers one commit retries with the drive's short
+/// backoff before it polls: as many as the waits between eight sends.
+const QUICK_RESENDS: u32 = DISPATCH_ATTEMPTS - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Waited {
@@ -305,27 +310,43 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(reason);
     }
-    fn unavailable_window_open(&mut self, record: &Submission) -> bool {
+    fn unavailable_window_open(&mut self, answer: PublishResponse) -> bool {
         let now = self.engine.runtime.now();
         self.lane.observation.lock().is_ok_and(|mut state| {
             let started = *state.outage_started.get_or_insert(now);
             if now.duration_since(started) >= OUTAGE_WINDOW {
                 return false;
             }
+            let unavailable =
+                answer == PublishResponse::ServiceUnavailable(ServiceReason::Unavailable);
+            if !unavailable && state.quick_resends < QUICK_RESENDS {
+                state.quick_resends += 1;
+                return true;
+            }
             // Even a drive interrupted after saving the exemption must wait.
             let jitter = RuntimeRng(self.engine.runtime.as_ref()).below(30_001);
             let next_poll = now + MIN_OUTAGE_POLL + Duration::from_millis(jitter);
-            state.next_poll = Some((
-                next_poll,
-                PublicationHandle {
-                    scope: record.scope.clone(),
-                    volume: record.volume.clone(),
-                    publication_id: record.publication_id,
-                },
-            ));
-            state.retry_unavailable = true;
+            state.defer_poll(next_poll);
+            state.retry_unavailable = unavailable;
             true
         })
+    }
+    fn defer_resend(&mut self, retry_after: Duration) {
+        let next_poll = self.engine.runtime.now() + retry_after.min(OUTAGE_WINDOW);
+        if let Ok(mut state) = self.lane.observation.lock() {
+            state.defer_poll(next_poll);
+        }
+    }
+    fn resend_wait(&self) -> Duration {
+        let now = self.engine.runtime.now();
+        self.lane
+            .observation
+            .lock()
+            .map_or(Duration::ZERO, |state| {
+                state.next_poll.map_or(Duration::ZERO, |next_poll| {
+                    next_poll.saturating_duration_since(now)
+                })
+            })
     }
     fn commit_attempts(
         &mut self,
@@ -348,9 +369,17 @@ where
     ) -> Result<Option<Submission>, PublicationStoreError> {
         self.engine
             .local(|local| {
-                let record = local.commit_record(self.lane.serial, self.lane.publication)?;
+                let mut record = local.commit_record(self.lane.serial, self.lane.publication)?;
                 if record.scope != *scope || record.volume != *volume {
                     return Err(refused("SyncCommitScope"));
+                }
+                if !record.is_complete() {
+                    // Surplus exemptions would credit each interrupted drive's
+                    // sends. The probe's save, which comes before the next
+                    // attempt is reserved, makes the lower count durable.
+                    let progress =
+                        local.commit_progress(self.lane.serial, self.lane.publication)?;
+                    record.unavailable_exemptions = backed_exemptions(progress.attempts, &record);
                 }
                 Ok(Some(record))
             })
@@ -899,6 +928,23 @@ where
         result.map(|(result, _)| result)
     }
 
+    /// Whether a wait before the next send may hold this commit back: it still
+    /// has something to send and attempts left. A saved fence is an error.
+    fn may_wait(
+        &self,
+        lane: &RetainedCommit,
+        record: &Submission,
+    ) -> Result<bool, CoordinationError> {
+        if crate::recovery::sends_nothing(record) {
+            return Ok(false);
+        }
+        let attempts = self
+            .local(|local| local.commit_progress(lane.serial, lane.publication))?
+            .attempts;
+        let charged = CommitAttemptBudget::new(attempts, record).charged_attempts(attempts, record);
+        Ok(charged < u64::from(DISPATCH_ATTEMPTS))
+    }
+
     /// Drives a retained publication under the lane's deadline and retry policy.
     #[expect(
         clippy::too_many_lines,
@@ -913,25 +959,31 @@ where
         options: SyncOptions,
         conflict: &super::reporting::Conflict,
     ) -> Result<(PublicationResult, Option<CommitResult>), CoordinationError> {
-        let outage_pending = |handle| {
-            Ok((
-                PublicationResult::new(
-                    handle,
-                    PublicationOutcome::Pending,
-                    Some(PublishResponse::ServiceUnavailable(
-                        ServiceReason::Unavailable,
-                    )),
-                    true,
-                    None,
-                ),
-                None,
-            ))
-        };
-        if let Ok(state) = lane.observation.lock()
-            && let Some((next_poll, handle)) = &state.next_poll
-            && self.runtime.now() < *next_poll
-        {
-            return outage_pending(handle.clone());
+        // The wait belongs to the retained lane, so a handle kept from an
+        // earlier engine, which knows no wait, must not drive its publication.
+        let retained = self
+            .state
+            .lock()
+            .map_err(|_| refused("SyncStatePoisoned"))?
+            .commit
+            .as_ref()
+            .is_some_and(|retained| Arc::ptr_eq(&retained.observation, &lane.observation));
+        if !retained {
+            // A fenced store reports its fence first, as the record's load does.
+            self.local(|local| local.check_commit_lane(lane.serial))?;
+            return Err(refused("SyncCommitContext"));
+        }
+        let next_poll = lane
+            .observation
+            .lock()
+            .map_or(None, |state| state.next_poll);
+        if next_poll.is_some_and(|next_poll| self.runtime.now() < next_poll) {
+            // Inspected without a write: a load saves a new generation.
+            let record =
+                self.local(|local| local.inspect_commit_record(lane.serial, lane.publication))?;
+            if self.may_wait(lane, &record)? {
+                return Ok((crate::recovery::waiting_result(&record), None));
+            }
         }
         let record = self.local(|local| local.commit_record(lane.serial, lane.publication))?;
         let deadline = self.deadline(options)?.min(lane.deadline);
@@ -945,8 +997,9 @@ where
             && deadline.saturating_duration_since(now) < seam_deadline(ROOT_MAX_BYTES)
             && record.unavailable_exemptions < MAX_UNAVAILABLE_EXEMPTIONS
             && outage_window_active(lane, now)
+            && self.may_wait(lane, &record)?
         {
-            return outage_pending(handle);
+            return Ok((crate::recovery::waiting_result(&record), None));
         }
         let writer = self.local(|local| Ok(local.writer_uuid()))?;
         self.verify_commit_record(&record, &lane.entries, deadline, conflict, None)

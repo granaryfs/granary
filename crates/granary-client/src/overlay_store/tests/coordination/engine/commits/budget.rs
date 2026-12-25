@@ -924,8 +924,8 @@ async fn assert_commit_exhausts_at_eight_attempts(plan: PublishPlan) {
 }
 
 #[tokio::test]
-async fn commit_outage_window_control_rate_limited_exhausts_at_eight_attempts() {
-    assert_commit_exhausts_at_eight_attempts(PublishPlan::RateLimited).await;
+async fn commit_outage_window_control_bare_429_exhausts_at_eight_attempts() {
+    assert_commit_exhausts_at_eight_attempts(PublishPlan::BareRateLimited).await;
 }
 
 #[tokio::test]
@@ -1006,8 +1006,12 @@ async fn commit_retry_stops_at_exact_eight_attempts_and_surfaces_exhaustion() {
             f.store.lock().unwrap().overlay_transaction(|_| Ok(())),
             Err(CoordinationError::Fenced { .. } | CoordinationError::CommitFenced { .. })
         );
-        let exempt = matches!(answer, PublishPlan::Unavailable);
-        let attempts = if exempt { 1 } else { 8 };
+        // One 503 starts the slow poll; the other exempt answers get there
+        // after seven quick tries.
+        let unavailable = matches!(answer, PublishPlan::Unavailable);
+        let exempt =
+            unavailable || matches!(answer, PublishPlan::RateLimited | PublishPlan::Accepted);
+        let attempts = if unavailable { 1 } else { 8 };
         assert_eq!(
             (
                 f.remote.publication_sends.lock().unwrap().len(),
@@ -1023,7 +1027,7 @@ async fn commit_retry_stops_at_exact_eight_attempts_and_surfaces_exhaustion() {
             ),
             (
                 attempts,
-                if exempt { 0 } else { 10_040 },
+                if unavailable { 0 } else { 10_040 },
                 if exempt { "Pending" } else { "Exhausted" }.to_owned(),
                 Some(codec::CommitProgress {
                     attempts: attempts.try_into().unwrap(),
@@ -1034,11 +1038,22 @@ async fn commit_retry_stops_at_exact_eight_attempts_and_surfaces_exhaustion() {
                 never_decided,
                 attempts.try_into().unwrap(),
                 !exempt,
-                u16::from(exempt),
+                if exempt {
+                    attempts.try_into().unwrap()
+                } else {
+                    0
+                },
             ),
             "{label}"
         );
         count += 1;
+        if !unavailable {
+            assert_eq!(
+                f.engine.commit_retry_reasons(),
+                vec![crate::RetryReason::Transient; 7],
+                "{label}: retry reasons"
+            );
+        }
         if exempt {
             continue;
         }
@@ -1076,7 +1091,7 @@ async fn commit_retry_stops_at_exact_eight_attempts_and_surfaces_exhaustion() {
         assert_eq!(
             f.engine.commit_retry_reasons(),
             vec![crate::RetryReason::Transient; 7],
-            "{label}: retry reasons"
+            "{label}: retry reasons after the fence"
         );
     }
     assert_eq!(count, 7);
@@ -1318,7 +1333,7 @@ async fn commit_malformed_answer_is_terminal_without_a_retry() {
 async fn commit_exhaustion_fence_survives_restart_without_a_send() {
     let mut count = 0;
     for (answer, never_decided) in [
-        (PublishPlan::RateLimited, true),
+        (COUNTED_NO_WRITE, true),
         (PublishPlan::BareUnavailable, false),
     ] {
         for missing_record in [false, true] {
@@ -1444,7 +1459,7 @@ async fn commit_retry_restart_before_fifth_attempt_save_preserves_budget_and_bac
         .publication_plan
         .lock()
         .unwrap()
-        .extend([PublishPlan::RateLimited; 8]);
+        .extend([COUNTED_NO_WRITE; 8]);
     let faults = f.store.lock().unwrap().fault_control();
     faults.arm("sync.commit", "before_submit", 5, FaultAction::Fail);
     let mut delay = CeilingDelay::default();
@@ -1523,7 +1538,7 @@ async fn commit_no_write_exhaustion_generic_resume_and_recover_never_land_or_sen
             .publication_plan
             .lock()
             .unwrap()
-            .extend([PublishPlan::RateLimited; 8]);
+            .extend([COUNTED_NO_WRITE; 8]);
         let exhausted = drive(&f, &lane, &mut CeilingDelay::default()).await;
         assert_eq!(outcome(&exhausted), "Exhausted");
         let record = saved(&f);
@@ -1735,7 +1750,7 @@ async fn deferred_eighth_answer_is_classified_before_commit_exhaustion() {
         .publication_plan
         .lock()
         .unwrap()
-        .extend([PublishPlan::RateLimited; 7]);
+        .extend([COUNTED_NO_WRITE; 7]);
     f.remote
         .publication_plan
         .lock()
@@ -1815,7 +1830,7 @@ async fn commit_eighth_terminal_answer_still_exhausts_the_logical_commit() {
             .publication_plan
             .lock()
             .unwrap()
-            .extend([PublishPlan::RateLimited; 7]);
+            .extend([COUNTED_NO_WRITE; 7]);
         f.remote.publication_plan.lock().unwrap().push_back(answer);
         let result = drive(&f, &lane, &mut CeilingDelay::default()).await;
         let fenced = matches!(

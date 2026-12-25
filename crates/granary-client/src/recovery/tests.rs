@@ -433,7 +433,7 @@ fn all_submissions_control_retirement() {
     use super::coordinator::apply_answer;
     for earlier in [
         None,
-        Some(PublishResponse::RateLimited),
+        Some(PublishResponse::RateLimited { retry_after: None }),
         Some(PublishResponse::ServiceUnavailable(
             ServiceReason::EnrollmentUnavailable,
         )),
@@ -448,12 +448,18 @@ fn all_submissions_control_retirement() {
             apply_answer(&mut r, 1, 1, answer).unwrap();
         }
         let attempt = r.candidates.first_mut().unwrap().evidence.start().unwrap();
-        apply_answer(&mut r, 1, attempt, PublishResponse::RateLimited).unwrap();
+        apply_answer(
+            &mut r,
+            1,
+            attempt,
+            PublishResponse::RateLimited { retry_after: None },
+        )
+        .unwrap();
         retire(&mut r, [2; 16]);
         let released = matches!(
             earlier,
             Some(
-                PublishResponse::RateLimited
+                PublishResponse::RateLimited { retry_after: None }
                     | PublishResponse::ServiceUnavailable(ServiceReason::EnrollmentUnavailable)
             )
         );
@@ -2164,12 +2170,9 @@ async fn eighth_answer_does_no_more_barrier_reconstruction_or_uploads() {
         let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
         let r = second_root_record();
         *transport.durable.lock().unwrap() = Some(r.clone());
-        transport
-            .remote
-            .lock()
-            .unwrap()
-            .plans
-            .extend((0..7).map(|_| Plan::Reply(PublishResponse::RateLimited)));
+        transport.remote.lock().unwrap().plans.extend(
+            (0..7).map(|_| Plan::Reply(PublishResponse::RateLimited { retry_after: None })),
+        );
         transport.remote.lock().unwrap().plans.push_back(eighth);
         let out = resume_publication(
             parts(

@@ -21,6 +21,15 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 /// Charged dispatches per ordinary drive, or across the lifetime of one mount commit.
 pub(crate) const DISPATCH_ATTEMPTS: u32 = 8;
 pub(crate) const MAX_UNAVAILABLE_EXEMPTIONS: u16 = 64;
+/// The longest wait between two sends of one drive. A longer one ends the drive.
+pub(crate) const MAX_RESEND_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Lowers a saved exemption count to the durable attempts that could have earned it.
+pub(crate) fn backed_exemptions(attempts: u64, record: &Submission) -> u16 {
+    record
+        .unavailable_exemptions
+        .min(u16::try_from(attempts).unwrap_or(u16::MAX))
+}
 
 /// The durable attempt and exemption counts at the start of a mount commit drive.
 #[derive(Debug, Clone, Copy)]
@@ -34,11 +43,12 @@ impl CommitAttemptBudget {
     pub(crate) fn new(attempts: u64, record: &Submission) -> Self {
         Self {
             attempts,
-            exemptions: record.unavailable_exemptions,
+            exemptions: backed_exemptions(attempts, record),
         }
     }
 
-    /// Counts durable attempts after crediting eligible unavailable answers.
+    /// Counts durable attempts after crediting exempt answers. Once `attempts`
+    /// has grown, `record` must hold a count that the drive lowered on load.
     pub(crate) fn charged_attempts(self, attempts: u64, record: &Submission) -> u64 {
         let exemptions = record
             .unavailable_exemptions
@@ -163,10 +173,18 @@ pub trait PublicationJournal: GrainSource {
     }
     /// Observe an additional attempt after its durable save, immediately before dispatch.
     fn retry(&mut self, _attempt: u32, _reason: crate::RetryReason) {}
-    /// Decide after a checked unavailable answer whether a live drive can
-    /// exempt it from the dispatch budget. Ordinary recovery charges every send.
-    fn unavailable_window_open(&mut self, _record: &Submission) -> bool {
+    /// Decide after a checked answer that asks for a later send whether a live
+    /// drive can exempt it from the dispatch budget, and plan that send.
+    /// Ordinary recovery charges every send.
+    fn unavailable_window_open(&mut self, _answer: PublishResponse) -> bool {
         false
+    }
+    /// Keep every live drive of this publication from sending it again before
+    /// the server's `Retry-After` has passed. Ordinary recovery ignores it.
+    fn defer_resend(&mut self, _retry_after: Duration) {}
+    /// Time left until this publication may be sent again.
+    fn resend_wait(&self) -> Duration {
+        Duration::ZERO
     }
     /// Refuse generic recovery of a publication owned by an open mount commit.
     /// # Errors

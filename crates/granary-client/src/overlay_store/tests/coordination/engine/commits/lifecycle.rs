@@ -180,7 +180,7 @@ async fn commit_lifecycle_reports_exhaustion_and_retained_prefix_and_suffix_work
         .publication_plan
         .lock()
         .unwrap()
-        .extend([PublishPlan::RateLimited; 8]);
+        .extend([COUNTED_NO_WRITE; 8]);
     let log = TimingLog::default();
     let guard = tracing::subscriber::set_default(crate::observe::subscriber(
         crate::observe::LogFormat::Json,

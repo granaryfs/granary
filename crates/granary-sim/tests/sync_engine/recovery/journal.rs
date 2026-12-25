@@ -90,7 +90,7 @@ fn fixture(seed: u64, mode: &str) -> Journal {
             .unwrap()
             .extend((0..8).map(|_| {
                 if mode == "no-write" {
-                    PublishPlan::RateLimited
+                    PublishPlan::EnrollmentUnavailable
                 } else {
                     PublishPlan::Timeout
                 }

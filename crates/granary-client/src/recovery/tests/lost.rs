@@ -1860,7 +1860,7 @@ async fn exact_retry_is_blocked_by_an_empty_retired_slot_above_the_head() {
 async fn later_refusal_service_and_invalid_answers_keep_the_original_retry() {
     for plan in [
         Plan::Reply(PublishResponse::Refused(crate::PublishRefusal::NotEnrolled)),
-        Plan::Reply(PublishResponse::RateLimited),
+        Plan::Reply(PublishResponse::RateLimited { retry_after: None }),
         Plan::Reply(PublishResponse::ServiceUnavailable(
             ServiceReason::EnrollmentUnavailable,
         )),
@@ -2368,7 +2368,7 @@ async fn exclusion_matrix_keeps_earlier_uncertainty_without_stale_proof() {
     let r = record();
     for plan in [
         Plan::Reply(PublishResponse::Refused(crate::PublishRefusal::NotEnrolled)),
-        Plan::Reply(PublishResponse::RateLimited),
+        Plan::Reply(PublishResponse::RateLimited { retry_after: None }),
         Plan::Reply(PublishResponse::ServiceUnavailable(
             ServiceReason::EnrollmentUnavailable,
         )),
@@ -2607,7 +2607,7 @@ async fn verified_foreign_occupancy_keeps_live_retry_contracts() {
         .lock()
         .unwrap()
         .plans
-        .extend((0..8).map(|_| Plan::Reply(PublishResponse::RateLimited)));
+        .extend((0..8).map(|_| Plan::Reply(PublishResponse::RateLimited { retry_after: None })));
     let out = resume(&t, &mut j, &r, RecoveryIntent::Continue, &mut delay)
         .await
         .unwrap();

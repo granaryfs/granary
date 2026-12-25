@@ -5,7 +5,9 @@ use super::{
     AuthorityTransport, PublicationHandle, PublicationJournal, PublicationOutcome,
     PublicationResult, RecoveryError, RecoveryIntent, RecoveryParts, clear_pruned_response,
     compare, deferred_answer_pending, preparation, probe, retire,
-    types::{CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS},
+    types::{
+        CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_RESEND_BACKOFF, MAX_UNAVAILABLE_EXEMPTIONS,
+    },
 };
 use crate::{
     AuthorityError, CheckedConflict, OwnedCandidate, Policy, PublishRefusal, PublishRequest,
@@ -631,7 +633,7 @@ fn request(record: &Submission, candidate: &Candidate) -> Result<PublishRequest,
     .map_err(|_| RecoveryError::Invalid("retained request"))
 }
 
-fn result(
+pub(super) fn result(
     record: &Submission,
     outcome: PublicationOutcome,
     response: Option<PublishResponse>,
@@ -1274,9 +1276,6 @@ pub(super) async fn send_once<T: AuthorityTransport, J: PublicationJournal>(
     after_send();
     match answer {
         Ok(answer) => {
-            let exempt = answer == PublishResponse::ServiceUnavailable(ServiceReason::Unavailable)
-                && record.unavailable_exemptions < MAX_UNAVAILABLE_EXEMPTIONS
-                && journal.unavailable_window_open(record);
             let occupancy =
                 match answer_occupancy(transport, record, active, answer, retry, keys).await {
                     Ok(occupancy) => occupancy,
@@ -1300,7 +1299,6 @@ pub(super) async fn send_once<T: AuthorityTransport, J: PublicationJournal>(
                 answer,
                 retry,
                 &occupancy,
-                exempt,
             ) {
                 // Discard every partial answer transition. An inconsistent
                 // checked answer supplies no no-write proof or release.
@@ -1314,6 +1312,27 @@ pub(super) async fn send_once<T: AuthorityTransport, J: PublicationJournal>(
                     &error,
                 )
                 .await;
+            }
+            // Only a valid answer sets a wait or earns an exemption. The wait
+            // comes before the save, so a drive cut there still keeps it.
+            if let PublishResponse::RateLimited {
+                retry_after: Some(retry_after),
+            } = answer
+            {
+                journal.defer_resend(retry_after);
+            }
+            let asks_to_wait = match answer {
+                PublishResponse::ServiceUnavailable(ServiceReason::Unavailable)
+                | PublishResponse::RateLimited { .. } => true,
+                // Under foreign occupancy this decision can no longer land.
+                PublishResponse::Accepted(_) | PublishResponse::Open(_) => retry.is_none(),
+                _ => false,
+            };
+            if asks_to_wait
+                && next.unavailable_exemptions < MAX_UNAVAILABLE_EXEMPTIONS
+                && journal.unavailable_window_open(answer)
+            {
+                next.unavailable_exemptions += 1;
             }
             *record = next;
             save_answer(journal, record).await?;
@@ -1362,6 +1381,7 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
 ) -> Result<PublicationResult, RecoveryError> {
     let mut resume = Some(intent);
     let mut sends = 0_u32;
+    let mut exempt_sends = 0_u64;
     let mut bound = None;
     let mut response = None;
     let mut retry_reason = crate::RetryReason::Transient;
@@ -1594,6 +1614,10 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                 Some("unresolved retired candidate is not at target".into()),
             ));
         }
+        // The caller's delay may have returned before the wait was over.
+        if !p.journal.resend_wait().is_zero() {
+            return Ok(result(record, PublicationOutcome::Pending, response, None));
+        }
         if record.unavailable_exemptions < MAX_UNAVAILABLE_EXEMPTIONS
             || p.journal.check_dispatch_deadline_at_cap()
         {
@@ -1627,7 +1651,7 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
         match answer {
             Ok(answer) => {
                 response = Some(answer);
-                if record.unavailable_exemptions > previous_exemptions {
+                if p.journal.resend_wait() > MAX_RESEND_BACKOFF {
                     return Ok(result(record, PublicationOutcome::Pending, response, None));
                 }
                 if matches!(
@@ -1715,11 +1739,18 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                 ));
             }
         }
-        let charged = charged + 1;
+        let charged = if record.unavailable_exemptions > previous_exemptions {
+            exempt_sends += 1;
+            charged
+        } else {
+            charged + 1
+        };
         if !record.is_complete() && charged < u64::from(DISPATCH_ATTEMPTS) {
-            let ceiling = Duration::from_millis(40_u64.saturating_mul(1_u64 << charged.min(7)))
-                .min(Duration::from_secs(5));
+            let step = (charged + exempt_sends).min(7);
+            let ceiling =
+                Duration::from_millis(40_u64.saturating_mul(1_u64 << step)).min(MAX_RESEND_BACKOFF);
             let duration = p.delay.jitter(ceiling).min(ceiling);
+            let duration = duration.max(p.journal.resend_wait());
             p.delay.wait(duration).await;
         }
     }
@@ -1754,7 +1785,6 @@ fn apply_answer_with_retry(
     answer: PublishResponse,
     retry: Option<&ExactRetry>,
     occupancy: &AnswerOccupancy,
-    exempt: bool,
 ) -> Result<(), RecoveryError> {
     let candidate = {
         let candidate = record
@@ -1792,9 +1822,6 @@ fn apply_answer_with_retry(
             seq: candidate.seq,
             reason: ProbeReason::ContentUnavailable,
         });
-    }
-    if exempt {
-        record.unavailable_exemptions += 1;
     }
     Ok(())
 }
@@ -1963,7 +1990,7 @@ pub(super) fn apply_answer(
             occupants: vec![(seq, id)],
         }))
     });
-    apply_answer_with_retry(record, number, attempt, answer, None, &occupancy, false)
+    apply_answer_with_retry(record, number, attempt, answer, None, &occupancy)
 }
 
 fn answer_bytes(answer: PublishResponse) -> Result<Vec<u8>, RecoveryError> {

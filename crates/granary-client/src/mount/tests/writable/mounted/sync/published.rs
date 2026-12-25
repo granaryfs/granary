@@ -817,7 +817,7 @@ fn writable_linux_projected_pending_and_install_are_not_success() {
     );
 }
 
-/// Eight rate-limited publications exhaust x's: its fsync answers ESTALE,
+/// Eight publications refused as counted attempts exhaust x's: its fsync answers ESTALE,
 /// as does the next write, and nothing lands.
 #[test]
 fn writable_linux_projected_exhaustion_is_sticky_estale() {

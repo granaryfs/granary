@@ -58,7 +58,7 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
                 .unwrap()
                 .extend((0..8).map(|_| {
                     if ending == "no-write" {
-                        PublishPlan::RateLimited
+                        PublishPlan::EnrollmentUnavailable
                     } else {
                         PublishPlan::Timeout
                     }
@@ -590,7 +590,7 @@ fn b1_b2_fences_require_evidence_or_one_explicit_resend() {
             .unwrap()
             .extend((0..8).map(|_| {
                 if ending == "no-write" {
-                    PublishPlan::RateLimited
+                    PublishPlan::EnrollmentUnavailable
                 } else {
                     PublishPlan::Timeout
                 }

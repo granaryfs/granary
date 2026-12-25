@@ -46,7 +46,7 @@ async fn contention_terminal_window_distinguishes_boundary_and_below_with_one_ri
             .publication_plan
             .lock()
             .unwrap()
-            .extend([PublishPlan::RateLimited; 8]);
+            .extend([COUNTED_NO_WRITE; 8]);
         let done = budget::drive(&f, &lane, &mut Delay).await;
         assert_eq!(
             (
@@ -385,7 +385,7 @@ async fn contention_counts_same_path_conflict_but_not_commit_boundary_fence() {
 async fn contention_ownership_fence_after_exhaustion_or_refusal_has_no_conflict_sample() {
     let mut cases = 0;
     for (label, plan, prior) in [
-        ("exhausted lane", PublishPlan::RateLimited, "exhausted"),
+        ("exhausted lane", COUNTED_NO_WRITE, "exhausted"),
         ("refused lane", PublishPlan::Reject, "failed"),
     ] {
         let f = Fixture::new().await;

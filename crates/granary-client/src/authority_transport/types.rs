@@ -349,7 +349,10 @@ pub enum PublishResponse {
     /// This request wrote nothing.
     Refused(PublishRefusal),
     /// This request wrote nothing; earlier submissions are unaffected.
-    RateLimited,
+    RateLimited {
+        /// The server's `Retry-After`, absent unless it is one decimal number of seconds.
+        retry_after: Option<std::time::Duration>,
+    },
     /// Only enrollment admission failure supplies this request's no-write proof.
     ServiceUnavailable(ServiceReason),
     /// 500 internal supplies no write proof.
@@ -506,7 +509,7 @@ impl PublishResponse {
                 PublishRefusal::MethodNotAllowed => (405, Some("method-not-allowed")),
                 PublishRefusal::TooLarge => (413, Some("too-large")),
             },
-            Self::RateLimited => (429, Some("rate-limited")),
+            Self::RateLimited { .. } => (429, Some("rate-limited")),
             Self::ServiceUnavailable(reason) => (
                 503,
                 Some(match reason {
@@ -527,7 +530,7 @@ impl PublishResponse {
             self,
             Self::Conflict(_)
                 | Self::Refused(_)
-                | Self::RateLimited
+                | Self::RateLimited { .. }
                 | Self::ServiceUnavailable(ServiceReason::EnrollmentUnavailable)
         )
     }

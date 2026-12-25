@@ -607,13 +607,22 @@ impl<P: OverlayIo> WritableStore<P> {
         self.check_commit_lane(serial)?;
         let scope = self.config.scope.clone();
         let volume = self.config.volume.clone();
-        let record = self
-            .publication_transaction(|j| j.load(&scope, &volume))?
-            .ok_or_else(|| refused("SyncCommitNotRetained"))?;
-        if record.publication_id != publication {
-            return Err(refused("SyncCommitIdentity"));
-        }
-        Ok(record)
+        let record = self.publication_transaction(|j| j.load(&scope, &volume))?;
+        lane_record(record, publication)
+    }
+
+    /// Reads the lane's record without a write, unlike [`Self::commit_record`],
+    /// so a drive may only decide from it whether to go on to that load.
+    pub(crate) fn inspect_commit_record(
+        &mut self,
+        serial: u64,
+        publication: [u8; 16],
+    ) -> Result<granary_core::retained_submission::Submission, CoordinationError> {
+        self.check_commit_lane(serial)?;
+        let scope = self.config.scope.clone();
+        let volume = self.config.volume.clone();
+        let record = self.publication_read_transaction(|j| j.observe(&scope, &volume))?;
+        lane_record(record, publication)
     }
 
     pub(crate) fn commit_progress(
@@ -1326,6 +1335,18 @@ pub(crate) fn generation(request: &PendingIntent) -> Result<u64, CoordinationErr
             .map_err(|_| refused("IntentRegister"))?
             .generation,
     )
+}
+
+/// Refuses a missing record and a record of another publication.
+fn lane_record(
+    record: Option<granary_core::retained_submission::Submission>,
+    publication: [u8; 16],
+) -> Result<granary_core::retained_submission::Submission, CoordinationError> {
+    let record = record.ok_or_else(|| refused("SyncCommitNotRetained"))?;
+    if record.publication_id != publication {
+        return Err(refused("SyncCommitIdentity"));
+    }
+    Ok(record)
 }
 
 #[cfg(test)]

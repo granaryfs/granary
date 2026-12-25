@@ -758,7 +758,7 @@ fn an_archived_refusal_is_not_reported_again_on_a_later_journal_on_its_base() {
 
 /// #90 (Sol, round 2, case (a)): a rerun that resumes an archived boundary
 /// reports only that boundary's own archived refusal. Publication B is
-/// exhausted on rate limits, archived and cut at the archive sync, so the
+/// exhausted on counted 503 answers, archived and cut at the archive sync, so the
 /// rerun enters `BoundaryArchived` for B. A settled `invalid-reference`
 /// archive of an earlier publication A on the same journal base (planted as
 /// B's archive under another publication ID, the base filter's whole
@@ -773,7 +773,7 @@ fn an_archived_boundary_reports_only_its_own_refusal() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let runtime = runtime();
-    let case = case(&runtime, &[PublishPlan::RateLimited; 64], Reveal::Nothing);
+    let case = case(&runtime, &[COUNTED_NO_WRITE; 64], Reveal::Nothing);
     let faults = FaultControl::default();
     faults.arm("recover.archive", "synced", 1, crate::FaultAction::Fail);
     let first = recovery_outcome(
@@ -800,8 +800,8 @@ fn an_archived_boundary_reports_only_its_own_refusal() {
             own.submission.publication_id,
             own.submission.last_response.as_ref().map(|a| a.status),
         ),
-        (true, case.record.publication_id, Some(429)),
-        "premise: B's settled archive saves a rate-limit answer"
+        (true, case.record.publication_id, Some(503)),
+        "premise: B's settled archive saves its counted 503 answer"
     );
     let mut earlier = own.submission.clone();
     earlier.publication_id = [0x55; 16];

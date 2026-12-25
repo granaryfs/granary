@@ -1089,7 +1089,12 @@ impl AuthorityTransport for Cut {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
         {
-            return granary_client::validate_publish_answer(r, 429, Some("rate-limited"), &[]);
+            return granary_client::validate_publish_answer(
+                r,
+                503,
+                Some("enrollment-unavailable"),
+                &[],
+            );
         }
         let hold = self.hold.lock().unwrap().take();
         if hold == Some(Hold::Landed) {

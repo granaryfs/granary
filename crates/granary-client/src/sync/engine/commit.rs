@@ -228,6 +228,15 @@ impl RetainedCommit {
     pub(crate) fn charge(&self) -> u64 {
         self.charge
     }
+    #[cfg(test)]
+    #[cfg(feature = "publish-restart-tests")]
+    pub(crate) fn next_poll_for_test(&self) -> Option<tokio::time::Instant> {
+        self.observation.lock().unwrap().next_poll
+    }
+    #[cfg(test)]
+    pub(crate) fn defer_poll_for_test(&self, next_poll: tokio::time::Instant) {
+        self.observation.lock().unwrap().defer_poll(next_poll);
+    }
     /// Initial landings retain the exact path/inode set. After a rebase,
     /// same-kind shared paths retain their lane inode. New and kind-changed
     /// paths receive an inode only inside the installation transaction.

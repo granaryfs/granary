@@ -444,7 +444,7 @@ fn the_first_mount_commit_has_a_published_base_and_cannot_have_seq_zero() {
         .enable_all()
         .build()
         .unwrap();
-    let fixture = exhausted_boundary(&runtime, PublishPlan::RateLimited, PublishPlan::RateLimited);
+    let fixture = exhausted_boundary(&runtime, COUNTED_NO_WRITE, COUNTED_NO_WRITE);
     let record = budget::saved(&fixture);
     let local = fixture.store.lock().unwrap();
     let area = crate::overlay_store::area_path(
@@ -515,7 +515,7 @@ fn a_single_resend_records_its_answer_and_journal_reservation() {
             &runtime,
             PublishPlan::Timeout,
             if name == "stale-response" {
-                PublishPlan::RateLimited
+                COUNTED_NO_WRITE
             } else {
                 PublishPlan::Timeout
             },
@@ -1056,7 +1056,7 @@ fn settlement_and_an_unrecorded_boundary_can_be_recovered_twice() {
     let mut outcomes = Vec::new();
     for recorded in [false, true] {
         let fixture = if recorded {
-            exhausted_boundary(&runtime, PublishPlan::RateLimited, PublishPlan::RateLimited)
+            exhausted_boundary(&runtime, COUNTED_NO_WRITE, COUNTED_NO_WRITE)
         } else {
             runtime.block_on(cut_at("boundary_recorded", true))
         };
@@ -1417,7 +1417,7 @@ fn recovery_command_fence_settlement_and_publication_bound_resend() {
         }
         fixture.remote.publication_plan.lock().unwrap().extend(
             [if ending == "no-write" {
-                PublishPlan::RateLimited
+                COUNTED_NO_WRITE
             } else {
                 PublishPlan::Timeout
             }; 8],
@@ -2850,7 +2850,7 @@ fn recovery_command_b1_durable_cuts_reenter_the_classified_rule() {
             .publication_plan
             .lock()
             .unwrap()
-            .extend([PublishPlan::RateLimited; 8]);
+            .extend([COUNTED_NO_WRITE; 8]);
         let result = runtime.block_on(budget::drive(&fixture, &lane, &mut Delay));
         assert!(
             matches!(result.outcome, PublicationOutcome::Exhausted),
@@ -2920,8 +2920,7 @@ fn b1_settlement_releases_an_exhausted_restart() {
         .unwrap();
     let mut cases = 0;
     for fence_only_loss in [false, true] {
-        let fixture =
-            exhausted_boundary(&runtime, PublishPlan::RateLimited, PublishPlan::RateLimited);
+        let fixture = exhausted_boundary(&runtime, COUNTED_NO_WRITE, COUNTED_NO_WRITE);
         let record = budget::saved(&fixture);
         let (scratch, mut io, remote, local) = fixture.reload_carrier();
         let writer = local.writer_uuid();
@@ -3046,7 +3045,7 @@ async fn boundary_settlement_restarts_in_the_classified_rule_without_an_extra_se
         if !ending.ends_with("unfenced") {
             fixture.remote.publication_plan.lock().unwrap().extend(
                 [if matches!(ending, "no-write" | "archive-fenced") {
-                    PublishPlan::RateLimited
+                    COUNTED_NO_WRITE
                 } else {
                     PublishPlan::Timeout
                 }; 8],

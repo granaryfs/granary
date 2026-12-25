@@ -41,9 +41,12 @@ pub(super) enum PublishPlan {
     /// unresolved attempt, dropped unanswered if its caller stops waiting.
     Hold,
     Accepted,
+    Open,
     Timeout,
     Internal,
     RateLimited,
+    /// A checked 429 with this `Retry-After`.
+    RateLimitedFor(Duration),
     Unavailable,
     UnavailableAfterDelay(Duration),
     BareUnavailable,
@@ -63,6 +66,9 @@ pub(super) enum PublishPlan {
     StaleCurrent,
     EpochMismatch(Epoch),
 }
+
+/// An answer that proves no write and always uses up an attempt.
+const COUNTED_NO_WRITE: PublishPlan = PublishPlan::OtherUnavailable("enrollment-unavailable");
 
 impl AuthorityTransport for Remote {
     #[expect(
@@ -156,6 +162,14 @@ impl AuthorityTransport for Remote {
                     candidate_id: request.candidate().id(),
                 },
             ),
+            PublishPlan::Open => (
+                202,
+                None,
+                PublishAnswer::Open {
+                    position,
+                    candidate_id: request.candidate().id(),
+                },
+            ),
             PublishPlan::StaleForeign
             | PublishPlan::StaleForeignUnreadable
             | PublishPlan::StaleParentUnavailable => {
@@ -215,6 +229,11 @@ impl AuthorityTransport for Remote {
             }
             PublishPlan::RateLimited => {
                 return validate_publish_answer(request, 429, Some("rate-limited"), &[]);
+            }
+            PublishPlan::RateLimitedFor(delay) => {
+                return Ok(PublishResponse::RateLimited {
+                    retry_after: Some(delay),
+                });
             }
             PublishPlan::Unavailable | PublishPlan::UnavailableAfterDelay(_) => {
                 return validate_publish_answer(request, 503, Some("unavailable"), &[]);

@@ -371,7 +371,9 @@ impl AuthorityTransport for Transport {
         let plan = r
             .plans
             .pop_front()
-            .unwrap_or(Plan::Reply(PublishResponse::RateLimited));
+            .unwrap_or(Plan::Reply(PublishResponse::RateLimited {
+                retry_after: None,
+            }));
         let wire = match plan {
             Plan::Reply(reply) => return Ok(reply),
             Plan::Wire(wire) => wire,

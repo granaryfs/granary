@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     CommitResult, CorrelationId, FailureClass, MonotonicToken, OperationKind, Outcome,
-    PublicationHandle, PublicationOutcome, PublicationResult,
+    PublicationOutcome, PublicationResult,
 };
 use granary_core::secure_random::SecureRandom;
 use std::path::PathBuf;
@@ -26,7 +26,17 @@ pub(super) struct State {
     pub(super) unsent_refusal: Option<CoordinationError>,
     pub(super) retry_unavailable: bool,
     pub(super) outage_started: Option<tokio::time::Instant>,
-    pub(super) next_poll: Option<(tokio::time::Instant, PublicationHandle)>,
+    /// Exempt answers this process retried with the drive's short backoff.
+    pub(super) quick_resends: u32,
+    /// The earliest next send of the publication.
+    pub(super) next_poll: Option<tokio::time::Instant>,
+}
+
+impl State {
+    /// Moves the publication's earliest next send to `next_poll`, never earlier.
+    pub(super) fn defer_poll(&mut self, next_poll: tokio::time::Instant) {
+        self.next_poll = self.next_poll.max(Some(next_poll));
+    }
 }
 
 /// A blocking merge retains only the reporting slot of its own drive.

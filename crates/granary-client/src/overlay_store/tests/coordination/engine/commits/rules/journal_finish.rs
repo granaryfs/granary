@@ -1016,7 +1016,7 @@ fn settled_and_plain_dirty_journals_finish_without_archive_provenance() {
                 let plan = if case == "never-landed" {
                     PublishPlan::Timeout
                 } else {
-                    PublishPlan::RateLimited
+                    COUNTED_NO_WRITE
                 };
                 exhausted_boundary(&runtime, plan, plan)
             };
@@ -1530,8 +1530,7 @@ fn completed_settlement_and_install_do_not_hide_unfinished_remainder() {
             let cut = landing_cut(&runtime, false, Some(b"suffix"));
             (cut.scratch, cut.io, cut.remote, cut.writer)
         } else {
-            let fixture =
-                exhausted_boundary(&runtime, PublishPlan::RateLimited, PublishPlan::RateLimited);
+            let fixture = exhausted_boundary(&runtime, COUNTED_NO_WRITE, COUNTED_NO_WRITE);
             let (scratch, io, remote, local) = fixture.reload_carrier();
             let writer = local.writer_uuid();
             drop(local);
@@ -1624,8 +1623,7 @@ fn completed_settlement_and_install_do_not_hide_unfinished_remainder() {
         ("capacity", "limit"),
         ("sequence", "limit"),
     ] {
-        let fixture =
-            exhausted_boundary(&runtime, PublishPlan::RateLimited, PublishPlan::RateLimited);
+        let fixture = exhausted_boundary(&runtime, COUNTED_NO_WRITE, COUNTED_NO_WRITE);
         let (scratch, io, remote, local) = fixture.reload_carrier();
         let writer = local.writer_uuid();
         drop(local);
