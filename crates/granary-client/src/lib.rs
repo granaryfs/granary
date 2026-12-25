@@ -150,10 +150,10 @@ pub use overlay_store::{
     MIN_OVERLAY_CAP_BYTES, NamespaceEffect, OVERLAY_PAGE_ROWS, OverlayConfig, OverlayCursor,
     OverlayDirectoryQuery, OverlayDisk, OverlayEntry, OverlayError, OverlayIo, OverlayKind,
     OverlayObservation, OverlayPage, OverlayQuery, OverlayQueryEntry, OverlayReadiness,
-    OverlayStore, OverlaySummary, OwnershipPermission, OwnershipStatus, PathChange,
-    PreparedProjection, RecoveryCommit, RegisteredCapture, ReplacementPlan, SelectedWriter,
-    SweepEntry, SyncBoundary, SyncFaultEvent, SyncTarget, UnmergedEntry, UnmergedInventory,
-    ViewChange,
+    OverlayStore, OverlaySummary, OwedCommitBlock, OwnershipPermission, OwnershipStatus,
+    PathChange, PreparedProjection, RecoveryCommit, RegisteredCapture, ReplacementPlan,
+    SelectedWriter, SweepEntry, SyncBoundary, SyncFaultEvent, SyncTarget, UnmergedEntry,
+    UnmergedInventory, ViewChange,
 };
 pub(crate) mod publish;
 pub(crate) mod sync;

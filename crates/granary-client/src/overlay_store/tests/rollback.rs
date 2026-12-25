@@ -344,7 +344,8 @@ fn in_process_tail_cut_invalidates_captures_of_the_cut_stage() {
     f.overlay.release_sync_boundary(&new).unwrap();
 }
 
-fn boundary(f: &mut Fixture, projected: bool, through_seq: u64) {
+/// Appends a boundary at the given cursor without taking a live capture.
+pub(super) fn boundary(f: &mut Fixture, projected: bool, through_seq: u64) {
     let candidate = grain(2);
     let publication_id = [1; 16];
     f.overlay
@@ -581,6 +582,42 @@ fn rollback_plans_all_stages_before_installing_any_repair() {
     corrupt_extent(&mut f, first);
     corrupt_extent(&mut f, last);
     assert_replay_refusal_preserves_tree(&mut f);
+}
+
+/// The capacity check follows both passes over the journal. Its failure leaves
+/// the old journal in place, and the next start plans the same rollback.
+#[test]
+fn a_failed_capacity_check_leaves_the_journal_before_its_rollback() {
+    let (mut f, id) = synced_stage();
+    f.write(id, b"buffered");
+    corrupt_extent(&mut f, id);
+    let before = f.io.tree();
+    let cursor = {
+        let mut model = f.io.0.lock().unwrap();
+        model.fail = Some("entries");
+        model.fail_path = Some(f.overlay.area.clone());
+        // The first two listings of the area precede the scan of the journal.
+        model.fail_skip = 2;
+        model.trace.len()
+    };
+    let failed = f.reopen();
+    let staged = f.overlay.stage_path(id);
+    let checked = f.io.0.lock().unwrap().trace[cursor..]
+        .iter()
+        .any(|(op, path)| op == "read" && *path == staged);
+    assert_eq!(
+        (
+            matches!(failed, Err(OverlayError::Io(_))),
+            checked,
+            f.persistence_since(cursor).as_slice(),
+            f.io.tree() == before
+        ),
+        (true, true, f.open_barriers().as_slice(), true),
+        "{failed:?}"
+    );
+    f.reopen().unwrap();
+    assert_eq!(rollback_count(&f.io.bytes(&f.overlay.journal_path())), 1);
+    assert_eq!(&f.io.bytes(&staged)[160..], ACKNOWLEDGED);
 }
 
 fn log_reopen(

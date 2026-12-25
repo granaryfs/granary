@@ -89,16 +89,51 @@ pub struct RecoveryConflictStage {
     path: Option<Vec<granary_core::manifest::Name>>,
     id: u64,
     size: u64,
+    cut: Option<crate::overlay_store::CutLoss>,
+    landed_publisher: Option<[u8; 32]>,
 }
 
 impl RecoveryConflictStage {
     /// Builds one row from a checked namespace-stage binding.
     #[must_use]
     pub fn new(path: Option<Vec<granary_core::manifest::Name>>, id: u64, size: u64) -> Self {
-        Self { path, id, size }
+        Self {
+            path,
+            id,
+            size,
+            cut: None,
+            landed_publisher: None,
+        }
     }
 
-    /// The current namespace path, or `None` after the stage was detached.
+    /// Builds the row of a file whose last write or truncate is only partly
+    /// recorded, so that its staged payload must not be used. `path` names the
+    /// captured file in the verified landing, if it survived there. Supply
+    /// `landed_publisher` only when that trusted key verified the landed root.
+    #[must_use]
+    pub fn cut(
+        path: Option<Vec<granary_core::manifest::Name>>,
+        id: u64,
+        discarded_bytes: u64,
+        landed_seq: u64,
+        landed_root: GrainId,
+        landed_publisher: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            path,
+            id,
+            size: 0,
+            cut: Some(crate::overlay_store::CutLoss {
+                discarded_bytes,
+                landed_seq,
+                landed_root,
+            }),
+            landed_publisher,
+        }
+    }
+
+    /// The current namespace path, or `None` after the stage was detached. For
+    /// a cut file, its path in the version [`Self::landed_seq`].
     #[must_use]
     pub fn path(&self) -> Option<&[granary_core::manifest::Name]> {
         self.path.as_deref()
@@ -110,10 +145,35 @@ impl RecoveryConflictStage {
         self.id
     }
 
-    /// The payload size after the common staging header.
+    /// The payload size after the common staging header, or zero for a cut file.
     #[must_use]
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// The later written bytes that a cut file loses, or `None` for a file
+    /// whose staged payload is whole.
+    #[must_use]
+    pub fn discarded_bytes(&self) -> Option<u64> {
+        self.cut.map(|cut| cut.discarded_bytes)
+    }
+
+    /// The verified landing version for a cut file, or `None` for a whole stage.
+    #[must_use]
+    pub fn landed_seq(&self) -> Option<u64> {
+        self.cut.map(|cut| cut.landed_seq)
+    }
+
+    /// The verified root of the cut file's landing.
+    #[must_use]
+    pub fn landed_root(&self) -> Option<GrainId> {
+        self.cut.map(|cut| cut.landed_root)
+    }
+
+    /// A trusted public key that signed the verified landed root, if known.
+    #[must_use]
+    pub fn landed_publisher(&self) -> Option<[u8; 32]> {
+        self.landed_publisher
     }
 }
 
@@ -143,7 +203,8 @@ impl RecoveryConflictInventory {
         &self.stages
     }
 
-    /// Renders the complete stdout report using the selected path policy.
+    /// Renders the complete stdout report using the selected path policy. The
+    /// count of cut files is printed only if there is at least one.
     ///
     /// # Errors
     /// Returns an error if formatting the bounded report fails.
@@ -152,14 +213,25 @@ impl RecoveryConflictInventory {
 
         let mut bytes = Vec::new();
         writeln!(bytes, "B5-scope\t{}", self.scope)?;
-        let mut count = 0_u64;
+        let (mut count, mut cuts) = (0_u64, 0_u64);
         for stage in &self.stages {
-            bytes.extend_from_slice(b"B5-stage\t");
+            let (tag, rows) = match stage.cut {
+                Some(_) => ("B5-cut", &mut cuts),
+                None => ("B5-stage", &mut count),
+            };
+            write!(bytes, "{tag}\t")?;
             write_inventory_path(&mut bytes, stage.path(), paths)?;
-            writeln!(bytes, "\t{:016x}\t{}", stage.id, stage.size)?;
-            count = count
+            write!(bytes, "\t{:016x}\t", stage.id)?;
+            match stage.cut {
+                Some(cut) => writeln!(bytes, "{}\t{}", cut.discarded_bytes, cut.landed_seq)?,
+                None => writeln!(bytes, "{}", stage.size)?,
+            }
+            *rows = rows
                 .checked_add(1)
                 .ok_or_else(|| std::io::Error::other("inventory row count overflow"))?;
+        }
+        if cuts > 0 {
+            writeln!(bytes, "B5-cuts\t{cuts}")?;
         }
         writeln!(bytes, "B5-stages\t{count}")?;
         Ok(bytes)
@@ -1092,6 +1164,18 @@ impl<
                 crate::writable_start::check_deadline(Some(deadline))?;
                 reason.set("obligations");
                 let metrics = crate::ClientMetrics::new(secure);
+                // A landing below the head can be authenticated through its
+                // hash link. Cat at that sequence verifies signatures directly.
+                // Select one of the trusted keys that actually signed it.
+                let landed_publisher = landing.as_deref().and_then(|bytes| {
+                    let doc = granary_core::root::decode_root(bytes).ok()?;
+                    check_signatures(&doc, bytes, self.publisher_keys).ok()?;
+                    let key = doc
+                        .sigs
+                        .iter()
+                        .find_map(|slot| self.publisher_keys.public_for(&slot.key_id))?;
+                    Some((GrainId::of(bytes), *key))
+                });
                 let pending_landing_base = landing.as_ref().and_then(|_| store.shutdown_base());
                 let (finished_store, publication_proved) =
                     crate::writable_start::shared_finish::finish_bound_store(
@@ -1128,10 +1212,22 @@ impl<
                                             scope_digest.clone(),
                                             stages
                                                 .into_iter()
-                                                .map(|stage| {
-                                                    RecoveryConflictStage::new(
+                                                .map(|stage| match stage.cut {
+                                                    Some(cut) => RecoveryConflictStage::cut(
+                                                        stage.path,
+                                                        stage.id,
+                                                        cut.discarded_bytes,
+                                                        cut.landed_seq,
+                                                        cut.landed_root,
+                                                        landed_publisher
+                                                            .filter(|(root, _)| {
+                                                                *root == cut.landed_root
+                                                            })
+                                                            .map(|(_, key)| key),
+                                                    ),
+                                                    None => RecoveryConflictStage::new(
                                                         stage.path, stage.id, stage.size,
-                                                    )
+                                                    ),
                                                 })
                                                 .collect(),
                                         )

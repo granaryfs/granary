@@ -477,8 +477,9 @@ impl std::error::Error for RecordError {}
 
 impl Record {
     /// Whether a later admitted record retires this extent's whole check.
-    /// Replay checks only extents that no later record supersedes, and
-    /// restores unchecked surviving fragments from the base or synced mark.
+    /// Surviving fragments need their own extent records for replay to check
+    /// them. Overlay recovery uses missing records at the end of the journal
+    /// to identify a cut operation.
     #[must_use]
     pub fn extent_superseded_by(&self, later: &Self) -> bool {
         let Self::WriteExtent {

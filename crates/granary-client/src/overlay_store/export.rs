@@ -8,6 +8,7 @@
 use super::{
     BUFFER, ContentSource as _, MarkState, OverlayError, Record, StagingHeader, SyncedMark,
     WriterRecord, codec,
+    cut_operation::OperationScan,
     local_content::LocalContent,
     recovery::{HeaderMark, LiveExtentFailure, StageReplay, anchored_extent, classify_header_mark},
     state::{self, Span, Stage, replaced_range},
@@ -120,16 +121,20 @@ impl JournalStage {
     }
 
     /// Applies a record and tracks writes whose surviving bytes lack a check.
-    fn fold(&mut self, seq: u64, record: &Record) -> Result<(), OverlayError> {
+    /// `kept` holds the parts of earlier writes that the record leaves.
+    fn fold(
+        &mut self,
+        seq: u64,
+        record: &Record,
+        kept: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Result<(), OverlayError> {
         let replaced = replaced_range(record)?;
         if let Some((start, end)) = replaced {
             if self.unchecked.current.is_some() {
                 self.unchecked.push((start, end), false);
             }
-            for (_, ranges) in self.stage.surviving(record)? {
-                for range in ranges {
-                    self.unchecked.push(range, true);
-                }
+            for range in kept {
+                self.unchecked.push(range, true);
             }
             self.last_payload = Some(seq);
         }
@@ -260,6 +265,7 @@ pub(crate) struct LocalJournal {
     /// The highest generation the writer may have used.
     ceiling: u64,
     pub(crate) stages: BTreeMap<u64, JournalStage>,
+    cut_stage: Option<u64>,
     /// The number of rows that [`history`] gives.
     pub(crate) history_count: u64,
     names: PathQueries<Named>,
@@ -269,6 +275,7 @@ pub(crate) struct LocalJournal {
 #[derive(Default)]
 struct Fold {
     stages: BTreeMap<u64, JournalStage>,
+    operations: OperationScan,
     /// Whether to render history rows and skip stage content and base paths.
     names_only: bool,
     /// The entries that the records name, with what is known about each.
@@ -1034,10 +1041,16 @@ impl Fold {
         seq: u64,
         stage_id: u64,
         record: &Record,
+        started: bool,
     ) -> Result<Option<Row>, OverlayError> {
         let stage = self.stages.get_mut(&stage_id).ok_or_else(missing_stage)?;
         if !self.names_only {
-            stage.fold(seq, record)?;
+            let kept = self.operations.open.iter().filter(|_| started);
+            stage.fold(
+                seq,
+                record,
+                kept.flat_map(|open| open.missing.iter().copied()),
+            )?;
         }
         let (kind, details) = match record {
             Record::FileSynced {
@@ -1072,6 +1085,10 @@ impl Fold {
 
     /// Fold a record and return its history row, unless it has none.
     fn fold(&mut self, seq: u64, record: &Record) -> Result<Option<String>, OverlayError> {
+        let started = !self.names_only
+            && self
+                .operations
+                .observe(record, |id| self.stages.get(&id).map(|stage| &stage.stage))?;
         let row: Row = match record {
             Record::Create { at, kind } => self.create(state::path(at), kind)?,
             Record::RecreateFile {
@@ -1104,7 +1121,7 @@ impl Fold {
             | Record::Truncate { stage_id, .. }
             | Record::StageRollback { stage_id, .. }
             | Record::FileSynced { stage_id, .. } => {
-                let Some(row) = self.payload_row(seq, *stage_id, record)? else {
+                let Some(row) = self.payload_row(seq, *stage_id, record, started)? else {
                     return Ok(None);
                 };
                 row
@@ -1254,6 +1271,7 @@ impl LocalJournal {
             scan,
             ceiling: writer.ceiling,
             stages: fold.stages,
+            cut_stage: fold.operations.open.map(|cut| cut.stage_id),
             history_count,
             names: fold.names,
             base_parents,
@@ -1358,6 +1376,7 @@ impl LocalJournal {
             checkpoint,
             journal_checkpoint,
             mark,
+            cut_operation: self.cut_stage == Some(id),
             findings,
         })
     }
@@ -1414,7 +1433,7 @@ impl LocalJournal {
 /// Another version of a stage that the store still holds.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Version {
-    /// What a replay would make of the staging file and the journal.
+    /// The reconstruction from recorded extents and the checkpoint.
     Replayed,
     /// What the journal alone names as synced or published, and why.
     Checkpoint(&'static str, GrainId, u64),
@@ -1447,11 +1466,13 @@ pub(crate) struct Examined<'a> {
     checkpoint: Option<Version>,
     journal_checkpoint: bool,
     mark: Option<SyncedMark>,
+    /// The journal ends before this stage's operation records all its kept parts.
+    pub(crate) cut_operation: bool,
     pub(crate) findings: BTreeSet<Finding>,
 }
 
 impl Examined<'_> {
-    /// The versions worth keeping beside a file that has a finding.
+    /// The versions to check beside a file that has a finding.
     pub(crate) fn versions(&self) -> Vec<Version> {
         if self.findings.is_empty() {
             return Vec::new();
@@ -1466,8 +1487,8 @@ impl Examined<'_> {
             .collect()
     }
 
-    /// The bytes of a version in bounded pieces. A recorded write that cannot
-    /// be had is refused; unreadable content gives its own error.
+    /// Streams the bytes used to check a version, in bounded pieces.
+    /// A recorded write that cannot be had is refused; unreadable content gives its own error.
     pub(crate) fn chunks<'s>(
         &'s self,
         version: Version,

@@ -8,8 +8,12 @@ use super::{
     BTreeMap, CapacityExhaustion, CapacityMeasurement, CompletionReserve, ContentSource, GrainId,
     JournalHeader, JournalState, LandedProof, MarkState, Namespace, OverlayEntry, OverlayError,
     OverlayIo, OverlayKind, OverlayReadiness, OverlayStore, OwnershipStatus, Record, StagingHeader,
-    Store, ViewChange, WriterRecord, codec, local_content::LocalContent, point, sync_step,
-    write_step,
+    Store, ViewChange, WriterRecord, codec,
+    cut_operation::{self, CutOperation},
+    local_content::LocalContent,
+    point,
+    recovery::RollbackReport,
+    sync_step, write_step,
 };
 use crate::RejectionProof;
 use std::collections::BTreeSet;
@@ -66,6 +70,55 @@ struct Image {
     /// a whole-tree landing keeps the work after `through_seq` instead.
     residual_dirty: Option<Vec<u64>>,
     recovered_dirty: Option<Vec<super::DirtySpan>>,
+}
+
+impl Image {
+    /// Return the file of `cut` to this image's checkpoint. As in a replay, the
+    /// discarded bytes are those of the live extents recorded after the last
+    /// receipt, with the kept parts that have no record.
+    /// # Errors
+    /// `stage missing` if the image dropped the file: its later write is not in
+    /// any commit, so an image without it is wrong.
+    fn roll_back(&mut self, cut: &CutOperation) -> Result<RollbackReport, OverlayError> {
+        let id = cut.stage_id;
+        let stage = self
+            .namespace
+            .stages
+            .get(&id)
+            .ok_or_else(|| OverlayError::refused("stage missing"))?;
+        // The live extent at an offset is the last one recorded there.
+        let mut unsynced = BTreeSet::new();
+        codec::scan_journal_with(&self.bytes, |_, record| match record {
+            Record::WriteExtent {
+                stage_id, offset, ..
+            } if *stage_id == id => {
+                unsynced.insert(*offset);
+            }
+            Record::FileSynced { stage_id, .. } if *stage_id == id => unsynced.clear(),
+            _ => {}
+        })
+        .map_err(|_| OverlayError::refused("replacement final rescan"))?;
+        let discarded_bytes =
+            cut.missing_bytes() + stage.extent_bytes(|offset| unsynced.contains(offset));
+        let old_size = stage.size;
+        let record = stage.rollback_record(id, discarded_bytes);
+        let mut prospective = self.scan.state.clone();
+        let seq = prospective.next_seq();
+        append_image(
+            &mut self.bytes,
+            &self.scan.header,
+            &mut prospective,
+            &mut self.namespace,
+            &record,
+        )?;
+        self.scan = codec::scan_journal(&self.bytes)
+            .map_err(|_| OverlayError::refused("replacement final rescan"))?;
+        Ok(RollbackReport {
+            seq,
+            old_size,
+            discarded_bytes,
+        })
+    }
 }
 
 impl<P: OverlayIo> OverlayStore<P> {
@@ -212,22 +265,36 @@ impl<P: OverlayIo> OverlayStore<P> {
     /// The image a landing installs over `old`: a projected boundary's
     /// residual over the landed entries, else the whole-tree suffix.
     fn landing_image(
-        &self,
+        &mut self,
         old: &[u8],
         proof: &LandedProof,
         reconciliation: &super::residual_inventory::ReconciliationPlan,
     ) -> Result<Image, OverlayError> {
-        let mut projected = None;
+        let mut boundary = None;
         codec::scan_journal_with(old, |seq, record| {
-            if seq == proof.boundary_seq
-                && let Record::ProjectedBoundary { publication_id, .. } = record
-            {
-                projected = Some(*publication_id);
+            if seq == proof.boundary_seq {
+                match record {
+                    Record::CommitBoundary { publication_id, .. } => {
+                        boundary = Some((*publication_id, false));
+                    }
+                    Record::ProjectedBoundary { publication_id, .. } => {
+                        boundary = Some((*publication_id, true));
+                    }
+                    _ => {}
+                }
             }
         })
         .map_err(|_| OverlayError::refused("landing scan"))?;
         let (held, clean) = self.residual_inputs()?;
-        let Some(publication) = projected else {
+        let Some((publication, true)) = boundary else {
+            if let (Some(file), Some((publication, false))) = (&mut self.waiting, boundary) {
+                let captured = commit_entries(&self.base, old, proof.boundary_seq, publication)?;
+                let path = captured
+                    .iter()
+                    .find(|entry| entry.stage_id == Some(file.stage_id))
+                    .map(|entry| entry.path.as_slice());
+                file.record_landing(proof, path);
+            }
             return build(old, &self.base, proof, &self.writer, reconciliation, &held);
         };
         let prefix = projected_prefix(
@@ -237,6 +304,17 @@ impl<P: OverlayIo> OverlayStore<P> {
             proof.boundary_seq,
             publication,
         )?;
+        if let Some(file) = &mut self.waiting {
+            let path = prefix
+                .projection
+                .stage_projections()
+                .iter()
+                .find(|stage| {
+                    stage.stage_id == file.stage_id && stage.content_boundary == prefix.through
+                })
+                .map(|stage| stage.path.as_slice());
+            file.record_landing(proof, path);
+        }
         let residual =
             super::residual::residual(old, &self.base, &prefix, &held, &clean, reconciliation)?;
         build_projected(old, proof, &self.writer, &prefix, residual)
@@ -469,6 +547,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         clippy::too_many_lines,
         reason = "the quiesced switch keeps ordering and poison transitions together"
     )]
+    /// Installs a validated replacement with any rollback waiting for that settlement.
     fn install_plan(
         &mut self,
         plan: ReplacementPlan,
@@ -478,6 +557,15 @@ impl<P: OverlayIo> OverlayStore<P> {
             return Err(OverlayError::refused("stale replacement plan"));
         }
         self.verify_reconciliation(&plan.reconciliation)?;
+        // Replay left a file whose cut operation waits for the commit that this
+        // plan settles. A store that has served holds none.
+        let (read, cut) = if self.served {
+            (None, None)
+        } else {
+            let bytes = self.journal_bytes()?;
+            let cut = cut_operation::find(&bytes, &self.base)?;
+            (Some(bytes), cut)
+        };
         // Open handles/captures must retain their backing stage even with no dirty
         // suffix. An ordinary same-size truncate gives the suffix a stage reference
         // without changing bytes, names, the captured root or the v1 encoding.
@@ -489,6 +577,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             .map(|(id, s)| (*id, s.size))
             .collect();
         self.completion_credit = (self.namespace.stages.len() as u64).saturating_mul(122);
+        let appends = !held.is_empty();
         for (id, size) in held {
             let record = Record::Truncate {
                 stage_id: id,
@@ -499,7 +588,10 @@ impl<P: OverlayIo> OverlayStore<P> {
                 return Err(e);
             }
         }
-        let old = self.journal_bytes()?;
+        let old = match read {
+            Some(bytes) if !appends => bytes,
+            _ => self.journal_bytes()?,
+        };
         let result = match &plan.source {
             ImageSource::Rejected(boundary, publication, no_write, fenced) => build_rejected(
                 &old,
@@ -572,6 +664,10 @@ impl<P: OverlayIo> OverlayStore<P> {
                 }
             }
         }
+        let rolled_back = match &cut {
+            Some(cut) => Some((cut.stage_id, image.roll_back(cut)?)),
+            None => None,
+        };
         let old_scan = codec::scan_journal(&old)
             .map_err(|_| OverlayError::refused("replacement source scan"))?;
         if image.scan.state.next_stage_id() != old_scan.state.next_stage_id()
@@ -697,6 +793,12 @@ impl<P: OverlayIo> OverlayStore<P> {
         if !matches!(plan.source, ImageSource::Rejected(..)) {
             self.refusals = crate::local_report::RefusalWarningLimit::default();
         }
+        if let Some((id, report)) = rolled_back
+            && let Err(e) = self.report_rollback(id, report)
+        {
+            self.poison();
+            return Err(e);
+        }
         Ok(view_change)
     }
 
@@ -716,6 +818,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.versions
             .discard_stage_versions(&self.namespace.stages, &retired);
         self.namespace = image.namespace;
+        self.waiting = None;
         self.base = entries;
         self.history =
             super::provenance::History::replay(&self.base, &image.bytes, &mut self.namespace)?;

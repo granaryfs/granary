@@ -7243,6 +7243,65 @@ fn writable_start_diagnostic_quotes_store_path() {
     assert!(!diagnostic("/", 0o755).contains("chmod"));
 }
 
+/// Cut operations explain the refusal and offer a mount retry for a file in use.
+#[test]
+fn cut_operation_start_refusals_explain_the_checkpoint_and_the_owed_commit() {
+    use granary_client::{CoordinationError, OverlayError, OwedCommitBlock, WritableStartError};
+
+    let operands = mount_argv(&[
+        "--writable",
+        "--foreground",
+        "--root-key",
+        &root_key_str(),
+        "--store-dir",
+        "/srv/writer's store",
+        "--cache-dir",
+        "/srv/cache",
+        "--key-seed",
+        "/keys/signing seed",
+        "--client-cert",
+        "/keys/client cert",
+        "--client-key",
+        "/keys/client key",
+        "--credential-context",
+        "writer",
+    ]);
+    let args = parse_mount(&operands).unwrap();
+    let diagnostic = |error| {
+        let error = WritableStartError::Coordination(CoordinationError::Overlay(error));
+        writable_start_diagnostic(&error, &args)
+    };
+    let unmatched = diagnostic(OverlayError::Refused("cut operation beside unmatched mark"));
+    assert!(unmatched.contains("disagrees with the checkpoint reconstructed from the journal"));
+    let next = "Keep the store and see the refusal table in Operating disk-loss recovery.";
+    assert!(unmatched.ends_with(next), "{unmatched}");
+    assert!(!unmatched.contains("gran mount"));
+    for (block, detail) in [
+        (
+            OwedCommitBlock::MultipleCommits,
+            "more than one commit is unfinished",
+        ),
+        (
+            OwedCommitBlock::MissingStaging,
+            "its staging file is missing",
+        ),
+    ] {
+        let owed = diagnostic(OverlayError::CutOperationAcrossOwedCommit(block));
+        assert!(owed.contains(detail), "{owed}");
+        assert!(owed.ends_with(next), "{owed}");
+        assert!(!owed.contains("gran mount"));
+    }
+    let owed = diagnostic(OverlayError::CutOperationAcrossOwedCommit(
+        OwedCommitBlock::FileInUse,
+    ));
+    assert!(owed.contains("this process still has a file open or captured"));
+    assert!(owed.contains("Stop the old mount before retrying."));
+    assert_eq!(
+        crate::terminal::shell_command_args(&owed, "mount"),
+        operands
+    );
+}
+
 /// A missing mountpoint ends with the quoted command that creates it, unless
 /// its path does not fit on one line.
 #[test]

@@ -93,7 +93,8 @@ PRODUCTION = {
 # Offline overlay and profile commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
                "command/profile.rs",
-               "publication.rs", "publication_report.rs", "recover.rs", "support_bundle.rs"}
+               "publication.rs", "publication_report.rs", "recover.rs", "recover/cut_files.rs",
+               "support_bundle.rs"}
 CLIENT_SRC = pathlib.Path("crates/granary-client/src")
 CLIENT_HELPERS = {
     "local_report.rs": {"install_local_reports", "escaped_path"},
@@ -119,7 +120,7 @@ TESTS = {
     "tests.rs", "tests/tokio_signal_feature.rs", "attach/tests.rs", "support_bundle/tests.rs",
     "attach/tests/daemon_linux.rs", "attach/tests/bounded_unmount.rs", "attach/mount_table/tests.rs", "admission/tests.rs", "sink/tests.rs",
     "keys/tests.rs", "path_separation/tests.rs", "publish_config/tests.rs",
-    "terminal/tests.rs", "publication/tests.rs", "publication_report/tests.rs", "recover/tests.rs",
+    "terminal/tests.rs", "publication/tests.rs", "publication_report/tests.rs", "recover/tests.rs", "recover/cut_files/tests.rs",
     "overlay_discard/tests.rs", "overlay_discard/reconcile/tests.rs",
     "logging/tests.rs", "sink/tests/fixtures.rs", "tests/observability_scan.rs",
     "command/tests.rs",

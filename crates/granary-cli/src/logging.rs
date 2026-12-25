@@ -71,7 +71,7 @@ pub(crate) const CONFIG_MAX_BYTES: u64 = 16 * 1024;
 pub(crate) const SINK_LOSS: &str = "log.sink_loss";
 
 /// What the command line named, before any validation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Flags {
     quiet: bool,
     color: Option<Color>,
@@ -235,6 +235,14 @@ impl Flags {
             || self.file.is_some()
             || self.filter.is_some()
             || self.config.is_some()
+    }
+
+    /// Copies the explicit globals with `--log-paths full`.
+    pub(crate) fn with_full_paths(&self) -> Self {
+        Self {
+            paths: Some("full".into()),
+            ..self.clone()
+        }
     }
 
     /// Starts a shell command with the global options explicitly given on the command line.

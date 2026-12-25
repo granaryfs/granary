@@ -111,6 +111,9 @@ use OverlayExportError as Error;
 /// parent limits appears as `-`, with `path-too-long` in the stage's findings. The
 /// stage ID still identifies the copies in `by-id/`, and history lists the moves.
 /// Sync and rollback rows also use `-` when the stage's path is too long to list.
+/// A `.replayed` copy reconstructs the recorded extents and checkpoint. When the
+/// journal ends inside a stage's write or truncate, the export keeps any raw
+/// staged payload and available checkpoint and omits the `.replayed` copy.
 /// A replay that needs more than 64 GiB of synthesized zeroes is skipped and
 /// reported with the stage's size. An existing staged payload is still copied.
 ///
@@ -385,6 +388,11 @@ impl Selected<'_> {
                 }
                 Err(_) => return Err(Error::Source),
             };
+            // Keep findings from the reconstruction check. Startup treats the
+            // cut operation as incomplete, so the reconstruction is not a copy.
+            if examined.cut_operation && matches!(version, Version::Replayed) {
+                continue;
+            }
             let (suffix, evidence) = version.labels();
             let chunks = examined.chunks(version, &mut source);
             if out.save(&format!("{name}.{suffix}"), chunks)? != content {

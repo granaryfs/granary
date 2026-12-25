@@ -38,12 +38,14 @@ fn at_in(dir: &str, leaf: &str) -> codec::Location {
         name: name(leaf),
     }
 }
-fn ns(f: &mut Fixture, record: Record) {
+/// Record one change of names, which must be accepted.
+pub(super) fn ns(f: &mut Fixture, record: Record) {
     f.overlay
         .namespace_record(&mut f.store, &f.owner, record)
         .unwrap();
 }
-fn create_at(f: &mut Fixture, at: codec::Location, bytes: &[u8]) -> u64 {
+/// Creates a staged file at `at` with the given bytes and returns its stage ID.
+pub(super) fn create_at(f: &mut Fixture, at: codec::Location, bytes: &[u8]) -> u64 {
     let stage = f
         .overlay
         .create_file(&mut f.store, &f.owner, at, false)
@@ -53,7 +55,8 @@ fn create_at(f: &mut Fixture, at: codec::Location, bytes: &[u8]) -> u64 {
         .unwrap();
     stage
 }
-fn hold(f: &mut Fixture, path: &[Name]) {
+/// Opens and holds the stage named by `path`.
+pub(super) fn hold(f: &mut Fixture, path: &[Name]) {
     f.overlay.open_stage(&mut f.store, &f.owner, path).unwrap();
 }
 /// Unlinks a staged file at the root of the fixture.
@@ -71,8 +74,8 @@ pub(super) fn unlink(f: &mut Fixture, path: &str, stage: u64) {
 /// Record a published sync as its engine does: the cursor before the sync,
 /// the selected file's sync after it, then a projected boundary selecting
 /// that capture at the cursor. `None` is a directory sync.
-fn publish(f: &mut Fixture, stage: Option<u64>, generation: u64) -> u64 {
-    let through_seq = f.overlay.journal.lock().unwrap().state.next_seq() - 1;
+pub(super) fn publish(f: &mut Fixture, stage: Option<u64>, generation: u64) -> u64 {
+    let through_seq = f.overlay.journal_cursor().unwrap();
     let selection = stage.map(|stage_id| {
         let bytes = f.sync(stage_id, generation).chunks.concat();
         ProjectedSelection {
@@ -81,18 +84,11 @@ fn publish(f: &mut Fixture, stage: Option<u64>, generation: u64) -> u64 {
             size: bytes.len() as u64,
         }
     });
-    f.overlay
-        .append(&Record::ProjectedBoundary {
-            candidate: grain(9),
-            through_seq,
-            publication_id: PUBLICATION,
-            selection,
-        })
-        .unwrap()
+    super::commit::projected(f, through_seq, selection)
 }
 /// Land the boundary at its projection and record the matching refresh, as
 /// the engine journals them.
-fn land(f: &mut Fixture, boundary: u64) -> LandedProof {
+pub(super) fn land(f: &mut Fixture, boundary: u64) -> LandedProof {
     let entries: Vec<_> = f
         .overlay
         .projected_commit_entries(boundary, PUBLICATION)
@@ -191,7 +187,8 @@ enum Op {
     /// The published sync of x; later operations are after its boundary.
     Seal,
 }
-fn write_model(model: &mut Vec<u8>, offset: u64, bytes: &[u8]) {
+/// Applies a write to the reference bytes, filling any gap with zeros.
+pub(super) fn write_model(model: &mut Vec<u8>, offset: u64, bytes: &[u8]) {
     let start = usize::try_from(offset).unwrap();
     if model.len() < start + bytes.len() {
         model.resize(start + bytes.len(), 0);
@@ -850,28 +847,18 @@ enum Step {
 impl Step {
     /// Apply this step to stage `y`; each sync takes the next `generation`.
     fn apply(self, f: &mut Fixture, y: u64, generation: &mut u64) {
+        use super::grouped_append::Operation;
+
         match self {
-            Step::Write(offset, bytes) => {
-                f.overlay
-                    .write(&mut f.store, &f.owner, y, offset, bytes)
-                    .unwrap();
-            }
-            Step::Truncate(size) => {
-                f.overlay.truncate(&mut f.store, &f.owner, y, size).unwrap();
-            }
+            Step::Write(offset, bytes) => Operation::Write(offset, bytes).run(f, y).unwrap(),
+            Step::Truncate(size) => Operation::Truncate(size).run(f, y).unwrap(),
             Step::Sync => {
                 *generation += 1;
                 f.sync(y, *generation);
             }
             Step::SyncBefore(offset, bytes) => {
                 *generation += 1;
-                let capture = f.overlay.capture(&mut f.store, &f.owner, y).unwrap();
-                f.overlay
-                    .write(&mut f.store, &f.owner, y, offset, bytes)
-                    .unwrap();
-                f.overlay
-                    .flush_boundary(&mut f.store, &f.owner, &capture)
-                    .unwrap();
+                let capture = f.capture_before_write(y, offset, bytes);
                 let captured = capture.chunks.concat();
                 let content = GrainId::of(&captured);
                 f.source.0.insert(content, captured);
@@ -1133,7 +1120,9 @@ fn a_stage_synced_after_the_boundary_is_carried_not_retired() {
     );
 }
 
-fn residual_inventory_source(
+/// Builds a `ResidualSource` from the fixture's current journal, `proof`, and
+/// `publication`.
+pub(super) fn residual_inventory_source(
     f: &mut Fixture,
     proof: LandedProof,
     publication: [u8; 16],
@@ -1185,7 +1174,9 @@ fn residual_inventory_source(
     }
 }
 
-fn inventory_from_source(
+/// Computes the residual inventory for `source` against the fixture's overlay
+/// store, returning any error as text.
+pub(super) fn inventory_from_source(
     f: &mut Fixture,
     source: &crate::recovery::ResidualSource,
 ) -> Result<super::super::ResidualInventory, String> {

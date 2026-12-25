@@ -3,7 +3,7 @@
 
 //! What an export reports about each staging file.
 
-use super::versions::marked;
+use super::versions::{assert_stage, marked};
 use super::*;
 
 /// Checks the findings for one new file with these records and staged payload.
@@ -48,9 +48,26 @@ fn a_lost_check_stays_a_finding_until_a_later_record_covers_its_bytes() {
     let z = || write(1, 0, b"Z");
     // The check for the rest of the older write directly follows a write.
     assert_findings([xy(), z(), write(1, 1, b"Y")], b"ZY", "ok");
-    assert_findings([xy(), z()], b"ZY", "gap,unverified");
-    // A restart fills the unchecked byte with zero, and a sync marks it.
-    assert_findings([xy(), z()], b"Z\0", "unverified");
+    // A later record can close the operation and leave a historical gap.
+    let versions = [("", &b"ZY"[..]), ("replayed -", &b"Z\0"[..])];
+    for historical in [false, true] {
+        let mut work = Work::new();
+        work.records = vec![file_create_record(b"f", 1), xy(), z()];
+        if historical {
+            work.records.push(Record::SetattrExec {
+                at: location(b"f"),
+                exec: true,
+            });
+        }
+        work.staged(1, MarkState::Absent, b"ZY");
+        assert_stage(
+            &work.copied(true),
+            1,
+            "gap,unverified",
+            &versions[..=usize::from(historical)],
+        );
+    }
+    // An older version could fill the unchecked byte with zero and sync it.
     let mut work = Work::new();
     let content = work.content(b"Z\0");
     work.records = vec![

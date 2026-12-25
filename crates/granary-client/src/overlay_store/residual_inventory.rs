@@ -331,6 +331,13 @@ pub(crate) fn inventory(
             paths.insert(path);
         }
     }
+    // A cut operation leaves the completeness of the staged bytes unverified.
+    if super::cut_operation::find(old, base)
+        .map_err(|_| refused("RecoveryResidualSourceChanged"))?
+        .is_some_and(|cut| collisions.contains_key(&cut.stage_id))
+    {
+        return Err(refused("RecoveryResidualUnrepresentable"));
+    }
     if !collisions.is_empty() {
         source
             .budget

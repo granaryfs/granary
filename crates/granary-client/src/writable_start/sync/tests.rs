@@ -166,6 +166,11 @@ fn sync_mount_error_table_rows() {
         ),
         (OverlayError::Poisoned.into(), S::Backend(M::Io)),
         (
+            OverlayError::CutOperationAcrossOwedCommit(crate::OwedCommitBlock::MissingStaging)
+                .into(),
+            S::Backend(M::Io),
+        ),
+        (
             OverlayError::CaptureCoverageLost.into(),
             S::Backend(M::Corrupt),
         ),
@@ -186,7 +191,7 @@ fn sync_mount_error_table_rows() {
             S::Backend(M::Io),
         ),
     ];
-    assert_eq!(rows.len(), 40);
+    assert_eq!(rows.len(), 41);
     for (error, expected) in rows {
         assert_eq!(sync_mount_error(&error), expected, "input: {error:?}");
     }
@@ -455,6 +460,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("copy-up content missing", S::Backend(M::Io)),
         ("copy-up missing", S::Backend(M::Io)),
         ("create destination exists", S::Backend(M::Io)),
+        ("cut operation beside unmatched mark", S::Backend(M::Io)),
         ("damaged mark evidence", S::Backend(M::Io)),
         ("data encode", S::Backend(M::Io)),
         ("data value rule", S::Backend(M::Io)),
@@ -686,7 +692,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("writer volume/identity", S::Backend(M::Io)),
         ("zero bound", S::Backend(M::Io)),
     ];
-    assert_eq!(rows.len(), 446);
+    assert_eq!(rows.len(), 447);
     let mut mismatches = Vec::new();
     for (reason, expected) in rows {
         let expected_overlay = match reason {

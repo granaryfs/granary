@@ -8,11 +8,23 @@ use super::{
     JournalState, MarkState, Mutex, Name, Namespace, OverlayConfig, OverlayEntry, OverlayError,
     OverlayIo, OverlayReadiness, OverlayStore, OverlaySummary, OwnershipStatus, Path, Record,
     StagingHeader, Store, SweepEntry, SyncedMark, UnmergedInventory, VolumeName, WriterRecord,
-    codec, durable_file, observe, point, stage_id, state::Stage, sync_step, usize_bound, verified,
-    write_step,
+    codec,
+    cut_operation::{CutOperation, OperationScan, WaitingFile},
+    durable_file, observe, point, stage_id,
+    state::Stage,
+    sync_step, usize_bound, verified, write_step,
 };
 use granary_core::{hash::GrainId, secure_random::SecureRandom};
 use std::collections::BTreeSet;
+
+/// What a file lost when it returned to its checkpoint, for its report.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RollbackReport {
+    /// The sequence number of the rollback's record.
+    pub seq: u64,
+    pub old_size: u64,
+    pub discarded_bytes: u64,
+}
 
 #[derive(Default, Clone)]
 pub(super) struct StageReplay {
@@ -23,7 +35,10 @@ pub(super) struct StageReplay {
     // `file-synced` does not move it: its mark is the file as the fsync
     // captured it, before the record, and a write between the two is not in it.
     first_payload: Option<u64>,
-    rollback_report: Option<(u64, u64, u64)>,
+    /// The first extent or truncate after the stage's last rollback, whose
+    /// anchor replaces all payload before it.
+    live_payload: Option<u64>,
+    rollback_report: Option<RollbackReport>,
     pub(super) mirrored_mark: Option<SyncedMark>,
 }
 
@@ -33,6 +48,20 @@ pub(crate) struct RecoveryStageRow {
     pub(crate) path: Option<Vec<Name>>,
     pub(crate) id: u64,
     pub(crate) size: u64,
+    /// Set for an unsettled cut operation. The staged bytes are unchecked,
+    /// and `path` is the verified location of the captured file, if it landed.
+    pub(crate) cut: Option<CutLoss>,
+}
+
+/// What an operator needs to know about a cut file of a landed commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CutLoss {
+    /// The bytes that the lost later writes name, unchanged kept parts included.
+    pub(crate) discarded_bytes: u64,
+    /// The version of the verified landing.
+    pub(crate) landed_seq: u64,
+    /// The identity of the complete verified root envelope.
+    pub(crate) landed_root: GrainId,
 }
 
 impl StageReplay {
@@ -41,9 +70,11 @@ impl StageReplay {
         match record {
             Record::WriteExtent { offset, .. } => {
                 self.extent_seqs.insert(*offset, seq);
+                self.live_payload.get_or_insert(seq);
                 self.rollback_report = None;
             }
             Record::Truncate { .. } => {
+                self.live_payload.get_or_insert(seq);
                 self.rollback_report = None;
             }
             Record::StageRollback {
@@ -51,7 +82,12 @@ impl StageReplay {
                 discarded_bytes,
                 ..
             } => {
-                self.rollback_report = Some((seq, *old_size, *discarded_bytes));
+                self.live_payload = None;
+                self.rollback_report = Some(RollbackReport {
+                    seq,
+                    old_size: *old_size,
+                    discarded_bytes: *discarded_bytes,
+                });
             }
             Record::FileSynced { .. } => {
                 self.synced_seq = seq;
@@ -76,6 +112,25 @@ impl StageReplay {
         } else {
             self.size_peak.max(prior_size).max(size)
         };
+    }
+
+    /// Tests whether a boundary's cursor covers live payload and no later
+    /// receipt decides the checkpoint. The caller also checks that the stage
+    /// had a name in the whole-tree capture or was selected by the projection.
+    ///
+    /// A receipt after a cursor is never older than the commit:
+    /// `SyncEngine::begin_commit_inner` and `SyncEngine::drained_admission` take
+    /// the cursor only when no admitted fsync is unfinished, and admit none
+    /// before the boundary is recorded. A receipt before
+    /// the cursor does not name the write it covers up to, so a write between
+    /// its capture and its record cannot be excluded. Waiting is safe there.
+    fn awaits_commit(&self, through: u64) -> bool {
+        self.live_payload.is_some_and(|first| first <= through) && self.synced_seq <= through
+    }
+
+    /// The bytes of the live extents recorded after `seq`.
+    fn bytes_after(&self, seq: u64, stage: &Stage) -> u64 {
+        stage.extent_bytes(|offset| self.extent_seqs.get(offset).is_some_and(|at| *at > seq))
     }
 
     /// What can restore a recorded write that the staging file no longer holds.
@@ -427,6 +482,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             completion_credit: 0,
             replayed: false,
             served: false,
+            waiting: None,
             sweep_manifest: Vec::new(),
             dirty_spans: Vec::new(),
             last_boundary_seq: 0,
@@ -665,6 +721,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.readiness = OverlayReadiness::PendingReconciliation;
         Ok(true)
     }
+    /// Validates the stopped overlay, plans checkpoint rollbacks and repairs its stages.
     #[expect(
         clippy::too_many_lines,
         reason = "validation of all evidence precedes any repair or sweep"
@@ -679,6 +736,9 @@ impl<P: OverlayIo> OverlayStore<P> {
         let mut bytes = self.journal_bytes()?;
         let expected = self.journal.lock().map_err(Self::lock_error)?.header;
         let now = self.coalesce_clock.as_ref().map(|clock| (clock.0)());
+        // The planned rollbacks reuse the sequence numbers of the cut records.
+        let mut discarded = BTreeSet::new();
+        let mut rolled_back = false;
         let (
             scan,
             namespace,
@@ -690,6 +750,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             present,
             sweep,
             torn_headers,
+            waiting,
         ) = loop {
             let mut namespace = Namespace::base(&self.base)?;
             let mut folded = Ok(());
@@ -698,7 +759,11 @@ impl<P: OverlayIo> OverlayStore<P> {
             let mut dirty_spans: Vec<super::DirtySpan> = Vec::new();
             let mut last_boundary_seq = 0_u64;
             let mut through = 0;
+            let mut whole_tree_cursors = BTreeSet::new();
+            // The last cursor of a projected boundary that selects each stage.
+            let mut selected_through: BTreeMap<u64, u64> = BTreeMap::new();
             let mut evidence: BTreeMap<u64, StageReplay> = BTreeMap::new();
+            let mut operations = OperationScan::default();
             let scan = codec::scan_journal_with(&bytes, |index, record| {
                 let dirty = dirty_record(record, |id| namespace.stages.get(&id).map(|s| s.size));
                 if folded.is_ok() {
@@ -712,8 +777,9 @@ impl<P: OverlayIo> OverlayStore<P> {
                             .map(|stage| (*stage_id, stage.size)),
                         _ => None,
                     };
-                    folded = namespace
-                        .fold(record)
+                    folded = operations
+                        .observe(record, |id| namespace.stages.get(&id))
+                        .and_then(|_| namespace.fold(record))
                         .and_then(|()| completion.fold(index, record));
                     if let Some((id, prior_size)) = prior
                         && let Some(stage) = namespace.stages.get(&id)
@@ -729,6 +795,15 @@ impl<P: OverlayIo> OverlayStore<P> {
                 {
                     through = through.max(*through_seq);
                 }
+                if let Record::ProjectedBoundary {
+                    through_seq,
+                    selection: Some(selection),
+                    ..
+                } = record
+                {
+                    let last = selected_through.entry(selection.stage_id).or_insert(0);
+                    *last = (*last).max(*through_seq);
+                }
                 // An in-doubt projected boundary holds service like any boundary
                 // but does not split dirty spans: a landing keeps each span its
                 // residual work came from whole, with that span's oldest age.
@@ -737,6 +812,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 }
                 if let Record::CommitBoundary { through_seq, .. } = record {
                     commit_pending = true;
+                    whole_tree_cursors.insert(*through_seq);
                     if let Some(span) = dirty_spans.last_mut().filter(|span| {
                         span.first_seq <= *through_seq && span.last_seq > *through_seq
                     }) {
@@ -859,15 +935,78 @@ impl<P: OverlayIo> OverlayStore<P> {
                     }
                 }
             }
-            // A subsequent rescan may reuse the cut sequence numbers for rollbacks.
-            let mut discarded: BTreeSet<_> = self
-                .history
-                .records
-                .iter()
-                .rev()
-                .take_while(|effect| effect.seq >= scan.state.next_seq())
-                .filter_map(|effect| super::replacement::reference(&effect.record))
-                .collect();
+            let cut = operations.open;
+            let mut waiting = None;
+            if let Some(cut) = &cut {
+                let id = cut.stage_id;
+                if unmatched_marks.contains(&id) {
+                    return Err(OverlayError::refused("cut operation beside unmatched mark"));
+                }
+                let proof = evidence
+                    .get(&id)
+                    .ok_or_else(|| OverlayError::refused("not extent"))?;
+                let projected_holds = selected_through
+                    .get(&id)
+                    .is_some_and(|&cursor| proof.awaits_commit(cursor));
+                // The first eligible cursor is already past the stage's bind.
+                // Once detached, the same stage cannot regain a name.
+                let whole_tree_holds = if !projected_holds
+                    && let Some(&cursor) = whole_tree_cursors
+                        .iter()
+                        .find(|&&cursor| proof.awaits_commit(cursor))
+                {
+                    let (published, _) =
+                        super::provenance::History::prefix(&self.base, &bytes, cursor)?;
+                    published
+                        .stages
+                        .get(&id)
+                        .is_some_and(|stage| stage.path.is_some())
+                } else {
+                    false
+                };
+                if projected_holds || whole_tree_holds {
+                    // For a held stage the replacement first appends a truncate
+                    // to this journal. If it then stopped before the switch, the
+                    // next start would find the operation closed.
+                    let held = self
+                        .namespace
+                        .stages
+                        .values()
+                        .any(|stage| stage.handles > 0 || !stage.captures.is_empty());
+                    let blocked = if completion.commits.len() != 1 {
+                        Some(super::OwedCommitBlock::MultipleCommits)
+                    } else if !present.contains(&id) {
+                        Some(super::OwedCommitBlock::MissingStaging)
+                    } else if held {
+                        Some(super::OwedCommitBlock::FileInUse)
+                    } else {
+                        None
+                    };
+                    if let Some(blocked) = blocked {
+                        OverlayError::report_refusal();
+                        return Err(OverlayError::CutOperationAcrossOwedCommit(blocked));
+                    }
+                    waiting = Some(WaitingFile {
+                        stage_id: id,
+                        landing: None,
+                        // Live extents are disjoint and lie within the size limit.
+                        discarded_bytes: cut.missing_bytes()
+                            + namespace
+                                .stages
+                                .get(&id)
+                                .map_or(0, |stage| proof.bytes_after(through, stage)),
+                    });
+                }
+            }
+            let waits = |id| waiting.as_ref().is_some_and(|file| file.stage_id == id);
+            discarded.extend(
+                self.history
+                    .records
+                    .iter()
+                    .rev()
+                    .take_while(|effect| effect.seq >= scan.state.next_seq())
+                    .filter_map(|effect| super::replacement::reference(&effect.record)),
+            );
             let mut rollbacks = Vec::new();
             for (&id, stage) in &namespace.stages {
                 if !present.contains(&id)
@@ -877,28 +1016,26 @@ impl<P: OverlayIo> OverlayStore<P> {
                 {
                     return Err(OverlayError::refused("missing unanchored staging"));
                 }
-                if stage.extents.is_empty() {
+                let cut = cut.as_ref().filter(|cut| cut.stage_id == id);
+                if waits(id) || (stage.extents.is_empty() && cut.is_none()) {
                     continue;
                 }
                 let proof = evidence
                     .get(&id)
                     .ok_or_else(|| OverlayError::refused("not extent"))?;
-                let mut failed = false;
-                let mut discarded_bytes = 0u64;
+                // A cut operation loses its file's extents without a check.
+                let mut failed = cut.is_some();
                 for (&offset, extent) in &stage.extents {
                     let seq = *proof
                         .extent_seqs
                         .get(&offset)
                         .ok_or_else(|| OverlayError::refused("not extent"))?;
-                    let Record::WriteExtent { length, .. } = extent else {
+                    if !matches!(extent, Record::WriteExtent { .. }) {
                         return Err(OverlayError::refused("not extent"));
-                    };
-                    if seq > proof.synced_seq {
-                        // Live checks are disjoint and lie within the stage's size limit.
-                        discarded_bytes += length;
                     }
-                    if let Some(failure) =
-                        self.replay_extent(id, proof.extent_anchor(stage), extent, source)?
+                    if cut.is_none()
+                        && let Some(failure) =
+                            self.replay_extent(id, proof.extent_anchor(stage), extent, source)?
                     {
                         if !extent_above_acknowledgements(seq, proof.synced_seq, through)
                             || proof.first_payload.is_some_and(|first| first <= through)
@@ -911,14 +1048,9 @@ impl<P: OverlayIo> OverlayStore<P> {
                 }
                 if failed {
                     discarded.insert(id);
-                    let (content, size) = stage.checkpoint();
-                    let anchor = content.map(|content| codec::RecreateAnchor { content, size });
-                    rollbacks.push(Record::StageRollback {
-                        stage_id: id,
-                        old_size: stage.size,
-                        anchor,
-                        discarded_bytes,
-                    });
+                    let discarded_bytes = cut.map_or(0, CutOperation::missing_bytes)
+                        + proof.bytes_after(proof.synced_seq, stage);
+                    rollbacks.push(stage.rollback_record(id, discarded_bytes));
                 }
             }
             // A local reconciliation is not a process restart: preserve capabilities
@@ -933,8 +1065,6 @@ impl<P: OverlayIo> OverlayStore<P> {
                 }
             }
             if rollbacks.is_empty() {
-                self.versions
-                    .discard_stage_versions(&self.namespace.stages, &discarded);
                 break (
                     scan,
                     namespace,
@@ -946,6 +1076,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                     present,
                     sweep,
                     torn_headers,
+                    waiting,
                 );
             }
             bytes.truncate(scan.valid_len);
@@ -954,18 +1085,15 @@ impl<P: OverlayIo> OverlayStore<P> {
                     .map_err(|_| OverlayError::refused("record encode"))?;
                 bytes.extend_from_slice(&frame);
             }
-            codec::scan_journal(&bytes).map_err(|_| OverlayError::refused("journal fenced"))?;
-            // A retry may see the installed rollback even if repair awaits content.
-            self.versions
-                .discard_stage_versions(&self.namespace.stages, &discarded);
-            self.install_journal(&bytes, "overlay.journal.rollback", |_| Ok(()))?;
-            if self.journal_bytes()? != bytes {
-                return Err(OverlayError::refused("repaired journal changed"));
-            }
-            // The installed image is now the input to the fold and final rescan.
+            // The next pass checks the image with the rollbacks before its install.
+            rolled_back = true;
         };
 
+        // A retry may see the installed rollback even if repair awaits content.
+        self.versions
+            .discard_stage_versions(&self.namespace.stages, &discarded);
         self.namespace = namespace;
+        self.waiting = waiting;
         self.history = super::provenance::History::replay(&self.base, &bytes, &mut self.namespace)?;
         let generation = scan.state.highest_generation();
         if generation > self.writer.ceiling {
@@ -982,6 +1110,13 @@ impl<P: OverlayIo> OverlayStore<P> {
             Ok(()) | Err(OverlayError::NoSpace) => {}
             Err(e) => return Err(e),
         }
+        // The rollbacks replace the journal only after every check of their image.
+        if rolled_back {
+            self.install_journal(&bytes, "overlay.journal.rollback", |_| Ok(()))?;
+            if self.journal_bytes()? != bytes {
+                return Err(OverlayError::refused("repaired journal changed"));
+            }
+        }
         // No repair starts before global custody/evidence/extent validation.
         let mut repaired = scan.end != codec::JournalEnd::Clean
             || !sweep.is_empty()
@@ -992,7 +1127,10 @@ impl<P: OverlayIo> OverlayStore<P> {
             self.io.sync(&self.stage_path(id))?;
         }
         let ids: Vec<_> = self.namespace.stages.keys().copied().collect();
-        for &id in &ids {
+        let waiting = self.waiting.as_ref().map(|file| file.stage_id);
+        // The body of a waiting stage may lack bytes its extents name. The
+        // replacement that settles the owed commit restores it.
+        for &id in ids.iter().filter(|id| waiting != Some(**id)) {
             let stage = self
                 .namespace
                 .stages
@@ -1090,6 +1228,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             .namespace
             .stages
             .iter()
+            .filter(|(id, _)| waiting != Some(**id))
             .flat_map(|(&id, s)| s.extents.values().cloned().map(move |e| (id, e)))
             .collect();
         for (id, extent) in checks {
@@ -1122,24 +1261,9 @@ impl<P: OverlayIo> OverlayStore<P> {
         }
         self.summary.rolled_back_stages = 0;
         self.summary.rolled_back_bytes = 0;
-        for (&id, stage) in &self.namespace.stages {
-            if let Some((seq, old_size, discarded_bytes)) =
-                evidence.get(&id).and_then(|proof| proof.rollback_report)
-            {
-                point(&self.faults, "overlay.stage.rollback_report", "before", seq)?;
-                observe::stage_rolled_back(
-                    seq,
-                    id,
-                    stage.path.as_deref(),
-                    old_size,
-                    stage.size,
-                    discarded_bytes,
-                );
-                self.summary.rolled_back_stages += 1;
-                self.summary.rolled_back_bytes = self
-                    .summary
-                    .rolled_back_bytes
-                    .saturating_add(discarded_bytes);
+        for id in ids {
+            if let Some(report) = evidence.get(&id).and_then(|proof| proof.rollback_report) {
+                self.report_rollback(id, report)?;
             }
         }
         observe::overlay_recovery(
@@ -1158,16 +1282,69 @@ impl<P: OverlayIo> OverlayStore<P> {
     }
 
     /// Every staged file, for an operator to keep by hand after a conflict.
-    pub(crate) fn recovery_stages(&self) -> Vec<RecoveryStageRow> {
+    /// `None` while a cut file waits for a commit whose landed namespace has not
+    /// been verified.
+    pub(crate) fn recovery_stages(&self) -> Option<Vec<RecoveryStageRow>> {
         self.namespace
             .stages
             .iter()
-            .map(|(id, stage)| RecoveryStageRow {
-                path: stage.path.clone(),
-                id: *id,
-                size: stage.size,
+            .map(|(&id, stage)| {
+                let waiting = self.waiting.as_ref().filter(|file| file.stage_id == id);
+                let Some(file) = waiting else {
+                    return Some(RecoveryStageRow {
+                        path: stage.path.clone(),
+                        id,
+                        size: stage.size,
+                        cut: None,
+                    });
+                };
+                let landing = file.landing.as_ref()?;
+                Some(RecoveryStageRow {
+                    path: landing.path.clone(),
+                    id,
+                    size: stage.size,
+                    cut: Some(CutLoss {
+                        discarded_bytes: file.discarded_bytes,
+                        landed_seq: landing.seq,
+                        landed_root: landing.root,
+                    }),
+                })
             })
             .collect()
+    }
+
+    /// Report the installed rollback of stage `id`, given its sequence number,
+    /// the size before it and the bytes it discarded, and count it.
+    pub(super) fn report_rollback(
+        &mut self,
+        id: u64,
+        report: RollbackReport,
+    ) -> Result<(), OverlayError> {
+        let stage = self
+            .namespace
+            .stages
+            .get(&id)
+            .ok_or_else(|| OverlayError::refused("repair stage"))?;
+        point(
+            &self.faults,
+            "overlay.stage.rollback_report",
+            "before",
+            report.seq,
+        )?;
+        observe::stage_rolled_back(
+            report.seq,
+            id,
+            stage.path.as_deref(),
+            report.old_size,
+            stage.size,
+            report.discarded_bytes,
+        );
+        self.summary.rolled_back_stages += 1;
+        self.summary.rolled_back_bytes = self
+            .summary
+            .rolled_back_bytes
+            .saturating_add(report.discarded_bytes);
+        Ok(())
     }
 
     /// Reconcile carried stages using the checkpoint bound by the installed image.

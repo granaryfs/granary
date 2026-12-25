@@ -32,7 +32,7 @@ use granary_core::root::{Timestamp, VolumeName};
 #[cfg(test)]
 use granary_core::{
     manifest::Name,
-    overlay_journal::{CreateKind, Location, Record, RecreateAnchor},
+    overlay_journal::{BindCause, CreateKind, Location, Record, RecreateAnchor},
 };
 #[cfg(test)]
 pub(crate) use granary_fuse::within_wall_bound;
@@ -90,6 +90,18 @@ pub(crate) fn recreate(
         at,
         stage_id,
         anchor,
+    }
+}
+
+/// Builds the binding of a stage that copies a published file.
+#[cfg(test)]
+pub(crate) fn bind(path: &[u8], stage_id: u64, base_content: GrainId, staged_size: u64) -> Record {
+    Record::StageBind {
+        at: location(path),
+        cause: BindCause::CopyUp,
+        stage_id,
+        staged_size,
+        base_content,
     }
 }
 

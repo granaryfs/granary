@@ -495,6 +495,38 @@ before a landing, held open across it and then overwritten without a sync.
 Recover those by the fresh-store takeover in
 [Retiring a refused overlay](operating-disk-loss-recovery.md#retiring-a-refused-overlay).
 
+A power loss, a stop during a journal write or an older version can also leave
+a journal that ends inside one overwrite or truncate: a part of an earlier
+write that the operation kept has no record. The file then returns to its last
+synced content, its published base or empty, never to a mix, and
+`overlay.stage_rolled_back` reports it. If the staging file is missing and
+there is no synced mark, inherited content or rollback record for it, startup
+refuses with `missing unanchored staging`, unless the file must wait for an
+unfinished commit; then it refuses with `cut operation across owed commit`. All later writes to that file are lost,
+complete ones included. The start waits when an unfinished commit captured
+earlier writes or truncates of the file and no fsync of the file followed the
+commit cursor. A whole-tree commit captures a file that had a name at its
+cursor. A projected commit uses its saved file selection. A file that lost
+its name after the cursor can still be in the capture. When the start waits
+and the commit lands, the file has at least the content it published. If
+that landing conflicts, the file is listed as cut in the
+[recovery inventory](operating-disk-loss-recovery.md#b5-landed-residual-collision).
+Two new refusals leave the journal and staged bytes unchanged:
+
+- `cut operation beside unmatched mark`: the staging file names a synced
+  version whose content or size differs from the checkpoint reconstructed
+  from the journal.
+- `cut operation across owed commit`: the file must wait for settlement and
+  more than one commit is unfinished, its staging file is missing, or recovery
+  inside a running process finds a file still in use. In that last case start
+  the mount again.
+
+For the other cut-operation refusals, use the same fresh-store takeover.
+
+A failed write or truncate that poisons the overlay requires a restart to
+recover. A failed namespace append can leave the overlay usable if the
+journal prefix was restored and synced.
+
 A writable mount publishes its changes on its own. It commits half a second after
 the last write once no file is open for writing, and at most five seconds after
 the first unpublished write while one is; it commits at once when its journal

@@ -254,6 +254,45 @@ fn b5_inventory_encoding_is_complete_lossless_and_redacted_by_default() {
     );
 }
 
+/// A cut file has its own row, outside the count of the files to copy.
+#[test]
+fn b5_inventory_names_a_cut_file_and_counts_it_apart() {
+    let mut names = inventory_names().into_iter();
+    let inventory = RecoveryConflictInventory::new(
+        "ab".repeat(32),
+        vec![
+            granary_client::RecoveryConflictStage::cut(
+                names.next(),
+                1,
+                6,
+                9,
+                cut_root(),
+                Some([9; 32]),
+            ),
+            granary_client::RecoveryConflictStage::new(names.next(), 2, 17),
+            granary_client::RecoveryConflictStage::cut(None, 3, 0, 9, cut_root(), Some([9; 32])),
+        ],
+    );
+    for (paths, first, second) in [
+        (
+            LogPaths::Full,
+            "safe/%3Cdetached%3E%25%09%0D%0A%01%FF",
+            "%3Cdetached%3E",
+        ),
+        (LogPaths::Redacted, "<file>", "<file>"),
+    ] {
+        assert_eq!(
+            String::from_utf8(inventory.stdout_bytes(paths).unwrap()).unwrap(),
+            format!(
+                "B5-scope\t{}\nB5-cut\t{first}\t0000000000000001\t6\t9\n\
+                 B5-stage\t{second}\t0000000000000002\t17\n\
+                 B5-cut\t<detached>\t0000000000000003\t0\t9\nB5-cuts\t2\nB5-stages\t1\n",
+                "ab".repeat(32)
+            )
+        );
+    }
+}
+
 #[test]
 fn b5_conflict_error_writes_the_exact_inventory_with_the_selected_path_policy() {
     let expected = [
@@ -328,6 +367,79 @@ fn b5_conflict_reports_incomplete_inventory_output() {
         lines.contains(&"gran recover: intent refused: RecoveryConflict"),
         "{stderr}"
     );
+}
+
+/// The inventory alone goes to standard output, the line for a cut file to
+/// standard error, both under the path policy of the run.
+#[test]
+fn b5_cut_conflict_separates_the_inventory_from_the_command() {
+    for (probe, wanted) in [
+        (
+            "recover::tests::b5_cut_full_probe",
+            "run: gran cat 'v' 'notes'",
+        ),
+        (
+            "recover::tests::b5_cut_redacted_probe",
+            "run: gran --log-paths 'full' recover",
+        ),
+    ] {
+        let (success, stderr) = recovery_probe_stderr(probe);
+        assert!(success, "{stderr}");
+        let cut: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("gran recover: ") && line.contains("run: gran "))
+            .collect();
+        assert!(
+            matches!(&cut[..], [line] if line.contains(wanted)),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("notes"),
+            probe.ends_with("full_probe"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn b5_cut_full_probe() {
+    b5_cut_probe(LogPaths::Full);
+}
+
+#[test]
+fn b5_cut_redacted_probe() {
+    b5_cut_probe(LogPaths::Redacted);
+}
+
+/// Reports one cut-file conflict under `paths` and asserts failure and exact inventory stdout.
+fn b5_cut_probe(paths: LogPaths) {
+    let inventory = || {
+        let name = granary_core::manifest::Name::new(b"notes".to_vec()).unwrap();
+        RecoveryConflictInventory::new(
+            "ab".repeat(32),
+            vec![granary_client::RecoveryConflictStage::cut(
+                Some(vec![name]),
+                1,
+                6,
+                9,
+                cut_root(),
+                Some([9; 32]),
+            )],
+        )
+    };
+    let args = parse(&arguments(), &|_| None).unwrap();
+    let mut stdout = Vec::new();
+    let code = invoke_result(
+        Err(RecoverRunError::Command(RecoveryCommandError::Conflict {
+            inventory: Some(inventory()),
+        })),
+        None,
+        paths,
+        &mut stdout,
+        Some(&args),
+    );
+    assert_eq!(code, ExitCode::FAILURE);
+    assert_eq!(stdout, inventory().stdout_bytes(paths).unwrap());
 }
 
 #[test]
@@ -488,26 +600,27 @@ fn assert_recovered_payloads_are_private(root: &std::path::Path, payloads: &[(u6
     );
 }
 
-#[test]
-fn b5_guide_fence_extracts_every_stage_and_rejects_incomplete_reports() {
-    let scratch = crate::tests::ScratchDir::new();
-    let scope = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let staging = scratch
-        .0
-        .join("old/overlay")
-        .join(scope)
-        .join("volume/staging");
+/// Writes the staging files of a preserved store, each behind its header.
+fn write_staged_payloads(root: &std::path::Path, scope: &str, payloads: &[(u64, &[u8])]) {
+    let staging = root.join("old/overlay").join(scope).join("volume/staging");
     std::fs::create_dir_all(&staging).unwrap();
-    let payloads = [
-        (1_u64, b"one".as_slice()),
-        (2, b"second payload"),
-        (3, b"third payload is distinct"),
-    ];
     for (id, payload) in payloads {
         let mut staged = vec![0; 160];
         staged.extend_from_slice(payload);
         std::fs::write(staging.join(format!("{id:016x}")), staged).unwrap();
     }
+}
+
+#[test]
+fn b5_guide_fence_extracts_every_stage_and_rejects_incomplete_reports() {
+    let scratch = crate::tests::ScratchDir::new();
+    let scope = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let payloads = [
+        (1_u64, b"one".as_slice()),
+        (2, b"second payload"),
+        (3, b"third payload is distinct"),
+    ];
+    write_staged_payloads(&scratch.0, scope, &payloads);
     let mut names = inventory_names().into_iter();
     let valid = RecoveryConflictInventory::new(
         scope.to_owned(),
@@ -572,6 +685,143 @@ fn b5_guide_fence_extracts_every_stage_and_rejects_incomplete_reports() {
             .status
             .success()
     );
+    // The list ends early only after the first file is copied.
+    let cut_while_copying = format!("dd() {{ command dd \"$@\" && : >\"$STAGE_LIST\"; }}\n{block}");
+    let result = run_guide_block(&cut_while_copying, &scratch.0, &valid, "cut-while-copying");
+    assert_eq!(result.status.code(), Some(1), "{:?}", result.stderr);
+    let copied: Vec<_> = std::fs::read_dir(scratch.0.join("recovered-cut-while-copying"))
+        .unwrap()
+        .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(copied, [payloads[0].1]);
+}
+
+/// The guide's script checks the row of a cut file and copies nothing for it.
+#[test]
+#[expect(clippy::too_many_lines, reason = "one table of reject vectors")]
+fn b5_guide_fence_skips_a_cut_file_and_checks_its_count() {
+    let scratch = crate::tests::ScratchDir::new();
+    let scope = "ab".repeat(32);
+    write_staged_payloads(&scratch.0, &scope, &[(1, b"mix"), (2, b"whole")]);
+    let mut names = inventory_names().into_iter();
+    let valid = RecoveryConflictInventory::new(
+        scope,
+        vec![
+            granary_client::RecoveryConflictStage::cut(
+                names.next(),
+                1,
+                6,
+                9,
+                cut_root(),
+                Some([9; 32]),
+            ),
+            granary_client::RecoveryConflictStage::new(names.next(), 2, 5),
+        ],
+    )
+    .stdout_bytes(LogPaths::Full)
+    .unwrap();
+    let text = String::from_utf8(valid).unwrap();
+    let block = guide_extraction_block();
+    let success = run_guide_block(&block, &scratch.0, text.as_bytes(), "valid");
+    assert!(success.status.success(), "{:?}", success.stderr);
+    assert_recovered_payloads_are_private(&scratch.0, &[(2, b"whole")]);
+    let copied = std::fs::read_dir(scratch.0.join("recovered-valid")).unwrap();
+    assert_eq!(copied.count(), 1);
+
+    let lines: Vec<_> = text.lines().collect();
+    let [scope_row, cut, stage, cuts, stages] = lines[..] else {
+        panic!("premise: {text}");
+    };
+    let same_id = stage.replace("0000000000000002\t5", "0000000000000001\t3");
+    for (label, rows) in [
+        (
+            "cut-then-stage-same-id",
+            vec![scope_row, cut, &same_id, cuts, stages],
+        ),
+        (
+            "stage-then-cut-same-id",
+            vec![scope_row, &same_id, cut, cuts, stages],
+        ),
+        ("no-cut-count", vec![scope_row, cut, stage, stages]),
+        ("no-cut-row", vec![scope_row, stage, cuts, stages]),
+        ("cut-after-count", vec![scope_row, stage, cuts, cut, stages]),
+        (
+            "two-cut-counts",
+            vec![scope_row, cut, stage, cuts, cuts, stages],
+        ),
+        ("late-cut-count", vec![scope_row, cut, stage, stages, cuts]),
+        (
+            "wrong-cut-count",
+            vec![scope_row, cut, cut, stage, cuts, stages],
+        ),
+        (
+            "cut-count-shape",
+            vec![scope_row, cut, stage, "B5-cuts\t+1", stages],
+        ),
+        (
+            "cut-size-shape",
+            vec![
+                scope_row,
+                "B5-cut\tf\t0000000000000001\t+6\t9",
+                stage,
+                cuts,
+                stages,
+            ],
+        ),
+        (
+            "cut-id-shape",
+            vec![
+                scope_row,
+                "B5-cut\tf\t000000000000000G\t6\t9",
+                stage,
+                cuts,
+                stages,
+            ],
+        ),
+        (
+            "no-cut-version",
+            vec![
+                scope_row,
+                "B5-cut\tf\t0000000000000001\t6",
+                stage,
+                cuts,
+                stages,
+            ],
+        ),
+        (
+            "extra-cut-field",
+            vec![
+                scope_row,
+                "B5-cut\tf\t0000000000000001\t6\t9\t9",
+                stage,
+                cuts,
+                stages,
+            ],
+        ),
+        (
+            "no-cut-path",
+            vec![
+                scope_row,
+                "B5-cut\t\t0000000000000001\t6\t9",
+                stage,
+                cuts,
+                stages,
+            ],
+        ),
+    ] {
+        let report = rows.join("\n") + "\n";
+        let result = run_guide_block(&block, &scratch.0, report.as_bytes(), label);
+        assert!(!result.status.success(), "mutation {label} passed");
+        if label.ends_with("same-id") {
+            assert_eq!(
+                std::fs::read_dir(scratch.0.join(format!("recovered-{label}")))
+                    .unwrap()
+                    .count(),
+                0,
+                "{label}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -946,6 +1196,109 @@ fn recovery_command_round_trips_through_shell_and_parser() {
     assert_eq!(args.acknowledge_resend, None);
 }
 
+/// Offline recovery explains both cut-operation refusals and keeps the store.
+#[test]
+fn cut_operation_refusals_explain_why_recovery_stopped() {
+    use granary_client::{CoordinationError, OverlayError, OwedCommitBlock};
+
+    let args = parse(&arguments(), &|_| None).unwrap();
+    for (error, reason, detail) in [
+        (
+            OverlayError::Refused("cut operation beside unmatched mark"),
+            "cut operation beside unmatched mark",
+            "disagrees with the checkpoint reconstructed from the journal",
+        ),
+        (
+            OverlayError::CutOperationAcrossOwedCommit(OwedCommitBlock::MissingStaging),
+            "cut operation across owed commit",
+            "its staging file is missing",
+        ),
+    ] {
+        let error = RecoverRunError::Command(RecoveryCommandError::Coordination(
+            CoordinationError::Overlay(error),
+        ));
+        let line = error.store_diagnostic(&args).unwrap();
+        assert!(line.starts_with(&format!("gran recover: {reason}:")));
+        assert!(line.contains(detail), "{line}");
+        assert!(line.contains("Keep the store"), "{line}");
+    }
+}
+
+/// A retry preserves explicit globals and prints only effective recovery values.
+#[test]
+fn full_paths_retry_uses_effective_values_and_resolved_pins() {
+    for log_paths in [&["--log-paths", "redacted"][..], &["--log-paths=redacted"]] {
+        let mut args = arguments();
+        let pin = args.pop().unwrap();
+        assert_eq!(args.pop().unwrap(), "--pin");
+        assert_eq!(args[6], "--endpoint");
+        args[7] = OsString::from("https://old-user:old-password@old.example");
+        let publisher = format!("ed25519:{}", hex(&[9; 32]));
+        let workspace_mib =
+            (granary_client::SyncOptions::default().workspace_bytes / 1_048_576).to_string();
+        let overlay_cap = crate::attach::DEFAULT_OVERLAY_CAP_BYTES.to_string();
+        let mut command: Vec<_> = log_paths
+            .iter()
+            .copied()
+            .chain(["--log-file=--log-paths", "--color", "never", "recover"])
+            .map(OsString::from)
+            .collect();
+        command.extend(args.iter().cloned());
+        command.extend(
+            [
+                "--acknowledge-takeover",
+                "01".repeat(16).as_str(),
+                "--acknowledge-resend",
+                "02".repeat(16).as_str(),
+                "--endpoint",
+                "https://authority",
+                "--key-seed",
+                "--log-paths",
+                "--publisher-key",
+                &publisher,
+                "--construction-workspace-mib",
+                &workspace_mib,
+                "--overlay-cap-bytes",
+                &overlay_cap,
+            ]
+            .map(OsString::from),
+        );
+        let (flags, rest) = crate::logging::Flags::split(command).unwrap();
+        let mut parsed = crate::recover::parse(&rest[1..], &|name| {
+            assert_eq!(name, granary_net::config::ENV_TLS_PINS);
+            Some(pin.to_str().unwrap().to_owned())
+        })
+        .unwrap();
+        parsed.logging = flags;
+        let retry = full_paths_retry_command(&parsed).unwrap();
+        assert!(!retry.contains("old-user") && !retry.contains("old-password"));
+        assert_eq!(
+            retry.split_once(" recover ").unwrap().0,
+            "gran --color 'never' --log-file='--log-paths' --log-paths 'full'"
+        );
+        let rest = terminal::shell_command_args(&retry, "recover");
+        for flag in ["--endpoint", "--key-seed", "--pin"] {
+            assert_eq!(rest.iter().filter(|word| *word == flag).count(), 1);
+        }
+        let parsed = crate::recover::parse(&rest, &|_| None).unwrap();
+        assert_eq!(parsed.endpoint, "https://authority");
+        assert_eq!(parsed.pins, [[0xab; 32]]);
+        assert_eq!(parsed.key_seed, std::path::Path::new("--log-paths"));
+        assert!(parsed.explicit_workspace_default && parsed.explicit_overlay_cap_default);
+        assert_eq!(parsed.configuration.publishers.explicit_keys(), &[[9; 32]]);
+        assert_eq!(
+            (parsed.acknowledge_takeover, parsed.acknowledge_resend),
+            (None, None)
+        );
+    }
+}
+
+/// The verified root in the synthetic cut inventories.
+pub(super) fn cut_root() -> granary_core::hash::GrainId {
+    granary_core::hash::GrainId::of(b"landed root")
+}
+
+/// A complete recovery invocation with default settings and no consent.
 fn arguments() -> Vec<OsString> {
     [
         "store",

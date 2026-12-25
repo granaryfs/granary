@@ -150,6 +150,9 @@ impl WritableStartError {
                 | CoordinationError::Codec(granary_core::overlay_ownership::Error(name)),
             ) => name,
             Self::MountpointMissing { .. } => "MountpointNotFound",
+            Self::Coordination(CoordinationError::Overlay(
+                OverlayError::CutOperationAcrossOwedCommit(_),
+            )) => "cut operation across owed commit",
             // Modes that the later custody check used to refuse keep its name.
             Self::StoreRootMode { mode, .. } if mode & 0o722 == 0o700 => "unmerged custody",
             Self::StoreRootMode { .. } => "WritableStoreInputRefused",
@@ -269,6 +272,37 @@ impl std::fmt::Display for WritableStartError {
             Self::Coordination(CoordinationError::Overlay(OverlayError::Refused(
                 name @ "OverlayCapacityExhausted",
             ))) => write!(f, "{name}: {}", OverlayError::NoSpace),
+            Self::Coordination(CoordinationError::Overlay(OverlayError::Refused(
+                name @ "cut operation beside unmatched mark",
+            ))) => write!(
+                f,
+                "{name}: the write or truncate is incomplete and the staging file's sync mark \
+                 disagrees with the checkpoint reconstructed from the journal. Keep the store \
+                 and see the refusal table in Operating disk-loss recovery."
+            ),
+            Self::Coordination(CoordinationError::Overlay(
+                OverlayError::CutOperationAcrossOwedCommit(blocked),
+            )) => {
+                let detail = match blocked {
+                    crate::OwedCommitBlock::MultipleCommits => {
+                        "more than one commit is unfinished. Keep the store and see the \
+                         refusal table in Operating disk-loss recovery."
+                    }
+                    crate::OwedCommitBlock::MissingStaging => {
+                        "its staging file is missing. Keep the store and see the \
+                         refusal table in Operating disk-loss recovery."
+                    }
+                    crate::OwedCommitBlock::FileInUse => {
+                        "this process still has a file open or captured. Stop the old mount before retrying."
+                    }
+                };
+                write!(
+                    f,
+                    "{}: the incomplete write or truncate must wait for an unfinished commit, \
+                     but {detail}",
+                    self.name()
+                )
+            }
             Self::Coordination(CoordinationError::Overlay(OverlayError::Refused(name))) => write!(
                 f,
                 "{name}: the store's overlay cannot be used as it is. Keep the store and see the \

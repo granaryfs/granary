@@ -1083,7 +1083,7 @@ impl<P: OverlayIo> WritableStore<P> {
         self.overlay.as_ref()?.sync_base().ok()
     }
     pub(crate) fn recovery_stages(&self) -> Option<Vec<overlay_store::RecoveryStageRow>> {
-        Some(self.overlay.as_ref()?.recovery_stages())
+        self.overlay.as_ref()?.recovery_stages()
     }
     /// Whether the selected publication is retained and not complete. This
     /// loads the record, which writes it back with the next generation;

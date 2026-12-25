@@ -97,6 +97,7 @@ pub(super) const REFUSAL_GROUPS: &[(Option<BundleRefusal>, &[&str])] = &[
             "complete tree payload",
             "complete tree selection",
             "completion boundary",
+            "cut operation beside unmatched mark",
             "damaged mark evidence",
             "data encode",
             "data value rule",
@@ -372,7 +373,9 @@ impl OverlayError {
     fn bundle_refusal(&self) -> Option<BundleRefusal> {
         match self {
             Self::Io(_) => Some(BundleRefusal::Unreadable),
-            Self::ContentCorrupt => Some(BundleRefusal::Corrupt),
+            Self::ContentCorrupt | Self::CutOperationAcrossOwedCommit(_) => {
+                Some(BundleRefusal::Corrupt)
+            }
             Self::Refused(reason) => REFUSAL_GROUPS
                 .iter()
                 .find(|(_, reasons)| reasons.contains(reason))

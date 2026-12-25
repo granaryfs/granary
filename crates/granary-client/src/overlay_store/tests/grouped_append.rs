@@ -7,13 +7,14 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
-enum Operation {
+pub(super) enum Operation {
     Write(u64, &'static [u8]),
     Truncate(u64),
 }
 
 impl Operation {
-    fn run(self, f: &mut Fixture, id: u64) -> Result<(), OverlayError> {
+    /// Applies the write or truncate to a fixture stage.
+    pub(super) fn run(self, f: &mut Fixture, id: u64) -> Result<(), OverlayError> {
         match self {
             Self::Write(offset, bytes) => f
                 .overlay
@@ -55,7 +56,7 @@ fn started(synced: bool) -> (Fixture, u64, Vec<u8>) {
 }
 
 /// The frame lengths of the records that `after` holds behind `before`.
-fn appended(before: &[u8], after: &[u8]) -> Vec<usize> {
+pub(super) fn appended(before: &[u8], after: &[u8]) -> Vec<usize> {
     let scan = codec::scan_journal(before).unwrap();
     let mut frames = Vec::new();
     codec::scan_journal_with(after, |seq, record| {
@@ -70,7 +71,7 @@ fn appended(before: &[u8], after: &[u8]) -> Vec<usize> {
 }
 
 /// The file as a reader gets it, which is all that its staged file holds.
-fn read(f: &mut Fixture, id: u64) -> Vec<u8> {
+pub(super) fn read(f: &mut Fixture, id: u64) -> Vec<u8> {
     let bytes = f
         .overlay
         .read_stage(&mut f.store, &f.owner, id, 0, 16)

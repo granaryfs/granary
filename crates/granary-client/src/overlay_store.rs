@@ -8,6 +8,7 @@ mod accounting;
 mod bundle;
 mod capacity_reports;
 mod commit;
+mod cut_operation;
 pub(crate) mod export;
 mod fault;
 mod io;
@@ -32,6 +33,7 @@ pub(crate) use unmerged::validate_payload as validate_unmerged_payload;
 pub(crate) mod verified_range;
 
 use crate::{observe, store::Store};
+pub use cut_operation::OwedCommitBlock;
 #[cfg(any(test, feature = "overlay-fault-tests"))]
 pub use fault::RenameDirectoryFaultContext;
 pub use fault::{FaultAction, FaultControl, FaultEvent, SyncFaultEvent};
@@ -54,10 +56,8 @@ pub use query::{
     OverlayQueryEntry,
 };
 pub(crate) use recovery::{
-    LandedJournal, journal_condition, landed_commits, scan_journal_condition, settle_area,
-};
-pub(crate) use recovery::{
-    RecoveryStageRow, find_volume_areas, is_unused_area, read_writer, refusal_report_journal,
+    CutLoss, LandedJournal, RecoveryStageRow, find_volume_areas, is_unused_area, journal_condition,
+    landed_commits, read_writer, refusal_report_journal, scan_journal_condition, settle_area,
 };
 pub use replacement::ReplacementPlan;
 pub(crate) use replacement::scan_clean;
@@ -127,8 +127,11 @@ pub enum OverlayError {
     Poisoned,
     NoSpace,
     Refused(&'static str),
+    /// An incomplete operation cannot wait for its unfinished commit.
+    CutOperationAcrossOwedCommit(OwedCommitBlock),
     Io(std::io::Error),
 }
+
 impl std::fmt::Display for OverlayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -147,6 +150,9 @@ impl std::fmt::Display for OverlayError {
             Self::Poisoned => f.write_str("overlay persistence poisoned"),
             Self::NoSpace => f.write_str("overlay cap exhausted (ENOSPC)"),
             Self::Refused(reason) => write!(f, "overlay refused: {reason}"),
+            Self::CutOperationAcrossOwedCommit(_) => {
+                f.write_str("overlay refused: cut operation across owed commit")
+            }
             Self::Io(e) => write!(f, "overlay I/O: {e}"),
         }
     }
@@ -702,6 +708,8 @@ pub struct OverlayStore<P: OverlayIo = OverlayDisk> {
     // replace_landed() reads the checkpoint content from the local store and
     // fails closed if it is missing.
     served: bool,
+    /// The file whose cut operation the last replay left to an owed commit.
+    waiting: Option<cut_operation::WaitingFile>,
     sweep_manifest: Vec<SweepEntry>,
     dirty_spans: Vec<DirtySpan>,
     last_boundary_seq: u64,

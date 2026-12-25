@@ -116,20 +116,20 @@ fn end_after(rt: &tokio::runtime::Runtime, f: &Fixture, y: u64, end: End, damage
     persist(f);
 }
 
-/// The next start returns to the newest fsync, or keeps the write over it,
-/// with and without an older rollback. It reports each rollback.
+/// The next start returns to the newest fsync, with and without an older
+/// rollback, and reports it.
 #[test]
 fn a_restart_after_a_projected_landing_uses_the_newest_fsync() {
     let rt = rt();
     let mut outcomes = Vec::new();
     let mut expected = Vec::new();
     for rolled_back in [false, true] {
-        for (end, damaged, read, reports) in [
-            (End::CutOverwrite, false, "BzzB", 0),
-            (End::LostWrite, false, "BBBB", 1),
-            (End::LostWrite, true, "BBBB", 1),
-            (End::BeforeRecord, false, "BBBB", 1),
-            (End::BeforeRecord, true, "BBBB", 1),
+        for (end, damaged) in [
+            (End::CutOverwrite, false),
+            (End::LostWrite, false),
+            (End::LostWrite, true),
+            (End::BeforeRecord, false),
+            (End::BeforeRecord, true),
         ] {
             let (f, y) = synced_twice(&rt, rolled_back);
             land(&rt, &f, "x", 90);
@@ -151,14 +151,14 @@ fn a_restart_after_a_projected_landing_uses_the_newest_fsync() {
                 result,
                 events.lines_of("overlay.stage_rolled_back").len(),
             ));
-            let read = text(Some(read.as_bytes()));
-            expected.push((row, "BBBB".to_owned(), Ok((read.clone(), read)), reports));
+            let read = text(Some(b"BBBB"));
+            expected.push((row, "BBBB".to_owned(), Ok((read.clone(), read)), 1));
         }
     }
     assert_eq!(outcomes, expected);
 }
 
-/// `gran recover` publishes the overwrite over the newest fsync.
+/// `gran recover` publishes the newest fsync, without the cut overwrite.
 #[test]
 fn recovery_after_a_projected_landing_uses_the_newest_fsync() {
     let rt = rt();
@@ -202,7 +202,7 @@ fn recovery_after_a_projected_landing_uses_the_newest_fsync() {
         let objects = remote.objects.read_objects(doc.binmap_index).unwrap();
         assert_eq!(
             text(Some(&cut_file(&objects, &head, "y"))),
-            r#""BzzB""#,
+            r#""BBBB""#,
             "rolled_back={rolled_back}"
         );
     }

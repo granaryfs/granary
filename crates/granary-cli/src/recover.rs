@@ -3,6 +3,8 @@
 
 //! Explicit writer recovery, with publication's credential and key custody.
 
+mod cut_files;
+
 use crate::{
     NoPinsRemedy, WallClock,
     admission::{ProcessCredentials, process_credentials, set_id_refusal},
@@ -273,6 +275,7 @@ impl RecoverArgs {
     /// Supplies this call's settings to the consent-free recovery renderer.
     fn retry_command(
         &self,
+        logging: &crate::logging::Flags,
         writer: [u8; 16],
         recorded: Option<(&str, &[SpkiPin], &CredentialContext)>,
     ) -> Result<String, &'static str> {
@@ -285,7 +288,7 @@ impl RecoverArgs {
             ),
         };
         recover_command(
-            &self.logging,
+            logging,
             Some(&self.store_dir),
             &self.volume,
             writer,
@@ -304,6 +307,12 @@ impl RecoverArgs {
     }
 }
 
+/// Renders a consent-free retry with full paths and the effective recovery values.
+fn full_paths_retry_command(args: &RecoverArgs) -> Option<String> {
+    args.retry_command(&args.logging.with_full_paths(), args.writer, None)
+        .ok()
+}
+
 pub(crate) fn invoke(args: &RecoverArgs, paths: LogPaths) -> ExitCode {
     let mut pending = None;
     let result = run(args, &process_credentials(), &mut pending);
@@ -311,7 +320,7 @@ pub(crate) fn invoke(args: &RecoverArgs, paths: LogPaths) -> ExitCode {
     invoke_result(result, pending, paths, &mut stdout.lock(), Some(args))
 }
 
-/// Emits the recovery outcome and leaves any store retry at the end of stderr.
+/// Emits the recovery outcome and cut-file advice, with any store retry last.
 #[expect(
     deprecated,
     reason = "accept the retained legacy recovery enum variants"
@@ -329,6 +338,7 @@ fn invoke_result(
     } else {
         " Start the writable mount with this store."
     };
+    let mut cut_advice = Vec::new();
     let mut store_diagnostic = None;
     match result {
         Ok(RecoveryOutcome::NothingOwed) => {}
@@ -351,13 +361,24 @@ fn invoke_result(
             if matches!(error, RecoverRunError::SigningKeyRefused(_)) {
                 ClientEvent::recovery_signing_key_refused().emit();
             }
-            if let Some(inventory) = error.conflict_inventory()
-                && write_inventory(stdout, inventory, paths).is_err()
-            {
-                terminal::write_line(format_args!(concat!(
-                    "gran recover: RecoveryConflictInventoryOutput: B5 inventory output failed. ",
-                    "Treat the capture as incomplete and preserve the store."
-                )));
+            if let Some(inventory) = error.conflict_inventory() {
+                if write_inventory(stdout, inventory, paths).is_err() {
+                    terminal::write_line(format_args!(concat!(
+                        "gran recover: RecoveryConflictInventoryOutput: B5 inventory output failed. ",
+                        "Treat the capture as incomplete and preserve the store."
+                    )));
+                }
+                if let Some(args) = args {
+                    let connection = cut_files::Connection {
+                        volume: &args.volume,
+                        endpoint: &args.endpoint,
+                        pins: &args.pins,
+                    };
+                    let retry = (paths == LogPaths::Redacted)
+                        .then(|| full_paths_retry_command(args))
+                        .flatten();
+                    cut_advice = cut_files::lines(inventory, &connection, paths, retry.as_deref());
+                }
             }
             store_diagnostic = args.and_then(|args| error.store_diagnostic(args));
             if store_diagnostic.is_none() {
@@ -376,6 +397,9 @@ fn invoke_result(
         if reason.starts_with("stderr ") {
             terminal::write_line(format_args!("Retry gran recover with writable stderr."));
         }
+    }
+    for line in cut_advice {
+        terminal::write_line(format_args!("gran recover: {line}"));
     }
     // Keep the store retry as the last line even when report delivery failed.
     if let Some(diagnostic) = store_diagnostic {
@@ -412,13 +436,34 @@ enum RecoverRunError {
 impl RecoverRunError {
     /// Renders a local store or writer refusal and a safe retry when available.
     fn store_diagnostic(&self, args: &RecoverArgs) -> Option<String> {
+        use granary_client::{CoordinationError, OverlayError, WritableStartError};
+
         let Self::Command(error) = self else {
             return None;
         };
+        match error {
+            RecoveryCommandError::Coordination(CoordinationError::Overlay(
+                OverlayError::CutOperationAcrossOwedCommit(blocked),
+            )) => {
+                let error = WritableStartError::Coordination(CoordinationError::Overlay(
+                    OverlayError::CutOperationAcrossOwedCommit(*blocked),
+                ));
+                return Some(refusal_line(&error.to_string()));
+            }
+            RecoveryCommandError::Coordination(CoordinationError::Overlay(
+                OverlayError::Refused("cut operation beside unmatched mark"),
+            )) => {
+                let error = WritableStartError::Coordination(CoordinationError::Overlay(
+                    OverlayError::Refused("cut operation beside unmatched mark"),
+                ));
+                return Some(refusal_line(&error.to_string()));
+            }
+            _ => (),
+        }
         if matches!(error, RecoveryCommandError::UnpublishedCommit { .. }) {
             let refusal = refusal_line(&error.to_string());
             let next = args
-                .retry_command(args.writer, None)
+                .retry_command(&args.logging, args.writer, None)
                 .unwrap_or_else(|input| terminal::command_input_remedy("gran recover", input));
             return Some(format!(
                 "{refusal}.\n\
@@ -431,7 +476,7 @@ impl RecoverRunError {
             let mut diagnostic = refusal_line(&error.to_string());
             if *volume == args.volume {
                 let next = args
-                    .retry_command(*writer, None)
+                    .retry_command(&args.logging, *writer, None)
                     .unwrap_or_else(|input| terminal::command_input_remedy("gran recover", input));
                 diagnostic.push_str(".\n");
                 diagnostic.push_str(&next);
@@ -445,7 +490,7 @@ impl RecoverRunError {
             .then_some("If recovery asks for consent, give it again for the new call.");
         let diagnostic =
             terminal::writable_store_diagnostic(error, "gran recover", consent, |recorded| {
-                args.retry_command(args.writer, recorded)
+                args.retry_command(&args.logging, args.writer, recorded)
             })?;
         Some(format!("gran recover: {diagnostic}"))
     }
@@ -518,6 +563,7 @@ fn remedy(error: &str) -> Option<&'static str> {
     }
 }
 
+/// Runs recovery with the admitted route, signing key and publisher trust.
 fn run(
     args: &RecoverArgs,
     credentials: &ProcessCredentials,

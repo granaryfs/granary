@@ -128,7 +128,7 @@ the writer lock and checks the overlay scope under that lock.
 | One open boundary with an incomplete live record | Probe only candidates that may have been written. A verified landing is finished; proved non-landing is archived and stripped; an unresolved result remains fenced unless an exact resend is acknowledged. After a `missing-reference` refusal, recovery can keep the record and refuse until an exact resend is acknowledged. |
 | Open boundary with no matching retained record | An unfenced unsubmitted boundary is reconciled. A fenced boundary, multiple boundaries, or an unsettled foreign record refuses `SyncCommitRecoveryRequired`. |
 | Open boundary with archived evidence | Probe read-only. A proved non-landing can be stripped; unresolved or landed archived evidence keeps the store unchanged and takes its specific refusal. Never resend from an archive. |
-| No boundary, no journal changes, and a saved commit of this writer with proof of non-landing, other than the registered version | Report `RecoveryUnpublishedCommit` and keep the retained record. Takeover may already have happened. Leftover staging files and a cut last journal record do not count as journal changes. |
+| No boundary, no journal changes, and a saved commit of this writer with proof of non-landing, other than the registered version | Report `RecoveryUnpublishedCommit` and keep the retained record. Takeover may already have happened. Leftover staging files and a cut last journal record do not count as journal changes. A complete record from an interrupted overwrite or truncate still counts. |
 | No boundary, terminal refusal beside replayable journal changes | Archive the refused publication, then replay and finish the journal. |
 | No boundary, incomplete retained publication | Resume its exact retained publication. If recovery proves non-landing of a saved commit other than the registered version and the journal holds no changes, it reports `RecoveryUnpublishedCommit` and keeps the record. If an independent error interrupts the run, the next run names the commit. A landing continues into journal finishing, or, without a journal, into the remaining recovery steps and then release. |
 | Published or installed root with only release owed | Replay or send the retained release. Success requires the durable released receipt. A run that still finishes a clean journal returns `JournalFinished`; otherwise the run returns `Released`. |
@@ -250,7 +250,7 @@ files if a known-good copy exists; otherwise report the identifier for repair.
 | refusal identifiers |
 |---|
 | `adoption journal not clean`, `base read missing`, `base read type`, `base root/sequence mismatch`, `bind base content`, `bind name missing`, `bind type or stage conflict`, `boundary capture context`, `boundary cursor mapping`, `capture buffer range`, `capture context`, `capture dirty version`, `capture exhaustion`, `capture extent mismatch`, `capture extent overflow`, `capture extent range`, `capture file index`, `capture partition`, `capture range context`, `capture stage`, `capture verified range`, `capture version changed`, `capture version missing`, `capture was not flushed`, `carried journal header`, `carried journal scan`, `checkpoint mark missing`, `checkpoint stage missing`, `clean file content`, `clean file identity`, `clean selection`, `close stage`, `close without handle`, `commit graph overflow`, `commit prefix binding`, `commit prefix replay`, `commit prefix scan`, `commit stage missing`, `complete tree payload`, `complete tree selection` |
-| `completion boundary`, `copy-up content missing`, `copy-up missing`, `create destination exists`, `damaged mark evidence`, `data encode`, `data value rule`, `delete name missing`, `delete type/stage/nonempty refused`, `detached stage has no handle`, `dirty interval overflow`, `duplicate base entry`, `duplicate unmerged payload`, `durable landing/refresh required`, `durable projection identity/boundary`, `empty path`, `engine graph underflow`, `entry vanished`, `equal mark conflict`, `extent overflow`, `extent size`, `final journal missing`, `final source changed`, `foreign scope`, `foreign staging name`, `foreign unmerged name`, `foreign volume entry`, `foreign volume`, `fragment length`, `fragment supersession`, `graph effect encoding`, `graph extent encoding`, `handle exhaustion`, `immutable object size bound`, `incarnation exhaustion`, `initial journal header`, `initial journal scan`, `initial journal writer`, `inode exhausted` |
+| `completion boundary`, `copy-up content missing`, `copy-up missing`, `create destination exists`, `cut operation across owed commit`, `cut operation beside unmatched mark`, `damaged mark evidence`, `data encode`, `data value rule`, `delete name missing`, `delete type/stage/nonempty refused`, `detached stage has no handle`, `dirty interval overflow`, `duplicate base entry`, `duplicate unmerged payload`, `durable landing/refresh required`, `durable projection identity/boundary`, `empty path`, `engine graph underflow`, `entry vanished`, `equal mark conflict`, `extent overflow`, `extent size`, `final journal missing`, `final source changed`, `foreign scope`, `foreign staging name`, `foreign unmerged name`, `foreign volume entry`, `foreign volume`, `fragment length`, `fragment supersession`, `graph effect encoding`, `graph extent encoding`, `handle exhaustion`, `immutable object size bound`, `incarnation exhaustion`, `initial journal header`, `initial journal scan`, `initial journal writer`, `inode exhausted` |
 | `inode exhaustion`, `invalid base entry`, `journal fenced`, `journal input budget`, `journal input changed or exceeded budget`, `journal missing beside staging`, `journal missing beside unmerged`, `journal missing`, `journal value rule`, `landing boundary missing`, `landing refers to absorbed boundary`, `landing scan`, `live extent bounds`, `live extent mismatch`, `live repair anchor`, `live repair bounds`, `mark above ceiling`, `mark block`, `mark encode`, `mark generation conflict`, `missing unanchored staging`, `move cycle or identity`, `move entry missing`, `move prefix`, `move source missing`, `name missing`, `named stage missing`, `namespace count overflow`, `namespace record kind`, `normalization header`, `normalization image`, `normalization scan`, `normalization writer`, `not extent`, `open stage`, `open unstaged/missing file`, `orphan capture has no prepared-root name`, `overlay root`, `parent is not a directory`, `partial write range` |
 | `path bounds`, `platform buffer bound`, `projected prefix binding`, `projected prefix scan`, `projected residual unsupported`, `projected selection unnamed`, `projection base missing`, `projection empty path`, `projection file lacks durable payload`, `projection parent count`, `projection parent identity`, `projection parent missing`, `projection source identity`, `provenance empty path`, `provenance identity mapping`, `provenance journal scan`, `provenance parent missing`, `provenance replay namespace`, `provenance source missing`, `read offset`, `read requires staged routing`, `rebind empty path`, `rebind parent`, `receipt ceiling`, `receipt writer/ceiling`, `record encode`, `recovery commit scan`, `refetched extent mismatch`, `rejection attempt evidence`, `rejection boundary binding`, `rejection boundary missing`, `rejection fenced`, `rejection final scan`, `rejection header`, `rejection scan`, `rejection source`, `rejection torn source`, `rejection writer`, `repair header`, `repair range` |
 | `repair stage`, `repaired journal changed`, `repaired journal rescan`, `replace destination missing`, `replace destination refused`, `replacement completion scan`, `replacement cursor map`, `replacement encode`, `replacement fenced source`, `replacement final counters`, `replacement final rescan`, `replacement final writer`, `replacement header`, `replacement pending prefix boundary`, `replacement prefix scan`, `replacement prefix value`, `replacement retained scan`, `replacement source scan`, `replacement source`, `replacement temporary already exists`, `replacement temporary missing`, `replacement torn source`, `replacement unexpected control`, `replacement value rule`, `replacement writer`, `replay ceiling`, `replay would discard held stage`, `residual reconciliation changed`, `residual scan`, `retained orphan has no landed Location`, `retirement header`, `retirement mark range`, `retirement stage`, `retirement still held`, `scope`, `second scope for volume`, `selected consent missing`, `selected ownership`, `selected receipt`, `selected writer binding` |
@@ -346,9 +346,12 @@ B5 means a commit has landed as root L, while a later local staging file names a
 path whose content in L changed. Both `gran recover` and writable startup refuse
 by default. Recovery reports `RecoveryConflict` and exit 1; startup reports
 `IntentFenced (ESTALE)` and exit 1. Each refused attempt appends exactly one
-landed-refresh journal record and advances retained generation barriers. It does
-not change any staging byte, publish anything, emit a finished event, or lose
-data. Repeated unchanged attempts only grow that bookkeeping.
+landed-refresh journal record and advances retained generation barriers. The conflict refusal itself changes no staging bytes and publishes nothing.
+Before the conflict check, replay can restore a cut file to a checkpoint that
+does not depend on the landing. For example, if a file lost its name before a
+whole-tree commit's cursor, replay restores its checkpoint and lists it as
+`B5-stage` with the path `<detached>` when recovery reports a conflict. Repeated
+unchanged conflicts only grow the bookkeeping.
 
 Use this manual exit:
 
@@ -360,9 +363,8 @@ Use this manual exit:
    ```
 
    Keep `$STORE` as the untouched preservation copy; run recovery and extraction
-   against the same `$OLD_STORE` working tree. Each refused attempt appends one
-   landed-refresh record and advances its generation barrier, but changes no
-   staging byte. Choose an absent `$STAGE_LIST`, capture only the inventory
+   against the same `$OLD_STORE` working tree. Choose an absent `$STAGE_LIST`,
+   capture only the inventory
    stdout, request paths, and confirm exit 1 plus `RecoveryConflict` on stderr:
 
    ```sh
@@ -376,28 +378,36 @@ Use this manual exit:
    below after a run without this output refusal.
 
 2. The list starts with `B5-scope`; its value is `$SCOPE_DIGEST`. A
-   default-redacted list still extracts every payload but uses `<file>` instead
-   of named paths. Choose an absent `$RECOVERY_DIR`, then run this complete fenced block:
+   default-redacted list still extracts every whole payload but uses `<file>`
+   instead of named paths; a `B5-cut` row then does not tell you which file to
+   read. Choose an absent `$RECOVERY_DIR`, then run this complete fenced block:
 
    ```sh
    (
      umask 077
      mkdir -- "$RECOVERY_DIR" || exit 1
-     ROWS=0 SCOPES=0 TRAILERS=0 SCOPE_DIGEST= TRAILER_COUNT=
-     while IFS="$(printf '\t')" read -r TAG VALUE STAGE_ID SIZE EXTRA; do
+     ROWS=0 CUTS=0 SCOPES=0 TRAILERS=0 SCOPE_DIGEST= TRAILER_COUNT= CUT_COUNT=
+     TAB=$(printf '\t')
+     while IFS=$TAB read -r TAG VALUE STAGE_ID SIZE EXTRA; do
        case "$TAG" in
          B5-scope) [ "$ROWS:$SCOPES:$TRAILERS" = 0:0:0 ] && [ -n "$VALUE" ] &&
            [ -z "$STAGE_ID$SIZE$EXTRA" ] && [ "${#VALUE}" -eq 64 ] || exit 1
            case "$VALUE" in *[!0-9a-f]*) exit 1 ;; esac
            SCOPES=1; SCOPE_DIGEST=$VALUE ;;
-         B5-stage) [ "$SCOPES:$TRAILERS" = 1:0 ] && [ -n "$VALUE" ] &&
+         B5-cut) [ "$SCOPES:$TRAILERS:$CUT_COUNT" = 1:0: ] && [ -n "$VALUE" ] &&
+           [ "${#STAGE_ID}" -eq 16 ] && [ -n "$SIZE" ] && [ -n "$EXTRA" ] || exit 1
+           case "$STAGE_ID" in *[!0-9a-f]*) exit 1 ;; esac
+           case "$SIZE$EXTRA" in *[!0-9]*) exit 1 ;; esac
+           CUTS=$((CUTS + 1)) ;;
+         B5-stage) [ "$SCOPES:$TRAILERS:$CUT_COUNT" = 1:0: ] && [ -n "$VALUE" ] &&
            [ "${#STAGE_ID}" -eq 16 ] && [ -n "$SIZE" ] && [ -z "$EXTRA" ] || exit 1
            case "$STAGE_ID" in *[!0-9a-f]*) exit 1 ;; esac
            case "$SIZE" in *[!0-9]*) exit 1 ;; esac
-           OUT="$RECOVERY_DIR/$STAGE_ID"
-           dd if="$OLD_STORE/overlay/$SCOPE_DIGEST/$VOLUME/staging/$STAGE_ID" \
-             of="$OUT" bs=160 skip=1 || exit 1
-           [ "$(wc -c <"$OUT")" -eq "$SIZE" ] || exit 1; ROWS=$((ROWS + 1)) ;;
+           ROWS=$((ROWS + 1)) ;;
+         B5-cuts) [ "$SCOPES:$TRAILERS:$CUT_COUNT" = 1:0: ] && [ -n "$VALUE" ] &&
+           [ -z "$STAGE_ID$SIZE$EXTRA" ] || exit 1
+           case "$VALUE" in *[!0-9]*) exit 1 ;; esac
+           CUT_COUNT=$VALUE ;;
          B5-stages) [ "$SCOPES:$TRAILERS" = 1:0 ] && [ -n "$VALUE" ] &&
            [ -z "$STAGE_ID$SIZE$EXTRA" ] || exit 1
            case "$VALUE" in *[!0-9]*) exit 1 ;; esac
@@ -405,15 +415,46 @@ Use this manual exit:
          *) exit 1 ;;
        esac
      done <"$STAGE_LIST"
-     [ "$SCOPES:$TRAILERS" = 1:1 ] && [ "$ROWS" -eq "$TRAILER_COUNT" ] || exit 1
+     [ "$SCOPES:$TRAILERS" = 1:1 ] && [ "$ROWS" -eq "$TRAILER_COUNT" ] &&
+       [ "$CUTS" -eq "${CUT_COUNT:-0}" ] || exit 1
+     IDS=$(while IFS=$TAB read -r TAG VALUE STAGE_ID SIZE EXTRA; do
+       [ -z "$STAGE_ID" ] || echo "$STAGE_ID"
+     done <"$STAGE_LIST" | sort -u | wc -l)
+     [ "$IDS" -eq "$((ROWS + CUTS))" ] || exit 1
+     COPIED=0
+     while IFS=$TAB read -r TAG VALUE STAGE_ID SIZE EXTRA; do
+       [ "$TAG" = B5-stage ] || continue
+       OUT="$RECOVERY_DIR/$STAGE_ID"
+       dd if="$OLD_STORE/overlay/$SCOPE_DIGEST/$VOLUME/staging/$STAGE_ID" \
+         of="$OUT" bs=160 skip=1 || exit 1
+       [ "$(wc -c <"$OUT")" -eq "$SIZE" ] || exit 1
+       COPIED=$((COPIED + 1))
+     done <"$STAGE_LIST"
+     [ "$COPIED" -eq "$ROWS" ] || exit 1
    )
    ```
 
-3. A missing newline, row, or final trailer refuses. The first 160 bytes are the
+3. A missing newline, row or final trailer, a repeated stage identifier, or a file
+   that was not copied refuses. The first 160 bytes are the
    common staging header; each output thereafter is exactly the local file bytes.
    Keep the TSV as the path/id map. This is deliberately a superset: some
    recovered files may equal published content. Only after every row and count
    passes, use the existing fresh-store exit; never reuse `$OLD_STORE`.
+
+   A `B5-cut` row names a file whose last write or truncate is only partly
+   recorded, so its staged bytes may be a mix. The script checks the row and
+   copies nothing. The fields are the path, the staging identifier, the lost
+   bytes and a published version. The path names the captured file in the
+   verified landing. For `<detached>`, recovery found no match for the captured
+   file in that version. With full paths, recovery prints a `gran cat` command on
+   stderr when the path and endpoint can be printed as shell words and recovery
+   has the verified landed root and a trusted publisher key that signed it.
+   The command includes both. Do not take the file from the
+   head or by its present name: both can be another file. All later writes to
+   the file are lost. The lost bytes can include unchanged parts of an earlier
+   write. `B5-cuts` counts these rows and is absent without them. An older copy
+   of this script stops with exit 1 at a `B5-cut` row and leaves the files it
+   copied before it: remove that output and use the script above.
 
 4. If writable service may proceed without the old unpublished changes, choose
    absent, separate `$FRESH_STORE` and `$FRESH_CACHE` paths and run:

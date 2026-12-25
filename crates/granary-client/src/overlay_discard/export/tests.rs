@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     OverlayDisk, OverlayIo as _, fsguard,
     overlay_discard::tests::{empty_store, put, set_mode, snapshot, unusable::staging_header},
-    overlay_test_support::{ScratchDir, file_create_record, location, write},
+    overlay_test_support::{ScratchDir, bind, file_create_record, location, write},
 };
 use granary_core::{
     hash::GrainId,
@@ -286,16 +286,6 @@ pub(crate) fn read_export(output: &Path) -> Copied {
     assert_eq!(files.len(), 0, "only the manifest lies beside by-id");
     let files = read(&output.join("by-id"), None);
     Copied { rows, files }
-}
-
-fn bind(path: &[u8], stage_id: u64, base_content: GrainId, staged_size: u64) -> Record {
-    Record::StageBind {
-        at: location(path),
-        cause: BindCause::CopyUp,
-        stage_id,
-        staged_size,
-        base_content,
-    }
 }
 
 fn truncate(stage_id: u64, new_size: u64) -> Record {

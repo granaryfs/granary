@@ -9,6 +9,7 @@
 //! agree on the root, the summary and the exact upload sequence, and a reader
 //! walking the accepted root must find what the projection says is durable.
 
+use super::residual::ns;
 use super::sync_objects::{Objects, Remote, now, verified};
 use super::*;
 use crate::sync::accept_sync_projection_full;
@@ -19,6 +20,14 @@ use granary_core::grainsource::{GrainSource, GrainSourceError};
 use granary_core::manifest::{self, DirEntry, EntryKind, FileGrains, GrainRef};
 use granary_store::crypto::TrustedKeys;
 use std::cell::RefCell;
+
+/// Describes the single grain of a nonempty fixture file.
+pub(super) fn inline_grain(bytes: &[u8]) -> Option<GrainRef> {
+    (!bytes.is_empty()).then(|| GrainRef {
+        id: GrainId::of(bytes),
+        unpacked_len: u32::try_from(bytes.len()).unwrap(),
+    })
+}
 
 /// Real file payloads and the objects behind them.
 #[derive(Default)]
@@ -33,17 +42,14 @@ impl World {
         (content, size)
     }
     pub(super) fn inline(&mut self, bytes: &[u8]) -> (GrainId, u64) {
-        let grains = if bytes.is_empty() {
-            FileGrains::Inline(vec![])
-        } else {
-            let id = GrainId::of(bytes);
-            self.objects.0.insert(id, bytes.to_vec());
-            FileGrains::Inline(vec![GrainRef {
-                id,
-                unpacked_len: u32::try_from(bytes.len()).unwrap(),
-            }])
-        };
-        self.register(bytes.len() as u64, grains)
+        let grain = inline_grain(bytes);
+        if let Some(grain) = &grain {
+            self.objects.0.insert(grain.id, bytes.to_vec());
+        }
+        self.register(
+            bytes.len() as u64,
+            FileGrains::Inline(grain.into_iter().collect()),
+        )
     }
     /// A spilled payload whose claimed grain count is `claimed`, whatever its tree holds.
     pub(super) fn register_spill_claim(
@@ -84,11 +90,6 @@ impl World {
     }
 }
 
-fn ns(f: &mut Fixture, record: Record) {
-    f.overlay
-        .namespace_record(&mut f.store, &f.owner, record)
-        .unwrap();
-}
 fn path_of(p: &str) -> Vec<Name> {
     p.split('/').map(name).collect()
 }
