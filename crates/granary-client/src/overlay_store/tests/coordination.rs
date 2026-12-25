@@ -19,6 +19,7 @@ use granary_core::rng::SeededRng;
 use granary_core::root::{RootDoc, RootSig, Timestamp};
 
 mod local_content;
+mod local_state;
 mod ordinary_recovery;
 mod release;
 
@@ -269,21 +270,31 @@ fn root(writer: [u8; 16], seed: u8) -> Vec<u8> {
 /// The overlay cap of [`recovery_config`].
 const RECOVERY_CAP: u64 = 134_217_728;
 
-fn recovery_config(scratch: &Scratch) -> OverlayConfig {
-    let mut client = config(&scratch.0);
+/// Gives a recovery fixture room for ownership records.
+fn recovery_config(root: &Path) -> OverlayConfig {
+    let mut client = config(root);
     client.cap = RECOVERY_CAP;
     client.ownership_completion_reserve = REPLACEMENT_RESERVE;
     client
 }
 
-fn try_start(
+/// Plants a valid writer record with a higher ceiling at the fixture's writer path.
+fn raise_writer_ceiling(io: &mut impl OverlayIo, area: &Path) {
+    let path = area.join("writer");
+    let mut writer = crate::overlay_store::read_writer(io, &path).unwrap();
+    writer.ceiling = 1;
+    io.write_at(&path, 0, &writer.encode().unwrap()).unwrap();
+}
+
+/// Opens the store in `scratch` with `recovery_config`, no injected fault and every owner check accepted.
+fn try_start<P: OverlayIo + Clone>(
     scratch: &Scratch,
-    io: &SimIo,
+    io: &P,
     entropy: u8,
-) -> Result<WritableStore<SimIo>, CoordinationError> {
+) -> Result<WritableStore<P>, CoordinationError> {
     WritableStore::new(
         Store::open(&scratch.0).unwrap(),
-        recovery_config(scratch),
+        recovery_config(&scratch.0),
         io.clone(),
         &mut Entropy(entropy),
         FaultControl::default(),
@@ -302,7 +313,7 @@ fn adopt_selected_for_recovery(
 ) -> (Scratch, SimIo, WritableStore<SimIo>) {
     let scratch = Scratch::new();
     let io = SimIo::default();
-    let config = recovery_config(&scratch);
+    let config = recovery_config(&scratch.0);
     let selected = authority
         .select_writer(&config.scope, &config.volume, writer)
         .unwrap();

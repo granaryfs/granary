@@ -349,8 +349,9 @@ fn trusted() -> TrustedKeys {
     TrustedKeys::new([*selected::signer().public_key()]).unwrap()
 }
 
+/// Runs a command with the fixture authority and, when supplied, a locked store.
 fn with_recovery_command_fixture<T>(
-    scratch: &Scratch,
+    root: &std::path::Path,
     io: Option<SimIo>,
     remote: &Remote,
     runtime: &tokio::runtime::Runtime,
@@ -362,8 +363,8 @@ fn with_recovery_command_fixture<T>(
     let keys = TrustedKeys::new([*key.public_key()]).unwrap();
     let command = crate::RecoveryCommand {
         construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
-        local: io.map(|io| (Store::open(&scratch.0).unwrap(), io)),
-        config: recovery_config(scratch),
+        local: io.map(|io| (Store::open(root).unwrap(), io)),
+        config: recovery_config(root),
         transport: remote,
         runtime,
         signer: &key,

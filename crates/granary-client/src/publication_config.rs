@@ -83,6 +83,12 @@ impl PublisherTrust {
         Ok(())
     }
 
+    /// The public keys explicitly supplied by the operator, in input order.
+    #[must_use]
+    pub fn explicit_keys(&self) -> &[[u8; 32]] {
+        &self.explicit
+    }
+
     /// Whether any publisher-key occurrence was supplied.
     #[must_use]
     pub fn is_explicit(&self) -> bool {

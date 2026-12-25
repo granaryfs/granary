@@ -53,6 +53,8 @@ struct Model {
     files: BTreeMap<u64, (Vec<u8>, Vec<u8>)>,
     next: u64,
     trace: Vec<(String, PathBuf)>,
+    // Metadata probes do not participate in the fault-injection trace.
+    metadata_reads: usize,
     fail: Option<&'static str>,
     fail_path: Option<PathBuf>,
     fail_skip: usize,
@@ -196,10 +198,13 @@ impl OverlayIo for SimIo {
         self.sync_directory(root)
     }
     fn check_root(&mut self, _: &Path, _: u32) -> io::Result<()> {
+        self.0.lock().unwrap().metadata_reads += 1;
         Ok(())
     }
     fn directory(&mut self, p: &Path) -> io::Result<()> {
-        if self.0.lock().unwrap().directories.contains(p) {
+        let mut model = self.0.lock().unwrap();
+        model.metadata_reads += 1;
+        if model.directories.contains(p) {
             Ok(())
         } else {
             Err(io::ErrorKind::NotFound.into())
@@ -224,6 +229,7 @@ impl OverlayIo for SimIo {
             .map(|id| m.files.get(id).unwrap().0.len() as u64))
     }
     fn modified(&mut self, _: &Path) -> io::Result<Option<(i64, i64)>> {
+        self.0.lock().unwrap().metadata_reads += 1;
         Ok(None)
     }
     fn read_at(&mut self, p: &Path, offset: u64, length: usize) -> io::Result<Vec<u8>> {

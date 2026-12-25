@@ -742,7 +742,7 @@ fn coordination_round1_adoption_raises_existing_writer_before_carrier() {
     for fail in [false, true] {
         let scratch = Scratch::new();
         let io = SimIo::default();
-        let config = recovery_config(&scratch);
+        let config = recovery_config(&scratch.0);
         let mut store = Store::open(&scratch.0).unwrap();
         let area = store
             .publication_root()
@@ -832,7 +832,7 @@ fn coordination_round1_adoption_beside_evidence_has_no_writer_side_effect() {
     for evidence in ["ownership", "journal"] {
         let scratch = Scratch::new();
         let io = SimIo::default();
-        let config = recovery_config(&scratch);
+        let config = recovery_config(&scratch.0);
         let mut store = Store::open(&scratch.0).unwrap();
         let area = store
             .publication_root()
@@ -1071,7 +1071,7 @@ fn coordination_round1_selected_ceiling_capacity_refuses_before_rewrite() {
     });
     let scratch = Scratch::new();
     let io = SimIo::default();
-    let mut config = recovery_config(&scratch);
+    let mut config = recovery_config(&scratch.0);
     let mut store = Store::open(&scratch.0).unwrap();
     let area = store
         .publication_root()

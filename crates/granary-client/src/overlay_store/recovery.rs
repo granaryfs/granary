@@ -150,6 +150,10 @@ impl<P: OverlayIo> OverlayStore<P> {
         faults: &FaultControl,
         selected: Option<&super::SelectedWriter>,
     ) -> Result<WriterRecord, OverlayError> {
+        // The store holds its directory open, but this I/O follows the path.
+        if !store.is_at_root()? {
+            return Err(OverlayError::refused("WritableStoreReplaced"));
+        }
         io.check_root(store.publication_root(), config.euid)?;
         crate::overlay_discard::claims::gate(io, store.publication_root(), &config.volume)?;
         let scope = config
@@ -297,7 +301,6 @@ impl<P: OverlayIo> OverlayStore<P> {
     /// Opens or replays an overlay under the calling command's retry policy.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "one recovery transaction receives independent authority and filesystem inputs"
     )]
     pub(crate) fn open_shared(
@@ -314,34 +317,11 @@ impl<P: OverlayIo> OverlayStore<P> {
     ) -> Result<Self, OverlayError> {
         let root = store.publication_root().to_owned();
         io.check_root(&root, config.euid)?;
-        crate::overlay_discard::claims::gate(&mut io, &root, &config.volume)?;
         let scope = config
             .scope
             .digest()
             .map_err(|_| OverlayError::refused("scope"))?;
-        let overlay = root.join("overlay");
-        io.directory(&overlay)?;
-        for other in io.entries(&overlay)? {
-            if !granary_core::retained_archive::is_scope_digest(other.as_bytes()) {
-                return Err(OverlayError::refused("foreign scope"));
-            }
-            let path = overlay.join(&other);
-            io.directory(&path)?;
-            for volume in io.entries(&path)? {
-                if granary_core::overlay_discard::DiscardName::parse(volume.as_bytes())
-                    .is_ok_and(|name| name.is_some())
-                {
-                    continue; // The claim gate already validated this sibling.
-                }
-                if VolumeName::from_bytes(volume.as_bytes()).is_err() {
-                    return Err(OverlayError::refused("foreign volume"));
-                }
-                io.directory(&path.join(&volume))?;
-                if volume == config.volume.as_str() && other != scope {
-                    return Err(OverlayError::refused("second scope for volume"));
-                }
-            }
-        }
+        find_volume_areas(&mut io, &root, &scope, &config.volume)?.check_no_others()?;
         let area = super::area_path(&root, &config.scope, &config.volume)?;
         io.directory(&area)?;
         io.directory(&area.join("staging"))?;
@@ -1325,6 +1305,117 @@ fn replay_verified(
 ) -> Result<Vec<u8>, OverlayError> {
     point(faults, "overlay.replay.authenticated_read", "before", 0)?;
     verified(source, content, offset, length)
+}
+
+/// The directories below `overlay/` that belong to one volume.
+#[derive(Debug, Default)]
+pub(crate) struct VolumeAreas {
+    /// Whether the volume has a directory in the given scope.
+    pub own: bool,
+    /// The digests of the other scopes that have a directory for the volume.
+    pub others: Vec<String>,
+}
+
+impl VolumeAreas {
+    /// Checks that no other scope has a directory for the volume.
+    ///
+    /// # Errors
+    /// `second scope for volume`.
+    pub(crate) fn check_no_others(&self) -> Result<(), OverlayError> {
+        if self.others.is_empty() {
+            Ok(())
+        } else {
+            Err(OverlayError::refused("second scope for volume"))
+        }
+    }
+}
+
+/// Finds the directories of `volume` in every scope and checks every name on
+/// the way. Without `overlay/` there are none.
+///
+/// # Errors
+/// `overlay/` cannot be read, a name or directory below it is foreign, or the
+/// volume is being discarded.
+pub(crate) fn find_volume_areas(
+    io: &mut impl OverlayIo,
+    root: &Path,
+    scope: &str,
+    volume: &VolumeName,
+) -> Result<VolumeAreas, OverlayError> {
+    let overlay = root.join("overlay");
+    let mut areas = VolumeAreas::default();
+    let scopes = match io.entries(&overlay) {
+        Ok(scopes) => scopes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(areas),
+        Err(error) => return Err(error.into()),
+    };
+    crate::overlay_discard::claims::gate(io, root, volume)?;
+    for name in scopes {
+        if !granary_core::retained_archive::is_scope_digest(name.as_bytes()) {
+            return Err(OverlayError::refused("foreign scope"));
+        }
+        let path = overlay.join(&name);
+        io.directory(&path)?;
+        for entry in io.entries(&path)? {
+            if granary_core::overlay_discard::DiscardName::parse(entry.as_bytes())
+                .is_ok_and(|name| name.is_some())
+            {
+                continue; // The claim gate already validated this sibling.
+            }
+            if VolumeName::from_bytes(entry.as_bytes()).is_err() {
+                return Err(OverlayError::refused("foreign volume"));
+            }
+            io.directory(&path.join(&entry))?;
+            if entry != volume.as_str() {
+                continue;
+            }
+            if name == scope {
+                areas.own = true;
+            } else {
+                areas.others.push(name.clone());
+            }
+        }
+    }
+    Ok(areas)
+}
+
+/// Whether `area` holds only what a first start leaves when it is interrupted
+/// before its `ownership` file exists.
+///
+/// The temporary files are such leftovers. `writer` is renamed into place
+/// before `ownership`, and `ownership` before the first ownership-changing
+/// request or journal write. The caller supplies the canonical writer record
+/// if present. A first start writes it with ceiling
+/// zero. A higher ceiling also remains when a used area lost its `ownership`
+/// file, so such an area does not count as unused.
+///
+/// # Errors
+/// The area or staging directory cannot be read, or a temporary file is
+/// not a private regular file.
+pub(crate) fn is_unused_area(
+    io: &mut impl OverlayIo,
+    area: &Path,
+    writer: Option<&WriterRecord>,
+) -> Result<bool, OverlayError> {
+    let names = match io.entries(area) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        names => names?,
+    };
+    let named_writer = names.iter().any(|name| name == "writer");
+    for name in &names {
+        let path = area.join(name);
+        let leftover = match name.as_str() {
+            "staging" => io.entries(&path)?.is_empty(),
+            "writer" => writer.is_some_and(|record| record.ceiling == 0),
+            "ownership.tmp" if named_writer => io.length(&path)?.is_some(),
+            "writer.tmp" if !named_writer => io.length(&path)?.is_some(),
+            _ => false,
+        };
+        if !leftover {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Settle the namespace and journal before using overlay evidence.

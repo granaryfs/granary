@@ -271,6 +271,7 @@ fn logging_debug_retains_no_configuration_paths_arguments_or_nested_state() {
             granary_client::FilterDetail::Malformed,
         )),
         args: args(&["sentinel-operand"]),
+        flags,
     };
     assert_debug_class(
         &prepared,

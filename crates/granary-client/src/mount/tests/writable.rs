@@ -8,6 +8,7 @@
 mod abort;
 mod cleanup_wait;
 mod commit_lane;
+mod local_state;
 #[cfg(target_os = "linux")]
 mod mounted;
 mod observed;
@@ -1379,19 +1380,35 @@ fn restart_with_rule(
     state: &Arc<Mutex<AuthorityState>>,
     rule: &'static str,
 ) -> Result<crate::WritableReadiness<Authority, OverlayDisk>, WritableStartError> {
+    restart_between(input, tree, state, (rule, 40), || (), || ())
+}
+
+/// Runs the fixture start with hooks before loading the keys and after opening the store.
+fn restart_between(
+    input: &WritableStart<'_>,
+    tree: &PublishedTree,
+    state: &Arc<Mutex<AuthorityState>>,
+    (rule, entropy): (&'static str, u8),
+    before_load: impl FnOnce(),
+    opened: impl FnOnce(),
+) -> Result<crate::WritableReadiness<Authority, OverlayDisk>, WritableStartError> {
     let authority = Authority::with_scope_and_rule(tree, input.scope.clone(), state, rule);
     start_with(
         input,
         true,
         || {
+            before_load();
             Ok((
                 SigningKey::from_seed(&tree.seed).unwrap(),
                 SigningKey::from_seed(&tree.seed).unwrap(),
                 authority,
             ))
         },
-        |store: &Store| OverlayDisk::new(store.publication_root(), input.euid),
-        &mut Entropy(40),
+        |store: &Store| {
+            opened();
+            OverlayDisk::new(store.publication_root(), input.euid)
+        },
+        &mut Entropy(entropy),
         &Time(Arc::clone(state)),
         &mut granary_core::rng::SeededRng::new(1),
         &mut Vec::new(),

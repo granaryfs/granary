@@ -1377,7 +1377,7 @@ fn with_recovery_command<T>(
     run: impl FnOnce(crate::RecoveryCommand<'_, Remote, SimIo>, SigningKey, Entropy, SeededRng) -> T,
 ) -> T {
     with_recovery_command_fixture(
-        scratch,
+        &scratch.0,
         Some(io.clone()),
         remote,
         runtime,

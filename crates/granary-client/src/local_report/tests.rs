@@ -70,6 +70,32 @@ fn commit_stopped_reports_the_volume_and_terminal_effect() {
 }
 
 #[test]
+fn local_state_reports_name_the_volume_and_escape_the_directory() {
+    let store = Path::new("/srv/st\nore");
+    let advice = "; if you expected unpublished work here, stop and check that the disk with the store is mounted";
+    let reports = [
+        LocalReport::opened_local_state(&volume(), store),
+        LocalReport::created_local_state(&volume(), store),
+        LocalReport::no_local_state(&volume(), store),
+    ];
+    assert_eq!(
+        reports.each_ref().map(text),
+        [
+            "opened existing local state for volume synthetic-volume in /srv/st\\x0aore\n"
+                .to_owned(),
+            format!(
+                "created new local state for volume synthetic-volume in /srv/st\\x0aore{advice}\n"
+            ),
+            format!("no local state for volume synthetic-volume in /srv/st\\x0aore{advice}\n"),
+        ]
+    );
+    for report in reports {
+        assert_eq!(format!("{report:?}"), "<local-report>");
+        assert_eq!(format!("{:?}", report.render()), "<local-record>");
+    }
+}
+
+#[test]
 fn typed_reports_keep_required_operator_information_and_class_only_debug() {
     let root = GrainId::of(b"synthetic wire root");
     let cached = GrainId::of(b"synthetic cached root");

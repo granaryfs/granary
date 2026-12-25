@@ -107,8 +107,7 @@ pub struct WritableStart<'a> {
 }
 
 /// Why a writable mount did not start, under a stable refusal name. Where the
-/// failed step has them, a variant also holds its reason, the path of a missing
-/// mountpoint, or the path and mode of a refused store root.
+/// failed step has them, a variant also holds details of the refusal.
 #[derive(Debug)]
 pub enum WritableStartError {
     Refused(&'static str, FailureClass),
@@ -126,6 +125,14 @@ pub enum WritableStartError {
     StoreRootMode {
         path: PathBuf,
         mode: u32,
+    },
+    /// The volume has local state under a different endpoint or credential context.
+    WritableStoreScopeDiffers {
+        path: PathBuf,
+        volume: VolumeName,
+        requested: Box<Scope>,
+        /// Decoded, unauthenticated store data for the operator to recognise.
+        recorded: Option<Box<Scope>>,
     },
     ReadView(MountError),
     Coordination(CoordinationError),
@@ -146,6 +153,7 @@ impl WritableStartError {
             // Modes that the later custody check used to refuse keep its name.
             Self::StoreRootMode { mode, .. } if mode & 0o722 == 0o700 => "unmerged custody",
             Self::StoreRootMode { .. } => "WritableStoreInputRefused",
+            Self::WritableStoreScopeDiffers { .. } => "WritableStoreScopeDiffers",
             Self::ReadView(MountError::NoTrustMode) => "NoTrustMode",
             Self::ReadView(MountError::ConflictingTrustModes) => "ConflictingTrustModes",
             Self::ReadView(MountError::StaleHead { .. }) => "StaleHead",
@@ -188,7 +196,9 @@ impl WritableStartError {
                 FailureClass::Refused
             }
             Self::ReadView(MountError::Resolve(_)) => FailureClass::Corrupt,
-            Self::ReadView(_) | Self::StoreRootMode { .. } => FailureClass::Refused,
+            Self::ReadView(_)
+            | Self::StoreRootMode { .. }
+            | Self::WritableStoreScopeDiffers { .. } => FailureClass::Refused,
         }
     }
 }
@@ -232,6 +242,17 @@ impl std::fmt::Display for WritableStartError {
             ),
             Self::Coordination(error @ CoordinationError::CommitFenced { .. }) => error.fmt(f),
             Self::RefusedBecause { name, reason, .. } => write!(f, "{name}: {reason}"),
+            Self::WritableStoreScopeDiffers { path, volume, .. } => {
+                let mut escaped = String::new();
+                crate::local_report::escaped_path(&mut escaped, path);
+                write!(
+                    f,
+                    "{}: the store {escaped} has a local state directory for volume {} under \
+                     another endpoint or credential context",
+                    self.name(),
+                    volume.as_str(),
+                )
+            }
             Self::Refused(name, _) => match refusal_sentence(name) {
                 Some(sentence) => write!(f, "{name}: {sentence}"),
                 None => f.write_str(name),
@@ -388,6 +409,86 @@ fn refusal_because(name: &'static str, reason: impl std::fmt::Display) -> Writab
         reason: reason.to_string(),
     }
 }
+
+/// Refuses because the path `root` no longer names the directory of the
+/// opened store.
+fn store_replaced(root: &Path) -> WritableStartError {
+    let mut path = String::new();
+    crate::local_report::escaped_path(&mut path, root);
+    refusal_because(
+        "WritableStoreReplaced",
+        format_args!("the store directory {path} is no longer the one that this command opened"),
+    )
+}
+
+/// Gives an overlay refusal of a replaced store the store's path `root`.
+/// Other errors stay as they are.
+pub(crate) fn name_replaced_store<E>(error: CoordinationError, root: &Path) -> E
+where
+    E: From<CoordinationError> + From<WritableStartError>,
+{
+    match error {
+        CoordinationError::Overlay(OverlayError::Refused("WritableStoreReplaced")) => {
+            store_replaced(root).into()
+        }
+        error => error.into(),
+    }
+}
+
+/// Checks that the path of `store` still names the directory it holds locked.
+///
+/// # Errors
+/// `WritableStoreReplaced`, or the error met when the path was opened.
+pub(crate) fn check_store_at_root(store: &Store) -> Result<(), WritableStartError> {
+    if store.is_at_root().map_err(CoordinationError::from)? {
+        Ok(())
+    } else {
+        Err(store_replaced(store.publication_root()))
+    }
+}
+
+/// Checks that `store` has no local state for `volume` that belongs to another
+/// endpoint or credential context.
+///
+/// A store without any directory for the volume, or with a directory only for
+/// `scope`, passes.
+///
+/// # Errors
+/// `WritableStoreScopeDiffers` when only one other scope has a directory,
+/// `second scope for volume` when another scope has a directory alongside
+/// `scope` or alongside another scope, `WritableStoreReplaced`, or the error
+/// that stopped the search.
+pub(crate) fn check_store_scope(
+    store: &Store,
+    io: &mut impl OverlayIo,
+    scope: &Scope,
+    volume: &VolumeName,
+) -> Result<(), WritableStartError> {
+    let root = store.publication_root();
+    let digest = scope
+        .digest()
+        .map_err(|_| CoordinationError::Refused("IntentScope"))?;
+    let areas = crate::overlay_store::find_volume_areas(io, root, &digest, volume);
+    // The search follows the path. Its result, also an error, says something
+    // about the locked store only if the path still names that store.
+    // This check assumes the path was not replaced and restored during the scan.
+    check_store_at_root(store)?;
+    let areas = areas.map_err(CoordinationError::from)?;
+    let (false, [other]) = (areas.own, areas.others.as_slice()) else {
+        areas.check_no_others().map_err(CoordinationError::from)?;
+        return Ok(());
+    };
+    let area = root.join("overlay").join(other).join(volume.as_str());
+    let recorded = crate::writable_store::read_recorded_scope(io, &area, other).map(Box::new);
+    check_store_at_root(store)?;
+    Err(WritableStartError::WritableStoreScopeDiffers {
+        path: root.to_owned(),
+        volume: volume.clone(),
+        requested: Box::new(scope.clone()),
+        recorded,
+    })
+}
+
 /// Refuses `mountpoint` under `name`; `problem` completes the sentence that
 /// starts with its path.
 fn mountpoint_refusal(name: &'static str, mountpoint: &Path, problem: &str) -> WritableStartError {
@@ -1926,6 +2027,17 @@ where
         let reply = readback(&remote, runtime, scope, &input.volume, &keys, None)?;
         judge_readback(&reply, &input.volume, &keys)?;
     }
+    // The store stays locked from here on, so no other start can create local
+    // state for another scope after this check. It precedes every cache change
+    // and refuses local state of another scope, alone or beside this scope's.
+    let store = Store::open_for_writable_mount(store_path).map_err(|error| match error {
+        StoreOpenError::RootMode { path, mode } => WritableStartError::StoreRootMode { path, mode },
+        StoreOpenError::Store(error) => {
+            refusal_because("WritableStoreInputRefused", error.unquoted())
+        }
+    })?;
+    let mut io = io(&store);
+    check_store_scope(&store, &mut io, scope, &input.volume)?;
     if input.reset_floor {
         let mut cache = Cache::open(cache_path, input.cache_quota, &input.cache_origin)
             .map_err(|error| WritableStartError::ReadView(MountError::Cache(error)))?;
@@ -1940,13 +2052,7 @@ where
     // The session opened on a runtime of its own while nothing drove these
     // connections, so the server may have closed them unseen.
     remote = remote.read_facade();
-    let store = Store::open_for_writable_mount(store_path).map_err(|error| match error {
-        StoreOpenError::RootMode { path, mode } => WritableStartError::StoreRootMode { path, mode },
-        StoreOpenError::Store(error) => {
-            refusal_because("WritableStoreInputRefused", error.unquoted())
-        }
-    })?;
-    let io = io(&store);
+    let store_root = store.publication_root().to_owned();
     let mut mediator = WritableStore::new(
         store,
         OverlayConfig {
@@ -1961,7 +2067,8 @@ where
         random,
         start_faults(),
         |doc, prefix| verifies(&public, doc, prefix),
-    )?;
+    )
+    .map_err(|error| name_replaced_store::<WritableStartError>(error, &store_root))?;
     mediator.check_refusal_report_custody()?;
     crate::recovery::preflight_residual(&mut mediator, &remote, &keys, runtime, || {
         crate::TokioSyncRuntime

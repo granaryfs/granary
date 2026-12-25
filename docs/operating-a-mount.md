@@ -179,11 +179,12 @@ and permit this principal to read back, acquire and register intent. Publish onc
 before the first mount: writable admission requires a verified nonempty base.
 
 Startup validates posture and local inputs before sending anything. It then
-checks authority status and authenticated intent readback, verifies the head,
-opens one locked local store, acquires or transfers ownership, replays the overlay
-and durably registers initial prepared state. Only durable Serving, a ready overlay
-and settled retained publication permit attachment. The prepared root remains a
-candidate; it does not enter the root cache or become the pinned read view.
+checks authority status and authenticated intent readback, opens one locked
+local store, checks that the store was not used for the volume with another
+endpoint or credential context, verifies the head, acquires or transfers
+ownership, replays the overlay and durably registers initial prepared state.
+Only durable Serving, a ready overlay and settled retained publication permit
+attachment. The prepared root remains a candidate; it does not enter the root cache or become the pinned read view.
 A writable mount whose journal holds no unpublished change and no recovery
 leftover, and whose registered root is published content, restarts on the
 current head. A refusal keeps its specific remedy in the table below. A store an
@@ -220,6 +221,19 @@ work; inspect them before retrying. Stopping the mount commits and releases its
 intent within a bound: see "Stopping a writable mount" below.
 No memory-erasure guarantee is made for signing material.
 
+Each start that opens local state for the volume tries once to print one of
+these lines to standard error, with the absolute store directory. For the
+systemd unit it is in the journal of the service.
+
+```text
+opened existing local state for volume <volume> in <directory>
+created new local state for volume <volume> in <directory>; if you expected unpublished work here, stop and check that the disk with the store is mounted
+```
+
+The second line is normal on the first start. If you expected unpublished
+work, check whether the store disk is mounted. See
+[After a start on the wrong disk](#after-a-start-on-the-wrong-disk).
+
 | Refusal | Remedy |
 | --- | --- |
 | `NoTrustMode`, `ConflictingTrustModes` | Supply exactly one trust mode. |
@@ -236,6 +250,8 @@ No memory-erasure guarantee is made for signing material.
 | `NoHead` | Publish once first. |
 | `StaleHead`, `CachedRootEquivocation`, `DegradedCacheRefused` | Follow the existing freshness, equivocation or cache remedy below. |
 | `IntentNotImplemented`, `IntentSelectionChanged`, `IntentRetryDeadline`, `IntentFenced (ESTALE)` | Repair authority support, inspect retained selection/retry evidence or stop the displaced instance; do not automatically take over after fencing. If explicit recovery of a fenced store then reports `IntentSelectedWriterMissing` and the authority holds no row for its writer, follow the [fenced-store exit](operating-disk-loss-recovery.md#fenced-store-with-no-live-row). |
+| `WritableStoreScopeDiffers` | The store has a local state directory for this volume under another endpoint or credential context. The message shows the endpoint, TLS pins and credential context recorded in this store by an earlier use when those values are safe to show. If you recognise them and a command is shown, run the full command on the last line. It uses the recorded values. For a deliberate change, use a new store directory and keep this one. If the recorded values are unavailable, check `--endpoint` and `--credential-context` before retrying. |
+| `WritableStoreReplaced` | The store directory no longer names the directory the command opened. Mount the disk with the store first, then run the full command on the last line if one is shown. It uses the settings from your original mount command. |
 | `WritableRecoveryRequired` | Preserve the store. For admitted journal work, follow the [disk-loss recovery guide](operating-disk-loss-recovery.md); inspect damaged or missing evidence before retrying. A cause printed after the name means that evidence is damaged: do not only start again. Another cause, such as a full disk, prints its own text without this name; correct it and start again. |
 | `WritableReadViewRefused` | The text after the name gives the cause, such as an unreachable server or an unreadable cache. Correct that cause and start again. |
 | `JournalFinished` | Journal recovery completed and the writer row was released. Start the writable mount with this store after `gran recover` exits 0. For pending refusal reports, see [finishing a journal with explicit recovery](#finishing-a-journal-with-explicit-recovery). |
@@ -249,6 +265,17 @@ No memory-erasure guarantee is made for signing material.
 | `WritableMountAttachFailed` | The text after the name gives the cause. Correct FUSE/mountpoint availability; ownership and registration may already have landed. |
 | `WritableCacheCloseFailed` | The cache the start opened to finish an interrupted shutdown did not close cleanly; its lock is released and the store keeps its work, which may not be finished yet. Check the cache directory's storage, then start again. |
 | `WritableFinishLeaked` | Finishing an interrupted shutdown left its engine holding the store; the finished work is on disk. Start again, and report the defect. |
+
+The retry commands for `WritableStoreScopeDiffers` and `WritableStoreReplaced`
+preserve explicit global options such as `--log-paths redacted` before the
+`mount` verb and omit `--force` and `--reset-floor`. Use an empty mountpoint and keep the saved
+mount floor when retrying. If an input cannot be shown safely, the refusal
+names the input to supply when you run the command yourself.
+
+Changing only the TLS pins keeps the same scope directory. If startup reaches
+the ownership check and the saved ownership record has different pins, it
+refuses with `IntentCarrierBinding`. A cache created with the previous pins can
+cause `WritableReadViewRefused` before the ownership check.
 
 ### Finishing a journal with explicit recovery
 
@@ -839,6 +866,28 @@ timeout together with the cache close. A larger bound needs `TimeoutStopSec=`
 above the bound plus the cache close's own time; otherwise systemd's `SIGKILL`
 ends the shutdown before its bound does.
 
+### After a start on the wrong disk
+
+If the disk with the store is not mounted, a start as a user who may create the
+directory makes a new, empty store at the same path. It prints `created new
+local state`. The unpublished work is still in the store on the disk. To go
+back to that store:
+
+1. Stop the mount, for example with `systemctl stop gran-mount@<volume>`.
+2. Move the new store to another place, for example
+   `mv /srv/granary/store /srv/granary/store-wrong-disk`. Do this before you mount
+   the disk, also when the stop succeeded: once the disk is mounted, it can hide
+   the new store. If the store directory is itself the mount point of the disk, move
+   only its contents.
+3. Mount the disk.
+4. Start the mount again. It prints `opened existing local state`.
+
+Delete neither store. The new store can hold work that was not published before
+the stop.
+
+For the systemd unit, [wait for the disk with the
+store](#wait-for-the-disk-with-the-store) prevents this.
+
 ## Choose a trust mode; there is no default
 
 Exactly one of the three is required. Omitting all three is an error, not a
@@ -1303,6 +1352,23 @@ To relocate the binary, drop in
 `Restart=` stays `no` on purpose: a daemon killed after the stop timeout leaves a
 disconnected mount at the mountpoint, and the next start refuses while that row
 exists, so restarting would only flap.
+
+### Wait for the disk with the store
+
+If a writable mount keeps its store on a separate disk, let the unit wait for
+that disk. Create
+`/etc/systemd/system/gran-mount@<volume>.service.d/20-store-disk.conf` with the
+absolute store directory of this volume:
+
+```ini
+[Unit]
+RequiresMountsFor=/srv/granary/store
+```
+
+Then run `systemctl daemon-reload`. systemd now mounts the disk before it starts
+the service, and does not start the service if that fails. The disk needs an
+entry in `/etc/fstab` or a mount unit. A disk that was only mounted by hand is not
+enough: after a reboot systemd does not know it.
 
 ### What reads the environment file
 

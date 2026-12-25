@@ -949,7 +949,12 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # The readiness parity test plants one hard link in its scratch store: 231 + 1 = 232.
 # The writable start mode test creates its own scratch store root and changes
 # its mode: 232 + 1 = 233.
-EXPECTED_LICENSED_SITES=233
+# The leftover ownership.tmp test plants files that a start must refuse in its
+# scratch store: 233 + 1 = 234.
+# The local state tests move, replace, damage and change the mode of their
+# own scratch store and cache: 234 + 4 = 238.
+# Two tests replace the directory of an open store of their own: 238 + 2 = 240.
+EXPECTED_LICENSED_SITES=240
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's
 # checked directory creation, lock open and inode-owned cleanup. The recovery

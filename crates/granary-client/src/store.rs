@@ -155,9 +155,37 @@ pub(crate) fn probe_store_marker_at(root: &File, display_root: &Path) -> MarkerP
     marker_probe(read_marker_bounded_at(root, display_root))
 }
 
-/// Require an identifying marker on the held root before writer preparation.
+/// Check the marker on the held root before writer preparation.
 pub(crate) fn check_store_marker(root: &File, display_root: &Path) -> Result<(), StoreError> {
-    match read_marker_bounded_at(root, display_root)? {
+    let marker = read_marker_bounded_at(root, display_root);
+    match &marker {
+        Ok(Some(found)) if found == &marker_contents() => return Ok(()),
+        Err(StoreError::Io { .. }) => return marker.map(|_| ()),
+        _ => {}
+    }
+    match at::kind(root, OsStr::new("overlay")) {
+        Ok(_) => {
+            let problem = if matches!(marker, Ok(None)) {
+                "missing"
+            } else {
+                "damaged"
+            };
+            return Err(StoreError::Incompatible {
+                detail: format!(
+                    "the granary-store marker is {problem} at {}, and the store still holds overlay data",
+                    display_root.display()
+                ),
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io_err(format!(
+                "inspect {}/overlay",
+                display_root.display()
+            ))(error));
+        }
+    }
+    match marker? {
         Some(found) if has_marker_key(&found) => Ok(()),
         _ => Err(StoreError::MissingStore {
             path: display_root.to_owned(),
@@ -276,9 +304,8 @@ pub(crate) struct RefusalReportBinding {
 impl RefusalReportBinding {
     pub(crate) fn reopen(&self) -> Result<Store, StoreError> {
         let (store, _) = Store::open_existing(&self.root)?;
-        let same_root = file_identity(&self.directory)
-            .map_err(io_err("report directory binding"))?
-            == file_identity(&store.directory).map_err(io_err("report directory binding"))?;
+        let same_root = same_file(&self.directory, &store.directory)
+            .map_err(io_err("report directory binding"))?;
         let same_lock = self.lock_identity
             == file_identity(store.lock.file()).map_err(io_err("report lock binding"))?;
         if !same_root || !same_lock {
@@ -288,6 +315,11 @@ impl RefusalReportBinding {
         }
         Ok(store)
     }
+}
+
+/// Whether two open files are the same file on the same filesystem.
+fn same_file(a: &File, b: &File) -> io::Result<bool> {
+    Ok(file_identity(a)? == file_identity(b)?)
 }
 
 fn check_control_file(file: &File, path: &Path, uid: u32, mode: u32) -> Result<(), StoreError> {
@@ -384,8 +416,8 @@ impl Store {
     /// Open a marked store with the same lock, repairs and sweep as [`Self::open`].
     ///
     /// # Errors
-    /// [`StoreError::MissingStore`] if the directory or the marker is absent,
-    /// or the marker is a bounded UTF-8 file without the identifying key,
+    /// [`StoreError::MissingStore`] if the directory is absent or it has
+    /// neither an identifying marker nor overlay data,
     /// [`StoreError::Locked`] if another writer holds the lock,
     /// [`StoreError::Incompatible`] for a custody or marker refusal, or
     /// [`StoreError::Io`] if a filesystem operation fails.
@@ -548,6 +580,21 @@ impl Store {
         }
         let store_directory = directory.try_clone().map_err(io_err("retain store root"))?;
         Ok((Self::locked(root, store_directory, lock), directory))
+    }
+
+    /// Whether the store's path still names the directory this store holds
+    /// locked. It does not after a rename or a mount over the path, also when
+    /// the path is missing now.
+    ///
+    /// # Errors
+    /// The path exists and cannot be opened as a directory, or a directory
+    /// cannot be inspected.
+    pub(crate) fn is_at_root(&self) -> io::Result<bool> {
+        match fsguard::open_directory(&self.root) {
+            Ok(directory) => same_file(&self.directory, &directory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Retain the directory binding without retaining an open copy of the flock.

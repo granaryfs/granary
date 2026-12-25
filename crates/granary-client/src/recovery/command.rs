@@ -3,6 +3,7 @@
 
 //! Ordered explicit recovery, settlement and bounded journal completion.
 
+use super::refusal_reports::ReportPass;
 use super::{
     PublicationHandle, PublicationOutcome, RecoveryBackoff, RecoveryError, RecoveryIntent,
     RecoveryJournal, RecoveryParts, SelectedPublication, begin_selected_publication,
@@ -13,7 +14,7 @@ use crate::{
     OverlayConfig, OverlayIo, RecoveryRule, SelectedRecovery, Store, SyncRuntime,
     WritableAuthority, WritableStartError, WritableStore,
     observe::{RecoverEvent, recover},
-    overlay_store::{area_path, journal_condition, settle_area},
+    overlay_store::{area_path, is_unused_area, journal_condition, read_writer, settle_area},
     writable_store::is_unstarted_takeover,
 };
 use granary_core::{
@@ -209,6 +210,14 @@ pub enum RecoveryCommandError {
         generation: u64,
         root: GrainId,
         parent_seq: u64,
+        /// The store has no local state for the volume, or does not exist.
+        no_local_state: bool,
+    },
+    /// A writer record without ownership identifies a different recovery target.
+    WriterMismatch {
+        path: std::path::PathBuf,
+        volume: granary_core::root::VolumeName,
+        writer: [u8; 16],
     },
     Conflict {
         inventory: Option<RecoveryConflictInventory>,
@@ -233,11 +242,26 @@ impl std::fmt::Display for RecoveryCommandError {
                 generation,
                 root,
                 parent_seq,
+                no_local_state: _,
             } => write!(
                 f,
                 "IntentSelectionBinding: --acknowledge-takeover must name --writer; selected E={epoch} G={generation} root={root} parent_seq={parent_seq}"
             ),
             Self::Conflict { .. } => f.write_str("intent refused: RecoveryConflict"),
+            Self::WriterMismatch {
+                path,
+                volume,
+                writer,
+            } => {
+                let mut store = String::new();
+                crate::local_report::escaped_path(&mut store, path);
+                write!(
+                    f,
+                    "RecoveryWriterMismatch: the store {store} holds a writer record for volume {} and writer {}",
+                    volume.as_str(),
+                    granary_core::encoding::hex(writer)
+                )
+            }
         }
     }
 }
@@ -295,14 +319,14 @@ pub(super) fn recovery_at_limit(error: &RecoveryCommandError) -> bool {
 }
 
 impl<
+    'a,
     T: WritableAuthority + super::AuthorityTransport + crate::SyncRemote + Sync + 'static,
     P: OverlayIo + Clone + Send + Sync + 'static,
-> RecoveryCommand<'_, T, P>
+> RecoveryCommand<'a, T, P>
 {
     /// Run recovery, then deliver outstanding local refusal reports under a
-    /// new store lock. The sink returns the fully accepted prefix and an
-    /// optional delivery failure. The two results describe independent parts
-    /// of the invocation.
+    /// new store lock if the store passed admission. The sink returns the
+    /// fully accepted prefix and an optional delivery failure.
     pub fn run_with_refusal_reports<C>(
         self,
         clock: &std::sync::Arc<C>,
@@ -320,40 +344,46 @@ impl<
     where
         C: Clock + Send + Sync + 'static,
     {
-        let reports = self
-            .local
-            .as_ref()
-            .map(|(store, io)| super::refusal_reports::ReportPass {
-                binding: store.refusal_report_binding(),
-                io: io.clone(),
-                config: self.config.clone(),
-                writer: self.writer,
-                faults: self.faults.clone(),
-                keys: self.publisher_keys,
-            });
-        let outcome = self.run(clock, landing_key, secure, rng);
+        let mut reports = None;
+        let outcome = self.run_inner(clock, landing_key, secure, rng, Some(&mut reports));
         let pending = reports.and_then(|reports| reports.run(sink));
         (outcome, pending)
     }
 
-    /// Scan the journal and settle retained requests before classification.
+    /// Check the store scope, then scan the journal and settle retained requests.
     /// An unowned, unfenced carrier with no pending request or local work owed
     /// checks the authenticated cursor and uses any Live row as the selection.
     /// With no Live row it returns `NothingOwed`. A changed selection stops
     /// the invocation before another readback or takeover.
     /// # Errors
-    /// Missing or mismatched acknowledgement, ownership or journal refusal,
-    /// remote-integrity failure, conflict, stale history or unresolved publication.
+    /// Store scope or writer mismatch, missing or mismatched acknowledgement,
+    /// ownership or journal refusal, remote-integrity failure, conflict, stale
+    /// history or unresolved publication.
+    pub fn run<C>(
+        self,
+        clock: &std::sync::Arc<C>,
+        landing_key: SigningKey,
+        secure: &mut (impl SecureRandom + Send),
+        rng: impl Rng + Send,
+    ) -> Result<RecoveryOutcome, RecoveryCommandError>
+    where
+        C: Clock + Send + Sync + 'static,
+    {
+        self.run_inner(clock, landing_key, secure, rng, None)
+    }
+
+    /// Runs recovery and prepares the report pass only after store admission.
     #[expect(
         clippy::too_many_lines,
         reason = "one ordered flow keeps journal scan, consent, grant, classification, publication and release visible"
     )]
-    pub fn run<C>(
+    fn run_inner<C>(
         mut self,
         clock: &std::sync::Arc<C>,
         landing_key: SigningKey,
         secure: &mut (impl SecureRandom + Send),
         rng: impl Rng + Send,
+        reports: Option<&mut Option<ReportPass<'a, P>>>,
     ) -> Result<RecoveryOutcome, RecoveryCommandError>
     where
         C: Clock + Send + Sync + 'static,
@@ -365,12 +395,24 @@ impl<
         let volume = self.config.volume.clone();
         let mut delay = RecoveryBackoff { rng };
         let Some((store, mut io)) = self.local.take() else {
-            return Err(unacknowledged(&self.select(&scope, &volume)?));
+            return Err(unacknowledged(&self.select(&scope, &volume)?, true));
         };
+        // The steps below follow the path, which must still name this store.
+        crate::writable_start::check_store_at_root(&store)?;
+        crate::writable_start::check_store_scope(&store, &mut io, &scope, &volume)?;
+        if let Some(reports) = reports {
+            *reports = Some(ReportPass {
+                binding: store.refusal_report_binding(),
+                io: io.clone(),
+                config: self.config.clone(),
+                writer: self.writer,
+                faults: self.faults.clone(),
+                keys: self.publisher_keys,
+            });
+        }
         let area = area_path(store.publication_root(), &scope, &volume)
             .map_err(CoordinationError::from)?;
-        crate::overlay_discard::claims::gate_area(&mut io, &area)
-            .map_err(CoordinationError::from)?;
+        // Store scope admission already checked discard claims under this lock.
         settle_area(&mut io, &self.faults, &area).map_err(CoordinationError::from)?;
         let journal = journal_condition(&mut io, &area).map_err(CoordinationError::from)?;
         let deadline = crate::TokioSyncRuntime
@@ -443,6 +485,10 @@ impl<
         let verifies = |doc: &granary_core::root::RootDoc, prefix: &[u8]| {
             check_signatures(doc, prefix, self.publisher_keys).is_ok()
         };
+        let root = store.publication_root().to_owned();
+        let replaced = |error| -> RecoveryCommandError {
+            crate::writable_start::name_replaced_store(error, &root)
+        };
         let mut store = if existing {
             WritableStore::new_with_cap_retry(
                 store,
@@ -452,11 +498,35 @@ impl<
                 self.faults.clone(),
                 verifies,
                 crate::local_report::CapRetry::Recover,
-            )?
+            )
+            .map_err(replaced)?
         } else {
+            let path = area.join("writer");
+            let writer = io
+                .length(&path)
+                .map_err(CoordinationError::from)?
+                .map(|_| read_writer(&mut io, &path))
+                .transpose()
+                .map_err(CoordinationError::from)?;
+            if let Some(writer) = &writer
+                && (writer.volume != volume || writer.writer != self.writer)
+            {
+                crate::writable_start::check_store_at_root(&store)?;
+                return Err(RecoveryCommandError::WriterMismatch {
+                    path: root,
+                    volume: writer.volume.clone(),
+                    writer: writer.writer,
+                });
+            }
             let selection = self.select(&scope, &volume)?;
             if self.acknowledge_takeover != Some(self.writer) {
-                return Err(unacknowledged(&selection));
+                let unused = is_unused_area(&mut io, &area, writer.as_ref());
+                // The search follows the path, which must still name this store.
+                crate::writable_start::check_store_at_root(&store)?;
+                return Err(unacknowledged(
+                    &selection,
+                    unused.map_err(CoordinationError::from)?,
+                ));
             }
             let acknowledged = selection.acknowledge_takeover(
                 self.acknowledge_takeover
@@ -469,7 +539,8 @@ impl<
                 secure,
                 self.faults.clone(),
                 acknowledged,
-            )?;
+            )
+            .map_err(replaced)?;
             store.begin_selected_attempt(clock.as_ref())?;
             store
         };
@@ -538,7 +609,7 @@ impl<
                 return Ok(nothing_left(&store));
             };
             if self.acknowledge_takeover != Some(self.writer) {
-                return Err(unacknowledged(&selection));
+                return Err(unacknowledged(&selection, false));
             }
             Some(selection)
         } else if matches!(
@@ -1148,7 +1219,7 @@ impl<
 }
 
 /// The selection's public identifiers, reported for the operator's consent.
-fn unacknowledged(selection: &SelectedRecovery) -> RecoveryCommandError {
+fn unacknowledged(selection: &SelectedRecovery, no_local_state: bool) -> RecoveryCommandError {
     let receipt = selection.selected_receipt();
     match granary_core::root::decode_root(selection.root_bytes()) {
         Ok(doc) => RecoveryCommandError::Acknowledgement {
@@ -1156,6 +1227,7 @@ fn unacknowledged(selection: &SelectedRecovery) -> RecoveryCommandError {
             generation: receipt.generation,
             root: GrainId::of(selection.root_bytes()),
             parent_seq: doc.seq.saturating_sub(1),
+            no_local_state,
         },
         Err(_) => CoordinationError::Refused("IntentPreparedRoot").into(),
     }

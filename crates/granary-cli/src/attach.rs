@@ -22,7 +22,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4857
+// @file-disposition-lines: 4907
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -48,7 +48,7 @@ use granary_core::support_trigger::SourceLayout;
 #[cfg(target_os = "linux")]
 use granary_core::support_trigger::{MountState as SupportMountState, RootRole, SourceRoot};
 use granary_fuse::UnmountAction;
-use granary_net::config::{ENV_TLS_PINS, SIGNING_KEY_LEN, parse_signing_key};
+use granary_net::config::{ENV_TLS_PINS, SIGNING_KEY_LEN, parse_signing_key, render_tls_pin};
 use granary_net::pin::SpkiPin;
 use granary_vfs::{Snapshot, SnapshotError};
 
@@ -247,6 +247,7 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint
     reason = "each bool corresponds to an independent valueless flag accepted by parse_mount"
 )]
 pub(crate) struct MountArgs {
+    pub(crate) logging: crate::logging::Flags,
     volume: VolumeName,
     mountpoint: PathBuf,
     endpoint: String,
@@ -319,8 +320,8 @@ pub(crate) struct MountArgs {
     /// reaches the daemon at all.
     wire: Option<WireSnapshotArgs>,
     metrics: metrics_export::Options,
-    // Original read-only mount flags that can be replayed. The endpoint and
-    // positionals are rendered from their effective parsed values.
+    // Explicit mount flags eligible for a retry. Safety overrides are omitted.
+    // The endpoint and positionals come from their effective parsed values.
     retry_flags: Vec<(String, Option<OsString>)>,
 }
 
@@ -606,9 +607,9 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         // Native mountpoints can contain `=` in a non-UTF-8 operand. Only
         // UTF-8 operands enter the flag parser.
         let text = arg.to_str().unwrap_or_default();
-        let keep_retry_flag = !switches.writable
-            && text.starts_with("--")
-            && !matches!(text, "--endpoint" | "--seq" | "--reset-floor" | "--force");
+        let keep_retry_flag = text.starts_with("--")
+            && !matches!(text, "--endpoint" | "--reset-floor" | "--force")
+            && (switches.writable || text != "--seq");
         // A valueless flag never consumes the next operand.
         if switches.consume(text) {
             if keep_retry_flag {
@@ -629,22 +630,29 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
                 .next()
                 .ok_or_else(|| format!("{text} needs a value"))?
                 .clone();
-            if keep_retry_flag {
-                retry_flags.push((text.to_owned(), Some(value.clone())));
-            }
             let as_string = || {
                 value
                     .to_str()
                     .map(str::to_owned)
                     .ok_or_else(|| format!("{text}: value is not valid UTF-8"))
             };
+            if text == "--pin" {
+                let named = pins_from("--pin", &as_string()?, NoPinsRemedy::MountHasNoSecondRoute)?;
+                // The parsed spelling: a retry can print it whatever was typed.
+                retry_flags.extend(
+                    named
+                        .iter()
+                        .map(|pin| (text.to_owned(), Some(render_tls_pin(pin).into()))),
+                );
+                pins.extend(named);
+                continue;
+            }
+            if keep_retry_flag {
+                retry_flags.retain(|(flag, _)| flag != text);
+                retry_flags.push((text.to_owned(), Some(value.clone())));
+            }
             match text {
                 "--endpoint" => endpoint = Some(as_string()?),
-                "--pin" => pins.extend(pins_from(
-                    "--pin",
-                    &as_string()?,
-                    NoPinsRemedy::MountHasNoSecondRoute,
-                )?),
                 "--root-key" => {
                     root_key = Some(
                         parse_signing_key(&as_string()?).map_err(|e| format!("--root-key: {e}"))?,
@@ -825,6 +833,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
     // of guarding it).
     metrics.check()?;
     Ok(MountArgs {
+        logging: crate::logging::Flags::default(),
         volume: VolumeName::new(volume.to_owned()).map_err(|e| e.to_string())?,
         mountpoint: PathBuf::from(mountpoint),
         endpoint: endpoint.ok_or_else(|| "--endpoint is required".to_owned())?,
@@ -2487,8 +2496,7 @@ fn writable_attach_diagnostic(mountpoint: &Path, error: &dyn std::fmt::Display) 
     ))
 }
 
-/// Renders writable startup errors, ending with a shell-quoted recovery,
-/// `mkdir` or `chmod` command when that is the whole next step.
+/// Renders writable startup errors with a shell-quoted next command when available.
 fn writable_start_diagnostic(
     error: &granary_client::WritableStartError,
     args: &MountArgs,
@@ -2499,25 +2507,35 @@ fn writable_start_diagnostic(
     if let WritableStartError::Coordination(CoordinationError::RefusalReportsPending { writer }) =
         error
     {
-        return format!(
-            "{error}.\n{}",
-            crate::recover::recover_command(
-                args.store_dir.as_deref(),
-                &args.volume,
-                *writer,
-                &args.endpoint,
-                &args.tls_pins,
-                args.key_seed.as_deref(),
-                args.credential.context.as_ref(),
-                args.credential.certificate.as_deref(),
-                args.credential.key.as_deref(),
-                args.root_key.as_slice(),
-                args.construction_workspace_bytes,
-                args.overlay_cap_bytes,
-            )
+        let command = crate::recover::recover_command(
+            &args.logging,
+            args.store_dir.as_deref(),
+            &args.volume,
+            *writer,
+            &args.endpoint,
+            &args.tls_pins,
+            args.key_seed.as_deref(),
+            args.credential.context.as_ref(),
+            args.credential.certificate.as_deref(),
+            args.credential.key.as_deref(),
+            args.root_key.as_slice(),
+            args.construction_workspace_bytes,
+            args.overlay_cap_bytes,
+            false,
+            false,
         );
+        let next = command
+            .unwrap_or_else(|input| crate::terminal::command_input_remedy("gran recover", input));
+        return format!("{error}.\n{next}");
     }
 
+    if let Some(diagnostic) =
+        crate::terminal::writable_store_diagnostic(error, "gran mount", None, |scope| {
+            discovery_command(args, true, scope)
+        })
+    {
+        return diagnostic;
+    }
     if let WritableStartError::MountpointMissing { path } = error {
         let mut diagnostic = crate::terminal::one_line(&error.to_string());
         if let Some(word) = shell_word(path.as_os_str()) {
@@ -3342,25 +3360,57 @@ fn prepared_read_only_snapshot(
     Ok(snapshot)
 }
 
-fn discovery_command(args: &MountArgs, manifest_prefetch: bool) -> Option<String> {
+/// Renders mount discovery or a writable retry with an optional recorded scope.
+fn discovery_command<'a>(
+    args: &'a MountArgs,
+    manifest_prefetch: bool,
+    recorded: Option<(
+        &str,
+        &[SpkiPin],
+        &granary_client::publication_config::CredentialContext,
+    )>,
+) -> Result<String, &'a str> {
+    let endpoint = recorded.map_or(args.endpoint.as_str(), |(endpoint, _, _)| endpoint);
+    let endpoint = granary_net::endpoint::check_base(endpoint).map_err(|_| "--endpoint")?;
     let mut command = format!(
-        "gran mount {} {} --endpoint {}",
-        shell_word(OsStr::new(args.volume.as_str()))?,
-        shell_word(args.mountpoint.as_os_str())?,
-        shell_word(OsStr::new(&args.endpoint))?,
+        "{} {} {} --endpoint {}",
+        args.logging.command("mount")?,
+        shell_word(OsStr::new(args.volume.as_str())).ok_or("the volume")?,
+        shell_word(args.mountpoint.as_os_str()).ok_or("the mountpoint path")?,
+        shell_word(OsStr::new(endpoint)).ok_or("--endpoint")?,
     );
+    if let Some((_, pins, _)) = recorded {
+        for pin in pins {
+            command.push_str(" --pin ");
+            let pin = render_tls_pin(pin);
+            command.push_str(&shell_word(OsStr::new(&pin)).ok_or("--pin")?);
+        }
+    }
+    let mut has_context = false;
     for (flag, value) in &args.retry_flags {
+        let value = match (flag.as_str(), recorded) {
+            ("--pin", Some(_)) => continue,
+            ("--credential-context", Some((_, _, context))) => {
+                has_context = true;
+                Some(OsStr::new(context.as_str()))
+            }
+            _ => value.as_deref(),
+        };
         command.push(' ');
         command.push_str(flag);
         if let Some(value) = value {
             command.push(' ');
-            command.push_str(&shell_word(value)?);
+            command.push_str(&shell_word(value).ok_or(flag.as_str())?);
         }
+    }
+    if !has_context && let Some((_, _, context)) = recorded {
+        command.push_str(" --credential-context ");
+        command.push_str(&shell_word(OsStr::new(context.as_str())).ok_or("--credential-context")?);
     }
     if !manifest_prefetch && !args.no_manifest_prefetch {
         command.push_str(" --no-manifest-prefetch");
     }
-    Some(command)
+    Ok(command)
 }
 
 fn report_read_only_mount_open_error(
@@ -3378,7 +3428,7 @@ fn report_read_only_mount_open_error(
     } else {
         "The root must pass publisher signature verification."
     };
-    if let Some(command) = discovery_command(args, manifest_prefetch) {
+    if let Ok(command) = discovery_command(args, manifest_prefetch, None) {
         report(format_args!(
             "gran mount: {error} To mount the sequence you selected, replace `<selected-seq>` \
              with that number and run `{command} --seq '<selected-seq>'`. For a confirmed poisoned \

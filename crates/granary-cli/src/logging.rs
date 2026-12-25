@@ -236,6 +236,40 @@ impl Flags {
             || self.filter.is_some()
             || self.config.is_some()
     }
+
+    /// Starts a shell command with the global options explicitly given on the command line.
+    pub(crate) fn command(&self, verb: &str) -> Result<String, &'static str> {
+        use std::fmt::Write as _;
+
+        let mut command = String::from("gran");
+        if self.quiet {
+            command.push_str(" --quiet");
+        }
+        let color = self.color.map(|color| {
+            OsStr::new(match color {
+                Color::Auto => "auto",
+                Color::Always => "always",
+                Color::Never => "never",
+            })
+        });
+        for (flag, value) in [
+            ("--color", color),
+            ("--log-format", self.format.as_deref()),
+            ("--log-file", self.file.as_deref()),
+            ("--log-filter", self.filter.as_deref()),
+            ("--log-config", self.config.as_deref()),
+            ("--log-paths", self.paths.as_deref()),
+        ] {
+            if let Some(value) = value {
+                let word = crate::terminal::shell_word(value).ok_or(flag)?;
+                // A value that looks like a global option must remain attached.
+                let separator = if is_global_option(value) { '=' } else { ' ' };
+                let _ = write!(command, " {flag}{separator}{word}");
+            }
+        }
+        let _ = write!(command, " {verb}");
+        Ok(command)
+    }
 }
 
 /// The settings a run uses.
@@ -862,6 +896,8 @@ pub(crate) struct Prepared {
     pub(crate) complaint: Option<(FilterRejection, granary_client::FilterDetail)>,
     /// The arguments left for the verb.
     pub(crate) args: Vec<OsString>,
+    /// Explicit global options, retained for retries.
+    pub(crate) flags: Flags,
     pub(crate) quiet: bool,
     pub(crate) color: Color,
 }
@@ -1048,6 +1084,7 @@ pub(crate) fn prepare_with(
             )
         }),
         args,
+        flags,
     })
 }
 
