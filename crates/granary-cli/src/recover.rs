@@ -197,8 +197,9 @@ fn invoke_result(
                     "Treat the capture as incomplete and preserve the store."
                 )));
             }
-            terminal::write_line(format_args!("gran recover: {error}"));
-            if let Some(remedy) = remedy(&error.to_string()) {
+            let error = error.to_string();
+            terminal::write_line(format_args!("{}", refusal_line(&error)));
+            if let Some(remedy) = remedy(&error) {
                 terminal::write_line(format_args!("{remedy}"));
             }
         }
@@ -268,6 +269,11 @@ impl From<&'static str> for RecoverRunError {
     fn from(error: &'static str) -> Self {
         Self::Message(error.to_owned())
     }
+}
+
+/// The refusal as one terminal line, with control characters escaped.
+fn refusal_line(error: &str) -> String {
+    format!("gran recover: {}", terminal::one_line(error))
 }
 
 fn remedy(error: &str) -> Option<&'static str> {
@@ -424,7 +430,7 @@ fn local(args: &RecoverArgs, euid: u32) -> Result<Option<(Store, OverlayDisk)>, 
             result => result,
         }
     }
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.unquoted())?;
     let io = OverlayDisk::new(store.publication_root(), euid);
     Ok(Some((store, io)))
 }

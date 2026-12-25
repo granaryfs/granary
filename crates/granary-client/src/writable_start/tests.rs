@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    CoordinationError, FailureClass, MountError, WritableStartError, check_mount_table_in, refusal,
+    CoordinationError, FailureClass, MountError, OverlayError, WritableStartError,
+    check_mount_table_in, invalid, refusal,
 };
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
@@ -59,13 +60,15 @@ fn mount_preflight_finds_exact_mountinfo_matches() {
                   38 35 0:49 / /mnt/\xff rw - ext3 /dev/root rw\n";
     for target in [b"/mnt/plain".as_slice(), b"/mnt/a b", b"/mnt/\xff"] {
         let target = Path::new(OsStr::from_bytes(target));
-        assert!(matches!(
-            check_mount_table_in(table, target),
-            Err(WritableStartError::Refused(
-                "MountpointAlreadyMounted",
-                FailureClass::Refused
-            ))
-        ));
+        let error = check_mount_table_in(table, target).unwrap_err();
+        assert_eq!(error.class(), FailureClass::Refused);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "MountpointAlreadyMounted: the mountpoint {} already has a filesystem mounted on it; unmount it first or use another directory",
+                target.display()
+            )
+        );
     }
     assert!(check_mount_table_in(table, Path::new("/mnt/absent")).is_ok());
 }
@@ -156,5 +159,206 @@ fn degraded_cache_refusal_displays_separate_cache_guidance() {
     assert_eq!(
         error.to_string(),
         "DegradedCacheRefused: another writer holds the cache lock. Give this mount its own --cache-dir."
+    );
+}
+
+/// Names without a guide row print a sentence; documented ones print alone.
+#[test]
+fn fixed_refusals_explain_names_without_a_guide_row() {
+    for (error, expected) in [
+        (
+            refusal("SetIdExecution"),
+            "SetIdExecution: gran does not run with set-user-ID or set-group-ID privileges; run it directly as the user who owns the store",
+        ),
+        (
+            refusal("ForegroundRefused"),
+            "ForegroundRefused: a writable mount requires --foreground; add it to the command",
+        ),
+        (
+            refusal("WritablePlatformUnsupported"),
+            "WritablePlatformUnsupported: writable mounts are supported only on Linux",
+        ),
+        (
+            refusal("MountTableTooLarge"),
+            "MountTableTooLarge: /proc/self/mountinfo is larger than 4 MiB",
+        ),
+        (
+            invalid("MountTableInvalid"),
+            "MountTableInvalid: /proc/self/mountinfo has a malformed or incomplete row",
+        ),
+        (
+            invalid("WritableSnapshotRefused"),
+            "WritableSnapshotRefused: the published tree cannot be the base of a writable mount",
+        ),
+        (refusal("WritableSeqRefused"), "WritableSeqRefused"),
+        (
+            CoordinationError::Refused("WritableRecoveryRequired").into(),
+            "WritableRecoveryRequired",
+        ),
+    ] {
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+/// A start stopped by another layer prints that layer's error or guidance
+/// naming its refusal.
+#[test]
+fn start_errors_print_the_error_they_hold() {
+    let disk_full = || std::io::Error::from(std::io::ErrorKind::StorageFull);
+    for (error, name, expected) in [
+        (
+            WritableStartError::from(CoordinationError::Overlay(OverlayError::Refused(
+                "writer volume",
+            ))),
+            "writer volume",
+            "writer volume: the store's overlay cannot be used as it is. Keep the store and see the refusal table in Operating disk-loss recovery.".to_owned(),
+        ),
+        (
+            CoordinationError::Codec(granary_core::overlay_ownership::Error("version")).into(),
+            "version",
+            "version: the store's ownership record failed its checks. Keep the store.".to_owned(),
+        ),
+        (
+            CoordinationError::Overlay(OverlayError::Io(disk_full())).into(),
+            "WritableRecoveryRequired",
+            format!("overlay I/O: {}", disk_full()),
+        ),
+        (
+            CoordinationError::Overlay(OverlayError::NoSpace).into(),
+            "WritableRecoveryRequired",
+            "overlay cap exhausted (ENOSPC)".to_owned(),
+        ),
+        (
+            CoordinationError::Overlay(OverlayError::Refused("OverlayCapacityExhausted")).into(),
+            "OverlayCapacityExhausted",
+            "OverlayCapacityExhausted: overlay cap exhausted (ENOSPC)".to_owned(),
+        ),
+        (
+            CoordinationError::Overlay(OverlayError::ContentCorrupt).into(),
+            "WritableRecoveryRequired",
+            "WritableRecoveryRequired: overlay content authentication failed".to_owned(),
+        ),
+        (
+            CoordinationError::Recovery(crate::RecoveryError::RemoteIntegrity("root ancestry mismatch"))
+                .into(),
+            "WritableRecoveryRequired",
+            "WritableRecoveryRequired: root ancestry mismatch".to_owned(),
+        ),
+        (
+            WritableStartError::ReadView(MountError::Resolve(crate::ResolveError::Remote(
+                granary_core::rootstore::RootStoreError::NotFound,
+            ))),
+            "WritableReadViewRefused",
+            "WritableReadViewRefused: remote: object not found".to_owned(),
+        ),
+        (
+            WritableStartError::ReadView(MountError::Resolve(crate::ResolveError::Remote(
+                granary_core::rootstore::RootStoreError::Elapsed {
+                    operation: "GET root",
+                    after: std::time::Duration::from_secs(30),
+                },
+            ))),
+            "WritableReadViewRefused",
+            "WritableReadViewRefused: remote: the server did not answer GET root within 30 seconds"
+                .to_owned(),
+        ),
+        (
+            WritableStartError::ReadView(MountError::Resolve(crate::ResolveError::Remote(
+                granary_core::rootstore::RootStoreError::Unavailable {
+                    operation: "GET root",
+                    status: 503,
+                },
+            ))),
+            "WritableReadViewRefused",
+            "WritableReadViewRefused: remote: the server answered GET root with status 503"
+                .to_owned(),
+        ),
+        (
+            CoordinationError::Recovery(crate::RecoveryError::Authority(
+                crate::AuthorityError::Elapsed,
+            ))
+            .into(),
+            "WritableRecoveryRequired",
+            "authority: the server did not answer in time".to_owned(),
+        ),
+    ] {
+        assert_eq!((error.name(), error.to_string()), (name, expected));
+    }
+}
+
+/// Errors that can hold a server's text or a marker's content print a fixed
+/// sentence instead.
+#[test]
+fn start_errors_leave_out_server_text_and_file_content() {
+    use crate::{CacheError, RecoveryError, ResolveError, StoreError};
+    use granary_core::rootstore::RootStoreError;
+    const SECRET: &str = "private-sentinel";
+
+    let backend = || RootStoreError::Backend(format!("https://h/?token={SECRET}"));
+    let mismatch = || format!("{}\n--- found\n{SECRET}\n", crate::store::MARKER_MISMATCH);
+    let journal = crate::PublicationStoreError {
+        path: "journal".into(),
+        kind: crate::PublicationStoreErrorKind::Unavailable,
+        reason: SECRET.to_owned(),
+    };
+    for (error, expected) in [
+        (
+            WritableStartError::ReadView(MountError::Resolve(ResolveError::Remote(backend()))),
+            "remote: the connection to the server failed",
+        ),
+        (
+            WritableStartError::ReadView(MountError::Resolve(ResolveError::Remote(
+                RootStoreError::UnexpectedStatus {
+                    operation: "GET root",
+                    status: 418,
+                    token: Some(SECRET.to_owned()),
+                },
+            ))),
+            "remote: the server answered GET root with status 418",
+        ),
+        (
+            WritableStartError::ReadView(MountError::Cache(CacheError::Incompatible {
+                detail: mismatch(),
+            })),
+            "its marker is for another endpoint",
+        ),
+        (
+            CoordinationError::Recovery(RecoveryError::Remote(backend())).into(),
+            "remote: the connection to the server failed",
+        ),
+        (
+            CoordinationError::Recovery(RecoveryError::Authority(
+                crate::AuthorityError::Transport(SECRET.into()),
+            ))
+            .into(),
+            "authority: the connection to the server failed",
+        ),
+        (
+            CoordinationError::Recovery(RecoveryError::Preparation(crate::PublishError::Remote(
+                backend(),
+            )))
+            .into(),
+            "could not be prepared again",
+        ),
+        (
+            CoordinationError::Recovery(RecoveryError::Bootstrap(Box::new(
+                crate::StatusResponse::Internal,
+            )))
+            .into(),
+            "the server refused to report the state",
+        ),
+        (
+            CoordinationError::Recovery(RecoveryError::Journal(journal)).into(),
+            "a step of the retained publication failed",
+        ),
+    ] {
+        let text = error.to_string();
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains(SECRET) && !text.contains('\n'), "{text}");
+    }
+    let store = StoreError::Incompatible { detail: mismatch() };
+    assert_eq!(
+        store.unquoted(),
+        "incompatible store marker; use a store compatible with this build"
     );
 }

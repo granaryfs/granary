@@ -47,7 +47,7 @@ pub enum StoreError {
     Incompatible {
         detail: String,
     },
-    /// Another harvester holds the lock.
+    /// Another process holds the lock.
     Locked,
     /// Stored bytes do not hash back to the id they were filed under
     /// (read path = hash-verified).
@@ -63,7 +63,7 @@ impl std::fmt::Display for StoreError {
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::MissingStore { path } => write!(f, "no store was found at {}", path.display()),
             Self::Incompatible { detail } => write!(f, "incompatible store: {detail}"),
-            Self::Locked => write!(f, "store is locked by another harvest"),
+            Self::Locked => write!(f, "store is in use by another gran process"),
             Self::Corrupt { id } => write!(f, "stored bytes for {id} fail hash verification"),
         }
     }
@@ -71,7 +71,21 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// Opens the detail of a marker mismatch, which goes on to quote the marker file.
+pub(crate) const MARKER_MISMATCH: &str = "marker mismatch:";
+
 impl StoreError {
+    /// The error's text without the marker content a mismatch quotes.
+    #[must_use]
+    pub fn unquoted(&self) -> String {
+        match self {
+            Self::Incompatible { detail } if detail.starts_with(MARKER_MISMATCH) => {
+                "incompatible store marker; use a store compatible with this build".to_owned()
+            }
+            _ => self.to_string(),
+        }
+    }
+
     /// The closed class this error reports under, derived from the error itself.
     pub(crate) fn failure_class(&self) -> crate::FailureClass {
         match self {
@@ -439,7 +453,9 @@ impl Store {
             Some(found) if found == expected => false,
             Some(found) => {
                 return Err(StoreError::Incompatible {
-                    detail: format!("marker mismatch:\n--- store\n{found}--- expected\n{expected}"),
+                    detail: format!(
+                        "{MARKER_MISMATCH}\n--- store\n{found}--- expected\n{expected}"
+                    ),
                 });
             }
             None if mode == ControlRootOpen::RequireMarker => {
@@ -634,7 +650,9 @@ impl Store {
             Some(found) if found == expected => {}
             Some(found) => {
                 return Err(StoreError::Incompatible {
-                    detail: format!("marker mismatch:\n--- store\n{found}--- expected\n{expected}"),
+                    detail: format!(
+                        "{MARKER_MISMATCH}\n--- store\n{found}--- expected\n{expected}"
+                    ),
                 });
             }
             None => {

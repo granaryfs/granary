@@ -21,7 +21,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4701
+// @file-disposition-lines: 4732
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -2378,12 +2378,30 @@ fn escaped_path(path: &[u8]) -> String {
         .collect()
 }
 
-/// Renders writable startup errors with a shell-quoted chmod command when possible.
+/// Renders a failure to set up FUSE, attach to the kernel or bind the live
+/// view of a writable mount.
+#[cfg(any(test, target_os = "linux"))]
+fn writable_attach_diagnostic(mountpoint: &Path, error: &dyn std::fmt::Display) -> String {
+    crate::terminal::one_line(&format!(
+        "WritableMountAttachFailed: cannot attach the writable mount at {}: {error}",
+        mountpoint.display()
+    ))
+}
+
+/// Renders writable startup errors, ending with a shell-quoted `mkdir` or
+/// `chmod` command when that is the whole next step.
 fn writable_start_diagnostic(error: &granary_client::WritableStartError) -> String {
     use std::fmt::Write as _;
 
+    if let granary_client::WritableStartError::MountpointMissing { path } = error {
+        let mut diagnostic = crate::terminal::one_line(&error.to_string());
+        if let Some(word) = shell_word(path.as_os_str()) {
+            let _ = write!(diagnostic, ". Run `mkdir -p -- {word}`");
+        }
+        return diagnostic;
+    }
     let granary_client::WritableStartError::StoreRootMode { path, mode } = error else {
-        return error.to_string();
+        return crate::terminal::one_line(&error.to_string());
     };
     let path_text = escaped_path(path.as_os_str().as_encoded_bytes());
     let mut diagnostic = format!(
@@ -3287,12 +3305,16 @@ fn writable_mount_attempt(
             )
         })
         .transpose()
-        .map_err(|_| {
+        .map_err(|error| {
             granary_client::op_failed(
                 granary_client::OperationKind::Session,
                 granary_client::FailureClass::Refused,
             );
-            report(format_args!("gran mount: WritableScopeRefused"));
+            report(format_args!(
+                "gran mount: WritableScopeRefused: --endpoint, --pin and --credential-context do \
+                 not form a valid scope: {}",
+                crate::terminal::one_line(&error.to_string())
+            ));
             MountRefusal::Writable
         })?;
     let input = WritableStart {
@@ -4408,7 +4430,10 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
                     granary_client::OperationKind::Session,
                     granary_client::FailureClass::Io,
                 );
-                crate::terminal::write_line(format_args!("gran mount: WritableMountAttachFailed"));
+                crate::terminal::write_line(format_args!(
+                    "gran mount: {}",
+                    writable_attach_diagnostic(mountpoint, &e)
+                ));
             } else {
                 crate::terminal::write_line(format_args!("gran mount: {e}"));
             }
@@ -4506,7 +4531,10 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
                     granary_client::OperationKind::Session,
                     granary_client::FailureClass::Io,
                 );
-                crate::terminal::write_line(format_args!("gran mount: WritableMountAttachFailed"));
+                crate::terminal::write_line(format_args!(
+                    "gran mount: {}",
+                    writable_attach_diagnostic(mountpoint, &e)
+                ));
             } else {
                 crate::terminal::write_line(format_args!("gran mount: {e}"));
             }
@@ -4563,12 +4591,15 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     }
     if let Some(bind) = bind {
         view.set_notifier(std::sync::Arc::new(fuser_session.notifier()));
-        if bind(view).is_err() {
+        if let Err(error) = bind(view) {
             granary_client::op_failed(
                 granary_client::OperationKind::Session,
                 granary_client::FailureClass::Io,
             );
-            crate::terminal::write_line(format_args!("gran mount: WritableMountAttachFailed"));
+            crate::terminal::write_line(format_args!(
+                "gran mount: {}",
+                writable_attach_diagnostic(mountpoint, &error)
+            ));
             return MountOutcome::RuntimeFailure;
         }
     }
