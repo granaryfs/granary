@@ -1091,6 +1091,8 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
         ("taint", "SetIdExecution"),
         ("background", "ForegroundRefused"),
         ("missing", "MountpointNotFound"),
+        ("empty_text", "MountpointComponentRefused"),
+        ("no_last_name", "MountpointComponentRefused"),
         ("symlink", "MountpointSymlink"),
         ("symlink_slash", "MountpointSymlink"),
         ("symlink_dot", "MountpointSymlink"),
@@ -1105,6 +1107,8 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
             "gid" => input.process.rgid = 1,
             "taint" => input.process.set_id_tainted = true,
             "background" => input.foreground = false,
+            "empty_text" => input.mountpoint = std::path::Path::new(""),
+            "no_last_name" => input.mountpoint = std::path::Path::new("/mnt/.."),
             "missing" => std::fs::remove_dir(&paths.mountpoint).unwrap(),
             "symlink" | "symlink_slash" | "symlink_dot" => {
                 std::fs::remove_dir(&paths.mountpoint).unwrap();
@@ -1145,9 +1149,113 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
             ),
             (name, true, 0, [0; 4])
         );
+        let problem = match name {
+            "MountpointNotFound" => Some("does not exist; create it as an empty directory"),
+            "MountpointSymlink" => {
+                Some("is a symbolic link; give the path of the directory itself")
+            }
+            "MountpointNotDirectory" => Some("is not a directory; use an empty directory"),
+            "MountpointNotEmpty" => Some("is not empty; use an empty directory"),
+            "MountpointComponentRefused" if rule == "no_last_name" => {
+                Some("does not end in a directory name; give the path of an empty directory")
+            }
+            "MountpointComponentRefused" => {
+                assert_eq!(
+                    error.to_string(),
+                    "MountpointComponentRefused: no mountpoint path was given; give the path of an empty directory"
+                );
+                None
+            }
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{name}: the mountpoint {} {problem}",
+                    input.mountpoint.display()
+                )
+            );
+        }
         cases += 1;
     }
-    assert_eq!(cases, 10);
+    assert_eq!(cases, 12);
+}
+
+/// A store that another opener holds is reported as in use, not only by name.
+#[test]
+fn writable_start_names_the_store_in_use() {
+    let tree = PublishedTree::publish("v");
+    let paths = Paths::new();
+    let input = input(&tree, &paths);
+    let held = Store::open(&paths.store).unwrap();
+    std::fs::set_permissions(&paths.store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
+    let error = result.err().unwrap();
+    drop(held);
+    assert_eq!(
+        (error.name(), error.to_string()),
+        (
+            "WritableStoreInputRefused",
+            "WritableStoreInputRefused: store is in use by another gran process".to_owned()
+        )
+    );
+}
+
+/// The operating system's error follows the path it was met at. The leaf name
+/// is longer than any filesystem accepts.
+#[test]
+fn writable_start_gives_the_error_met_at_the_mountpoint() {
+    let tree = PublishedTree::publish("v");
+    let paths = Paths::new();
+    let mut input = input(&tree, &paths);
+    let mountpoint = paths.scratch.join("m".repeat(300));
+    input.mountpoint = &mountpoint;
+    let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        format!(
+            "MountpointIo: cannot inspect the mountpoint {}: {}",
+            mountpoint.display(),
+            std::io::Error::from_raw_os_error(libc::ENAMETOOLONG)
+        )
+    );
+}
+
+/// A saved minimum that cannot be reset is refused with the cache's reason.
+#[test]
+fn writable_start_gives_the_reason_a_floor_was_not_reset() {
+    let tree = PublishedTree::publish("v");
+    let paths = Paths::new();
+    let mut input = input(&tree, &paths);
+    input.reset_floor = true;
+    let held = Cache::open(&paths.cache, input.cache_quota, &input.cache_origin).unwrap();
+    let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
+    let text = result.err().unwrap().to_string();
+    held.close().unwrap();
+    assert!(
+        text.starts_with("WritableResetFloorRefused: ")
+            && text.contains("another process holds its writer lock"),
+        "{text}"
+    );
+}
+
+/// A store marker that does not match is refused without quoting the file.
+#[test]
+fn writable_start_does_not_quote_a_foreign_store_marker() {
+    let tree = PublishedTree::publish("v");
+    let paths = Paths::new();
+    let input = input(&tree, &paths);
+    drop(Store::open(&paths.store).unwrap());
+    std::fs::set_permissions(&paths.store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = paths.store.join(crate::MARKER_NAME);
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&marker, "private-sentinel\n").unwrap();
+    let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "WritableStoreInputRefused: incompatible store marker; use a store compatible with this build"
+    );
 }
 
 #[test]

@@ -794,7 +794,10 @@ fn local_diagnostics_preserve_seed_remedy_store_error_and_colliding_roots() {
     a.key_seed = unsafe_parent.with_file_name("unused-seed");
     let held = Store::open(&a.store_dir).unwrap();
     let diagnostic = invoke(&a, &process_credentials()).diagnostic.unwrap();
-    assert!(diagnostic.contains("locked"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("store is in use by another gran process"),
+        "{diagnostic}"
+    );
     drop(held);
     a.key_seed = a.store_dir.join("txn/seed");
     let diagnostic = invoke(&a, &process_credentials()).diagnostic.unwrap();
@@ -1375,7 +1378,7 @@ fn explicit_selection_requires_an_existing_store() {
             assert_eq!(report.outcome, Outcome::LocalError);
             assert_eq!(
                 report.diagnostic,
-                Some("store is locked by another harvest".into())
+                Some("store is in use by another gran process".into())
             );
         }
         return;

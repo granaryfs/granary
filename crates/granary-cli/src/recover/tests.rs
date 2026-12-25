@@ -301,6 +301,15 @@ fn b5_conflict_error_writes_the_exact_inventory_with_the_selected_path_policy() 
     }
 }
 
+/// A cause with control characters cannot add a line or drive the terminal.
+#[test]
+fn refusal_line_escapes_control_characters() {
+    assert_eq!(
+        refusal_line("open /s\n\u{1b}[2J: refused"),
+        r"gran recover: open /s\n\u{1b}[2J: refused"
+    );
+}
+
 #[test]
 fn b5_conflict_reports_incomplete_inventory_output() {
     let (success, stderr) = recovery_probe_stderr("recover::tests::b5_inventory_output_probe");
@@ -1051,7 +1060,7 @@ fn unacknowledged_recovery_repairs_and_sweeps_the_store() {
         if case == "clean" {
             assert_eq!(
                 local(&args, euid).unwrap_err(),
-                "store is locked by another harvest"
+                "store is in use by another gran process"
             );
         }
         drop(store);

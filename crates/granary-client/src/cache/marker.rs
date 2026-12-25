@@ -37,6 +37,7 @@ use granary_core::hash::{DIGEST_LEN, HashAlgorithm};
 use granary_core::thresh::CHUNKER_SPEC;
 
 use crate::fsguard::{self, MarkerProbe};
+use crate::store::MARKER_MISMATCH;
 
 use super::paths::{hex32, io_err, is_lower_hex, refuse_symlinked_structural_dir};
 use super::write::atomic_write;
@@ -193,7 +194,7 @@ pub(super) fn check_marker(
         Ok(())
     } else {
         Err(CacheError::Incompatible {
-            detail: format!("marker mismatch:\n--- cache\n{found}--- expected\n{expected}"),
+            detail: format!("{MARKER_MISMATCH}\n--- cache\n{found}--- expected\n{expected}"),
         })
     }
 }

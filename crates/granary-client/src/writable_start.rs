@@ -106,10 +106,22 @@ pub struct WritableStart<'a> {
     pub view: ViewMode,
 }
 
-/// Startup diagnostics with stable refusal names and a local path for store mode refusals.
+/// Why a writable mount did not start, under a stable refusal name. Where the
+/// failed step has them, a variant also holds its reason, the path of a missing
+/// mountpoint, or the path and mode of a refused store root.
 #[derive(Debug)]
 pub enum WritableStartError {
     Refused(&'static str, FailureClass),
+    /// A named refusal together with the reason the failed step gave.
+    RefusedBecause {
+        name: &'static str,
+        class: FailureClass,
+        reason: String,
+    },
+    /// The mountpoint does not exist.
+    MountpointMissing {
+        path: PathBuf,
+    },
     /// The store root's access bits are incompatible with a writable mount.
     StoreRootMode {
         path: PathBuf,
@@ -124,11 +136,13 @@ impl WritableStartError {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Refused(name, _)
+            | Self::RefusedBecause { name, .. }
             | Self::Coordination(
                 CoordinationError::Refused(name)
                 | CoordinationError::Overlay(OverlayError::Refused(name))
                 | CoordinationError::Codec(granary_core::overlay_ownership::Error(name)),
             ) => name,
+            Self::MountpointMissing { .. } => "MountpointNotFound",
             // Modes that the later custody check used to refuse keep its name.
             Self::StoreRootMode { mode, .. } if mode & 0o722 == 0o700 => "unmerged custody",
             Self::StoreRootMode { .. } => "WritableStoreInputRefused",
@@ -156,7 +170,8 @@ impl WritableStartError {
     #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
-            Self::Refused(_, class) => *class,
+            Self::Refused(_, class) | Self::RefusedBecause { class, .. } => *class,
+            Self::MountpointMissing { .. } => crate::writable_store::refusal_class(self.name()),
             Self::Coordination(error) => coordination_class(error),
             Self::ReadView(
                 MountError::Runtime(_) | MountError::Resolve(crate::ResolveError::Remote(_)),
@@ -210,11 +225,146 @@ impl std::fmt::Display for WritableStartError {
             Self::Coordination(CoordinationError::Refused("WritableRefusalReportsPending")) => {
                 f.write_str("WritableRefusalReportsPending: run gran recover with this store.")
             }
-            Self::Coordination(error @ CoordinationError::CommitFenced { .. }) => error.fmt(f),
-            _ => f.write_str(self.name()),
+            Self::RefusedBecause { name, reason, .. } => write!(f, "{name}: {reason}"),
+            Self::Refused(name, _) => match refusal_sentence(name) {
+                Some(sentence) => write!(f, "{name}: {sentence}"),
+                None => f.write_str(name),
+            },
+            Self::ReadView(error) if self.name() == "WritableReadViewRefused" => {
+                write!(f, "WritableReadViewRefused: {}", read_view_cause(error))
+            }
+            Self::MountpointMissing { path } => write!(
+                f,
+                "{}: the mountpoint {} does not exist; create it as an empty directory",
+                self.name(),
+                path.display()
+            ),
+            Self::Coordination(CoordinationError::Overlay(OverlayError::Refused(
+                name @ "OverlayCapacityExhausted",
+            ))) => write!(f, "{name}: {}", OverlayError::NoSpace),
+            Self::Coordination(CoordinationError::Overlay(OverlayError::Refused(name))) => write!(
+                f,
+                "{name}: the store's overlay cannot be used as it is. Keep the store and see the \
+                 refusal table in Operating disk-loss recovery."
+            ),
+            Self::Coordination(CoordinationError::Codec(granary_core::overlay_ownership::Error(
+                name,
+            ))) => write!(
+                f,
+                "{name}: the store's ownership record failed its checks. Keep the store."
+            ),
+            Self::Coordination(CoordinationError::Refused(_) | CoordinationError::Fenced { .. })
+            | Self::StoreRootMode { .. }
+            | Self::ReadView(_) => f.write_str(self.name()),
+            // Damaged evidence keeps the name that says to preserve the store.
+            Self::Coordination(error) if is_damage(error) => {
+                write!(f, "{}: {}", self.name(), coordination_cause(error))
+            }
+            // The name would send the other causes to recovery, which may not
+            // be what they need.
+            Self::Coordination(error) => f.write_str(&coordination_cause(error)),
         }
     }
 }
+
+/// Explains a fixed refusal name that has no row in the operator guides.
+fn refusal_sentence(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "SetIdExecution" => {
+            "gran does not run with set-user-ID or set-group-ID privileges; run it directly as the \
+             user who owns the store"
+        }
+        "ForegroundRefused" => "a writable mount requires --foreground; add it to the command",
+        "WritablePlatformUnsupported" => "writable mounts are supported only on Linux",
+        "MountTableTooLarge" => "/proc/self/mountinfo is larger than 4 MiB",
+        "MountTableInvalid" => "/proc/self/mountinfo has a malformed or incomplete row",
+        "WritableSnapshotRefused" => "the published tree cannot be the base of a writable mount",
+        _ => return None,
+    })
+}
+
+// The causes below never print text that can come from a server or hold the
+// content of a local file; such an error gets a fixed sentence.
+
+/// Stands for the errors that reach here only as text, which a server can
+/// influence. A pin mismatch and a refused connection are among them.
+const SERVER_CAUSE: &str = "the connection to the server failed or its answer could not be read; \
+                            check that the server is running and that --endpoint and --pin are \
+                            right";
+
+/// Whether `error` says that retained or published evidence is damaged.
+fn is_damage(error: &CoordinationError) -> bool {
+    coordination_class(error) == FailureClass::Corrupt
+        || crate::sync::failure_class(error) == FailureClass::Corrupt
+        || matches!(
+            error,
+            CoordinationError::Recovery(crate::RecoveryError::Journal(error))
+                if error.kind == crate::PublicationStoreErrorKind::RemoteIntegrity
+        )
+}
+
+/// The cause of a refused read view.
+fn read_view_cause(error: &MountError) -> String {
+    match error {
+        MountError::Cache(error) | MountError::Resolve(crate::ResolveError::Cache(error)) => {
+            format!("cache: {}", error.unquoted())
+        }
+        MountError::Resolve(crate::ResolveError::Remote(error)) => remote_cause(error),
+        _ => error.to_string(),
+    }
+}
+
+/// The cause of a refused recovery, overlay or publication step.
+fn coordination_cause(error: &CoordinationError) -> String {
+    let CoordinationError::Recovery(recovery) = error else {
+        return error.to_string();
+    };
+    match recovery {
+        crate::RecoveryError::Remote(error) => remote_cause(error),
+        crate::RecoveryError::Authority(AuthorityError::Transport(_)) => {
+            format!("authority: {SERVER_CAUSE}")
+        }
+        crate::RecoveryError::Authority(AuthorityError::Elapsed) => {
+            "authority: the server did not answer in time".to_owned()
+        }
+        crate::RecoveryError::Authority(AuthorityError::Backend(error)) => format!(
+            "authority: the server's answer with status {} is not valid",
+            error.status()
+        ),
+        crate::RecoveryError::Preparation(_) => {
+            "the retained publication could not be prepared again".to_owned()
+        }
+        crate::RecoveryError::Bootstrap(_) => {
+            "the server refused to report the state of the retained publication".to_owned()
+        }
+        // The recovery journal renders other layers' errors under this path.
+        crate::RecoveryError::Journal(error)
+            if error.path == Path::new("journal")
+                && error.kind != crate::PublicationStoreErrorKind::Conflict =>
+        {
+            "publication journal: a step of the retained publication failed".to_owned()
+        }
+        _ => recovery.to_string(),
+    }
+}
+
+/// The cause of a failed read from the server.
+fn remote_cause(error: &granary_core::rootstore::RootStoreError) -> String {
+    use granary_core::rootstore::RootStoreError;
+    match error {
+        RootStoreError::Backend(_) => format!("remote: {SERVER_CAUSE}"),
+        RootStoreError::Elapsed { operation, after } => format!(
+            "remote: the server did not answer {operation} within {} seconds",
+            after.as_secs()
+        ),
+        RootStoreError::Unavailable { operation, status }
+        | RootStoreError::UnexpectedStatus {
+            operation, status, ..
+        } => format!("remote: the server answered {operation} with status {status}"),
+        _ => format!("remote: {error}"),
+    }
+}
+
 impl std::error::Error for WritableStartError {}
 impl From<CoordinationError> for WritableStartError {
     fn from(error: CoordinationError) -> Self {
@@ -223,6 +373,37 @@ impl From<CoordinationError> for WritableStartError {
 }
 fn refusal(name: &'static str) -> WritableStartError {
     WritableStartError::Refused(name, crate::writable_store::refusal_class(name))
+}
+/// Refuses under `name` and keeps the reason the failed step gave.
+fn refusal_because(name: &'static str, reason: impl std::fmt::Display) -> WritableStartError {
+    WritableStartError::RefusedBecause {
+        name,
+        class: crate::writable_store::refusal_class(name),
+        reason: reason.to_string(),
+    }
+}
+/// Refuses `mountpoint` under `name`; `problem` completes the sentence that
+/// starts with its path.
+fn mountpoint_refusal(name: &'static str, mountpoint: &Path, problem: &str) -> WritableStartError {
+    refusal_because(
+        name,
+        format_args!("the mountpoint {} {problem}", mountpoint.display()),
+    )
+}
+/// Reports an operating system error met while inspecting `mountpoint`.
+fn mountpoint_io(
+    class: FailureClass,
+    mountpoint: &Path,
+    error: &std::io::Error,
+) -> WritableStartError {
+    WritableStartError::RefusedBecause {
+        name: "MountpointIo",
+        class,
+        reason: format!(
+            "cannot inspect the mountpoint {}: {error}",
+            mountpoint.display()
+        ),
+    }
 }
 fn invalid(name: &'static str) -> WritableStartError {
     WritableStartError::Refused(name, FailureClass::Corrupt)
@@ -244,22 +425,42 @@ fn check_rails(input: &WritableStart<'_>, linux: bool) -> Result<(), WritableSta
     if !linux {
         return Err(refusal("WritablePlatformUnsupported"));
     }
+    if input.mountpoint.as_os_str().is_empty() {
+        return Err(refusal_because(
+            "MountpointComponentRefused",
+            "no mountpoint path was given; give the path of an empty directory",
+        ));
+    }
     if input.mountpoint.file_name().is_none() {
-        return Err(refusal("MountpointComponentRefused"));
+        return Err(mountpoint_refusal(
+            "MountpointComponentRefused",
+            input.mountpoint,
+            "does not end in a directory name; give the path of an empty directory",
+        ));
     }
     let metadata =
         std::fs::symlink_metadata(input.mountpoint.components().as_path()).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
-                refusal("MountpointNotFound")
+                WritableStartError::MountpointMissing {
+                    path: input.mountpoint.to_owned(),
+                }
             } else {
-                WritableStartError::Refused("MountpointIo", FailureClass::Io)
+                mountpoint_io(FailureClass::Io, input.mountpoint, &error)
             }
         })?;
     if metadata.file_type().is_symlink() {
-        return Err(refusal("MountpointSymlink"));
+        return Err(mountpoint_refusal(
+            "MountpointSymlink",
+            input.mountpoint,
+            "is a symbolic link; give the path of the directory itself",
+        ));
     }
     if !metadata.is_dir() {
-        return Err(refusal("MountpointNotDirectory"));
+        return Err(mountpoint_refusal(
+            "MountpointNotDirectory",
+            input.mountpoint,
+            "is not a directory; use an empty directory",
+        ));
     }
     #[cfg(target_os = "linux")]
     check_mount_table(input.mountpoint)?;
@@ -274,15 +475,16 @@ fn check_rails(input: &WritableStart<'_>, linux: bool) -> Result<(), WritableSta
 )]
 fn check_empty_mountpoint(path: &Path) -> Result<(), WritableStartError> {
     match std::fs::read_dir(path)
-        .map_err(|_| WritableStartError::Refused("MountpointIo", FailureClass::Io))?
+        .map_err(|error| mountpoint_io(FailureClass::Io, path, &error))?
         .next()
     {
         None => Ok(()),
-        Some(Ok(_)) => Err(refusal("MountpointNotEmpty")),
-        Some(Err(_)) => Err(WritableStartError::Refused(
-            "MountpointIo",
-            FailureClass::Io,
+        Some(Ok(_)) => Err(mountpoint_refusal(
+            "MountpointNotEmpty",
+            path,
+            "is not empty; use an empty directory",
         )),
+        Some(Err(error)) => Err(mountpoint_io(FailureClass::Io, path, &error)),
     }
 }
 #[cfg(target_os = "linux")]
@@ -298,17 +500,29 @@ fn check_mount_table(path: &Path) -> Result<(), WritableStartError> {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         std::fs::canonicalize(parent)
-            .map_err(|_| refusal("MountpointIo"))?
+            .map_err(|error| {
+                mountpoint_io(
+                    crate::writable_store::refusal_class("MountpointIo"),
+                    path,
+                    &error,
+                )
+            })?
             .join(name)
     } else {
         path.to_owned()
     };
     let mut bytes = Vec::new();
+    let mount_table_unavailable = |error: std::io::Error| {
+        refusal_because(
+            "MountTableUnavailable",
+            format_args!("cannot read /proc/self/mountinfo: {error}"),
+        )
+    };
     crate::open_regular_read(Path::new("/proc/self/mountinfo"))
-        .map_err(|_| refusal("MountTableUnavailable"))?
+        .map_err(mount_table_unavailable)?
         .take(4 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| refusal("MountTableUnavailable"))?;
+        .map_err(mount_table_unavailable)?;
     check_mount_table_in(&bytes, &target)
 }
 
@@ -321,7 +535,11 @@ fn check_mount_table_in(bytes: &[u8], target: &Path) -> Result<(), WritableStart
     let rows =
         granary_fuse::mountinfo_rows_at(bytes, target).map_err(|_| invalid("MountTableInvalid"))?;
     if !rows.is_empty() {
-        return Err(refusal("MountpointAlreadyMounted"));
+        return Err(mountpoint_refusal(
+            "MountpointAlreadyMounted",
+            target,
+            "already has a filesystem mounted on it; unmount it first or use another directory",
+        ));
     }
     Ok(())
 }
@@ -1707,8 +1925,8 @@ where
             .map_err(|error| WritableStartError::ReadView(MountError::Cache(error)))?;
         let reset = cache.reset_mount_anchor(&input.volume);
         let close = Cache::close(cache);
-        reset.map_err(|_| refusal("WritableResetFloorRefused"))?;
-        close.map_err(|_| refusal("WritableResetFloorRefused"))?;
+        reset.map_err(|error| refusal_because("WritableResetFloorRefused", error))?;
+        close.map_err(|error| refusal_because("WritableResetFloorRefused", error.unquoted()))?;
     }
     // The head and the cache are checked before the authority sees an
     // ownership change.
@@ -1718,7 +1936,9 @@ where
     remote = remote.read_facade();
     let store = Store::open_for_writable_mount(store_path).map_err(|error| match error {
         StoreOpenError::RootMode { path, mode } => WritableStartError::StoreRootMode { path, mode },
-        StoreOpenError::Store(_error) => refusal("WritableStoreInputRefused"),
+        StoreOpenError::Store(error) => {
+            refusal_because("WritableStoreInputRefused", error.unquoted())
+        }
     })?;
     let io = io(&store);
     let mut mediator = WritableStore::new(

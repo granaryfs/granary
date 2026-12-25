@@ -5648,9 +5648,16 @@ fn writable_retry_rng_uses_process_entropy() {
 #[test]
 fn writable_scope_rejects_invalid_endpoint_and_pin_capacity() {
     use std::cell::RefCell;
-    for (endpoint, oversized) in [
-        ("https://user@fixture.invalid", false),
-        ("https://fixture.invalid", true),
+    for (endpoint, rule) in [
+        (
+            "https://user@fixture.invalid",
+            "endpoint userinfo is not permitted",
+        ),
+        (
+            "https://fixture.invalid/?token=private-sentinel",
+            "invalid endpoint URL",
+        ),
+        ("https://fixture.invalid", "tls pin set is invalid"),
     ] {
         let mut args = parse_mount(&mount_argv(&[
             "--writable",
@@ -5664,7 +5671,7 @@ fn writable_scope_rejects_invalid_endpoint_and_pin_capacity() {
         ]))
         .unwrap();
         args.endpoint = endpoint.to_owned();
-        if oversized {
+        if endpoint == "https://fixture.invalid" {
             args.tls_pins = vec![[1; 32]; 1025];
         }
         let output = RefCell::new(String::new());
@@ -5678,11 +5685,26 @@ fn writable_scope_rejects_invalid_endpoint_and_pin_capacity() {
             &report,
         );
         assert!(result.is_err());
-        assert!(
-            output.borrow().contains("WritableScopeRefused"),
+        assert_eq!(
+            output.into_inner(),
+            format!(
+                "gran mount: WritableScopeRefused: --endpoint, --pin and --credential-context do not form a valid scope: {rule}"
+            ),
             "mount must validate the shared publication scope"
         );
     }
+}
+
+/// The attachment refusal keeps its name, gives the cause and stays one line.
+#[test]
+fn writable_attach_diagnostic_gives_the_cause() {
+    assert_eq!(
+        super::writable_attach_diagnostic(
+            Path::new("/mnt/a\nb"),
+            &std::io::Error::other("no fuse device")
+        ),
+        r"WritableMountAttachFailed: cannot attach the writable mount at /mnt/a\nb: no fuse device"
+    );
 }
 
 #[derive(Debug, Default)]
@@ -7215,4 +7237,23 @@ fn writable_start_diagnostic_quotes_store_path() {
     let multiline = diagnostic("/store\nname", 0o755);
     assert!(multiline.contains(r"/store\nname") && !multiline.contains("chmod"));
     assert!(!diagnostic("/", 0o755).contains("chmod"));
+}
+
+/// A missing mountpoint ends with the quoted command that creates it, unless
+/// its path does not fit on one line.
+#[test]
+fn writable_start_diagnostic_ends_with_the_mkdir_command() {
+    let diagnostic = |path: &str| {
+        super::writable_start_diagnostic(&granary_client::WritableStartError::MountpointMissing {
+            path: path.into(),
+        })
+    };
+    assert_eq!(
+        diagnostic("/mnt/my v"),
+        "MountpointNotFound: the mountpoint /mnt/my v does not exist; create it as an empty directory. Run `mkdir -p -- '/mnt/my v'`"
+    );
+    assert_eq!(
+        diagnostic("/mnt/a\nb"),
+        r"MountpointNotFound: the mountpoint /mnt/a\nb does not exist; create it as an empty directory"
+    );
 }
