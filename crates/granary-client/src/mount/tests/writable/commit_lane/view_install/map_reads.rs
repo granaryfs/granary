@@ -218,6 +218,16 @@ fn a_lost_race_reads_each_merged_map_once() {
         lane.fixture.state.lock().unwrap().publish_accepted = accepted;
         let result = lane.fixture.drive(&lane.lane, 80);
         assert!(landed(&result), "{result:?}");
+        let answered = {
+            let state = lane.fixture.state.lock().unwrap();
+            (state.publications.len(), state.publish_accepted)
+        };
+        assert_eq!(
+            answered,
+            (1, 0),
+            "(publication sends, 202 answers left), lost race={}, answers 202={accepted}",
+            other.is_some()
+        );
         assert_eq!(
             lane.take_maps(),
             expected,

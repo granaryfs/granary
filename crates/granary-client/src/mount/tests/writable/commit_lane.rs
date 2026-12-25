@@ -316,6 +316,7 @@ impl EngineMount {
             Some(options),
         )
     }
+    /// The engine mount over a new start with `profile` and optional live sync options.
     fn with_profile_and_live(
         paths: Paths,
         tree: PublishedTree,
@@ -471,12 +472,22 @@ fn sync_tree_with(
     runtime.block_on(async { engine.sync(crate::SyncTarget::Tree, options).wait().await })
 }
 
+/// Builds a two-worker runtime with all drivers enabled.
+fn multi_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
 fn dirty_bytes() -> Vec<u8> {
     let mut expected = FILE_CONTENT.to_vec();
     expected[..12].copy_from_slice(b"commit-route");
     expected
 }
 
+/// Writes `commit-route` at the start of `f.txt` and returns its open object.
 fn dirty(fixture: &mut EngineMount) -> u64 {
     overwrite(fixture, b"commit-route")
 }

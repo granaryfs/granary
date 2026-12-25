@@ -61,7 +61,7 @@ fn stopped_in_the_merge(profile: crate::SyncProfile) -> Stopped {
             stopped.state.lock().unwrap().stale_bases,
             answer(&record),
             crate::sync::terminal_non_landing(&record),
-            open_boundaries(&stopped),
+            open_boundary_count(&stopped),
         ),
         (1, Some((409, "stale-base".to_owned())), true, 1),
         "premise: one refused send, saved, with its boundary: {record:?}"
@@ -126,7 +126,7 @@ fn save_answer(stopped: &Stopped, status: u16, token: &[u8]) {
 }
 
 /// How many commit boundaries in the stopped journal have no recorded landing.
-fn open_boundaries(stopped: &Stopped) -> usize {
+fn open_boundary_count(stopped: &Stopped) -> usize {
     let input = input(&stopped.tree, &stopped.paths);
     let mut io = OverlayDisk::new(&stopped.paths.store, input.euid);
     let journal =
@@ -144,7 +144,7 @@ fn a_recorded_landing_is_not_an_open_boundary() {
         super::release::archive_rows::journal_shape(&stopped),
         ["CommitBoundary", "LandedCommit"],
     );
-    assert_eq!(open_boundaries(&stopped), 0);
+    assert_eq!(open_boundary_count(&stopped), 0);
 }
 
 /// A start that serves both writers' files, one version above `foreign`, the
@@ -192,8 +192,8 @@ fn the_first_start_or_recovery_publishes_after_a_stale_base() {
     }
 }
 
-/// A process that ends at a durable step between the refused commit and its
-/// successor loses nothing and publishes once. Between archive and removal a
+/// A start or recovery interrupted between the refused commit and its successor
+/// preserves the work, which is published once. Between archive and removal a
 /// start refuses, and a recovery finishes the work.
 #[test]
 fn a_cut_after_a_stale_base_still_publishes_once() {
@@ -214,7 +214,7 @@ fn a_cut_after_a_stale_base_still_publishes_once() {
                 (
                     cut.is_err(),
                     faults.fired().len() + faults.sync_fired().len(),
-                    open_boundaries(&stopped),
+                    open_boundary_count(&stopped),
                     publications(&stopped),
                 ),
                 (true, 1, open, sent),
@@ -259,7 +259,7 @@ fn a_lost_answer_after_a_stale_base_still_publishes_once() {
         (
             cut,
             remote_seq(&stopped.tree, &runtime()),
-            open_boundaries(&stopped)
+            open_boundary_count(&stopped)
         ),
         (
             Err("WritableAuthorityUnavailable".to_owned()),
@@ -309,7 +309,7 @@ fn a_start_keeps_the_fence_of_a_commit_refused_as_stale() {
     assert_eq!(
         (
             evidence.map(|(_, _, fenced)| fenced),
-            open_boundaries(&stopped),
+            open_boundary_count(&stopped),
             publications(&stopped)
         ),
         (Some(true), 1, sent),
@@ -397,7 +397,7 @@ fn a_missing_reference_is_not_replaced_without_consent() {
         assert_eq!(
             (
                 retained(&stopped).publication_id,
-                open_boundaries(&stopped),
+                open_boundary_count(&stopped),
                 publications(&stopped),
                 remote_seq(&stopped.tree, &runtime()),
             ),
@@ -485,7 +485,7 @@ fn refused_with_boundary(stopped: &Stopped) -> (usize, usize) {
     assert_eq!(
         (
             crate::sync::terminal_non_landing(&retained(stopped)),
-            open_boundaries(stopped)
+            open_boundary_count(stopped)
         ),
         (true, 1),
         "premise: a refused commit with its boundary"
@@ -578,7 +578,7 @@ fn an_unpublished_selected_root_behind_a_refused_commit_sends_nothing() {
                     result.as_ref().map_err(String::as_str),
                     registered(&stopped, before).len(),
                     publications(&stopped),
-                    open_boundaries(&stopped),
+                    open_boundary_count(&stopped),
                     owes_selection_proof(&stopped),
                 ),
                 (Err(refusal), 0, sent, 0, true),
@@ -614,7 +614,7 @@ fn a_start_keeps_a_fence_before_a_selected_root() {
         (
             result.is_err(),
             retained_evidence(&stopped).map(|(_, _, fenced)| fenced),
-            open_boundaries(&stopped),
+            open_boundary_count(&stopped),
             registered(&stopped, before).len(),
             publications(&stopped),
             owes_selection_proof(&stopped),

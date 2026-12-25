@@ -12,6 +12,7 @@ use super::*;
 
 mod superseded_rollback;
 
+/// Builds a current-thread runtime with all drivers enabled.
 pub(super) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -19,6 +20,7 @@ pub(super) fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// Waits for a stage sync and returns any error as text.
 pub(super) fn fsync(rt: &tokio::runtime::Runtime, f: &Fixture, stage: u64) -> Result<(), String> {
     rt.block_on(async {
         f.engine
@@ -29,6 +31,7 @@ pub(super) fn fsync(rt: &tokio::runtime::Runtime, f: &Fixture, stage: u64) -> Re
     .map_err(|e| e.to_string())
 }
 
+/// Waits for a root directory sync and asserts it succeeds.
 pub(super) fn fsyncdir(rt: &tokio::runtime::Runtime, f: &Fixture) {
     rt.block_on(async {
         f.engine
@@ -77,6 +80,7 @@ pub(super) fn copy_up_y(f: &Fixture) -> u64 {
         .unwrap()
 }
 
+/// Reads the live bytes of the named file under an `overlay` path component.
 pub(super) fn live(io: &SimIo, file_name: &str) -> Vec<u8> {
     let m = io.0.lock().unwrap();
     let (_, id) = m
@@ -90,6 +94,7 @@ pub(super) fn live(io: &SimIo, file_name: &str) -> Vec<u8> {
     m.files[id].0.clone()
 }
 
+/// Lists journal records by sequence and kind, with write ranges and truncate sizes.
 pub(super) fn records(journal: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     granary_core::overlay_journal::scan_journal_with(journal, |seq, record| {
@@ -125,6 +130,7 @@ fn marks(f: &Fixture, stage: u64) -> Vec<(GrainId, u64)> {
     out
 }
 
+/// Reads the stage's bytes from its last `FileSynced` record, if any.
 pub(super) fn mark_bytes(f: &Fixture, stage: u64) -> Option<Vec<u8>> {
     let (content, size) = *marks(f, stage).last()?;
     Some(
@@ -134,7 +140,7 @@ pub(super) fn mark_bytes(f: &Fixture, stage: u64) -> Option<Vec<u8>> {
     )
 }
 
-/// The bytes of the checkpoint that the journal alone names for `stage`.
+/// The UTF-8 text of the checkpoint that the journal alone names for `stage`.
 pub(super) fn checkpoint(f: &Fixture, stage: u64) -> String {
     let (content, size) = journal_checkpoint(&live(&f.io, "journal"), stage).unwrap();
     let bytes = content.map_or_else(Vec::new, |content| {

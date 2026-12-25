@@ -63,11 +63,7 @@ fn start_remount(stopped: &Stopped, entropy: u8) -> Result<Readiness, WritableSt
 fn remount(stopped: Stopped, entropy: u8) -> Result<EngineMount, WritableStartError> {
     let ready = start_remount(&stopped, entropy)?;
     let Stopped { tree, paths, state } = stopped;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = multi_thread();
     Ok(EngineMount::attached(ready, state, runtime, tree, paths))
 }
 

@@ -1913,14 +1913,11 @@ async fn commit_lands_after_exact_stale_retry_leaves_an_empty_rebase() {
     };
     {
         let mut driving = Box::pin(drive(&f, &lane, &mut delay));
-        let mut held = Box::pin(entered.notified());
-        std::future::poll_fn(|cx| {
-            assert!(
-                driving.as_mut().poll(cx).is_pending(),
-                "drive ended before its wait after the timeout"
-            );
-            held.as_mut().poll(cx)
-        })
+        hold_until(
+            &mut driving,
+            entered.notified(),
+            "its wait after the timeout",
+        )
         .await;
     }
     let unanswered = saved(&f);

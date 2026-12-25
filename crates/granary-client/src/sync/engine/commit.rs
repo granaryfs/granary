@@ -842,7 +842,7 @@ where
                 capture.deadline,
                 &reporting::Conflict::default(),
                 None,
-                // One candidate, so nothing is merged.
+                // This check starts with an empty set of held maps of its own.
                 &Arc::new(drive_maps::DriveMaps::new(self.volume.clone())),
             )
             .await;

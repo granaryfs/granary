@@ -661,10 +661,12 @@ mod tests {
         assert!(matches!(lift.path_of(1), Err(OverlayError::Poisoned)));
     }
 
+    /// The location of `file` at the root of the overlay.
     fn file() -> codec::Location {
         location(&[Name::new(b"file".to_vec()).unwrap()]).unwrap()
     }
 
+    /// Folds the records onto an empty base namespace.
     fn folded(records: &[Record]) -> Namespace {
         let mut namespace = Namespace::base(&[]).unwrap();
         for record in records {
