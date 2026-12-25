@@ -31,7 +31,193 @@ pub(super) struct Stage {
     pub captures: BTreeMap<u64, u64>,
 }
 
+/// Half-open byte ranges of a stage.
+type Ranges = Vec<(u64, u64)>;
+
+/// The range whose earlier bytes a write or truncate replaces.
+pub(super) fn replaced_range(record: &Record) -> Result<Option<(u64, u64)>, OverlayError> {
+    Ok(match record {
+        Record::WriteExtent { offset, length, .. } => {
+            let end = offset
+                .checked_add(*length)
+                .ok_or_else(|| OverlayError::refused("extent overflow"))?;
+            Some((*offset, end))
+        }
+        Record::Truncate { new_size, .. } => Some((*new_size, u64::MAX)),
+        _ => None,
+    })
+}
+
+/// What a replay expects in one range of a stage.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Span<'a> {
+    /// The bytes of a recorded write, which carries their check.
+    Write(&'a Record),
+    /// The bytes of the checkpoint at the same offset.
+    Checkpoint(GrainId),
+    Zero,
+}
+
 impl Stage {
+    /// A stage with no extents yet, named at `path` or detached.
+    pub(super) fn new(
+        inode: u64,
+        path: Option<Vec<Name>>,
+        size: u64,
+        base: Option<GrainId>,
+    ) -> Self {
+        Self {
+            inode,
+            path,
+            size,
+            base,
+            base_size: size,
+            mark: None,
+            rollback: None,
+            checkpoint_boundary: None,
+            extents: BTreeMap::new(),
+            zeros: Vec::new(),
+            handles: 0,
+            captures: BTreeMap::new(),
+        }
+    }
+
+    /// Fold a write, truncate, rollback or sync of this stage.
+    pub(super) fn fold(&mut self, record: &Record) -> Result<(), OverlayError> {
+        let replaced = replaced_range(record)?;
+        if let Some((start, end)) = replaced {
+            let keys = self.extent_keys(start, end);
+            for _ in self.extents.extract_if(keys, |_, old| {
+                #[cfg(test)]
+                super::work::range_visit();
+                old.extent_superseded_by(record)
+            }) {}
+        }
+        match (record, replaced) {
+            (Record::WriteExtent { .. }, Some((start, end))) => {
+                if start > self.size {
+                    self.zeros.push((self.size, start));
+                }
+                self.zeros = subtract(&self.zeros, start, end);
+                self.size = self.size.max(end);
+                self.extents.insert(start, record.clone());
+            }
+            (Record::Truncate { new_size: size, .. }, _) => {
+                let size = *size;
+                if size < self.size {
+                    self.zeros.push((size, self.size));
+                }
+                if size > self.size {
+                    self.zeros.push((self.size, size));
+                }
+                self.size = size;
+            }
+            (Record::StageRollback { anchor, .. }, _) => {
+                let (content, size) = anchor.map_or((None, 0), |a| (Some(a.content), a.size));
+                self.extents.clear();
+                self.zeros.clear();
+                self.size = size;
+                self.rollback = Some((content, size));
+            }
+            (
+                Record::FileSynced {
+                    synced_size,
+                    content,
+                    generation,
+                    ..
+                },
+                _,
+            ) => {
+                self.set_synced_mark(*synced_size, *content, *generation);
+            }
+            _ => return Err(OverlayError::refused("truncate fold")),
+        }
+        Ok(())
+    }
+
+    fn set_synced_mark(&mut self, synced_size: u64, content: GrainId, generation: u64) {
+        self.mark = Some(SyncedMark {
+            synced_size,
+            content,
+            generation,
+        });
+    }
+
+    /// Include the predecessor, the only extent starting before the range that can overlap it.
+    fn extent_keys(&self, start: u64, end: u64) -> std::ops::Range<u64> {
+        let first = self
+            .extents
+            .range(..start)
+            .next_back()
+            .map_or(start, |(&at, _)| at);
+        first..end
+    }
+
+    /// The live extents that a write or truncate retires, each with the ranges
+    /// of it that `later` leaves in place.
+    pub(super) fn surviving(&self, later: &Record) -> Result<Vec<(Record, Ranges)>, OverlayError> {
+        let (start, end) =
+            replaced_range(later)?.ok_or_else(|| OverlayError::refused("fragment supersession"))?;
+        Ok(self
+            .extents
+            .range(self.extent_keys(start, end))
+            .map(|(_, extent)| extent)
+            .filter(|extent| {
+                #[cfg(test)]
+                super::work::range_visit();
+                extent.extent_superseded_by(later)
+            })
+            .filter_map(|extent| match extent {
+                Record::WriteExtent { offset, length, .. } => Some((
+                    extent.clone(),
+                    subtract(&[(*offset, offset.saturating_add(*length))], start, end),
+                )),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Split the stage into the ranges a replay fills, in order: live extents
+    /// and, in the gaps, the checkpoint, with zero spans and bytes past the
+    /// checkpoint's end zero. `None` if the extents overlap or pass the size.
+    pub(super) fn spans(&self) -> Option<Vec<(u64, u64, Span<'_>)>> {
+        let (checkpoint, checkpoint_size) = self.checkpoint();
+        let zeros = super::snapshot::merge(self.zeros.clone());
+        let mut spans = Vec::new();
+        let mut at = 0;
+        let gap = |spans: &mut Vec<_>, mut at, end| {
+            while at < end {
+                let zero = zeros.get(zeros.partition_point(|&(_, b)| b <= at));
+                let content = checkpoint
+                    .filter(|_| at < checkpoint_size && zero.is_none_or(|&(a, _)| at < a));
+                let boundary = if content.is_some() {
+                    zero.map_or(checkpoint_size, |&(a, _)| a.min(checkpoint_size))
+                } else {
+                    zero.filter(|&&(a, _)| a <= at).map_or(end, |&(_, b)| b)
+                };
+                let next = end.min(boundary);
+                spans.push((at, next, content.map_or(Span::Zero, Span::Checkpoint)));
+                at = next;
+            }
+        };
+        for extent in self.extents.values() {
+            let Record::WriteExtent { offset, length, .. } = extent else {
+                return None;
+            };
+            let end = offset
+                .checked_add(*length)
+                .filter(|end| *end <= self.size)?;
+            if *offset < at {
+                return None;
+            }
+            gap(&mut spans, at, *offset);
+            spans.push((*offset, end, Span::Write(extent)));
+            at = end;
+        }
+        gap(&mut spans, at, self.size);
+        Some(spans)
+    }
+
     pub(super) fn inherited(&self) -> (Option<GrainId>, u64) {
         self.rollback.unwrap_or((self.base, self.base_size))
     }
@@ -290,23 +476,7 @@ impl Namespace {
         if self.stages.contains_key(&id) {
             return Err(OverlayError::refused("bind type or stage conflict"));
         }
-        self.stages.insert(
-            id,
-            Stage {
-                inode,
-                path,
-                size,
-                base,
-                base_size: size,
-                mark: None,
-                rollback: None,
-                checkpoint_boundary: None,
-                extents: BTreeMap::new(),
-                zeros: Vec::new(),
-                handles: 0,
-                captures: BTreeMap::new(),
-            },
-        );
+        self.stages.insert(id, Stage::new(inode, path, size, base));
         Ok(())
     }
     /// A new entry at `p`, whose parent must be a directory and whose name
@@ -423,40 +593,7 @@ impl Namespace {
                     .stages
                     .get_mut(stage_id)
                     .ok_or_else(|| OverlayError::refused("stage missing"))?;
-                stage
-                    .extents
-                    .retain(|_, previous| !previous.extent_superseded_by(record));
-                match record {
-                    Record::WriteExtent { offset, length, .. } => {
-                        let end = offset
-                            .checked_add(*length)
-                            .ok_or_else(|| OverlayError::refused("extent overflow"))?;
-                        if *offset > stage.size {
-                            stage.zeros.push((stage.size, *offset));
-                        }
-                        stage.zeros = subtract(&stage.zeros, *offset, end);
-                        stage.size = stage.size.max(end);
-                        stage.extents.insert(*offset, record.clone());
-                    }
-                    Record::Truncate { new_size: size, .. } => {
-                        let size = *size;
-                        if size < stage.size {
-                            stage.zeros.push((size, stage.size));
-                        }
-                        if size > stage.size {
-                            stage.zeros.push((stage.size, size));
-                        }
-                        stage.size = size;
-                    }
-                    Record::StageRollback { anchor, .. } => {
-                        let (content, size) =
-                            anchor.map_or((None, 0), |a| (Some(a.content), a.size));
-                        stage.zeros.clear();
-                        stage.size = size;
-                        stage.rollback = Some((content, size));
-                    }
-                    _ => return Err(OverlayError::refused("truncate fold")),
-                }
+                stage.fold(record)?;
                 if let Some(p) = &stage.path {
                     self.entries
                         .get_mut(p)
@@ -561,17 +698,11 @@ impl Namespace {
                 content,
                 generation,
                 ..
-            } => {
-                let stage = self
-                    .stages
-                    .get_mut(stage_id)
-                    .ok_or_else(|| OverlayError::refused("sync stage missing"))?;
-                stage.mark = Some(SyncedMark {
-                    synced_size: *synced_size,
-                    content: *content,
-                    generation: *generation,
-                });
-            }
+            } => self
+                .stages
+                .get_mut(stage_id)
+                .ok_or_else(|| OverlayError::refused("sync stage missing"))?
+                .set_synced_mark(*synced_size, *content, *generation),
             Record::IntentRegistered { .. }
             | Record::ResidualDisposition(_)
             | Record::CommitBoundary { .. }
@@ -610,6 +741,8 @@ fn same_identity(
 pub(super) fn subtract(intervals: &[(u64, u64)], start: u64, end: u64) -> Vec<(u64, u64)> {
     let mut result = Vec::new();
     for &(a, b) in intervals {
+        #[cfg(test)]
+        super::work::range_visit();
         if a < start {
             result.push((a, b.min(start)));
         }

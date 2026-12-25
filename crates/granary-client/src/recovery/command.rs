@@ -181,21 +181,33 @@ fn write_inventory_path(
         bytes.extend_from_slice(b"<file>");
         return Ok(());
     }
-    let mut separator = false;
-    for name in path {
-        if separator {
-            bytes.push(b'/');
+    write!(
+        bytes,
+        "{}",
+        encoded_path(path.iter().map(granary_core::manifest::Name::as_bytes))
+    )
+}
+
+/// Join names with `/`, percent-encoding every byte that is not an ASCII
+/// letter, a digit, `.`, `_` or `-`.
+pub(crate) fn encoded_path<'a>(names: impl Iterator<Item = &'a [u8]>) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = String::new();
+    for (index, name) in names.enumerate() {
+        if index > 0 {
+            text.push('/');
         }
-        separator = true;
-        for byte in name.as_bytes() {
+        for &byte in name {
             if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
-                bytes.push(*byte);
+                text.push(char::from(byte));
             } else {
-                write!(bytes, "%{byte:02X}")?;
+                // Writing to a string cannot fail.
+                let _ = write!(text, "%{byte:02X}");
             }
         }
     }
-    Ok(())
+    text
 }
 
 /// The selected row is retained when acknowledgement is missing or names a

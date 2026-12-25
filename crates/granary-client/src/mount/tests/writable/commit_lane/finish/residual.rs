@@ -8,6 +8,7 @@ use granary_fuse::OverlayMutation as M;
 use object_store::ObjectStoreExt as _;
 
 mod archive_rows;
+mod export_states;
 
 fn sealed(advanced: bool, bytes: &[u8], empty_files: usize) -> Stopped {
     let (cut, stopped) = recorded_landing(
@@ -1474,15 +1475,17 @@ fn b5_inventory(error: &crate::RecoveryCommandError) -> B5Inventory {
         .collect()
 }
 
+/// Reads every staged payload by its canonical stage ID.
 fn b5_payloads(stopped: &Stopped) -> BTreeMap<u64, Vec<u8>> {
     let input = input(&stopped.tree, &stopped.paths);
-    std::fs::read_dir(overlay_area(&stopped.paths, &input).join("staging"))
-        .unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            let id = u64::from_str_radix(entry.file_name().to_str().unwrap(), 16).unwrap();
-            let bytes = std::fs::read(entry.path()).unwrap();
-            (id, bytes.get(160..).unwrap().to_vec())
+    captured_staging(&stopped.paths, &input)
+        .into_iter()
+        .map(|(name, bytes)| {
+            let id = crate::overlay_store::stage_id(&name).unwrap();
+            (
+                id,
+                bytes.get(journal::STAGING_HEADER_LEN..).unwrap().to_vec(),
+            )
         })
         .collect()
 }

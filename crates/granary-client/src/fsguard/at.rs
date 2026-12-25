@@ -33,7 +33,7 @@ use nix::errno::Errno;
 #[cfg(not(test))]
 use nix::fcntl::renameat;
 use nix::fcntl::{AtFlags, OFlag, openat};
-use nix::sys::stat::{FileStat, Mode, fstat, fstatat, mkdirat};
+use nix::sys::stat::{FchmodatFlags, FileStat, Mode, fchmod, fchmodat, fstat, fstatat, mkdirat};
 use nix::unistd::UnlinkatFlags;
 #[cfg(not(test))]
 use nix::unistd::unlinkat;
@@ -185,6 +185,24 @@ pub(crate) fn make_directory(parent: &File, name: &OsStr, mode: Mode) -> io::Res
         Ok(()) | Err(Errno::EEXIST) => Ok(()),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Create a directory that must not exist yet and open it. The mode is exactly
+/// 0700 whatever the umask, which could otherwise keep even the owner out.
+/// The caller must hold a private parent so the new name cannot be replaced
+/// between creation and the mode change.
+pub(crate) fn create_private_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    retrying(|| mkdirat(parent, name, Mode::S_IRWXU))?;
+    retrying(|| fchmodat(parent, name, Mode::S_IRWXU, FchmodatFlags::FollowSymlink))?;
+    directory(parent, name)
+}
+
+/// Create a file that must not exist yet, with exactly mode 0600.
+pub(crate) fn create_private_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+    let file = regular_write_with_mode(parent, name, Path::new(name), true, mode)?;
+    retrying(|| fchmod(&file, mode))?;
+    Ok(file)
 }
 
 /// Create a private directory, open and check it, then run the caller's parent sync.

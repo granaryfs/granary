@@ -8,7 +8,7 @@ use super::super::{
     provenance::{History, record_paths},
     residual_inventory::ReconciliationPlan,
     snapshot::ReplayContext,
-    state::Stage,
+    state::{Span, Stage},
 };
 use super::{
     BTreeMap, BTreeSet, GrainId, Image, ImageSource, LandedProof, Namespace, OverlayEntry,
@@ -949,71 +949,41 @@ fn range(
     }
 }
 
-/// Check live extents against the witness. In the gaps, compare it with the
-/// checkpoint used by the rechunker, with zero spans and bytes past its end zero.
+/// Check every range of the replayed stage against the witness, stopping at the
+/// first difference.
 fn stage_matches(
     stage: &Stage,
     id: u64,
     read_checkpoint: &impl Fn(GrainId, u64, usize) -> Result<Vec<u8>, CoordinationError>,
     read: &impl Fn(u64, usize) -> Result<Vec<u8>, CoordinationError>,
 ) -> Result<bool, CoordinationError> {
-    let (checkpoint, checkpoint_size) = stage.checkpoint();
-    let zeros = super::super::snapshot::merge(stage.zeros.clone());
-    let mut cursor = 0;
-    let gap = |mut at, end| {
+    // History::prefix uses Namespace::fold, which retires checks crossing a truncate.
+    for (start, end, span) in stage.spans().ok_or_else(blocked)? {
+        let mut hash = codec::ExtentHasher::new(id, start, end - start);
+        let mut at = start;
         while at < end {
-            let zero = zeros.get(zeros.partition_point(|&(_, b)| b <= at));
-            let content =
-                checkpoint.filter(|_| at < checkpoint_size && zero.is_none_or(|&(a, _)| at < a));
-            let boundary = if content.is_some() {
-                zero.map_or(checkpoint_size, |&(a, _)| a.min(checkpoint_size))
-            } else {
-                zero.filter(|&&(a, _)| a <= at).map_or(end, |&(_, b)| b)
-            };
-            let n = chunk(at, end.min(boundary))?;
+            let n = chunk(at, end)?;
             let bytes = read(at, n)?;
-            let same = if let Some(content) = content {
-                read_checkpoint(content, at, n)? == bytes
-            } else {
-                bytes.iter().all(|&byte| byte == 0)
+            let same = match span {
+                Span::Write(_) => {
+                    hash.update(&bytes);
+                    true
+                }
+                Span::Checkpoint(content) => read_checkpoint(content, at, n)? == bytes,
+                Span::Zero => bytes.iter().all(|&byte| byte == 0),
             };
             if !same {
                 return Ok(false);
             }
             at = at.saturating_add(n as u64);
         }
-        Ok::<_, CoordinationError>(true)
-    };
-    for record in stage.extents.values() {
-        let Record::WriteExtent {
-            offset,
-            length,
-            check,
-            ..
-        } = record
-        else {
-            return Err(blocked());
-        };
-        // History::prefix uses Namespace::fold, which retires checks crossing a truncate.
-        let end = offset
-            .checked_add(*length)
-            .filter(|end| *end <= stage.size)
-            .ok_or_else(blocked)?;
-        if *offset < cursor || !gap(cursor, *offset)? {
-            return Ok(false);
-        }
-        let mut hash = codec::ExtentHasher::new(id, *offset, *length);
-        cursor = *offset;
-        while cursor < end {
-            let n = chunk(cursor, end)?;
-            hash.update(&read(cursor, n)?);
-            cursor = cursor.saturating_add(n as u64);
-        }
-        if hash.finalize() != *check {
+        if let Span::Write(Record::WriteExtent { check, .. }) = span
+            && hash.finalize() != *check
+        {
             return Ok(false);
         }
     }
-    gap(cursor, stage.size)
+    Ok(true)
 }
 
 fn chunk(start: u64, end: u64) -> Result<usize, CoordinationError> {

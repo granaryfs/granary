@@ -18,6 +18,7 @@ mod crash;
 mod gates;
 #[cfg(target_os = "linux")]
 mod linux;
+pub(super) mod unusable;
 
 #[expect(
     clippy::disallowed_methods,
@@ -88,6 +89,7 @@ pub(crate) fn selected_name(
     let mut walk = Walk {
         mount,
         barriers: None,
+        for_export: false,
     };
     let overlay = walk.overlay(&selected, &digest, volume).unwrap();
     let published = walk
@@ -181,7 +183,8 @@ pub(crate) fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
     result
 }
 
-fn replace_root(root: &Path, replacement: &Path) -> PathBuf {
+/// Parks a fixture directory and installs its replacement at the original path.
+pub(super) fn replace_root(root: &Path, replacement: &Path) -> PathBuf {
     let parent = fsguard::open_directory(root.parent().unwrap()).unwrap();
     let replacement_parent = fsguard::open_directory(replacement.parent().unwrap()).unwrap();
     let name = root.file_name().unwrap();
@@ -309,9 +312,9 @@ fn refuses_unchanged(root: &Path, volume: &VolumeName, plan: &Row) {
     assert_eq!(snapshot(root), before);
 }
 
-/// Set the fixture mode and check that the filesystem retained the special bits.
+/// Set the fixture mode and check that the filesystem retained all mode bits.
 #[track_caller]
-fn set_mode(file: &File, mode: u32) {
+pub(super) fn set_mode(file: &File, mode: u32) {
     use std::os::unix::fs::PermissionsExt as _;
 
     file.set_permissions(std::fs::Permissions::from_mode(mode))

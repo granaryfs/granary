@@ -5,9 +5,13 @@
 
 pub(crate) mod claims;
 mod disk;
+mod export;
 mod inventory;
 mod reconcile;
 
+#[cfg(test)]
+pub(crate) use export::read_export;
+pub use export::{OverlayExport, OverlayExportError, export_overlay};
 pub use reconcile::{ArchiveReconciliation, ReconcileRow};
 #[cfg(test)]
 pub(crate) use reconcile::{archive_publication_bindings, probe_archive_rows};
@@ -67,6 +71,8 @@ pub enum OverlayRefusal {
     Unresolved,
     /// Reconciliation found invalid or contradictory authority evidence.
     RemoteIntegrity,
+    /// The journal exceeds the offline export input limit.
+    JournalTooLarge,
 }
 
 impl OverlayRefusal {
@@ -88,6 +94,7 @@ impl OverlayRefusal {
             Self::RefusalReportsPending => "OverlayDiscardRefusalReportsPending",
             Self::Unresolved => "OverlayArchiveUnresolved",
             Self::RemoteIntegrity => "OverlayArchiveRemoteIntegrity",
+            Self::JournalTooLarge => "OverlayExportJournalTooLarge",
         }
     }
 
@@ -107,6 +114,7 @@ impl OverlayRefusal {
             Self::RefusalReportsPending,
             Self::Unresolved,
             Self::RemoteIntegrity,
+            Self::JournalTooLarge,
         ]
         .iter()
         .any(|reason| reason.as_str() == text)
@@ -159,6 +167,8 @@ pub fn discard_overlay(
     run(root, scope, volume, acknowledged, &mut |_, _| Ok(())).map_err(DiscardError)
 }
 
+type Evidence = (OverlayInventory, PublicationInventory);
+
 struct Selection {
     overlay: File,
     scope: File,
@@ -166,19 +176,22 @@ struct Selection {
     publications: Option<File>,
     publication_scope: Option<File>,
     mount: u64,
+    for_export: bool,
 }
 
 impl Selection {
+    /// Reads the held overlay and publication directories, syncing when requested.
     fn read(
         &self,
         scope: &str,
         volume: &VolumeName,
         discard: bool,
         step: Option<&mut Step<'_>>,
-    ) -> Result<(OverlayInventory, PublicationInventory), disk::Error> {
+    ) -> Result<Evidence, disk::Error> {
         let mut walk = Walk {
             mount: self.mount,
             barriers: step,
+            for_export: self.for_export,
         };
         let overlay = walk.overlay(&self.area, scope, volume)?;
         if discard && overlay.reports == ReportState::Pending {
@@ -197,6 +210,76 @@ impl Selection {
             }
         }
         Ok((overlay, publications))
+    }
+
+    /// Verifies that the intent name still refers to the held intent.
+    fn verify_intent(
+        &self,
+        intent_leaf: &OsStr,
+        intent: &File,
+        after_move: bool,
+    ) -> Result<(), disk::Error> {
+        let named = disk::at(&self.scope, intent_leaf, OFlag::empty()).map_err(|error| {
+            match disk::Error::open(&error, CHANGED) {
+                disk::Error::Io => binding_io(after_move)(error),
+                refused @ disk::Error::Refused(_) => refused,
+            }
+        })?;
+        if disk::identity(&named).map_err(binding_io(after_move))?
+            != disk::identity(intent).map_err(binding_io(after_move))?
+        {
+            return Err(CHANGED.into());
+        }
+        disk::check_intent(&named, self.mount)
+    }
+
+    /// Checks the evidence that settles outstanding refusal reports before discard.
+    fn check_discard_reports(
+        &self,
+        intent_leaf: &OsStr,
+        intent: Option<&File>,
+        evidence: &Evidence,
+    ) -> Result<(), Refusal> {
+        let (overlay, published) = evidence;
+        if let Some(intent) = intent.filter(|_| overlay.reports == ReportState::Legacy) {
+            self.verify_intent(intent_leaf, intent, false)?;
+        } else if inventory::refusal_requires_recovery(
+            self.mount,
+            &self.area,
+            &overlay.tree,
+            published,
+        )? {
+            return Err(Refusal::RefusalReportsPending);
+        }
+        Ok(())
+    }
+
+    /// Creates or reuses the discard intent and makes its name durable.
+    fn prepare_intent(
+        &self,
+        root: &RootBinding<'_>,
+        intent_leaf: &OsStr,
+        existing_intent: Option<File>,
+        step: &mut Step<'_>,
+    ) -> Result<File, Refusal> {
+        let intent = if let Some(existing) = existing_intent {
+            root.verify_root(false)?;
+            existing
+        } else {
+            durable(step, "intent create", || {
+                root.verify_root(false)?;
+                disk::at(
+                    &self.scope,
+                    intent_leaf,
+                    OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+                )
+                .map_err(|e| move_error(&e))
+            })?
+        };
+        disk::check_intent(&intent, self.mount)?;
+        sync(step, "intent file", &intent)?;
+        sync(step, "intent scope", &self.scope)?;
+        Ok(intent)
     }
 
     fn rebound(&self, root: &File, scope: &OsStr, leaf: &OsStr) -> Result<(), disk::Error> {
@@ -265,63 +348,78 @@ fn run_with_rename(
 type Tuple = ([u8; 16], [u8; 32]);
 type ReadArchive<'a> = dyn FnMut(&Selection, &Inventory, &Inventory) -> Result<(), Refusal> + 'a;
 
+type VerifySelection<'a> = dyn Fn() -> Result<(), disk::Error> + 'a;
+type ReadExport<'a> = dyn FnMut(&Store, &Selection, &Evidence, &VerifySelection<'_>) + 'a;
+
 enum Action<'a> {
     Discard(Option<Tuple>),
     Reconcile(Tuple, &'a mut ReadArchive<'a>),
+    Export(&'a mut ReadExport<'a>),
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "selection verification precedes either evidence access or the ordered discard transaction"
-)]
-fn run_selected(
-    path: &Path,
-    scope: [u8; 32],
-    volume: &VolumeName,
-    action: Action<'_>,
-    step: &mut Step<'_>,
-    rename: impl FnOnce(&File, &CString, &CString) -> io::Result<()>,
-) -> Result<Row, Refusal> {
-    let (store, root) = Store::open_existing(path).map_err(|e| match e {
-        StoreError::Locked => Refusal::Busy,
-        StoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => MISSING,
-        _ => FOREIGN,
-    })?;
-    let path = store.publication_root();
-    let mount = disk::mount(&root)?;
-    disk::protected(&root, mount, true)?;
-    let binding_io = |after_move| {
-        move |_: io::Error| {
-            if after_move {
-                disk::Error::Io
-            } else {
-                CHANGED.into()
-            }
-        }
-    };
-    let verify_root = |after_move| -> Result<(), disk::Error> {
+/// The locked root and its named location.
+struct RootBinding<'a> {
+    file: &'a File,
+    path: &'a Path,
+    mount: u64,
+}
+
+impl RootBinding<'_> {
+    /// Verifies that the store path still names the protected root.
+    fn verify_root(&self, after_move: bool) -> Result<(), disk::Error> {
         // Check the held descriptor even if lost custody now blocks the reopen.
-        disk::protected(&root, mount, true)?;
+        disk::protected(self.file, self.mount, true)?;
         // Reopen the absolute path to verify the root's visible binding.
-        let reopened = disk::at(&root, path.as_os_str(), OFlag::O_DIRECTORY).map_err(|error| {
-            match error.raw_os_error() {
-                Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR) => CHANGED.into(),
-                _ => binding_io(after_move)(error),
-            }
-        })?;
+        let reopened =
+            disk::at(self.file, self.path.as_os_str(), OFlag::O_DIRECTORY).map_err(|error| {
+                match error.raw_os_error() {
+                    Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR) => CHANGED.into(),
+                    _ => binding_io(after_move)(error),
+                }
+            })?;
         if disk::identity(&reopened).map_err(binding_io(after_move))?
-            != disk::identity(&root).map_err(binding_io(after_move))?
+            != disk::identity(self.file).map_err(binding_io(after_move))?
         {
             return Err(CHANGED.into());
         }
-        disk::protected(&reopened, mount, true)?;
+        disk::protected(&reopened, self.mount, true)?;
         Ok(())
-    };
-    let overlay = disk::directory(&root, OsStr::new("overlay"), mount)?.ok_or(MISSING)?;
-    let claims = claims::scan_locked(&overlay, mount)?;
-    let scope_text = hex(&scope);
-    let scope_leaf = OsStr::new(&scope_text);
-    let claim = claims.get(volume);
+    }
+}
+
+/// Classifies an I/O error while checking a binding, with the transaction's phase.
+fn binding_io(after_move: bool) -> impl Fn(io::Error) -> disk::Error {
+    move |_| {
+        if after_move {
+            disk::Error::Io
+        } else {
+            CHANGED.into()
+        }
+    }
+}
+
+/// Held directories and the claim used to admit their selection.
+struct SelectedArea {
+    selection: Selection,
+    claim: Option<claims::Claim>,
+    source: String,
+    existing_intent: Option<File>,
+    acknowledged: Option<Tuple>,
+}
+
+/// Opens the named selection and checks the claim required by the action.
+fn select(
+    root: &RootBinding<'_>,
+    scope_text: &str,
+    volume: &VolumeName,
+    action: &Action<'_>,
+) -> Result<SelectedArea, Refusal> {
+    let mount = root.mount;
+    let overlay = disk::directory(root.file, OsStr::new("overlay"), mount)?.ok_or(MISSING)?;
+    let mut claims = claims::scan_locked(&overlay, mount)?;
+    let scope_leaf = OsStr::new(scope_text);
+    let selected_claim = claims.remove(volume);
+    let claim = selected_claim.as_ref();
     if claim.is_some_and(|c| c.scope != scope_text) {
         return Err(CHANGED);
     }
@@ -336,17 +434,16 @@ fn run_selected(
     }
     let parent = disk::directory(&overlay, scope_leaf, mount)?.ok_or(MISSING)?;
     let archived = claim.and_then(|c| c.archive.as_ref());
-    let archive_leaf = archived.map(|a| a.leaf(false));
-    let source = archive_leaf.as_deref().map_or(live, OsStr::new);
+    let source = archived.map_or_else(|| volume.as_str().to_owned(), |name| name.leaf(false));
     if archived.is_some() && disk::directory(&parent, live, mount)?.is_some() {
         return Err(COLLISION);
     }
-    let area = disk::directory(&parent, source, mount)?.ok_or(if claim.is_some() {
+    let area = disk::directory(&parent, OsStr::new(&source), mount)?.ok_or(if claim.is_some() {
         AMBIGUOUS
     } else {
         MISSING
     })?;
-    let acknowledged = match &action {
+    let acknowledged = match action {
         Action::Discard(tuple) => *tuple,
         Action::Reconcile(tuple, _) => {
             let intent = claim.and_then(|c| c.intent.as_ref()).ok_or(NOT_ELIGIBLE)?;
@@ -358,8 +455,14 @@ fn run_selected(
             }
             Some(*tuple)
         }
+        Action::Export(_) => {
+            if claim.is_some() && archived.is_none() {
+                return Err(Refusal::Pending);
+            }
+            None
+        }
     };
-    let publications = disk::directory(&root, OsStr::new("publications"), mount)?;
+    let publications = disk::directory(root.file, OsStr::new("publications"), mount)?;
     let publication_scope = publications
         .as_ref()
         .map(|p| disk::directory(p, scope_leaf, mount))
@@ -372,6 +475,7 @@ fn run_selected(
         publications,
         publication_scope,
         mount,
+        for_export: matches!(action, Action::Export(_)),
     };
     let existing_intent = claim
         .and_then(|c| c.intent.as_ref())
@@ -386,6 +490,43 @@ fn run_selected(
             Ok(file)
         })
         .transpose()?;
+    Ok(SelectedArea {
+        selection,
+        claim: selected_claim,
+        source,
+        existing_intent,
+        acknowledged,
+    })
+}
+
+/// Validates the locked selection, then reads its evidence or runs the discard transaction.
+fn run_selected(
+    path: &Path,
+    scope: [u8; 32],
+    volume: &VolumeName,
+    action: Action<'_>,
+    step: &mut Step<'_>,
+    rename: impl FnOnce(&File, &CString, &CString) -> io::Result<()>,
+) -> Result<Row, Refusal> {
+    let (store, root) = Store::open_existing(path).map_err(|e| match e {
+        StoreError::Locked => Refusal::Busy,
+        StoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => MISSING,
+        _ => FOREIGN,
+    })?;
+    let root = RootBinding {
+        file: &root,
+        path: store.publication_root(),
+        mount: disk::mount(&root)?,
+    };
+    disk::protected(root.file, root.mount, true)?;
+    let scope_text = hex(&scope);
+    let scope_leaf = OsStr::new(&scope_text);
+    let selected = select(&root, &scope_text, volume, &action)?;
+    let selection = &selected.selection;
+    let claim = selected.claim.as_ref();
+    let archived = claim.and_then(|c| c.archive.as_ref());
+    let source = OsStr::new(&selected.source);
+    let acknowledged = selected.acknowledged;
     let initial = selection.read(
         &scope_text,
         volume,
@@ -395,11 +536,17 @@ fn run_selected(
     let (overlay, published) = &initial;
     let tree = &overlay.tree;
     let writer = overlay.writer;
-    if claim.is_none() && !overlay.retained && !published.retained {
+    // A walk that notes unusable files leaves `retained` unset for them, so an
+    // export decides for itself what counts as local work.
+    if !matches!(&action, Action::Export(_))
+        && claim.is_none()
+        && !overlay.retained
+        && !published.retained
+    {
         return Err(NOT_ELIGIBLE);
     }
     let incarnation = incarnation(
-        path.as_os_str().as_bytes(),
+        root.path.as_os_str().as_bytes(),
         &scope,
         volume,
         &writer,
@@ -419,7 +566,7 @@ fn run_selected(
     {
         return Err(CHANGED);
     }
-    let mut row = Row {
+    let row = Row {
         scope,
         name,
         bytes: tree.bytes,
@@ -429,75 +576,74 @@ fn run_selected(
             (None, None) => Outcome::Live(tree.files),
         },
     };
-    verify_root(false)?;
-    selection.rebound(&root, scope_leaf, source)?;
-    if let Action::Reconcile(_, read) = action {
-        read(&selection, tree, &published.tree)?;
-        return Ok(row);
+    let verify = || {
+        root.verify_root(false)?;
+        selection.rebound(root.file, scope_leaf, source)
+    };
+    verify()?;
+    match action {
+        Action::Discard(_) => {}
+        Action::Reconcile(_, read) => {
+            read(selection, tree, &published.tree)?;
+            return Ok(row);
+        }
+        Action::Export(read) => {
+            read(&store, selection, &initial, &verify);
+            return Ok(row);
+        }
     }
+    discard_selected(selected, &root, &scope_text, &initial, row, step, rename)
+}
+
+/// Durably renames the acknowledged selection and checks the archived binding.
+fn discard_selected(
+    selected: SelectedArea,
+    root: &RootBinding<'_>,
+    scope_text: &str,
+    initial: &Evidence,
+    mut row: Row,
+    step: &mut Step<'_>,
+    rename: impl FnOnce(&File, &CString, &CString) -> io::Result<()>,
+) -> Result<Row, Refusal> {
+    let SelectedArea {
+        selection,
+        claim,
+        source,
+        existing_intent,
+        acknowledged,
+    } = selected;
+    let mount = root.mount;
+    let scope_leaf = OsStr::new(scope_text);
+    let source = OsStr::new(&source);
+    let volume = &row.name.volume;
+    let live = OsStr::new(volume.as_str());
+    let archived = claim.is_some_and(|c| c.archive.is_some());
     let intent_name = row.name.leaf(true);
     let intent_leaf = OsStr::new(&intent_name);
-    let verify_intent = |intent: &File, after_move| -> Result<(), disk::Error> {
-        let named = disk::at(&selection.scope, intent_leaf, OFlag::empty()).map_err(|error| {
-            match disk::Error::open(&error, CHANGED) {
-                disk::Error::Io => binding_io(after_move)(error),
-                refused @ disk::Error::Refused(_) => refused,
-            }
-        })?;
-        if disk::identity(&named).map_err(binding_io(after_move))?
-            != disk::identity(intent).map_err(binding_io(after_move))?
-        {
-            return Err(CHANGED.into());
-        }
-        disk::check_intent(&named, mount)
-    };
-    if let Some(intent) = existing_intent
-        .as_ref()
-        .filter(|_| overlay.reports == ReportState::Legacy)
-    {
-        verify_intent(intent, false)?;
-    } else if inventory::refusal_requires_recovery(mount, &selection.area, tree, published)? {
-        return Err(Refusal::RefusalReportsPending);
-    }
+    selection.check_discard_reports(intent_leaf, existing_intent.as_ref(), initial)?;
     if acknowledged.is_none() {
         return Ok(row);
     }
 
-    if selection.read(&scope_text, volume, true, Some(step))? != initial {
+    if selection.read(scope_text, volume, true, Some(step))? != *initial {
         return Err(CHANGED);
     }
-    sync(step, "store root", &root)?;
-    if selection.read(&scope_text, volume, true, None)? != initial {
+    sync(step, "store root", root.file)?;
+    if selection.read(scope_text, volume, true, None)? != *initial {
         return Err(CHANGED);
     }
-    selection.rebound(&root, scope_leaf, source)?;
-    let intent = if let Some(existing) = existing_intent {
-        verify_root(false)?;
-        existing
-    } else {
-        durable(step, "intent create", || {
-            verify_root(false)?;
-            disk::at(
-                &selection.scope,
-                intent_leaf,
-                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
-            )
-            .map_err(|e| move_error(&e))
-        })?
-    };
-    disk::check_intent(&intent, mount)?;
-    sync(step, "intent file", &intent)?;
-    sync(step, "intent scope", &selection.scope)?;
+    selection.rebound(root.file, scope_leaf, source)?;
+    let intent = selection.prepare_intent(root, intent_leaf, existing_intent, step)?;
 
     let archive_name = row.name.leaf(false);
     let target = OsStr::new(&archive_name);
-    if archived.is_none() {
+    if !archived {
         let from = CString::new(live.as_bytes()).map_err(|_| FOREIGN)?;
         let to = CString::new(target.as_bytes()).map_err(|_| FOREIGN)?;
         durable(step, "rename", || {
-            verify_root(false)?;
-            selection.rebound(&root, scope_leaf, source)?;
-            verify_intent(&intent, false)?;
+            root.verify_root(false)?;
+            selection.rebound(root.file, scope_leaf, source)?;
+            selection.verify_intent(intent_leaf, &intent, false)?;
             rename(&selection.scope, &from, &to).map_err(|error| match error.raw_os_error() {
                 Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => UNSUPPORTED,
                 _ => move_error(&error),
@@ -513,7 +659,7 @@ fn run_selected(
         return Err(CHANGED);
     }
     selection
-        .rebound(&root, scope_leaf, target)
+        .rebound(root.file, scope_leaf, target)
         .map_err(disk::Error::after_move)?;
     if disk::directory(&selection.scope, live, mount)
         .map_err(disk::Error::after_move)?
@@ -523,19 +669,21 @@ fn run_selected(
     }
     sync(step, "archive", &moved)?;
     sync(step, "archive scope", &selection.scope)?;
-    verify_root(true).map_err(disk::Error::after_move)?;
+    root.verify_root(true).map_err(disk::Error::after_move)?;
     selection
-        .rebound(&root, scope_leaf, target)
+        .rebound(root.file, scope_leaf, target)
         .map_err(disk::Error::after_move)?;
-    verify_intent(&intent, true).map_err(disk::Error::after_move)?;
+    selection
+        .verify_intent(intent_leaf, &intent, true)
+        .map_err(disk::Error::after_move)?;
     if selection
-        .read(&scope_text, volume, true, None)
+        .read(scope_text, volume, true, None)
         .map_err(disk::Error::after_move)?
-        != initial
+        != *initial
     {
         return Err(CHANGED);
     }
-    row.outcome = if archived.is_some() {
+    row.outcome = if archived {
         Outcome::AlreadyArchived
     } else {
         Outcome::Moved

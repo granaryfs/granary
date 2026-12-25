@@ -99,6 +99,9 @@ pub const STAGING_MARK_LEN: usize = 8 + GRAIN_ID_BINARY_LEN + 8 + CHECK_LEN;
 pub const STAGING_MARK_RANGE: std::ops::Range<usize> = MARK_OFFSET..MARK_OFFSET + STAGING_MARK_LEN;
 
 const WRITER_FIXED_LEN: usize = 8 + 2 + 2 + WRITER_ID_LEN + 8 + 1 + CHECK_LEN;
+
+/// Maximum encoded length of a writer record with a valid volume name.
+pub const WRITER_RECORD_MAX: usize = WRITER_FIXED_LEN + VOLUME_NAME_MAX;
 pub(crate) const STAGING_IDENTITY_LEN: usize = 8 + 2 + 2 + WRITER_ID_LEN + 8;
 pub(crate) const MARK_OFFSET: usize = STAGING_IDENTITY_LEN + CHECK_LEN;
 

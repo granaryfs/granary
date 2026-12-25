@@ -7,7 +7,10 @@
 mod tests;
 
 use super::OverlayError;
-use granary_core::{hash::GrainId, manifest::FileGrains};
+use granary_core::{
+    hash::GrainId,
+    manifest::{FileGrains, GRAIN_UNPACKED_MAX},
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 const METADATA_BYTES: usize = 16_777_216;
@@ -28,9 +31,18 @@ pub(crate) struct VerifiedRangeCache {
     grains: BTreeMap<(GrainId, u32), Arc<[u8]>>,
     metadata_bytes: usize,
     grain_bytes: usize,
+    grain_budget: Option<usize>,
 }
 
 impl VerifiedRangeCache {
+    /// Creates a cache that can hold one maximum-size grain and its entry.
+    pub(crate) fn with_max_grain() -> Self {
+        Self {
+            grain_budget: Some(GRAIN_UNPACKED_MAX as usize + ENTRY_OVERHEAD),
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn generation_for_test(&mut self, generation: u64) {
         self.generation = generation;
@@ -121,17 +133,18 @@ impl VerifiedRangeCache {
     }
 
     pub(crate) fn insert_grain(&mut self, id: GrainId, length: u32, bytes: Arc<[u8]>) {
+        let budget = self.grain_budget.unwrap_or(GRAIN_BYTES);
         let Some(charge) = bytes
             .len()
             .checked_add(ENTRY_OVERHEAD)
-            .filter(|n| *n <= GRAIN_BYTES)
+            .filter(|n| *n <= budget)
         else {
             return;
         };
         if let Some(old) = self.grains.remove(&(id, length)) {
             self.grain_bytes -= old.len() + ENTRY_OVERHEAD;
         }
-        while self.grain_bytes > GRAIN_BYTES - charge {
+        while self.grain_bytes > budget - charge {
             let Some((_, old)) = self.grains.pop_first() else {
                 return;
             };

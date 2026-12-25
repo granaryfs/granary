@@ -27,7 +27,9 @@ pub(super) struct Inventory {
     pub entries: Vec<InventoryEntry>,
     pub bytes: u64,
     pub files: u64,
-    identities: Vec<(u64, u64)>,
+    pub identities: Vec<(u64, u64)>,
+    /// Files whose content is unusable, when the walk notes them.
+    pub unusable: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +82,8 @@ pub(super) fn sync(step: &mut Step<'_>, label: &str, file: &File) -> Result<(), 
 pub(super) struct Walk<'a, 'b> {
     pub mount: u64,
     pub barriers: Option<&'a mut Step<'b>>,
+    /// Use export inventory rules, including the journal limit and unusable-file findings.
+    pub for_export: bool,
 }
 
 /// Ownership is settled after readiness or a completed release, with no fence.
@@ -97,13 +101,82 @@ fn carrier_is_settled(carrier: &o::Carrier, writer: &WriterRecord) -> bool {
             .all(|p| p.terminal && p.answered && !p.answer.is_empty() && p.context.is_empty())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static JOURNAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Hashes a file and keeps a prefix, checking length, link count and change time.
+fn read_inventory_file(
+    file: &mut File,
+    links: u64,
+    keep: usize,
+    listing: Option<&UnmergedPath>,
+    export_journal: bool,
+) -> Result<(Vec<u8>, u64, [u8; 32]), disk::Error> {
+    let mut check =
+        listing.map(|p| j::ResidualPayloadHasher::new(p.file.stage_id, p.file.local_size));
+    let mut hasher = GrainIdHasher::new(HashAlgorithm::Blake3);
+    let mut prefix = Vec::new();
+    let mut length = 0u64;
+    let mut buffer = [0; 8192];
+    let m = file.metadata().map_err(|_| disk::Error::Io)?;
+    if export_journal && m.len() > j::JOURNAL_MAX as u64 {
+        return Err(Refusal::JournalTooLarge.into());
+    }
+    loop {
+        #[cfg(test)]
+        if export_journal {
+            JOURNAL_READS.set(JOURNAL_READS.get() + 1);
+        }
+        let count = file.read(&mut buffer).map_err(|_| disk::Error::Io)?;
+        let Some(bytes) = buffer.get(..count).filter(|b| !b.is_empty()) else {
+            break;
+        };
+        let skip =
+            j::STAGING_HEADER_LEN.saturating_sub(usize::try_from(length).unwrap_or(usize::MAX));
+        if let Some(check) = &mut check
+            && let Some(payload) = bytes.get(skip..)
+        {
+            check.update(payload);
+        }
+        length = length
+            .checked_add(count as u64)
+            .filter(|n| *n <= m.len())
+            .ok_or(FOREIGN)?;
+        hasher.update(bytes);
+        let needed = keep.saturating_sub(prefix.len()).min(count);
+        prefix.extend_from_slice(bytes.get(..needed).ok_or(FOREIGN)?);
+    }
+    let end = file.metadata().map_err(|_| disk::Error::Io)?;
+    if length != m.len()
+        || end.len() != length
+        || end.nlink() != links
+        || (end.ctime(), end.ctime_nsec()) != (m.ctime(), m.ctime_nsec())
+    {
+        return Err(FOREIGN.into());
+    }
+    if let Some(listing) = listing {
+        crate::overlay_store::validate_unmerged_payload(
+            &prefix,
+            length,
+            check.as_ref().map(j::ResidualPayloadHasher::finalize),
+            listing,
+        )
+        .map_err(|_| FOREIGN)?;
+    }
+    Ok((prefix, length, *hasher.finalize().digest()))
+}
+
 impl Walk<'_, '_> {
+    /// Rereads a file and compares its bytes against the selected inventory.
     pub(super) fn bound_file(
         mount: u64,
         dir: &File,
         leaf: &str,
         max: usize,
         inventory: &Inventory,
+        for_export: bool,
     ) -> Result<Option<Vec<u8>>, disk::Error> {
         let Ok(index) = inventory
             .entries
@@ -115,6 +188,7 @@ impl Walk<'_, '_> {
         let bytes = Walk {
             mount,
             barriers: None,
+            for_export,
         }
         .file(dir, leaf, leaf.into(), max + 1, &mut actual, None)?;
         if actual.entries.first() != inventory.entries.get(index) {
@@ -123,6 +197,16 @@ impl Walk<'_, '_> {
         Ok(Some(bytes))
     }
 
+    /// Refuse a file for its content, or note it when the walk allows that.
+    fn unusable(&self, name: &str, inventory: &mut Inventory) -> Result<(), Refusal> {
+        if !self.for_export {
+            return Err(FOREIGN);
+        }
+        inventory.unusable.push(name.to_owned());
+        Ok(())
+    }
+
+    /// Opens a protected file and adds its bytes and identity to the inventory.
     fn file(
         &mut self,
         directory: &File,
@@ -159,60 +243,17 @@ impl Walk<'_, '_> {
         } else {
             None
         };
-        let mut check = listing
-            .as_ref()
-            .map(|p| j::ResidualPayloadHasher::new(p.file.stage_id, p.file.local_size));
-        let mut hasher = GrainIdHasher::new(HashAlgorithm::Blake3);
-        let mut prefix = Vec::new();
-        let mut length = 0u64;
-        let mut buffer = [0; 8192];
-        let m = file.metadata().map_err(|_| disk::Error::Io)?;
-        loop {
-            let count = file.read(&mut buffer).map_err(|_| disk::Error::Io)?;
-            let Some(bytes) = buffer.get(..count).filter(|b| !b.is_empty()) else {
-                break;
-            };
-            let skip =
-                j::STAGING_HEADER_LEN.saturating_sub(usize::try_from(length).unwrap_or(usize::MAX));
-            if let Some(check) = &mut check
-                && let Some(payload) = bytes.get(skip..)
-            {
-                check.update(payload);
-            }
-            length = length
-                .checked_add(count as u64)
-                .filter(|n| *n <= m.len())
-                .ok_or(FOREIGN)?;
-            hasher.update(bytes);
-            let needed = keep.saturating_sub(prefix.len()).min(count);
-            prefix.extend_from_slice(bytes.get(..needed).ok_or(FOREIGN)?);
-        }
-        let end = file.metadata().map_err(|_| disk::Error::Io)?;
-        if length != m.len()
-            || end.len() != length
-            || end.nlink() != links
-            || (end.ctime(), end.ctime_nsec()) != (m.ctime(), m.ctime_nsec())
-        {
-            return Err(FOREIGN.into());
-        }
-        if let Some(listing) = &listing {
-            crate::overlay_store::validate_unmerged_payload(
-                &prefix,
-                length,
-                check.as_ref().map(j::ResidualPayloadHasher::finalize),
-                listing,
-            )
-            .map_err(|_| FOREIGN)?;
-        }
+        let export_journal = self.for_export && relative == "journal";
+        let (prefix, length, digest) =
+            read_inventory_file(&mut file, links, keep, listing.as_ref(), export_journal)?;
         if let Some(step) = self.barriers.as_deref_mut() {
             sync(step, &relative, &file)?;
         }
         inventory.bytes = inventory.bytes.checked_add(length).ok_or(FOREIGN)?;
         inventory.files = inventory.files.checked_add(1).ok_or(FOREIGN)?;
-        inventory.entries.push((
-            relative.into_bytes(),
-            Some((length, *hasher.finalize().digest())),
-        ));
+        inventory
+            .entries
+            .push((relative.into_bytes(), Some((length, digest))));
         inventory.identities.push(inode);
         Ok(prefix)
     }
@@ -280,16 +321,16 @@ impl Walk<'_, '_> {
                         &mut inventory,
                         None,
                     )?;
-                    let c = o::decode(&bytes).map_err(|_| FOREIGN)?;
-                    if &c.volume != volume
-                        || c.scope.digest().map_err(|_| FOREIGN)? != scope
-                        || c.writer != writer.writer
-                        || writer.ceiling < c.allocated.max(c.sent)
-                    {
-                        return Err(FOREIGN.into());
+                    carrier = o::decode(&bytes).ok().filter(|c| {
+                        &c.volume == volume
+                            && c.scope.digest().is_ok_and(|digest| digest == scope)
+                            && c.writer == writer.writer
+                            && writer.ceiling >= c.allocated.max(c.sent)
+                    });
+                    match &carrier {
+                        Some(c) => retained |= !carrier_is_settled(c, &writer),
+                        None => self.unusable("ownership", &mut inventory)?,
                     }
-                    retained |= !carrier_is_settled(&c, &writer);
-                    carrier = Some(c);
                 }
                 _ => return Err(FOREIGN.into()),
             }
@@ -375,7 +416,8 @@ impl Walk<'_, '_> {
                     && StagingHeader::decode(&bytes)
                         .is_ok_and(|h| h.writer != writer || h.stage_id != id)
             };
-            if misbound {
+            // The export reports a misbound staging file by its stage.
+            if misbound && !(self.for_export && area == "staging") {
                 return Err(FOREIGN.into());
             }
         }
@@ -414,15 +456,16 @@ impl Walk<'_, '_> {
                 None,
             )?;
             if canonical {
-                let record = p::decode(&bytes).map_err(|_| FOREIGN)?;
-                if &record.volume != volume
-                    || record.scope.digest().map_err(|_| FOREIGN)? != scope
-                    || archive
-                        .as_ref()
-                        .is_some_and(|a| a.publication_id != record.publication_id)
-                {
-                    return Err(FOREIGN.into());
-                }
+                let Some(record) = p::decode(&bytes).ok().filter(|record| {
+                    &record.volume == volume
+                        && record.scope.digest().is_ok_and(|digest| digest == scope)
+                        && archive
+                            .as_ref()
+                            .is_none_or(|a| a.publication_id == record.publication_id)
+                }) else {
+                    self.unusable(&format!("publications/{leaf}"), &mut inventory.tree)?;
+                    continue;
+                };
                 if archive.is_some() && crate::recovery::reportable_refusal(&record).is_some() {
                     inventory.refusal_archives.insert((
                         record.publication_id,
@@ -446,7 +489,7 @@ pub(super) fn refusal_requires_recovery(
         return Ok(false);
     }
     let bytes =
-        Walk::bound_file(mount, area, "journal", j::JOURNAL_MAX, overlay)?.ok_or(MISSING)?;
+        Walk::bound_file(mount, area, "journal", j::JOURNAL_MAX, overlay, false)?.ok_or(MISSING)?;
     let mut matching = BTreeSet::new();
     // A complete scan is needed to rule out a boundary for a reportable
     // archive. Damage before the boundary can hide it from the callback.

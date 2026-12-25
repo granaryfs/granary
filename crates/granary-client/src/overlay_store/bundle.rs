@@ -353,6 +353,7 @@ pub(super) const REFUSAL_GROUPS: &[(Option<BundleRefusal>, &[&str])] = &[
             "sync graph missing",
             "sync graph underflow",
             "sync projection admission",
+            "too large to rebuild",
             "truncate size",
             "unmerged capacity",
             "unmerged custody deadline",

@@ -14,17 +14,17 @@ use super::{
 use granary_core::{hash::GrainId, secure_random::SecureRandom};
 use std::collections::BTreeSet;
 
-#[derive(Default)]
-struct StageReplay {
+#[derive(Default, Clone)]
+pub(super) struct StageReplay {
     extent_seqs: BTreeMap<u64, u64>,
     synced_seq: u64,
-    size_peak: u64,
+    pub(super) size_peak: u64,
     // The stage's first extent, truncate or rollback in this journal. A
     // `file-synced` does not move it: its mark is the file as the fsync
     // captured it, before the record, and a write between the two is not in it.
     first_payload: Option<u64>,
     rollback_report: Option<(u64, u64, u64)>,
-    mirrored_mark: Option<SyncedMark>,
+    pub(super) mirrored_mark: Option<SyncedMark>,
 }
 
 /// One staged file in the list that a refused recovery prints.
@@ -36,6 +36,7 @@ pub(crate) struct RecoveryStageRow {
 }
 
 impl StageReplay {
+    /// Tracks surviving write sequences and stage sizes after a record is applied.
     fn fold(&mut self, seq: u64, record: &Record, stage: &Stage, prior_size: u64) {
         match record {
             Record::WriteExtent { offset, .. } => {
@@ -54,21 +55,31 @@ impl StageReplay {
             }
             Record::FileSynced { .. } => {
                 self.synced_seq = seq;
-                // Later writes can already have passed the capture size.
-                // PendingShrink keeps this size at or above every outstanding capture's size.
-                self.size_peak = stage.size;
+                self.note_size(record, stage.size, prior_size);
                 self.rollback_report = None;
                 return;
             }
             _ => return,
         }
-        self.size_peak = self.size_peak.max(prior_size).max(stage.size);
+        self.note_size(record, stage.size, prior_size);
         self.first_payload.get_or_insert(seq);
         self.extent_seqs
             .retain(|offset, _| stage.extents.contains_key(offset));
     }
 
-    fn extent_anchor(&self, stage: &super::state::Stage) -> Option<(GrainId, u64)> {
+    /// Track the size bound for a header mark without tracking extent sequences.
+    pub(super) fn note_size(&mut self, record: &Record, size: u64, prior_size: u64) {
+        self.size_peak = if matches!(record, Record::FileSynced { .. }) {
+            // Later writes can already have passed the capture size.
+            // PendingShrink keeps this size at or above every outstanding capture's size.
+            size
+        } else {
+            self.size_peak.max(prior_size).max(size)
+        };
+    }
+
+    /// What can restore a recorded write that the staging file no longer holds.
+    pub(super) fn extent_anchor(&self, stage: &super::state::Stage) -> Option<(GrainId, u64)> {
         let (content, size) = self.mirrored_mark.map_or_else(
             || stage.checkpoint(),
             |mark| (Some(mark.content), mark.synced_size),
@@ -77,11 +88,56 @@ impl StageReplay {
     }
 }
 
+/// How a replay uses the mark in the header of a stage's own staging file.
+pub(super) enum HeaderMark {
+    /// The journal has a receipt of the same or a later generation.
+    Older,
+    /// The mark is the stage's checkpoint.
+    Checkpoint,
+    /// A short live extent can authenticate the bytes of a mark that is newer
+    /// than a rollback. The mark alone cannot supersede the baseline as a
+    /// capture checkpoint.
+    Mirror,
+}
+
+/// Decide how a replay uses a header mark. `size_peak` is the largest size the
+/// stage had since its last receipt.
+///
+/// # Errors
+/// Refuses a mark that contradicts the journal, without a failure event.
+pub(super) fn classify_header_mark(
+    stage: &Stage,
+    mark: SyncedMark,
+    size_peak: u64,
+) -> Result<HeaderMark, OverlayError> {
+    match stage.mark {
+        Some(old) if old.generation == mark.generation && old != mark => {
+            Err(OverlayError::Refused("equal mark conflict"))
+        }
+        Some(old) if old.generation >= mark.generation => Ok(HeaderMark::Older),
+        _ if !stage.agrees_with(mark) && mark.synced_size > size_peak => {
+            Err(OverlayError::Refused("synced mark beyond journal"))
+        }
+        _ if stage.rollback.is_some() => Ok(HeaderMark::Mirror),
+        _ => Ok(HeaderMark::Checkpoint),
+    }
+}
+
+/// Classifies a header mark and reports a refusal during writer recovery.
+fn header_mark(
+    stage: &Stage,
+    mark: SyncedMark,
+    size_peak: u64,
+) -> Result<HeaderMark, OverlayError> {
+    classify_header_mark(stage, mark, size_peak).inspect_err(|_| OverlayError::report_refusal())
+}
+
 fn extent_above_acknowledgements(seq: u64, synced: u64, through: u64) -> bool {
     seq > synced && seq > through
 }
 
-enum LiveExtentFailure {
+/// Why the bytes of a recorded live extent could not be verified.
+pub(super) enum LiveExtentFailure {
     MissingAnchor,
     BeyondAnchor,
     RefetchedMismatch,
@@ -89,12 +145,19 @@ enum LiveExtentFailure {
 }
 
 impl LiveExtentFailure {
+    /// Reports a failed extent check during writer recovery.
     fn refusal(self) -> OverlayError {
+        OverlayError::report_refusal();
+        self.error()
+    }
+
+    /// Gives the refusal of the failed extent check without a failure event.
+    pub(super) const fn error(self) -> OverlayError {
         match self {
-            Self::MissingAnchor => OverlayError::refused("short live extent without anchor"),
-            Self::BeyondAnchor => OverlayError::refused("short live extent beyond anchor"),
-            Self::RefetchedMismatch => OverlayError::refused("refetched extent mismatch"),
-            Self::Mismatch => OverlayError::refused("live extent mismatch"),
+            Self::MissingAnchor => OverlayError::Refused("short live extent without anchor"),
+            Self::BeyondAnchor => OverlayError::Refused("short live extent beyond anchor"),
+            Self::RefetchedMismatch => OverlayError::Refused("refetched extent mismatch"),
+            Self::Mismatch => OverlayError::Refused("live extent mismatch"),
         }
     }
 }
@@ -779,32 +842,17 @@ impl<P: OverlayIo> OverlayStore<P> {
                                 .stages
                                 .get_mut(&id)
                                 .ok_or_else(|| OverlayError::refused("named stage missing"))?;
-                            let agrees = stage.agrees_with(mark);
-                            if !agrees {
+                            if !stage.agrees_with(mark) {
                                 unmatched_marks.insert(id);
                             }
-                            match stage.mark {
-                                Some(old) if old.generation == mark.generation && old != mark => {
-                                    return Err(OverlayError::refused("equal mark conflict"));
-                                }
-                                Some(old) if old.generation >= mark.generation => {}
-                                _ => {
-                                    let peak = evidence
-                                        .get(&id)
-                                        .map_or(stage.size, |proof| proof.size_peak);
-                                    if !agrees && mark.synced_size > peak {
-                                        return Err(OverlayError::refused(
-                                            "synced mark beyond journal",
-                                        ));
-                                    }
-                                    if stage.rollback.is_some() {
-                                        // A short live extent can authenticate a newer mirror's
-                                        // bytes. The mirror alone cannot supersede the baseline
-                                        // as a capture checkpoint.
-                                        evidence.entry(id).or_default().mirrored_mark = Some(mark);
-                                    } else {
-                                        stage.mark = Some(mark);
-                                    }
+                            let peak = evidence
+                                .get(&id)
+                                .map_or(stage.size, |proof| proof.size_peak);
+                            match header_mark(stage, mark, peak)? {
+                                HeaderMark::Older => {}
+                                HeaderMark::Checkpoint => stage.mark = Some(mark),
+                                HeaderMark::Mirror => {
+                                    evidence.entry(id).or_default().mirrored_mark = Some(mark);
                                 }
                             }
                         }
@@ -1265,35 +1313,43 @@ impl<P: OverlayIo> OverlayStore<P> {
             .checked_add(160)
             .ok_or_else(|| OverlayError::refused("live extent bounds"))?;
         if self.io.length(&self.stage_path(id))?.unwrap_or(0) < stage_end {
-            let Some((content, anchor_size)) = anchor else {
-                return Ok(Some(LiveExtentFailure::MissingAnchor));
+            let mut read = |content, offset, length| {
+                replay_verified(source, content, offset, length, &self.faults)
             };
-            if end > anchor_size {
-                return Ok(Some(LiveExtentFailure::BeyondAnchor));
-            }
-            let mut fetched = Vec::with_capacity(usize_bound(*length)?);
-            let mut cursor = *offset;
-            while cursor < end {
-                let n = usize_bound((end - cursor).min(BUFFER as u64))?;
-                fetched.extend_from_slice(&replay_verified(
-                    source,
-                    content,
-                    cursor,
-                    n,
-                    &self.faults,
-                )?);
-                cursor = cursor
-                    .checked_add(n as u64)
-                    .ok_or_else(|| OverlayError::refused("live extent bounds"))?;
-            }
-            if codec::extent_check(id, *offset, &fetched) != *check {
-                return Ok(Some(LiveExtentFailure::RefetchedMismatch));
-            }
+            return Ok(anchored_extent(id, anchor, (*offset, end), check, &mut read)?.err());
         } else if self.check_extent(id, extent)?.is_none() {
             return Ok(Some(LiveExtentFailure::Mismatch));
         }
         Ok(None)
     }
+}
+
+/// Read a recorded write that the staging file no longer holds from its anchor
+/// and check it. The outer error is a failed read.
+pub(super) fn anchored_extent(
+    id: u64,
+    anchor: Option<(GrainId, u64)>,
+    (offset, end): (u64, u64),
+    check: &[u8; codec::CHECK_LEN],
+    read: &mut impl FnMut(GrainId, u64, usize) -> Result<Vec<u8>, OverlayError>,
+) -> Result<Result<Vec<u8>, LiveExtentFailure>, OverlayError> {
+    let Some((content, anchor_size)) = anchor else {
+        return Ok(Err(LiveExtentFailure::MissingAnchor));
+    };
+    if end > anchor_size {
+        return Ok(Err(LiveExtentFailure::BeyondAnchor));
+    }
+    let mut fetched = Vec::with_capacity(usize_bound(end - offset)?);
+    let mut cursor = offset;
+    while cursor < end {
+        let n = usize_bound((end - cursor).min(BUFFER as u64))?;
+        fetched.extend_from_slice(&read(content, cursor, n)?);
+        cursor += n as u64;
+    }
+    if codec::extent_check(id, offset, &fetched) != *check {
+        return Ok(Err(LiveExtentFailure::RefetchedMismatch));
+    }
+    Ok(Ok(fetched))
 }
 
 fn replay_verified(

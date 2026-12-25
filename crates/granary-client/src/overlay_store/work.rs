@@ -26,6 +26,7 @@ pub(crate) struct StorageWork {
 }
 
 std::thread_local! {
+    pub(super) static RANGE_VISITS: Cell<usize> = const { Cell::new(0) };
     static STORAGE: Cell<bool> = const { Cell::new(false) };
     static QUERY_WORK: Cell<QueryWork> = Cell::new(QueryWork::default());
     static STORAGE_WORK: Cell<StorageWork> = Cell::new(StorageWork::default());
@@ -41,6 +42,11 @@ impl Drop for StorageScope {
     fn drop(&mut self) {
         STORAGE.set(self.0);
     }
+}
+
+/// Counts a range examined by a stage fold.
+pub(super) fn range_visit() {
+    RANGE_VISITS.set(RANGE_VISITS.get() + 1);
 }
 
 pub(super) fn entry_copy() {

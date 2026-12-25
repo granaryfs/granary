@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::TokioSyncRuntime;
+use crate::{TokioSyncRuntime, overlay_test_support::write};
 use std::time::Duration;
 
 fn journal(witness: GrainId) -> Vec<u8> {
@@ -215,6 +215,22 @@ fn witness_proof_checks_inherited_read_length() {
             )),
         }
     }
+}
+
+#[test]
+fn overlapping_extents_block_the_witness_check() {
+    let mut stage = Stage::new(1, None, 4, None);
+    // The fold never leaves an overlap, so insert the extents directly.
+    for offset in [0, 1] {
+        stage.extents.insert(offset, write(1, offset, b"ab"));
+    }
+    assert!(stage.spans().is_none());
+    let unread = |_, _| panic!("nothing is read for a blocked stage");
+    let result = stage_matches(&stage, 1, &|_, _, _| unread(0, 0), &unread);
+    assert!(matches!(
+        result,
+        Err(CoordinationError::Refused("WritableRecoveryRequired"))
+    ));
 }
 
 #[test]

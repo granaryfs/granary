@@ -954,7 +954,9 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # The local state tests move, replace, damage and change the mode of their
 # own scratch store and cache: 234 + 4 = 238.
 # Two tests replace the directory of an open store of their own: 238 + 2 = 240.
-EXPECTED_LICENSED_SITES=240
+# The overlay export tests create folders with a chosen mode, and plant one link
+# to the store, in their own scratch tree: 240 + 2 = 242.
+EXPECTED_LICENSED_SITES=242
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's
 # checked directory creation, lock open and inode-owned cleanup. The recovery

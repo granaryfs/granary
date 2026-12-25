@@ -2,22 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::overlay_test_support::recreate;
 
 fn anchor(content: GrainId, size: u64) -> codec::RecreateAnchor {
     codec::RecreateAnchor { content, size }
-}
-
-fn recreate(
-    at: Option<codec::Location>,
-    stage_id: u64,
-    anchor: Option<codec::RecreateAnchor>,
-) -> Record {
-    Record::RecreateFile {
-        exec: at.is_some(),
-        at,
-        stage_id,
-        anchor,
-    }
 }
 
 fn nested(parent: &str, leaf: &str) -> codec::Location {
