@@ -50,7 +50,9 @@ pub use query::{
     OVERLAY_PAGE_ROWS, OverlayCursor, OverlayDirectoryQuery, OverlayPage, OverlayQuery,
     OverlayQueryEntry,
 };
-pub(crate) use recovery::{LandedJournal, journal_condition, landed_commits, settle_area};
+pub(crate) use recovery::{
+    LandedJournal, journal_condition, landed_commits, scan_journal_condition, settle_area,
+};
 pub(crate) use recovery::{
     RecoveryStageRow, find_volume_areas, is_unused_area, read_writer, refusal_report_journal,
 };

@@ -53,7 +53,8 @@ pub enum RecoveryRule {
     /// An open boundary no retained record accounts for: fenced with none,
     /// beside an unsettled foreign record, or one of several.
     BoundaryUnaccounted,
-    /// No boundary; archive terminal evidence or resume an incomplete publication.
+    /// No boundary. Report a refused commit whose journal work is missing,
+    /// archive terminal evidence before replay, or resume an incomplete publication.
     ResumeRecovery,
     /// The registered root's own publication or installed landing completed
     /// over an absent or clean journal: release the row.
@@ -248,6 +249,33 @@ fn unstarted_takeover(body: Vec<u8>) -> Pending {
         answered: false,
         answer: vec![],
     }
+}
+
+/// Finds the publication ID of a saved commit for `writer` whose initial root
+/// differs from `selected`, when its record proves that it did not land.
+///
+/// A commit that was never sent is left out: recovery publishes its saved
+/// candidate.
+///
+/// Compare the initial root, which stays fixed even if the candidate for the
+/// selected root alone was rebased. The observation can refuse recovery
+/// without advancing the record's generation.
+/// # Errors
+/// The saved record cannot be read.
+pub(crate) fn find_unpublished_commit_id(
+    store: &mut Store,
+    config: &OverlayConfig,
+    writer: [u8; 16],
+    selected: &[u8],
+) -> Result<Option<[u8; 16]>, CoordinationError> {
+    Ok(store
+        .publications_read_only(config.euid)?
+        .observe(&config.scope, &config.volume)?
+        .filter(crate::sync::terminal_non_landing)
+        .filter(|record| {
+            record.frozen.writer_identity == writer && record.frozen.initial_root != selected
+        })
+        .map(|record| record.publication_id))
 }
 
 impl<P: OverlayIo> WritableStore<P> {
@@ -655,6 +683,17 @@ impl<P: OverlayIo> WritableStore<P> {
     /// The object store a recovery verifies content into.
     pub(crate) const fn recovery_store(&self) -> &Store {
         &self.store
+    }
+    /// Finds the publication ID of a saved commit for this store's writer whose
+    /// initial root differs from the selected root, when its record proves that
+    /// it did not land.
+    /// # Errors
+    /// The saved record cannot be read.
+    pub(crate) fn find_unpublished_commit_id(
+        &mut self,
+    ) -> Result<Option<[u8; 16]>, CoordinationError> {
+        let (writer, selected) = (self.carrier.writer, &self.carrier.root);
+        find_unpublished_commit_id(&mut self.store, &self.config, writer, selected)
     }
     /// Archive terminal non-landing evidence before generic recovery can resume it.
     /// The caller has classified a journal without an open boundary.

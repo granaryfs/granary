@@ -165,7 +165,9 @@ impl Lift {
     /// Emit `record`, lifted from the source record at `source` if any.
     fn push(&mut self, source: Option<u64>, record: Record) -> Result<(), OverlayError> {
         if let Some(seq) = source
-            && super::recovery::dirty_record(&self.namespace, &record)
+            && super::recovery::dirty_record(&record, |id| {
+                self.namespace.stages.get(&id).map(|stage| stage.size)
+            })
         {
             self.dirty.push(seq);
         }

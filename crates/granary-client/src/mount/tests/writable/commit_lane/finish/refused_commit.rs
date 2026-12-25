@@ -6,7 +6,7 @@
 
 use super::super::shutdown::{ResumeOnDrop, wait_fired};
 use super::outage::retained_evidence;
-use super::residual::{restart_or_recover, retained, submission_path};
+use super::residual::{restart_or_recover, retained, store_bytes, submission_path};
 use super::*;
 use granary_core::retained_submission::{self, Submission};
 
@@ -23,6 +23,14 @@ fn cut_in_the_merge(profile: crate::SyncProfile) -> (EngineMount, crate::Retaine
 /// Drives the commit against a head advanced while dispatch was parked, then
 /// cuts the rebase after the authority's stale-base answer is saved.
 fn cut_merge_of(fixture: &EngineMount) -> crate::RetainedCommit {
+    cut_merge_after_head_advances(fixture, || disjoint_head(&fixture.tree, &runtime()))
+}
+
+/// Cuts a commit's merge after advancing the head while its dispatch is parked.
+fn cut_merge_after_head_advances(
+    fixture: &EngineMount,
+    advance_head: impl FnOnce(),
+) -> crate::RetainedCommit {
     let lane = fixture.construct(70).unwrap();
     let faults = &fixture.faults;
     faults.arm("sync.commit", "before_submit", 1, crate::FaultAction::Block);
@@ -37,7 +45,7 @@ fn cut_merge_of(fixture: &EngineMount) -> crate::RetainedCommit {
             sent,
             "commit is parked before dispatch"
         );
-        disjoint_head(&fixture.tree, &runtime());
+        advance_head();
         // Replace the fired target before waking its parked caller.
         faults.arm("sync.commit", "before_rebase", 1, crate::FaultAction::Fail);
         drop(resume);
@@ -623,4 +631,343 @@ fn a_start_keeps_a_fence_before_a_selected_root() {
         "{:?}",
         result.as_ref().err()
     );
+}
+
+/// Reads the writer and removes its overlay area. Returns the writer and removed path.
+fn remove_mount_state(stopped: &Stopped) -> ([u8; 16], std::path::PathBuf) {
+    let input = input(&stopped.tree, &stopped.paths);
+    let writer = captured_records(&stopped.paths, &input).0.writer;
+    let area = overlay_area(&stopped.paths, &input);
+    std::fs::remove_dir_all(&area).unwrap();
+    (writer, area)
+}
+
+/// Lands a file with an open stage, then stops during the merge of a refused rename.
+fn stopped_after_refused_rename() -> Stopped {
+    let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
+    create(fixture.ready.backend_for_test(), "a", DIRTY);
+    let _object = fixture
+        .ready
+        .backend_for_test()
+        .overlay_open(&handler_path(b"a"))
+        .unwrap()
+        .unwrap();
+    let start = fixture.start_pin();
+    let content = fixture.view_content();
+    let lane = fixture.construct(60).unwrap();
+    assert!(landed(&fixture.drive(&lane, 61)));
+    // This fixture has no view hook, so the test installs the landed view.
+    let published = fixture.published(remote_seq(&fixture.tree, &fixture.runtime));
+    let view = fixture.rebuild(start, &published, &content).unwrap();
+    // The content holds the store, which `stop` waits for.
+    drop(content);
+    fixture
+        .mediator()
+        .with(|local| {
+            local.bind_mount(Arc::new(view));
+            Ok(())
+        })
+        .unwrap();
+    fixture
+        .ready
+        .backend_for_test()
+        .overlay_mutate(granary_fuse::OverlayMutation::Rename {
+            from: &handler_path(b"f.txt"),
+            to: &handler_path(b"e"),
+            no_replace: true,
+        })
+        .unwrap();
+    cut_merge_after_head_advances(&fixture, || {
+        publish_source(&fixture.tree, &fixture.runtime, |source| {
+            write_operation_source(source, FILE_CONTENT);
+            std::fs::write(source.join("a"), DIRTY).unwrap();
+            std::fs::write(source.join("remote.txt"), FOREIGN_CONTENT).unwrap();
+        });
+    });
+    stop(fixture)
+}
+
+/// A rebind left by a landing cannot stand in for a refused rename. Keeping
+/// the rename too lets recovery archive the refusal and replay it.
+#[test]
+fn a_refused_rename_beside_a_rebind_only_journal_is_named_and_kept() {
+    for keep_rename in [false, true] {
+        let stopped = stopped_after_refused_rename();
+        let input = input(&stopped.tree, &stopped.paths);
+        let area = overlay_area(&stopped.paths, &input);
+        let (header, records) = captured_records(&stopped.paths, &input);
+        assert!(matches!(
+            records.first(),
+            Some(Record::StageBind {
+                cause: journal::BindCause::Rebind,
+                ..
+            })
+        ));
+        let rename = records
+            .iter()
+            .position(|record| matches!(record, Record::Move { .. }))
+            .unwrap();
+        let keep = if keep_rename { rename + 1 } else { 1 };
+        super::super::carry_forward::plant_journal(
+            &stopped.paths,
+            &input,
+            header,
+            &records[..keep],
+        );
+        let record = retained(&stopped);
+        assert_eq!(answer(&record), Some((409, "stale-base".to_owned())));
+        assert!(crate::sync::terminal_non_landing(&record));
+        let mut before = store_bytes(&stopped.paths.store);
+        let sends = publications(&stopped);
+        let head_before = head(&stopped, &runtime());
+        let result = recover_stopped_outcome(&stopped, crate::FaultControl::default(), None);
+        let archived = Store::open(&stopped.paths.store)
+            .unwrap()
+            .publications_read_only(input.euid)
+            .unwrap()
+            .archived(
+                &record.scope.digest().unwrap(),
+                &record.volume,
+                record.publication_id,
+            )
+            .unwrap();
+        assert_eq!(archived, keep_rename, "{result:?}");
+        if keep_rename {
+            assert_eq!(
+                result.unwrap(),
+                crate::RecoveryOutcome::JournalFinished {
+                    base_seq: head_before.1 + 1,
+                }
+            );
+            assert_eq!(publications(&stopped), sends + 1);
+        } else {
+            let refusal = result.unwrap_err();
+            assert!(
+                matches!(
+                    &refusal,
+                    crate::RecoveryCommandError::UnpublishedCommit { publication_id, .. }
+                        if *publication_id == record.publication_id
+                ),
+                "{refusal}"
+            );
+            assert!(
+                refusal
+                    .to_string()
+                    .contains(&granary_core::encoding::hex(&record.publication_id))
+            );
+            assert_eq!(retained(&stopped), record);
+            let mut after = store_bytes(&stopped.paths.store);
+            // The command can record a new owner before checking the refusal.
+            before.remove(&area.join("ownership"));
+            after.remove(&area.join("ownership"));
+            assert!(
+                after == before,
+                "recovery changed store files outside ownership"
+            );
+            assert_eq!(publications(&stopped), sends);
+            assert_eq!(head(&stopped, &runtime()), head_before);
+            let row = stopped.state.lock().unwrap().row.unwrap();
+            assert!(matches!(row.state, intent::ReceiptState::Live { .. }));
+
+            for name in captured_staging(&stopped.paths, &input).keys() {
+                std::fs::remove_file(area.join("staging").join(name)).unwrap();
+            }
+            let mut io = OverlayDisk::new(&stopped.paths.store, input.euid);
+            assert_eq!(
+                crate::overlay_store::journal_condition(&mut io, &area).unwrap(),
+                Some((header, false)),
+                "a rebind alone prevents adoption even without a staging file",
+            );
+        }
+    }
+}
+
+/// Stops a mount after one unanswered send of its commit of `a` and removes
+/// its mount state. Returns the saved record and the writer.
+fn unanswered_without_mount_state() -> (Stopped, Submission, [u8; 16]) {
+    let stopped = stopped_after_one_send(true);
+    let record = retained(&stopped);
+    assert!(!crate::sync::terminal_non_landing(&record));
+    let (writer, _) = remove_mount_state(&stopped);
+    (stopped, record, writer)
+}
+
+/// An unanswered commit without its mount state is refused during recovery
+/// and merged onto the other writer's version from its saved record.
+#[test]
+fn recovery_publishes_a_commit_first_refused_during_recovery() {
+    let (stopped, _, writer) = unanswered_without_mount_state();
+    let runtime = runtime();
+    disjoint_head(&stopped.tree, &runtime);
+    let foreign = remote_seq(&stopped.tree, &runtime);
+    stopped.state.lock().unwrap().head_seq = foreign;
+    let faults = crate::FaultControl::default();
+    let recovered = recover_with_faults(&stopped, writer, Some(writer), 130, faults);
+    assert!(
+        matches!(
+            recovered,
+            Ok(crate::RecoveryOutcome::Released { landed_seq: Some(seq) }) if seq == foreign + 1
+        ),
+        "{recovered:?}"
+    );
+    assert_published_once(&stopped, foreign, "merged from the saved record");
+}
+
+/// An unanswered commit without its mount state conflicts with the version
+/// that took its place. Both recovery runs name the same commit.
+#[test]
+fn recovery_names_a_commit_first_refused_during_recovery() {
+    let (stopped, record, writer) = unanswered_without_mount_state();
+    // With a foreign root in the exact candidate's slot, a checked stale-base
+    // can discharge even the unanswered attempt.
+    let runtime = runtime();
+    publish_head(&stopped.tree, &runtime, FILE_CONTENT, |source| {
+        std::fs::write(source.join("a"), FOREIGN_CONTENT).unwrap();
+    });
+    let foreign = remote_seq(&stopped.tree, &runtime);
+    stopped.state.lock().unwrap().head_seq = foreign;
+    for entropy in [130, 140] {
+        let refused = recover_with_faults(
+            &stopped,
+            writer,
+            Some(writer),
+            entropy,
+            crate::FaultControl::default(),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(crate::RecoveryCommandError::UnpublishedCommit { publication_id, .. })
+                    if publication_id == record.publication_id
+            ),
+            "{refused:?}"
+        );
+        let kept = retained(&stopped);
+        assert_eq!(kept.publication_id, record.publication_id);
+        assert!(crate::sync::terminal_non_landing(&kept));
+        {
+            let state = stopped.state.lock().unwrap();
+            assert_eq!(state.stale_bases, 1);
+            assert_eq!(
+                state.publications.len(),
+                2,
+                "one exact retry and no rebase send"
+            );
+            assert_eq!(state.publications.first(), state.publications.last());
+        }
+        assert_eq!(remote_seq(&stopped.tree, &runtime), foreign);
+    }
+}
+
+/// Recovery names and retains a refused commit after its overlay area is lost,
+/// without a registration, publication or release request and without recreating
+/// the mount state. With a new store it
+/// still recovers the registered version.
+#[test]
+fn a_refused_commit_without_its_mount_state_is_named_and_kept() {
+    for profile in PROFILES {
+        for rename in [false, true] {
+            let mut fixture = fixture_with(profile);
+            let backend = fixture.ready.backend_for_test();
+            if rename {
+                use granary_fuse::{MountBackend as _, OverlayMutation as M};
+                backend
+                    .overlay_mutate(M::Rename {
+                        from: &handler_path(b"f.txt"),
+                        to: &handler_path(b"e"),
+                        no_replace: true,
+                    })
+                    .unwrap();
+            } else {
+                create(backend, "a", DIRTY);
+            }
+            cut_merge_of(&fixture);
+            let mut stopped = stop(fixture);
+            let record = retained(&stopped);
+            assert!(crate::sync::terminal_non_landing(&record), "premise");
+            let (writer, area) = remove_mount_state(&stopped);
+            let case = format!("{profile:?} rename={rename}");
+            let before = counted(&stopped);
+            let head_before = head(&stopped, &runtime());
+            let recover = |stopped: &Stopped, acknowledge, entropy| {
+                let faults = crate::FaultControl::default();
+                recover_with_faults(stopped, writer, acknowledge, entropy, faults)
+            };
+            for (acknowledge, entropy) in [(None, 130), (Some(writer), 140), (Some(writer), 150)] {
+                let refused = recover(&stopped, acknowledge, entropy);
+                assert!(
+                    matches!(
+                        refused,
+                        Err(crate::RecoveryCommandError::UnpublishedCommit { publication_id, .. })
+                            if publication_id == record.publication_id
+                    ),
+                    "{case}: {refused:?}"
+                );
+                assert_eq!(
+                    counted(&stopped),
+                    before,
+                    "{case}: no takeover, registration, publication or release request"
+                );
+                assert_eq!(head(&stopped, &runtime()), head_before, "{case}");
+                assert_eq!(retained(&stopped), record, "{case}");
+                assert!(!area.try_exists().unwrap(), "{case}: no new mount state");
+            }
+            let registered = stopped.state.lock().unwrap().row.unwrap().state;
+            assert!(matches!(registered, intent::ReceiptState::Live { .. }));
+            stopped.paths.store = stopped.paths.store.with_extension("new");
+            let recovered = recover(&stopped, Some(writer), 160);
+            assert!(
+                matches!(recovered, Ok(crate::RecoveryOutcome::Released { .. })),
+                "{case}: {recovered:?}"
+            );
+            let state = stopped.state.lock().unwrap();
+            let mut takeovers = state.sends[before.0..]
+                .iter()
+                .filter_map(|body| intent::decode_ownership(body).ok());
+            assert!(
+                matches!(
+                    takeovers.next(),
+                    Some(intent::Ownership {
+                        writer: selected_writer,
+                        mode: intent::OwnershipMode::Takeover { state, .. },
+                        ..
+                    }) if selected_writer == writer && state == registered
+                ),
+                "{case}: recovery must take over the registered root"
+            );
+            assert!(takeovers.next().is_none(), "{case}");
+        }
+    }
+}
+
+/// The whole mount state is lost beside a commit that was saved but never
+/// sent. Recovery publishes its saved candidate.
+#[test]
+fn an_unsent_commit_without_its_mount_state_is_published() {
+    for profile in PROFILES {
+        let mut fixture = fixture_with(profile);
+        create(fixture.ready.backend_for_test(), "a", DIRTY);
+        fixture.construct(70).unwrap();
+        let stopped = stop(fixture);
+        assert_eq!(publications(&stopped), 0, "premise: nothing was sent");
+        assert!(!crate::sync::terminal_non_landing(&retained(&stopped)));
+        let before = remote_seq(&stopped.tree, &runtime());
+        let (writer, _) = remove_mount_state(&stopped);
+
+        let faults = crate::FaultControl::default();
+        let recovered = recover_with_faults(&stopped, writer, Some(writer), 130, faults);
+        assert!(
+            matches!(
+                recovered,
+                Ok(crate::RecoveryOutcome::Released { landed_seq: Some(seq) }) if seq == before + 1
+            ),
+            "{profile:?}: {recovered:?}"
+        );
+        let mut ready = restart(&stopped, &Events::default()).unwrap();
+        assert_eq!(
+            read_back(&mut ready, b"a"),
+            Ok(DIRTY.to_vec()),
+            "{profile:?}"
+        );
+    }
 }

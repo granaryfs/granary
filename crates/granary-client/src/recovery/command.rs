@@ -14,7 +14,7 @@ use crate::{
     OverlayConfig, OverlayIo, RecoveryRule, SelectedRecovery, Store, SyncRuntime,
     WritableAuthority, WritableStartError, WritableStore,
     observe::{RecoverEvent, recover},
-    overlay_store::{area_path, is_unused_area, journal_condition, read_writer, settle_area},
+    overlay_store::{area_path, is_unused_area, read_writer, scan_journal_condition, settle_area},
     writable_store::is_unstarted_takeover,
 };
 use granary_core::{
@@ -222,6 +222,12 @@ pub enum RecoveryCommandError {
     Conflict {
         inventory: Option<RecoveryConflictInventory>,
     },
+    /// The saved commit of this writer was not published, and the store has no
+    /// mount journal with its changes. Its record stays saved.
+    UnpublishedCommit {
+        publication_id: [u8; 16],
+        admission_refusal: Option<CoordinationError>,
+    },
 }
 impl std::fmt::Display for RecoveryCommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -261,6 +267,20 @@ impl std::fmt::Display for RecoveryCommandError {
                     volume.as_str(),
                     granary_core::encoding::hex(writer)
                 )
+            }
+            Self::UnpublishedCommit {
+                publication_id,
+                admission_refusal,
+            } => {
+                write!(
+                    f,
+                    "RecoveryUnpublishedCommit: the saved commit {} was not published, and no mount journal in this store holds its changes",
+                    granary_core::encoding::hex(publication_id)
+                )?;
+                if let Some(error) = admission_refusal {
+                    write!(f, " ({error})")?;
+                }
+                Ok(())
             }
         }
     }
@@ -394,7 +414,7 @@ impl<
             .map_err(|_| CoordinationError::Refused("IntentScope"))?;
         let volume = self.config.volume.clone();
         let mut delay = RecoveryBackoff { rng };
-        let Some((store, mut io)) = self.local.take() else {
+        let Some((mut store, mut io)) = self.local.take() else {
             return Err(unacknowledged(&self.select(&scope, &volume)?, true));
         };
         // The steps below follow the path, which must still name this store.
@@ -414,7 +434,8 @@ impl<
             .map_err(CoordinationError::from)?;
         // Store scope admission already checked discard claims under this lock.
         settle_area(&mut io, &self.faults, &area).map_err(CoordinationError::from)?;
-        let journal = journal_condition(&mut io, &area).map_err(CoordinationError::from)?;
+        let journal = scan_journal_condition(&mut io, &area).map_err(CoordinationError::from)?;
+        let no_journal_changes = journal.as_ref().is_none_or(|(_, unchanged)| *unchanged);
         let deadline = crate::TokioSyncRuntime
             .now()
             .checked_add(crate::sync::DEFAULT_SHUTDOWN_BOUND)
@@ -519,6 +540,22 @@ impl<
                 });
             }
             let selection = self.select(&scope, &volume)?;
+            if no_journal_changes {
+                let unpublished = crate::writable_store::find_unpublished_commit_id(
+                    &mut store,
+                    &self.config,
+                    self.writer,
+                    selection.root_bytes(),
+                );
+                // The read follows the path, which must still name this store.
+                crate::writable_start::check_store_at_root(&store)?;
+                if let Some(publication_id) = unpublished? {
+                    return Err(RecoveryCommandError::UnpublishedCommit {
+                        publication_id,
+                        admission_refusal: None,
+                    });
+                }
+            }
             if self.acknowledge_takeover != Some(self.writer) {
                 let unused = is_unused_area(&mut io, &area, writer.as_ref());
                 // The search follows the path, which must still name this store.
@@ -730,6 +767,15 @@ impl<
                 }
             }
         }
+        if rule == RecoveryRule::ResumeRecovery
+            && no_journal_changes
+            && let Some(publication_id) = store.find_unpublished_commit_id()?
+        {
+            return Err(RecoveryCommandError::UnpublishedCommit {
+                publication_id,
+                admission_refusal: None,
+            });
+        }
         if rule == RecoveryRule::ResumeRecovery && store.reconcile_terminal_publication()? {
             rule = store.recovery_rule()?;
             rule.admitted()?;
@@ -804,7 +850,7 @@ impl<
                                 volume: volume.clone(),
                                 publication_id: record.publication_id,
                             };
-                            let result = crate::writable_start::run_before(
+                            let resumed = crate::writable_start::run_before(
                                 self.runtime,
                                 journal.is_some().then_some(deadline),
                                 resume_store_publication(
@@ -827,7 +873,34 @@ impl<
                                     None,
                                     None,
                                 ),
-                            )??;
+                            )?;
+                            // A merge conflict can leave a proved refusal live.
+                            // The retained record still has to prove non-landing.
+                            let left_out = no_journal_changes
+                                && match &resumed {
+                                    Ok(result) => {
+                                        !matches!(result.outcome, PublicationOutcome::Landed(_))
+                                    }
+                                    Err(error) => matches!(
+                                        error,
+                                        RecoveryError::Journal(crate::PublicationStoreError {
+                                            kind: crate::PublicationStoreErrorKind::Conflict,
+                                            ..
+                                        })
+                                    ),
+                                };
+                            if left_out
+                                && let Some(publication_id) = store.find_unpublished_commit_id()?
+                            {
+                                return Err(RecoveryCommandError::UnpublishedCommit {
+                                    publication_id,
+                                    admission_refusal: resumed
+                                        .as_ref()
+                                        .ok()
+                                        .and_then(super::PublicationResult::admission_error),
+                                });
+                            }
+                            let result = resumed?;
                             if let Some(error) = result.admission_error() {
                                 return Err(error.into());
                             }
@@ -919,13 +992,14 @@ impl<
                     store.check_recovery_owner()?;
                 }
                 crate::writable_start::check_deadline(Some(deadline))?;
-                let (header, _) =
-                    journal.ok_or(CoordinationError::Refused("SyncCommitRecoveryRequired"))?;
+                let (scan, _) = journal
+                    .as_ref()
+                    .ok_or(CoordinationError::Refused("SyncCommitRecoveryRequired"))?;
                 self.runtime.block_on(async {
                     tokio::time::timeout_at(
                         deadline,
                         RecoveryJournal::new(&mut store, self.transport, self.publisher_keys)
-                            .open_boundary(header, overlay_io),
+                            .open_boundary(scan.header, overlay_io),
                     )
                     .await
                     .map_err(|_| CoordinationError::Refused("SyncDeadline"))?

@@ -119,6 +119,7 @@ the writer lock and checks the overlay scope under that lock.
 | More than one scope has a local state directory for this volume | Refuse `second scope for volume` before selecting a writer or delivering saved refusal reports. |
 | The store path is absent | Without matching takeover consent, read the authority selection and stop without creating the path. With consent, create the store, persist the selected row and consent, then take it over and classify its prepared root. |
 | A writer record without an ownership record names a different writer or volume | Refuse `RecoveryWriterMismatch` before asking for takeover consent. If the record names the requested volume and the command can safely show all inputs, the last line retries recovery for the recorded writer. If the record names another volume, preserve the store for inspection. |
+| No local ownership file, no journal changes, and a saved commit of the selected writer with proof of non-landing, other than the registered version | Report `RecoveryUnpublishedCommit` before takeover, even without consent. Keep the retained record. |
 | `Unowned`, fence zero, no nonterminal request, nothing owed locally | After retained settlement, check the authenticated cursor against retained evidence. A Live row for this writer is the selection for reporting or acknowledged takeover. Without one, return `NothingOwed`. |
 | No owned carrier, beside a landed commit not yet refreshed | Report `RecoveryLandedUnowned`. Matching renewed takeover consent reselects the live row before any landing repair. |
 | No owned carrier, all other shapes | With matching renewed takeover consent and a Live row for this writer, an unowned or fenced store takes that row over again and continues with the rows below. Otherwise report `IntentSelectedWriterMissing`; nothing is published or released. Without the consent, this report does not show whether the authority still holds a Live row. |
@@ -127,7 +128,9 @@ the writer lock and checks the overlay scope under that lock.
 | One open boundary with an incomplete live record | Probe only candidates that may have been written. A verified landing is finished; proved non-landing is archived and stripped; an unresolved result remains fenced unless an exact resend is acknowledged. After a `missing-reference` refusal, recovery can keep the record and refuse until an exact resend is acknowledged. |
 | Open boundary with no matching retained record | An unfenced unsubmitted boundary is reconciled. A fenced boundary, multiple boundaries, or an unsettled foreign record refuses `SyncCommitRecoveryRequired`. |
 | Open boundary with archived evidence | Probe read-only. A proved non-landing can be stripped; unresolved or landed archived evidence keeps the store unchanged and takes its specific refusal. Never resend from an archive. |
-| No boundary, incomplete retained publication | Resume its exact retained publication. A non-landing ending refuses; a landing continues into journal finishing, or, without a journal, into the remaining recovery steps and then release. |
+| No boundary, no journal changes, and a saved commit of this writer with proof of non-landing, other than the registered version | Report `RecoveryUnpublishedCommit` and keep the retained record. Takeover may already have happened. Leftover staging files and a cut last journal record do not count as journal changes. |
+| No boundary, terminal refusal beside replayable journal changes | Archive the refused publication, then replay and finish the journal. |
+| No boundary, incomplete retained publication | Resume its exact retained publication. If recovery proves non-landing of a saved commit other than the registered version and the journal holds no changes, it reports `RecoveryUnpublishedCommit` and keeps the record. If an independent error interrupts the run, the next run names the commit. A landing continues into journal finishing, or, without a journal, into the remaining recovery steps and then release. |
 | Published or installed root with only release owed | Replay or send the retained release. Success requires the durable released receipt. A run that still finishes a clean journal returns `JournalFinished`; otherwise the run returns `Released`. |
 | Dirty journal without a boundary | Replay and finish it once within the shared 30-second recovery deadline. When recovery has retained selected ordinary recovery evidence, it requires a publication witness before registering over or releasing that selected prepared root, unless the root is a signed direct child of the authenticated journal base with this writer's ID, the next sequence and exactly the base's tree. |
 | Clean journal and a live selected prepared root | Compare that root with the verified published chain. Equal, descendant or equal-manifest subsumption publishes nothing; an unchanged parent publishes exactly; disjoint changes merge against the prepared root's own parent; stale ancestry, corruption or a same-path change refuses. A store with an acknowledged takeover and no journal is classified the same way; that run then releases the row and returns `Released`. |
@@ -156,11 +159,12 @@ writable startup makes `gran mount` exit 1 before attachment. A fenced shutdown
 of an already attached mount is the separate mount exit 5.
 
 For `WritableRefusalReportsPending`, `WritableStoreScopeDiffers`,
-`WritableStoreReplaced` and a writer mismatch with a retry for the requested
-volume, the refusal names any input you need to supply manually when it
-cannot print a command. These retry commands preserve explicit global options
-such as `--log-paths redacted` before the `recover` verb and omit consent flags.
-Give consent again if the new call asks for it.
+`WritableStoreReplaced`, `RecoveryUnpublishedCommit` and a writer mismatch
+with a retry for the requested volume, the refusal names any input you need
+to supply manually when it cannot print a command. These retry commands
+preserve explicit global options such as `--log-paths redacted` before the
+`recover` verb and omit consent flags. Give consent again if the new call asks
+for it.
 
 Changing only the TLS pins keeps the same scope directory. If recovery reaches
 the ownership check and the saved ownership record has different pins, it
@@ -192,6 +196,7 @@ the previous pins can cause `WritableReadViewRefused` before that check.
 | `RecoveryConflict` | A verified merge or landing install found a path changed incompatibly by local and published work. | Preserve the store; use the conflict event and the B5 procedure below when it is a landed residual collision. Otherwise change the files or head through a separately supported resolution before retrying. |
 | `RecoveryArchivedLanded` | A publication archived with operator acknowledgement is now verified as landed at the event's sequence. | Stop all volume users, preserve the old store unchanged, and use the archived-store exit below. Do not recover or resend from it. |
 | `RecoveryArchivedUnresolved` | Archived evidence still cannot be classified; its event sequence is not claimed published. | Preserve the old store and use an independently verified published sequence for read access or the fresh-store exit. Never resend the archive. |
+| `RecoveryUnpublishedCommit` | Recovery gives the publication ID of a saved commit of this writer, other than the registered version, that did not land. The store lacks a journal with its changes and recovery keeps the retained record. If the current run received `invalid-reference` or `publish-work-limit`, it also reports that reason. | Preserve the store. Put back its matching `overlay` directory or mount journal if available and retry `gran recover`. Resolve any merge conflict separately before recovery can publish the saved changes. To recover only the registered version, run `gran recover` with a new store directory and approve takeover. |
 | `RecoveryUnresolved` | A live publication may have written, but probing found no conclusion. | Inspect its publication ID. If one more exact send is intended, retry once with `--acknowledge-resend "$PUBLICATION_ID"`; the fence remains until later evidence settles it. |
 | `missing-reference` | The authority refused the retained candidate because it could not find a reference. Recovery reports the publication ID and keeps the exact candidate. | Repair the missing objects, then explicitly acknowledge one exact resend using that ID. |
 | `invalid-reference`, `publish-work-limit` | The authority refused the candidate. A work-limit refusal is against the observed head. | Inspect the references or publication work. Recovery archives only with proof of non-landing. |

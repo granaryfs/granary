@@ -415,6 +415,18 @@ impl RecoverRunError {
         let Self::Command(error) = self else {
             return None;
         };
+        if matches!(error, RecoveryCommandError::UnpublishedCommit { .. }) {
+            let refusal = refusal_line(&error.to_string());
+            let next = args
+                .retry_command(args.writer, None)
+                .unwrap_or_else(|input| terminal::command_input_remedy("gran recover", input));
+            return Some(format!(
+                "{refusal}.\n\
+                 Preserve this store. To recover only the registered version, use a new store directory and \
+                 approve writer takeover. To retry recovery of the saved changes, put its overlay directory or mount \
+                 journal back.\n{next}"
+            ));
+        }
         if let RecoveryCommandError::WriterMismatch { volume, writer, .. } = error {
             let mut diagnostic = refusal_line(&error.to_string());
             if *volume == args.volume {
