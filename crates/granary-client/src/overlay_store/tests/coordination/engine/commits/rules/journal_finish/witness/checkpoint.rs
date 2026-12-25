@@ -50,34 +50,8 @@ fn frames(io: &SimIo) -> Vec<String> {
     out
 }
 
-/// `stage`'s checkpoint after folding the durable journal, as replay folds
-/// it: the last `file-synced`, else the last `stage-rollback` anchor, else the
-/// bind's base content, as `(content, size)`.
 fn checkpoint(io: &SimIo, stage: u64) -> Option<(Option<GrainId>, u64)> {
-    let journal = io.recovered_bytes("journal").unwrap();
-    let (mut mark, mut rollback, mut bind) = (None, None, None);
-    granary_core::overlay_journal::scan_journal_with(&journal, |_, record| match record {
-        Record::FileSynced {
-            stage_id,
-            synced_size,
-            content,
-            ..
-        } if *stage_id == stage => mark = Some((Some(*content), *synced_size)),
-        Record::StageRollback {
-            stage_id, anchor, ..
-        } if *stage_id == stage => {
-            rollback = Some(anchor.map_or((None, 0), |a| (Some(a.content), a.size)));
-        }
-        Record::StageBind {
-            stage_id,
-            staged_size,
-            base_content,
-            ..
-        } if *stage_id == stage => bind = Some((Some(*base_content), *staged_size)),
-        _ => {}
-    })
-    .unwrap();
-    mark.or(rollback).or(bind)
+    journal_checkpoint(&io.recovered_bytes("journal").unwrap(), stage)
 }
 
 /// Publish the authority's registered root exactly on its parent through the
