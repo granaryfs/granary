@@ -3101,8 +3101,9 @@ fn writable_owned_query_seam_matches_whole_tree_projection_without_namespace_cop
             counts[1] += 1;
         }
         if expected.kind == NodeKind::Dir {
-            let (result, work) =
-                crate::overlay_store::measure_query(|| backend.overlay_directory(&expected.path));
+            let (result, work) = crate::overlay_store::measure_query(|| {
+                backend.overlay_directory(&expected.path, None)
+            });
             let directory = result.unwrap();
             assert_eq!(
                 (directory.directory.node, directory.directory.nlink, work),

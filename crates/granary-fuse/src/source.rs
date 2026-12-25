@@ -368,12 +368,13 @@ pub trait MountBackend: GrainFetch + 'static {
         name: &granary_core::manifest::Name,
     ) -> Result<OverlayMetadata, WriteError>;
 
-    /// Begin one directory observation, including its parent attributes.
+    /// Begin a directory observation including parent attributes and an exclusive child-name bound.
     /// # Errors
     /// Missing entry, wrong kind, readiness or index consistency failure.
     fn overlay_directory(
         &mut self,
         path: &[granary_core::manifest::Name],
+        after: Option<&granary_core::manifest::Name>,
     ) -> Result<OverlayDirectory<Self::DirectoryCursor>, WriteError>;
 
     /// Continue one observation; context churn is `PlanningExhausted`, never EOF.

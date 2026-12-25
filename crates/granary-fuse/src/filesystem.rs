@@ -121,7 +121,7 @@ struct MountInner<B> {
     write_handles: std::collections::BTreeMap<u64, OpenFlags>,
     object_handles: std::collections::BTreeMap<u64, u64>,
     view: view::WritableView,
-    directory_cursors: std::collections::BTreeMap<u64, std::collections::BTreeMap<Vec<u8>, u64>>,
+    directory_cursors: std::collections::BTreeMap<u64, live::DirectoryListing>,
 }
 
 /// Why [`GranaryFs::new`] refused to admit a [`Snapshot`].
@@ -1028,7 +1028,7 @@ impl<B: MountBackend> GranaryFs<B> {
             inner.inodes.open(u64::from(ino))?;
             inner
                 .directory_cursors
-                .insert(handle, std::collections::BTreeMap::default());
+                .insert(handle, live::DirectoryListing::default());
             Ok(handle)
         })
         .map(FileHandle)

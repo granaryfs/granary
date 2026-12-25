@@ -160,6 +160,7 @@ impl MountBackend for InMemBackend {
     fn overlay_directory(
         &mut self,
         _path: &[granary_core::manifest::Name],
+        _after: Option<&granary_core::manifest::Name>,
     ) -> Result<crate::OverlayDirectory<()>, crate::WriteError> {
         Err(crate::WriteError::Unimplemented)
     }

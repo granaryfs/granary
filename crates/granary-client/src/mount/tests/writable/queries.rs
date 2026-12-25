@@ -1874,7 +1874,7 @@ fn writable_callback_queries_keep_directory_size_and_holds_independent() {
             );
             for plus in [false, true] {
                 let (answer, work) = crate::overlay_store::measure_query(|| {
-                    let observation = backend.overlay_directory(&directory)?;
+                    let observation = backend.overlay_directory(&directory, None)?;
                     let mut cursor = observation.cursor;
                     let mut rows = Vec::new();
                     loop {
@@ -1916,7 +1916,7 @@ fn writable_callback_queries_keep_directory_size_and_holds_independent() {
                 let empty = handler_path(b"empty");
                 assert_callback_work(
                     &crate::overlay_store::measure_query(|| {
-                        let observation = backend.overlay_directory(&empty)?;
+                        let observation = backend.overlay_directory(&empty, None)?;
                         let page = backend.overlay_children(&observation.cursor)?;
                         Ok::<_, WriteError>((
                             observation.directory.nlink,
@@ -1931,7 +1931,7 @@ fn writable_callback_queries_keep_directory_size_and_holds_independent() {
                 assert_callback_work(
                     &crate::overlay_store::measure_query(|| {
                         backend
-                            .overlay_directory(std::slice::from_ref(&absent))
+                            .overlay_directory(std::slice::from_ref(&absent), None)
                             .map(|_| ())
                     }),
                     Err(WriteError::Missing),
@@ -2448,7 +2448,7 @@ fn multipage_listing_attempts(plus: bool) {
                 for attempt_number in 0..3 {
                     let ((links, mut rows, next), mut work) =
                         crate::overlay_store::measure_query(|| {
-                            let observation = backend.overlay_directory(&directory).unwrap();
+                            let observation = backend.overlay_directory(&directory, None).unwrap();
                             let page = backend.overlay_children(&observation.cursor).unwrap();
                             (
                                 (observation.directory.nlink, observation.parent.nlink),

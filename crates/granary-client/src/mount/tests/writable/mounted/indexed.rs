@@ -20,6 +20,7 @@ struct Work {
     storage_clones: usize,
     storage_rows: usize,
     child_rows: usize,
+    child_lookups: usize,
     listing_attempt_starts: Vec<(usize, usize)>,
     pages: usize,
     backend_ns: u128,
@@ -325,11 +326,13 @@ impl<B: MountBackend> MountBackend for Measured<B> {
         parent: &[Name],
         name: &Name,
     ) -> Result<granary_fuse::OverlayMetadata, granary_fuse::WriteError> {
+        self.observer.current.lock().unwrap().0.child_lookups += 1;
         self.call(|backend| backend.overlay_lookup(parent, name))
     }
     fn overlay_directory(
         &mut self,
         path: &[Name],
+        after: Option<&Name>,
     ) -> Result<granary_fuse::OverlayDirectory<Self::DirectoryCursor>, granary_fuse::WriteError>
     {
         {
@@ -337,7 +340,7 @@ impl<B: MountBackend> MountBackend for Measured<B> {
             let start = (current.0.child_rows, current.0.query.entry_copies);
             current.0.listing_attempt_starts.push(start);
         }
-        self.call(|backend| backend.overlay_directory(path))
+        self.call(|backend| backend.overlay_directory(path, after))
     }
     fn mutation_readiness(&mut self) -> Result<(), granary_fuse::MountError> {
         self.call(B::mutation_readiness)
@@ -558,6 +561,7 @@ fn mounted(
     (SessionGuard::new(session, &paths.mountpoint), observer)
 }
 
+/// Checks callback outcomes and the query work allowed for each operation.
 fn validate_rows(
     rows: &[Completion],
     callback: Callback,
@@ -580,6 +584,12 @@ fn validate_rows(
         if listing {
             if row.work.listing_attempt_starts.is_empty() {
                 return Err("no listing attempts");
+            }
+            if row.work.listing_attempt_starts.len() > 3 {
+                return Err("too many listing attempts");
+            }
+            if row.work.child_lookups != 0 {
+                return Err("single-child lookup in listing");
             }
             for (index, &(children, copies)) in row.work.listing_attempt_starts.iter().enumerate() {
                 let (end_children, end_copies) = row
@@ -606,6 +616,7 @@ fn validate_rows(
     }
 }
 
+/// Pairs valid callback work with malformed and over-budget witnesses.
 #[test]
 fn writable_linux_work_witness_valid_and_malformed_controls() {
     let good = Completion {
@@ -682,12 +693,24 @@ fn writable_linux_work_witness_valid_and_malformed_controls() {
         ),
         (Err("no listing attempts"), 1)
     );
+    let mut too_many_attempts = page.clone();
+    too_many_attempts.work.listing_attempt_starts = vec![(0, 0); 4];
+    assert_eq!(
+        validate_rows(&[too_many_attempts], Callback::Readdirplus, true),
+        Err("too many listing attempts")
+    );
+    let mut lookup = page.clone();
+    lookup.work.child_lookups = 1;
+    assert_eq!(
+        validate_rows(&[lookup], Callback::Readdirplus, true),
+        Err("single-child lookup in listing")
+    );
     page.work.query.entry_copies = 603;
     assert_eq!(
         (validate_rows(&[page], Callback::Readdirplus, true), cases),
         (Err("entry copy bound exceeded"), 5)
     );
-    eprintln!("paired claims=8; valid cases=8; malformed cases=8");
+    eprintln!("malformed cases=10");
 }
 
 fn max_work(selected: &[&Completion]) -> Work {
@@ -955,6 +978,7 @@ fn writable_linux_open_read_write_setattr_unlink_work_100000() {
     }
 }
 
+/// Checks mounted cookie replay, rewind and query work across a concurrent mutation.
 fn listing(unrelated: usize) {
     let paths = workspace_paths();
     let tree = tree(&paths, unrelated, 600);
@@ -969,11 +993,12 @@ fn listing(unrelated: usize) {
         ready_rx.recv().unwrap();
         let new = actor_directory.join("aaa-new");
         drop(std::fs::File::create(&new).unwrap());
+        drop(std::fs::File::create(actor_directory.join("zzz-new")).unwrap());
         std::fs::remove_file(actor_directory.join("child-000599")).unwrap();
         done_tx.send(()).unwrap();
     });
     // libc is already the client's syscall seam. Python avoids adding another edge.
-    let script = "import ctypes,os,sys\nr=sys.argv[1]\nc=ctypes.CDLL(None,use_errno=True)\nc.opendir.argtypes=[ctypes.c_char_p];c.opendir.restype=ctypes.c_void_p\nc.readdir.argtypes=[ctypes.c_void_p];c.readdir.restype=ctypes.c_void_p\nc.telldir.argtypes=[ctypes.c_void_p];c.telldir.restype=ctypes.c_long\nc.seekdir.argtypes=[ctypes.c_void_p,ctypes.c_long]\nc.closedir.argtypes=[ctypes.c_void_p]\nd=c.opendir(os.fsencode(r));assert d\ndef name():\n p=c.readdir(d)\n return None if not p else ctypes.string_at(p+19)\nhead=[name() for _ in range(300)];assert None not in head\nk=c.telldir(d);assert k>0\nprint('READY',flush=True)\nassert sys.stdin.readline().strip()=='GO'\nc.seekdir(d,k)\ntail=[]\nwhile True:\n n=name()\n if n is None: break\n tail.append(n)\nallnames=head+tail\nassert len(allnames)==len(set(allnames)),allnames\nexpected={b'.',b'..',b'aaa-new'}|{('child-%06d'%i).encode() for i in range(599)}\nassert set(allnames)==expected,(len(allnames),len(expected),set(allnames)^expected)\nc.seekdir(d,k)\nagain=[]\nwhile True:\n n=name()\n if n is None: break\n again.append(n)\nassert again==tail,(again,tail)\nassert c.closedir(d)==0\nprint('cases=1; names=602; cookie replay=1',flush=True)";
+    let script = "import ctypes,os,sys\nr=sys.argv[1]\nc=ctypes.CDLL(None,use_errno=True)\nc.opendir.argtypes=[ctypes.c_char_p];c.opendir.restype=ctypes.c_void_p\nc.readdir.argtypes=[ctypes.c_void_p];c.readdir.restype=ctypes.c_void_p\nc.telldir.argtypes=[ctypes.c_void_p];c.telldir.restype=ctypes.c_long\nc.seekdir.argtypes=[ctypes.c_void_p,ctypes.c_long]\nc.rewinddir.argtypes=[ctypes.c_void_p]\nc.rewinddir.restype=None\nc.closedir.argtypes=[ctypes.c_void_p]\nd=c.opendir(os.fsencode(r));assert d\ndef name():\n p=c.readdir(d)\n return None if not p else ctypes.string_at(p+19)\nhead=[name() for _ in range(300)];assert None not in head\nk=c.telldir(d);assert k>0\nprint('READY',flush=True)\nassert sys.stdin.readline().strip()=='GO'\nc.seekdir(d,k)\ntail=[]\nwhile True:\n n=name()\n if n is None: break\n tail.append(n)\nallnames=head+tail\nassert len(allnames)==len(set(allnames)),allnames\nexpected={b'.',b'..',b'zzz-new'}|{('child-%06d'%i).encode() for i in range(599)}\nassert set(allnames)==expected,(len(allnames),len(expected),set(allnames)^expected)\nc.seekdir(d,k)\nagain=[]\nwhile True:\n n=name()\n if n is None: break\n again.append(n)\nassert again==tail,(again,tail)\nc.rewinddir(d)\nrewound=list(iter(name,None))\nassert sorted(rewound)==sorted(expected|{b'aaa-new'}),rewound\nassert c.closedir(d)==0\nprint('cases=1; names=602; cookie replay=1',flush=True)";
     let mut child = Command::new("python3")
         .arg("-c")
         .arg(script)
@@ -996,15 +1021,16 @@ fn listing(unrelated: usize) {
         (child.wait().unwrap().success(), line.trim()),
         (true, "cases=1; names=602; cookie replay=1")
     );
-    assert_eq!(names(&directory).len(), 600);
+    assert_eq!(names(&directory).len(), 601);
     mount.finish().unwrap();
     let rows = observer.completed.lock().unwrap();
     assert!(
-        rows.iter().any(
-            |row| matches!(row.callback, Callback::Readdir | Callback::Readdirplus)
-                && row.work.pages >= 3
-        ),
-        "actual multi-page callbacks={rows:?}"
+        rows.iter()
+            .filter(|row| matches!(row.callback, Callback::Readdir | Callback::Readdirplus))
+            .map(|row| row.work.pages)
+            .sum::<usize>()
+            >= 3,
+        "actual directory page work={rows:?}"
     );
     let callbacks: Vec<_> = [Callback::Readdir, Callback::Readdirplus]
         .into_iter()
