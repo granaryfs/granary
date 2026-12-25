@@ -388,27 +388,6 @@ fn a_listing_keeps_names_that_are_not_utf8() {
     );
 }
 
-/// A record's `d_type` is taken as stated only for the seven named types;
-/// `DT_UNKNOWN`, `DT_WHT` (14 on BSD and macOS) and any value this libc
-/// does not name fall back to a non-following stat, as Rust std does.
-#[test]
-fn only_named_d_types_are_taken_as_stated() {
-    use super::stream::kind_of;
-    assert_eq!(kind_of(libc::DT_DIR), Some(EntryKind::Directory));
-    assert_eq!(kind_of(libc::DT_REG), Some(EntryKind::Regular));
-    assert_eq!(kind_of(libc::DT_LNK), Some(EntryKind::Symlink));
-    for other in [libc::DT_FIFO, libc::DT_CHR, libc::DT_BLK, libc::DT_SOCK] {
-        assert_eq!(kind_of(other), Some(EntryKind::Other), "d_type {other}");
-    }
-    for fallback in [libc::DT_UNKNOWN, 14, 200, u8::MAX] {
-        assert_eq!(
-            kind_of(fallback),
-            None,
-            "d_type {fallback} must fall back to a stat"
-        );
-    }
-}
-
 #[test]
 fn bounded_stats_keep_a_vanished_entry_and_stop_at_a_stream_error() {
     let root = ScratchDir::new();

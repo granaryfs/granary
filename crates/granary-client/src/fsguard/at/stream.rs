@@ -76,7 +76,7 @@ pub(super) fn entries(stream: DirStream) -> impl Iterator<Item = io::Result<Entr
 /// (library/std/src/sys/fs/unix.rs, rustc 1.97.1): the seven named types
 /// are taken as stated, and every other value, `DT_UNKNOWN`, `DT_WHT` or
 /// one this libc does not name, falls back to the stat.
-pub(super) fn kind_of(d_type: u8) -> Option<EntryKind> {
+fn kind_of(d_type: u8) -> Option<EntryKind> {
     match d_type {
         libc::DT_DIR => Some(EntryKind::Directory),
         libc::DT_REG => Some(EntryKind::Regular),
@@ -85,3 +85,6 @@ pub(super) fn kind_of(d_type: u8) -> Option<EntryKind> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests;

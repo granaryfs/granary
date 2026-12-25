@@ -651,13 +651,15 @@ def self_test_parallel():
     # The cases are independent gate runs over a fixture each shard rebuilds,
     # so four shards in parallel run every case exactly once.
     gate = pathlib.Path("scripts/check-mount-write-path.sh")
-    # Each child leads its own process group, so cleanup reaches the Python
-    # shard and its gate runs, not only the bash wrapper.
-    children = [subprocess.Popen(["bash", str(gate), "--self-test-shard", f"{shard}/{SHARDS}"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-                for shard in range(SHARDS)]
-    totals, executed, labels, reaped = set(), 0, [], 0
+    children, totals, executed, labels, reaped = [], set(), 0, [], 0
     try:
+        # Each child leads its own process group, so cleanup reaches the Python
+        # shard and its gate runs, not only the bash wrapper. A failed launch
+        # also reaches the cleanup, which stops the shards already started.
+        for shard in range(SHARDS):
+            children.append(subprocess.Popen(["bash", str(gate), "--self-test-shard", f"{shard}/{SHARDS}"],
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                             start_new_session=True))
         for shard, child in enumerate(children):
             out, err = child.communicate()
             reaped += 1
@@ -691,6 +693,35 @@ def self_test_parallel():
     need(len(labels) == executed and len(set(labels)) == executed, "self-test shards ran a case twice or unlabelled")
     print(f"mount-write-path self-test: ok; cases={executed} in {SHARDS} shards")
     return 0
+
+
+def check_failed_launch_cleanup():
+    # A stand-in child runs as the first shard and the second launch fails.
+    # The first must be stopped and reaped before the failure leaves.
+    launch, started, failed, stopped = subprocess.Popen, [], False, False
+
+    def fail_second(*args, **options):
+        if started:
+            raise OSError("injected launch failure")
+        started.append(launch(["sleep", "60"], start_new_session=True))
+        return started[0]
+
+    subprocess.Popen = fail_second
+    try:
+        self_test_parallel()
+    except OSError as error:
+        need(str(error) == "injected launch failure", f"unexpected shard launch failure: {error}")
+        failed = True
+    finally:
+        subprocess.Popen = launch
+        if started:
+            stopped = started[0].returncode == -signal.SIGKILL
+            if not stopped:
+                started[0].kill()
+                started[0].wait()
+    need(failed, "a failed shard launch did not report an error")
+    need(stopped, "a failed shard launch left an earlier shard running")
+    print("self-test: failed shard launch -> the started shard was stopped")
 
 
 def self_test(shard=0, shards=1):
@@ -1151,6 +1182,7 @@ def self_test(shard=0, shards=1):
 
 try:
     if sys.argv[2] == "--self-test":
+        check_failed_launch_cleanup()
         sys.exit(self_test_parallel())
     if sys.argv[2] == "--self-test-shard":
         shard = re.fullmatch(r"(\d{1,2})/(\d{1,2})", sys.argv[3])

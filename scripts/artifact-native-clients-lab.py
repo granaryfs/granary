@@ -466,6 +466,9 @@ http://localhost:{plaintext_port} {{
     def select(bundle, scope, revision, release):
         output = admin(bundle, "select", catalog, scope, scope, "stable", str(revision), release)
         require(json.loads(output) == {"revision": revision + 1, "id": release}, "selector mismatch")
+        persisted = admin(bundle, "status", catalog, scope, scope, "stable")
+        require(json.loads(persisted) == {"revision": revision + 1, "id": release},
+                "persisted selector mismatch")
 
     @contextmanager
     def gateway(bundle, stage):
@@ -515,13 +518,14 @@ http://localhost:{plaintext_port} {{
         checks.append({"case": case, "release": name, "outcome": "verified" if ok else "refused",
                        "view_path_operations": delta, "result": result})
 
-    def edge_control(case, url, auth, status):
+    def edge_control(case, url, auth, status, body):
         before = file_operations()
-        actual = run("curl", "--silent", "--show-error", "--max-time", "8", "--noproxy", "*",
-                     "--cacert", cert, "--output", "/dev/null", "--write-out", "%{http_code}",
-                     "--config", "-", url,
+        output = run("curl", "--silent", "--show-error", "--max-time", "8", "--noproxy", "*",
+                     "--cacert", cert, "--write-out", "\n%{http_code}", "--config", "-", url,
                      data=f'header = "Authorization: {auth}"\n'.encode())
-        require(actual.decode() == str(status), f"unexpected status for {case}")
+        served, code = output.rsplit(b"\n", 1)
+        require(code.decode() == str(status), f"unexpected status for {case}")
+        require(served == body, f"unexpected response body for {case}")
         after = file_operations()
         delta = {name: after[name] - before[name] for name in views}
         if status == 403:
@@ -545,11 +549,11 @@ http://localhost:{plaintext_port} {{
 
         with gateway(newer, "first") as live:
             edge_control("bearer-remains-available", f"{root}/nix-a/nix-cache-info",
-                         f"Bearer {tokens['nix']}", 200)
+                         f"Bearer {tokens['nix']}", 200, native["nix-a"]["cache_info"])
             login = base64.b64encode(f"granary:{tokens['nix']}".encode()).decode()
             edge_control("basic-requires-tls-edge",
                          f"http://localhost:{plaintext_port}/releases/nix-a/nix-cache-info",
-                         f"Basic {login}", 403)
+                         f"Basic {login}", 403, b"")
             for scope, token in tokens.items():
                 native_request(f"{scope}-a", f"{scope}-retained-a-after-upgrade", token=token)
                 register(newer, f"{scope}-b")
@@ -645,7 +649,8 @@ def main():
             require(baseline["closure_sha256"] == sha(json.dumps(planned, sort_keys=True).encode()),
                     "stock Nix fetched another closure than the publisher planned")
             nix_release, apt_release = f"nix-{label}", f"apt-{label}"
-            native[nix_release] = {"store_path": path, "baseline": baseline}
+            native[nix_release] = {"store_path": path, "baseline": baseline,
+                                   "cache_info": (cache / "nix-cache-info").read_bytes()}
             stages[nix_release] = (cache, "nix", baseline["closure_sha256"])
             repo, version, package_hash, evidence = apt_repository(private, arch, seq, keyhome)
             check = private / f"verify-apt-{label}"

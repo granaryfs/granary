@@ -157,15 +157,20 @@ fn classify_path(
     classify_object_file(&fanout, name, claimed, err, rel_for_log)
 }
 
-fn run_capture(root: &Path) -> (u8, String, String) {
+/// The exit code, stdout and stderr of `verify` writing to two buffers.
+fn capture(verify: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> u8) -> (u8, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = run_verify_with(root, &mut out, &mut err);
+    let code = verify(&mut out, &mut err);
     (
         code,
         String::from_utf8_lossy(&out).into_owned(),
         String::from_utf8_lossy(&err).into_owned(),
     )
+}
+
+fn run_capture(root: &Path) -> (u8, String, String) {
+    capture(|out, err| run_verify_with(root, out, err))
 }
 
 // --------------------------------------------------- classify_object_file
@@ -376,8 +381,8 @@ fn a_clean_store_exits_zero() {
 }
 
 /// Degenerate construction: `objects/` exists but is a REGULAR FILE,
-/// not a directory — `read_dir` on it fails with a non-`NotFound`
-/// error. This must be cannot-open (exit 2), never a silent clean
+/// not a directory — opening it as a directory fails with a
+/// non-`NotFound` error. This must be cannot-open (exit 2), never a silent clean
 /// (exit 0): a store whose object tree cannot even be listed has
 /// told verify nothing, and a `0` exit would claim it told verify
 /// everything was fine.
@@ -601,11 +606,10 @@ fn a_transiently_unreadable_indexed_object_is_reported_once_and_never_evicted() 
 
 /// Degenerate construction: a whole FANOUT directory exists but
 /// cannot be enumerated (chmod 000). This must be REPORTED (never
-/// silently skipped — a `continue` on this `read_dir`
-/// failure would drop it from the walk entirely) but must NOT drive a
-/// `dropped` finding, and must NOT evict, the indexed object that
-/// lives under it: the run never actually looked at that part of
-/// the disk, so it has no evidence the object is gone.
+/// silently skipped: that would drop it from the walk entirely) but
+/// must NOT drive a `dropped` finding, and must NOT evict, the indexed
+/// object that lives under it: the run never actually looked at that
+/// part of the disk, so it has no evidence the object is gone.
 #[test]
 fn an_unreadable_fanout_dir_is_reported_but_never_falsely_drops_its_indexed_objects() {
     let dir = ScratchDir::new();
@@ -654,21 +658,15 @@ fn an_unreadable_fanout_dir_is_reported_but_never_falsely_drops_its_indexed_obje
     assert!(!out2.contains("adopted"), "got {out2:?}");
 }
 
-/// BOTH `read_dir` iteration sites in [`scan_objects`] must report an
-/// errored `DirEntry`. A site that silently `continue`s — recording
-/// neither a finding nor an `unreadable_fanouts` entry — lets
-/// `find_dropped` report `dropped` for an indexed id it never
-/// actually looked at, exactly the false finding
-/// `ScanOutcome::FanoutUnreadable` exists to prevent. A genuine
-/// per-`DirEntry` `read_dir` iteration failure (as opposed to
-/// `read_dir` itself failing to open, which the sibling
-/// `an_unreadable_fanout_dir_...` test above drives through chmod)
-/// is an OS-level race with no deterministic, portable trigger, so
-/// this exercises the accumulator directly with the outcome the
-/// fixed call sites now produce.
+/// [`scan_objects`] must report an entry its listing could not read,
+/// both in `objects/` and in a fanout. Skipping one silently would let
+/// `find_dropped` report `dropped` for an indexed id the run never
+/// looked at. A directory stream that fails partway has no
+/// deterministic, portable trigger (a directory that cannot be opened
+/// has one: `an_unreadable_fanout_dir_...` above uses chmod), so this
+/// gives the accumulator the outcome [`scan_objects`] records.
 ///
-/// The TOP-level site (line ~235) has no `dir_hex` at all — the
-/// `DirEntry` itself failed before any name could be read — so its
+/// An unread entry of `objects/` has no name, so no `dir_hex`: its
 /// `ScanOutcome::TopLevelUnreadable` must make `find_dropped` skip
 /// EVERY indexed id this run, not just one prefix.
 #[test]
@@ -703,11 +701,9 @@ fn a_top_level_unreadable_direntry_never_drives_a_false_dropped_eviction() {
     let _ = indexed_id;
 }
 
-/// The FILE-level site (line ~284) DOES still know its `dir_hex` —
-/// the failure is one entry inside an otherwise-enumerable fanout
-/// dir — so it is folded into the existing
-/// `ScanOutcome::FanoutUnreadable { dir_hex }` outcome exactly as a
-/// whole-fanout `read_dir` failure is, scoping the doubt to that one
+/// An unread entry inside a fanout still has that fanout's `dir_hex`,
+/// so [`scan_objects`] records `ScanOutcome::FanoutUnreadable`, as it
+/// does for a fanout it cannot list at all. The doubt covers that one
 /// prefix rather than the whole run.
 #[test]
 fn a_file_level_unreadable_direntry_scopes_the_false_dropped_guard_to_its_own_fanout() {
@@ -1909,14 +1905,7 @@ fn children_keep_native_non_utf8_names() {
 }
 
 fn run_root_capture(root: &VerifyRoot) -> (u8, String, String) {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let code = run_verify_root(root, &mut out, &mut err);
-    (
-        code,
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&err).into_owned(),
-    )
+    capture(|out, err| run_verify_root(root, out, err))
 }
 
 /// #87's invariant, at the library: once a root is anchored, renaming a
@@ -2269,10 +2258,8 @@ fn a_read_only_fanout_reports_each_entry() {
 
 /// A root whose own path fits `PATH_MAX` but whose marker path would not
 /// is verified: every read is relative to the anchored root, so no path
-/// longer than the root's is ever formed. The path-based walk joined the
-/// marker name onto the root and refused it (exit 2, `ENAMETOOLONG`); one
-/// whose markers fit but whose object paths did not reported those
-/// objects `foreign` (exit 1).
+/// longer than the root's reaches the kernel. Joining the marker name or
+/// an object path onto the root would fail with `ENAMETOOLONG`.
 #[test]
 fn a_root_near_path_max_is_verified_through_its_anchor() {
     let scratch = ScratchDir::new();
