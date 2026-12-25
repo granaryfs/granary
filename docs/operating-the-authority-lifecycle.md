@@ -103,6 +103,54 @@ unprovisioned or epoch-mismatched store returns `503 unavailable` for intent
 requests. Restore an existing log and its matching intent store together
 using [manual restoration](#manual-restoration).
 
+### Removing a publisher key
+
+A writable mount registers roots here: each root that it prepares, before it
+publishes it, and the published root again once it has landed. The server keeps a
+registered root until the mount replaces or releases it. Remove a publisher key only
+after [a key change](client-publication-configuration.md#using-publisher-keys-during-rotation).
+While the newest version is signed only with a removed key, an otherwise acceptable
+publication gets `409 volume-damaged` when the server checks that version.
+`gran publish` can refuse earlier, if its own keys do not include the removed one.
+
+If a stored root carries no signature by a trusted key at the next start, the
+server keeps it and logs a warning that names the volume and the principal. That
+principal gets `503 unavailable` when it reads its state, so it cannot start a
+writable mount. Other principals are served. A listing of all live roots by the
+server fails. A registration or a publication signed only with the removed key is
+refused.
+
+The server returns such a root neither when a client reads its state nor in the
+listing. If the root was published, its numbered version stays readable.
+
+To resolve it, repeat
+[the key change](client-publication-configuration.md#using-publisher-keys-during-rotation).
+Its warning about resumed publications applies here too.
+
+1. Trust the old key again and restart the server. If the signature proves wrong,
+   the server refuses the intent state of the whole volume. Then remove the old key
+   again, restart the server and stop here: this brings back the state before.
+2. Do step 2 of the key change for **every** publisher and writable mount of the
+   volume, not only for the principal in the warning. Keep them all stopped until
+   step 4 here is done. One warning can stand for several writers, so settle every
+   store of each principal that was named. If a mount no longer runs or its unmount
+   fails, run [`gran recover`](operating-disk-loss-recovery.md) for its store with
+   the old signing seed and both keys as `--publisher-key`.
+3. Do steps 3 and 4 of the key change. If the new key already signed the newest
+   version, nothing needs to be published.
+4. Remove the old key again and restart the server. If it logs the warning again, a
+   store of the named principal is not settled yet: start again at step 1.
+5. Do step 6 of the key change. Start a writable mount for each principal that was
+   named: it starts only if that principal can read its state again.
+
+While the old key is not trusted, a client without saved state of that writer
+cannot recover it, because it has to read the state first. The server never
+deletes such a root by itself.
+
+If every principal gets `503 unavailable`, first look in the log of the last start
+for the warning about a root without a trusted signature. Without that warning, see
+[manual restoration](#manual-restoration).
+
 Configuration does not initialise a volume. Before intent availability, stop the
 server and run explicit `granary-server initialise` under the directory lock and
 marker rules above. Creation installs and syncs the intent snapshot before
@@ -154,10 +202,16 @@ repairs the marker. Do not remove a present log to bypass this refusal.
    the final restoration write, then follow the `unfence` procedure above while
    the server remains stopped. Restored files' ctimes must precede that boot.
 6. Start with the configured publisher keys. Startup must validate the complete
-   pair, authenticate retained roots and grants, and complete durability barriers
-   before serving intents. Confirm intent readback succeeds and retains the proven
-   high-water values. If validation refuses, stop and retain the evidence; do not
-   retry by resetting allocator state.
+   pair, verify every signature that a retained root carries from a configured
+   key, validate the grants, and complete durability barriers before serving
+   intents. A root without such a signature is not authenticated: the server keeps
+   it, returns it neither to a client that reads its state nor in a listing, and logs
+   a warning. See
+   [removing a publisher key](#removing-a-publisher-key).
+   Confirm that intent readback succeeds and retains the proven high-water
+   values. A principal named in such a warning gets `503 unavailable` instead, so
+   its value rests on the proof of step 3. If validation refuses, stop and retain
+   the evidence; do not retry by resetting allocator state.
 
 ## Intent observability
 

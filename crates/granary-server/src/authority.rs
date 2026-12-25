@@ -538,6 +538,8 @@ impl AuthorityHandle {
     /// Visit committed live roots for future coordinated collection. No collector is run.
     /// # Errors
     /// Unavailable, fenced or stopped state is an error, never an empty successful mark.
+    /// So is a live root without a signature by a trusted publisher key: the list is
+    /// complete or not given.
     pub async fn intent_roots(
         &self,
         volume: &VolumeName,
