@@ -21,6 +21,7 @@ async fn novel_grain_staging_uses_the_configured_workspace() {
             Timestamp { secs: 1, nanos: 0 },
             crate::Policy::default(),
             crate::publish::RemoteState::empty(),
+            crate::publish::ReaderBudget::Unchecked,
         )
         .await
         .unwrap();

@@ -156,6 +156,7 @@ use granary_store::codec::{CodecError, GrainCodec};
 use granary_store::crypto::{self, HeadError, SigningKey, TrustedKeys};
 
 use crate::harvest::{self, FileIdentity, HarvestError, HarvestStats};
+use crate::resolve::{METADATA_BUDGET_BYTES, ResolveError, VersionBudget};
 use crate::store::Store;
 
 #[cfg(feature = "mount-test-fixtures")]
@@ -446,6 +447,14 @@ pub enum PublishError {
     ReservedVolumeName {
         volume: String,
     },
+    /// The publisher's check of this version's metadata went over the budget
+    /// every resolve has. Refused before anything is uploaded for it.
+    /// `attempted` is the total at which the check stopped. It includes room
+    /// for the largest next read, as a resolve's does, and the whole version
+    /// can need more. The check can be slightly stricter than a resolve.
+    MetadataBudgetExceeded {
+        attempted: u64,
+    },
 }
 
 impl std::fmt::Display for PublishError {
@@ -539,6 +548,12 @@ impl std::fmt::Display for PublishError {
             Self::CounterOverflow { what } => write!(f, "{what} has no usable next value"),
             Self::BinmapConstruction => write!(f, "binmap construction integrity failure"),
             Self::BadPlan => write!(f, "internal: bin plan does not cover its frames"),
+            Self::MetadataBudgetExceeded { attempted } => write!(
+                f,
+                "the check of this version reached {attempted} bytes of metadata, over every \
+                 reader's budget of {METADATA_BUDGET_BYTES}; it was not published: use fewer files \
+                 or several volumes (a volume keeps the entries of deleted files)"
+            ),
             Self::ReservedVolumeName { volume } => write!(
                 f,
                 "volume {volume:?} does not exist and its name is reserved — pick another name. \
@@ -917,6 +932,17 @@ pub(crate) fn collect_objects_pruned<G: GrainSource + ?Sized>(
     root: &GrainId,
     reuse: &BTreeSet<GrainId>,
 ) -> Result<Vec<GrainId>, PublishError> {
+    collect_objects_measured(store, root, reuse, &mut |_| Ok(()))
+}
+
+/// [`collect_objects_pruned`], also giving `node` the encoded length of each
+/// node it opens, once per node. A refusal from `node` ends the walk.
+fn collect_objects_measured<G: GrainSource + ?Sized>(
+    store: &G,
+    root: &GrainId,
+    reuse: &BTreeSet<GrainId>,
+    node: &mut dyn FnMut(usize) -> Result<(), PublishError>,
+) -> Result<Vec<GrainId>, PublishError> {
     let mut out = Vec::new();
     // TWO sets, two questions: `emitted` answers "is this
     // id already in `out`" for BOTH roles — a grain and a node can
@@ -948,7 +974,8 @@ pub(crate) fn collect_objects_pruned<G: GrainSource + ?Sized>(
                     out.push(id);
                 }
                 if expanded.insert(id) && !reuse.contains(&id) {
-                    let mut items = expand(store, &id)?;
+                    let (mut items, length) = expand(store, &id)?;
+                    node(length)?;
                     items.reverse();
                     work.extend(items);
                 }
@@ -968,8 +995,11 @@ enum Item {
 }
 
 /// Read one manifest node and return what it references, in manifest
-/// order.
-fn expand<G: GrainSource + ?Sized>(store: &G, id: &GrainId) -> Result<Vec<Item>, PublishError> {
+/// order, and its encoded length.
+fn expand<G: GrainSource + ?Sized>(
+    store: &G,
+    id: &GrainId,
+) -> Result<(Vec<Item>, usize), PublishError> {
     // Read-verified: `Store::get` hashes what it read.
     let bytes = store.get(id)?;
     let (ty, cursor) = encoding::open_envelope(&bytes).map_err(decode_err("manifest node"))?;
@@ -1017,7 +1047,31 @@ fn expand<G: GrainSource + ?Sized>(store: &G, id: &GrainId) -> Result<Vec<Item>,
         | ObjectType::Root
         | ObjectType::Sheaf => return Err(PublishError::NotAManifestNode { id: *id }),
     }
-    Ok(items)
+    Ok((items, bytes.len()))
+}
+
+/// Whether a version is checked against the budget every reader has before
+/// anything is uploaded for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReaderBudget {
+    /// `gran publish`: a refusal uploads nothing and retains no publication.
+    /// The harvested objects stay in the local store.
+    Checked,
+    /// A sync, a mount's commit, `gran recover`, or a retained publication's
+    /// rebase. A refusal there would strand work that is already kept.
+    Unchecked,
+}
+
+fn reader_budget_error(error: &ResolveError) -> PublishError {
+    match error {
+        ResolveError::MetadataBudgetExceeded { attempted } => {
+            PublishError::MetadataBudgetExceeded {
+                attempted: *attempted,
+            }
+        }
+        // `VersionBudget` reports nothing else.
+        _ => PublishError::BinmapConstruction,
+    }
 }
 
 /// A grain is a leaf: recorded, never opened here (its bytes are read
@@ -1217,6 +1271,7 @@ pub async fn prepare_from_manifest<R: RootStore + BinStore, G: GrainSource + ?Si
         now,
         policy,
         state,
+        ReaderBudget::Checked,
     )
     .await
 }
@@ -1246,8 +1301,9 @@ pub(crate) async fn prepare_from_state<R: BinStore, G: GrainSource + ?Sized>(
     now: Timestamp,
     policy: Policy,
     state: RemoteState,
+    readers: ReaderBudget,
 ) -> Result<Prepared, PublishError> {
-    let accepted = accept_from_state(
+    let accepted = accept_objects_from_state(
         remote,
         store,
         manifest_root,
@@ -1256,6 +1312,9 @@ pub(crate) async fn prepare_from_state<R: BinStore, G: GrainSource + ?Sized>(
         now,
         policy,
         state,
+        &[],
+        &BTreeSet::new(),
+        readers,
     )
     .await?;
     drop(accepted.mapped);
@@ -1299,6 +1358,7 @@ pub(crate) async fn accept_from_state<R: BinStore, G: GrainSource + ?Sized>(
         state,
         &[],
         &BTreeSet::new(),
+        ReaderBudget::Unchecked,
     )
     .await
 }
@@ -1318,6 +1378,7 @@ pub(crate) async fn accept_objects_from_state<R: BinStore, G: GrainSource + ?Siz
     state: RemoteState,
     extra: &[GrainId],
     reuse: &BTreeSet<GrainId>,
+    readers: ReaderBudget,
 ) -> Result<AcceptedManifest, PublishError> {
     let accepted = accept_loaded_objects(
         remote,
@@ -1330,6 +1391,7 @@ pub(crate) async fn accept_objects_from_state<R: BinStore, G: GrainSource + ?Siz
         shards::State::from_full(state),
         extra,
         reuse,
+        readers,
     )
     .await?;
     Ok(AcceptedManifest {
@@ -1373,10 +1435,25 @@ pub(crate) async fn accept_loaded_objects<R: BinStore, G: GrainSource + ?Sized>(
     mut state: shards::State,
     extra: &[GrainId],
     reuse: &BTreeSet<GrainId>,
+    readers: ReaderBudget,
 ) -> Result<AcceptedObjects, PublishError> {
     let vol = volume.as_str();
-    // 3. Novelty: the manifest closure minus what the binmap covers.
-    let mut publish_set = collect_objects_pruned(store, &manifest_root, reuse)?;
+    let checked = readers == ReaderBudget::Checked;
+    // 3. Novelty: the manifest closure minus what the binmap covers. This
+    // walk opens every structure node, which is what a reader's check needs,
+    // unless `reuse` hides some.
+    if checked && !reuse.is_empty() {
+        return Err(PublishError::BinmapConstruction);
+    }
+    let mut version = VersionBudget::default();
+    let mut publish_set = collect_objects_measured(store, &manifest_root, reuse, &mut |bytes| {
+        if checked {
+            version
+                .node(bytes)
+                .map_err(|error| reader_budget_error(&error))?;
+        }
+        Ok(())
+    })?;
     publish_set.retain(|id| !reuse.contains(id));
     let mut emitted: BTreeSet<_> = publish_set.iter().copied().collect();
     publish_set.extend(extra.iter().copied().filter(|id| emitted.insert(*id)));
@@ -1394,6 +1471,17 @@ pub(crate) async fn accept_loaded_objects<R: BinStore, G: GrainSource + ?Sized>(
     };
     let sheaf_bytes = sheaf::encode_sheaf(&sheaf_doc)?;
     let sheaf_head = GrainId::of(&sheaf_bytes);
+    let check_readers = |bins: usize| {
+        if !checked {
+            return Ok(());
+        }
+        let (binmap_bytes, entries) = state.planned_binmap(novel.len(), bins, policy)?;
+        version
+            .check(binmap_bytes, entries, sheaf_bytes.len())
+            .map_err(|error| reader_budget_error(&error))
+    };
+    // Before the compression below, with only the bins already there.
+    check_readers(state.bins.len())?;
 
     // 4. Pack. Refuse a missing object BEFORE the first upload: a
     // half-published volume is worse than a refused one.
@@ -1431,6 +1519,9 @@ pub(crate) async fn accept_loaded_objects<R: BinStore, G: GrainSource + ?Sized>(
         frames.push(PackedFrame { id: *id, frame });
     }
     let plans = binfmt::plan_bins(&planned)?;
+    // Again with every planned bin, still before the first upload. A bin the
+    // table already lists is counted twice: its digest is not known yet.
+    check_readers(state.bins.len().saturating_add(plans.len()))?;
 
     // 5. Upload bins, appending to the bin table as they land.
     let mut bins = state.bins.clone();

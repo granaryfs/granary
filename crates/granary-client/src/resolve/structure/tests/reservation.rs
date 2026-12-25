@@ -838,13 +838,14 @@ async fn a_cacheless_walk_keeps_the_cursor_walk() {
     assert_eq!(f.tree.seam.ranges(), (2, 223));
 }
 
-async fn published(f: &Fixture, key: &SigningKey) -> (FakeSeam, Vec<u8>) {
-    use crate::publish::{Policy, RemoteState, commit, prepare_from_state};
-
-    let mut store = FakeSeam::default();
-    store.accept_writes = true;
-    let prepared = prepare_from_state(
-        &store,
+/// Prepare the fixture's tree as `gran publish` does, over an empty volume.
+async fn prepared(
+    store: &FakeSeam,
+    f: &Fixture,
+    key: &SigningKey,
+) -> Result<crate::Prepared, crate::PublishError> {
+    crate::prepare_from_manifest(
+        store,
         &VerifiedGrains::new(&f.objects),
         f.tree.root,
         crate::HarvestStats::default(),
@@ -852,20 +853,166 @@ async fn published(f: &Fixture, key: &SigningKey) -> (FakeSeam, Vec<u8>) {
         key,
         &granary_core::identity::WriterIdentity::from_bytes([0x15; 16]),
         stamp(),
-        Policy::default(),
-        RemoteState::empty(),
+        crate::Policy::default(),
     )
     .await
-    .unwrap_or_else(|e| panic!("{e}"));
-    let bytes = prepared.root_bytes.clone();
-    let summary = commit(&store, prepared)
+}
+
+async fn published(f: &Fixture, key: &SigningKey) -> (FakeSeam, Vec<u8>) {
+    let mut store = FakeSeam::default();
+    store.accept_writes = true;
+    let prepared = prepared(&store, f, key)
         .await
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(summary.novel_objects, 2);
+    let bytes = prepared.root_bytes.clone();
+    let summary = crate::publish::commit(&store, prepared)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(summary.novel_objects, f.objects.len() as u64);
     assert_eq!(summary.seq, 1);
     assert!(summary.hint_written);
     store.accept_writes = false;
     (store, bytes)
+}
+
+/// A directory with one file whose grain list is spilled into its own node.
+fn spilled_file() -> Fixture {
+    let mut objects = BTreeMap::new();
+    let refs: Vec<_> = (0..=manifest::FILE_INLINE_MAX_REFS)
+        .map(|i| {
+            let grain = i.to_be_bytes().to_vec();
+            let id = GrainId::of(&grain);
+            objects.insert(id, grain);
+            manifest::GrainRef {
+                id,
+                unpacked_len: 4,
+            }
+        })
+        .collect();
+    let list = manifest::build_grain_list(&refs).unwrap();
+    let parent = manifest::build_dir(&[DirEntry {
+        name: Name::new(b"f".to_vec()).unwrap(),
+        kind: ManifestEntryKind::File {
+            exec: false,
+            size: 4 * refs.len() as u64,
+            grains: manifest::FileGrains::Spill {
+                grain_count: u32::try_from(refs.len()).unwrap(),
+                root: list.root,
+            },
+        },
+    }])
+    .unwrap();
+    objects.extend(list.nodes);
+    objects.extend(parent.nodes);
+    Fixture::new(objects, parent.root, vec![list.root])
+}
+
+/// 96 folders of 32 symlinks each, with nodes of about 128 KiB.
+fn wide() -> Fixture {
+    let mut objects = BTreeMap::new();
+    let mut folders = Vec::new();
+    for folder in 0..96 {
+        let links: Vec<_> = (0..32)
+            .map(|link| DirEntry {
+                name: Name::new(format!("s{folder:02}{link:02}").into_bytes()).unwrap(),
+                kind: ManifestEntryKind::Symlink {
+                    target: manifest::SymlinkTarget::new(vec![b'x'; 4_000]).unwrap(),
+                },
+            })
+            .collect();
+        let leaf = manifest::build_dir(&links).unwrap();
+        folders.push(dir_entry(format!("d{folder:02}").as_bytes(), leaf.root));
+        objects.extend(leaf.nodes);
+    }
+    let parent = manifest::build_dir(&folders).unwrap();
+    objects.extend(parent.nodes);
+    Fixture::new(objects, parent.root, Vec::new())
+}
+
+/// `gran publish` and a resolve charge the same total for the same version.
+/// The publisher never admits a version that the resolve refuses. It refuses
+/// one that the resolve admits only within one node's size of the budget,
+/// because it takes the smallest node last. A refusal uploads nothing.
+/// The highest total is the sheaf read's for the two small versions, and
+/// the last structure node's for the wide one. Case count 3.
+#[tokio::test]
+async fn a_publisher_never_admits_a_version_that_a_resolve_refuses() {
+    use crate::PublishError;
+    use crate::resolve::publisher;
+
+    let key = SigningKey::from_seed(&[0x54; 32]).unwrap();
+    let verifier = resolve::RootVerifier::trusting(*key.public_key()).unwrap();
+    for (what, f, by_nodes) in [
+        ("one folder", Fixture::siblings(COMPRESSIBLE, 1), false),
+        ("spilled file", spilled_file(), false),
+        ("wide", wide(), true),
+    ] {
+        let (store, bytes) = published(&f, &key).await;
+        let charged = publisher::total();
+        let read = async |start: u64| {
+            let mut budget = MetadataBudget {
+                retained_bytes: start,
+                ..MetadataBudget::default()
+            };
+            let mut state = FetchState::new().unwrap();
+            let vol = volume();
+            let (raw, doc) = resolve::resolve_root(&store, None, None, vol.as_str(), 1, &verifier)
+                .await
+                .unwrap();
+            assert_eq!(raw, bytes);
+            PEAKS
+                .scope(RefCell::default(), async {
+                    resolve::preamble(
+                        &mut Fetcher::new(&store, &mut state),
+                        None,
+                        vol.as_str(),
+                        raw,
+                        doc,
+                        &mut budget,
+                        false,
+                    )
+                    .await
+                    .map(|_| (budget.retained_total(), PEAKS.with(RefCell::take).meta))
+                })
+                .await
+        };
+        let (total, highest) = read(0).await.unwrap();
+        assert_eq!(charged, total, "{what}");
+        let lengths = || {
+            f.objects
+                .values()
+                .filter(|bytes| granary_core::encoding::open_envelope(bytes).is_ok())
+                .map(|bytes| bytes.len() as u64)
+        };
+        let (least, most) = (lengths().min().unwrap(), lengths().max().unwrap());
+        let last_node = total - least + u64::from(manifest::MANIFEST_NODE_MAX_BYTES);
+        assert_eq!(last_node > highest, by_nodes, "premise: {what}");
+        let publisher_highest = highest.max(last_node);
+        assert!(publisher_highest - highest < most, "{what}");
+        let (stricter, limit) = (
+            METADATA_BUDGET_BYTES - publisher_highest,
+            METADATA_BUDGET_BYTES - highest,
+        );
+        for start in [0, stricter, stricter + 1, limit, limit + 1] {
+            let mut target = FakeSeam::default();
+            target.accept_writes = true;
+            let _start = publisher::start_at(start);
+            match prepared(&target, &f, &key).await {
+                Ok(_) => assert!(start <= stricter, "{what} from {start}"),
+                Err(PublishError::MetadataBudgetExceeded { attempted }) => {
+                    assert!(start > stricter, "{what} from {start}");
+                    assert!(attempted > METADATA_BUDGET_BYTES, "{what} from {start}");
+                    assert_eq!(target.written(), 0, "{what} from {start}");
+                }
+                Err(other) => panic!("{what} from {start}: {other}"),
+            }
+            match read(start).await {
+                Ok((sum, _)) => assert_eq!((start <= limit, sum), (true, start + total)),
+                Err(ResolveError::MetadataBudgetExceeded { .. }) => assert!(start > limit),
+                Err(other) => panic!("{what} from {start}: {other}"),
+            }
+        }
+    }
 }
 
 #[tokio::test]

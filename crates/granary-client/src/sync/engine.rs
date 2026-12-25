@@ -134,6 +134,7 @@ pub(crate) fn failure_class(error: &CoordinationError) -> crate::observe::Failur
                 | crate::PublishError::Unresolved { .. } => Class::Unavailable,
                 crate::PublishError::LostRace { .. } => Class::Conflict,
                 crate::PublishError::RootTooLarge { .. }
+                | crate::PublishError::MetadataBudgetExceeded { .. }
                 | crate::PublishError::ReservedVolumeName { .. } => Class::Refused,
                 crate::PublishError::BadPlan | crate::PublishError::BinmapConstruction => {
                     Class::Internal

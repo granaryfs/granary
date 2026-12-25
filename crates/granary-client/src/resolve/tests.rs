@@ -501,6 +501,12 @@ impl FakeSeam {
         )
     }
 
+    /// The bins and metadata objects held.
+    pub(super) fn written(&self) -> usize {
+        self.bins.lock().unwrap_or_else(|e| panic!("{e}")).len()
+            + self.metas.lock().unwrap_or_else(|e| panic!("{e}")).len()
+    }
+
     pub(super) fn high_water_bytes(&self) -> u64 {
         self.high_water_bytes.load(Ordering::SeqCst)
     }

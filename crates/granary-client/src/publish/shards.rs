@@ -7,7 +7,11 @@ use super::{
     Policy, PublishError, RemoteState, binmap, choose_prefix_bits, decode_err, fetch_meta,
 };
 use granary_core::binmap::{BinmapIndexDoc, ShardEntry};
-use granary_core::{binstore::BinStore, hash::GrainId, root::VolumeName};
+use granary_core::{
+    binstore::BinStore,
+    hash::{DIGEST_LEN, GRAIN_ID_BINARY_LEN, GrainId},
+    root::VolumeName,
+};
 use granary_store::crypto::{self, TrustedKeys};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -224,6 +228,47 @@ impl State {
         Ok(())
     }
 
+    /// The entries of the loaded positions.
+    fn loaded_entries(&self) -> usize {
+        self.loaded.values().map(Vec::len).sum()
+    }
+
+    /// The routing width [`build`] gives this state with `additions` entries.
+    fn next_prefix_bits(&self, additions: usize, policy: Policy) -> u8 {
+        if self.full {
+            choose_prefix_bits(
+                self.loaded_entries().saturating_add(additions) as u64,
+                self.prefix_bits.max(policy.min_prefix_bits),
+            )
+        } else {
+            self.prefix_bits
+        }
+    }
+
+    /// The encoded length of the whole binmap [`build`] would make from this
+    /// state with `additions` new entries and `bins` bins, and its entries.
+    ///
+    /// # Errors
+    /// [`PublishError::BinmapConstruction`] for a state that is not full: it
+    /// does not know every entry.
+    pub(super) fn planned_binmap(
+        &self,
+        additions: usize,
+        bins: usize,
+        policy: Policy,
+    ) -> Result<(usize, usize), PublishError> {
+        if !self.full {
+            return Err(PublishError::BinmapConstruction);
+        }
+        let shards = 1usize << self.next_prefix_bits(additions, policy);
+        let entries = self.loaded_entries().saturating_add(additions);
+        let index = binmap::BINMAP_INDEX_FIXED_HEADER_LEN + (1 + shards) * GRAIN_ID_BINARY_LEN;
+        let table = binmap::BINMAP_FIXED_HEADER_LEN + bins * DIGEST_LEN;
+        let bytes = (index + table + shards * binmap::BINMAP_FIXED_HEADER_LEN)
+            .saturating_add(entries.saturating_mul(binmap::SHARD_ENTRY_LEN));
+        Ok((bytes, entries))
+    }
+
     fn lookup(&self, id: &GrainId) -> Result<Option<ShardEntry>, PublishError> {
         // A new volume has no base entries; an unloaded existing position has
         // no membership answer and must never be treated as absence.
@@ -349,15 +394,7 @@ pub(super) fn build(
     additions: &[ShardEntry],
     policy: Policy,
 ) -> Result<Build, PublishError> {
-    let old_count: usize = state.loaded.values().map(Vec::len).sum();
-    let prefix_bits = if state.full {
-        choose_prefix_bits(
-            old_count.saturating_add(additions.len()) as u64,
-            state.prefix_bits.max(policy.min_prefix_bits),
-        )
-    } else {
-        state.prefix_bits
-    };
+    let prefix_bits = state.next_prefix_bits(additions.len(), policy);
     let unchanged_table = bins == state.bins;
     let (table_id, table_bytes) = match &state.table {
         Some((id, bytes)) if unchanged_table => (*id, bytes.clone()),

@@ -1924,6 +1924,13 @@ fn publication_failures_name_their_cause_without_peer_text() {
             "reading the local store (backend error)",
         ),
         (
+            PublishError::MetadataBudgetExceeded {
+                attempted: 268_435_457,
+            },
+            Outcome::LocalError,
+            "reached 268435457 bytes of metadata, over every reader's budget of 268435456; it was not published",
+        ),
+        (
             PublishError::BadPlan,
             Outcome::LocalError,
             "bin plan does not cover its frames",

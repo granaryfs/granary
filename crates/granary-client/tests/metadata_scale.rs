@@ -73,7 +73,7 @@ use granary_store::backend::GranaryStore;
 use granary_store::crypto::SigningKey;
 use object_store::memory::InMemory;
 
-use granary_client::{Policy, PublishedRevision, RootVerifier, Store};
+use granary_client::{Policy, PublishError, PublishedRevision, RootVerifier, Store};
 
 #[expect(
     dead_code,
@@ -647,6 +647,18 @@ fn publish(
     vol: &str,
     prefix_bits: u8,
 ) -> Published {
+    try_publish(scratch, mem, source, vol, prefix_bits)
+        .unwrap_or_else(|e| panic!("publish {vol}: {e}"))
+}
+
+/// [`publish`], returning a refusal.
+fn try_publish(
+    scratch: &ScratchDir,
+    mem: &Arc<InMemory>,
+    source: &Path,
+    vol: &str,
+    prefix_bits: u8,
+) -> Result<Published, PublishError> {
     let stats = Arc::new(Stats::default());
     let remote = Remote::new(mem, &stats, Duration::ZERO);
     let store =
@@ -655,30 +667,28 @@ fn publish(
         min_prefix_bits: prefix_bits,
     };
     let t0 = sample_time();
-    let summary = runtime()
-        .block_on(granary_client::publish(
-            &remote,
-            &store,
-            source,
-            &volume(vol),
-            &signing_key(),
-            &WriterIdentity::from_bytes(WRITER),
-            Timestamp {
-                secs: PUBLISHED_AT,
-                nanos: 0,
-            },
-            policy,
-        ))
-        .unwrap_or_else(|e| panic!("publish {vol}: {e}"));
+    let summary = runtime().block_on(granary_client::publish(
+        &remote,
+        &store,
+        source,
+        &volume(vol),
+        &signing_key(),
+        &WriterIdentity::from_bytes(WRITER),
+        Timestamp {
+            secs: PUBLISHED_AT,
+            nanos: 0,
+        },
+        policy,
+    ))?;
     assert_eq!(summary.seq, 1, "fixture precondition: a first publish");
-    Published {
+    Ok(Published {
         mem: Arc::clone(mem),
         bins_uploaded: summary.bins_uploaded,
         shards_total: summary.shards_total,
         prefix_bits: summary.prefix_bits,
         novel_objects: summary.novel_objects,
         publish_ms: t0.elapsed().as_millis(),
-    }
+    })
 }
 
 fn verifier() -> RootVerifier {
@@ -703,31 +713,26 @@ struct Open {
     rss_delta_kib: Option<i64>,
 }
 
+/// Open `vol`. The publisher makes the reader's own budget check, so a
+/// version it published opens.
 fn open(mem: &Arc<InMemory>, vol: &str, delay: Duration) -> Open {
-    try_open(mem, vol, delay).unwrap_or_else(|(e, _)| panic!("open {vol}: {e}"))
-}
-
-/// [`open`], returning a refusal with the calls made before it.
-fn try_open(mem: &Arc<InMemory>, vol: &str, delay: Duration) -> Result<Open, (String, Arc<Stats>)> {
     let stats = Arc::new(Stats::default());
     let remote = Remote::new(mem, &stats, delay);
     let before = rss_kib();
     let t0 = sample_time();
-    let revision = match PublishedRevision::open(remote, volume(vol), 1, &verifier()) {
-        Ok(r) => r,
-        Err(e) => return Err((format!("{e:?}"), stats)),
-    };
+    let revision = PublishedRevision::open(remote, volume(vol), 1, &verifier())
+        .unwrap_or_else(|e| panic!("open {vol}: {e:?}"));
     let wall = t0.elapsed();
     let rss_delta_kib = match (before, rss_kib()) {
         (Some(b), Some(a)) => Some(i64::try_from(a).unwrap_or(0) - i64::try_from(b).unwrap_or(0)),
         _ => None,
     };
-    Ok(Open {
+    Open {
         revision,
         stats,
         wall,
         rss_delta_kib,
-    })
+    }
 }
 
 /// Store traffic before first use, including any speculative range reads.
@@ -741,7 +746,6 @@ struct Fetched {
 
 fn fetched(stats: &Stats, published_shards: u64) -> Fetched {
     // The preamble reads index, table, all published shards, then sheaf.
-    // On refusal the completed prefix may end anywhere in the shard list.
     let sizes = lock(&stats.meta_sizes);
     let shard_sizes = sizes
         .iter()
@@ -867,37 +871,24 @@ fn measure(
         split,
     } = measurement;
     let mem = Arc::new(InMemory::new());
-    let flat = publish(&scratch, &mem, source, FLAT, prefix_bits);
-
-    // Undelayed open: counts, memory proxy, CPU-bound wall time. A
-    // refusal (the metadata budget, at the top of the sweep) is a
-    // result, recorded with the calls made before it.
-    let mut o0 = match try_open(&flat.mem, FLAT, Duration::ZERO) {
-        Ok(o) => o,
-        Err((error, stats)) => {
-            let r = fetched(&stats, flat.shards_total);
-            let json = format!(
-                "{{\"row\":\"{name}\",\"label\":\"deterministic fixture, in-process InMemory store, store calls not HTTP\",\"files\":{},\"publish\":{{\"ms\":{},\"shards_total\":{},\"prefix_bits\":{},\"novel_objects\":{}}},\"open_refused\":{{\"error\":{:?},\"calls\":{},\"by_op\":{},\"shards_fetched\":{},\"binmap_entries_fetched\":{},\"structure_range_calls\":{},\"compressed_structure_bytes\":{},\"meta_sizes\":{:?}}}}}",
-                files.len(),
-                flat.publish_ms,
-                flat.shards_total,
-                flat.prefix_bits,
-                flat.novel_objects,
-                error,
-                stats.total_calls(),
-                stats.ops_json(),
-                r.shards,
-                r.entries,
-                r.ranges,
-                r.compressed_bytes,
-                lock(&stats.meta_sizes).clone(),
-            );
+    // A refusal (the metadata budget, at the top of the sweep) is a result.
+    let flat = match try_publish(&scratch, &mem, source, FLAT, prefix_bits) {
+        Ok(published) => published,
+        Err(error @ PublishError::MetadataBudgetExceeded { .. }) => {
             return Row {
-                json,
+                json: format!(
+                    "{{\"row\":\"{name}\",\"label\":\"deterministic fixture, in-process InMemory store, store calls not HTTP\",\"files\":{},\"publish_refused\":{{\"error\":{:?}}}}}",
+                    files.len(),
+                    error.to_string(),
+                ),
                 ..Row::default()
             };
         }
+        Err(error) => panic!("publish {FLAT}: {error}"),
     };
+
+    // Undelayed open: counts, memory proxy, CPU-bound wall time.
+    let mut o0 = open(&flat.mem, FLAT, Duration::ZERO);
     let r = fetched(&o0.stats, flat.shards_total);
     let open_calls = o0.stats.total_calls();
     let open_json = o0.stats.ops_json();

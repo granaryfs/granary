@@ -51,7 +51,8 @@ pub async fn bootstrap_publication<T: AuthorityTransport>(
 /// harvesting into the borrowed journal's store. Existing pending state refuses
 /// before bootstrap or uploads; use its handle with `resume_publication`.
 /// # Errors
-/// Journal refusal, bootstrap failure, unavailable entropy or invalid content/trust.
+/// Journal refusal, bootstrap failure, unavailable entropy or invalid content/trust,
+/// and a version whose metadata check exceeds the budget of a reader.
 /// # Cancellation safety
 /// Before the initial barrier no POST is eligible. Afterwards the retained phase
 /// is authoritative and resuming never harvests source files.
@@ -94,6 +95,7 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
         p.clock.now(),
         policy,
         base.into_state(),
+        crate::publish::ReaderBudget::Checked,
     )
     .await?;
     let owned = OwnedCandidate::new(volume.as_str(), prepared.root_bytes.clone().into())
