@@ -18,6 +18,7 @@ mod conformance;
 pub(in crate::authority::tests) mod content;
 mod debug_grant;
 mod fixture;
+mod read_budget;
 mod readback;
 mod status;
 mod support_writer;
@@ -1532,7 +1533,12 @@ async fn round1_intent_readback_respects_shared_read_count_and_enrollment_failur
 
     let requests = async {
         let budget = fx.service.read_budget();
-        let held_bytes = budget.take(crate::adapter::READ_BODY_BUDGET_BYTES).unwrap();
+        let held_bytes = budget
+            .take(
+                crate::adapter::READ_BODY_BUDGET_BYTES,
+                crate::adapter::ReadKind::Small,
+            )
+            .unwrap();
         check(
             &fx.send(request("GET", &path, Full::new(Bytes::new())))
                 .await,

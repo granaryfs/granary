@@ -16,12 +16,12 @@
 use super::{
     Accepted, BodyCap, Bounds, DRAIN_BUDGET_BYTES, DRAIN_MAX_WAIT, Drain, GRANARY_ERROR,
     GrainService, HeadParts, OTHER_METHOD, OverCap, PERMITTED_READ_TRANSIENT_CEILING_BYTES,
-    READ_BODY_BUDGET_BYTES, READ_PERMITS, READ_TRANSIENT_PEAK_BYTES, ReadBudget, SHUTDOWN_DEADLINE,
-    TEST_WORKER_THREADS, VERIFY_PERMIT_MAX_WAIT, VERIFY_PERMITS_MAX, WRITE_ACCEPT_MAX_WAIT,
-    WRITE_ACCEPT_MAX_WAIT_SHIPPED, WRITE_BODY_BUDGET_BYTES, WRITE_BUDGET_GRANULE_BYTES,
-    WriteBudget, accept_body, answer, charge_target, drain_to_budget, modelled_transient_peak,
-    render, respond, shed_then_drain, takes_a_read_permit, until_draining, verify_permits,
-    worker_threads, write_cap,
+    READ_BODY_BUDGET_BYTES, READ_PERMITS, READ_TRANSIENT_PEAK_BYTES, ReadBudget, ReadKind,
+    SHUTDOWN_DEADLINE, TEST_WORKER_THREADS, VERIFY_PERMIT_MAX_WAIT, VERIFY_PERMITS_MAX,
+    WRITE_ACCEPT_MAX_WAIT, WRITE_ACCEPT_MAX_WAIT_SHIPPED, WRITE_BODY_BUDGET_BYTES,
+    WRITE_BUDGET_GRANULE_BYTES, WriteBudget, accept_body, answer, charge_target, drain_to_budget,
+    modelled_transient_peak, render, respond, shed_then_drain, takes_a_read_permit, until_draining,
+    verify_permits, worker_threads, write_cap,
 };
 use crate::admission::{Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead, admit};
 use crate::config::STORE_DISPATCH_DEADLINE;
@@ -1275,11 +1275,11 @@ async fn the_budget_the_permit_and_the_drain_are_shared_across_connection_clones
     );
     let read_held = connection
         .read_budget()
-        .take(100)
+        .take(100, ReadKind::Small)
         .unwrap_or_else(|| panic!("the whole read budget"));
     assert_eq!(service.read_budget().in_flight(), 100);
     assert!(
-        another.read_budget().take(1).is_none(),
+        another.read_budget().take(1, ReadKind::Small).is_none(),
         "a second connection must see the read budget the first filled"
     );
     drop(read_held);
@@ -3060,6 +3060,70 @@ fn ample_read() -> (Arc<ReadBudget>, Semaphore) {
     )
 }
 
+/// Bulk and small answers racing for the end of the budget each stop at
+/// their own limit, and dropping them returns all of it.
+#[test]
+fn bulk_and_small_reads_stop_at_their_own_limits() {
+    const LIMIT: u64 = 1600;
+    let budget = Arc::new(ReadBudget::new(LIMIT));
+    let take = |count, kind| {
+        (0..count)
+            .filter_map(|_| budget.take(1, kind))
+            .collect::<Vec<_>>()
+    };
+    let race = |kind| {
+        let start = std::sync::Barrier::new(4);
+        let charges: Vec<_> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        take(LIMIT, kind)
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .flat_map(|racer| racer.join().unwrap())
+                .collect()
+        });
+        charges
+    };
+    let bulk = race(ReadKind::Bulk);
+    assert_eq!((bulk.len(), budget.in_flight()), (1500, 1500));
+    let small = race(ReadKind::Small);
+    assert_eq!((small.len(), budget.in_flight()), (100, LIMIT));
+    // Room below the whole limit is no room for a bulk answer.
+    drop(small);
+    assert!(budget.take(1, ReadKind::Bulk).is_none());
+    drop(bulk);
+    assert_eq!(budget.in_flight(), 0);
+
+    // Small answers count against the bulk limit too.
+    let small = take(100, ReadKind::Small);
+    let bulk = take(1400, ReadKind::Bulk);
+    assert_eq!((small.len(), bulk.len()), (100, 1400));
+    assert!(budget.take(1, ReadKind::Bulk).is_none());
+    drop((small, bulk));
+
+    // Both kinds at once never pass the whole.
+    let start = std::sync::Barrier::new(2);
+    let mixed = std::thread::scope(|scope| {
+        let [bulk, small] = [ReadKind::Bulk, ReadKind::Small].map(|kind| {
+            let (start, take) = (&start, &take);
+            scope.spawn(move || {
+                start.wait();
+                take(LIMIT, kind)
+            })
+        });
+        [bulk.join().unwrap(), small.join().unwrap()]
+    });
+    assert!(mixed[0].len() <= 1500);
+    assert_eq!(budget.in_flight(), LIMIT, "small answers fill the rest");
+    drop(mixed);
+    assert_eq!(budget.in_flight(), 0);
+}
+
 /// **A `GET` for an absent digest charges nothing.**
 ///
 /// This distinguishes charging the returned buffer from reserving
@@ -3196,7 +3260,7 @@ async fn a_full_read_budget_sheds_the_next_read() {
 
     // Two reads' worth, taken and HELD.
     let filled = read_budget
-        .take(BUDGET)
+        .take(BUDGET, ReadKind::Small)
         .unwrap_or_else(|| panic!("the whole budget"));
     assert_eq!(read_budget.in_flight(), BUDGET, "the park proof");
 
@@ -3251,14 +3315,16 @@ async fn a_full_read_budget_sheds_the_next_read() {
 /// lift is an outage, so a charge must have a bounded hold time
 /// as well as a byte bound.
 ///
-/// The budget is sized at exactly three objects so the boundary is
-/// the assertion and not an approximation.
+/// The part of the budget for bin ranges is sized at exactly three objects
+/// so the boundary is the assertion and not an approximation.
 #[tokio::test]
 async fn reads_fill_the_budget_with_their_own_charges_and_the_next_is_shed() {
     const STORED: usize = 4096;
     const ROOM_FOR: usize = 3;
+    const BUDGET: u64 = 13_107;
     let (store, target) = planted(STORED).await;
-    let read_budget = Arc::new(ReadBudget::new((STORED * ROOM_FOR) as u64));
+    assert_eq!(BUDGET - BUDGET / 16, (STORED * ROOM_FOR) as u64);
+    let read_budget = Arc::new(ReadBudget::new(BUDGET));
     let read_permits = Semaphore::new(READ_PERMITS);
 
     let mut held = Vec::new();
@@ -4436,7 +4502,10 @@ impl Body for BlockedDrain<'_> {
 /// complete, with zero bytes charged.
 #[tokio::test]
 async fn shedding_a_roomy_owned_range_releases_the_permit_before_a_blocked_drain() {
-    let read_budget = Arc::new(ReadBudget::new(ROOMY_LEN as u64));
+    // The part of the budget for bin ranges is exactly the body's length.
+    const BUDGET: u64 = 1066;
+    assert_eq!(BUDGET - BUDGET / 16, ROOMY_LEN as u64);
+    let read_budget = Arc::new(ReadBudget::new(BUDGET));
     let read_permits = Arc::new(Semaphore::new(READ_PERMITS));
     let target = format!("/bin/{}", hex64(&[0xCC_u8; DIGEST_LEN]));
     let open = AtomicBool::new(false);

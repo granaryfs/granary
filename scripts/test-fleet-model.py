@@ -820,9 +820,10 @@ class Fleet(unittest.TestCase):
         self.assertEqual(cached["granary"]["peak_connections_per_process"], 2)
 
     def test_owned_body_warning_tracks_concurrent_bytes_per_process(self):
-        # Sixteen simultaneous 64 MiB responses fit exactly. Splitting the
-        # next load across processes or non-overlapping waves also fits.
-        for clients, processes, cohorts, warned in ((16, 1, 1, False), (18, 1, 1, True),
+        # Fifteen simultaneous 64 MiB responses fit exactly, and one more does
+        # not. Eighteen fit when split across two processes or two waves that
+        # do not overlap.
+        for clients, processes, cohorts, warned in ((15, 1, 1, False), (16, 1, 1, True),
                                                     (18, 2, 1, False), (18, 1, 2, False)):
             with (self.subTest(clients=clients, processes=processes, cohorts=cohorts),
                   warnings.catch_warnings(record=True) as caught):
@@ -839,7 +840,7 @@ class Fleet(unittest.TestCase):
         # served. Queueing and cohort release create the same body lifetimes.
         for cohorts in (1, 2):
             with (self.subTest(cohorts=cohorts), warnings.catch_warnings(record=True) as caught,
-                  patch.object(model, "READ_BODY_BUDGET_BYTES", 800_000)):
+                  patch.object(model, "BULK_READ_BUDGET_BYTES", 800_000)):
                 warnings.simplefilter("always")
                 result = run(installed_clients=16, mount=False, data_reads_per_client=1,
                              release_window_s=0, cohorts=cohorts, cohort_offset_s=1,
@@ -847,7 +848,7 @@ class Fleet(unittest.TestCase):
                              backend_latency_s=0, backend_bytes_per_s=100_000,
                              wan_rtt_s=0, wan_bytes_per_s=100_000)
                 peak = result["granary"]["peak_response_bytes_in_flight"]
-                warned = any("owned body budget" in str(w.message) for w in caught)
+                warned = any("owned body" in str(w.message) for w in caught)
                 self.assertEqual((peak, warned), (800_000, False))
 
     def test_connection_limit_is_reported(self):

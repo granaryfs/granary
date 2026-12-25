@@ -531,11 +531,17 @@ const _: () = {
 /// **HALF the write budget, and that buys MORE requests rather than
 /// fewer.** A write's residency is bounded by `BIN_MAX_BYTES`
 /// (268 435 456), a read's by [`DECLARED_MAX_EXTENT`] (78 479 383) — so
-/// where two gibibytes admits eight concurrent maximal WRITES, one
-/// gibibyte admits thirteen concurrent maximal READS, and a great many
-/// more of the small ones: a `404`, a `max-seq` and a 707-byte root
+/// where two gibibytes admits eight concurrent maximal WRITES, the
+/// bulk share of one gibibyte admits twelve concurrent maximal READS,
+/// and a great many more of the small ones: a `404`, a `max-seq` and a 707-byte root
 /// charge 0, 20 and 707 bytes respectively, because what is charged is
 /// what came BACK.
+///
+/// **Two limits share this one total.** Bin ranges, metadata and intent
+/// readbacks may not raise it above 15/16. The last sixteenth, 64 MiB, is
+/// for roots, hints, max-seq and volume status, with which running writable
+/// mounts discover new versions ([`ReadKind`]). It has no limit per client,
+/// so these answers can still be shed.
 ///
 /// **A FIELD on the service rather than a process static**, for
 /// [`WRITE_BODY_BUDGET_BYTES`]'s reason: a row needs a budget it can
@@ -1180,6 +1186,42 @@ impl Drop for Reservation {
 
 // ------------------------------------------------- the read-response budget
 
+/// Which limit of the [`ReadBudget`] a response is held to. The operation
+/// decides, never the size: many small ranges would otherwise use up the
+/// part kept for the small answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadKind {
+    /// Bin ranges, metadata and intent readbacks. They leave a sixteenth of
+    /// the budget free.
+    Bulk,
+    /// Roots, hints, max-seq and volume status. They may use the whole budget.
+    Small,
+}
+
+impl ReadKind {
+    /// The kind of an admitted operation. The answer to a write is not charged,
+    /// so a write gets no part of the reserve.
+    ///
+    /// The match has no wildcard arm: a new operation is given a kind here
+    /// or does not compile.
+    fn of(admitted: &Admitted<'_>) -> Self {
+        match admitted.operation() {
+            Operation::GetRoot { .. }
+            | Operation::ReadHint { .. }
+            | Operation::MaxSeq { .. }
+            | Operation::VolumeStatus { .. } => Self::Small,
+            Operation::GetBinRange { .. }
+            | Operation::GetMeta { .. }
+            | Operation::Intent { .. }
+            | Operation::Publish { .. }
+            | Operation::PutBin { .. }
+            | Operation::PutMeta { .. }
+            | Operation::PutRoot { .. }
+            | Operation::WriteHint { .. } => Self::Bulk,
+        }
+    }
+}
+
 /// The global in-flight READ-response byte budget.
 ///
 /// Shared across every clone of the service, for the reason
@@ -1197,6 +1239,8 @@ impl Drop for Reservation {
 #[derive(Debug)]
 pub(crate) struct ReadBudget {
     limit: u64,
+    /// The limit for [`ReadKind::Bulk`], at most `limit`.
+    bulk_limit: u64,
     in_flight: AtomicU64,
 }
 
@@ -1204,11 +1248,13 @@ impl ReadBudget {
     pub(crate) const fn new(limit: u64) -> Self {
         Self {
             limit,
+            bulk_limit: limit - limit / 16,
             in_flight: AtomicU64::new(0),
         }
     }
 
-    /// Charge `bytes` to this budget, or refuse.
+    /// Charge `bytes` to this budget. A charge of zero bytes always succeeds.
+    /// Any other is refused if the new total would pass the limit for `kind`.
     ///
     /// **A hand-written compare-and-swap loop**, which is what the
     /// standard library's atomic update-in-a-loop helper is underneath:
@@ -1221,7 +1267,11 @@ impl ReadBudget {
     /// already re-reads on failure, so a spurious failure costs one extra
     /// iteration and nothing else, and the weak form compiles to a bare
     /// LL/SC pair on the architectures that have one.
-    pub(crate) fn take(self: &Arc<Self>, bytes: u64) -> Option<ReadCharge> {
+    pub(crate) fn take(self: &Arc<Self>, bytes: u64, kind: ReadKind) -> Option<ReadCharge> {
+        let limit = match kind {
+            ReadKind::Bulk => self.bulk_limit,
+            ReadKind::Small => self.limit,
+        };
         // An EMPTY charge always succeeds and touches no atomic. A `404`
         // holds nothing, and making it contend for the process's read
         // counter would be a cost paid by the cheapest answer there is.
@@ -1234,7 +1284,7 @@ impl ReadBudget {
         let mut current = self.in_flight.load(Ordering::Acquire);
         loop {
             let next = current.checked_add(bytes)?;
-            if next > self.limit {
+            if next > limit {
                 return None;
             }
             match self.in_flight.compare_exchange_weak(
@@ -3039,7 +3089,7 @@ where
         );
         let outcome = outcome.refused_on(Resource::Intent);
         let resident = u64::try_from(outcome.body_capacity()).unwrap_or(u64::MAX);
-        if let Some(charge) = bounds.read_budget.take(resident) {
+        if let Some(charge) = bounds.read_budget.take(resident, ReadKind::of(&admitted)) {
             drop(place);
             let drain = drain_to_budget(body, bounds.budget).await;
             return render_charged(outcome, drain, Some(charge));
@@ -3059,6 +3109,7 @@ where
         // buffer, and its size is a fact. So: a COUNT permit across the
         // store call, and a BYTE charge on what came back.
         None => {
+            let kind = ReadKind::of(&admitted);
             // 1 — the count permit, on the two reads this pool covers:
             // the range read, whose buffer no frozen per-kind cap
             // bounds, and the meta read, whose buffer DOES have a
@@ -3130,7 +3181,7 @@ where
             // resident with nothing accounting for any of them. There the
             // bytes go FIRST and the permit outlives them
             // ([`shed_then_drain`]).
-            if let Some(charge) = bounds.read_budget.take(resident) {
+            if let Some(charge) = bounds.read_budget.take(resident, kind) {
                 drop(read_permit);
                 let drain = drain_to_budget(body, bounds.budget).await;
                 render_charged(outcome, drain, Some(charge))

@@ -57,7 +57,7 @@ holds the mappings for one hash prefix (`crates/granary-core/src/binmap.rs:6-18`
 | Single-grain re-poll after HTTP `429` or `503` | One new call after a 500 ms delay, with its own deadline | `crates/granary-client/src/http_store.rs:1402-1414`, `crates/granary-client/src/fetcher.rs:147-149`, `crates/granary-client/src/fetcher.rs:436-450` |
 | Client connection pool | One idle connection per host, HTTP/2 or HTTP/1.1 | `crates/granary-client/src/http_store.rs:785-790`, `crates/granary-client/src/http_store.rs:858-866` |
 | Server read permits | 8 shared by bin range reads, metadata reads and the enrollment lookup of writers checking their registered intent | `READ_PERMITS` in `crates/granary-server/src/adapter.rs` |
-| Server read body budget | 1 GiB | `crates/granary-server/src/adapter.rs:551` |
+| Server read body budget | 1 GiB, of which bin ranges, metadata and intent readbacks may use 15/16 | `READ_BODY_BUDGET_BYTES` and `ReadBudget` in `crates/granary-server/src/adapter.rs` |
 | Server connections | 8,192 slots by default. The five-minute lifetime starts after TLS. Graceful rotation starts 75 s before expiry. | `crates/granary-net/src/accept.rs:53`, `crates/granary-net/src/accept.rs:130-134`, `crates/granary-net/src/accept.rs:420-425`, `crates/granary-net/src/accept.rs:683-726` |
 | HTTP/2 streams per connection | 100 | `crates/granary-net/src/accept.rs:208` |
 | Per-principal controls | Reads bypass them | `crates/granary-server/src/controls.rs:23-30` |

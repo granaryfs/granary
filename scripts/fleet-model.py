@@ -57,7 +57,8 @@ Assumptions and approximations
   connection) do not pace delivery here. Shared links or window updates
   can increase latency and keep more streams and response bytes in flight.
 - The model warns when concurrent payload bytes on one process exceed
-  the server's 1 GiB owned read-body budget. Payload sizes exclude spare
+  15/16 of the server's 1 GiB owned read-body budget, the part that bin
+  ranges and metadata may use. Payload sizes exclude spare
   buffer capacity. Omitting memory admission can overstate successes and
   understate 503 sheds and retries.
 - Initial TCP and TLS setup takes zero modeled time, which can understate
@@ -248,7 +249,8 @@ ROOT_V1_MAX_BYTES = 707
 SYNTHETIC_ROOT_BYTES = 320  # granary-core/src/root.rs, v1 layout
 ERROR_BODY_MAX_BYTES = 64 * 1024
 READ_PERMITS = 8
-READ_BODY_BUDGET_BYTES = 1024**3  # granary-server/src/adapter.rs
+# Bin ranges, metadata and intent readbacks get 15/16 of the 1 GiB budget.
+BULK_READ_BUDGET_BYTES = 1024**3 * 15 // 16  # granary-server/src/adapter.rs ReadBudget
 PERMIT_WAIT_S = 5
 PERMIT_WAIT_NS = PERMIT_WAIT_S * NS_PER_S
 H2_MAX_CONCURRENT_STREAMS = 100  # granary-net/src/accept.rs H2_MAX_CONCURRENT_STREAMS
@@ -1123,11 +1125,11 @@ class Fleet:
         # usage. Sample after same-time deliveries have released their bytes.
         self.peak_resp_bytes = max(self.peak_resp_bytes, self.resp_bytes_inflight)
         if not self.body_budget_warned and any(
-            self.resp_bytes_by_process[index] > READ_BODY_BUDGET_BYTES
+            self.resp_bytes_by_process[index] > BULK_READ_BUDGET_BYTES
             for index in self.response_starts
         ):
-            warnings.warn("projected payloads in flight exceed the 1 GiB owned body budget "
-                          "on one process, so the projection may undercount 503 sheds")
+            warnings.warn("projected payloads in flight exceed 15/16 of the 1 GiB owned body "
+                          "budget on one process, so the projection may undercount 503 sheds")
             self.body_budget_warned = True
         self.response_starts.clear()
 
