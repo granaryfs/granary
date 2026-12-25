@@ -24,6 +24,11 @@ SPEC = importlib.util.spec_from_file_location(
 )
 model = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(model)
+LOADGEN_SPEC = importlib.util.spec_from_file_location(
+    "fleet_loadgen", Path(__file__).with_name("fleet-loadgen.py")
+)
+loadgen = importlib.util.module_from_spec(LOADGEN_SPEC)
+LOADGEN_SPEC.loader.exec_module(loadgen)
 
 SMALL = {"installed_clients": 40, "sites": 4, "horizon_s": 900.0}
 
@@ -73,6 +78,35 @@ class Determinism(unittest.TestCase):
             with self.subTest(params=params), self.assertRaises(ValueError):
                 run(installed_clients=1, arrival_fraction=0, **params)
 
+    def test_same_output_file_is_refused_before_it_is_opened(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            target = Path(scratch) / "result"
+            link = Path(scratch) / "link"
+            link.symlink_to(target)
+            hard_link = Path(scratch) / "hard-link"
+            for exists in (False, True):
+                others = [target, Path(scratch) / "." / "result", link]
+                if exists:
+                    target.write_text("keep", encoding="utf-8")
+                    hard_link.hardlink_to(target)
+                    others.append(hard_link)
+                for other in others:
+                    with (self.subTest(exists=exists, other=other),
+                          patch.object(model, "run_named",
+                                       side_effect=AssertionError("started the run"))):
+                        error = self.assert_usage_error(["--scenario", "normal",
+                                                         "--json", str(target),
+                                                         "--csv", str(other)])
+                        self.assertIn("argument --csv:", error)
+                        self.assertEqual(target.exists(), exists)
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+    def test_both_outputs_may_be_the_null_device(self):
+        with redirect_stdout(io.StringIO()):
+            status = model.main(["--scenario", "normal", "--set", "installed_clients=0",
+                                 "--json", "/dev/null", "--csv", "/dev/null"])
+        self.assertEqual(status, 0)
+
     def test_modes_checked_without_clients(self):
         for key in ("content", "release"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
@@ -101,6 +135,52 @@ class Determinism(unittest.TestCase):
         self.assertEqual(model.decrease_fetch_window(7), 4)
         self.assertEqual(model.grow_fetch_window(30), 31)
         self.assertEqual(model.grow_fetch_window(32), 32)
+
+    def test_percentiles_use_nearest_ranks_and_preserve_empty_samples(self):
+        self.assertEqual([model.percentile([30, 10, 20], q) for q in (0, 33, 34, 67, 100)],
+                         [10, 10, 20, 30, 30])
+        self.assertIsNone(model.percentile([], 50))
+        self.assertEqual(model.percentile_summary(list(range(20, 0, -1))),
+                         {"p50": 10, "p95": 19, "p99": 20})
+        self.assertEqual(model.time_percentiles([1_500_000_000]),
+                         {"p50": 1.5, "p95": 1.5, "p99": 1.5})
+        for summary in (model.percentile_summary, model.time_percentiles):
+            with self.subTest(summary=summary.__name__):
+                self.assertEqual(summary([]), {"p50": None, "p95": None, "p99": None})
+
+    def test_shared_limits_and_helpers_match_the_load_generator(self):
+        for name in ("FETCH_WINDOW", "FETCH_INFLIGHT_BYTES", "GRAIN_UNPACKED_MAX",
+                     "FRAME_COMP_MAX", "WINDOW_FLOOR", "UNAVAILABLE_RETRY_DELAY_S",
+                     "DECLARED_MAX_EXTENT", "MAX_CONNECTIONS"):
+            with self.subTest(limit=name):
+                self.assertEqual(getattr(model, name), getattr(loadgen, name))
+        for name in ("decrease_fetch_window", "grow_fetch_window"):
+            for window in range(model.WINDOW_FLOOR, model.FETCH_WINDOW + 1):
+                with self.subTest(helper=name, window=window):
+                    self.assertEqual(getattr(model, name)(window), getattr(loadgen, name)(window))
+        for size in (0, 1, 2, 3, 20, 101):
+            sample = [index * 7 % 101 for index in range(size)]
+            with self.subTest(sample_size=size):
+                self.assertEqual(model.percentile_summary(sample),
+                                 loadgen.percentile_summary(sample))
+                for q in range(101):
+                    self.assertEqual(model.percentile(sample, q), loadgen.percentile(sample, q))
+        with tempfile.TemporaryDirectory() as scratch:
+            existing = Path(scratch) / "existing"
+            existing.write_text("", encoding="utf-8")
+            missing = Path(scratch) / "missing"
+            link = Path(scratch) / "link"
+            link.symlink_to(existing)
+            for first, second, same in ((existing, existing, True), (missing, missing, True),
+                                        (existing, link, True), (existing, missing, False),
+                                        (Path("/dev/null"), Path("/dev/null"), False)):
+                with self.subTest(first=first.name, second=second.name):
+                    self.assertIs(model.same_file(first, second), same)
+                    self.assertIs(loadgen.same_file(first, second), same)
+        for script in (model, loadgen):
+            with (self.subTest(script=script.__name__, working_directory="deleted"),
+                  patch.object(script.os, "getcwd", side_effect=FileNotFoundError)):
+                self.assertIs(script.same_file("missing", "missing"), False)
 
     def test_sweep_rejects_conflicting_axes(self):
         for key, value in (("arrival_fraction", 0.5), ("site_cache", "none"),

@@ -91,8 +91,10 @@ import errno
 import ipaddress
 import json
 import math
+import os
 import random
 import re
+import shlex
 import ssl
 import sys
 import time
@@ -147,6 +149,19 @@ def percentile(values, q):
 def percentile_summary(values):
     """Return p50, p95 and p99 in the sample's units, or None for each if empty."""
     return {f"p{q}": percentile(values, q) for q in (50, 95, 99)}
+
+
+# PARALLEL-BY-DESIGN with fleet-model.py so both scripts run standalone.
+def same_file(first, second):
+    """Check whether two output paths name one regular file, even before it exists."""
+    try:
+        return os.path.samefile(first, second) and os.path.isfile(first)
+    except OSError:
+        pass
+    try:
+        return os.path.realpath(first) == os.path.realpath(second)
+    except OSError:  # The working directory is gone, so opening the file reports it.
+        return False
 
 
 def effective_address(address):
@@ -783,7 +798,16 @@ async def delay_proxy(args):
                 finally:
                     active -= 1
 
-    server = await asyncio.start_server(handle, "127.0.0.1", args.listen_port, start_serving=False)
+    try:
+        server = await asyncio.start_server(handle, "127.0.0.1", args.listen_port,
+                                            start_serving=False)
+    except OSError as exc:
+        message = f"fleet-loadgen: cannot listen on 127.0.0.1:{args.listen_port}: {exc}"
+        if args.listen_port:
+            retry = [sys.executable, __file__, "delay-proxy", "--upstream", args.upstream,
+                     "--delay-s", str(delay)]
+            message += f"\nTo use any free port, run: {shlex.join(retry)}"
+        raise SystemExit(message) from exc
     async with server:
         port = server.sockets[0].getsockname()[1]
         reject_self(port)  # Port zero lets the OS choose the actual listener.
@@ -899,6 +923,8 @@ def main(argv=None):
         parser.error(f"argument --range-bytes: maximum {DECLARED_MAX_EXTENT}")
     if args.range_bytes > args.bin_bytes:
         parser.error("argument --range-bytes: exceeds --bin-bytes")
+    if args.json and args.records and same_file(args.json, args.records):
+        parser.error("argument --records: names the same file as --json")
     if args.command == "sweep":
         if not math.isfinite(args.duration_s + args.drain_s):
             parser.error("argument --drain-s: sum with --duration-s must be finite")
