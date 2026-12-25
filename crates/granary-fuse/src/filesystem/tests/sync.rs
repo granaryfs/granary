@@ -240,22 +240,55 @@ fn pending_setattr_invalid_modes_never_reach_retry() {
     }
 }
 
-/// Defers a path shrink and models its effect or a replacement at that path.
-fn pending_setattr(
-    fs: &GranaryFs<MutableBackend>,
-    replace: bool,
-) -> (
-    crate::SyncCompletion,
-    std::sync::mpsc::Receiver<Result<u64, fuser::Errno>>,
-) {
+/// The size and link count in the reply to a truncate.
+type ShrinkReply = std::sync::mpsc::Receiver<Result<(u64, u32), fuser::Errno>>;
+
+/// Opens `retry` and asks for a truncate that has to wait, through the handle
+/// or by name. Returns the inode, the open handle and the waiting file's
+/// identity.
+fn wait_to_shrink(fs: &GranaryFs<MutableBackend>, by_handle: bool) -> (INodeNo, FileHandle, u64) {
     let (ino, fh) = view::open_file(fs, 1, b"retry");
     let ino = INodeNo(ino);
     fs.write_overlay(ino, fh, 0, b"retained").unwrap();
     view::with(fs, |inner| inner.backend.shrink_floor = 8);
-    let inode = match fs.setattr_result(ino, None, Some(0), false, None) {
-        Err(ReplyError::PendingShrink(inode)) => inode,
+    match fs.setattr_result(ino, None, Some(0), false, by_handle.then_some(fh)) {
+        Err(ReplyError::PendingShrink(inode)) => (ino, fh, inode),
         other => panic!("pending premise: {other:?}"),
+    }
+}
+
+/// Resumes the waiting truncate of `inode`.
+fn resume_shrink(
+    fs: &GranaryFs<MutableBackend>,
+    ino: INodeNo,
+    fh: Option<FileHandle>,
+    inode: u64,
+) -> ShrinkReply {
+    let (send, reply) = std::sync::mpsc::channel();
+    let retry = super::super::sync::SetattrRetry {
+        inode,
+        observation: None,
     };
+    fs.resume_setattr_with(ino, fh, None, Some(0), retry, move |result| {
+        let _ = send.send(result.map(|attr| (attr.size, attr.nlink)));
+    });
+    reply
+}
+
+/// Takes the completion of an admitted truncate.
+fn take_completion(fs: &GranaryFs<MutableBackend>) -> crate::SyncCompletion {
+    view::with(fs, |inner| {
+        let pending = inner.backend.pending_syncs.as_ref().unwrap();
+        pending.0.lock().unwrap().pop().unwrap()
+    })
+}
+
+/// Defers a path shrink and models its effect or a replacement at that path.
+fn pending_setattr(
+    fs: &GranaryFs<MutableBackend>,
+    replace: bool,
+) -> (crate::SyncCompletion, ShrinkReply) {
+    let (ino, _, inode) = wait_to_shrink(fs, false);
     let path = vec![Name::new(b"retry".to_vec()).unwrap()];
     if replace {
         view::with(fs, |inner| {
@@ -264,37 +297,15 @@ fn pending_setattr(
             node.size = 77;
         });
     }
-    let (send, reply) = std::sync::mpsc::channel();
-    fs.resume_setattr_with(
-        ino,
-        None,
-        None,
-        Some(0),
-        super::super::sync::SetattrRetry {
-            inode,
-            observation: None,
-        },
-        move |result| {
-            let _ = send.send(result.map(|attr| attr.size));
-        },
-    );
-    let completion = view::with(fs, |inner| {
+    let reply = resume_shrink(fs, ino, None, inode);
+    view::with(fs, |inner| {
         let backend = &mut inner.backend;
         assert_eq!(backend.shrink_requests.last().unwrap().inode, inode);
         if !replace {
             backend.nodes.get_mut(&path).unwrap().size = 0;
         }
-        backend
-            .pending_syncs
-            .as_ref()
-            .unwrap()
-            .0
-            .lock()
-            .unwrap()
-            .pop()
-            .unwrap()
     });
-    (completion, reply)
+    (take_completion(fs), reply)
 }
 
 /// A returned slot supplies fresh attributes only for the original identity.
@@ -309,9 +320,86 @@ fn pending_setattr_keeps_identity_through_admission_and_final_attributes() {
             if replace {
                 Err(fuser::Errno::ESTALE)
             } else {
-                Ok(0)
+                Ok((0, 1))
             },
             "replace={replace}"
+        );
+    }
+}
+
+/// Detaches the inode of `retry`: an install replaces the file, or this mount
+/// unlinks it.
+fn detach(fs: &GranaryFs<MutableBackend>, replaced: bool) {
+    if replaced {
+        view::replace_file(fs, b"retry", 8);
+    } else {
+        fs.remove_overlay(INodeNo::ROOT, b"retry", false).unwrap();
+    }
+}
+
+/// An install that replaces the file makes the truncate stale, so the kernel
+/// looks the name up again. A file unlinked in this mount has no name left.
+/// Each can happen before the retry is admitted and before its final
+/// attributes.
+#[test]
+fn pending_setattr_by_name_is_stale_for_a_replaced_file_and_missing_for_an_unlinked_one() {
+    for (replaced, admitted) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fs = bound_adapter();
+        let (ino, fh, inode) = wait_to_shrink(&fs, false);
+        fs.release_handle(fh, HandleKind::File).unwrap();
+        if !admitted {
+            detach(&fs, replaced);
+        }
+        let reply = resume_shrink(&fs, ino, None, inode);
+        if admitted {
+            detach(&fs, replaced);
+            let completion = take_completion(&fs);
+            std::thread::spawn(move || completion(Ok(())));
+        }
+        assert_eq!(
+            reply.recv_timeout(view::BOUND).unwrap(),
+            Err(if replaced {
+                fuser::Errno::ESTALE
+            } else {
+                fuser::Errno::ENOENT
+            }),
+            "replaced={replaced}, admitted={admitted}"
+        );
+        if replaced {
+            let entry = fs.lookup_entry(INodeNo::ROOT, b"retry").unwrap();
+            assert_ne!(entry.ino, ino.0, "the name leads to the new file");
+        }
+    }
+}
+
+/// An open handle keeps its file, so a truncate through it still completes
+/// when the file loses its name or is replaced while the truncate waits.
+#[test]
+fn pending_setattr_by_handle_completes_on_the_open_file() {
+    for (replaced, admitted) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fs = bound_adapter();
+        let (ino, fh, object) = wait_to_shrink(&fs, true);
+        if !admitted {
+            detach(&fs, replaced);
+        }
+        let reply = resume_shrink(&fs, ino, Some(fh), object);
+        if admitted {
+            detach(&fs, replaced);
+        }
+        view::with(&fs, |inner| {
+            let backend = &mut inner.backend;
+            let request = backend.shrink_requests.last().unwrap();
+            assert_eq!((request.object, request.size), (Some(object), 0));
+            // The shrink takes effect on the open file, which has no name.
+            backend.nodes.retain(|_, node| node.stage != Some(object));
+            backend.objects.get_mut(&object).unwrap().0.size = 0;
+        });
+        let completion = take_completion(&fs);
+        std::thread::spawn(move || completion(Ok(())));
+        assert_eq!(
+            reply.recv_timeout(view::BOUND).unwrap(),
+            Ok((0, 0)),
+            "replaced={replaced}, admitted={admitted}"
         );
     }
 }
@@ -334,7 +422,10 @@ fn pending_setattr_waits_for_preparation_before_refreshing_attributes() {
     });
     std::thread::spawn(move || fs.write_overlay(INodeNo(other), fh, 0, b"x").unwrap());
     let wait = prepared.recv_timeout(view::BOUND * 2).unwrap();
-    assert_eq!((reply.recv_timeout(view::BOUND), wait), (Ok(Ok(0)), Ok(())));
+    assert_eq!(
+        (reply.recv_timeout(view::BOUND), wait),
+        (Ok(Ok((0, 1))), Ok(()))
+    );
 }
 
 /// Destroy wakes a waiting reply even if no preparation restores the slot.
