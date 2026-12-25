@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use granary_client::publication_config::CredentialContext;
 use granary_client::{InstantClock, MonotonicClock as _};
+use granary_net::pin::SpkiPin;
 
 /// Match the sink's shutdown allowance: enough for an ordinary stderr drain,
 /// without letting a stalled destination hold process termination indefinitely.
@@ -73,6 +75,86 @@ pub(crate) fn shell_word(value: &std::ffi::OsStr) -> Option<String> {
 /// the fields of a validated connection card.
 pub(crate) fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Explains which input the operator needs to supply to run the command.
+pub(crate) fn command_input_remedy(command: &str, input: &str) -> String {
+    format!(
+        "Supply {input} when running {command}; its value cannot be included in a terminal command."
+    )
+}
+
+/// Renders a writable store refusal with safe recorded values and a retry or remedy.
+pub(crate) fn writable_store_diagnostic<'a>(
+    error: &granary_client::WritableStartError,
+    command: &str,
+    retry_notice: Option<&str>,
+    retry: impl FnOnce(Option<(&str, &[SpkiPin], &CredentialContext)>) -> Result<String, &'a str>,
+) -> Option<String> {
+    use granary_client::WritableStartError;
+    use granary_client::publication_config::publication_scope;
+    use granary_net::config::render_tls_pin;
+    use std::fmt::Write as _;
+
+    if error.name() == "WritableStoreReplaced" {
+        let mut diagnostic = one_line(&error.to_string());
+        diagnostic.push('.');
+        if let Some(notice) = retry_notice {
+            let _ = write!(diagnostic, "\n{notice}");
+        }
+        diagnostic.push_str("\nMount the disk with the store first.");
+        let next = retry(None).unwrap_or_else(|input| command_input_remedy(command, input));
+        let _ = write!(diagnostic, "\n{next}");
+        return Some(diagnostic);
+    }
+    let WritableStartError::WritableStoreScopeDiffers { recorded, .. } = error else {
+        return None;
+    };
+
+    let mut diagnostic = one_line(&error.to_string());
+    diagnostic.push('.');
+    let settings = recorded.as_deref().and_then(|scope| {
+        let endpoint = std::str::from_utf8(&scope.authority_base).ok()?;
+        let context =
+            CredentialContext::new(std::str::from_utf8(&scope.credential_context).ok()?).ok()?;
+        if context.as_str().starts_with('-')
+            || one_line(endpoint) != endpoint
+            || &publication_scope(endpoint, &scope.pins, &context).ok()? != scope
+        {
+            return None;
+        }
+        Some((endpoint, scope.pins.as_slice(), context))
+    });
+    if let Some((endpoint, pins, context)) = &settings {
+        let _ = write!(
+            diagnostic,
+            "\nThese values were recorded in this store by an earlier use.\n  Endpoint {endpoint}"
+        );
+        for pin in *pins {
+            let _ = write!(diagnostic, "\n  TLS pin {}", render_tls_pin(pin));
+        }
+        let _ = write!(diagnostic, "\n  Credential context {}", context.as_str());
+    }
+    diagnostic.push_str("\nFor a deliberate change, use a new store directory and keep this one.");
+    if let Some(notice) = retry_notice {
+        let _ = write!(diagnostic, "\n{notice}");
+    }
+    if let Some((endpoint, pins, context)) = settings {
+        match retry(Some((endpoint, pins, &context))) {
+            Ok(command) => {
+                let _ = write!(
+                    diagnostic,
+                    "\nIf you recognise these values, run:\n{command}"
+                );
+            }
+            Err(input) => {
+                let _ = write!(diagnostic, "\n{}", command_input_remedy(command, input));
+            }
+        }
+    } else {
+        diagnostic.push_str("\nRecorded values are unavailable.\nCheck --endpoint and --credential-context before retrying.");
+    }
+    Some(diagnostic)
 }
 
 /// `text` with every control character (newline, carriage return, escape,
@@ -301,3 +383,6 @@ pub(crate) fn report_panic(report: impl FnOnce(fmt::Arguments<'_>)) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{shell_command, shell_command_args};

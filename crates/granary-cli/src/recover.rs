@@ -12,12 +12,12 @@ use crate::{
     terminal,
 };
 use granary_client::{
-    ClientEvent, LogPaths, OverlayConfig, OverlayDisk, PublishRoute, RecoveryCommand,
+    ClientEvent, LocalReport, LogPaths, OverlayConfig, OverlayDisk, PublishRoute, RecoveryCommand,
     RecoveryCommandError, RecoveryConflictInventory, RecoveryOutcome, Store,
     open_publish_route_with_client_credential,
     publication_config::{CredentialContext, publication_scope},
 };
-use granary_core::{encoding::hex, rng::ProcessRng, root::VolumeName};
+use granary_core::{encoding::hex, retained_submission::Scope, rng::ProcessRng, root::VolumeName};
 use granary_net::{
     config::{ENV_TLS_PINS, render_tls_pin},
     endpoint::check_base,
@@ -37,8 +37,11 @@ pub(crate) const HELP: &str = "gran recover <store-dir> <volume> --writer <32 lo
          \x20        include that key.";
 
 pub(crate) struct RecoverArgs {
+    pub(crate) logging: crate::logging::Flags,
     construction_workspace_bytes: u64,
     overlay_cap_bytes: u64,
+    explicit_workspace_default: bool,
+    explicit_overlay_cap_default: bool,
     store_dir: PathBuf,
     volume: VolumeName,
     writer: [u8; 16],
@@ -50,14 +53,19 @@ pub(crate) struct RecoverArgs {
     configuration: PublishConfiguration,
 }
 
+/// Parses explicit recovery options and records whether capacity defaults were typed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the option grammar and its final validation together"
+)]
 pub(crate) fn parse(
     args: &[OsString],
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<RecoverArgs, String> {
     let mut positional = Vec::new();
     let mut writer = None;
-    let mut construction_workspace_bytes = granary_client::SyncOptions::default().workspace_bytes;
-    let mut overlay_cap_bytes = crate::attach::DEFAULT_OVERLAY_CAP_BYTES;
+    let mut construction_workspace_bytes = None;
+    let mut overlay_cap_bytes = None;
     let mut acknowledge_takeover = None;
     let mut acknowledge_resend = None;
     let mut endpoint = None;
@@ -76,11 +84,12 @@ pub(crate) fn parse(
         };
         match text {
             "--construction-workspace-mib" => {
-                construction_workspace_bytes =
-                    crate::attach::parse_construction_workspace(&utf8(value()?)?)?;
+                construction_workspace_bytes = Some(crate::attach::parse_construction_workspace(
+                    &utf8(value()?)?,
+                )?);
             }
             "--overlay-cap-bytes" => {
-                overlay_cap_bytes = crate::attach::parse_overlay_cap(&utf8(value()?)?)?;
+                overlay_cap_bytes = Some(crate::attach::parse_overlay_cap(&utf8(value()?)?)?);
             }
             "--writer" | "--acknowledge-takeover" | "--acknowledge-resend" => {
                 let raw = utf8(value()?)?;
@@ -135,9 +144,14 @@ pub(crate) fn parse(
         granary_net::crypto_provider().into(),
     )
     .map_err(|error| granary_client::HttpStoreError::Pins(error).to_string())?;
+    let workspace_default = granary_client::SyncOptions::default().workspace_bytes;
+    let overlay_cap_default = crate::attach::DEFAULT_OVERLAY_CAP_BYTES;
     Ok(RecoverArgs {
-        construction_workspace_bytes,
-        overlay_cap_bytes,
+        logging: crate::logging::Flags::default(),
+        construction_workspace_bytes: construction_workspace_bytes.unwrap_or(workspace_default),
+        overlay_cap_bytes: overlay_cap_bytes.unwrap_or(overlay_cap_default),
+        explicit_workspace_default: construction_workspace_bytes == Some(workspace_default),
+        explicit_overlay_cap_default: overlay_cap_bytes == Some(overlay_cap_default),
         store_dir: PathBuf::from(store_dir),
         volume: VolumeName::new(
             volume
@@ -156,12 +170,13 @@ pub(crate) fn parse(
     })
 }
 
-/// Renders a consent-free recovery command or names the first input to supply manually.
+/// Renders a consent-free recovery command or returns the first input to supply manually.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one input of the recovery command line"
 )]
 pub(crate) fn recover_command(
+    logging: &crate::logging::Flags,
     store: Option<&Path>,
     volume: &VolumeName,
     writer: [u8; 16],
@@ -174,87 +189,118 @@ pub(crate) fn recover_command(
     publisher_keys: &[[u8; 32]],
     construction_workspace_bytes: u64,
     overlay_cap_bytes: u64,
-) -> String {
-    const VERB: &str = "gran recover";
-    let render = || -> Result<String, &'static str> {
-        let mut command = VERB.to_owned();
-        let mut append = |name, flag: Option<&str>, value: &OsStr| {
-            let word = terminal::shell_word(value).ok_or(name)?;
-            if let Some(flag) = flag {
-                command.push(' ');
-                command.push_str(flag);
-            }
+    explicit_workspace_default: bool,
+    explicit_overlay_cap_default: bool,
+) -> Result<String, &'static str> {
+    let mut command = logging.command("recover")?;
+    let mut append = |name, flag: Option<&str>, value: &OsStr| {
+        let word = terminal::shell_word(value).ok_or(name)?;
+        if let Some(flag) = flag {
             command.push(' ');
-            command.push_str(&word);
-            Ok::<_, &'static str>(())
-        };
-
-        let store = store.ok_or("the store path")?;
-        // Recovery parses option-like positionals as flags even when quoted.
-        let relative_store = store
-            .as_os_str()
-            .as_encoded_bytes()
-            .starts_with(b"--")
-            .then(|| Path::new(".").join(store));
-        let store = relative_store.as_deref().unwrap_or(store);
-        append("the store path", None, store.as_os_str())?;
-        append("the volume", None, OsStr::new(volume.as_str()))?;
-        append("--writer", Some("--writer"), OsStr::new(&hex(&writer)))?;
-
-        // A caller can refuse before route admission, so check before echoing the endpoint.
-        let endpoint = check_base(endpoint).map_err(|_| "--endpoint")?;
-        append("--endpoint", Some("--endpoint"), OsStr::new(endpoint))?;
-        if pins.is_empty() {
-            return Err("--pin");
+            command.push_str(flag);
         }
-        for pin in pins {
-            append("--pin", Some("--pin"), OsStr::new(&render_tls_pin(pin)))?;
-        }
-        let key_seed = key_seed.ok_or("--key-seed")?;
-        append("--key-seed", Some("--key-seed"), key_seed.as_os_str())?;
-        let context = context.ok_or("--credential-context")?;
-        append(
-            "--credential-context",
-            Some("--credential-context"),
-            OsStr::new(context.as_str()),
-        )?;
-        for (flag, path) in [("--client-cert", certificate), ("--client-key", key)] {
-            if let Some(path) = path {
-                append(flag, Some(flag), path.as_os_str())?;
-            }
-        }
-        for key in publisher_keys {
-            append(
-                "--publisher-key",
-                Some("--publisher-key"),
-                OsStr::new(&format!("ed25519:{}", hex(key))),
-            )?;
-        }
-        if construction_workspace_bytes != granary_client::SyncOptions::default().workspace_bytes {
-            if !construction_workspace_bytes.is_multiple_of(1_048_576) {
-                return Err("--construction-workspace-mib");
-            }
-            let mib = construction_workspace_bytes / 1_048_576;
-            append(
-                "--construction-workspace-mib",
-                Some("--construction-workspace-mib"),
-                OsStr::new(&mib.to_string()),
-            )?;
-        }
-        if overlay_cap_bytes != crate::attach::DEFAULT_OVERLAY_CAP_BYTES {
-            append(
-                "--overlay-cap-bytes",
-                Some("--overlay-cap-bytes"),
-                OsStr::new(&overlay_cap_bytes.to_string()),
-            )?;
-        }
-        Ok(command)
+        command.push(' ');
+        command.push_str(&word);
+        Ok::<_, &'static str>(())
     };
-    match render() {
-        Ok(command) => command,
-        Err(input) => format!(
-            "Supply {input} when running {VERB}; its value cannot be included in a terminal command."
-        ),
+
+    let store = store.ok_or("the store path")?;
+    // Recovery parses option-like positionals as flags even when quoted.
+    let relative_store = store
+        .as_os_str()
+        .as_encoded_bytes()
+        .starts_with(b"--")
+        .then(|| Path::new(".").join(store));
+    let store = relative_store.as_deref().unwrap_or(store);
+    append("the store path", None, store.as_os_str())?;
+    append("the volume", None, OsStr::new(volume.as_str()))?;
+    append("--writer", Some("--writer"), OsStr::new(&hex(&writer)))?;
+
+    // A caller can refuse before route admission, so check before echoing the endpoint.
+    let endpoint = check_base(endpoint).map_err(|_| "--endpoint")?;
+    append("--endpoint", Some("--endpoint"), OsStr::new(endpoint))?;
+    if pins.is_empty() {
+        return Err("--pin");
+    }
+    for pin in pins {
+        append("--pin", Some("--pin"), OsStr::new(&render_tls_pin(pin)))?;
+    }
+    let key_seed = key_seed.ok_or("--key-seed")?;
+    append("--key-seed", Some("--key-seed"), key_seed.as_os_str())?;
+    let context = context.ok_or("--credential-context")?;
+    append(
+        "--credential-context",
+        Some("--credential-context"),
+        OsStr::new(context.as_str()),
+    )?;
+    for (flag, path) in [("--client-cert", certificate), ("--client-key", key)] {
+        if let Some(path) = path {
+            append(flag, Some(flag), path.as_os_str())?;
+        }
+    }
+    for key in publisher_keys {
+        append(
+            "--publisher-key",
+            Some("--publisher-key"),
+            OsStr::new(&format!("ed25519:{}", hex(key))),
+        )?;
+    }
+    if explicit_workspace_default
+        || construction_workspace_bytes != granary_client::SyncOptions::default().workspace_bytes
+    {
+        if !construction_workspace_bytes.is_multiple_of(1_048_576) {
+            return Err("--construction-workspace-mib");
+        }
+        let mib = construction_workspace_bytes / 1_048_576;
+        append(
+            "--construction-workspace-mib",
+            Some("--construction-workspace-mib"),
+            OsStr::new(&mib.to_string()),
+        )?;
+    }
+    if explicit_overlay_cap_default || overlay_cap_bytes != crate::attach::DEFAULT_OVERLAY_CAP_BYTES
+    {
+        append(
+            "--overlay-cap-bytes",
+            Some("--overlay-cap-bytes"),
+            OsStr::new(&overlay_cap_bytes.to_string()),
+        )?;
+    }
+    Ok(command)
+}
+
+impl RecoverArgs {
+    /// Supplies this call's settings to the consent-free recovery renderer.
+    fn retry_command(
+        &self,
+        writer: [u8; 16],
+        recorded: Option<(&str, &[SpkiPin], &CredentialContext)>,
+    ) -> Result<String, &'static str> {
+        let (endpoint, pins, context) = match recorded {
+            Some((endpoint, pins, context)) => (endpoint, pins, Some(context)),
+            None => (
+                &*self.endpoint,
+                self.pins.as_slice(),
+                self.configuration.context.as_ref(),
+            ),
+        };
+        recover_command(
+            &self.logging,
+            Some(&self.store_dir),
+            &self.volume,
+            writer,
+            endpoint,
+            pins,
+            Some(&self.key_seed),
+            context,
+            self.configuration.certificate.as_deref(),
+            self.configuration.key.as_deref(),
+            self.configuration.publishers.explicit_keys(),
+            self.construction_workspace_bytes,
+            self.overlay_cap_bytes,
+            self.explicit_workspace_default,
+            self.explicit_overlay_cap_default,
+        )
     }
 }
 
@@ -262,9 +308,10 @@ pub(crate) fn invoke(args: &RecoverArgs, paths: LogPaths) -> ExitCode {
     let mut pending = None;
     let result = run(args, &process_credentials(), &mut pending);
     let stdout = std::io::stdout();
-    invoke_result(result, pending, paths, &mut stdout.lock())
+    invoke_result(result, pending, paths, &mut stdout.lock(), Some(args))
 }
 
+/// Emits the recovery outcome and leaves any store retry at the end of stderr.
 #[expect(
     deprecated,
     reason = "accept the retained legacy recovery enum variants"
@@ -274,6 +321,7 @@ fn invoke_result(
     pending: Option<&'static str>,
     paths: LogPaths,
     stdout: &mut impl Write,
+    args: Option<&RecoverArgs>,
 ) -> ExitCode {
     let failed = result.is_err() || pending.is_some();
     let completion = if pending.is_some() {
@@ -281,6 +329,7 @@ fn invoke_result(
     } else {
         " Start the writable mount with this store."
     };
+    let mut store_diagnostic = None;
     match result {
         Ok(RecoveryOutcome::NothingOwed) => {}
         Ok(RecoveryOutcome::Released { landed_seq }) => match landed_seq {
@@ -310,10 +359,13 @@ fn invoke_result(
                     "Treat the capture as incomplete and preserve the store."
                 )));
             }
-            let error = error.to_string();
-            terminal::write_line(format_args!("{}", refusal_line(&error)));
-            if let Some(remedy) = remedy(&error) {
-                terminal::write_line(format_args!("{remedy}"));
+            store_diagnostic = args.and_then(|args| error.store_diagnostic(args));
+            if store_diagnostic.is_none() {
+                let error = error.to_string();
+                terminal::write_line(format_args!("{}", refusal_line(&error)));
+                if let Some(remedy) = remedy(&error) {
+                    terminal::write_line(format_args!("{remedy}"));
+                }
             }
         }
     }
@@ -324,6 +376,10 @@ fn invoke_result(
         if reason.starts_with("stderr ") {
             terminal::write_line(format_args!("Retry gran recover with writable stderr."));
         }
+    }
+    // Keep the store retry as the last line even when report delivery failed.
+    if let Some(diagnostic) = store_diagnostic {
+        terminal::write_line(format_args!("{diagnostic}"));
     }
     if failed {
         ExitCode::FAILURE
@@ -354,6 +410,34 @@ enum RecoverRunError {
 }
 
 impl RecoverRunError {
+    /// Renders a local store or writer refusal and a safe retry when available.
+    fn store_diagnostic(&self, args: &RecoverArgs) -> Option<String> {
+        let Self::Command(error) = self else {
+            return None;
+        };
+        if let RecoveryCommandError::WriterMismatch { volume, writer, .. } = error {
+            let mut diagnostic = refusal_line(&error.to_string());
+            if *volume == args.volume {
+                let next = args
+                    .retry_command(*writer, None)
+                    .unwrap_or_else(|input| terminal::command_input_remedy("gran recover", input));
+                diagnostic.push_str(".\n");
+                diagnostic.push_str(&next);
+            }
+            return Some(diagnostic);
+        }
+        let RecoveryCommandError::Start(error) = error else {
+            return None;
+        };
+        let consent = (args.acknowledge_takeover.is_some() || args.acknowledge_resend.is_some())
+            .then_some("If recovery asks for consent, give it again for the new call.");
+        let diagnostic =
+            terminal::writable_store_diagnostic(error, "gran recover", consent, |recorded| {
+                args.retry_command(args.writer, recorded)
+            })?;
+        Some(format!("gran recover: {diagnostic}"))
+    }
+
     fn conflict_inventory(&self) -> Option<&RecoveryConflictInventory> {
         match self {
             Self::Command(error) => error.conflict_inventory(),
@@ -501,7 +585,27 @@ fn run(
     // return its result while the task still holds its original lock.
     runtime.shutdown_background();
     *pending = reports;
+    if let Some(report) = no_local_state_report(args, &outcome) {
+        report.emit_before_output();
+    }
     outcome.map_err(RecoverRunError::Command)
+}
+
+/// The report that the store has no local state for the volume, if recovery
+/// stopped for takeover consent and found none.
+fn no_local_state_report(
+    args: &RecoverArgs,
+    outcome: &Result<RecoveryOutcome, RecoveryCommandError>,
+) -> Option<LocalReport> {
+    let Err(RecoveryCommandError::Acknowledgement {
+        no_local_state: true,
+        ..
+    }) = outcome
+    else {
+        return None;
+    };
+    let store = std::path::absolute(&args.store_dir).unwrap_or_else(|_| args.store_dir.clone());
+    Some(LocalReport::no_local_state(&args.volume, &store))
 }
 
 fn archived_refusal_line(report: &granary_core::overlay_ownership::RefusalReport) -> String {
@@ -510,11 +614,7 @@ fn archived_refusal_line(report: &granary_core::overlay_ownership::RefusalReport
     format!("gran recover: archived publication refusal {token} (publication {publication})\n")
 }
 
-fn overlay_config(
-    args: &RecoverArgs,
-    scope: granary_core::retained_submission::Scope,
-    euid: u32,
-) -> OverlayConfig {
+fn overlay_config(args: &RecoverArgs, scope: Scope, euid: u32) -> OverlayConfig {
     OverlayConfig {
         scope,
         volume: args.volume.clone(),
@@ -527,21 +627,24 @@ fn overlay_config(
 
 /// Open the locked store and its overlay I/O at the root the store resolved.
 /// A missing store leaves recovery with no local store unless takeover was acknowledged.
-fn local(args: &RecoverArgs, euid: u32) -> Result<Option<(Store, OverlayDisk)>, String> {
-    let store = if args.acknowledge_takeover == Some(args.writer) {
-        Store::open(&args.store_dir)
+fn local(args: &RecoverArgs, euid: u32) -> Result<Option<(Store, OverlayDisk)>, RecoverRunError> {
+    let acknowledged = args.acknowledge_takeover == Some(args.writer);
+    // A missing path needs no parent open, which may require read permission
+    // on a parent that the process can only search.
+    let missing = std::fs::symlink_metadata(&args.store_dir)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let existing = if missing {
+        None
     } else {
-        // The marker check opens the parent for reading, which a parent that
-        // can only be searched refuses. A missing path needs no such open.
-        if std::fs::symlink_metadata(&args.store_dir)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Ok(None);
-        }
         match Store::open_existing_for_write(&args.store_dir) {
-            Err(granary_client::StoreError::MissingStore { .. }) => return Ok(None),
-            result => result,
+            Err(granary_client::StoreError::MissingStore { .. }) => None,
+            result => Some(result),
         }
+    };
+    let store = match existing {
+        Some(result) => result,
+        None if acknowledged => Store::open(&args.store_dir),
+        None => return Ok(None),
     }
     .map_err(|error| error.unquoted())?;
     let io = OverlayDisk::new(store.publication_root(), euid);

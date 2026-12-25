@@ -406,7 +406,7 @@ fn mount_gran_translates_manifest_prefetch_opt_out_and_refuses_a_value() {
         let prefetch = read_only_mount_options(&parsed, |_| None).manifest_prefetch;
         assert!(!prefetch);
         assert!(
-            discovery_command(&parsed, prefetch)
+            discovery_command(&parsed, prefetch, None)
                 .unwrap()
                 .ends_with(" --no-manifest-prefetch")
         );
@@ -7324,4 +7324,311 @@ fn writable_refusal_reports_pending_offers_recovery() {
         "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
          Supply --endpoint when running gran recover; its value cannot be included in a terminal command."
     );
+}
+
+/// A writable retry uses the applicable scope and leaves safety overrides out.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the shared argument fixture checks both store refusals and unsafe records"
+)]
+fn writable_store_diagnostics_round_trip_mount() {
+    use granary_client::{FailureClass, WritableStartError, publication_config::publication_scope};
+    use granary_core::retained_submission::Scope;
+    use granary_net::config::render_tls_pin;
+
+    let key = root_key_str();
+    let backup_pin = render_tls_pin(&[0xcd; 32]);
+    let flags = [
+        "--pin",
+        &backup_pin,
+        "--force",
+        "--reset-floor",
+        "--writable",
+        "--foreground",
+        "--commit-on-sync",
+        "--root-key",
+        &key,
+        "--uid",
+        "42",
+        "--gid",
+        "43",
+        "--support-bundle",
+        "--store-dir",
+        "/srv/work's store",
+        "--cache-dir",
+        "/srv/cache; literal $HOME",
+        "--key-seed",
+        "/keys/signing seed",
+        "--client-cert",
+        "/keys/client cert",
+        "--client-key",
+        "/keys/client key",
+        "--credential-context",
+        "requested",
+        "--shutdown-bound",
+        "60",
+        "--contention-rate",
+        "0.01",
+        "--construction-workspace-mib",
+        "2048",
+        "--overlay-cap-bytes",
+        "268435456",
+        "--view",
+        "strict",
+        "--metrics-listen",
+        "[::1]:8443",
+        "--metrics-token-file",
+        "/keys/metrics token",
+        "--metrics-tls-cert",
+        "/keys/metrics cert",
+        "--metrics-tls-key",
+        "/keys/metrics key",
+    ];
+    let mut original = mount_argv_at(Path::new("/mnt/release's tree"), &flags);
+    let mut words = original.clone();
+    let store_flag = words.iter().position(|word| word == "--store-dir").unwrap();
+    words.splice(
+        store_flag..store_flag,
+        ["--store-dir", "/srv/old\nstore"].map(osstr),
+    );
+    let pin = words.iter().position(|word| *word == *backup_pin).unwrap();
+    words[pin].push("\t");
+    let mut args = parse_mount(&words).unwrap();
+    (args.logging, _) =
+        crate::logging::Flags::split(["--log-paths", "redacted", "--quiet"].map(OsString::from))
+            .unwrap();
+    let requested = publication_scope(
+        &args.endpoint,
+        &args.tls_pins,
+        args.credential.context.as_ref().unwrap(),
+    )
+    .unwrap();
+    let reported = |recorded: Option<Scope>| WritableStartError::WritableStoreScopeDiffers {
+        path: args.store_dir.clone().unwrap(),
+        volume: args.volume.clone(),
+        requested: Box::new(requested.clone()),
+        recorded: recorded.map(Box::new),
+    };
+    let recorded = Scope {
+        authority_base: b"https://[::1]:8443".to_vec(),
+        pins: vec![[0x31; 32], [0xab; 32]],
+        credential_context: b"recorded".to_vec(),
+    };
+    let diagnostic = writable_start_diagnostic(&reported(Some(recorded.clone())), &args);
+    assert_eq!(
+        diagnostic.lines().next(),
+        Some(
+            "WritableStoreScopeDiffers: the store /srv/work's store has a local state directory for volume vol under another endpoint or credential context."
+        )
+    );
+    assert!(
+        diagnostic
+            .contains("\nFor a deliberate change, use a new store directory and keep this one.\n")
+    );
+    assert!(diagnostic.contains(
+        "\nThese values were recorded in this store by an earlier use.\n  Endpoint https://[::1]:8443\n"
+    ));
+    for pin in &recorded.pins {
+        assert!(diagnostic.contains(&format!("\n  TLS pin {}\n", render_tls_pin(pin))));
+    }
+    assert!(diagnostic.contains("\n  Credential context recorded\n"));
+    assert_eq!(
+        diagnostic.lines().rev().nth(1),
+        Some("If you recognise these values, run:")
+    );
+    let (flags, pasted) = crate::terminal::shell_command(&diagnostic, "mount");
+    let settings = crate::logging::resolve(
+        &flags,
+        &|name| (name == crate::logging::ENV_PATHS).then(|| OsString::from("full")),
+        &|_| unreachable!("no logging config was supplied"),
+    )
+    .unwrap();
+    assert_eq!(settings.paths, granary_client::LogPaths::Redacted);
+    assert_eq!(
+        flags.command("mount").unwrap(),
+        "gran --quiet --log-paths 'redacted' mount"
+    );
+    original.retain(|word| word != "--force" && word != "--reset-floor");
+    let mut expected = original.clone();
+    for (flag, value) in [
+        ("--endpoint", "https://[::1]:8443".to_owned()),
+        ("--pin", render_tls_pin(&[0x31; 32])),
+        ("--credential-context", "recorded".to_owned()),
+    ] {
+        let index = expected.iter().position(|word| word == flag).unwrap();
+        expected[index + 1] = value.into();
+    }
+    let second_pin = expected
+        .iter()
+        .position(|word| word == backup_pin.as_str())
+        .unwrap();
+    expected[second_pin] = render_tls_pin(&[0xab; 32]).into();
+    assert_eq!(pasted, expected);
+    let retry = parse_mount(&pasted).unwrap();
+    assert_eq!(
+        publication_scope(
+            &retry.endpoint,
+            &retry.tls_pins,
+            retry.credential.context.as_ref().unwrap()
+        )
+        .unwrap(),
+        recorded
+    );
+
+    for record in [
+        None,
+        Some(Scope {
+            authority_base: b"https://user:secret@fixture.invalid".to_vec(),
+            ..recorded.clone()
+        }),
+        Some(Scope {
+            authority_base: b"https://fixture.invalid/?token=secret".to_vec(),
+            ..recorded.clone()
+        }),
+        Some(Scope {
+            credential_context: b"secret\n".to_vec(),
+            ..recorded.clone()
+        }),
+        Some(Scope {
+            credential_context: b"secret\x1b[2J".to_vec(),
+            ..recorded.clone()
+        }),
+        Some(Scope {
+            authority_base: b"https://fixture.invalid/\rsecret".to_vec(),
+            ..recorded.clone()
+        }),
+    ] {
+        let diagnostic = writable_start_diagnostic(&reported(record), &args);
+        assert!(diagnostic.contains("\nRecorded values are unavailable.\n"));
+        assert!(diagnostic.ends_with("Check --endpoint and --credential-context before retrying."));
+        assert!(!diagnostic.contains("\ngran "));
+        assert!(!diagnostic.contains("secret"));
+        assert!(!diagnostic.contains("fixture.invalid"));
+        assert!(!diagnostic.contains("https://[::1]:8443"));
+        for pin in &recorded.pins {
+            assert!(!diagnostic.contains(&render_tls_pin(pin)));
+        }
+    }
+
+    let replaced = WritableStartError::RefusedBecause {
+        name: "WritableStoreReplaced",
+        class: FailureClass::Refused,
+        reason: "the store directory is no longer the one that this command opened".to_owned(),
+    };
+    let diagnostic = writable_start_diagnostic(&replaced, &args);
+    assert_eq!(
+        diagnostic.lines().rev().nth(1),
+        Some("Mount the disk with the store first.")
+    );
+    let (flags, pasted) = crate::terminal::shell_command(&diagnostic, "mount");
+    assert_eq!(
+        flags.command("mount").unwrap(),
+        "gran --quiet --log-paths 'redacted' mount"
+    );
+    assert_eq!(pasted, original);
+    assert!(parse_mount(&pasted).is_ok());
+
+    // Parser-only replay, including options that writable admission refuses.
+    let mut reordered = words;
+    reordered.extend(["--seq", "3", "--allow-other"].map(osstr));
+    let index = reordered
+        .iter()
+        .position(|word| word == "--writable")
+        .unwrap();
+    let writable = reordered.remove(index);
+    reordered.insert(2, writable);
+    let reordered = parse_mount(&reordered).unwrap();
+    for error in [&reported(Some(recorded.clone())), &replaced] {
+        let diagnostic = writable_start_diagnostic(error, &reordered);
+        let pasted = crate::terminal::shell_command_args(&diagnostic, "mount");
+        let retry = parse_mount(&pasted).unwrap();
+        assert_eq!(retry.seq, Some(3));
+        assert!(!retry.force && !retry.reset_floor);
+    }
+}
+
+/// A retry can supply the full recorded scope even when replay has no scope flags.
+#[test]
+fn writable_store_retry_supplies_missing_scope_flags() {
+    use granary_client::WritableStartError;
+    use granary_core::retained_submission::Scope;
+
+    let words = mount_argv_at(
+        Path::new("/mnt"),
+        &["--writable", "--store-dir", "/srv/store"],
+    );
+    let mut args = parse_mount(&words).unwrap();
+    assert!(args.credential.context.is_none());
+    // Mount requires explicit pins. Exercise the renderer without a replayed pin flag.
+    args.retry_flags.retain(|(flag, _)| flag != "--pin");
+    let recorded = Scope {
+        authority_base: b"https://recorded.invalid".to_vec(),
+        pins: vec![[0x31; 32], [0xab; 32]],
+        credential_context: b"recorded".to_vec(),
+    };
+    let error = WritableStartError::WritableStoreScopeDiffers {
+        path: args.store_dir.clone().unwrap(),
+        volume: args.volume.clone(),
+        requested: Box::new(recorded.clone()),
+        recorded: Some(Box::new(recorded.clone())),
+    };
+    let diagnostic = writable_start_diagnostic(&error, &args);
+    let pasted = crate::terminal::shell_command_args(&diagnostic, "mount");
+    let retry = parse_mount(&pasted).unwrap();
+    assert_eq!(retry.endpoint.as_bytes(), recorded.authority_base);
+    assert_eq!(retry.tls_pins, recorded.pins);
+    assert_eq!(retry.credential.context.unwrap().as_str(), "recorded");
+}
+
+/// An unsafe operand suppresses the command while safe recorded settings remain visible.
+#[test]
+fn writable_store_refusals_omit_commands_with_control_characters() {
+    use granary_client::{FailureClass, WritableStartError};
+    use granary_core::retained_submission::Scope;
+    use granary_net::config::render_tls_pin;
+
+    let words = mount_argv_at(
+        Path::new("/mnt"),
+        &["--writable", "--store-dir", "/srv/st\nore\r"],
+    );
+    let args = parse_mount(&words).unwrap();
+    let recorded = Scope {
+        authority_base: b"https://recorded.invalid".to_vec(),
+        pins: vec![[0x31; 32]],
+        credential_context: b"recorded".to_vec(),
+    };
+    let scope = WritableStartError::WritableStoreScopeDiffers {
+        path: args.store_dir.clone().unwrap(),
+        volume: args.volume.clone(),
+        requested: Box::new(recorded.clone()),
+        recorded: Some(Box::new(recorded)),
+    };
+    let replaced = WritableStartError::RefusedBecause {
+        name: "WritableStoreReplaced",
+        class: FailureClass::Refused,
+        reason:
+            "the store directory /srv/st\x1b[2Jore is no longer the one that this command opened"
+                .to_owned(),
+    };
+    for (error, path) in [
+        (&scope, "/srv/st\\x0aore\\x0d"),
+        (&replaced, "/srv/st\\u{1b}[2Jore"),
+    ] {
+        let diagnostic = writable_start_diagnostic(error, &args);
+        assert!(
+            diagnostic.lines().next().unwrap().contains(path),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains(['\r', '\x1b']));
+        assert!(!diagnostic.contains("\ngran mount "));
+        assert!(diagnostic.ends_with(
+            "Supply --store-dir when running gran mount; its value cannot be included in a terminal command."
+        ));
+    }
+    let diagnostic = writable_start_diagnostic(&scope, &args);
+    assert!(diagnostic.contains("\n  Endpoint https://recorded.invalid\n"));
+    assert!(diagnostic.contains(&format!("\n  TLS pin {}\n", render_tls_pin(&[0x31; 32]))));
+    assert!(diagnostic.contains("\n  Credential context recorded\n"));
+    assert!(!diagnostic.contains("Recorded values are unavailable."));
 }

@@ -23,6 +23,7 @@ fn invoke_capturing_stdout(result: Result<RecoveryOutcome, String>) -> (ExitCode
         None,
         LogPaths::Redacted,
         &mut stdout,
+        None,
     );
     (code, stdout)
 }
@@ -90,6 +91,15 @@ fn construction_workspace_recover_flag_has_checked_local_policy() {
     assert_eq!(cases, 7);
 }
 
+/// Builds a local fixture scope for `fixture.invalid` with no TLS pins.
+fn fixture_scope(context: &str) -> Scope {
+    Scope {
+        authority_base: b"https://fixture.invalid".to_vec(),
+        pins: vec![],
+        credential_context: context.as_bytes().to_vec(),
+    }
+}
+
 #[test]
 fn overlay_cap_recover_flag_is_runtime_only_and_checked() {
     let parse_cap = |value: Option<&str>| {
@@ -100,15 +110,7 @@ fn overlay_cap_recover_flag_is_runtime_only_and_checked() {
         parse(&argv, &|_| None)
     };
     let configured = parse_cap(Some("268435456")).unwrap();
-    let config = overlay_config(
-        &configured,
-        granary_core::retained_submission::Scope {
-            authority_base: b"https://fixture.invalid".to_vec(),
-            pins: vec![],
-            credential_context: b"fixture".to_vec(),
-        },
-        501,
-    );
+    let config = overlay_config(&configured, fixture_scope("fixture"), 501);
     let later_default = parse_cap(None).unwrap();
     let minimum = parse_cap(Some("44938292")).unwrap();
     let below = parse_cap(Some("44938291")).err().unwrap();
@@ -282,7 +284,7 @@ fn b5_conflict_error_writes_the_exact_inventory_with_the_selected_path_policy() 
             inventory: Some(conflict_inventory()),
         });
         assert_eq!(
-            invoke_result(Err(error), None, paths, &mut stdout),
+            invoke_result(Err(error), None, paths, &mut stdout, None),
             ExitCode::FAILURE
         );
         assert_eq!(stdout, expected.as_bytes(), "paths={paths:?}");
@@ -294,7 +296,7 @@ fn b5_conflict_error_writes_the_exact_inventory_with_the_selected_path_policy() 
     ] {
         let mut stdout = Vec::new();
         assert_eq!(
-            invoke_result(Err(error), None, LogPaths::Full, &mut stdout),
+            invoke_result(Err(error), None, LogPaths::Full, &mut stdout, None),
             ExitCode::FAILURE
         );
         assert!(stdout.is_empty());
@@ -340,7 +342,7 @@ fn b5_inventory_output_probe() {
         inventory: Some(conflict_inventory()),
     });
     assert_eq!(
-        invoke_result(Err(error), None, LogPaths::Redacted, &mut stdout),
+        invoke_result(Err(error), None, LogPaths::Redacted, &mut stdout, None),
         ExitCode::FAILURE
     );
     assert_eq!(stdout.bytes, prefix);
@@ -690,6 +692,7 @@ fn recovery_pending_reports_probe() {
             Some("stderr write failed"),
             LogPaths::Redacted,
             &mut stdout,
+            None,
         ),
         ExitCode::FAILURE
     );
@@ -840,6 +843,7 @@ fn recovery_command_round_trips_through_shell_and_parser() {
     let workspace = 2_147_483_648;
     let overlay_cap = 268_435_456;
     let command = recover_command(
+        &crate::logging::Flags::default(),
         Some(store),
         &volume,
         writer,
@@ -852,24 +856,13 @@ fn recovery_command_round_trips_through_shell_and_parser() {
         &[publisher],
         workspace,
         overlay_cap,
-    );
-    let output = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!("gran() {{ printf '%s\\000' \"$@\"; }}\n{command}"))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    let words = output
-        .stdout
-        .strip_suffix(b"\0")
-        .unwrap()
-        .split(|byte| *byte == 0)
-        .map(|word| OsString::from(String::from_utf8(word.to_vec()).unwrap()))
-        .collect::<Vec<_>>();
-    let (verb, arguments) = words.split_first().unwrap();
-    assert_eq!(verb, "recover");
-    let args = parse(arguments, &|_| None).unwrap();
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(command.starts_with("gran recover "));
+    let words = terminal::shell_command_args(&command, "recover");
+    let args = parse(&words, &|_| None).unwrap();
     assert_eq!(args.store_dir, Path::new(".").join(store));
     assert_eq!(args.volume, volume);
     assert_eq!(args.writer, writer);
@@ -1070,10 +1063,10 @@ fn unacknowledged_recovery_finds_no_store_below_an_unreadable_parent() {
     set_mode(0o300);
     let result = local(&args, process_credentials().euid).map(|opened| opened.is_some());
     set_mode(0o700);
-    assert_eq!(result, Ok(false));
+    assert!(matches!(result, Ok(false)), "{result:?}");
 }
 
-/// A markerless directory leaves recovery without a local store.
+/// A markerless directory without overlay data leaves recovery without a local store.
 #[test]
 fn unacknowledged_recovery_leaves_markerless_directories_untouched() {
     let scratch = crate::tests::ScratchDir::new();
@@ -1111,6 +1104,56 @@ fn unacknowledged_recovery_leaves_markerless_directories_untouched() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+#[test]
+fn recovery_refuses_a_store_with_overlay_data_and_a_lost_or_damaged_marker() {
+    let scratch = crate::tests::ScratchDir::new();
+    let euid = process_credentials().euid;
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    for (problem, marker) in [
+        ("missing", None),
+        ("damaged", Some(&b""[..])),
+        ("damaged", Some(&b"granary-store-version 1\n"[..])),
+        ("damaged", Some(&[0xff][..])),
+    ] {
+        args.store_dir = scratch.0.join("store");
+        drop(Store::open(&args.store_dir).unwrap());
+        let marker_path = args.store_dir.join(granary_client::MARKER_NAME);
+        std::fs::remove_file(&marker_path).unwrap();
+        if let Some(bytes) = marker {
+            std::fs::write(&marker_path, bytes).unwrap();
+        }
+        let work = args.store_dir.join("overlay/staged");
+        std::fs::create_dir(work.parent().unwrap()).unwrap();
+        std::fs::write(&work, b"unpublished bytes").unwrap();
+        let lock = args.store_dir.join("lock");
+        std::fs::write(&lock, b"old lock contents").unwrap();
+        let staged = args.store_dir.join("txn/staged");
+        std::fs::write(&staged, b"old transaction").unwrap();
+        for consent in [None, Some(args.writer)] {
+            args.acknowledge_takeover = consent;
+            assert_eq!(
+                local(&args, euid).unwrap_err().to_string(),
+                format!(
+                    "incompatible store: the granary-store marker is {problem} at {}, and the store still holds overlay data",
+                    args.store_dir.display()
+                )
+            );
+            assert_eq!(std::fs::read(&work).unwrap(), b"unpublished bytes");
+            assert_eq!(std::fs::read(&lock).unwrap(), b"old lock contents");
+            assert_eq!(std::fs::read(&staged).unwrap(), b"old transaction");
+            if let Some(bytes) = marker {
+                assert_eq!(std::fs::read(&marker_path).unwrap(), bytes);
+            } else {
+                assert_eq!(
+                    marker_path.symlink_metadata().unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            }
+        }
+        std::fs::remove_dir_all(&args.store_dir).unwrap();
+    }
+}
+
 /// An established store gets the ordinary writer-open preparation without consent.
 #[test]
 fn unacknowledged_recovery_repairs_and_sweeps_the_store() {
@@ -1123,7 +1166,7 @@ fn unacknowledged_recovery_repairs_and_sweeps_the_store() {
         let store = Store::open(&args.store_dir).unwrap();
         if case == "clean" {
             assert_eq!(
-                local(&args, euid).unwrap_err(),
+                local(&args, euid).unwrap_err().to_string(),
                 "store is in use by another gran process"
             );
         }
@@ -1183,4 +1226,329 @@ fn the_overlay_io_shares_the_root_a_leading_parent_store_resolves() {
         "the io must be rooted at the store's root {}: {probe:?}",
         root.display()
     );
+}
+
+#[test]
+fn only_a_missing_local_state_is_reported_before_consent() {
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    args.store_dir = PathBuf::from("/srv/granary/store");
+    let report = |no_local_state| {
+        no_local_state_report(
+            &args,
+            &Err(RecoveryCommandError::Acknowledgement {
+                epoch: 1,
+                generation: 1,
+                root: granary_core::hash::GrainId::of(b"root"),
+                parent_seq: 1,
+                no_local_state,
+            }),
+        )
+        .map(|report| String::from_utf8(report.render().as_bytes().to_vec()).unwrap())
+    };
+    assert_eq!(
+        [report(true), report(false)],
+        [
+            Some(format!(
+                "no local state for volume {} in /srv/granary/store; if you expected unpublished \
+                 work here, stop and check that the disk with the store is mounted\n",
+                args.volume.as_str()
+            )),
+            None
+        ]
+    );
+    assert!(no_local_state_report(&args, &Ok(RecoveryOutcome::NothingOwed)).is_none());
+}
+
+/// Exercises a replaced store with a pending saved-report notice.
+#[test]
+fn recovery_replaced_store_pending_reports_probe() {
+    let args = parse(&arguments(), &|_| None).unwrap();
+    assert_eq!(
+        invoke_result(
+            Err(replaced_store_refusal()),
+            Some("report store busy"),
+            LogPaths::Redacted,
+            &mut std::io::sink(),
+            Some(&args),
+        ),
+        ExitCode::FAILURE
+    );
+}
+
+/// A pending saved-report notice precedes the complete retry.
+#[test]
+fn recovery_replaced_store_retry_ends_stderr() {
+    let (success, stderr) =
+        recovery_probe_stderr("recover::tests::recovery_replaced_store_pending_reports_probe");
+    assert!(success, "{stderr}");
+    assert!(stderr.contains("archived publication refusal reports pending: report store busy"));
+    let operands = terminal::shell_command_args(&stderr, "recover");
+    let retry = parse(&operands, &|_| None).unwrap();
+    assert_eq!(retry.store_dir, Path::new("store"));
+}
+
+/// A startup refusal that reaches recovery through its typed wrapper.
+fn replaced_store_refusal() -> RecoverRunError {
+    RecoverRunError::Command(
+        granary_client::WritableStartError::RefusedBecause {
+            name: "WritableStoreReplaced",
+            class: granary_client::FailureClass::Refused,
+            reason: "the store directory is no longer the one that this command opened".to_owned(),
+        }
+        .into(),
+    )
+}
+
+/// Shell parsing preserves the recovery options while changing only the recorded scope.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one refusal fixture checks the retry, consent and unavailable record"
+)]
+fn recovery_retry_uses_the_recorded_context() {
+    use granary_client::WritableStartError;
+    use granary_net::config::render_tls_pin;
+
+    let mut words = arguments();
+    let publisher = crate::tests::root_key_str();
+    words.extend(
+        [
+            "--client-cert",
+            "/keys/client cert",
+            "--client-key",
+            "/keys/client key",
+            "--publisher-key",
+            &publisher,
+            "--construction-workspace-mib",
+            "1024",
+            "--overlay-cap-bytes",
+            "134217728",
+        ]
+        .map(OsString::from),
+    );
+    let mut args = parse(&words, &|_| None).unwrap();
+    (args.logging, _) = crate::logging::Flags::split(
+        ["--log-paths", "redacted", "--log-format=json"].map(OsString::from),
+    )
+    .unwrap();
+    args.store_dir = PathBuf::from("/srv/writer's store");
+    let requested = publication_scope(
+        &args.endpoint,
+        &args.pins,
+        args.configuration.context.as_ref().unwrap(),
+    )
+    .unwrap();
+    let recorded = Scope {
+        authority_base: b"https://[::1]:8443".to_vec(),
+        pins: vec![[0x31; 32], [0xcd; 32]],
+        ..fixture_scope("fixture")
+    };
+    let scope_error = |recorded: Option<Scope>| {
+        RecoverRunError::Command(
+            WritableStartError::WritableStoreScopeDiffers {
+                path: args.store_dir.clone(),
+                volume: args.volume.clone(),
+                requested: Box::new(requested.clone()),
+                recorded: recorded.map(Box::new),
+            }
+            .into(),
+        )
+    };
+    let refusal = format!(
+        "gran recover: WritableStoreScopeDiffers: the store {} has a local state directory for volume v \
+         under another endpoint or credential context.",
+        args.store_dir.display(),
+    );
+    let error = scope_error(Some(recorded.clone()));
+    let diagnostic = error.store_diagnostic(&args).unwrap();
+    assert_eq!(diagnostic.lines().next(), Some(refusal.as_str()));
+    assert!(diagnostic.contains(
+        "\nThese values were recorded in this store by an earlier use.\n  Endpoint https://[::1]:8443\n"
+    ));
+    for pin in &recorded.pins {
+        assert!(diagnostic.contains(&format!("\n  TLS pin {}\n", render_tls_pin(pin))));
+    }
+    assert_eq!(
+        diagnostic.lines().rev().nth(1),
+        Some("If you recognise these values, run:")
+    );
+
+    let replaced = replaced_store_refusal();
+    let replaced_diagnostic = replaced.store_diagnostic(&args).unwrap();
+    assert_eq!(
+        replaced_diagnostic.lines().rev().nth(1),
+        Some("Mount the disk with the store first.")
+    );
+    for (diagnostic, scope) in [(&diagnostic, &recorded), (&replaced_diagnostic, &requested)] {
+        let (flags, words) = terminal::shell_command(diagnostic, "recover");
+        let settings = crate::logging::resolve(
+            &flags,
+            &|name| (name == crate::logging::ENV_PATHS).then(|| OsString::from("full")),
+            &|_| unreachable!("no logging config was supplied"),
+        )
+        .unwrap();
+        assert_eq!(settings.paths, LogPaths::Redacted);
+        assert_eq!(settings.format, granary_client::LogFormat::Json);
+        let retry = parse(&words, &|_| None).unwrap();
+        let actual = publication_scope(
+            &retry.endpoint,
+            &retry.pins,
+            retry.configuration.context.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&actual, scope);
+        assert_eq!(retry.pins, scope.pins);
+        assert_eq!(retry.store_dir, args.store_dir);
+        assert_eq!(retry.volume, args.volume);
+        assert_eq!(retry.writer, args.writer);
+        assert_eq!(retry.key_seed, args.key_seed);
+        assert_eq!(
+            retry.configuration.certificate,
+            args.configuration.certificate
+        );
+        assert_eq!(retry.configuration.key, args.configuration.key);
+        assert_eq!(
+            retry.configuration.publishers.explicit_keys(),
+            args.configuration.publishers.explicit_keys()
+        );
+        assert_eq!(
+            retry.construction_workspace_bytes,
+            args.construction_workspace_bytes
+        );
+        assert_eq!(retry.overlay_cap_bytes, args.overlay_cap_bytes);
+        assert!(retry.explicit_workspace_default && retry.explicit_overlay_cap_default);
+        assert_eq!(retry.acknowledge_takeover, args.acknowledge_takeover);
+        assert_eq!(retry.acknowledge_resend, args.acknowledge_resend);
+    }
+
+    for (flag, id) in [
+        ("--acknowledge-takeover", args.writer),
+        ("--acknowledge-resend", [0x45; 16]),
+    ] {
+        let mut consent_words = words.clone();
+        consent_words.extend([OsString::from(flag), OsString::from(hex(&id))]);
+        let mut consent_args = parse(&consent_words, &|_| None).unwrap();
+        (consent_args.logging, _) = crate::logging::Flags::split(
+            ["--log-paths", "redacted", "--log-format=json"].map(OsString::from),
+        )
+        .unwrap();
+        consent_args.store_dir.clone_from(&args.store_dir);
+        for (refusal, original) in [(&error, &diagnostic), (&replaced, &replaced_diagnostic)] {
+            let consent = refusal.store_diagnostic(&consent_args).unwrap();
+            assert_eq!(
+                consent
+                    .lines()
+                    .filter(|line| *line
+                        == "If recovery asks for consent, give it again for the new call.")
+                    .count(),
+                1,
+                "{flag}: {consent}"
+            );
+            assert_eq!(
+                terminal::shell_command_args(&consent, "recover"),
+                terminal::shell_command_args(original, "recover"),
+                "{flag}"
+            );
+        }
+    }
+
+    words[0] = OsString::from("/srv/st\nore\r");
+    let unsafe_args = parse(&words, &|_| None).unwrap();
+    assert_eq!(unsafe_args.store_dir, Path::new("/srv/st\nore\r"));
+    for refusal in [&error, &replaced] {
+        let diagnostic = refusal.store_diagnostic(&unsafe_args).unwrap();
+        assert!(!diagnostic.contains("\ngran recover "));
+        assert!(!diagnostic.contains('\r'));
+        assert!(diagnostic.ends_with(
+            "Supply the store path when running gran recover; its value cannot be included in a terminal command."
+        ));
+    }
+    let mut fractional_workspace = parse(&arguments(), &|_| None).unwrap();
+    fractional_workspace.construction_workspace_bytes = 2_147_483_649;
+    for refusal in [&error, &replaced] {
+        let diagnostic = refusal.store_diagnostic(&fractional_workspace).unwrap();
+        assert!(!diagnostic.contains("\ngran recover "));
+        assert!(diagnostic.ends_with(
+            "Supply --construction-workspace-mib when running gran recover; its value cannot be included in a terminal command."
+        ));
+    }
+    let diagnostic = error.store_diagnostic(&unsafe_args).unwrap();
+    assert!(diagnostic.contains("\n  Endpoint https://[::1]:8443\n"));
+    for pin in &recorded.pins {
+        assert!(diagnostic.contains(&format!("\n  TLS pin {}\n", render_tls_pin(pin))));
+    }
+    assert!(diagnostic.contains("\n  Credential context fixture\n"));
+    assert!(!diagnostic.contains("Recorded values are unavailable."));
+
+    let unsafe_record = RecoverRunError::Command(
+        WritableStartError::WritableStoreScopeDiffers {
+            path: args.store_dir.clone(),
+            volume: args.volume.clone(),
+            requested: Box::new(requested.clone()),
+            recorded: Some(Box::new(Scope {
+                authority_base: b"https://user:secret@fixture.invalid".to_vec(),
+                ..recorded.clone()
+            })),
+        }
+        .into(),
+    );
+    let unsafe_diagnostic = unsafe_record.store_diagnostic(&args).unwrap();
+    assert!(!unsafe_diagnostic.contains("secret"));
+    assert!(!unsafe_diagnostic.contains("fixture.invalid"));
+    assert!(!unsafe_diagnostic.contains("\ngran recover "));
+    assert!(
+        unsafe_diagnostic.ends_with("Check --endpoint and --credential-context before retrying.")
+    );
+
+    let diagnostic = scope_error(None).store_diagnostic(&args).unwrap();
+    assert!(diagnostic.contains("\nRecorded values are unavailable.\n"));
+    assert!(diagnostic.ends_with("Check --endpoint and --credential-context before retrying."));
+    assert!(!diagnostic.contains("https://[::1]"));
+    assert!(!diagnostic.contains("\ngran recover "));
+}
+
+#[test]
+fn recovery_writer_refusal_retries_only_a_writer_for_the_requested_volume() {
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    (args.logging, _) = crate::logging::Flags::split(
+        ["--log-paths", "redacted", "--log-format=json"].map(OsString::from),
+    )
+    .unwrap();
+    args.acknowledge_takeover = Some(args.writer);
+    args.acknowledge_resend = Some([3; 16]);
+    for volume in [
+        args.volume.clone(),
+        VolumeName::new("other".into()).unwrap(),
+    ] {
+        let error = RecoverRunError::Command(RecoveryCommandError::WriterMismatch {
+            path: args.store_dir.clone(),
+            volume: volume.clone(),
+            writer: [2; 16],
+        });
+        let diagnostic = error.store_diagnostic(&args).unwrap();
+        assert!(diagnostic.contains(&format!(
+            "holds a writer record for volume {} and writer {}",
+            volume.as_str(),
+            hex(&[2; 16])
+        )));
+        if volume == args.volume {
+            let (flags, words) = terminal::shell_command(&diagnostic, "recover");
+            let settings = crate::logging::resolve(
+                &flags,
+                &|name| (name == crate::logging::ENV_PATHS).then(|| OsString::from("full")),
+                &|_| unreachable!("no logging config was supplied"),
+            )
+            .unwrap();
+            assert_eq!(settings.paths, LogPaths::Redacted);
+            assert_eq!(settings.format, granary_client::LogFormat::Json);
+            let retry = parse(&words, &|_| None).unwrap();
+            assert_eq!(retry.writer, [2; 16]);
+            assert_eq!(retry.volume, args.volume);
+            assert_eq!(retry.store_dir, args.store_dir);
+            assert_eq!(retry.acknowledge_takeover, None);
+            assert_eq!(retry.acknowledge_resend, None);
+        } else {
+            assert_eq!(diagnostic.lines().count(), 1);
+        }
+    }
 }

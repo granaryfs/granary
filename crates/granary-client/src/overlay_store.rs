@@ -51,7 +51,9 @@ pub use query::{
     OverlayQueryEntry,
 };
 pub(crate) use recovery::{LandedJournal, journal_condition, landed_commits, settle_area};
-pub(crate) use recovery::{RecoveryStageRow, read_writer, refusal_report_journal};
+pub(crate) use recovery::{
+    RecoveryStageRow, find_volume_areas, is_unused_area, read_writer, refusal_report_journal,
+};
 pub use replacement::ReplacementPlan;
 pub(crate) use replacement::scan_clean;
 pub(crate) use residual::{ResidualAnchors, ResidualSnapshot};

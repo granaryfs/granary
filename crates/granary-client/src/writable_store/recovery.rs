@@ -362,8 +362,15 @@ impl<P: OverlayIo> WritableStore<P> {
             mutations_closed: false,
             construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
         };
+        result.report_created_local_state();
         result.persist(result.carrier.clone())?;
         Ok(result)
+    }
+    /// Attempts to tell the operator that this store starts without earlier
+    /// local state. Call it before writing the first `ownership` file.
+    pub(super) fn report_created_local_state(&self) {
+        crate::LocalReport::created_local_state(&self.config.volume, self.store.publication_root())
+            .emit_before_output();
     }
     /// Renew explicit consent for this store's lost writer, preserving its
     /// journal, registration/release evidence and generation high-water.

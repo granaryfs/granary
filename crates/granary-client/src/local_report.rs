@@ -225,6 +225,14 @@ enum Report {
     CommitStopped(VolumeName, crate::CommitStopCause),
     Close(CloseStage, FailureClass, Option<i32>),
     Conflict(LocalConflictStatus),
+    LocalState(LocalState, VolumeName, PathBuf),
+}
+/// What a command found where a volume's local state is kept.
+#[derive(Clone, Copy)]
+enum LocalState {
+    Opened,
+    Created,
+    Missing,
 }
 #[derive(Clone)]
 pub(crate) enum WorkspaceSite {
@@ -441,6 +449,31 @@ impl LocalReport {
     pub fn conflict(status: LocalConflictStatus) -> Self {
         Self(Report::Conflict(status))
     }
+    /// A command opened the local state that `store` already had for `volume`.
+    pub(crate) fn opened_local_state(volume: &VolumeName, store: &Path) -> Self {
+        Self(Report::LocalState(
+            LocalState::Opened,
+            volume.clone(),
+            store.to_owned(),
+        ))
+    }
+    /// A command creates the first local state for `volume` in `store`.
+    pub(crate) fn created_local_state(volume: &VolumeName, store: &Path) -> Self {
+        Self(Report::LocalState(
+            LocalState::Created,
+            volume.clone(),
+            store.to_owned(),
+        ))
+    }
+    /// A command found no local state for `volume` in `store`.
+    #[must_use]
+    pub fn no_local_state(volume: &VolumeName, store: &Path) -> Self {
+        Self(Report::LocalState(
+            LocalState::Missing,
+            volume.clone(),
+            store.to_owned(),
+        ))
+    }
     /// Deliver through the installed local channel, even with logging OFF.
     /// An absent/closed recipient cannot cause a telemetry fallback.
     pub fn emit(&self) {
@@ -451,7 +484,7 @@ impl LocalReport {
     /// Wait within the sink's bound when the destination supports confirmation.
     /// A withdrawn receipt or failed write counts as local loss. A write
     /// already in progress can finish after the caller continues.
-    pub(crate) fn emit_before_output(&self) {
+    pub fn emit_before_output(&self) {
         if let Some(writer) = REPORTS.get() {
             writer.write_before_output(&self.render());
         }
@@ -538,6 +571,18 @@ impl LocalReport {
                 out.push_str("gran mount: conflict path=\"");
                 escaped_path(&mut out, &status.path);
                 let _ = write!(out, "\" errno={} ESTALE op={}", status.errno(), status.operation);
+            }
+            Report::LocalState(state, volume, store) => {
+                out.push_str(match state {
+                    LocalState::Opened => "opened existing local state",
+                    LocalState::Created => "created new local state",
+                    LocalState::Missing => "no local state",
+                });
+                let _ = write!(out, " for volume {} in ", volume.as_str());
+                escaped_path(&mut out, store);
+                if !matches!(state, LocalState::Opened) {
+                    out.push_str("; if you expected unpublished work here, stop and check that the disk with the store is mounted");
+                }
             }
         }
         out.push('\n');

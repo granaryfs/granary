@@ -96,9 +96,8 @@ Writable start and new discard selections refuse pending reports until
 recovery clears them. Writable start also refuses if it cannot read the
 publication archive. For `WritableRefusalReportsPending`, `gran mount` prints a
 ready-to-paste `gran recover` command when it can safely show all values. Run it
-with writable stderr. If a value cannot be shown, the refusal names the input
-to supply. If a reportable archive exists and journal damage could hide its
-boundary, discard keeps the store available for recovery.
+with writable stderr. If a reportable archive exists and journal damage could
+hide its boundary, discard keeps the store available for recovery.
 
 Archives whose boundaries were stripped before upgrade remain available in
 the store. They have no durable report history. An old archive with an open
@@ -110,12 +109,16 @@ the newer ownership format even after all reports are acknowledged.
 
 ## What each store shape does
 
-The first matching row wins. Recovery locks the store before inspecting or
-changing it.
+The first matching row wins. Recovery checks the store marker before preparing
+the writer lock and checks the overlay scope under that lock.
 
 | store shape | result |
 |---|---|
+| The store holds overlay data and its marker is missing or damaged | Report the marker problem and store path. Recovery stops before changing the store or asking for takeover consent. Preserve the store. |
+| Only one scope has a local state directory for this volume, under another endpoint or credential context | Refuse `WritableStoreScopeDiffers` before selecting a writer or delivering saved refusal reports. |
+| More than one scope has a local state directory for this volume | Refuse `second scope for volume` before selecting a writer or delivering saved refusal reports. |
 | The store path is absent | Without matching takeover consent, read the authority selection and stop without creating the path. With consent, create the store, persist the selected row and consent, then take it over and classify its prepared root. |
+| A writer record without an ownership record names a different writer or volume | Refuse `RecoveryWriterMismatch` before asking for takeover consent. If the record names the requested volume and the command can safely show all inputs, the last line retries recovery for the recorded writer. If the record names another volume, preserve the store for inspection. |
 | `Unowned`, fence zero, no nonterminal request, nothing owed locally | After retained settlement, check the authenticated cursor against retained evidence. A Live row for this writer is the selection for reporting or acknowledged takeover. Without one, return `NothingOwed`. |
 | No owned carrier, beside a landed commit not yet refreshed | Report `RecoveryLandedUnowned`. Matching renewed takeover consent reselects the live row before any landing repair. |
 | No owned carrier, all other shapes | With matching renewed takeover consent and a Live row for this writer, an unowned or fenced store takes that row over again and continues with the rows below. Otherwise report `IntentSelectedWriterMissing`; nothing is published or released. Without the consent, this report does not show whether the authority still holds a Live row. |
@@ -130,6 +133,15 @@ changing it.
 | Clean journal and a live selected prepared root | Compare that root with the verified published chain. Equal, descendant or equal-manifest subsumption publishes nothing; an unchanged parent publishes exactly; disjoint changes merge against the prepared root's own parent; stale ancestry, corruption or a same-path change refuses. A store with an acknowledged takeover and no journal is classified the same way; that run then releases the row and returns `Released`. |
 | Clean journal and no live row | Return `NothingOwed`. |
 
+When recovery opens local state, it tries once to print `opened existing local
+state for volume <volume> in <directory>` or `created new local state for volume
+<volume> in <directory>` to stderr. If it needs takeover consent and the store
+has no local state for the volume, it first prints `no local state for volume
+<volume> in <directory>; if you expected unpublished work here, stop and check
+that the disk with the store is mounted`. Check that before you repeat the command
+with `--acknowledge-takeover`: a takeover from an empty store can take away the
+right of the missing store to publish its work.
+
 An empty readback for this writer only establishes that there is no Live
 selection. A hidden Released row can cause `IntentSelectionChanged` on mount
 until eviction. A lost Release reply followed by eviction still fences when
@@ -143,8 +155,22 @@ A refusal emitted by `gran recover` exits 1. A listed identifier that stops
 writable startup makes `gran mount` exit 1 before attachment. A fenced shutdown
 of an already attached mount is the separate mount exit 5.
 
+For `WritableRefusalReportsPending`, `WritableStoreScopeDiffers`,
+`WritableStoreReplaced` and a writer mismatch with a retry for the requested
+volume, the refusal names any input you need to supply manually when it
+cannot print a command. These retry commands preserve explicit global options
+such as `--log-paths redacted` before the `recover` verb and omit consent flags.
+Give consent again if the new call asks for it.
+
+Changing only the TLS pins keeps the same scope directory. If recovery reaches
+the ownership check and the saved ownership record has different pins, it
+refuses with `IntentCarrierBinding`. On a writable mount, a cache created with
+the previous pins can cause `WritableReadViewRefused` before that check.
+
 | refusal identifier | operator-facing meaning | remedy |
 |---|---|---|
+| `WritableStoreScopeDiffers` | An earlier endpoint or credential context has the only local state directory for this volume. | The message shows the endpoint, TLS pins and credential context recorded in this store by an earlier use when those values are safe to show. If you recognise them and a command is shown, run the full command on the last line. It uses the recorded values. For a deliberate change, use a new store directory and keep this one. If the recorded values are unavailable, check `--endpoint` and `--credential-context` before retrying. |
+| `WritableStoreReplaced` | The store directory no longer names the directory the command opened. | Mount the disk with the store first, then run the full command on the last line if one is shown. It uses the settings from your original recovery command. |
 | `RecoveryManagedPaths` | The signing seed or TLS private key nests with the store. | Move the private material and store to separate protected paths, then retry. |
 | `RecoverySigningKeyRefused` | The existing seed failed custody/content checks or did not yield the engine key. | Restore the exact protected seed and sidecar. A different key cannot recover this writer. |
 | `WritableIntentUnavailable`, `WritableAuthorityUnavailable` | Authority readback or intent service is unavailable. | Restore authenticated service/connectivity, then retry the same store. Remote effects may already exist. |

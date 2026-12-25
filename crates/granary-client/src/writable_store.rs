@@ -583,15 +583,12 @@ impl<P: OverlayIo> WritableStore<P> {
         let existing = io.length(&canonical)?;
         io.length(&area.join("ownership.tmp"))?;
         let carrier = if let Some(length) = existing {
-            read_carrier(&mut io, &canonical, length, &config, &writer, &mut verify)?
+            let carrier = read_carrier(&mut io, &canonical, length, &config, &writer, &mut verify)?;
+            crate::LocalReport::opened_local_state(&config.volume, store.publication_root())
+                .emit_before_output();
+            carrier
         } else {
-            if writer.ceiling != 0
-                || io
-                    .entries(&area)?
-                    .iter()
-                    .any(|n| !matches!(n.as_str(), "writer" | "staging"))
-                || !io.entries(&area.join("staging"))?.is_empty()
-            {
+            if !crate::overlay_store::is_unused_area(&mut io, &area, Some(&writer))? {
                 return Err(refused("IntentPendingReconciliation"));
             }
             Carrier {
@@ -659,6 +656,7 @@ impl<P: OverlayIo> WritableStore<P> {
             construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
         };
         if existing.is_none() {
+            result.report_created_local_state();
             result.persist(result.carrier.clone())?;
         }
         Ok(result)
@@ -2778,6 +2776,25 @@ pub(crate) fn read_carrier(
         }
     }
     Ok(c)
+}
+
+/// Reads the scope recorded in the `ownership` file of `area`, a directory
+/// below the scope directory `digest`. `None` when the record is missing or
+/// damaged, or belongs to another scope directory.
+pub(crate) fn read_recorded_scope(
+    io: &mut impl OverlayIo,
+    area: &std::path::Path,
+    digest: &str,
+) -> Option<granary_core::retained_submission::Scope> {
+    let path = area.join("ownership");
+    let length = usize::try_from(io.length(&path).ok()??).ok()?;
+    if length > codec::MAX_BYTES {
+        return None;
+    }
+    let scope = codec::decode(&io.read_at(&path, 0, length).ok()?)
+        .ok()?
+        .scope;
+    (scope.digest().ok()? == digest).then_some(scope)
 }
 
 /// The bytes of the area's files that count against the cap.

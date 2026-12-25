@@ -1057,6 +1057,72 @@ fn report_only_retry_requires_a_present_framed_canonical_journal() {
 }
 
 #[test]
+fn recovery_refuses_other_scopes_before_takeover_or_saved_report_delivery() {
+    let runtime = runtime();
+    let case = case(&runtime, &[PublishPlan::InvalidReference], Reveal::Nothing);
+    assert!(
+        recover(&case, &runtime, None)
+            .result
+            .starts_with("Ok(JournalFinished")
+    );
+    let saved = durable_reports(&case).unwrap();
+    assert_eq!(saved.len(), 1);
+    let mut other = case.record.scope.clone();
+    other.credential_context = b"other".to_vec();
+    let reads = case.remote.recovery_reads.load(Ordering::Relaxed);
+    let sends = case.remote.recovery_sends.load(Ordering::Relaxed);
+    let overlay = case.scratch.0.join("overlay");
+    assert_eq!(
+        case.io.clone().entries(&overlay).unwrap(),
+        [case.record.scope.digest().unwrap()]
+    );
+    let before = case.io.tree();
+    let result = with_recovery_command(
+        &case.scratch,
+        &case.io,
+        &case.remote,
+        &runtime,
+        case.writer,
+        FaultControl::default(),
+        |mut command, key, mut entropy, rng| {
+            command.config.scope = other.clone();
+            command.acknowledge_takeover = Some(case.writer);
+            command.run(&case.remote.time, key, &mut entropy, rng)
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(crate::RecoveryCommandError::Start(
+            crate::WritableStartError::WritableStoreScopeDiffers { recorded, .. }
+        )) if recorded.as_deref() == Some(&case.record.scope)
+    ));
+    assert_eq!(case.io.tree(), before);
+
+    let area =
+        crate::overlay_store::area_path(&case.scratch.0, &other, &case.record.volume).unwrap();
+    let mut io = case.io.clone();
+    io.create_directory(area.parent().unwrap()).unwrap();
+    io.create_directory(&area).unwrap();
+    let before = io.tree();
+    let (result, pending) = deliver(&case, &runtime, FaultControl::default(), |_, _| {
+        panic!("a scope refusal must leave saved reports pending in the store")
+    });
+    assert_eq!(pending, None);
+    assert!(matches!(
+        result,
+        Err(crate::RecoveryCommandError::Start(
+            crate::WritableStartError::Coordination(CoordinationError::Overlay(
+                OverlayError::Refused("second scope for volume")
+            ))
+        ))
+    ));
+    assert_eq!(case.io.tree(), before);
+    assert_eq!(durable_reports(&case), Some(saved));
+    assert_eq!(case.remote.recovery_reads.load(Ordering::Relaxed), reads);
+    assert_eq!(case.remote.recovery_sends.load(Ordering::Relaxed), sends);
+}
+
+#[test]
 fn queued_recovery_work_keeps_the_report_pass_out_of_the_store() {
     use crate::SyncRuntime as _;
     use std::time::Duration;
@@ -1212,7 +1278,7 @@ fn recovery_cap_refusals_name_the_recovery_command() {
             RecoveryRule::BoundaryArchived
         );
 
-        let config = recovery_config(&case.scratch);
+        let config = recovery_config(&case.scratch.0);
         let root = &case.scratch.0;
         let area = crate::overlay_store::area_path(root, &config.scope, &config.volume).unwrap();
         let charged =
@@ -1221,7 +1287,7 @@ fn recovery_cap_refusals_name_the_recovery_command() {
         // At this cap the carrier fits, but a journal replacement beside it cannot fit.
         let carrier_minimum = crate::writable_store::carrier_minimum(charged).unwrap();
         let cap = carrier_minimum - u64::from(carrier);
-        let (result, lines) = reports_of(|| {
+        let (result, mut lines) = reports_of(|| {
             with_recovery_command(
                 &case.scratch,
                 &case.io,
@@ -1236,6 +1302,9 @@ fn recovery_cap_refusals_name_the_recovery_command() {
             )
         });
         assert!(result.is_err(), "{result:?}");
+        lines.retain(|line| {
+            line.starts_with("gran recover: warning:") && line.contains("overlay cap")
+        });
         let [line] = lines.as_slice() else {
             panic!("expected one cap warning: {result:?}, {lines:?}");
         };
@@ -1307,7 +1376,7 @@ fn released_report_retry_preserves_a_classified_unmerged_export() {
         + export_bytes;
     let reserve = granary_core::overlay_ownership::REPLACEMENT_RESERVE;
     let cap = files + reserve - 1;
-    let (outcome, lines) = crate::local_report::reports_of(|| {
+    let (outcome, mut lines) = crate::local_report::reports_of(|| {
         with_recovery_command(
             &case.scratch,
             &case.io,
@@ -1337,6 +1406,7 @@ fn released_report_retry_preserves_a_classified_unmerged_export() {
         ),
         "{outcome:?}"
     );
+    lines.retain(|line| line.starts_with("gran recover: warning:") && line.contains("overlay cap"));
     assert_eq!(
         lines,
         [crate::overlay_store::tests::capacity_warning(

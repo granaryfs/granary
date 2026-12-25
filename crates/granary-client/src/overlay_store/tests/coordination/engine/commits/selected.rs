@@ -140,7 +140,7 @@ fn adopt_selection(
 ) -> Result<WritableStore<SimIo>, CoordinationError> {
     WritableStore::adopt_selected(
         Store::open(&scratch.0).unwrap(),
-        recovery_config(scratch),
+        recovery_config(&scratch.0),
         io.clone(),
         &mut Entropy(30),
         faults,
@@ -180,7 +180,7 @@ pub(super) fn selection(prepared: &[u8]) -> (Scratch, crate::SelectedRecovery, A
     });
     authority.root = prepared.to_vec();
     let scratch = Scratch::new();
-    let config = recovery_config(&scratch);
+    let config = recovery_config(&scratch.0);
     let selection = authority
         .select_writer(&config.scope, &config.volume, writer)
         .unwrap();
@@ -825,6 +825,268 @@ fn recovery_command_without_a_store_reports_the_selection_whatever_is_acknowledg
     }
 }
 
+/// Recovery says "no local state" only where nothing could be unpublished.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the table shares one interrupted-start fixture and checks consent on foreign records"
+)]
+fn recovery_command_says_whether_the_store_has_local_state() {
+    let runtime = crate::overlay_test_support::current_thread_runtime();
+    let mut outcomes = Vec::new();
+    for case in [
+        "no store",
+        "empty store",
+        "unrenamed writer",
+        "writer only",
+        "unrenamed ownership",
+        "journal without ownership",
+        "staged file without ownership",
+        "raised writer",
+        "different writer",
+        "different volume",
+        "damaged writer",
+        "unrenamed ownership without writer",
+    ] {
+        let fx = runtime.block_on(Fixture::new());
+        let prepared = runtime.block_on(one_file(&fx.remote, b"a", b"recovered a", WRITER));
+        let (scratch, _selection, authority) = selection(&prepared);
+        *fx.remote.authority.lock().unwrap() = authority;
+        let config = recovery_config(&scratch.0);
+        let mut io = SimIo::default();
+        if !matches!(case, "no store" | "empty store") {
+            let faults = FaultControl::default();
+            faults.arm("intent.pending", "build", 1, FaultAction::Crash);
+            let interrupted = WritableStore::new(
+                Store::open(&scratch.0).unwrap(),
+                config.clone(),
+                io.clone(),
+                &mut Entropy(if case == "different writer" { 10 } else { 30 }),
+                faults,
+                |_, _| true,
+            );
+            assert!(interrupted.is_err(), "{case}: {interrupted:?}");
+            io.crash();
+            let area = area_path(&scratch.0, &config.scope, &config.volume).unwrap();
+            assert!(io.length(&area.join("writer")).unwrap().is_some(), "{case}");
+            match case {
+                "unrenamed writer" => io
+                    .rename(&area.join("writer"), &area.join("writer.tmp"))
+                    .unwrap(),
+                "unrenamed ownership" => io.create(&area.join("ownership.tmp")).unwrap(),
+                "unrenamed ownership without writer" => io
+                    .rename(&area.join("writer"), &area.join("ownership.tmp"))
+                    .unwrap(),
+                "journal without ownership" => io.create(&area.join("journal")).unwrap(),
+                "staged file without ownership" => {
+                    io.create(&area.join("staging/0000000000000001")).unwrap();
+                }
+                // An area that was used and lost its ownership file.
+                "raised writer" => raise_writer_ceiling(&mut io, &area),
+                "different volume" => {
+                    let path = area.join("writer");
+                    let mut writer = crate::overlay_store::read_writer(&mut io, &path).unwrap();
+                    writer.volume = VolumeName::new("w".into()).unwrap();
+                    io.write_at(&path, 0, &writer.encode().unwrap()).unwrap();
+                }
+                "damaged writer" => io.resize(&area.join("writer"), 1).unwrap(),
+                _ => {}
+            }
+        }
+        let before = io.tree();
+        let foreign = matches!(case, "different writer" | "different volume");
+        let reads = fx.remote.recovery_reads.load(Ordering::Relaxed);
+        let result = with_recovery_command_fixture(
+            &scratch.0,
+            (case != "no store").then(|| io.clone()),
+            &fx.remote,
+            &runtime,
+            WRITER,
+            FaultControl::default(),
+            |command, key| command.run(&fx.remote.time, key, &mut Entropy(90), SeededRng::new(2)),
+        );
+        assert!(result.is_err(), "{case}: {result:?}");
+        let said = match result {
+            Err(crate::RecoveryCommandError::Acknowledgement { no_local_state, .. }) => {
+                Ok(no_local_state)
+            }
+            Err(crate::RecoveryCommandError::Coordination(CoordinationError::Overlay(
+                OverlayError::Refused(name),
+            ))) => Err(name),
+            Err(crate::RecoveryCommandError::WriterMismatch {
+                path,
+                volume,
+                writer,
+            }) if foreign => {
+                assert_eq!(path, scratch.0);
+                let expected = if case == "different writer" {
+                    ("v", [11; 16])
+                } else {
+                    ("w", WRITER)
+                };
+                assert_eq!((volume.as_str(), writer), expected);
+                let retry = command_outcome(
+                    &scratch,
+                    &fx.remote,
+                    &runtime,
+                    WRITER,
+                    Some(WRITER),
+                    Some(io.clone()),
+                );
+                assert!(retry.unwrap_err().starts_with("RecoveryWriterMismatch:"));
+                assert_eq!(fx.remote.recovery_reads.load(Ordering::Relaxed), reads);
+                assert_eq!(fx.remote.recovery_sends.load(Ordering::Relaxed), 0);
+                Err("RecoveryWriterMismatch")
+            }
+            other => panic!("{case}: {other:?}"),
+        };
+        outcomes.push((case, said, io.tree() == before));
+    }
+    assert_eq!(
+        outcomes,
+        [
+            ("no store", Ok(true), true),
+            ("empty store", Ok(true), true),
+            ("unrenamed writer", Ok(true), true),
+            ("writer only", Ok(true), true),
+            ("unrenamed ownership", Ok(true), true),
+            ("journal without ownership", Err("journal fenced"), true),
+            ("staged file without ownership", Ok(false), true),
+            ("raised writer", Ok(false), true),
+            ("different writer", Err("RecoveryWriterMismatch"), true),
+            ("different volume", Err("RecoveryWriterMismatch"), true),
+            ("damaged writer", Err("writer decode"), true),
+            ("unrenamed ownership without writer", Ok(false), true),
+        ],
+        "(store, says no local state, store unchanged)"
+    );
+}
+
+/// A replaced store is refused before probing its overlay or the authority.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "replace the fixture's own store directory while the command holds it"
+)]
+fn recovery_command_says_nothing_about_a_replaced_store() {
+    let runtime = crate::overlay_test_support::current_thread_runtime();
+    let fx = runtime.block_on(Fixture::new());
+    let prepared = runtime.block_on(one_file(&fx.remote, b"a", b"recovered a", WRITER));
+    let (scratch, _selection, authority) = selection(&prepared);
+    *fx.remote.authority.lock().unwrap() = authority;
+    let root = scratch.0.join("store");
+    let away = scratch.0.join("away");
+    let mut foreign = SimIo::default();
+    let overlay = root.join("overlay");
+    foreign.create_directory(&overlay).unwrap();
+    foreign.create_directory(&overlay.join("foreign")).unwrap();
+    let config = recovery_config(&scratch.0);
+    let area = area_path(&root, &config.scope, &config.volume).unwrap();
+    let mut populated = SimIo::default();
+    for directory in [
+        overlay.as_path(),
+        area.parent().unwrap(),
+        &area,
+        &area.join("staging"),
+    ] {
+        populated.create_directory(directory).unwrap();
+    }
+    for name in ["journal", "writer.tmp", "ownership.tmp", "ownership"] {
+        let path = area.join(name);
+        populated.create(&path).unwrap();
+        populated.write_at(&path, 0, name.as_bytes()).unwrap();
+    }
+    let mut refusals = Vec::new();
+    for (acknowledge, io) in [
+        (None, SimIo::default()),
+        (Some(WRITER), SimIo::default()),
+        (None, foreign.clone()),
+        (Some(WRITER), foreign),
+        (None, populated.clone()),
+        (Some(WRITER), populated),
+    ] {
+        let reads = fx.remote.recovery_reads.load(Ordering::Relaxed);
+        let before = io.tree();
+        let (operations, metadata_reads) = {
+            let model = io.0.lock().unwrap();
+            (model.trace.len(), model.metadata_reads)
+        };
+        let result = with_recovery_command_fixture(
+            &root,
+            Some(io.clone()),
+            &fx.remote,
+            &runtime,
+            WRITER,
+            FaultControl::default(),
+            |mut command, key| {
+                command.acknowledge_takeover = acknowledge;
+                std::fs::rename(&root, &away).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                command.run(&fx.remote.time, key, &mut Entropy(90), SeededRng::new(2))
+            },
+        );
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&away, &root).unwrap();
+        assert_eq!(io.tree(), before);
+        let model = io.0.lock().unwrap();
+        assert_eq!(model.metadata_reads, metadata_reads);
+        assert_eq!(
+            model.trace.len(),
+            operations,
+            "{:?}",
+            model.trace.get(operations..)
+        );
+        // The refusal comes before recovery asks the server for the registration.
+        assert_eq!(fx.remote.recovery_reads.load(Ordering::Relaxed), reads);
+        refusals.push(result.unwrap_err().to_string());
+    }
+    let mut refusal = String::from("WritableStoreReplaced: the store directory ");
+    crate::local_report::escaped_path(&mut refusal, &root);
+    refusal.push_str(" is no longer the one that this command opened");
+    assert_eq!(refusals, vec![refusal; 6]);
+}
+
+/// A takeover on a store without local state reports the state it creates; a
+/// later run reports the state it opens.
+#[test]
+fn recovery_command_reports_once_which_local_state_it_uses() {
+    let runtime = crate::overlay_test_support::current_thread_runtime();
+    let fx = runtime.block_on(Fixture::new());
+    let prepared = runtime.block_on(one_file(&fx.remote, b"a", b"recovered a", WRITER));
+    let (scratch, _selection, authority) = selection(&prepared);
+    *fx.remote.authority.lock().unwrap() = authority;
+    let io = SimIo::default();
+    let mut lines = Vec::new();
+    for _ in 0..2 {
+        let (result, reports) = crate::local_report::reports_of(|| {
+            command_on_with_io(
+                &scratch,
+                &fx.remote,
+                &runtime,
+                WRITER,
+                Some(WRITER),
+                io.clone(),
+            )
+        });
+        assert_eq!(result, Ok(()));
+        lines.push(reports);
+    }
+    let mut store = String::new();
+    crate::local_report::escaped_path(&mut store, &scratch.0);
+    assert_eq!(
+        lines,
+        [
+            vec![format!(
+                "created new local state for volume v in {store}; if you expected unpublished \
+                 work here, stop and check that the disk with the store is mounted\n"
+            )],
+            vec![format!(
+                "opened existing local state for volume v in {store}\n"
+            )],
+        ]
+    );
+}
+
 /// Run the command on a fresh store, through the same authority and content
 /// transport as the writer that lost its disk.
 pub(super) fn command_on(
@@ -872,7 +1134,7 @@ fn command_outcome(
     io: Option<SimIo>,
 ) -> Result<crate::RecoveryOutcome, String> {
     with_recovery_command_fixture(
-        scratch,
+        &scratch.0,
         io,
         remote,
         runtime,
@@ -1186,7 +1448,7 @@ fn a_readback_without_the_selected_writer_selects_nothing() {
     let events = Events::default();
     let _events = events.guard();
     let scratch = Scratch::new();
-    let settings = recovery_config(&scratch);
+    let settings = recovery_config(&scratch.0);
     let readback = intent::encode_readback(1, &[]).unwrap();
     let selected = crate::SelectedRecovery::from_readback(
         settings.scope.clone(),

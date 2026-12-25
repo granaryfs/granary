@@ -655,3 +655,36 @@ fn one_line_escapes_control_characters_and_keeps_printable_text() {
     );
     assert_eq!(super::one_line("a\u{2028}b").lines().count(), 1);
 }
+
+/// Passes the final retry line through /bin/sh and returns the verb's operands.
+#[track_caller]
+pub(crate) fn shell_command_args(diagnostic: &str, verb: &str) -> Vec<std::ffi::OsString> {
+    shell_command(diagnostic, verb).1
+}
+
+/// Parses a pasted command's global options and returns them with its operands.
+#[track_caller]
+pub(crate) fn shell_command(
+    diagnostic: &str,
+    verb: &str,
+) -> (crate::logging::Flags, Vec<std::ffi::OsString>) {
+    let pasted = diagnostic.lines().last().unwrap();
+    assert!(pasted.starts_with("gran "), "{diagnostic}");
+    // Intercept gran in this shell so the retry only captures its argv.
+    let script = format!("gran() {{ printf '%s\\000' \"$@\"; }}\n{pasted}");
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let words = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .strip_suffix('\0')
+        .unwrap();
+    let (flags, args) =
+        crate::logging::Flags::split(words.split('\0').map(std::ffi::OsString::from)).unwrap();
+    let mut args = args.into_iter();
+    assert_eq!(args.next().as_deref(), Some(std::ffi::OsStr::new(verb)));
+    (flags, args.collect())
+}
