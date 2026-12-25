@@ -282,3 +282,32 @@ fn conflict_status_retains_exact_path_errno_and_operation_without_a_recipient() 
             .contains("synthetic-conflict")
     );
 }
+
+/// The same figures are admitted once and new ones wait for the pause; without
+/// a clock every change is admitted.
+#[test]
+fn a_refusal_warning_is_admitted_once_and_new_figures_once_a_minute() {
+    let start = crate::SyncRuntime::now(&crate::TokioSyncRuntime);
+    let at = |seconds| Some(start + std::time::Duration::from_secs(seconds));
+    let figures = |minimum| RefusalFigures {
+        names: Some(5),
+        minimum: Some(minimum),
+        cap: 90,
+    };
+    let mut live = RefusalWarningLimit::default();
+    // Figures that grow by one each second, for 3 minutes.
+    let admitted: Vec<u64> = (0..180)
+        .filter(|&second| live.admit(figures(100 + second), at(second)))
+        .collect();
+    assert_eq!(admitted, [0, 60, 120]);
+    let mut same = RefusalWarningLimit::default();
+    let admitted: Vec<u64> = (0..180)
+        .filter(|&second| same.admit(figures(100), at(second)))
+        .collect();
+    assert_eq!(admitted, [0]);
+    let mut clockless = RefusalWarningLimit::default();
+    assert_eq!(
+        [100, 100, 101].map(|minimum| clockless.admit(figures(minimum), None)),
+        [true, false, true]
+    );
+}

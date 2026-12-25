@@ -1188,6 +1188,82 @@ fn an_exact_refusal_at_capacity_can_finish_its_strip() {
 }
 
 #[test]
+fn recovery_cap_refusals_name_the_recovery_command() {
+    use crate::local_report::{CapRetry, reports_of};
+    use crate::overlay_store::tests::{CapacityWarning, capacity_warning};
+
+    let runtime = runtime();
+    for carrier in [true, false] {
+        let case = case(
+            &runtime,
+            &[PublishPlan::Timeout, PublishPlan::InvalidReference],
+            Reveal::Foreign,
+        );
+        let faults = FaultControl::default();
+        faults.arm("refusal.report", "recorded", 1, crate::FaultAction::Fail);
+        let (outcome, pending) = deliver(&case, &runtime, faults, |_, _| {
+            panic!("the matching boundary is still open")
+        });
+        assert!(outcome.is_err());
+        assert_eq!(pending, Some("refused boundary still open"));
+        case.io.crash();
+        assert_eq!(
+            archived_refusal_premise(&case).0,
+            RecoveryRule::BoundaryArchived
+        );
+
+        let config = recovery_config(&case.scratch);
+        let root = &case.scratch.0;
+        let area = crate::overlay_store::area_path(root, &config.scope, &config.volume).unwrap();
+        let charged =
+            crate::writable_store::carrier_charge(&mut case.io.clone(), root, &area, &config, None)
+                .unwrap();
+        // At this cap the carrier fits, but a journal replacement beside it cannot fit.
+        let carrier_minimum = crate::writable_store::carrier_minimum(charged).unwrap();
+        let cap = carrier_minimum - u64::from(carrier);
+        let (result, lines) = reports_of(|| {
+            with_recovery_command(
+                &case.scratch,
+                &case.io,
+                &case.remote,
+                &runtime,
+                case.writer,
+                FaultControl::default(),
+                |mut command, key, mut entropy, rng| {
+                    command.config.cap = cap;
+                    command.run(&case.remote.time, key, &mut entropy, rng)
+                },
+            )
+        });
+        assert!(result.is_err(), "{result:?}");
+        let [line] = lines.as_slice() else {
+            panic!("expected one cap warning: {result:?}, {lines:?}");
+        };
+        if carrier {
+            assert_eq!(
+                line,
+                &capacity_warning(
+                    CapacityWarning::Carrier,
+                    None,
+                    cap,
+                    Some(carrier_minimum),
+                    CapRetry::Recover
+                )
+            );
+        } else {
+            assert!(line.starts_with("gran recover: warning: a step did not fit under the overlay cap (OverlayCapacityExhausted)"), "{line}");
+            assert!(
+                line.ends_with(&format!(
+                    ". Run gran recover again with --overlay-cap-bytes {}.\n",
+                    crate::MIN_OVERLAY_CAP_BYTES
+                )),
+                "{line}"
+            );
+        }
+    }
+}
+
+#[test]
 fn released_report_retry_preserves_a_classified_unmerged_export() {
     let runtime = runtime();
     let case = case(&runtime, &[PublishPlan::InvalidReference], Reveal::Nothing);
@@ -1211,7 +1287,7 @@ fn released_report_retry_preserves_a_classified_unmerged_export() {
         crate::overlay_store::area_path(&case.scratch.0, &config.scope, &config.volume).unwrap();
     let unmerged = area.join("unmerged");
     let mut io = case.io.clone();
-    install_old_unmerged_export(&mut io, &unmerged, &header.unwrap());
+    let export_bytes = install_old_unmerged_export(&mut io, &unmerged, &header.unwrap());
     let exports = || {
         case.io
             .tree()
@@ -1221,6 +1297,58 @@ fn released_report_retry_preserves_a_classified_unmerged_export() {
     };
     let before = exports();
     assert_eq!(before.len(), 3);
+
+    // Without room for the ownership record, the reports stay pending and a
+    // local line gives the figures.
+    let files = ["writer", "journal"]
+        .map(|name| case.io.recovered_bytes(name).unwrap().len() as u64)
+        .iter()
+        .sum::<u64>()
+        + export_bytes;
+    let reserve = granary_core::overlay_ownership::REPLACEMENT_RESERVE;
+    let cap = files + reserve - 1;
+    let (outcome, lines) = crate::local_report::reports_of(|| {
+        with_recovery_command(
+            &case.scratch,
+            &case.io,
+            &case.remote,
+            &runtime,
+            case.writer,
+            FaultControl::default(),
+            |mut command, key, mut entropy, rng| {
+                command.config.cap = cap;
+                command.run_with_refusal_reports(
+                    &case.remote.time,
+                    key,
+                    &mut entropy,
+                    rng,
+                    |_, _| panic!("the record of the delivery does not fit"),
+                )
+            },
+        )
+    });
+    assert!(
+        matches!(
+            outcome,
+            (
+                Ok(crate::RecoveryOutcome::NothingOwed),
+                Some("report evidence unavailable")
+            )
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        lines,
+        [crate::overlay_store::tests::capacity_warning(
+            crate::overlay_store::tests::CapacityWarning::Carrier,
+            None,
+            cap,
+            Some(files + reserve),
+            crate::local_report::CapRetry::Recover,
+        )]
+    );
+    assert_eq!(durable_reports(&case).as_ref(), Some(&expected));
+
     let outcome = deliver(&case, &runtime, FaultControl::default(), |reports, _| {
         assert_eq!(reports, expected.as_slice());
         (1, None)

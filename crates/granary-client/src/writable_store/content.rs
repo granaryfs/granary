@@ -521,6 +521,23 @@ impl<P: OverlayIo> WritableStore<P> {
         Some(self.overlay.as_ref()?.summary().captured_bytes)
     }
 
+    /// The number of present names and the least cap a commit of them needs,
+    /// once they are known.
+    #[cfg(test)]
+    pub(crate) fn commit_minimum_for_test(&self) -> Option<(u64, u64)> {
+        let overlay = self.overlay.as_ref()?;
+        Some((overlay.name_count()?, overlay.commit_minimum()?))
+    }
+
+    /// Set the open overlay ownership reserve to exercise commit-floor arithmetic.
+    #[cfg(test)]
+    pub(crate) fn set_ownership_reserve_for_test(&mut self, reserve: u64) {
+        self.overlay
+            .as_mut()
+            .unwrap()
+            .set_ownership_reserve_for_test(reserve);
+    }
+
     #[cfg(test)]
     pub(crate) fn content_admission_for_test(&self) -> (bool, usize) {
         (self.engine_attached, self.capture_queue.len())

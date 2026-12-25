@@ -105,6 +105,17 @@ pub(crate) fn local_capture() -> &'static Arc<Capture> {
     })
 }
 
+/// Runs `run` and returns its result with the local reports that it wrote on
+/// this thread.
+#[cfg(test)]
+pub(crate) fn reports_of<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let capture = Arc::new(Capture::default());
+    let guard = capture.enter();
+    let result = run();
+    drop(guard);
+    (result, capture.since(0))
+}
+
 /// The local destination has already been bound.
 #[derive(Debug)]
 pub struct LocalReportsInstalled;
@@ -208,6 +219,9 @@ enum Report {
     ViewStale(VolumeName, u64, i64),
     CommitStalled(VolumeName),
     Workspace(WorkspaceSite, Option<PathBuf>, u64, u64),
+    TreeAboveCap(VolumeName, u64, Option<u64>, u64),
+    OverlayExhausted(VolumeName, RefusalFigures, CapRetry),
+    CarrierExhausted(VolumeName, RefusalFigures, CapRetry),
     CommitStopped(VolumeName, crate::CommitStopCause),
     Close(CloseStage, FailureClass, Option<i32>),
     Conflict(LocalConflictStatus),
@@ -216,6 +230,89 @@ enum Report {
 pub(crate) enum WorkspaceSite {
     Boundary(u64),
     Volume(VolumeName),
+}
+
+/// How the operator can retry the work that was refused.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CapRetry {
+    Mount,
+    Recover,
+}
+
+impl CapRetry {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Mount => "gran mount",
+            Self::Recover => "gran recover",
+        }
+    }
+
+    /// Write the measured minimum and the cap option for the next attempt.
+    fn write(self, out: &mut String, minimum: Option<u64>, lower_bound: bool) {
+        let Some(minimum) = minimum else {
+            out.push_str(". No overlay cap is enough.");
+            return;
+        };
+        let cap = minimum.max(crate::MIN_OVERLAY_CAP_BYTES);
+        let action = match self {
+            Self::Mount => "Unmount, then mount again with",
+            Self::Recover => "Run gran recover again with",
+        };
+        if lower_bound {
+            let _ = write!(
+                out,
+                " (lower bound of {minimum} bytes). {action} --overlay-cap-bytes {cap} or higher."
+            );
+        } else {
+            let _ = write!(
+                out,
+                " minimum={minimum}. {action} --overlay-cap-bytes {cap}."
+            );
+        }
+    }
+}
+
+/// How long a warning with new figures waits after the last one of its kind.
+const REPEAT_PAUSE: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// The figures in a warning about a refusal for the cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RefusalFigures {
+    /// `None` before the names are known.
+    pub(crate) names: Option<u64>,
+    /// The minimum the refused step needed, or `None` if it overflowed.
+    pub(crate) minimum: Option<u64>,
+    pub(crate) cap: u64,
+}
+
+/// Limits one kind of local warning about a refusal for the cap, whichever
+/// step was refused: the same figures, repeated, are admitted once, and new
+/// ones at most once a minute. Replacing the limit admits the next refusal.
+/// It limits no log event.
+#[derive(Debug, Default)]
+pub(crate) struct RefusalWarningLimit {
+    last: Option<(RefusalFigures, Option<tokio::time::Instant>)>,
+}
+impl RefusalWarningLimit {
+    /// Decide whether to warn the operator about `figures` now, and remember
+    /// them if so. Without a clock, which only a live mount has, every change
+    /// is admitted.
+    pub(crate) fn admit(
+        &mut self,
+        figures: RefusalFigures,
+        now: Option<tokio::time::Instant>,
+    ) -> bool {
+        if let Some((admitted, at)) = self.last {
+            let paused = at
+                .zip(now)
+                .is_some_and(|(at, now)| now.saturating_duration_since(at) < REPEAT_PAUSE);
+            if admitted == figures || paused {
+                return false;
+            }
+        }
+        self.last = Some((figures, now));
+        true
+    }
 }
 impl std::fmt::Debug for LocalReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -294,6 +391,32 @@ impl LocalReport {
             limit,
         ))
     }
+    /// Report the tree floor above the mount cap, or an unrepresentable floor.
+    pub(crate) fn tree_above_cap(
+        volume: VolumeName,
+        names: u64,
+        minimum: Option<u64>,
+        cap: u64,
+    ) -> Self {
+        Self(Report::TreeAboveCap(volume, names, minimum, cap))
+    }
+    /// Report a refused reservation under the overlay cap.
+    pub(crate) fn overlay_exhausted(
+        volume: VolumeName,
+        figures: RefusalFigures,
+        retry: CapRetry,
+    ) -> Self {
+        Self(Report::OverlayExhausted(volume, figures, retry))
+    }
+    /// Report an ownership record that did not fit under the overlay cap.
+    pub(crate) fn carrier_exhausted(
+        volume: VolumeName,
+        figures: RefusalFigures,
+        retry: CapRetry,
+    ) -> Self {
+        Self(Report::CarrierExhausted(volume, figures, retry))
+    }
+
     /// A writable mount's live commit loop ended before shutdown.
     #[must_use]
     pub fn commit_stopped(volume: &VolumeName, cause: crate::CommitStopCause) -> Self {
@@ -376,6 +499,25 @@ impl LocalReport {
                     out.push('"');
                 }
             }
+            Report::TreeAboveCap(volume, names, minimum, cap) => {
+                let retry = CapRetry::Mount;
+                let _ = write!(out, "{}: warning: the overlay cap is too small to start a commit of this tree: volume={} names={names} cap={cap}", retry.command(), volume.as_str());
+                retry.write(&mut out, *minimum, true);
+            }
+            Report::OverlayExhausted(volume, figures, retry) | Report::CarrierExhausted(volume, figures, retry) => {
+                let failure = if matches!(&self.0, Report::OverlayExhausted(..)) {
+                    "a step did not fit under the overlay cap (OverlayCapacityExhausted)"
+                } else {
+                    "the ownership record did not fit under the overlay cap (IntentCapExhausted)"
+                };
+                let _ = write!(out, "{}: warning: {failure}: volume={}", retry.command(), volume.as_str());
+                if let Some(names) = figures.names {
+                    let _ = write!(out, " names={names}");
+                }
+                let _ = write!(out, " cap={}", figures.cap);
+                retry.write(&mut out, figures.minimum, false);
+            }
+
             Report::CommitStopped(volume, crate::CommitStopCause::Fenced) => {
                 let _ = write!(out, "gran mount: error: COMMIT STOPPED (fenced): new writes are refused; pending changes are kept in the store, but nothing more is committed while this mount runs; volume={}", volume.as_str());
             }

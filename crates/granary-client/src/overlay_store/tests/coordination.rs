@@ -8,6 +8,7 @@ mod engine;
 
 use super::*;
 use crate::intent_transport::{IntentReply, IntentTransportError};
+use crate::local_report::CapRetry;
 use crate::test_events::Events as LogCapture;
 use crate::writable_store::{CoordinationError, IntentCompletion, PendingIntent, WritableStore};
 use granary_core::clock::Clock;
@@ -265,9 +266,12 @@ fn root(writer: [u8; 16], seed: u8) -> Vec<u8> {
     })
     .unwrap()
 }
+/// The overlay cap of [`recovery_config`].
+const RECOVERY_CAP: u64 = 134_217_728;
+
 fn recovery_config(scratch: &Scratch) -> OverlayConfig {
     let mut client = config(&scratch.0);
-    client.cap = 134_217_728;
+    client.cap = RECOVERY_CAP;
     client.ownership_completion_reserve = REPLACEMENT_RESERVE;
     client
 }
@@ -443,7 +447,46 @@ fn install_old_unmerged_export(io: &mut SimIo, unmerged: &Path, h: &JournalHeade
     listing.len() as u64 + staged.len() as u64
 }
 
+/// Before the names are rebuilt, a refusal for the cap omits `names=` and
+/// gives the cap and minimum needed.
 #[test]
+fn a_refused_ownership_record_names_the_files_it_did_not_fit_beside() {
+    let (scratch, mut io, mut client) = writable_store_fixture_with_io(10);
+    acquire(&mut client, &mut Authority::default());
+    let area = scratch
+        .0
+        .join("overlay")
+        .join(config(&scratch.0).scope.digest().unwrap())
+        .join("v");
+    let staged = area.join("staging").join("0000000000000001");
+    io.create(&staged).unwrap();
+    io.write_at(&staged, 0, &vec![7; 16_777_216]).unwrap();
+    let files = 16_777_216 + io.length(&area.join("writer")).unwrap().unwrap();
+    let minimum = files + REPLACEMENT_RESERVE;
+    let cap = 45 * 1_048_576;
+    client.cap_for_test(cap);
+    let observed = crate::local_report::reports_of(|| {
+        client
+            .set_carrier_root_for_test(Vec::new())
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(
+        observed,
+        (
+            Err("intent refused: IntentCapExhausted".to_owned()),
+            vec![capacity_warning(
+                CapacityWarning::Carrier,
+                None,
+                cap,
+                Some(minimum),
+                CapRetry::Mount
+            )],
+        )
+    );
+}
+
+#[test]
+
 fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
     let (scratch, mut io, mut client) = writable_store_fixture_with_io(10);
     let mut authority = Authority::default();
@@ -482,11 +525,27 @@ fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
             total.checked_add(io.length(&area.join(name)).unwrap().unwrap())
         })
         .unwrap();
-    client.cap_for_test(control + REPLACEMENT_RESERVE + export_bytes - 1);
-    let over_cap = client
-        .set_carrier_root_for_test(Vec::new())
-        .unwrap_err()
-        .to_string();
+    let cap = control + REPLACEMENT_RESERVE + export_bytes - 1;
+    client.cap_for_test(cap);
+    let (over_cap, reports) = crate::local_report::reports_of(|| {
+        [(); 2].map(|()| {
+            client
+                .set_carrier_root_for_test(Vec::new())
+                .unwrap_err()
+                .to_string()
+        })
+    });
+    // The names are known here, and a second refusal like it is not told.
+    assert_eq!(
+        reports,
+        [capacity_warning(
+            CapacityWarning::Carrier,
+            Some(0),
+            cap,
+            Some(control + export_bytes + REPLACEMENT_RESERVE),
+            CapRetry::Mount
+        )]
+    );
     let final_hash_passes = io.0.lock().unwrap().trace[trace..]
         .iter()
         .filter(|(operation, _)| operation == "unmerged")
@@ -496,7 +555,7 @@ fn carrier_persist_reuses_open_unmerged_hash_and_charges_cached_lengths() {
         (
             1,
             "intent refused: IntentUnmergedChanged".to_owned(),
-            "intent refused: IntentCapExhausted".to_owned(),
+            [(); 2].map(|()| "intent refused: IntentCapExhausted".to_owned()),
             1,
             1,
         )

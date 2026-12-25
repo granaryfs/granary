@@ -440,6 +440,9 @@ impl Versions {
     }
 }
 
+/// The journal bytes a seal keeps for its own boundary, without its files.
+const SEAL_COMPLETION: u64 = 348;
+
 /// What a shutdown still owes the authority.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ShutdownWork {
@@ -460,7 +463,8 @@ impl<P: OverlayIo> OverlayStore<P> {
         let previous = self.versions.engine_graph;
         let next = previous
             .checked_add(bytes)
-            .ok_or_else(OverlayError::no_space)?;
+            .ok_or_else(OverlayError::no_space);
+        let next = self.report_capacity_overflow(next)?;
         let length = self.journal.lock().map_err(Self::lock_error)?.length;
         if let Err(error) = self.capacity(bytes, length, self.namespace.stages.len()) {
             return Err(self.name_capacity_error(error));
@@ -480,8 +484,9 @@ impl<P: OverlayIo> OverlayStore<P> {
         Ok(())
     }
 
-    fn sync_graph_charge(&self) -> Result<u64, OverlayError> {
-        let journal = self.journal.lock().map_err(Self::lock_error)?;
+    /// The part of [`Self::sync_graph_charge`] that the live and the base
+    /// names cost, whatever changed.
+    fn sync_names_charge(&self) -> Result<u64, OverlayError> {
         let mut charge = 512u64;
         let mut add = |bytes: u64| -> Result<(), OverlayError> {
             charge = charge
@@ -498,6 +503,31 @@ impl<P: OverlayIo> OverlayStore<P> {
                 add(target.as_bytes().len() as u64)?;
             }
         }
+        Ok(charge)
+    }
+
+    /// Compute the commit floor for the present names, or `None` on overflow.
+    /// The area files, changed files and other reserves cost extra.
+    pub(crate) fn commit_minimum(&self) -> Option<u64> {
+        [
+            self.commit_graph_charge().ok()?,
+            self.sync_names_charge().ok()?,
+            SEAL_COMPLETION,
+            self.config.ownership_completion_reserve,
+        ]
+        .into_iter()
+        .try_fold(0_u64, u64::checked_add)
+    }
+
+    fn sync_graph_charge(&self) -> Result<u64, OverlayError> {
+        let journal = self.journal.lock().map_err(Self::lock_error)?;
+        let mut charge = self.sync_names_charge()?;
+        let mut add = |bytes: u64| -> Result<(), OverlayError> {
+            charge = charge
+                .checked_add(bytes)
+                .ok_or_else(OverlayError::no_space)?;
+            Ok(())
+        };
         for stage in self.namespace.stages.values() {
             add(512 + (stage.zeros.len() as u64).saturating_mul(32))?;
             for record in stage.extents.values() {
@@ -541,7 +571,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 .ok_or_else(|| OverlayError::refused("capture exhaustion"))?,
             versions: self.versions.clone(),
         };
-        let completion = 348u64
+        let completion = SEAL_COMPLETION
             .checked_add(
                 (selected.len() as u64)
                     .checked_mul(244)
@@ -672,7 +702,8 @@ impl<P: OverlayIo> OverlayStore<P> {
         let length = self.journal.lock().map_err(Self::lock_error)?.length;
         let next = previous
             .checked_add(extra)
-            .ok_or_else(OverlayError::no_space)?;
+            .ok_or_else(OverlayError::no_space);
+        let next = self.report_capacity_overflow(next)?;
         if let Err(error) = self.capacity(extra, length, self.namespace.stages.len()) {
             return Err(self.name_capacity_error(error));
         }
@@ -732,9 +763,11 @@ impl<P: OverlayIo> OverlayStore<P> {
                 journal.completion.clone(),
             )
         };
-        let (entries, plan, files) = self.plan_sync_snapshot(target, incarnation, through_seq)?;
+        let plan = self.plan_sync_snapshot(target, incarnation, through_seq);
+        let (entries, plan, files) = self.report_capacity_overflow(plan)?;
         let id = plan.id;
-        let baseline = self.measure(length, self.namespace.stages.len(), &completion_reserve)?;
+        let baseline = self.measure(length, self.namespace.stages.len(), &completion_reserve);
+        let baseline = self.report_capacity_overflow(baseline)?;
         let previous = std::mem::replace(&mut self.versions, plan.versions);
         if let Err(error) = self.capacity(0, length, self.namespace.stages.len()) {
             self.rebase_capacity_exhaustion(baseline);

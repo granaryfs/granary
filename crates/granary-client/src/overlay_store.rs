@@ -6,6 +6,7 @@
 
 mod accounting;
 mod bundle;
+mod capacity_reports;
 mod commit;
 mod fault;
 mod io;
@@ -91,6 +92,9 @@ pub(crate) fn area_path(
 }
 
 const BUFFER: usize = 65536;
+/// The smallest byte cap accepted by the mount and recovery commands.
+pub const MIN_OVERLAY_CAP_BYTES: u64 = 44_938_292;
+
 const MAX_REBIND: u64 = 4577;
 /// A parent's greatest legal encoding: its depth, a length byte for each of
 /// 128 names and 4096 name bytes.
@@ -698,6 +702,8 @@ pub struct OverlayStore<P: OverlayIo = OverlayDisk> {
     /// since: no handle closed, no landing installed, no room measured free.
     capacity_refused: Option<CapacityRefusal>,
     capacity_exhaustion: Option<CapacityExhaustion>,
+    refusals: crate::local_report::RefusalWarningLimit,
+    cap_retry: crate::local_report::CapRetry,
 }
 
 /// The room left when a commit was refused for it, and when the coalescer
@@ -709,7 +715,14 @@ struct CapacityRefusal {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CapacityExhaustion {
+enum CapacityExhaustion {
+    Measured(CapacityMeasurement),
+    Overflow,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CapacityMeasurement {
+    minimum: Option<u64>,
     cap: u64,
     charged: u64,
     reserved: u64,
@@ -832,6 +845,12 @@ impl<P: OverlayIo> OverlayStore<P> {
     pub(crate) fn cap_for_test(&mut self, cap: u64) {
         self.config.cap = cap;
     }
+    /// Set the ownership reserve to exercise commit-floor arithmetic.
+    #[cfg(test)]
+    pub(crate) fn set_ownership_reserve_for_test(&mut self, reserve: u64) {
+        self.config.ownership_completion_reserve = reserve;
+    }
+
     pub(crate) fn report_commit_fenced(&self, class: observe::FailureClass) {
         observe::overlay_refused(
             class,
@@ -1214,7 +1233,8 @@ impl<P: OverlayIo> OverlayStore<P> {
             )
         };
         let stages = self.namespace.stages.len();
-        let baseline = self.measure(length, stages, &completion)?;
+        let baseline = self.measure(length, stages, &completion);
+        let baseline = self.report_capacity_overflow(baseline)?;
         let previous = self.projected_seal.replace(through);
         if let Err(error) = self.capacity_with(0, length, stages, &completion) {
             self.rebase_capacity_exhaustion(baseline);
@@ -1279,7 +1299,8 @@ impl<P: OverlayIo> OverlayStore<P> {
         {
             return Ok(None);
         }
-        let measured = self.measure(journal_length, stages, completion)?;
+        let measured = self.measure(journal_length, stages, completion);
+        let measured = self.record_capacity_overflow(measured)?;
         let attempted = measured
             .charged
             .checked_add(extra)
@@ -1291,37 +1312,16 @@ impl<P: OverlayIo> OverlayStore<P> {
                 .charged
                 .saturating_add(measured.reserved)
                 .saturating_add(measured.captured);
-            self.capacity_exhaustion = Some(CapacityExhaustion {
+            self.capacity_exhaustion = Some(CapacityExhaustion::Measured(CapacityMeasurement {
+                minimum: attempted,
                 cap: self.config.cap,
                 charged: measured.charged,
                 reserved: measured.reserved,
                 captured: measured.captured,
                 needed: attempted.unwrap_or(u64::MAX).saturating_sub(held),
-            });
+            }));
         }
         Ok(admitted.then_some(measured))
-    }
-
-    fn rebase_capacity_exhaustion(&mut self, measured: Measured) {
-        let Some(exhausted) = self.capacity_exhaustion else {
-            return;
-        };
-        let attempted = exhausted
-            .charged
-            .saturating_add(exhausted.reserved)
-            .saturating_add(exhausted.captured)
-            .saturating_add(exhausted.needed);
-        let held = measured
-            .charged
-            .saturating_add(measured.reserved)
-            .saturating_add(measured.captured);
-        self.capacity_exhaustion = Some(CapacityExhaustion {
-            cap: exhausted.cap,
-            charged: measured.charged,
-            reserved: measured.reserved,
-            captured: measured.captured,
-            needed: attempted.saturating_sub(held),
-        });
     }
 
     /// The area's charge, its unspent reserve and the snapshot charge, which
@@ -1394,6 +1394,13 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.append_effect(record, &[], true)
     }
 
+    /// Append a record of a commit or sync, and tell the operator the figures
+    /// if it is refused for the cap.
+    fn append_step(&mut self, record: &Record, content_change: bool) -> Result<u64, OverlayError> {
+        let appended = self.append_effect(record, &[], content_change);
+        self.report_no_space(appended)
+    }
+
     fn fold_candidate(&mut self, ns: &mut Namespace, record: &Record) -> Result<(), OverlayError> {
         let result = ns.fold(record);
         if matches!(result, Err(OverlayError::Poisoned)) {
@@ -1464,6 +1471,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         fragments: &[Record],
         content_change: bool,
     ) -> Result<u64, OverlayError> {
+        self.capacity_exhaustion = None;
         #[cfg(test)]
         let _storage = work::StorageScope::enter();
         let PreparedAppend {
@@ -1477,7 +1485,8 @@ impl<P: OverlayIo> OverlayStore<P> {
         } = self.prepare_append(record, fragments, content_change)?;
         let new_length = length
             .checked_add(bytes.len() as u64)
-            .ok_or_else(OverlayError::no_space)?;
+            .ok_or_else(OverlayError::no_space);
+        let new_length = self.record_capacity_overflow(new_length)?;
         self.capacity_with(bytes.len() as u64, new_length, ns.stages.len(), &completion)?;
         let path = self.journal_path();
         let mut journal = self.journal.lock().map_err(Self::lock_error)?;
@@ -1581,7 +1590,8 @@ impl<P: OverlayIo> OverlayStore<P> {
             .encode()
             .map_err(|_| OverlayError::refused("writer encode"))?;
         let len = self.journal.lock().map_err(Self::lock_error)?.length;
-        self.capacity(bytes.len() as u64, len, self.namespace.stages.len())?;
+        let admitted = self.capacity(bytes.len() as u64, len, self.namespace.stages.len());
+        self.report_no_space(admitted)?;
         let previous = self.readiness;
         self.poison();
         durable_file(
@@ -1660,25 +1670,14 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.capacity_refused.is_some()
     }
 
-    fn named_capacity_exhaustion(&mut self) -> Option<OverlayError> {
-        let exhausted = self.capacity_exhaustion.take()?;
-        crate::ClientEvent::overlay_cap_exhausted(
-            exhausted.cap,
-            exhausted.charged,
-            exhausted.reserved,
-            exhausted.captured,
-            exhausted.needed,
-        )
-        .emit();
-        Some(OverlayError::Refused("OverlayCapacityExhausted"))
+    /// Count the names in the replayed tree, folders and links included.
+    pub(crate) fn name_count(&self) -> Option<u64> {
+        self.replayed.then_some(self.namespace.entries.len() as u64)
     }
 
-    fn name_capacity_error(&mut self, error: OverlayError) -> OverlayError {
-        if matches!(error, OverlayError::NoSpace) {
-            self.named_capacity_exhaustion().unwrap_or(error)
-        } else {
-            error
-        }
+    /// The time on the live mount's clock, if it has one.
+    pub(crate) fn coalesce_now(&self) -> Option<tokio::time::Instant> {
+        self.coalesce_clock.as_ref().map(|clock| (clock.0)())
     }
 
     /// When a refused commit may next be attempted, or `None` when nothing
@@ -2359,6 +2358,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         fragments: &[Record],
         growth: u64,
     ) -> Result<(), OverlayError> {
+        self.capacity_exhaustion = None;
         let journal = self.journal.lock().map_err(Self::lock_error)?;
         let mut state = journal.state.clone();
         let mut added = 0u64;
@@ -2373,13 +2373,9 @@ impl<P: OverlayIo> OverlayStore<P> {
         }
         let length = journal.length + added;
         drop(journal);
-        self.capacity(
-            growth
-                .checked_add(added)
-                .ok_or_else(OverlayError::no_space)?,
-            length,
-            self.namespace.stages.len(),
-        )
+        let extra = growth.checked_add(added).ok_or_else(OverlayError::no_space);
+        let extra = self.record_capacity_overflow(extra)?;
+        self.capacity(extra, length, self.namespace.stages.len())
     }
 
     /// Copy the staged bytes. Replay reconciles the unchecked ranges with the
@@ -2599,7 +2595,8 @@ impl<P: OverlayIo> OverlayStore<P> {
             generation: receipt.generation,
             prepared_root: receipt.prepared_root,
         };
-        self.admit_data(&record, &[], 0)?;
+        let admitted = self.admit_data(&record, &[], 0);
+        self.report_no_space(admitted)?;
         let mut header = self.header(id)?;
         let mark = SyncedMark {
             synced_size: receipt.capture.size,
@@ -2640,7 +2637,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 &path,
                 receipt.capture.through_seq,
             )?;
-            self.append(&record)?;
+            self.append_step(&record, true)?;
             self.namespace
                 .stages
                 .get_mut(&id)
@@ -2690,11 +2687,12 @@ impl<P: OverlayIo> OverlayStore<P> {
         if generation > self.writer.ceiling {
             return Err(OverlayError::refused("receipt ceiling"));
         }
-        self.append(&Record::IntentRegistered {
+        let record = Record::IntentRegistered {
             generation,
             prepared_root: root,
             cause,
-        })
+        };
+        self.append_step(&record, true)
     }
     /// Seal the prefix before candidate preparation releases its transaction.
     /// # Errors
@@ -2837,11 +2835,12 @@ impl<P: OverlayIo> OverlayStore<P> {
         if !self.replayed {
             return Err(OverlayError::PendingReconciliation);
         }
-        self.append(&Record::LandedCommit {
+        let record = Record::LandedCommit {
             boundary_seq: proof.boundary_seq,
             landed_root: proof.landed_root,
             landed_seq: proof.landed_seq,
-        })
+        };
+        self.append_step(&record, true)
     }
 }
 

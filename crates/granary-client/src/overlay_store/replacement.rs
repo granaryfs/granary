@@ -5,10 +5,11 @@
 //! transaction interface.
 
 use super::{
-    BTreeMap, CompletionReserve, ContentSource, GrainId, JournalHeader, JournalState, LandedProof,
-    MarkState, Namespace, OverlayEntry, OverlayError, OverlayIo, OverlayKind, OverlayReadiness,
-    OverlayStore, OwnershipStatus, Record, StagingHeader, Store, ViewChange, WriterRecord, codec,
-    local_content::LocalContent, point, sync_step, write_step,
+    BTreeMap, CapacityExhaustion, CapacityMeasurement, CompletionReserve, ContentSource, GrainId,
+    JournalHeader, JournalState, LandedProof, MarkState, Namespace, OverlayEntry, OverlayError,
+    OverlayIo, OverlayKind, OverlayReadiness, OverlayStore, OwnershipStatus, Record, StagingHeader,
+    Store, ViewChange, WriterRecord, codec, local_content::LocalContent, point, sync_step,
+    write_step,
 };
 use crate::RejectionProof;
 use std::collections::BTreeSet;
@@ -282,14 +283,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 "replacement temporary already exists",
             ));
         }
-        let charge = self.charge()?;
-        if charge
-            .checked_add(image.bytes.len() as u64)
-            .and_then(|n| n.checked_add(self.config.ownership_completion_reserve))
-            .is_none_or(|n| n > self.config.cap)
-        {
-            return Err(OverlayError::no_space());
-        }
+        self.admit_image(0, image.bytes.len() as u64)?;
         self.point("overlay.replace.build", "before", 0)?;
         self.io.create(&path)?;
         if let Err(e) = write_step(
@@ -310,6 +304,33 @@ impl<P: OverlayIo> OverlayStore<P> {
             source: ImageSource::Landing,
             reconciliation,
         })
+    }
+
+    /// Admit a journal image of `image` bytes beside the area's files and the
+    /// ownership reserve. `replaced` bytes of those files are the image's own
+    /// earlier copy.
+    fn admit_image(&mut self, replaced: u64, image: u64) -> Result<(), OverlayError> {
+        self.capacity_exhaustion = None;
+        let charged = self.charge();
+        let charged = self
+            .report_capacity_overflow(charged)?
+            .saturating_sub(replaced);
+        let reserved = self.config.ownership_completion_reserve;
+        let minimum = charged
+            .checked_add(image)
+            .and_then(|n| n.checked_add(reserved));
+        if minimum.is_some_and(|n| n <= self.config.cap) {
+            return Ok(());
+        }
+        self.capacity_exhaustion = Some(CapacityExhaustion::Measured(CapacityMeasurement {
+            minimum,
+            cap: self.config.cap,
+            charged,
+            reserved,
+            captured: 0,
+            needed: image,
+        }));
+        self.report_no_space(Err(OverlayError::no_space()))
     }
 
     /// Remove one uncharged, unfenced boundary without absorbing overlay effects.
@@ -378,14 +399,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 "replacement temporary already exists",
             ));
         }
-        if self
-            .charge()?
-            .checked_add(image.bytes.len() as u64)
-            .and_then(|n| n.checked_add(self.config.ownership_completion_reserve))
-            .is_none_or(|n| n > self.config.cap)
-        {
-            return Err(OverlayError::no_space());
-        }
+        self.admit_image(0, image.bytes.len() as u64)?;
         let original = image.scan.header;
         let proof = LandedProof {
             boundary_seq: boundary,
@@ -476,10 +490,11 @@ impl<P: OverlayIo> OverlayStore<P> {
             .collect();
         self.completion_credit = (self.namespace.stages.len() as u64).saturating_mul(122);
         for (id, size) in held {
-            if let Err(e) = self.append(&Record::Truncate {
+            let record = Record::Truncate {
                 stage_id: id,
                 new_size: size,
-            }) {
+            };
+            if let Err(e) = self.append_step(&record, true) {
                 self.completion_credit = 0;
                 return Err(e);
             }
@@ -569,15 +584,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             .io
             .length(&next)?
             .ok_or_else(|| OverlayError::refused("replacement temporary missing"))?;
-        let charge = self.charge()?;
-        if charge
-            .saturating_sub(existing)
-            .checked_add(image.bytes.len() as u64)
-            .and_then(|n| n.checked_add(self.config.ownership_completion_reserve))
-            .is_none_or(|n| n > self.config.cap)
-        {
-            return Err(OverlayError::no_space());
-        }
+        self.admit_image(existing, image.bytes.len() as u64)?;
         // Stage access and retirement precede acquisition of the journal mutex.
         // &mut self/Store is the outer mediator transaction/namespace gate.
         self.poison();
@@ -687,6 +694,9 @@ impl<P: OverlayIo> OverlayStore<P> {
             content,
             "overlay.retire.unlink",
         )?;
+        if !matches!(plan.source, ImageSource::Rejected(..)) {
+            self.refusals = crate::local_report::RefusalWarningLimit::default();
+        }
         Ok(view_change)
     }
 
@@ -916,14 +926,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             .map_err(|_| OverlayError::refused("normalization header"))?;
         let canonical = codec::scan_journal(&bytes)
             .map_err(|_| OverlayError::refused("normalization image"))?;
-        if self
-            .charge()?
-            .checked_add(bytes.len() as u64)
-            .and_then(|n| n.checked_add(self.config.ownership_completion_reserve))
-            .is_none_or(|n| n > self.config.cap)
-        {
-            return Err(OverlayError::no_space());
-        }
+        self.admit_image(0, bytes.len() as u64)?;
         let retired: Vec<_> = self.namespace.stages.keys().copied().collect();
         for &id in &retired {
             self.clear_header_mark(id, "overlay.normalize.mark_clear")?;
@@ -1066,14 +1069,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 "replacement temporary already exists",
             ));
         }
-        if self
-            .charge()?
-            .checked_add(image_len as u64)
-            .and_then(|n| n.checked_add(self.config.ownership_completion_reserve))
-            .is_none_or(|n| n > self.config.cap)
-        {
-            return Err(OverlayError::no_space());
-        }
+        self.admit_image(0, image_len as u64)?;
         self.io.create(&path)?;
         self.install_replacement(store, ownership, plan)
     }

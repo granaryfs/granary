@@ -2232,6 +2232,8 @@ where
     mediator.bind_mount(std::sync::Arc::new(finish::session_view(
         &session, pin_nodes, pin_files,
     )));
+    // Nothing below can fail: only a start that succeeds warns.
+    mediator.warn_if_tree_above_cap();
     Ok(WritableReadiness {
         mount: WritableMount {
             session,

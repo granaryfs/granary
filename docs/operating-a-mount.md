@@ -366,6 +366,32 @@ which an otherwise empty overlay can take one 65,536-byte buffer write, seal it,
 and leave the eager trigger off. Both settings are runtime policy:
 they are never persisted and must be supplied again on restart or recovery.
 
+A writable mount compares the overlay cap with the least that a commit of its
+tree needs. Each file, folder and link costs about 2 KiB of the cap, and more
+with a long path, also when it did not change. So a tree with tens of thousands
+of names can need more than the default. When the cap is below that floor, the
+mount starts and prints one warning with the number of names, the cap and the
+lower bound, which covers the names and the 32 MiB ownership reserve. Changed
+files, the journal and unfinished work can need more, so a mount can run out
+of room without this warning.
+
+A commit, a sync or the end of earlier work that runs out of room reports
+`OverlayCapacityExhausted` with the cap, the number of names when known and
+the minimum for that step. Later steps can need more. An ownership record
+that cannot be saved reports `IntentCapExhausted` with the cap, the minimum
+(local files plus the 32 MiB reserve) and the number of names when known.
+
+Unmount before retrying a mount with `--overlay-cap-bytes`. The tree warning
+gives a lower bound. A commit may need a higher cap even if the warning goes
+away. A refusal gives the value for the step that ran out of room. During
+`gran recover`, use the printed value when running `gran recover` again. If
+the minimum overflows, the warning says that no overlay cap is enough.
+
+A running mount prints a repeated refusal once and new figures for each kind
+of warning at most once a minute. After a commit lands, the next refusal is
+printed again. The warning limit does not affect `overlay.cap_exhausted` log
+events.
+
 The construction workspace defaults to 1024 MiB (1,073,741,824 bytes) and
 accepts 1024 through 16384 MiB. Materialisation, acceptance and each live
 rebase have separate budgets of that size. Materialisation and acceptance

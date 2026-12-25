@@ -281,10 +281,20 @@ impl<P: OverlayIo> OverlayStore<P> {
         faults: FaultControl,
     ) -> Result<Self, OverlayError> {
         Self::open_shared(
-            store, config, header, base, ownership, source, io, faults, false,
+            store,
+            config,
+            header,
+            base,
+            ownership,
+            source,
+            io,
+            faults,
+            false,
+            crate::local_report::CapRetry::Mount,
         )
     }
 
+    /// Opens or replays an overlay under the calling command's retry policy.
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -300,6 +310,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         mut io: P,
         faults: FaultControl,
         carry_forward: bool,
+        cap_retry: crate::local_report::CapRetry,
     ) -> Result<Self, OverlayError> {
         let root = store.publication_root().to_owned();
         io.check_root(&root, config.euid)?;
@@ -382,6 +393,8 @@ impl<P: OverlayIo> OverlayStore<P> {
             coalesce_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
             capacity_refused: None,
             capacity_exhaustion: None,
+            refusals: crate::local_report::RefusalWarningLimit::default(),
+            cap_retry,
         };
         // Even a supplied permission cannot excuse foreign custody. Ownership
         // bytes are never read here; both carrier names are preserved and charged.

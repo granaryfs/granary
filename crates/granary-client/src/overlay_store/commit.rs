@@ -47,13 +47,12 @@ impl<P: OverlayIo> OverlayStore<P> {
         attempt: u64,
     ) -> Result<u64, OverlayError> {
         self.check_commit_progress(store, ownership)?;
-        self.append_effect(
+        self.append_step(
             &Record::CommitAttempt {
                 boundary_seq,
                 publication_id,
                 attempt,
             },
-            &[],
             false,
         )
     }
@@ -69,12 +68,11 @@ impl<P: OverlayIo> OverlayStore<P> {
         publication_id: [u8; 16],
     ) -> Result<u64, OverlayError> {
         self.check_commit_progress(store, ownership)?;
-        self.append_effect(
+        self.append_step(
             &Record::CommitFence {
                 boundary_seq,
                 publication_id,
             },
-            &[],
             false,
         )
     }

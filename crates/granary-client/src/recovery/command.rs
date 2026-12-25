@@ -444,13 +444,14 @@ impl<
             check_signatures(doc, prefix, self.publisher_keys).is_ok()
         };
         let mut store = if existing {
-            WritableStore::new(
+            WritableStore::new_with_cap_retry(
                 store,
                 self.config.clone(),
                 io,
                 secure,
                 self.faults.clone(),
                 verifies,
+                crate::local_report::CapRetry::Recover,
             )?
         } else {
             let selection = self.select(&scope, &volume)?;

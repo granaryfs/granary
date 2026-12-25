@@ -662,6 +662,7 @@ impl<P: OverlayIo> WritableStore<P> {
             io,
             self.faults.clone(),
             carry_forward,
+            self.cap_retry,
         );
         self.retain_overlay_bundle(result.as_ref().err());
         self.install_overlay(result?);
