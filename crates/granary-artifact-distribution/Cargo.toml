@@ -36,8 +36,8 @@ nix-release = [
     "dep:aws-lc-rs",
     "dep:granary-bench",
     "dep:granary-core",
+    "dep:granary-dir-stream",
     "dep:granary-fuse",
-    "nix/dir",
     "nix/signal",
     "nix/user",
     "tokio/rt-multi-thread",
@@ -76,6 +76,7 @@ nix = { workspace = true, features = ["pthread"] }
 nix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+granary-dir-stream = { path = "../granary-dir-stream", optional = true }
 granary-fuse = { path = "../granary-fuse", optional = true }
 nix = { workspace = true, features = ["fs", "signal"] }
 tokio = { workspace = true, features = ["io-util", "process"] }

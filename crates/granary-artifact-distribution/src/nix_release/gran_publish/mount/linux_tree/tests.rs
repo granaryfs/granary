@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::ffi::OsString;
 use std::io::Read as _;
 
 use super::*;
@@ -16,6 +17,16 @@ fn local_tree(mountpoint: PathBuf) -> LinuxTree {
             device: format!("{}:{}", major(device), minor(device)),
         },
     }
+}
+
+fn entry_names(tree: &LinuxTree, directory: &Directory) -> Vec<OsString> {
+    let mut names = Vec::new();
+    tree.children(directory, |name| {
+        names.push(name.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    names
 }
 
 #[test]
@@ -48,6 +59,18 @@ fn refuses_a_regular_file_with_multiple_links() {
 }
 
 #[test]
+fn every_listing_starts_at_the_first_entry_and_keeps_raw_names() {
+    let scratch = Scratch::new();
+    let name = OsStr::from_bytes(b"entry-\xff");
+    fs::write(scratch.0.join(name), b"data").unwrap();
+    let tree = local_tree(scratch.0.clone());
+    let root = tree.open_root().unwrap();
+    for listing in ["first", "second"] {
+        assert_eq!(entry_names(&tree, &root), [name], "{listing} listing");
+    }
+}
+
+#[test]
 fn replacing_an_ancestor_cannot_hide_an_extra_entry_from_the_opened_root() {
     let scratch = Scratch::new();
     let ancestor = scratch.0.join("ancestor");
@@ -64,13 +87,7 @@ fn replacing_an_ancestor_cannot_hide_an_extra_entry_from_the_opened_root() {
     let MountedEntry::Directory(nar) = tree.open_child(&root, OsStr::new("nar")).unwrap() else {
         panic!("nar must still be a directory");
     };
-    let mut entries = Vec::new();
-    tree.children(&nar, |name| {
-        entries.push(name.to_owned());
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(entries, [OsStr::new("extra")]);
+    assert_eq!(entry_names(&tree, &nar), [OsStr::new("extra")]);
     let MountedEntry::File(mut extra, _) = tree.open_child(&nar, OsStr::new("extra")).unwrap()
     else {
         panic!("extra must still be a file");

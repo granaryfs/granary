@@ -756,6 +756,7 @@ dependencies = [
  "blake3",
  "granary-bench",
  "granary-core",
+ "granary-dir-stream",
  "granary-fuse",
  "http-body-util",
  "hyper",
@@ -831,6 +832,7 @@ name = "granary-conformance"
 version = "0.0.1"
 dependencies = [
  "granary-core",
+ "granary-dir-stream",
  "nix",
  "proptest",
 ]

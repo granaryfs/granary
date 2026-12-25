@@ -37,7 +37,7 @@ impl Kind {
 }
 
 /// The row's `dtype` column — the RAW readdir answer, recorded exactly
-/// as `nix::dir::Entry::file_type()` reported it. `DT_UNKNOWN` never
+/// as the record's `d_type` byte stated it. `DT_UNKNOWN` never
 /// reaches this type: [`crate::walk`] refuses it as a loud precondition
 /// before a [`Row`] is ever built: source-side `unknown` is a loud
 /// precondition refusal, never a skip.

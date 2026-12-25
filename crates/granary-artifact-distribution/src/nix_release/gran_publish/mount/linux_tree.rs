@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
 use crate::Mount;
-use nix::dir::Dir;
+use granary_dir_stream::DirStream;
 use nix::fcntl::{AtFlags, OFlag, open, openat};
 use nix::sys::stat::{FileStat, Mode, SFlag, dev_t, fstat, fstatat, major, minor};
 
@@ -58,10 +58,9 @@ impl MountedTree for LinuxTree {
         directory: &Directory,
         mut visit: impl FnMut(&OsStr) -> io::Result<()>,
     ) -> io::Result<()> {
-        // Duplicate the descriptor for fdopendir, which takes ownership.
-        for entry in Dir::from_fd(directory.fd.try_clone()?)? {
-            let entry = entry?;
-            let name = entry.file_name().to_bytes();
+        for record in DirStream::open_fresh(&directory.fd)? {
+            let record = record?;
+            let name = record.name.to_bytes();
             if name != b"." && name != b".." {
                 visit(OsStr::from_bytes(name))?;
             }
