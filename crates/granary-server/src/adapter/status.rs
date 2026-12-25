@@ -5,8 +5,8 @@
 //! memory budget and bounded content drain. No principal or read permit applies.
 
 use super::{
-    AuthorityHandle, Body, Bounds, Bytes, Full, Outcome, Response, VolumeName, drain_to_budget,
-    render, render_charged,
+    AuthorityHandle, Body, Bounds, Bytes, Full, Outcome, ReadKind, Response, VolumeName,
+    drain_to_budget, render, render_charged,
 };
 use crate::authority::{TerminalState, VolumeView};
 use crate::wire::StatusRefusal;
@@ -49,7 +49,8 @@ where
 {
     let outcome = select(handle, volume);
     let resident = u64::try_from(outcome.body_capacity()).unwrap_or(u64::MAX);
-    let (outcome, charge) = if let Some(charge) = bounds.read_budget.take(resident) {
+    let (outcome, charge) = if let Some(charge) = bounds.read_budget.take(resident, ReadKind::Small)
+    {
         (outcome, Some(charge))
     } else {
         // Discard the uncharged allocation before awaiting request content.

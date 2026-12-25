@@ -147,7 +147,10 @@ async fn status_wire_contract() {
     let charge = fx
         .service
         .read_budget()
-        .take(crate::adapter::READ_BODY_BUDGET_BYTES)
+        .take(
+            crate::adapter::READ_BODY_BUDGET_BYTES,
+            crate::adapter::ReadKind::Small,
+        )
         .unwrap();
     status_bytes(fx.send(get(&a())).await, 503, Some("unavailable")).await;
     drop(charge);
@@ -155,7 +158,10 @@ async fn status_wire_contract() {
     let charge = fx
         .service
         .read_budget()
-        .take(crate::adapter::READ_BODY_BUDGET_BYTES - 28)
+        .take(
+            crate::adapter::READ_BODY_BUDGET_BYTES - 28,
+            crate::adapter::ReadKind::Small,
+        )
         .unwrap();
     status_bytes(fx.send(get(&a())).await, 503, Some("unavailable")).await;
     drop(charge);
@@ -314,7 +320,10 @@ async fn status_terminal_during_drain_releases_success() {
             assert!(
                 fx.service
                     .read_budget()
-                    .take(crate::adapter::READ_BODY_BUDGET_BYTES)
+                    .take(
+                        crate::adapter::READ_BODY_BUDGET_BYTES,
+                        crate::adapter::ReadKind::Small
+                    )
                     .is_some()
             );
         }

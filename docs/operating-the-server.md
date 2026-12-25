@@ -65,6 +65,19 @@ deadline that starts after the permit wait. The server releases the permit
 after verification, before writing to the store. Uploads waiting on storage
 still count against the server's 2 GiB budget for in-flight write bodies.
 
+## Memory for read answers
+
+Read answers in the server's own memory count against a limit of 1 GiB while the
+server keeps their buffers. Bin ranges that the origin shield serves from shared
+memory without a copy do not count, and answers to publications do not either. Bin
+ranges, metadata and intent readbacks may use 15/16 of the limit. The last 64 MiB
+are for roots, hints, highest version numbers and volume status, so running
+writable mounts can still discover new versions while slow downloads hold the
+rest. A request over its limit gets `503 unavailable`. The small answers can get
+it too, because they share the reserve without a limit for each client. A mount
+that starts, a writable mount that takes up a new version and file reads need
+metadata or bin ranges, so they can fail until some downloads end.
+
 ## Origin shield
 
 The origin shield is opt-in for standalone, read-only `s3:` serving. Leave
