@@ -83,6 +83,7 @@ pub(super) fn run() -> Result<Infallible, Box<dyn Error>> {
         pins: vec![pin],
         volume,
         publisher_key: *signer.public_key(),
+        organization: None,
     })?;
     drop(signer);
 

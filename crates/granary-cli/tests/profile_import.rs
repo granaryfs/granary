@@ -180,6 +180,19 @@ fn import(home: &Home) -> Command {
     command
 }
 
+/// Import the default demo profile through stdin and return the card bytes.
+#[track_caller]
+fn import_demo_profile(home: &Home) -> Vec<u8> {
+    let card = card_fixture("demo-v1");
+    success(
+        &pipe(&mut import(home), &card),
+        "Imported profile demo.",
+        "demo",
+        "example",
+    );
+    card
+}
+
 fn record(card: &[u8]) -> Vec<u8> {
     [b"granary-profile-v1\n", card, b"\n"].concat()
 }
@@ -205,6 +218,7 @@ fn pipe(command: &mut Command, input: &[u8]) -> Output {
         .unwrap_or_else(|error| panic!("collect gran profile import output: {error}"))
 }
 
+#[track_caller]
 fn success(output: &Output, status: &str, name: &str, volume: &str) -> String {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = std::str::from_utf8(&output.stdout)
@@ -322,14 +336,8 @@ fn card_refusal(output: &Output, reason: &str, command: &str) {
 
 #[test]
 fn profile_import_refuses_trailing_input() {
-    let first = card_fixture("demo-v1");
     let home = Home::new();
-    success(
-        &pipe(&mut import(&home), &first),
-        "Imported profile demo.",
-        "demo",
-        "example",
-    );
+    let first = import_demo_profile(&home);
     let doubled = [first.as_slice(), b"\n", &card_fixture("expiry-v1"), b"\n"].concat();
     let pasted = home.paste(&doubled, &[]);
     assert_refusal(
@@ -444,14 +452,8 @@ fn invalid_cards() -> impl Iterator<Item = (Vec<u8>, &'static str)> {
 
 #[test]
 fn profile_import_refusals_preserve_existing_profile() {
-    let first = card_fixture("demo-v1");
     let existing = Home::new();
-    success(
-        &pipe(&mut import(&existing), &first),
-        "Imported profile demo.",
-        "demo",
-        "example",
-    );
+    let first = import_demo_profile(&existing);
     let fresh = Home::new();
 
     for (invalid, reason) in invalid_cards() {
@@ -512,10 +514,12 @@ fn profile_import_refusals_preserve_existing_profile() {
     );
     assert_eq!(fs::read(&target).unwrap(), keyless);
 
-    // A safe noncritical extension and ASCII surrounding whitespace remain accepted.
+    // An organization, a safe noncritical extension and ASCII surrounding
+    // whitespace remain accepted.
     for (input, canonical) in [
         ("ascii-surrounding", "demo-v1"),
         ("noncritical-extension", "noncritical-extension"),
+        ("organization-v1", "organization-v1"),
     ] {
         let home = Home::new();
         success(
@@ -529,6 +533,19 @@ fn profile_import_refusals_preserve_existing_profile() {
             record(&card_fixture(canonical))
         );
     }
+}
+
+#[test]
+fn profile_import_keeps_the_saved_line_when_only_organization_differs() {
+    let home = Home::new();
+    let saved = import_demo_profile(&home);
+    success(
+        &pipe(&mut import(&home), &card_fixture("organization-v1")),
+        "Profile demo already has these connection settings.",
+        "demo",
+        "example",
+    );
+    assert_eq!(fs::read(home.profile("demo")).unwrap(), record(&saved));
 }
 
 fn assert_replacement_review(stderr: &str) {

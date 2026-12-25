@@ -2,27 +2,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ffi::OsString;
-use std::fs::{File, symlink_metadata};
-use std::io::{Read as _, Write as _};
+use std::fs::symlink_metadata;
+use std::io::Read as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use granary_net::connection_card::{CardError, DecodedCard, ProfileName, decode, encode};
 use granary_net::pin::SpkiPin;
-use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, open};
+use nix::fcntl::{AT_FDCWD, AtFlags, OFlag};
 use nix::sys::stat::{Mode, fchmod};
-use nix::unistd::{UnlinkatFlags, geteuid, linkat, mkdir, symlinkat, unlinkat};
+use nix::unistd::{geteuid, linkat};
 
 use super::{ProfileLocation, ProfileMatches, ProfileStore, ProfileStoreError, SaveFault};
 use crate::fsguard::at::{FAIL_PARENT_SYNC, PARENT_SYNCS, ParentSync};
 #[cfg(target_vendor = "apple")]
 use crate::fsguard::testutil::{add_acl, remove_acl};
-use crate::fsguard::testutil::{directory_identity, mkfifo, within_deadline};
+use crate::fsguard::testutil::{
+    create_dir, directory_identity, mkfifo, open_fixture, remove_file, set_mode, symlink,
+    within_deadline, write,
+};
 use crate::overlay_test_support::ScratchDir;
 
 use granary_net::connection_card::fixtures::fixture;
 
-fn record(line: &[u8]) -> Vec<u8> {
+/// Frame a card line as a v1 profile record.
+pub(crate) fn record(line: &[u8]) -> Vec<u8> {
     [b"granary-profile-v1\n", line, b"\n"].concat()
 }
 
@@ -34,49 +38,12 @@ fn store(location: ProfileLocation) -> ProfileStore {
     ProfileStore::new(location, geteuid().as_raw())
 }
 
-fn open_fixture(path: &Path, flags: OFlag, mode: libc::mode_t) -> File {
-    open(
-        path,
-        flags | OFlag::O_NOFOLLOW,
-        Mode::from_bits_truncate(mode),
-    )
-    .unwrap()
-    .into()
-}
-
-fn set_mode(path: &Path, mode: libc::mode_t) {
-    let file = open_fixture(path, OFlag::O_RDONLY, 0);
-    fchmod(&file, Mode::from_bits_truncate(mode)).unwrap();
-}
-
-fn write(path: &Path, bytes: &[u8]) {
-    open_fixture(
-        path,
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC,
-        0o600,
-    )
-    .write_all(bytes)
-    .unwrap();
-}
-
 fn read(path: &Path) -> Vec<u8> {
     let mut bytes = Vec::new();
     open_fixture(path, OFlag::O_RDONLY, 0)
         .read_to_end(&mut bytes)
         .unwrap();
     bytes
-}
-
-fn dir(path: &Path) {
-    mkdir(path, Mode::S_IRWXU).unwrap();
-}
-
-fn symlink(target: &Path, path: &Path) {
-    symlinkat(target, AT_FDCWD, path).unwrap();
-}
-
-fn unlink(path: &Path) {
-    unlinkat(AT_FDCWD, path, UnlinkatFlags::NoRemoveDir).unwrap();
 }
 
 fn assert_absent(path: &Path) {
@@ -107,7 +74,7 @@ fn profile_store_loads_canonical_card() {
     let exact_record = record(&expiry);
     let real = scratch.0.join("real");
     let ancestor = scratch.0.join("ancestor");
-    dir(&real);
+    create_dir(&real);
     symlink(&real, &ancestor);
 
     for (index, relative) in ["granary/profiles", ".config/granary/profiles", ""]
@@ -119,17 +86,17 @@ fn profile_store_loads_canonical_card() {
         let (location, _) = locations(&via_link)[index].clone();
         let store = store(location);
         if !relative.is_empty() {
-            dir(&actual_base);
+            create_dir(&actual_base);
         }
         assert!(store.load(&alias()).unwrap().is_none());
         assert_absent(&actual_base.join(relative));
         let mut parent = actual_base.clone();
         if relative.is_empty() {
-            dir(&parent);
+            create_dir(&parent);
         } else {
             for child in relative.split('/') {
                 parent.push(child);
-                dir(&parent);
+                create_dir(&parent);
             }
         }
         let target = parent.join("alias.card");
@@ -211,7 +178,7 @@ fn profile_store_refuses_unsafe_entries() {
     let base = scratch.0.join("base");
     let link = scratch.0.join("link");
     let non_dir = scratch.0.join("non-dir");
-    dir(&base);
+    create_dir(&base);
     let bytes = record(&fixture("demo-v1"));
     write(&non_dir, &bytes);
     symlink(&base, &link);
@@ -269,7 +236,7 @@ fn profile_store_refuses_unsafe_entries() {
         ));
         assert_eq!(read(&target), bytes);
     }
-    unlink(&target);
+    remove_file(&target);
 
     symlink(&non_dir, &target);
     assert!(matches!(
@@ -277,21 +244,21 @@ fn profile_store_refuses_unsafe_entries() {
         Err(ProfileStoreError::UnsafeTarget { .. })
     ));
     assert_eq!(read(&non_dir), bytes);
-    unlink(&target);
+    remove_file(&target);
     linkat(AT_FDCWD, &non_dir, AT_FDCWD, &target, AtFlags::empty()).unwrap();
     assert!(matches!(
         home.load(&alias()),
         Err(ProfileStoreError::UnsafeTarget { .. })
     ));
     assert_eq!(read(&target), bytes);
-    unlink(&target);
+    remove_file(&target);
 
     mkfifo(&target);
     assert!(matches!(
         within_deadline("load a FIFO", move || home.load(&alias())),
         Err(ProfileStoreError::UnsafeTarget { .. })
     ));
-    unlink(&target);
+    remove_file(&target);
 
     #[cfg(target_vendor = "apple")]
     {
@@ -310,7 +277,7 @@ fn profile_store_refuses_unsafe_entries() {
 fn profile_store_refuses_unsafe_managed_directory_modes() {
     let scratch = ScratchDir::new();
     let base = scratch.0.join("base");
-    dir(&base);
+    create_dir(&base);
     let card = decode(&fixture("demo-v1")).unwrap();
     let name = alias();
     for (location, relative) in locations(&base) {
@@ -350,7 +317,7 @@ fn profile_store_refuses_granting_directory_acls() {
     let name = alias();
     let grant = "everyone allow list";
     let base = scratch.0.join("base");
-    dir(&base);
+    create_dir(&base);
     for (location, relative) in locations(&base) {
         let store = store(location);
         store.save(&name, &card, None).unwrap();
@@ -391,7 +358,7 @@ fn profile_store_refuses_non_absolute_locations() {
 fn check_managed_symlinks(root: &Path, base: PathBuf) -> (ProfileStore, PathBuf) {
     let home = store(ProfileLocation::Home(base.clone()));
     let outside = root.join("outside");
-    dir(&outside);
+    create_dir(&outside);
     let mut managed = base;
     for child in [".config", "granary", "profiles"] {
         managed.push(child);
@@ -400,8 +367,8 @@ fn check_managed_symlinks(root: &Path, base: PathBuf) -> (ProfileStore, PathBuf)
             home.load(&alias()),
             Err(ProfileStoreError::UnsafeLocation { .. })
         ));
-        unlink(&managed);
-        dir(&managed);
+        remove_file(&managed);
+        create_dir(&managed);
     }
 
     (home, managed)
@@ -446,7 +413,7 @@ fn profile_store_rechecks_snapshot_under_lock() {
         assert_eq!(read(&target), record(&fixture("expiry-v1")));
         assert_absent(&target.with_file_name(".import.tmp"));
     }
-    unlink(&target);
+    remove_file(&target);
     assert!(matches!(
         first.save(&name, &replacement, Some(&extended)),
         Err(ProfileStoreError::Conflict { .. })
@@ -640,7 +607,7 @@ fn profile_store_creates_only_below_admitted_directories() {
     let scratch = ScratchDir::new();
     let real = scratch.0.join("real");
     let ancestor = scratch.0.join("ancestor");
-    dir(&real);
+    create_dir(&real);
     symlink(&real, &ancestor);
     let name = alias();
     let card = decode(&fixture("expiry-v1-uppercase")).unwrap();
@@ -670,7 +637,7 @@ fn profile_store_creates_only_below_admitted_directories() {
         bytes
     );
 
-    dir(&real.join("home"));
+    create_dir(&real.join("home"));
     let home = store(ProfileLocation::Home(ancestor.join("home")));
     home.save(&name, &card, None).unwrap();
     for dir in [
@@ -697,7 +664,7 @@ fn profile_store_creates_only_below_admitted_directories() {
     assert_absent(&real.join("missing"));
 
     let unsafe_ancestor = real.join("shared");
-    dir(&unsafe_ancestor);
+    create_dir(&unsafe_ancestor);
     set_mode(&unsafe_ancestor, 0o770);
     let unsafe_xdg = store(ProfileLocation::XdgConfig(unsafe_ancestor.join("new/base")));
     assert!(matches!(
@@ -721,7 +688,7 @@ fn profile_store_creates_only_below_admitted_directories() {
     assert_absent(&real.join("alias.card"));
     assert_absent(&real.join("granary"));
     let managed_home = real.join("managed-home");
-    dir(&managed_home);
+    create_dir(&managed_home);
     let home = store(ProfileLocation::Home(managed_home.clone()));
     let mut managed = managed_home;
     for child in [".config", "granary", "profiles"] {
@@ -731,8 +698,8 @@ fn profile_store_creates_only_below_admitted_directories() {
             home.save(&name, &card, None),
             Err(ProfileStoreError::UnsafeLocation { .. })
         ));
-        unlink(&managed);
-        dir(&managed);
+        remove_file(&managed);
+        create_dir(&managed);
     }
     assert_absent(&real.join(".import.lock"));
     assert_absent(&managed.join("alias.card"));
@@ -761,7 +728,7 @@ fn profile_store_refuses_missing_home_base() {
 fn profile_store_refuses_unsafe_lock() {
     let scratch = ScratchDir::new();
     let root = scratch.0.join("profiles");
-    dir(&root);
+    create_dir(&root);
     let lock = root.join(".import.lock");
     let outside = scratch.0.join("elsewhere");
     write(&outside, b"keep");
@@ -790,7 +757,7 @@ fn profile_store_refuses_unsafe_lock() {
         };
         assert_refusal(store.save(&alias(), &card, None), &expected);
         assert_eq!(read(&outside), b"keep");
-        unlink(&lock);
+        remove_file(&lock);
     }
 
     for mode in [0o640, 0o620] {
@@ -801,7 +768,7 @@ fn profile_store_refuses_unsafe_lock() {
             &format!("permissions {mode:03o} grant unsafe access to group or other"),
         );
         assert_eq!(read(&lock), b"keep");
-        unlink(&lock);
+        remove_file(&lock);
     }
 
     #[cfg(target_vendor = "apple")]
@@ -816,7 +783,7 @@ fn profile_store_refuses_unsafe_lock() {
             ),
         );
         assert_eq!(read(&lock), b"keep");
-        unlink(&lock);
+        remove_file(&lock);
     }
 
     mkfifo(&lock);

@@ -12,14 +12,8 @@
 //! out of the parent file while it keeps its path and declares
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 //!
-//! This module also carries `fsguard`'s shared FIFO fixture as a second
-//! conforming body, nested at `tests::testutil` so the parent keeps one
-//! test-module declaration, and re-exported for its 20 outside call sites:
-//! `#[cfg(test)] pub(crate) use
-//! tests::testutil;`, imported here as `self::testutil` rather than
-//! `super::testutil` so the last outside consumer's disappearance turns
-//! the re-export into a denied `unused_imports` rather than a silent
-//! survivor.
+//! `tests::testutil` holds shared filesystem fixtures and helpers.
+//! `fsguard` re-exports it for other test modules.
 #![cfg(test)]
 #![expect(
     clippy::disallowed_methods,
@@ -28,7 +22,7 @@
 
 pub(crate) mod testutil;
 
-use self::testutil::{mkfifo, within_deadline};
+use self::testutil::{mkfifo, open_fixture, set_mode, within_deadline, write};
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -61,6 +55,20 @@ impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn check_owner_mode_reports_forbidden_owner_bit_without_blaming_group_or_other() {
+    let scratch = ScratchDir::new();
+    let target = scratch.0.join("card");
+    write(&target, b"card");
+    set_mode(&target, 0o700);
+    let meta = open_fixture(&target, nix::fcntl::OFlag::O_RDONLY, 0)
+        .metadata()
+        .unwrap();
+    let uid = nix::unistd::geteuid().as_raw();
+    let error = check_owner_mode(&meta, uid, 0o100).unwrap_err();
+    assert_eq!(error.to_string(), "permissions 700 grant forbidden access");
 }
 
 #[test]

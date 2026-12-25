@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Independently framed vectors shared by the codec, profile store and CLI.
+use granary_core::organization::OrganizationName;
+
+use super::ConnectionCard;
+
 const CASES: &str = include_str!("../../tests/fixtures/connection_card_cases.txt");
 
 pub(super) fn fixture_cases() -> impl Iterator<Item = (&'static str, &'static str, Vec<u8>)> {
@@ -38,4 +42,20 @@ pub fn fixture(name: &str) -> Vec<u8> {
     fixture_cases()
         .find_map(|(case_name, _, bytes)| (case_name == name).then_some(bytes))
         .unwrap_or_else(|| panic!("missing card fixture {name}"))
+}
+
+/// Build an organization name for a fixture.
+///
+/// # Panics
+/// Panics if the name is invalid.
+#[must_use]
+pub fn organization(name: &str) -> OrganizationName {
+    OrganizationName::from_bytes(name.as_bytes()).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Give a fixture card a different publisher key by flipping the point's sign bit.
+#[must_use]
+pub fn other_key(mut card: ConnectionCard) -> ConnectionCard {
+    card.publisher_key[31] ^= 0x80;
+    card
 }

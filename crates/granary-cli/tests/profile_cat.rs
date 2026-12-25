@@ -163,6 +163,7 @@ impl Fixture {
             volume: VolumeName::from_bytes(SAMPLE_VOLUME.as_bytes())
                 .unwrap_or_else(|error| panic!("invalid fixture volume: {error}")),
             publisher_key: self.publisher_key,
+            organization: None,
         }
     }
 
@@ -860,8 +861,8 @@ fn assert_bad_locations(command: impl Fn() -> Command) {
 
 const ALPHABET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
-// The encoder only emits the six required fields. Keep the fixture's dynamic
-// endpoint and pin while adding an extension and rebuilding both checksums.
+// Frame an extension tag the encoder does not emit, keeping the fixture's
+// dynamic endpoint and pin and rebuilding both checksums.
 fn with_card_field(card: &str, tag: u8) -> String {
     let (hrp, data) = card
         .rsplit_once('1')

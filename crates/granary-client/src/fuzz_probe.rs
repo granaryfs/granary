@@ -117,10 +117,11 @@ pub fn metrics_labels_probe(data: &[u8]) {
 /// One byte beyond the decoder's raw input cap, to exercise overflow refusal.
 pub const CONNECTION_CARD_DECODE_MAX_BYTES: usize = granary_net::connection_card::CARD_RAW_MAX + 1;
 
-/// Exercise the shared connection card decoder on raw and checksummed input.
+/// Exercise configured volume names and the shared connection card decoder.
 ///
 /// # Panics
 /// Panics if the shared probe finds a canonical-form or round-trip violation.
 pub fn connection_card_decode_probe(data: &[u8]) {
+    let _ = crate::ConfiguredVolume::parse(data);
     granary_net::connection_card::connection_card_decode_probe(data);
 }

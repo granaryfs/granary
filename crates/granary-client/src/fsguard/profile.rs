@@ -15,7 +15,7 @@ use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::{Mode, fchmod};
 use nix::unistd::fsync;
 
-use super::{at, check_sole_regular, open_directory};
+use super::{at, check_owner_mode, check_sole_regular, open_directory};
 use crate::custody::{refuse_granting_acl_on_fd, refuse_granting_directory_acl_on_fd};
 use crate::lock::LockedFile;
 use crate::profile_store::{ProfileLocation, ProfileStoreError};
@@ -421,22 +421,6 @@ fn check_regular(file: &File, meta: &Metadata, path: &Path, euid: u32) -> io::Re
     check_sole_regular(meta, path, "a profile store file")?;
     check_owner_mode(meta, euid, 0o077)?;
     refuse_granting_acl_on_fd(file.as_fd(), path, "a profile store file").map_err(io::Error::other)
-}
-
-fn check_owner_mode(meta: &Metadata, euid: u32, forbidden_mode: u32) -> io::Result<()> {
-    if meta.uid() != euid {
-        return Err(io::Error::other(format!(
-            "entry is owned by uid {}, expected {euid}",
-            meta.uid()
-        )));
-    }
-    let mode = meta.mode() & 0o777;
-    if mode & forbidden_mode != 0 {
-        return Err(io::Error::other(format!(
-            "permissions {mode:03o} grant unsafe access to group or other"
-        )));
-    }
-    Ok(())
 }
 
 fn unsafe_location(path: &Path, reason: &(impl ToString + ?Sized)) -> ProfileStoreError {
