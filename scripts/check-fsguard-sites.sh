@@ -1003,8 +1003,7 @@ EXPECTED_CLI_LICENSED_SITES=61
 # is a bare integer. A search for the client's path or package name
 # therefore cannot discover that count constant.
 #
-# THE COUNT IS PER-CRATE AND MUST STAY PER-CRATE. It splits
-# 208 client / 46 cli, with a workspace total of 254. An
+# THE COUNT IS PER-CRATE AND MUST STAY PER-CRATE. An
 # implementation that compared a SUM would accept a wrong split. One
 # `report_count` call per row, never one over the total.
 #

@@ -20,6 +20,7 @@ pub mod encoding;
 pub mod enrollment;
 pub mod grainsource;
 pub mod hash;
+pub mod history_point;
 pub mod identity;
 pub mod intent;
 pub mod manifest;

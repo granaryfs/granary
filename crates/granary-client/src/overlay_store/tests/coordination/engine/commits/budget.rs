@@ -5,6 +5,7 @@ use super::takeover::sends;
 use super::*;
 use granary_core::retained_submission::{self as retained, Phase, Submission};
 
+pub(super) mod long_history;
 mod outage_window;
 
 #[derive(Default)]
@@ -78,7 +79,7 @@ pub(super) fn publication_hex(publication: [u8; 16]) -> String {
     encoded
 }
 
-fn outcome(result: &crate::PublicationResult) -> String {
+pub(super) fn outcome(result: &crate::PublicationResult) -> String {
     match &result.outcome {
         PublicationOutcome::Landed(_) => "Landed".to_owned(),
         other => format!("{other:?}"),
@@ -2028,11 +2029,13 @@ async fn commit_lands_after_more_failed_dispatch_probes_than_a_record_holds() {
                 .unwrap()
                 .0;
             let slots = crate::recovery::candidate_seqs(&before);
-            // A run probes each candidate position, then the whole published
-            // chain to merge, then the positions of the new record.
+            // A run probes each candidate position, then the published chain to
+            // merge, then the positions of the new record. The first run saves
+            // the verified chain, so later runs read only its head.
+            let chain = if run == 0 { head } else { 1 };
             let failing = f.remote.probes.load(Ordering::Relaxed)
                 + u64::try_from(slots.len()).unwrap()
-                + head
+                + chain
                 + 1;
             f.remote.failed_probe.store(failing, Ordering::Relaxed);
             let result = drive(&f, &lane, &mut Delay).await;

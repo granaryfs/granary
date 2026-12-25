@@ -257,13 +257,14 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
     };
     let mut conflict = false;
     if !progress.fenced {
-        let head = super::preparation::verify_base(remote, &volume, keys)
-            .await?
-            .into_state();
         let mut journal = RecoveryJournal::new(store, remote, keys);
         if let Some(secure) = conflict_secure.as_mut() {
             journal = journal.report_conflicts_with(&mut **secure);
         }
+        let head =
+            super::preparation::verify_base(remote, &mut journal, &record.scope, &volume, keys)
+                .await?
+                .into_state();
         conflict = match journal
             .rebase_manifest(&record.frozen, head.parent, head.seq)
             .await

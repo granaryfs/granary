@@ -352,20 +352,30 @@ fn overlay_custody_refusal_preserves_terminal_and_reports_a_closed_event() {
 fn overlay_reconcile_settles_without_output_or_credentials() {
     assert_overlay_reconcile_settles(
         false,
+        false,
         "gran overlay reconcile: no publications directory for the selected scope; settled with no retained records\n",
     );
 }
 
 #[test]
 fn overlay_reconcile_settles_silently_with_complete_publication() {
-    assert_overlay_reconcile_settles(true, "");
+    assert_overlay_reconcile_settles(true, false, "");
+}
+
+#[test]
+fn overlay_reconcile_settles_beside_an_unusable_history() {
+    assert_overlay_reconcile_settles(true, true, "");
 }
 
 #[expect(
     clippy::unwrap_used,
     reason = "construct a private overlay and retained publication test fixture"
 )]
-fn assert_overlay_reconcile_settles(retain_publication: bool, expected_stderr: &str) {
+fn assert_overlay_reconcile_settles(
+    retain_publication: bool,
+    unusable_history: bool,
+    expected_stderr: &str,
+) {
     use granary_client::{Store, discard_overlay};
     use granary_core::{
         overlay_discard::{Outcome, hex, parse_hex},
@@ -387,6 +397,9 @@ fn assert_overlay_reconcile_settles(retain_publication: bool, expected_stderr: &
         .map_or_else(|| hex(&[0x11; 32]), |record| record.scope.digest().unwrap());
     let digest = parse_hex(&scope).unwrap();
     plant_overlay(&root, &scope, false);
+    if unusable_history {
+        fs::write(root.join("history"), b"foreign").unwrap();
+    }
     let volume = VolumeName::from_bytes(b"vol").unwrap();
     if let Some(record) = &record {
         let uid = fs::symlink_metadata(&root).unwrap().uid();

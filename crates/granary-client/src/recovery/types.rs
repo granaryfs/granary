@@ -10,6 +10,7 @@ use granary_core::{
     clock::Clock,
     grainsource::GrainSource,
     hash::GrainId,
+    history_point::{HistoryBinding, HistoryPoint},
     retained_submission::{Completion, MAX_CANDIDATES, Scope, Submission},
     root::VolumeName,
     rootstore::{RootStore, RootStoreError},
@@ -164,6 +165,7 @@ impl AuthorityTransport for HttpStore {
 
 /// Full-generation barriers under one exclusive owner. A failed mutation must
 /// poison the handle; only a fresh handle and a synced load may resume it.
+/// The history point is optional and exempt from both rules.
 pub trait PublicationJournal: GrainSource {
     /// Check the caller's remaining budget before reserving a publish attempt.
     /// # Errors
@@ -247,6 +249,32 @@ pub trait PublicationJournal: GrainSource {
         generation: u64,
         record: &Submission,
     ) -> impl Future<Output = Result<(), PublicationStoreError>>;
+    /// The scheduling clock of this journal's caller. It spaces the saves of
+    /// the history point.
+    fn now(&self) -> tokio::time::Instant;
+    /// Load the last recorded version for `binding`. A point that cannot be
+    /// read is no point. A mount skips the file while another read is running.
+    /// Like `replace`, this blocks on file operations in `PublicationStore`
+    /// and `RecoveryJournal`.
+    /// # Cancellation safety
+    /// Dropping the future cannot interrupt a blocking file operation.
+    fn load_history(
+        &mut self,
+        binding: HistoryBinding,
+    ) -> impl Future<Output = Option<HistoryPoint>>;
+    /// Remember the checked `point` for `binding` and try to replace its
+    /// file. The caller has checked `point` and every version before it.
+    /// A failed write leaves the point in memory and the journal usable.
+    /// Like `replace`, this blocks on file operations in `PublicationStore`
+    /// and `RecoveryJournal`.
+    /// # Cancellation safety
+    /// Dropping the future cannot interrupt a blocking file operation. On a
+    /// mount, an offloaded write may finish after the future is dropped.
+    fn put_history(
+        &mut self,
+        binding: HistoryBinding,
+        point: HistoryPoint,
+    ) -> impl Future<Output = ()>;
     /// Returns the journal's verified set for structure-only reconstruction.
     /// The merged candidate may reference only verified or head-mapped objects.
     /// `None`, the default, keeps the whole verified closure walk.
@@ -299,6 +327,15 @@ impl PublicationJournal for PublicationStore<'_> {
     }
     async fn replace(&mut self, g: u64, r: &Submission) -> Result<(), PublicationStoreError> {
         self.replace(g, r)
+    }
+    fn now(&self) -> tokio::time::Instant {
+        crate::SyncRuntime::now(&crate::TokioSyncRuntime)
+    }
+    async fn load_history(&mut self, binding: HistoryBinding) -> Option<HistoryPoint> {
+        self.history().load(binding)
+    }
+    async fn put_history(&mut self, binding: HistoryBinding, point: HistoryPoint) {
+        self.history().put(binding, point);
     }
 }
 

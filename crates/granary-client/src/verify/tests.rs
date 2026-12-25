@@ -370,14 +370,31 @@ fn findings_that_cannot_be_written_exit_two_with_the_reason() {
     assert_eq!(err.lines().count(), 1, "{err:?}");
 }
 
-#[test]
-fn a_clean_store_exits_zero() {
+/// Creates a store with one healthy object for the exit-status tests.
+fn store_with_healthy_object() -> ScratchDir {
     let dir = ScratchDir::new();
     crate::store::Store::open(&dir.0).unwrap_or_else(|e| panic!("{e}"));
     write_object(&dir.0, b"one healthy object");
+    dir
+}
+
+#[test]
+fn a_clean_store_exits_zero() {
+    let dir = store_with_healthy_object();
     let (code, out, _err) = run_capture(&dir.0);
     assert_eq!(code, 0);
     assert!(out.is_empty());
+}
+
+/// The history record is no part of what verify reads, whatever is there.
+#[test]
+fn a_store_with_an_unusable_history_exits_zero() {
+    for case in crate::store::UNUSABLE {
+        let dir = store_with_healthy_object();
+        let _planted = crate::store::plant_unusable(&dir.0, case);
+        let (code, out, err) = run_capture(&dir.0);
+        assert_eq!((code, out.as_str()), (0, ""), "{case}: {err}");
+    }
 }
 
 /// Degenerate construction: `objects/` exists but is a REGULAR FILE,

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{OverlayDisk, OverlayIo, Store};
+use granary_core::history_point::{HistoryBinding, HistoryPoint};
 use granary_core::overlay_journal::{self as journal, JournalHeader, Record};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 
@@ -76,6 +77,15 @@ impl PublicationJournal for DiskJournal<'_> {
         self.publications.replace(generation, record)?;
         *self.durable.lock().unwrap() = Some(record.clone());
         Ok(())
+    }
+    fn now(&self) -> tokio::time::Instant {
+        self.publications.now()
+    }
+    async fn load_history(&mut self, binding: HistoryBinding) -> Option<HistoryPoint> {
+        self.publications.load_history(binding).await
+    }
+    async fn put_history(&mut self, binding: HistoryBinding, point: HistoryPoint) {
+        self.publications.put_history(binding, point).await;
     }
 }
 

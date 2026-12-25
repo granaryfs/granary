@@ -101,6 +101,11 @@ impl TrustedKeys {
         self.keys.is_empty()
     }
 
+    /// The raw public keys of the set, in no particular order.
+    pub fn publics(&self) -> impl Iterator<Item = [u8; PUBLIC_KEY_LEN]> {
+        self.keys.iter().map(|(_, public)| *public)
+    }
+
     fn public_for(&self, id: &[u8; KEY_ID_LEN]) -> Option<&[u8; PUBLIC_KEY_LEN]> {
         self.keys
             .iter()

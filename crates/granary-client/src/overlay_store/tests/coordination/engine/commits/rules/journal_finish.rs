@@ -4,6 +4,8 @@
 use super::*;
 use granary_core::root;
 
+mod history_point;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LandedSelection {
     Exact,
@@ -266,10 +268,7 @@ fn check_landed_dirty(relation: LandedSelection, registered: bool) {
 }
 
 fn suffix_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
+    crate::overlay_test_support::current_thread_runtime()
 }
 
 struct SuffixRecovery {
@@ -280,6 +279,7 @@ struct SuffixRecovery {
 }
 
 impl SuffixRecovery {
+    /// Reopens the carrier without running startup against it.
     fn reopen(fixture: Fixture) -> Self {
         let (scratch, io, remote, local) = fixture.reload_carrier();
         Self {
@@ -290,12 +290,15 @@ impl SuffixRecovery {
         }
     }
 
+    /// Runs recovery with the fixture's writer and the requested consent.
     fn recover(
         &self,
         runtime: &tokio::runtime::Runtime,
         take_over: bool,
         faults: FaultControl,
     ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
+        // The command also reads the scheduling clock outside its futures.
+        let _context = runtime.enter();
         recovery_outcome(
             &self.scratch,
             &self.io,

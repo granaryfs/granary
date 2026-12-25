@@ -82,7 +82,14 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
     let publication_id = draw(&mut p)?;
     let writer_identity = draw(&mut p)?;
     let operation = draw(&mut p)?;
-    let base = preparation::verify_base(p.transport, &volume, p.publisher_keys).await?;
+    let base = preparation::verify_base(
+        p.transport,
+        &mut *p.journal,
+        &scope,
+        &volume,
+        p.publisher_keys,
+    )
+    .await?;
     let objects = preparation::closure(&mut p, &volume, manifest, None).await?;
     let prepared = crate::publish::prepare_from_state(
         p.transport,
@@ -141,24 +148,11 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
 /// Foreign writer/base, invalid signatures or closure, unresolved publication,
 /// entropy, transport or persistence failure.
 pub async fn begin_exact_publication<T: AuthorityTransport, J: PublicationJournal>(
-    p: RecoveryParts<'_, T, J>,
-    scope: Scope,
-    volume: VolumeName,
-    writer: [u8; 16],
-    bytes: Vec<u8>,
-) -> Result<PublicationResult, RecoveryError> {
-    begin_exact_publication_with_history(p, scope, volume, writer, bytes, None).await
-}
-
-/// Submits the exact prepared root after verifying its parent against the current
-/// head. A prior walk that ended at the same head is not repeated.
-async fn begin_exact_publication_with_history<T: AuthorityTransport, J: PublicationJournal>(
     mut p: RecoveryParts<'_, T, J>,
     scope: Scope,
     volume: VolumeName,
     writer: [u8; 16],
     bytes: Vec<u8>,
-    prior: Option<&preparation::VerifiedHistory>,
 ) -> Result<PublicationResult, RecoveryError> {
     scope.digest()?;
     if p.journal
@@ -175,9 +169,15 @@ async fn begin_exact_publication_with_history<T: AuthorityTransport, J: Publicat
         return Err(RecoveryError::Invalid("exact prepared writer"));
     }
     let status = bootstrap_publication(p.transport, &volume).await?;
-    let base = preparation::verify_base_with_history(p.transport, &volume, p.publisher_keys, prior)
-        .await?
-        .into_state();
+    let base = preparation::verify_base(
+        p.transport,
+        &mut *p.journal,
+        &scope,
+        &volume,
+        p.publisher_keys,
+    )
+    .await?
+    .into_state();
     if doc.seq != base.seq || doc.parent != base.parent {
         return Err(RecoveryError::Invalid("exact prepared parent changed"));
     }
@@ -266,11 +266,11 @@ pub async fn begin_selected_publication<T: AuthorityTransport, J: PublicationJou
         prepared,
         head,
         relation,
-        history,
     } = selected_relation(
         p.transport,
         &mut *p.journal,
         p.publisher_keys,
+        &scope,
         &volume,
         writer,
         &bytes,
@@ -289,15 +289,7 @@ pub async fn begin_selected_publication<T: AuthorityTransport, J: PublicationJou
             Err(RecoveryError::RemoteIntegrity("prepared root ancestry"))
         }
         crate::HeadRelation::NeedsRebase { chain } if chain.is_empty() => {
-            let result = begin_exact_publication_with_history(
-                p,
-                scope,
-                volume,
-                writer,
-                bytes,
-                Some(&history),
-            )
-            .await?;
+            let result = begin_exact_publication(p, scope, volume, writer, bytes).await?;
             report_landing(&result, None);
             Ok(SelectedPublication::Driven(Box::new(result)))
         }
@@ -377,7 +369,6 @@ pub(super) struct SelectedRelation {
     pub(super) prepared: OwnedCandidate,
     pub(super) head: Option<u64>,
     pub(super) relation: crate::HeadRelation,
-    history: preparation::VerifiedHistory,
 }
 
 /// Classify the selected prepared root without creating a publication. The
@@ -386,6 +377,7 @@ pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJourn
     transport: &T,
     journal: &mut J,
     keys: &granary_store::crypto::TrustedKeys,
+    scope: &Scope,
     volume: &VolumeName,
     writer: [u8; 16],
     bytes: &[u8],
@@ -399,9 +391,9 @@ pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJourn
     }
     let prepared = OwnedCandidate::new(volume.as_str(), bytes.to_vec().into())
         .map_err(|_| RecoveryError::Invalid("exact prepared candidate"))?;
-    let (state, history) = preparation::verify_base(transport, volume, keys)
+    let state = preparation::verify_base(transport, journal, scope, volume, keys)
         .await?
-        .into_state_and_history();
+        .into_state();
     let head = state.seq.checked_sub(1);
     let relation = match (state.parent, head) {
         (Some(head_id), Some(head_seq)) => {
@@ -444,7 +436,6 @@ pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJourn
         prepared,
         head,
         relation,
-        history,
     })
 }
 
@@ -1553,8 +1544,14 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                 ));
             }
             let prepared = async {
-                let base =
-                    preparation::verify_base(p.transport, &record.volume, p.publisher_keys).await?;
+                let base = preparation::verify_base(
+                    p.transport,
+                    &mut *p.journal,
+                    &record.scope,
+                    &record.volume,
+                    p.publisher_keys,
+                )
+                .await?;
                 if !same_slot(record, base.target_seq()) {
                     return Err(RecoveryError::Invalid(
                         "unresolved retired candidate is not at target",

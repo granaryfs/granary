@@ -10,6 +10,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::fsguard::{self, MarkerProbe, at, file_identity};
 use crate::lock::LockedFile;
@@ -19,6 +20,11 @@ use granary_core::grainsource::{GrainSource, GrainSourceError};
 use granary_core::hash::GrainId;
 use granary_core::thresh::CHUNKER_SPEC;
 use granary_store::bounds::META_MAX_BYTES;
+
+mod history;
+pub(crate) use history::HistoryArea;
+#[cfg(test)]
+pub(crate) use history::tests::{UNUSABLE, plant_unusable};
 
 /// Store format version (marker file). Bump = migration event.
 pub(crate) const STORE_VERSION: u32 = 1;
@@ -277,14 +283,16 @@ fn read_opened_marker(opened: io::Result<File>) -> Result<Option<String>, StoreE
 
 /// An open store with the exclusive writer lock held (flock via
 /// `File::try_lock`). On drop, `Store::lock` attempts an explicit unlock
-/// before closing the descriptor. Unlock errors are ignored. On Linux and
-/// macOS, close alone can leave the lock held while a child still has an
-/// inherited descriptor open before exec, so an immediate reopen can see
-/// `StoreError::Locked`.
+/// before closing the descriptor, unless a save of the history point still
+/// runs: that save holds the lock until it ends. Unlock errors are ignored.
+/// On Linux and macOS, close alone can leave the lock held while a child
+/// still has an inherited descriptor open before exec, so an immediate reopen
+/// can see `StoreError::Locked`.
 pub struct Store {
     root: PathBuf,
-    directory: File,
-    lock: LockedFile,
+    directory: Arc<File>,
+    lock: Arc<LockedFile>,
+    history: Arc<HistoryArea>,
     pub(crate) publication_poisoned: bool,
     pub(crate) publication_temporary: u64,
     /// Every publication facade opened on this store fails its file syncs.
@@ -653,9 +661,16 @@ impl Store {
         Ok(locked)
     }
 
+    /// The history point of this open store, shared by all its checks.
+    pub(crate) fn history(&self) -> &Arc<HistoryArea> {
+        &self.history
+    }
+
     fn locked(root: PathBuf, directory: File, lock: LockedFile) -> Self {
+        let (directory, lock) = (Arc::new(directory), Arc::new(lock));
         Self {
             root,
+            history: Arc::new(HistoryArea::new(&directory, &lock)),
             directory,
             lock,
             publication_poisoned: false,
@@ -1068,7 +1083,18 @@ fn atomic_write(staging: &File, destination: &File, leaf: &OsStr, bytes: &[u8]) 
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let name = OsStr::new(&unique);
+    atomic_write_named(staging, OsStr::new(&unique), destination, leaf, bytes)
+}
+
+/// Does [`atomic_write`] through the staging name the caller chose. An
+/// existing file of that name is left alone and fails the write.
+fn atomic_write_named(
+    staging: &File,
+    name: &OsStr,
+    destination: &File,
+    leaf: &OsStr,
+    bytes: &[u8],
+) -> io::Result<()> {
     let mut file = at::regular_write(staging, name, Path::new(name), true)?;
     let result = (|| {
         file.write_all(bytes)?;

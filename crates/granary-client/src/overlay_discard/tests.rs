@@ -269,6 +269,21 @@ fn discard_plan_scans_cross_scope_claims_from_held_root() {
     );
 }
 
+/// The history record is no part of an overlay, whatever is there.
+#[test]
+fn discard_works_beside_an_unusable_history() {
+    for case in crate::store::UNUSABLE {
+        let (_scratch, root, _, volume, _) = fixture();
+        let _planted = crate::store::plant_unusable(&root, case);
+        let plan = discard_overlay(&root, [1; 32], &volume, None).unwrap();
+        let tuple = Some((plan.name.writer, plan.name.incarnation));
+        let moved = discard_overlay(&root, [1; 32], &volume, tuple).unwrap();
+        assert_eq!(moved.outcome, Outcome::Moved, "{case}");
+        let again = discard_overlay(&root, [1; 32], &volume, tuple).unwrap();
+        assert_eq!(again.outcome, Outcome::AlreadyArchived, "{case}");
+    }
+}
+
 /// Plant foreign evidence after planning and check the acknowledged discard.
 #[track_caller]
 fn foreign(plant: impl FnOnce(&Path)) {

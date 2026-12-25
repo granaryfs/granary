@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use nix::fcntl::{AT_FDCWD, OFlag, open};
-use nix::sys::stat::{Mode, fchmod};
+use nix::sys::stat::{FchmodatFlags, Mode, fchmodat};
 use nix::unistd::{UnlinkatFlags, mkdir, symlinkat, unlinkat};
 
 /// Identify the directory whose descriptor should reach fsync.
@@ -55,10 +55,16 @@ pub(crate) fn open_fixture(path: &Path, flags: OFlag, mode: libc::mode_t) -> Fil
     .into()
 }
 
-/// Set the exact mode of a file or directory that its owner can read.
+/// Set the exact mode of a fixture file or directory, also of one its owner
+/// cannot open. Follows a symbolic link.
 pub(crate) fn set_mode(path: &Path, mode: libc::mode_t) {
-    let file = open_fixture(path, OFlag::O_RDONLY, 0);
-    fchmod(&file, Mode::from_bits_truncate(mode)).unwrap();
+    fchmodat(
+        AT_FDCWD,
+        path,
+        Mode::from_bits_truncate(mode),
+        FchmodatFlags::FollowSymlink,
+    )
+    .unwrap();
 }
 
 /// Write a whole file, creating it with mode 0600.

@@ -129,6 +129,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "history_point_decode"
+path = "fuzz_targets/history_point_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "enrollment_decode"
 path = "fuzz_targets/enrollment_decode.rs"
 test = false

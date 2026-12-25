@@ -107,6 +107,10 @@ const REGISTRY: &[(&str, Probe)] = &[
         granary_core::testkit::runmarker_decode_probe,
     ),
     (
+        "history_point_decode",
+        granary_core::testkit::history_point_decode_probe,
+    ),
+    (
         "enrollment_decode",
         granary_core::testkit::enrollment_decode_probe,
     ),

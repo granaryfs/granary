@@ -361,6 +361,8 @@ struct Remote {
     /// fails with a transport error; zero fails none.
     probes: AtomicU64,
     probe_delay: Mutex<Option<Duration>>,
+    /// Milliseconds every root probe takes.
+    every_probe_ms: AtomicU64,
     failed_probe: AtomicU64,
     listing_fault: Mutex<Option<RootStoreError>>,
     root_probe_fault: Mutex<Option<RootStoreError>>,
@@ -707,6 +709,7 @@ impl Fixture {
             publish_hold: crate::overlay_store::tests::publish_hold::PublishHold::default(),
             probes: AtomicU64::new(0),
             probe_delay: Mutex::new(None),
+            every_probe_ms: AtomicU64::new(0),
             failed_probe: AtomicU64::new(0),
             listing_fault: Mutex::new(None),
             root_probe_fault: Mutex::new(None),
