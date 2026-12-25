@@ -3,7 +3,10 @@
 
 //! Logical publication ownership; no guard spans transport or writer work.
 
-use super::super::{CommitWalk, PublishedRoot, VerifiedBase, published::readback_refusal};
+use super::super::{
+    CommitWalk, PublishedRoot, VerifiedBase,
+    published::{read_unavailable, readback_refusal},
+};
 use super::{
     Arc, AtomicBool, BTreeMap, Clock, Construction, CoordinationError, Duration, FloorWake,
     GrainId, GrainSource, MonotonicClock, Mutex, Notify, OverlayIo, Reply, RuntimeRng, SyncContent,
@@ -294,6 +297,58 @@ impl RetainedCommit {
     }
 }
 
+impl super::State {
+    /// Retains upload progress only across a transient construction failure.
+    fn settle_construction_uploads(&mut self, failure: Option<&CoordinationError>) {
+        use crate::{AuthorityError, RecoveryError, StatusResponse, StatusServiceReason};
+        use granary_core::rootstore::RootStoreError;
+        let retryable = match failure {
+            Some(
+                CoordinationError::Refused(
+                    "SyncDeadline"
+                    | "SyncCommitUnresolved"
+                    | "SyncCommitRebaseUnavailable"
+                    | "ViewRootUnavailable",
+                )
+                | CoordinationError::Overlay(crate::OverlayError::ContentUnavailable)
+                | CoordinationError::Recovery(RecoveryError::Authority(
+                    AuthorityError::Transport(_)
+                    | AuthorityError::Elapsed
+                    | AuthorityError::Backend(_),
+                )),
+            ) => true,
+            Some(CoordinationError::Recovery(RecoveryError::Preparation(
+                crate::PublishError::Remote(error),
+            ))) => {
+                // An unmapped PUT status is an explicit refusal.
+                !matches!(
+                    error,
+                    RootStoreError::UnexpectedStatus {
+                        operation: "PUT bin" | "PUT meta",
+                        ..
+                    }
+                ) && read_unavailable(error)
+            }
+            Some(CoordinationError::Recovery(RecoveryError::Bootstrap(status))) => matches!(
+                **status,
+                StatusResponse::ServiceUnavailable(StatusServiceReason::Unavailable)
+                    | StatusResponse::Internal
+            ),
+            _ => false,
+        };
+        if !retryable {
+            self.uploads = None;
+        }
+    }
+
+    /// Checks the process-local identity shared by handles for this retained commit.
+    fn holds_commit(&self, observation: &Arc<Mutex<reporting::State>>) -> bool {
+        self.commit
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(&held.observation, observation))
+    }
+}
+
 // Only decision-table refusals qualify. Attempt-local admission failures such
 // as a 429 cannot settle a previously accepted or unknown submission. A lost
 // tuple is removed only by the coordinator's judged durable-lost transition.
@@ -328,15 +383,84 @@ where
     M: MonotonicClock + 'static,
     E: SyncRuntime + 'static,
 {
+    /// Applies an upload update while the engine and the store still recognize the lane.
+    pub(super) fn update_uploads(
+        &self,
+        serial: u64,
+        owns: impl FnOnce(&super::State) -> bool,
+        change: &mut dyn FnMut(&mut crate::publish::uploads::Uploads),
+    ) -> Result<(), crate::PublishError> {
+        self.with_upload_lane(serial, owns, |uploads| {
+            change(
+                uploads
+                    .as_mut()
+                    .ok_or_else(|| refused("SyncCommitContext"))?,
+            );
+            Ok(())
+        })
+        .map_err(|error| crate::PublishError::Coordination(Box::new(error)))
+    }
+
+    /// Holds the engine lane while checking the store's matching lane and fence.
+    fn with_upload_lane(
+        &self,
+        serial: u64,
+        owns: impl FnOnce(&super::State) -> bool,
+        use_uploads: impl FnOnce(
+            &mut Option<crate::publish::uploads::Uploads>,
+        ) -> Result<(), CoordinationError>,
+    ) -> Result<(), CoordinationError> {
+        self.state
+            .lock()
+            .map_err(|mut poisoned| {
+                poisoned.get_mut().uploads = None;
+                refused("SyncStatePoisoned")
+            })
+            .and_then(|mut state| {
+                if !owns(&state) {
+                    return Err(refused("SyncCommitContext"));
+                }
+                let check_lane = || self.local(|local| local.check_commit_lane(serial));
+                check_lane()?;
+                // Selection can scan the whole plan. Keep the upload state
+                // private until the store has checked for a concurrent fence.
+                use_uploads(&mut state.uploads)?;
+                check_lane()
+            })
+    }
+
+    /// Discards upload progress if this is still the retained lane.
+    fn clear_commit_uploads(&self, lane: &RetainedCommit) {
+        match self.state.lock() {
+            Ok(mut state) if state.holds_commit(&lane.observation) => state.uploads = None,
+            Err(mut poisoned) => poisoned.get_mut().uploads = None,
+            Ok(_) => {}
+        }
+    }
+
     /// Discard construction only while no durable boundary permits submission.
     /// # Errors
     /// A retained candidate, foreign lane, poison or persistence uncertainty.
+    pub(crate) fn discard_commit(&self, capture: CommitCapture) -> Result<(), CoordinationError> {
+        self.discard_commit_inner(capture, None)
+    }
+
+    /// Releases a capture and settles its upload progress.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "disposition consumes the one-shot capture capability"
     )]
-    pub(crate) fn discard_commit(&self, capture: CommitCapture) -> Result<(), CoordinationError> {
-        self.cancel_construction(capture.serial, capture.snapshot.as_deref(), capture.charge)
+    fn discard_commit_inner(
+        &self,
+        capture: CommitCapture,
+        failure: Option<&CoordinationError>,
+    ) -> Result<(), CoordinationError> {
+        self.cancel_construction(
+            capture.serial,
+            capture.snapshot.as_deref(),
+            capture.charge,
+            failure,
+        )
     }
     /// Reconstruct the process-local lane using only the durable journal and
     /// retained candidate. Sync admission was closed during engine attachment.
@@ -401,6 +525,7 @@ where
             })
         })?;
         state.commit = Some(lane.clone());
+        state.uploads = None;
         state.commit_workspace = Some(workspace);
         Ok(lane)
     }
@@ -462,6 +587,7 @@ where
         self.begin_commit_inner(options, false, None, false).await
     }
 
+    /// Closes admission and captures the commit once the sync queue drains.
     async fn begin_commit_inner(
         self: &Arc<Self>,
         options: SyncOptions,
@@ -481,28 +607,40 @@ where
         // Each backoff ends in a poll: the last one too, before the refusal.
         for attempt in 0..=crate::STARTUP_ATTEMPTS {
             if self.runtime.now() >= deadline {
-                self.cancel_construction(serial, None, 0)?;
-                return Err(refused("SyncDeadline"));
+                let error = refused("SyncDeadline");
+                self.cancel_construction(serial, None, 0, Some(&error))?;
+                return Err(error);
             }
-            if self.local(|local| Ok(local.sync_queue_empty()))? {
+            let drained = self
+                .local(|local| Ok(local.sync_queue_empty()))
+                .inspect_err(|error| {
+                    let _ = self.cancel_construction(serial, None, 0, Some(error));
+                })?;
+            if drained {
                 let (capture, charge, snapshot) = match self
                     .local(|local| local.capture_commit(serial, options.workspace_bytes, snapshot))
                 {
                     Ok(seal) => seal,
                     Err(error) => {
-                        let _ = self.cancel_construction(serial, None, 0);
+                        let _ = self.cancel_construction(serial, None, 0, Some(&error));
                         return Err(error);
                     }
                 };
                 let snapshot = snapshot.map(Arc::new);
                 if let Err(error) = self.record_capture(serial, charge, snapshot.as_ref()) {
-                    let _ = self.cancel_construction(serial, snapshot.as_deref(), charge);
+                    let _ =
+                        self.cancel_construction(serial, snapshot.as_deref(), charge, Some(&error));
                     return Err(error);
                 }
                 let instance = match self.local(|local| Ok(local.snapshot().instance)) {
                     Ok(instance) => instance,
                     Err(error) => {
-                        let _ = self.cancel_construction(serial, snapshot.as_deref(), charge);
+                        let _ = self.cancel_construction(
+                            serial,
+                            snapshot.as_deref(),
+                            charge,
+                            Some(&error),
+                        );
                         return Err(error);
                     }
                 };
@@ -519,7 +657,7 @@ where
                     .fault("sync.commit", "captured", serial, None, "none")
                     .await
                 {
-                    self.discard_commit(capture)?;
+                    self.discard_commit_inner(capture, Some(&error))?;
                     return Err(error);
                 }
                 return Ok(capture);
@@ -538,12 +676,14 @@ where
                 .await
                 .is_err()
             {
-                self.cancel_construction(serial, None, 0)?;
-                return Err(refused("SyncDeadline"));
+                let error = refused("SyncDeadline");
+                self.cancel_construction(serial, None, 0, Some(&error))?;
+                return Err(error);
             }
         }
-        self.cancel_construction(serial, None, 0)?;
-        Err(refused("SyncCommitUnresolved"))
+        let error = refused("SyncCommitUnresolved");
+        self.cancel_construction(serial, None, 0, Some(&error))?;
+        Err(error)
     }
 
     /// Close the commit lane for a construction, recording a supervised
@@ -556,10 +696,10 @@ where
         latched: bool,
         workspace: u64,
     ) -> Result<u64, CoordinationError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| refused("SyncStatePoisoned"))?;
+        let mut state = self.state.lock().map_err(|mut poisoned| {
+            poisoned.get_mut().settle_construction_uploads(None);
+            refused("SyncStatePoisoned")
+        })?;
         #[cfg(test)]
         if let Some(hook) = self
             .before_close_for_construction
@@ -569,13 +709,25 @@ where
         {
             hook();
         }
-        let workspace = WorkspaceLease::new(&self.workspace_ledger, workspace)?;
-        let serial = if latched {
-            self.local(WritableStore::close_sync_admission_unless_latched)?
-        } else {
-            self.local(WritableStore::close_sync_admission)?
-        };
+        let closed = WorkspaceLease::new(&self.workspace_ledger, workspace).and_then(|workspace| {
+            let serial = if latched {
+                self.local(WritableStore::close_sync_admission_unless_latched)?
+            } else {
+                self.local(WritableStore::close_sync_admission)?
+            };
+            Ok((workspace, serial))
+        });
+        let (workspace, serial) = closed.inspect_err(|error| {
+            if !state.constructing_commit && state.commit.is_none() {
+                state.settle_construction_uploads(Some(error));
+            }
+        })?;
         state.constructing_commit = true;
+        if latched {
+            state.uploads.get_or_insert_with(Default::default);
+        } else {
+            state.uploads = None;
+        }
         state.commit_workspace = Some(workspace);
         if let Some(owner) = owner {
             // An owner opens one construction; its serial is set only here.
@@ -628,26 +780,37 @@ where
             .ok()
             .and_then(|state| state.lost_construction(&owner.operation, serial));
         if let Some((snapshot, charge)) = held {
-            let _ = self.cancel_construction(serial, snapshot.as_deref(), charge);
+            let _ = self.cancel_construction(serial, snapshot.as_deref(), charge, None);
         }
     }
 
     /// Release construction `serial` only while no durable boundary permits
-    /// submission; a refused cancellation leaves the construction held.
+    /// submission and settle its upload progress before another lane can
+    /// open. A refused cancellation leaves the construction held.
     fn cancel_construction(
         &self,
         serial: u64,
         snapshot: Option<&crate::SyncBoundary>,
         charge: u64,
+        failure: Option<&CoordinationError>,
     ) -> Result<(), CoordinationError> {
         let _wake = FloorWake(&self.floor_changed);
         // The state lock spans the lane's release, so no other construction
         // closes the lane before this one's records are cleared.
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| refused("SyncStatePoisoned"))?;
-        self.local(|local| local.cancel_unsent_commit(serial, snapshot, charge))?;
+        let mut state = self.state.lock().map_err(|mut poisoned| {
+            poisoned.get_mut().settle_construction_uploads(None);
+            refused("SyncStatePoisoned")
+        })?;
+        let cancelled = self.local(|local| local.cancel_unsent_commit(serial, snapshot, charge));
+        if cancelled.is_ok()
+            || state
+                .construction
+                .as_ref()
+                .is_some_and(|owner| owner.serial == serial)
+        {
+            state.settle_construction_uploads(failure.filter(|_| cancelled.is_ok()));
+        }
+        cancelled?;
         state.release_construction(serial);
         Ok(())
     }
@@ -687,7 +850,7 @@ where
             .runtime
             .blocking(move || {
                 if let Err(error) = verified {
-                    let _ = engine.discard_commit(capture);
+                    let _ = engine.discard_commit_inner(capture, Some(&error));
                     return Err(error);
                 }
                 engine.retain_commit_owned(capture, &record, mapped, operation_id)
@@ -697,7 +860,7 @@ where
             // The closure was lost with its capture. As on a refused
             // retention, a durable boundary or poison refuses this release and
             // retains the lane for restart reconciliation.
-            let _ = self.cancel_construction(serial, snapshot.as_deref(), charge);
+            let _ = self.cancel_construction(serial, snapshot.as_deref(), charge, None);
             #[cfg(test)]
             self.retention_panics(super::RetentionPanic::AfterLostRetention);
             return Err(refused("SyncMaterializationLost"));
@@ -705,6 +868,7 @@ where
         retained
     }
 
+    /// Retains the verified candidate and transfers the construction's lane to it.
     fn retain_commit_owned(
         &self,
         capture: CommitCapture,
@@ -735,7 +899,7 @@ where
                 // An absent boundary proves that no submission was eligible.
                 // A durable boundary or poison refuses this cleanup and retains
                 // the lane for restart reconciliation.
-                let _ = self.discard_commit(capture);
+                let _ = self.discard_commit_inner(capture, Some(&error));
                 Err(error)
             }
         }
@@ -972,12 +1136,16 @@ where
         if rejected && let Ok(mut state) = lane.observation.lock() {
             state.refusal = Some(crate::FailureClass::Refused);
         }
+        if rejected {
+            self.clear_commit_uploads(lane);
+        }
         result?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| refused("SyncStatePoisoned"))?;
         state.commit = None;
+        state.uploads = None;
         state.commit_workspace = None;
         Ok(())
     }
@@ -1593,7 +1761,17 @@ where
                 local.bind_mount(pin);
             }
             Ok(change)
-        })?;
+        });
+        if change.is_ok()
+            || matches!(
+                change,
+                Err(CoordinationError::Overlay(crate::OverlayError::Conflict))
+            )
+        {
+            state.uploads = None;
+        }
+        let change = change?;
+
         self.local(|local| local.release_engine_graph(state.queue_charge))?;
         state.queue = SyncProjectionQueue::default();
         state.queue_charge = 0;

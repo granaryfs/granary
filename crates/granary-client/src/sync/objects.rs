@@ -795,10 +795,12 @@ pub async fn accept_sync_projection<R: BinStore>(
         now,
         policy,
         capture_error,
+        crate::publish::uploads::UploadContext::default(),
     )
     .await
 }
 
+/// Accepts a commit projection with a complete map and the lane's upload progress.
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit full commit construction seam"
@@ -815,6 +817,7 @@ pub(crate) async fn accept_commit_projection<R: BinStore>(
     now: Timestamp,
     policy: Policy,
     capture_error: impl Fn(CoordinationError) -> PublishError,
+    uploads: crate::publish::uploads::UploadContext<'_>,
 ) -> Result<AcceptedSyncProjection, PublishError> {
     accept_with(
         Build::Incremental,
@@ -830,6 +833,7 @@ pub(crate) async fn accept_commit_projection<R: BinStore>(
         now,
         policy,
         capture_error,
+        uploads,
     )
     .await
 }
@@ -867,10 +871,12 @@ pub(crate) async fn accept_sync_projection_full<R: BinStore>(
         now,
         policy,
         capture_error,
+        crate::publish::uploads::UploadContext::default(),
     )
     .await
 }
 
+/// Builds and accepts the captured closure against the supplied map state.
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit captured base and closure seam inputs"
@@ -889,6 +895,7 @@ async fn accept_with<R: BinStore>(
     now: Timestamp,
     policy: Policy,
     capture_error: impl Fn(CoordinationError) -> PublishError,
+    uploads: crate::publish::uploads::UploadContext<'_>,
 ) -> Result<AcceptedSyncProjection, PublishError> {
     let SyncObjectSelection { selected, orphaned } = selected.into();
     check_selection(boundary, &selected, &orphaned)?;
@@ -937,6 +944,7 @@ async fn accept_with<R: BinStore>(
         &extra,
         &tree.reuse,
         crate::publish::ReaderBudget::Unchecked,
+        uploads,
     )
     .await?;
     Ok(AcceptedSyncProjection {

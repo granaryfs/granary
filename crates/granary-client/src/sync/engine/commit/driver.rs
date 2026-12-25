@@ -16,6 +16,7 @@ use crate::{
     PublicationResult, PublicationStoreError, PublicationStoreErrorKind, PublishResponse,
     RecoveryDelay, RecoveryError, RecoveryIntent, RecoveryParts, ServiceReason,
     http_store::seam_deadline,
+    publish::uploads::{UploadAccess, UploadContext, Uploads},
     recovery::{
         CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS, backed_exemptions,
     },
@@ -238,6 +239,7 @@ where
         if ended {
             let observation = lane.observation.clone();
             state.commit = None;
+            state.uploads = None;
             state.commit_workspace = None;
             let answer = match &result {
                 Ok(()) => refusal,
@@ -602,6 +604,7 @@ where
         self.construct_commit_inner(options, secure, true)
     }
 
+    /// Supervises commit construction and reports its result to the caller.
     fn construct_commit_inner(
         self: &Arc<Self>,
         options: SyncOptions,
@@ -687,6 +690,7 @@ where
         .with_current_subscriber()
     }
 
+    /// Constructs and retains a candidate under the supervisor's ownership.
     async fn construct_owned(
         self: &Arc<Self>,
         options: SyncOptions,
@@ -704,6 +708,7 @@ where
                 options.workspace_bytes,
                 publication,
                 owner.operation,
+                latched.then_some(capture.serial),
             )
             .await;
         match result {
@@ -712,18 +717,20 @@ where
                     .await
             }
             Err(error) => {
-                self.discard_commit(capture)?;
-                Err(error)
+                self.discard_commit_inner(capture, Some(&error))?;
+                Err(commit_bootstrap_refusal(error))
             }
         }
     }
 
+    /// Accepts captured objects with the construction's upload progress and builds its submission.
     async fn construct_candidate(
         self: &Arc<Self>,
         capture: &CommitCapture,
         budget: u64,
         publication: [u8; 16],
         operation: [u8; 16],
+        upload_serial: Option<u64>,
     ) -> Result<(Submission, std::collections::BTreeSet<GrainId>), CoordinationError> {
         #[cfg(test)]
         self.retention_panics(super::super::RetentionPanic::Constructing);
@@ -741,7 +748,15 @@ where
             observed: false,
         });
         let (mut accepted, _) = self
-            .accept_boundary(boundary, budget, &reply, capture.deadline, &queue, true)
+            .accept_boundary(
+                boundary,
+                budget,
+                &reply,
+                capture.deadline,
+                &queue,
+                true,
+                upload_serial,
+            )
             .await?;
         let mapped = accepted
             .accepted
@@ -834,7 +849,7 @@ where
             crate::bootstrap_publication(self.remote.as_ref(), &doc.volume),
         )
         .await?
-        .map_err(|_| refused("SyncCommitBootstrap"))?;
+        .map_err(CoordinationError::Recovery)?;
         let request = RequestIdentity {
             epoch: status.observation().epoch.to_bytes(),
             operation,
@@ -883,6 +898,7 @@ where
             .await
     }
 
+    /// Drives a retained commit with exclusive ownership of its submission.
     pub(crate) async fn drive_commit_for(
         self: &Arc<Self>,
         lane: &RetainedCommit,
@@ -933,6 +949,20 @@ where
                 state.retry_unavailable = true;
             }
         });
+        if matches!(
+            result,
+            Err(CoordinationError::Fenced { .. }
+                | CoordinationError::CommitFenced { .. }
+                | CoordinationError::Refused(
+                    "IntentPersistencePoisoned"
+                        | "SyncMediatorPoisoned"
+                        | "SyncStatePoisoned"
+                        | "SyncCommitContext"
+                )
+                | CoordinationError::Overlay(crate::OverlayError::Poisoned))
+        ) {
+            self.clear_commit_uploads(lane);
+        }
         observation.finish(&result);
         result.map(|(result, _)| result)
     }
@@ -952,6 +982,68 @@ where
             .attempts;
         let charged = CommitAttemptBudget::new(attempts, record).charged_attempts(attempts, record);
         Ok(charged < u64::from(DISPATCH_ATTEMPTS))
+    }
+
+    /// Accepts verified rebase inputs on a worker that shares the commit driver.
+    ///
+    /// # Cancellation safety
+    /// Dropping the caller's wait closes the worker's channel. The worker
+    /// checks cancellation before a bin PUT and keeps the driver until it exits.
+    async fn accept_rebased(
+        self: Arc<Self>,
+        serial: u64,
+        observation: Arc<Mutex<super::reporting::State>>,
+        input: crate::recovery::RebaseInput,
+        deadline: tokio::time::Instant,
+        use_uploads: bool,
+    ) -> Result<crate::publish::AcceptedManifest, crate::PublishError> {
+        let driver = DriverGuard::share(&self.commit_driver, &self.floor_changed);
+        let (worker, drive) = tokio::sync::watch::channel(());
+        let engine = self.clone();
+        let result = self
+            .runtime
+            .blocking_async(move || async move {
+                use std::future::Future as _;
+                let _driver = driver;
+                let update = |change: &mut dyn FnMut(&mut Uploads)| {
+                    engine.update_uploads(serial, |state| state.holds_commit(&observation), change)
+                };
+                let stopped =
+                    || crate::PublishError::Coordination(Box::new(refused("SyncDeadline")));
+                let check_put = || {
+                    let lane_checked = engine.with_upload_lane(
+                        serial,
+                        |state| state.holds_commit(&observation),
+                        |_| Ok(()),
+                    );
+                    if worker.is_closed() {
+                        return Err(stopped());
+                    }
+                    super::super::check_object_attempt(engine.runtime.as_ref(), deadline, None)
+                        .map_err(|_| stopped())?;
+                    lane_checked.map_err(|error| crate::PublishError::Coordination(Box::new(error)))
+                };
+                let content = LocalContent(engine.content.as_ref());
+                let uploads = UploadContext {
+                    access: use_uploads.then_some(&update as UploadAccess<'_>),
+                    check_put: Some(&check_put),
+                };
+                let mut closed = std::pin::pin!(worker.closed());
+                let mut accept =
+                    std::pin::pin!(input.accept(engine.remote.as_ref(), &content, uploads));
+                std::future::poll_fn(|cx| {
+                    if closed.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(Err(stopped()));
+                    }
+                    accept.as_mut().poll(cx)
+                })
+                .await
+            })
+            .await;
+        drop(drive);
+        result.map_err(|_| {
+            crate::PublishError::Coordination(Box::new(refused("SyncMaterializationLost")))
+        })?
     }
 
     /// Drives a retained publication under the lane's deadline and retry policy.
@@ -974,9 +1066,7 @@ where
             .state
             .lock()
             .map_err(|_| refused("SyncStatePoisoned"))?
-            .commit
-            .as_ref()
-            .is_some_and(|retained| Arc::ptr_eq(&retained.observation, &lane.observation));
+            .holds_commit(&lane.observation);
         if !retained {
             // A fenced store reports its fence first, as the record's load does.
             self.local(|local| local.check_commit_lane(lane.serial))?;
@@ -1031,6 +1121,36 @@ where
             | CommitDrive::Start(intent)
             | CommitDrive::Background(intent) => intent,
         };
+        let use_uploads = if matches!(drive, CommitDrive::Background(_) | CommitDrive::Mount(_)) {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| refused("SyncStatePoisoned"))?;
+            if !state.holds_commit(&lane.observation) {
+                // A fence that arrived during the wait for the driver comes first.
+                self.local(|local| local.check_commit_lane(lane.serial))?;
+                return Err(refused("SyncCommitContext"));
+            }
+            if matches!(drive, CommitDrive::Background(_)) {
+                self.local(|local| {
+                    local.check_commit_lane(lane.serial)?;
+                    state.uploads.get_or_insert_with(Default::default);
+                    Ok(())
+                })?;
+            }
+            state.uploads.is_some()
+        } else {
+            false
+        };
+        let accept = |input| -> std::pin::Pin<Box<dyn Future<Output = _> + Send>> {
+            Box::pin(self.clone().accept_rebased(
+                lane.serial,
+                lane.observation.clone(),
+                input,
+                deadline,
+                use_uploads,
+            ))
+        };
         let mut journal = Journal::new(self, lane, deadline, drive, conflict.clone(), maps.clone());
         let parts = RecoveryParts {
             transport: self.remote.as_ref(),
@@ -1045,12 +1165,18 @@ where
             self.runtime.as_ref(),
             deadline,
             Box::pin(crate::recovery::resume_store_publication(
-                parts, &handle, intent, writer, budget,
+                parts,
+                &handle,
+                intent,
+                writer,
+                budget,
+                Some(&accept),
             )),
         )
         .await?
         .map_err(|error| match error {
             RecoveryError::Refused("SyncDeadline") => refused("SyncDeadline"),
+            RecoveryError::Preparation(error) => super::super::preparation_error(error, false),
             error => CoordinationError::Recovery(error),
         })
         .map_err(|error| self.commit_error(error, lane))?;
@@ -1104,6 +1230,7 @@ where
         }
         let terminal = if result.outcome == PublicationOutcome::Exhausted {
             self.local(|local| local.exhaust_commit(lane.serial, lane.boundary, lane.publication))?;
+            self.clear_commit_uploads(lane);
             Some(CommitResult::Exhausted)
         } else if result.outcome != PublicationOutcome::Unresolved
             && terminal_non_landing(&retained)
@@ -1232,6 +1359,16 @@ where
 
 /// A commit's publication and operation identities and its correlation id.
 pub(super) type CommitIdentities = ([u8; 16], [u8; 16], Option<crate::CorrelationId>);
+
+/// Reports bootstrap failures after construction has settled the upload state.
+pub(super) fn commit_bootstrap_refusal(error: CoordinationError) -> CoordinationError {
+    match error {
+        CoordinationError::Recovery(RecoveryError::Authority(_) | RecoveryError::Bootstrap(_)) => {
+            refused("SyncCommitBootstrap")
+        }
+        other => other,
+    }
+}
 
 /// Draw a commit's identities; a correlation id that cannot be drawn is
 /// reported and goes without.

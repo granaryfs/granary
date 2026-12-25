@@ -108,6 +108,9 @@ pub const MAX_GRAINS_PER_BIN: u32 = 65_536;
 /// not per grain. A policy change re-packs; it does not touch the reader.
 pub const BIN_TARGET_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Packing target for retry bin frames and index entries, excluding the header.
+pub const BIN_RETRY_TARGET_BYTES: u64 = 4 * 1024 * 1024;
+
 /// A PACKER TARGET — client packing policy, never a server cap. 4× under the
 /// server's ingest limit for the same reason `BIN_TARGET_BYTES` sits 4× under
 /// `BIN_MAX_BYTES`: the trigger and the cap move independently.
@@ -552,6 +555,26 @@ pub fn frame_bytes<'a>(bin: &'a [u8], entry: &BinIndexEntry) -> Result<&'a [u8],
 /// (≤ header, > [`FRAME_COMP_MAX`]) — the planner refuses what the encoder
 /// would refuse, before any bytes move.
 pub fn plan_bins(frames: &[FramePlan]) -> Result<Vec<std::ops::Range<usize>>, EncodeBinError> {
+    plan_bins_with_retry_rule(frames, false)
+}
+
+/// Plans retry bins with a 4 MiB target for frames and index entries.
+/// A frame occupies a bin of its own if its compressed bytes and index entry
+/// together exceed the target.
+///
+/// # Errors
+/// Returns the same frame length errors as [`plan_bins`].
+pub fn plan_retry_bins(
+    frames: &[FramePlan],
+) -> Result<Vec<std::ops::Range<usize>>, EncodeBinError> {
+    plan_bins_with_retry_rule(frames, true)
+}
+
+/// Splits frames using the size rule for the selected packing target.
+fn plan_bins_with_retry_rule(
+    frames: &[FramePlan],
+    retry: bool,
+) -> Result<Vec<std::ops::Range<usize>>, EncodeBinError> {
     let mut plans = Vec::new();
     let mut start = 0usize;
     let mut bytes: u64 = 0;
@@ -578,20 +601,8 @@ pub fn plan_bins(frames: &[FramePlan]) -> Result<Vec<std::ops::Range<usize>>, En
                 },
             });
         }
-        // On `count > 0`, which reads as a DEAD guard — and is only
-        // PARTLY so, which is why the reasoning is recorded here
-        // rather than acted on. `count` IS zero on a
-        // real path: at `i == start`, the first frame of every bin
-        // (asserting otherwise fails
-        // `planner_splits_on_target_and_count` immediately). What is
-        // true is weaker: at `i == start`, `bytes` was just reset to 0
-        // and `count` is 0, so both split conditions are already false
-        // and the guard never changes the OUTCOME — given
-        // `MAX_GRAINS_PER_BIN >= 1` and `BIN_TARGET_BYTES >= 1`, which
-        // the static asserts above pin. It stays: it is the only
-        // in-code statement that an empty plan range must never be
-        // pushed, and `plan_bins` promises non-empty plans to a caller
-        // that indexes with them.
+        // A frame can exceed the retry target on its own. The count guard
+        // gives it a bin to itself without emitting an empty range first.
         let count = i - start;
         // The look-ahead term: what this bin WOULD declare with this
         // frame in it. `saturating_add` and not a bare `+` — the sum is
@@ -600,9 +611,15 @@ pub fn plan_bins(frames: &[FramePlan]) -> Result<Vec<std::ops::Range<usize>>, En
         // direction it fails in is the safe one: a saturated total is
         // over the target and closes the bin.
         let would_declare = unpacked.saturating_add(u64::from(frame.unpacked_len));
+        let frame_bytes = u64::from(len) + if retry { BIN_INDEX_ENTRY_LEN as u64 } else { 0 };
+        let packed_limit = if retry {
+            bytes.saturating_add(frame_bytes) > BIN_RETRY_TARGET_BYTES
+        } else {
+            bytes >= BIN_TARGET_BYTES
+        };
         if count > 0
             && (count >= MAX_GRAINS_PER_BIN as usize
-                || bytes >= BIN_TARGET_BYTES
+                || packed_limit
                 || would_declare > BIN_UNPACKED_TARGET_BYTES)
         {
             plans.push(start..i);
@@ -610,7 +627,7 @@ pub fn plan_bins(frames: &[FramePlan]) -> Result<Vec<std::ops::Range<usize>>, En
             bytes = 0;
             unpacked = 0;
         }
-        bytes += u64::from(len);
+        bytes = bytes.saturating_add(frame_bytes);
         unpacked = unpacked.saturating_add(u64::from(frame.unpacked_len));
     }
     if start < frames.len() {

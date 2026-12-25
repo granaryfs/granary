@@ -413,6 +413,70 @@ async fn rebase_deadline_during_novel_grain_verification() {
     );
 }
 
+/// Expiry during packing prevents the rebased candidate's first bin PUT.
+#[tokio::test(start_paused = true)]
+async fn rebase_deadline_during_bin_planning_prevents_the_put() {
+    let (fixture, lane) = lost_race().await;
+    fixture
+        .content
+        .expire_on_has
+        .set(GrainId::of(b"sealed"))
+        .unwrap();
+    let before = fixture.remote.objects.puts.lock().unwrap().len();
+    let result = Box::pin(fixture.engine.drive_commit(
+        &lane,
+        &mut Entropy(80),
+        &mut Delay,
+        RecoveryIntent::ExplicitRecovery,
+        SyncOptions::default(),
+    ))
+    .await;
+    assert!(fixture.content.expired.load(Ordering::Relaxed));
+    assert_eq!(fixture.remote.objects.puts.lock().unwrap().len(), before);
+    assert!(
+        matches!(result, Err(CoordinationError::Refused("SyncDeadline"))),
+        "{result:?}"
+    );
+}
+
+/// A fence during packing prevents a direct rebase from sending its first bin.
+#[tokio::test(start_paused = true)]
+async fn rebase_fence_during_bin_planning_prevents_the_put() {
+    let (fixture, lane) = lost_race().await;
+    assert!(
+        fixture
+            .content
+            .fence_on_has
+            .set((GrainId::of(b"sealed"), fixture.store.clone()))
+            .is_ok()
+    );
+    let before = fixture.remote.objects.puts.lock().unwrap().len();
+    // A direct drive has no upload progress access. Only the PUT check can stop it here.
+    let result = Box::pin(fixture.engine.drive_commit(
+        &lane,
+        &mut Entropy(80),
+        &mut Delay,
+        RecoveryIntent::ExplicitRecovery,
+        SyncOptions::default(),
+    ))
+    .await;
+    let puts = fixture.remote.objects.puts.lock().unwrap();
+    assert!(
+        puts[before..].is_empty(),
+        "PUTs after the fence: {:?}",
+        &puts[before..]
+    );
+    assert!(
+        matches!(
+            result,
+            Err(CoordinationError::Fenced {
+                recorded_generation: None
+            })
+        ),
+        "{result:?}"
+    );
+}
+
 /// Only damaged novel grains need a range read, and a short retry cannot repair them.
 #[tokio::test]
 async fn rebase_requires_intact_local_novel_grains() {

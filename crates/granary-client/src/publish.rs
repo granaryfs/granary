@@ -123,9 +123,7 @@
 //! RSS scales with the NOVEL set of one publish — fine for a delta,
 //! coarse for a first publish of a large tree; streaming the packer is
 //! future work, and `plan_bins` is already the pure seam it needs.
-//! (b) The bin table is scanned linearly to place each new bin's
-//! ordinal (bins per publish × table size). (c) The binmap is rewritten
-//! whole-shard: every shard is re-encoded and re-hashed in memory, but
+//! (b) The binmap is rewritten whole-shard: every shard is re-encoded and re-hashed in memory, but
 //! only shards whose BYTES CHANGED are uploaded — the wire cost is
 //! proportional to the TOUCHED shards, the CPU cost to all of them.
 //! That distinction is load-bearing: `put_meta` is `PutMode::Create`,
@@ -133,11 +131,13 @@
 //! put every bucket unconditionally would send 256 full shards for a
 //! one-grain delta at `prefix_bits = 8` and 4096 at the max width.
 //! Delta/log binmap formats are deferred to Phase 2+.
+//! Each acceptance indexes the current bin table by digest and appends
+//! new digests in order of use.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use granary_core::binfmt::{self, PackedFrame};
+use granary_core::binfmt;
 use granary_core::binmap::{self, SHARD_ENTRY_LEN, SHARD_TARGET_BYTES, ShardEntry};
 use granary_core::binstore::BinStore;
 use granary_core::encoding::{self, DecodeError, ObjectType};
@@ -152,7 +152,7 @@ use granary_core::rootstore::{RefusalKind, RootStore, RootStoreError};
 use granary_core::sheaf::{self, SheafDoc, SheafOp};
 use granary_core::thresh::CHUNKER_SPEC;
 use granary_store::bounds::ROOT_MAX_BYTES;
-use granary_store::codec::{CodecError, GrainCodec};
+use granary_store::codec::CodecError;
 use granary_store::crypto::{self, HeadError, SigningKey, TrustedKeys};
 
 use crate::harvest::{self, FileIdentity, HarvestError, HarvestStats};
@@ -162,6 +162,15 @@ use crate::store::Store;
 #[cfg(feature = "mount-test-fixtures")]
 pub(crate) mod fixtures;
 pub(crate) mod shards;
+pub(crate) mod uploads;
+
+/// Supplies a full test bin table of distinct digests.
+#[cfg(test)]
+pub(crate) fn full_bin_table() -> Vec<[u8; DIGEST_LEN]> {
+    (0..binmap::BIN_TABLE_MAX_BINS)
+        .map(|n| *GrainId::of(&n.to_le_bytes()).digest())
+        .collect()
+}
 pub use shards::Work as BinmapWork;
 
 /// Publisher policy knobs. Not format: every value here is a choice a
@@ -432,6 +441,8 @@ pub enum PublishError {
     /// Internal invariant: the packer produced a bin range the frame
     /// list does not cover.
     BadPlan,
+    /// The writable mount could no longer use its commit lane during preparation.
+    Coordination(Box<crate::CoordinationError>),
     /// Final encoded binmap disagrees with its authenticated base and plan.
     BinmapConstruction,
     /// The volume does not exist yet and its name is in the reserved
@@ -548,6 +559,7 @@ impl std::fmt::Display for PublishError {
             Self::CounterOverflow { what } => write!(f, "{what} has no usable next value"),
             Self::BinmapConstruction => write!(f, "binmap construction integrity failure"),
             Self::BadPlan => write!(f, "internal: bin plan does not cover its frames"),
+            Self::Coordination(error) => error.fmt(f),
             Self::MetadataBudgetExceeded { attempted } => write!(
                 f,
                 "the check of this version reached {attempted} bytes of metadata, over every \
@@ -1315,6 +1327,7 @@ pub(crate) async fn prepare_from_state<R: BinStore, G: GrainSource + ?Sized>(
         &[],
         &BTreeSet::new(),
         readers,
+        uploads::UploadContext::default(),
     )
     .await?;
     drop(accepted.mapped);
@@ -1333,6 +1346,7 @@ pub(crate) async fn prepare_from_state<R: BinStore, G: GrainSource + ?Sized>(
     })
 }
 
+/// Accepts a captured manifest against a fully loaded base.
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit captured object construction inputs"
@@ -1346,6 +1360,7 @@ pub(crate) async fn accept_from_state<R: BinStore, G: GrainSource + ?Sized>(
     now: Timestamp,
     policy: Policy,
     state: RemoteState,
+    uploads: uploads::UploadContext<'_>,
 ) -> Result<AcceptedManifest, PublishError> {
     accept_objects_from_state(
         remote,
@@ -1359,10 +1374,12 @@ pub(crate) async fn accept_from_state<R: BinStore, G: GrainSource + ?Sized>(
         &[],
         &BTreeSet::new(),
         ReaderBudget::Unchecked,
+        uploads,
     )
     .await
 }
 
+/// Accepts a manifest and returns the complete map from a fully loaded base.
 #[expect(
     clippy::too_many_arguments,
     reason = "ordered preparation shared by direct publication and verified recovery"
@@ -1379,6 +1396,7 @@ pub(crate) async fn accept_objects_from_state<R: BinStore, G: GrainSource + ?Siz
     extra: &[GrainId],
     reuse: &BTreeSet<GrainId>,
     readers: ReaderBudget,
+    uploads: uploads::UploadContext<'_>,
 ) -> Result<AcceptedManifest, PublishError> {
     let accepted = accept_loaded_objects(
         remote,
@@ -1392,6 +1410,7 @@ pub(crate) async fn accept_objects_from_state<R: BinStore, G: GrainSource + ?Siz
         extra,
         reuse,
         readers,
+        uploads,
     )
     .await?;
     Ok(AcceptedManifest {
@@ -1419,8 +1438,8 @@ impl AcceptedObjects {
     }
 }
 
+/// Uploads the selected closure and verifies its mappings before uploading metadata.
 #[expect(
-    clippy::too_many_lines,
     clippy::too_many_arguments,
     reason = "ordered captured closure packing shares one acceptance barrier"
 )]
@@ -1436,6 +1455,7 @@ pub(crate) async fn accept_loaded_objects<R: BinStore, G: GrainSource + ?Sized>(
     extra: &[GrainId],
     reuse: &BTreeSet<GrainId>,
     readers: ReaderBudget,
+    uploads: uploads::UploadContext<'_>,
 ) -> Result<AcceptedObjects, PublishError> {
     let vol = volume.as_str();
     let checked = readers == ReaderBudget::Checked;
@@ -1483,81 +1503,14 @@ pub(crate) async fn accept_loaded_objects<R: BinStore, G: GrainSource + ?Sized>(
     // Before the compression below, with only the bins already there.
     check_readers(state.bins.len())?;
 
-    // 4. Pack. Refuse a missing object BEFORE the first upload: a
-    // half-published volume is worse than a refused one.
-    for id in &novel {
-        if !store.has(id) {
-            return Err(PublishError::MissingObject { id: *id });
-        }
-    }
-    let mut codec = GrainCodec::new()?;
-    let mut frames: Vec<PackedFrame> = Vec::with_capacity(novel.len());
-    // The planner's input, pushed in the SAME iteration as the frame it
-    // describes: `FramePlan` carries both lengths, so the compressed
-    // length and the declared decompressed length of one grain cannot
-    // come to be paired with another's.
-    let mut planned: Vec<binfmt::FramePlan> = Vec::with_capacity(novel.len());
-    let mut novel_bytes: u64 = 0;
-    for id in &novel {
-        let bytes = store.get(id)?;
-        if GrainId::of(&bytes) != *id {
-            return Err(PublishError::CorruptMeta { id: *id });
-        }
-        novel_bytes = novel_bytes.saturating_add(bytes.len() as u64);
-        // The grain's own length is what the frame header will declare
-        // (the codec writes it), so it is read here rather than decoded
-        // back out of the frame.
-        let unpacked_len = u32::try_from(bytes.len())
-            .map_err(|_| PublishError::FrameTooLong { len: bytes.len() })?;
-        let frame = codec.compress_grain(&bytes)?;
-        let comp_len = u32::try_from(frame.len())
-            .map_err(|_| PublishError::FrameTooLong { len: frame.len() })?;
-        planned.push(binfmt::FramePlan {
-            comp_len,
-            unpacked_len,
-        });
-        frames.push(PackedFrame { id: *id, frame });
-    }
-    let plans = binfmt::plan_bins(&planned)?;
-    // Again with every planned bin, still before the first upload. A bin the
-    // table already lists is counted twice: its digest is not known yet.
-    check_readers(state.bins.len().saturating_add(plans.len()))?;
-
-    // 5. Upload bins, appending to the bin table as they land.
-    let mut bins = state.bins.clone();
-    let mut new_entries: Vec<ShardEntry> = Vec::with_capacity(novel.len());
-    let mut bins_uploaded: u64 = 0;
-    let mut bin_bytes_uploaded: u64 = 0;
-    for plan in &plans {
-        let group = frames.get(plan.clone()).ok_or(PublishError::BadPlan)?;
-        let bin = binfmt::encode_bin(group)?;
-        let digest = *GrainId::of(&bin).digest();
-        // Ordinals are positions in an APPEND-ONLY table: an existing
-        // digest keeps the position it already has.
-        let ordinal = if let Some(at) = bins.iter().position(|d| *d == digest) {
-            at
-        } else {
-            bins.push(digest);
-            bins.len().saturating_sub(1)
-        };
-        let ordinal = u32::try_from(ordinal).map_err(|_| PublishError::BadPlan)?;
-        // The bin's OWN index is the extent authority — decoded back out
-        // of the bytes that are about to be uploaded, not recomputed.
-        let index = binfmt::decode_bin(&bin).map_err(decode_err("freshly encoded bin"))?;
-        for e in index {
-            new_entries.push(ShardEntry {
-                id: e.id,
-                bin_ordinal: ordinal,
-                offset: e.offset,
-                comp_len: e.comp_len,
-            });
-        }
-        let len = bin.len() as u64;
-        if remote.put_bin(&digest, bin).await? {
-            bins_uploaded = bins_uploaded.saturating_add(1);
-            bin_bytes_uploaded = bin_bytes_uploaded.saturating_add(len);
-        }
-    }
+    let uploads::Uploaded {
+        bins,
+        entries: new_entries,
+        novel_bytes,
+        planned,
+        stored: bins_uploaded,
+        stored_bytes: bin_bytes_uploaded,
+    } = uploads::upload_bins(remote, store, &novel, &state.bins, uploads, check_readers).await?;
 
     // Only verified final bytes may cross the metadata acceptance barrier.
     #[cfg_attr(
@@ -1600,7 +1553,7 @@ pub(crate) async fn accept_loaded_objects<R: BinStore, G: GrainSource + ?Sized>(
             epoch: state.epoch,
             novel_objects: novel.len() as u64,
             novel_bytes,
-            bins_planned: plans.len() as u64,
+            bins_planned: planned,
             bins_uploaded,
             bin_bytes_uploaded,
             shards_total: shard_count as u64,

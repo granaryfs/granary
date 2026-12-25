@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::SyncRuntime as _;
-use crate::overlay_test_support::ReleaseAnswer;
+use crate::overlay_test_support::{ReleaseAnswer, paused_runtime};
 use crate::writable_start::{drive_inner, settle_recovery};
 use granary_core::clock::Clock;
 use granary_core::overlay_ownership::Pending;
@@ -24,14 +24,6 @@ fn release(carrier: &Carrier) -> &Pending {
         .pending
         .iter()
         .find(|p| p.operation == Operation::Release)
-        .unwrap()
-}
-
-fn paused_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
         .unwrap()
 }
 

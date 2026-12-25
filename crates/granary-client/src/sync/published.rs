@@ -16,12 +16,17 @@ use granary_core::root::{RootDoc, VolumeName};
 use granary_core::rootstore::{RootStore, RootStoreError};
 use granary_store::crypto::TrustedKeys;
 
+/// Checks whether a store read failed because the store or transport is unavailable.
+pub(super) fn read_unavailable(error: &RootStoreError) -> bool {
+    is_transport_down(error) || matches!(error, RootStoreError::Unavailable { .. })
+}
+
 /// The refusal for a store error on a readback. A transient failure (a
 /// transport [`is_transport_down`] calls down, or a `429`/`503` the store
 /// shed) is `ViewRootUnavailable`, which a retry can clear; any other answer
 /// is `SyncCommitReadback`.
 pub(super) fn readback_refusal(error: &RootStoreError) -> CoordinationError {
-    if is_transport_down(error) || matches!(error, RootStoreError::Unavailable { .. }) {
+    if read_unavailable(error) {
         refused("ViewRootUnavailable")
     } else {
         refused("SyncCommitReadback")

@@ -68,6 +68,8 @@ struct Content {
     put_conflict: AtomicBool,
     fail_get: AtomicU64,
     expire_on_get: std::sync::OnceLock<GrainId>,
+    expire_on_has: std::sync::OnceLock<GrainId>,
+    fence_on_has: std::sync::OnceLock<(GrainId, Arc<Mutex<WritableStore<SimIo>>>)>,
     expired: AtomicBool,
     objects: Mutex<BTreeMap<GrainId, Vec<u8>>>,
     /// Objects read through `GrainSource::get`.
@@ -98,7 +100,16 @@ struct Content {
 
 type AfterSleep = Box<dyn FnMut() + Send>;
 impl GrainSource for Content {
+    /// Checks local membership, applying any armed deadline or fence first.
     fn has(&self, id: &GrainId) -> bool {
+        if self.expire_on_has.get() == Some(id) {
+            self.expired.store(true, Ordering::Relaxed);
+        }
+        if let Some((grain, store)) = self.fence_on_has.get()
+            && grain == id
+        {
+            let _ = store.lock().unwrap().fence_commit_conflict();
+        }
         self.objects.lock().unwrap().contains_key(id)
     }
     /// Reads a local fixture object, applying any armed read fault first.
@@ -518,7 +529,7 @@ impl SyncRuntime for TrackedRuntime {
             .get_or_insert_with(|| SeededRng::new(0))
             .next_u64()
     }
-    /// Moves past the operation deadline when the selected local read fails.
+    /// Moves past the deadline after the selected membership check or read triggers expiry.
     fn now(&self) -> tokio::time::Instant {
         if self.0.expired.load(Ordering::Relaxed) {
             return TokioSyncRuntime.now() + Duration::from_hours(24);

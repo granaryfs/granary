@@ -27,6 +27,38 @@ use object_store::memory::InMemory;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+/// The attempted bin and its successful storage disposition, if any.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BinPut {
+    pub(crate) digest: [u8; DIGEST_LEN],
+    pub(crate) len: usize,
+    pub(crate) pieces: Vec<GrainId>,
+    pub(crate) stored: Option<bool>,
+}
+
+/// Controls the response to one traced bin PUT.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BinPutFault {
+    Delay(std::time::Duration),
+    Unavailable,
+    Refused,
+    LoseAnswer,
+}
+
+/// Records bin PUTs and controls when they complete.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct BinPuts {
+    pub(crate) attempts: Vec<BinPut>,
+    pub(crate) meta: Vec<GrainId>,
+    pub(crate) bytes_per_sec: Option<usize>,
+    pub(crate) faults: BTreeMap<usize, BinPutFault>,
+    /// Holds the next traced PUT before it reaches the backing store.
+    pub(crate) next_pause: Option<Arc<RangeReadPause>>,
+}
+
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -41,6 +73,8 @@ pub(crate) struct AuthorityState {
     pub(crate) unretried_facades: Vec<usize>,
     /// Every bin range read, as `(bin digest, offset, length)`.
     pub(crate) ranges: Vec<([u8; DIGEST_LEN], u64, u32)>,
+    #[cfg(test)]
+    pub(crate) bin_puts: Option<BinPuts>,
     /// Every metadata object asked for, in order.
     #[cfg(test)]
     pub(crate) meta_reads: Vec<GrainId>,
@@ -55,6 +89,9 @@ pub(crate) struct AuthorityState {
     pub(crate) tick: u64,
     /// Fail the next metadata or bin range read once, as an unavailable store.
     pub(crate) fail_next_read: bool,
+    /// A one-shot failure of the next metadata GET.
+    #[cfg(test)]
+    pub(crate) next_meta_error: Option<RootStoreError>,
     /// How the next bin range read fails once, leaving metadata reads served.
     pub(crate) next_range_fault: Option<RangeFault>,
     #[cfg(test)]
@@ -117,6 +154,9 @@ pub(crate) struct AuthorityState {
     /// request.
     #[cfg(test)]
     pub(crate) pause_clock_on_status: bool,
+    /// Overrides the next publication bootstrap status answer.
+    #[cfg(test)]
+    pub(crate) next_status: Option<Result<StatusResponse, AuthorityError>>,
     /// Answer the next intent registration with this `Retry-After` value.
     #[cfg(test)]
     pub(crate) intent_retry_after: Option<u64>,
@@ -270,7 +310,7 @@ impl RangeReadPause {
     }
     #[expect(
         clippy::unwrap_used,
-        reason = "the fixture mutex is unpoisoned while its generated range read is paused"
+        reason = "the fixture mutex is unpoisoned while the request is paused"
     )]
     pub(crate) async fn wait_for_release(&self) {
         if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -390,12 +430,79 @@ impl BinStore for Authority {
         clippy::unwrap_used,
         reason = "the fixture authority state is unpoisoned before a generated bin write"
     )]
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::cast_precision_loss,
+            reason = "fixture rates and bin lengths fit exactly in f64"
+        )
+    )]
     async fn put_bin(
         &self,
         digest: &[u8; DIGEST_LEN],
         bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
         if self.publish {
+            #[cfg(test)]
+            {
+                let attempt = self.state.lock().unwrap().bin_puts.as_mut().map(|trace| {
+                    let index = trace.attempts.len();
+                    let delay = trace.bytes_per_sec.map(|rate| {
+                        std::time::Duration::from_secs_f64(bytes.len() as f64 / rate as f64)
+                    });
+                    trace.attempts.push(BinPut {
+                        digest: *digest,
+                        len: bytes.len(),
+                        pieces: granary_core::binfmt::decode_bin(&bytes)
+                            .unwrap()
+                            .into_iter()
+                            .map(|entry| entry.id)
+                            .collect(),
+                        stored: None,
+                    });
+                    (
+                        index,
+                        delay,
+                        trace.faults.remove(&index),
+                        trace.next_pause.take(),
+                    )
+                });
+                if let Some((index, delay, fault, pause)) = attempt {
+                    if let Some(pause) = pause {
+                        pause.wait_for_release().await;
+                    }
+                    if let Some(delay) = delay {
+                        crate::TokioSyncRuntime.sleep(delay).await;
+                    }
+                    match fault {
+                        Some(BinPutFault::Delay(delay)) => {
+                            crate::TokioSyncRuntime.sleep(delay).await;
+                        }
+                        Some(BinPutFault::Unavailable) => {
+                            return Err(RootStoreError::Unavailable {
+                                operation: "PUT bin",
+                                status: 503,
+                            });
+                        }
+                        Some(BinPutFault::Refused) => {
+                            return Err(RootStoreError::UnexpectedStatus {
+                                operation: "PUT bin",
+                                status: 403,
+                                token: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                    let stored = remote_handle(&self.mem).put_bin(digest, bytes).await?;
+                    if matches!(fault, Some(BinPutFault::LoseAnswer)) {
+                        std::future::pending::<()>().await;
+                    }
+                    if let Some(trace) = self.state.lock().unwrap().bin_puts.as_mut() {
+                        trace.attempts.get_mut(index).unwrap().stored = Some(stored);
+                    }
+                    return Ok(stored);
+                }
+            }
             return remote_handle(&self.mem).put_bin(digest, bytes).await;
         }
         self.state.lock().unwrap().calls[3] += 1;
@@ -412,6 +519,10 @@ impl BinStore for Authority {
         bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
         if self.publish {
+            #[cfg(test)]
+            if let Some(trace) = self.state.lock().unwrap().bin_puts.as_mut() {
+                trace.meta.push(*id);
+            }
             return remote_handle(&self.mem).put_meta(volume, id, bytes).await;
         }
         self.state.lock().unwrap().calls[3] += 1;
@@ -425,7 +536,12 @@ impl BinStore for Authority {
         {
             let mut state = self.state.lock().unwrap();
             #[cfg(test)]
-            state.meta_reads.push(*id);
+            {
+                state.meta_reads.push(*id);
+                if let Some(error) = state.next_meta_error.take() {
+                    return Err(error);
+                }
+            }
             if std::mem::take(&mut state.fail_next_read) {
                 return Err(RootStoreError::Unavailable {
                     operation: "GET meta",
@@ -1256,6 +1372,10 @@ impl AuthorityTransport for Authority {
         reason = "the fixture store and authority codec receive only generated valid values"
     )]
     async fn status_once(&self, volume: &str) -> Result<StatusResponse, AuthorityError> {
+        #[cfg(test)]
+        if let Some(answer) = self.state.lock().unwrap().next_status.take() {
+            return answer;
+        }
         let store = remote_handle(&self.mem);
         let head = match store.max_seq(volume).await.unwrap() {
             Some(seq) => {
