@@ -289,10 +289,6 @@ fn writable_linux_view_refresh_window_serves_reads_and_writes() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the unresolved and recovered tuples share one held live loop and its two hooks"
-)]
 fn writable_linux_view_unknown_outcome_keeps_view_until_landing() {
     if !venue("writable_linux_view_unknown_outcome_keeps_view_until_landing") {
         return;
@@ -303,7 +299,9 @@ fn writable_linux_view_unknown_outcome_keeps_view_until_landing() {
         max_coalesce_delay: std::time::Duration::ZERO,
         ..crate::SyncOptions::default()
     };
-    let fixture = SyncMount::live_unscaled(sync_deadline(), options);
+    // The fsync below waits its whole 30 seconds, so the watchdog gets as much more.
+    let deadline = sync_deadline() + crate::DEFAULT_RESOLUTION_BOUND;
+    let fixture = SyncMount::live_unscaled(deadline, options);
     // The landed publication's reply never arrives: only the resolution bound ends its wait.
     fixture.state.lock().unwrap().reply_delay = Some(std::time::Duration::MAX);
     // Holds the live loop after takeover and before its next construction, so
@@ -339,12 +337,8 @@ fn writable_linux_view_unknown_outcome_keeps_view_until_landing() {
     );
     let faults = fixture.faults();
     faults.trace_sync();
-    {
-        let mut state = fixture.state.lock().unwrap();
-        state
-            .root_fault
-            .insert(2, RootStoreError::Backend("connection refused".to_owned()));
-    }
+    let refused = RootStoreError::Backend("connection refused".to_owned());
+    fixture.state.lock().unwrap().root_fault.insert(2, refused);
     let unresolved_view = (
         super::remote::pin_seq(&fixture),
         std::fs::metadata(root.join("f.txt")).unwrap().ino(),
@@ -362,9 +356,7 @@ fn writable_linux_view_unknown_outcome_keeps_view_until_landing() {
         faults
             .sync_fired()
             .iter()
-            .filter(|event| event.name == "sync.commit_wait" && event.phase == "before")
-            .map(|event| event.occurrence)
-            .collect::<Vec<_>>(),
+            .any(|event| event.name == "sync.commit_wait" && event.phase == "before"),
         root_reads_during_fsync,
     );
     fixture.state.lock().unwrap().root_fault.remove(&2);
@@ -391,13 +383,13 @@ fn writable_linux_view_unknown_outcome_keeps_view_until_landing() {
                     Callback::Fsync,
                     CallbackOutcome::Failed(granary_fuse::MountError::Unavailable),
                 )],
-                (1..=u64::from(crate::STARTUP_ATTEMPTS)).collect::<Vec<_>>(),
+                true,
                 0,
             ),
             (2, "fresh:2".to_owned(), Ok(())),
         ),
-        "(((served sequence, inode, bytes, view label), fsync, recorded fsync, commit-wait poll \
-         occurrences, root reads during fsync) while the landed publication's reply is unresolved; \
+        "(((served sequence, inode, bytes, view label), fsync, recorded fsync, waited for the \
+         commit, root reads during fsync) while the landed publication's reply is unresolved; \
          (served sequence, view label, fsync) with the coalescer held after recovery)"
     );
     fixture.finish();

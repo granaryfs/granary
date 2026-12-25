@@ -490,6 +490,9 @@ pub struct WritableStore<P: OverlayIo> {
     commit_serial: u64,
     commit_landings: u64,
     pub(crate) floor_changed: std::sync::Arc<tokio::sync::Notify>,
+    /// Sent when the commit lane opens, a commit is fenced or a mediator
+    /// transaction fails, never by a sync that only ends.
+    pub(crate) sync_admission_changed: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) coalesce_wake: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) coalesce_clock: Option<crate::overlay_store::CoalesceClock>,
     pub(crate) object_leases: std::collections::BTreeMap<u64, (u64, Option<u64>)>,
@@ -603,6 +606,7 @@ impl<P: OverlayIo> WritableStore<P> {
             commit_serial: 0,
             commit_landings: 0,
             floor_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+            sync_admission_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
             coalesce_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
             coalesce_clock: None,
             object_leases: std::collections::BTreeMap::new(),

@@ -415,18 +415,31 @@ impl EngineMount {
     fn sync_tree(&self) -> Result<(), crate::CoordinationError> {
         sync_tree(&self.engine, &self.runtime)
     }
+    /// A tree sync that gives up after one second, for a lane that stays held.
+    fn sync_tree_briefly(&self) -> Result<(), crate::CoordinationError> {
+        let options = crate::SyncOptions {
+            resolution_bound: std::time::Duration::from_secs(1),
+            ..crate::SyncOptions::default()
+        };
+        sync_tree_with(&self.engine, &self.runtime, options)
+    }
 }
 
+/// Syncs the whole tree with the default options.
 fn sync_tree(
     engine: &Arc<CommitEngine>,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<(), crate::CoordinationError> {
-    runtime.block_on(async {
-        engine
-            .sync(crate::SyncTarget::Tree, crate::SyncOptions::default())
-            .wait()
-            .await
-    })
+    sync_tree_with(engine, runtime, crate::SyncOptions::default())
+}
+
+/// Syncs the whole tree with `options` and waits for the answer.
+fn sync_tree_with(
+    engine: &Arc<CommitEngine>,
+    runtime: &tokio::runtime::Runtime,
+    options: crate::SyncOptions,
+) -> Result<(), crate::CoordinationError> {
+    runtime.block_on(async { engine.sync(crate::SyncTarget::Tree, options).wait().await })
 }
 
 fn dirty_bytes() -> Vec<u8> {
@@ -533,8 +546,13 @@ fn commit_lane_fault_routes_fail_once_then_land_and_close_the_view() {
         );
         if route.serving && route.phase != "captured" {
             // The retained lane, its submission settled or not, still holds
-            // admission closed: a sync behind it waits out its attempts and fails.
-            let unresolved = fixture.sync_tree().err().map(|error| error.to_string());
+            // admission closed: a sync behind it waits until its deadline and
+            // fails. That deadline is short, because the retry below still
+            // needs time before the lane's own deadline.
+            let unresolved = fixture
+                .sync_tree_briefly()
+                .err()
+                .map(|error| error.to_string());
             assert_eq!(
                 (
                     unresolved.is_some_and(|text| text.contains("SyncCommitUnresolved")),
@@ -771,7 +789,7 @@ fn commit_boundary_fault_keeps_the_boundary_and_the_lane_closed() {
     let error = fixture.construct(70).err();
     let view = serving(&mut fixture, object);
     let again = fixture.construct(71).err();
-    let waiting = fixture.sync_tree().err();
+    let waiting = fixture.sync_tree_briefly().err();
     let refused = |error: Option<crate::CoordinationError>, name: &str| {
         error.is_some_and(|error| error.to_string().contains(name))
     };

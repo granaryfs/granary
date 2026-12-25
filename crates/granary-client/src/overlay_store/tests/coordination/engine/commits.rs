@@ -18,6 +18,7 @@ use std::{future::Future, pin::Pin};
 
 mod budget;
 mod capacity;
+mod commit_wait;
 mod complete_snapshot;
 mod contention;
 mod drain;
@@ -3829,7 +3830,7 @@ async fn fsync_waits_for_inflight_commit_across_accepted_failure_and_cancellatio
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fsync_wait_budget_exhaustion_preserves_commit_evidence() {
     let fixture = Fixture::new().await;
     let lane = fixture
@@ -3888,24 +3889,17 @@ async fn fsync_wait_budget_exhaustion_preserves_commit_evidence() {
     ));
     assert!(fixture.remote.attempts.lock().unwrap().is_empty());
     assert_eq!(fixture.marks(), 0);
-    let faults = fixture.store.lock().unwrap().fault_control();
-    faults.arm("sync.commit_wait", "before", 8, FaultAction::Block);
-    let waiter = fixture
+    let started = TokioSyncRuntime.now();
+    let result = fixture
         .engine
-        .sync(SyncTarget::Stage(stage), SyncOptions::default());
-    let deadline = TokioSyncRuntime.now() + Duration::from_secs(20);
-    while faults.sync_fired().is_empty() && TokioSyncRuntime.now() < deadline {
-        TokioSyncRuntime.sleep(Duration::from_millis(1)).await;
-    }
-    let fired = faults.sync_fired();
-    faults.resume();
-    assert_eq!(fired.len(), 1, "eighth commit-wait seam missing");
-    let result = waiter.wait().await;
+        .sync(SyncTarget::Stage(stage), SyncOptions::default())
+        .wait()
+        .await;
     assert!(matches!(
         result,
         Err(CoordinationError::Refused("SyncCommitUnresolved"))
     ));
-    assert_eq!(faults.sync_fired()[0].occurrence, 8);
+    assert!(started.elapsed() >= SyncOptions::default().resolution_bound);
     assert!(fixture.remote.attempts.lock().unwrap().is_empty());
 }
 

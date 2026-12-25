@@ -42,12 +42,14 @@ impl<P: OverlayIo> WritableStore<P> {
     }
     pub(crate) fn fence_commit_conflict(&mut self) -> CoordinationError {
         self.commit_conflict = true;
+        self.sync_admission_changed.notify_waiters();
         CoordinationError::Fenced {
             recorded_generation: None,
         }
     }
     fn fence_commit_boundary(&mut self, publication: [u8; 16]) -> CoordinationError {
         self.commit_conflict = true;
+        self.sync_admission_changed.notify_waiters();
         self.fenced_publication = Some(publication);
         CoordinationError::CommitFenced { publication }
     }
@@ -432,6 +434,12 @@ impl<P: OverlayIo> WritableStore<P> {
         Ok(())
     }
 
+    /// Open the commit lane and wake the syncs that wait for it.
+    fn open_commit_lane(&mut self) {
+        self.commit_lane = None;
+        self.sync_admission_changed.notify_waiters();
+    }
+
     /// Release an unsent lane and its remaining reservations. Retention can
     /// release the snapshot before recording the durable boundary.
     #[expect(
@@ -461,7 +469,7 @@ impl<P: OverlayIo> WritableStore<P> {
             self.release_sync_boundary(snapshot)?;
         }
         self.release_projected_commit(charge)?;
-        self.commit_lane = None;
+        self.open_commit_lane();
         Ok(())
     }
 
@@ -825,7 +833,7 @@ impl<P: OverlayIo> WritableStore<P> {
             next.phase = granary_core::overlay_ownership::Phase::Serving;
             self.persist(next)?;
         }
-        self.commit_lane = None;
+        self.open_commit_lane();
         self.engine_attached = true;
         Ok(change)
     }
@@ -838,7 +846,7 @@ impl<P: OverlayIo> WritableStore<P> {
     ) -> Result<(), CoordinationError> {
         self.check_commit_lane(serial)?;
         self.strip_proven_non_landing(boundary, publication)?;
-        self.commit_lane = None;
+        self.open_commit_lane();
         Ok(())
     }
 
