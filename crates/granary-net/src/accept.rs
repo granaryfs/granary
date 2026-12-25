@@ -842,9 +842,12 @@ async fn drain_watched<C>(
 /// carrying the outcome. Returning from `main` is not process death (the
 /// runtime's drop joins workers, and a non-yielding poll holds it open), and
 /// even a log line first can block on a synchronous tracing sink under
-/// backpressure — which is why the WHOLE drain path is log-free: a write
-/// before the deadline's `timeout` is constructed blocks shutdown before
-/// the deadline is armed, the same backpressure hazard one step earlier.
+/// backpressure — which is why this function itself logs nothing once it
+/// has observed shutdown: a write before the deadline's `timeout` is
+/// constructed blocks shutdown before the deadline is armed, the same
+/// backpressure hazard one step earlier. The connection tasks it waits for
+/// can still log, for example a connection that ends in error, so the
+/// caller's tracing subscriber must not block.
 /// The outcome's record is the caller's exit code. A caller that keeps its
 /// runtime alive after `DeadlineExpired` has not shut anything down.
 ///
@@ -950,15 +953,16 @@ where
         let _detached = tokio::spawn(task);
     }
 
-    // NOTHING is logged between the shutdown observation and the outcome —
-    // not here, and (by the caller's contract) not on the `DeadlineExpired`
-    // arm either. A synchronous tracing sink under backpressure blocks the
-    // WRITE, and a write sitting before the `timeout` below blocks shutdown
-    // before the deadline is even armed: stderr behind a supervisor that
-    // stopped reading fills, a peer that can provoke warn-level lines can
-    // fill it remotely, and tokio has replaced both signals' dispositions,
-    // so a wedged drain is a process only SIGKILL ends. The drain's
-    // observability is the caller's EXIT CODE.
+    // This function logs NOTHING between the shutdown observation and the
+    // outcome, and (by the caller's contract) neither does the
+    // `DeadlineExpired` arm. The connection tasks can still log, so the
+    // caller's subscriber must not block. A synchronous tracing sink under
+    // backpressure blocks the WRITE, and a write sitting before the `timeout`
+    // below blocks shutdown before the deadline is even armed: stderr behind a
+    // supervisor that stopped reading fills, a peer that can provoke
+    // warn-level lines can fill it remotely, and tokio has replaced both
+    // signals' dispositions, so a wedged drain is a process only SIGKILL ends.
+    // The drain's observability is the caller's EXIT CODE.
     drop(listener);
     let drained = async {
         let _ = drain.send(());

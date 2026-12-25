@@ -549,7 +549,8 @@ impl PublicationStore<'_> {
             .is_some_and(|record| !record.is_complete()))
     }
 
-    /// Validate the selection, optionally re-establishing durability for landed replay.
+    /// Validate the selection. With `resync`, sync its records again; see
+    /// [`Self::resync_records`] for what that proves.
     fn inspect_selected_with(
         &mut self,
         scope: &Scope,
@@ -614,8 +615,11 @@ impl PublicationStore<'_> {
         }
         Ok(found)
     }
-    /// Begin an explicitly new logical publication. Existing non-complete
-    /// publications under any scope refuse; no pending publication is overwritten.
+    /// Begin an explicitly new logical publication. An unfinished publication
+    /// under any scope of the volume refuses, unless `terminal_non_landing`
+    /// accepts it. A publication ID refuses if a live record of the volume, or
+    /// an archive of the volume or the scope, has it. The new record replaces
+    /// one under the same scope; records under other scopes stay.
     /// # Errors
     /// Format, scope, generation, ownership or persistence failure.
     pub fn begin(&mut self, record: &Submission) -> Result<(), PublicationStoreError> {
@@ -673,8 +677,9 @@ impl PublicationStore<'_> {
         self.selection_archives(&record.volume, None, None)?;
         self.persist(&path, record)
     }
-    /// Revalidate and write a fresh complete generation after restart or an I/O
-    /// failure. Poison survives facade recreation for the store lifetime. Even a
+    /// Revalidate and write a fresh complete generation after the store is
+    /// reopened. A failed write poisons the store, and this refuses until then:
+    /// poison survives facade recreation for the store lifetime. Even a
     /// completed record crosses a new full barrier before reporting completion.
     /// # Errors
     /// Missing, corrupt or foreign record, generation exhaustion, or persistence.

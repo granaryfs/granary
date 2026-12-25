@@ -164,7 +164,9 @@ fn scope(args: &PublishArgs) -> Result<Option<Scope>, String> {
         })
         .transpose()
 }
-/// Inspect resumable records without advancing their generation before signer admission.
+/// Inspect resumable records before signer admission. With a publication scope,
+/// `--new` writes a selected record back with the next generation, also when
+/// the command is then refused; no other selection advances a generation.
 /// The coordinator loads the selected handle before using its retained state.
 fn select(
     args: &PublishArgs,

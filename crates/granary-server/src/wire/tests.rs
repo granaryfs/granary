@@ -1043,7 +1043,7 @@ fn every_authority_response_is_no_store_and_carries_its_body_rules() {
         assert_eq!(outcome.error().map(ErrorToken::as_str), Some(token));
         assert_eq!(outcome.content_type(), Some(ContentType::AuthorityAnswer));
         assert_eq!(outcome.cache_control(), Some(CacheControl::NoStore));
-        assert_eq!(outcome.body(), &[9, 9], "§8.3's one exception: the answer");
+        assert_eq!(outcome.body(), &[9, 9], "an exception to §8.3: the answer");
     }
     for (outcome, status, content_type) in [
         (

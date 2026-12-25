@@ -80,7 +80,7 @@ pub(crate) enum Observed {
     /// A landing made the probe's transport answer older than the current
     /// view, so the answer changed no state.
     Discarded,
-    /// The view is closed and revoked; nothing is observed again. An
+    /// The view is closed; nothing is observed again. An
     /// adoption's close carries its head's seq; a dead store's close, which
     /// adopted and refused no head, carries none.
     Closed(Option<u64>),
@@ -632,10 +632,11 @@ where
     }
 
     /// Close the view over a dead store. Only a close that ran under the
-    /// gate is `Closed`; one that failed before it closed nothing, so it is
-    /// "no answer yet" and the next boundary tries it again. The close
-    /// reports its own `op.failed{kind=view}`; no head was adopted or
-    /// refused, so it carries no head seq.
+    /// gate is `Closed`. A failed one is "no answer yet": observation goes
+    /// on, and one that finds the store dead tries again. The failed close may
+    /// have happened, or may still happen. The close reports its own
+    /// `op.failed{kind=view}`; no head was adopted or refused, so it carries
+    /// no head seq.
     async fn close(
         adopter: &dyn HeadAdopter,
         error: CoordinationError,

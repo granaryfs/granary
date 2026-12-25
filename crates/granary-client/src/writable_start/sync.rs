@@ -1463,7 +1463,7 @@ where
             let _finish = FinishInstall(&*self.gate);
             match self.adopt_gated(root, deadline, adoption).await {
                 Ok((result, None)) => (result, crate::sync::Revocation::none()),
-                // A close revoked what the view served, whatever closed it.
+                // A close returns the inodes to revoke, whatever closed it.
                 Ok((_, Some(inodes))) => (Ok(Adopted::Closed), self.revocation(inodes)),
                 Err(error) => (Err(error), crate::sync::Revocation::none()),
             }
@@ -1505,8 +1505,8 @@ where
     /// under the gate.
     ///
     /// # Errors
-    /// A refusal met before the install ran: the rebuild's own transient
-    /// refusal, and [`Self::run_gated`]'s.
+    /// The rebuild's own transient refusal, met before the install ran, and
+    /// [`Self::run_gated`]'s.
     async fn install_gated(
         &self,
         root: PublishedRoot,
@@ -1573,8 +1573,9 @@ where
     /// Wait for the adapter's slot and run `action` under the gate.
     ///
     /// # Errors
-    /// `SyncDeadline` for a slot not returned in time, and
-    /// `ViewAdapterLost` for an adapter that is gone.
+    /// `SyncDeadline` for a slot not returned in time: `action` did not run.
+    /// `ViewAdapterLost` for an adapter that is gone, or an `action` that
+    /// panicked, perhaps after it had changed the mount.
     async fn run_gated(
         &self,
         action: GateAction<R, P>,

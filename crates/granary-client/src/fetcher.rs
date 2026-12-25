@@ -60,18 +60,16 @@
 //! seam call returns, the window HALVES (floor [`WINDOW_FLOOR`]) and
 //! that one want alone is re-polled ONCE, after
 //! [`UNAVAILABLE_RETRY_DELAY`]; a SECOND `Unavailable` surfaces to the
-//! caller rather than retrying again. Every completed fetch grows the
-//! window by one slot, back up to [`FETCH_WINDOW`] (additive increase,
-//! multiplicative decrease) — EXCEPT a completion that IS the
-//! congestion signal: a want surfacing its second `Unavailable` frees
-//! its slot and bytes but earns no growth. Each want's FIRST shed
-//! halves the window independently, so a batch shed in its entirety
-//! compounds down to the floor, not to one halving — and without the
-//! growth exception its own surfacing completions would quietly climb
-//! it back toward full, erasing the caution the persisted window
-//! exists to carry. Other terminal failures (a `NotFound`, a failed
-//! verification) do grow it: the server answered authoritatively, and
-//! an answer is not congestion.
+//! caller rather than retrying again. Every other result of a seam call,
+//! except `Elapsed`, grows the window by one slot, back up to
+//! [`FETCH_WINDOW`] (additive increase, multiplicative decrease). That
+//! includes errors such as `NotFound`, and `Backend` even when no server
+//! answered. `observe_response` decides all of this. Each want's FIRST
+//! shed halves the window independently, so a batch shed in its entirety
+//! compounds down toward the floor, not to one halving. A second `Unavailable`
+//! frees its slot and bytes but earns no growth: otherwise the surfacing
+//! completions would quietly climb the window back toward full, erasing
+//! the caution the persisted window exists to carry.
 //!
 //! A scalar want makes at most two seam calls, each with at most one
 //! transport retry in `HttpStore::send`, for four wire attempts. An opt-in
@@ -151,8 +149,8 @@ pub(crate) const UNAVAILABLE_RETRY_DELAY: Duration = Duration::from_millis(500);
 /// The floor the window's multiplicative decrease may never cross.
 ///
 /// **MUST be `>= 1`, and that is a construction obligation, not merely
-/// the chosen value.** Recovery is driven entirely by completions (+1
-/// per completed fetch); a floor of `0` admits a state with nothing in
+/// the chosen value.** The window grows only when a seam call completes
+/// (see `observe_response`); a floor of `0` admits a state with nothing in
 /// flight and therefore nothing that can ever complete, wedging the
 /// window at `0` forever — a self-inflicted deadlock the AIMD shape
 /// cannot escape from on its own.
@@ -633,11 +631,12 @@ fn admit_or_refuse<E>(
     let mut seen: BTreeSet<GrainId> = BTreeSet::new();
     // TALLIED LOCALLY AND APPLIED ONLY ON SUCCESS. The `?` below returns
     // the caller's error mid-iterator, and `fetch_streaming` then drops
-    // the queue without a single callback, seam call or cache lookup —
+    // the queue without a callback, seam call or cache lookup for any
+    // queued want (one refused before the error is already reported) —
     // so a want counted straight into the session's counters would
     // report work the fetch never did. The row
     // `a_fallible_want_stream_errors_before_cache_or_wire_admission`
-    // holds this line; it read 1 before the tally was made local.
+    // holds this line.
     let mut tally = ReadPathCounters::default();
     for want in wants {
         let want = want?;
@@ -1062,7 +1061,8 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
     /// answers).
     ///
     /// **`on_complete(id, outcome, charged)` is invoked once per
-    /// distinct id in `wants`.** `charged` is `false` for a refusal
+    /// distinct id in `wants`**, unless `wants` yields an error: then the
+    /// ids still queued get no call. `charged` is `false` for a refusal
     /// the budget never counted: a pre-admission refusal (nothing can
     /// be held yet, so its return value is ignored) or a cache hit
     /// wider than its want's `unpacked_len`, refused by the admission

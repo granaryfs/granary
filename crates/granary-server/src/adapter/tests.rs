@@ -473,8 +473,8 @@ fn outcome_rows_render_their_status_token_and_metadata() {
             "{name}: the drained arm signals nothing"
         );
         assert_eq!(body_of(response), body, "{name}: the body is MOVED");
-        // Publish's `409` is §8.3's one exception: its answer body is the
-        // refusal's content, and it is the only refusal with a media type.
+        // Publish's `409` is an exception to §8.3: its answer body is the
+        // refusal's content, with a media type.
         if is_refusal && !answers_with_a_body {
             assert!(body.is_empty(), "{name}: §8.3/§8.4 — a refusal has no body");
         }

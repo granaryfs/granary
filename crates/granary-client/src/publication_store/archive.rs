@@ -288,7 +288,10 @@ impl PublicationStore<'_> {
         self.poisoned = false;
         Ok(())
     }
-    /// Cross the archive barrier without writing; sync proves an earlier rename durable.
+    /// Cross the archive barrier without writing: sync the record and its
+    /// directories again, so that an earlier rename is durable. If an earlier
+    /// sync failed, a success here may not prove that, because a file system
+    /// can report such an error only once.
     /// A failure does not poison the handle because nothing was written.
     pub(super) fn resync_records(&mut self, paths: &[&Path]) -> Result<(), PublicationStoreError> {
         let root = self.root().to_owned();
@@ -360,6 +363,8 @@ impl PublicationStore<'_> {
     }
     /// Select live state for an explicitly new publication after acknowledging
     /// that older archived work may still land. All ordinary live guards apply.
+    /// As with [`Self::load`], a selected record is written back with the next
+    /// generation.
     /// # Errors
     /// Missing acknowledgement, archive/custody conflicts or live-load failure.
     pub fn load_for_new(
@@ -384,7 +389,10 @@ impl PublicationStore<'_> {
         }
         Ok(())
     }
-    /// Inspect an exact archive, validating aliases and durability without advancing generation.
+    /// Inspect an exact archive: validate aliases and sync the volume's archives
+    /// again, without rewriting them or advancing generation. A failed sync
+    /// poisons the store. If an earlier sync failed, a success here may not
+    /// prove that the archives are durable.
     /// # Errors
     /// Invalid digest, missing/corrupt evidence, conflicting aliases or a failed barrier.
     pub fn inspect_archive(
@@ -459,7 +467,10 @@ impl PublicationStore<'_> {
         Ok(found.map(|archive| archive.submission))
     }
 
-    /// List durable archive evidence for a volume, sorted by complete path.
+    /// List archive evidence for a volume, sorted by complete path, after
+    /// syncing the archives again without rewriting them. A failed sync poisons
+    /// the store. If an earlier sync failed, a success here may not prove that
+    /// the archives are durable.
     /// # Errors
     /// Any malformed claimant, relevant corrupt archive, custody or sync failure.
     pub fn list_archives(

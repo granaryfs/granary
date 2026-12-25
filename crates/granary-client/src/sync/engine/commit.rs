@@ -1420,7 +1420,9 @@ where
     ///
     /// # Errors
     /// "No answer yet": the root read's refusal, `SyncDeadline`,
-    /// `SyncSupervisorLost`, or the install's own transient refusal.
+    /// `SyncSupervisorLost`, or the hook's own error. After `SyncDeadline`,
+    /// `SyncSupervisorLost` or `ViewAdapterLost` the adoption may have
+    /// happened, or may still happen.
     pub(crate) async fn adopt_head(
         self: &Arc<Self>,
         seq: u64,
@@ -1496,9 +1498,9 @@ where
     /// through the hook under engine admission.
     ///
     /// # Errors
-    /// `ViewHookUnbound`; `SyncDeadline` for admission or a slot not
-    /// returned in time; `SyncSupervisorLost`; `ViewAdapterLost`. Nothing
-    /// was closed on any of them.
+    /// `ViewHookUnbound` or `SyncDeadlineOverflow`: nothing was closed.
+    /// `SyncDeadline`, `SyncSupervisorLost` or `ViewAdapterLost`: the close
+    /// may have happened, or may still happen.
     async fn close_dead_store(
         self: &Arc<Self>,
         error: CoordinationError,

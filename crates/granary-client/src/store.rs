@@ -715,7 +715,10 @@ impl Store {
         }
     }
 
-    /// Write an object if absent. Returns true if it was NOVEL.
+    /// Write an object if absent. Returns true if it was NOVEL, and false if
+    /// a regular file is already at its name. That file is not checked; see
+    /// [`Self::repair`]. `bytes` must hash to `id`: only a debug assertion
+    /// checks that.
     /// Atomic: `O_EXCL` staging in `txn/`, fsync, chmod 0444, rename.
     ///
     /// # Errors

@@ -178,7 +178,9 @@ hexadecimal digits, including the all-zero value. `--new`, `--recover` and
 An ordinary archive-only invocation, or recovery of an archived/missing ID,
 refuses with exit 4 and an explicit-new remedy. `--new` acknowledges that archived
 work may still land and identical content can become another committed version.
-It refuses any incomplete live record. It can replace Complete. The explicit-new
+With a publication scope, it refuses an incomplete live record of that scope, and
+one of another scope unless that record can no longer land. It can replace Complete.
+The explicit-new
 journal adapter applies this acknowledgement to the coordinator's internal load
 as well as initial selection; it does not relax custody or scope checks.
 
