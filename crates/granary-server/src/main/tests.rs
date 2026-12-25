@@ -23,8 +23,8 @@ use hyper_util::rt::TokioIo;
 use object_store::memory::InMemory;
 
 use super::{
-    BASE, GrainService, GranaryStore, OsSecureRandom, Standalone, standalone_write_policy,
-    wire_snapshot_env,
+    BASE, GrainService, GranaryStore, OsSecureRandom, Standalone, run_unless_shutdown,
+    standalone_write_policy, wire_snapshot_env,
 };
 use crate::shield_test_release as release;
 use output::CommandExt as _;
@@ -42,6 +42,25 @@ mod wire_snapshot;
 
 const READINESS: &str = "\"message\":\"listening\"";
 pub(super) const BOUND_ADDR: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 9000);
+
+#[tokio::test]
+async fn startup_work_without_a_thread_is_an_error() {
+    // No address space holds this stack, so the system refuses the thread.
+    let worker = std::thread::Builder::new().stack_size(1 << 60);
+    let refused = run_unless_shutdown(worker, std::pin::pin!(pending()), || ()).await;
+    assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn startup_work_that_panics_is_an_error() {
+    let worker = std::thread::Builder::new();
+    let work = || panic!("startup work failed");
+    let stopped = run_unless_shutdown(worker, std::pin::pin!(pending()), work).await;
+    assert_eq!(
+        stopped.unwrap_err().to_string(),
+        "the worker stopped before reporting a result"
+    );
+}
 
 /// Sends one HTTP request through the service over an in-memory connection.
 #[expect(

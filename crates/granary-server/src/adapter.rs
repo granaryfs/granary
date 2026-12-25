@@ -1944,7 +1944,8 @@ impl<R> GrainService<R> {
         self
     }
 
-    /// Attach one process-shared demand reader inside the serving runtime.
+    /// Attach one process-shared demand reader, blocking the caller while it
+    /// opens the enrollment directory.
     /// The handle must be the grant-aware capture returned by `host.subscriber`.
     ///
     /// # Errors

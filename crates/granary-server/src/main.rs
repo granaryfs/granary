@@ -462,14 +462,48 @@ fn main() {
         if addresses.is_empty() {
             startup_failure(&format!("{LISTEN}={listen:?}: no addresses resolved"));
         }
-        let reader =
-            EnrollmentReader::open(&config.enrollment_dir, config.accept_unsupported_filesystem)
-                .unwrap_or_else(|error| {
-                    startup_failure(&format!(
-                        "{}: {error}",
-                        config::authority::ENV_ENROLLMENT_DIR,
-                    ))
-                });
+        #[cfg(feature = "crash-points")]
+        granary_server::install_host_test_plan()
+            .unwrap_or_else(|error| startup_failure(&format!("host test plan: {error}")));
+        // Both readers walk the enrollment directory, which can stall. The
+        // host cannot act on a signal while its own task is blocked, so the
+        // walks finish on a thread of their own before it starts.
+        let mut signalled = std::pin::pin!(signalled);
+        let opened = {
+            let store = Arc::clone(&store_config.store);
+            let deadline = store_config.dispatch_deadline;
+            let directory = config.enrollment_dir.clone();
+            let accept_unsupported = config.accept_unsupported_filesystem;
+            let grant_host = grant_host.clone();
+            let worker = std::thread::Builder::new().name("enrollment-readers".to_owned());
+            runtime.block_on(run_unless_shutdown(worker, signalled.as_mut(), move || {
+                let reader = EnrollmentReader::open(&directory, accept_unsupported)?;
+                let service = GrainService::with_deadline(
+                    Arc::new(GranaryStore::new(store)),
+                    BASE,
+                    workers,
+                    deadline,
+                )
+                .with_debug_grants(
+                    &grant_host,
+                    &directory,
+                    accept_unsupported,
+                    capture,
+                )?;
+                Ok::<_, granary_server::ReaderStartError>((reader, service))
+            }))
+        };
+        let (reader, service) = match opened {
+            Ok(Some(Ok(opened))) => opened,
+            Ok(Some(Err(error))) => startup_failure(&format!(
+                "{}: {error}",
+                config::authority::ENV_ENROLLMENT_DIR,
+            )),
+            Err(error) => startup_failure(&format!("opening the enrollment readers: {error}")),
+            // No engine or listener exists yet, so there is nothing to drain.
+            // The exit does not wait for a stalled walk.
+            Ok(None) => std::process::exit(granary_server::EXIT_DRAINED),
+        };
         let volumes: Vec<_> = config
             .volumes
             .iter()
@@ -503,9 +537,6 @@ fn main() {
             tracing::warn!(reason = error.0, "support configuration projection refused");
         })
         .ok();
-        #[cfg(feature = "crash-points")]
-        granary_server::install_host_test_plan()
-            .unwrap_or_else(|error| startup_failure(&format!("host test plan: {error}")));
         let exit = runtime.block_on(run_authority_host(
             boot,
             move |seat| async move {
@@ -539,20 +570,8 @@ fn main() {
                 }
             },
             move |handle, mut shutdown| {
-                let service = GrainService::with_deadline(
-                    Arc::new(GranaryStore::new(store_config.store)),
-                    BASE,
-                    workers,
-                    store_config.dispatch_deadline,
-                )
-                .with_authority_writes(reader, controls, counters, &config, handle)
-                .with_debug_grants(
-                    &grant_host,
-                    &config.enrollment_dir,
-                    config.accept_unsupported_filesystem,
-                    capture.clone(),
-                )
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                let service =
+                    service.with_authority_writes(reader, controls, counters, &config, handle);
                 // The callback is synchronous, already inside block_on's
                 // runtime context. Conversion registers the nonblocking socket.
                 let listener =
@@ -793,6 +812,35 @@ async fn shutdown_is_ready(
     mut signalled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> bool {
     std::future::poll_fn(|cx| Poll::Ready(signalled.as_mut().poll(cx).is_ready())).await
+}
+
+/// Runs blocking startup work on a thread of its own until it finishes or
+/// shutdown is requested. `None` means shutdown came first. The thread is
+/// detached, so stalled work never delays the caller.
+///
+/// The thread is not taken from the runtime's blocking pool: the pool can
+/// leave work queued without an error when the system refuses it a thread.
+///
+/// # Errors
+/// The thread could not be started, or the work panicked.
+///
+/// # Cancellation safety
+/// Dropping this future does not cancel work that has started.
+async fn run_unless_shutdown<T: Send + 'static>(
+    worker: std::thread::Builder,
+    signalled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<Option<T>> {
+    let (report, result) = tokio::sync::oneshot::channel();
+    let _detached = worker.spawn(move || {
+        let _ = report.send(work());
+    })?;
+    match race::race(signalled, std::pin::pin!(result)).await {
+        race::Raced::First(()) => Ok(None),
+        race::Raced::Second(finished) => finished
+            .map(Some)
+            .map_err(|_| std::io::Error::other("the worker stopped before reporting a result")),
+    }
 }
 
 /// How long readiness waits for the whole startup maintenance pass. A pass

@@ -359,11 +359,14 @@ pub(crate) enum HostSite {
     MarkerWrite,
     /// A committed publication answer, before the final fence check/send.
     Reply,
+    /// A server reader is about to walk the enrollment directory at startup.
+    EnrollmentWalk,
 }
 
 /// Only the shipped-binary test path installs this plan. A release file
 /// containing exactly `release` completes the reached/release handshake.
-/// The wait is deliberately synchronous: it must occupy the log's thread.
+/// The wait is deliberately synchronous: it must occupy the thread that
+/// performs the selected operation.
 struct HostPlan {
     site: HostSite,
     hits: u32,
@@ -378,8 +381,9 @@ struct HostPlan {
 /// build. This is a repository test interface, never an operator option.
 ///
 /// `GRANARY_TEST_HOST_PLAN` is `site:hit:hold` or `site:hit:fail` for
-/// `HostLogRead`, `HostLogAppend`, `HostSupportLock` or `HostMarkerWrite`; `HostReply` accepts
-/// only `hold`, because a reply cut cannot fabricate a failure. The test supplies
+/// `HostLogRead`, `HostLogAppend`, `HostSupportLock` or `HostMarkerWrite`; `HostReply` and
+/// `HostEnrollmentWalk` accept only `hold`, because neither cut can fabricate a failure.
+/// The test supplies
 /// `GRANARY_TEST_HOST_REACHED` (an append-only report path),
 /// `GRANARY_TEST_HOST_RELEASE` (initially absent), and optionally
 /// `GRANARY_TEST_HOST_WORKER=hold` to pin a runtime blocking worker too.
@@ -399,6 +403,7 @@ pub fn install_host_test_plan() -> std::io::Result<()> {
         Some("HostLogAppend") => HostSite::LogAppend,
         Some("HostMarkerWrite") => HostSite::MarkerWrite,
         Some("HostReply") => HostSite::Reply,
+        Some("HostEnrollmentWalk") => HostSite::EnrollmentWalk,
         _ => return Err(invalid()),
     };
     let k = fields
@@ -443,7 +448,7 @@ pub fn install_host_test_plan() -> std::io::Result<()> {
 }
 
 fn valid_host_plan(site: HostSite, k: u32, fail: bool, trailing: bool) -> bool {
-    k != 0 && !trailing && !(site == HostSite::Reply && fail)
+    k != 0 && !trailing && !(fail && matches!(site, HostSite::Reply | HostSite::EnrollmentWalk))
 }
 
 /// Real adapter operation: report reaching the selected call, wait for an
@@ -523,6 +528,13 @@ pub fn observe_host_test_forward(draining: &crate::Draining, deadline: std::time
 /// release, never an injected failure.
 pub(crate) fn hold_reply() {
     let _released = host_io(HostSite::Reply);
+}
+
+/// Hold a server reader's startup walk of the enrollment directory, as a
+/// stalled directory read would. The enrollment reader's walk is the first
+/// hit, the debug-grant reader's the second.
+pub(crate) fn hold_enrollment_walk() {
+    let _released = host_io(HostSite::EnrollmentWalk);
 }
 
 /// Observe a reply wait whose gateway deadline expired after successful

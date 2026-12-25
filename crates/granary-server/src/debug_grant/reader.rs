@@ -268,7 +268,7 @@ impl<O: DirOps> Clone for DebugGrantReader<O> {
 }
 
 impl DebugGrantReader {
-    /// Walk and hold the protected directory on the startup thread. No grant
+    /// Walk and hold the protected directory, blocking the caller. No grant
     /// file is applied until the first demand refresh; initial state is unread.
     pub(crate) fn open(
         path: &Path,
@@ -277,6 +277,8 @@ impl DebugGrantReader {
         clock: GrantClock,
         capture: CaptureHandle,
     ) -> Result<Self, ReaderStartError> {
+        #[cfg(feature = "crash-points")]
+        crate::authority::crash::hold_enrollment_walk();
         Self::open_on(
             NixOps,
             path,
