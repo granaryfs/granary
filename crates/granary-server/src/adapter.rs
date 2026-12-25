@@ -587,8 +587,9 @@ pub(crate) const READ_BODY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// and the paragraph above is the trade it takes.
 ///
 /// **What it costs, stated rather than discovered:** eight is also the
-/// concurrency ceiling on the permitted reads — ranged, meta and authenticated
-/// intent readback, which contend for the same slots. It bounds concurrent
+/// concurrency ceiling on the permitted reads — ranged, meta and the
+/// enrollment lookup of an authenticated intent readback, which contend for
+/// the same slots. It bounds concurrent
 /// admitted work, not request rate, fairness or worker utilization. Against a network store whose
 /// per-call latency dominates, that is a throughput bound as well as a
 /// memory bound, and it is the trade this decision takes — an unbounded
@@ -600,8 +601,12 @@ pub(crate) const READ_BODY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// choice of permit count must account for that client-window relation.
 ///
 /// **The residual extends beyond the ranged-read bound:** the
-/// permit covers the RANGE path, the META path and authenticated intent
-/// readback. The store-read bound was extended
+/// permit covers the RANGE path, the META path and the enrollment lookup
+/// of an intent readback. The readback's answer is bounded by its volume's
+/// readback places instead: at most eight answers per volume exist before
+/// they are charged. With root v1 an encoded answer has at most 11,908
+/// bytes; the wire format allows 1,049,172. Its buffer can be larger. The
+/// store-read bound was extended
 /// with the measured fetcher profile in hand
 /// once a `503` became a typed, backpressured answer rather than a hard
 /// failure instead of a bare count picked inside a security fix. What
@@ -2967,10 +2972,16 @@ where
                 Drain::Drained,
             );
         };
-        // Enrollment refresh is readback work too: the shared pool and
-        // permit-wait bound it before any principal lookup or intent access.
-        let Ok(Some(Ok(read_permit))) = timeout(
-            bounds.permit_wait,
+        // One cutoff for the two waits below. The time of the lookup between
+        // them counts, but the lookup keeps its own limit and is not cut off.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the cutoff uses the same monotonic clock as the runtime timer"
+        )]
+        let cutoff = Instant::now() + bounds.permit_wait;
+        // The shared pool bounds the enrollment lookup, and only that.
+        let Ok(Some(Ok(lookup_permit))) = timeout_at(
+            cutoff,
             until_draining(&mut bounds.draining, bounds.read_permits.acquire()),
         )
         .await
@@ -3001,31 +3012,39 @@ where
                 Drain::Drained,
             );
         };
-        let outcome = match intent_within(
+        // The wait for the volume's worker holds nothing that another volume
+        // needs. If the cutoff passed during the lookup, a place that is free
+        // now is still taken, but there is no further wait.
+        drop(lookup_permit);
+        let Ok(Some(place)) = timeout_at(
+            cutoff,
+            until_draining(&mut bounds.draining, handle.acquire_readback_place(volume)),
+        )
+        .await
+        else {
+            let drain = drain_to_budget(body, bounds.budget).await;
+            return render(Outcome::unavailable().refused_on(Resource::Intent), drain);
+        };
+        let (outcome, place) = intent_within(
             bounds.reply_deadline(),
             until_draining(
                 &mut bounds.draining,
-                handle.intent(
-                    volume,
-                    principal.principal,
-                    crate::authority::IntentOperation::Readback,
-                    Vec::new(),
-                ),
+                handle.readback(volume, principal.principal, place),
             ),
         )
         .await
-        {
-            Some(outcome) => outcome,
-            None => Outcome::unavailable(),
-        }
-        .refused_on(Resource::Intent);
+        .map_or_else(
+            || (Outcome::unavailable(), None),
+            |(outcome, place)| (outcome, Some(place)),
+        );
+        let outcome = outcome.refused_on(Resource::Intent);
         let resident = u64::try_from(outcome.body_capacity()).unwrap_or(u64::MAX);
         if let Some(charge) = bounds.read_budget.take(resident) {
-            drop(read_permit);
+            drop(place);
             let drain = drain_to_budget(body, bounds.budget).await;
             return render_charged(outcome, drain, Some(charge));
         }
-        let drain = shed_then_drain(outcome, Some(read_permit), body, bounds.budget).await;
+        let drain = shed_then_drain(outcome, place, body, bounds.budget).await;
         return render(Outcome::unavailable().refused_on(Resource::Intent), drain);
     }
 
@@ -3241,9 +3260,9 @@ async fn admit_write<'a>(
 /// had already happened. Nothing else in this crate can see the
 /// difference between the two orderings, because both leave the same
 /// status, the same budget and the same permit count behind.
-async fn shed_then_drain<T, B: Body + Unpin>(
+async fn shed_then_drain<T, P, B: Body + Unpin>(
     holding: T,
-    permit: Option<SemaphorePermit<'_>>,
+    permit: Option<P>,
     body: B,
     budget: &WriteBudget,
 ) -> Drain {

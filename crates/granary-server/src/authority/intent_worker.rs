@@ -52,6 +52,15 @@ pub(crate) enum ResultValue {
     Answer(Outcome),
     Roots(Vec<IntentRoot>),
 }
+impl ResultValue {
+    /// The answer to work that is not [`Work::Roots`].
+    pub(super) fn into_outcome(self) -> Outcome {
+        match self {
+            Self::Answer(outcome) => outcome,
+            Self::Roots(_) => Outcome::internal(),
+        }
+    }
+}
 #[derive(Debug)]
 pub(crate) struct Intents {
     store: Option<Arc<IntentStore>>,

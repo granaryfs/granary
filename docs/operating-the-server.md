@@ -242,9 +242,18 @@ A server whose store stops answering keeps its client connections open. It
 holds each store request for up to 30 seconds before it answers
 `503 unavailable`. Eight read permits cover metadata and bin range reads. When all
 eight are in use, further such requests wait up to 5 seconds for a permit, and
-the server answers `503 unavailable` if none becomes available. A client keeps
-using its open connection, so an established reader such as a `gran mount`
-keeps sending reads to that server.
+the server answers `503 unavailable` if none becomes available. A writable
+mount also reads back its registered roots (`GET /volume/<volume>/intent`). That
+request uses a read permit only while the server looks up the client's
+enrollment. It then takes one of eight places of its volume and keeps it until
+the volume's worker answers, so a volume that is busy with a publication does
+not use up the read permits. A slow enrollment lookup can still do so. The 5
+seconds cover the two waits together. The time of the lookup counts too, but the
+lookup has its own limit of 2 seconds and is not cut off. Once the 5 seconds are
+over, the request takes only a place that is free at once. Otherwise the answer is
+`503 unavailable`. A queued request whose client went away keeps its place until
+the worker reaches it. A client keeps using its open connection, so an established
+reader such as a `gran mount` keeps sending reads to that server.
 
 To move readers off a server, take it out of rotation **and close its client
 sessions** in the same step. If you only drain it, established readers can keep

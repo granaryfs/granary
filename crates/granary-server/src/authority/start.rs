@@ -47,7 +47,7 @@ use granary_core::rootstore::RootStore;
 use granary_core::runmarker::{BootId, MarkerDecodeError, RunMarker, decode_marker, encode_marker};
 use granary_core::secure_random::SecureRandom;
 use granary_store::crypto::TrustedKeys;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use super::gate::{Fence, FenceCause, LogCall, LogGate};
 use super::ready::Readiness;
@@ -59,7 +59,16 @@ use super::{
 };
 
 /// How many requests a volume's worker holds before a sender waits.
-const INBOX: usize = 16;
+pub(super) const INBOX: usize = 16;
+
+/// How many readbacks of one volume may hold a place at once. A place is held
+/// while the readback waits for the worker, cancelled ones included, and until
+/// the caller has accounted for the answer or dropped it.
+pub(super) const READBACK_PLACES: usize = 8;
+
+// Every readback takes a place, so readbacks alone never keep another request
+// out of the inbox.
+const _: () = assert!(READBACK_PLACES > 0 && READBACK_PLACES < INBOX);
 
 /// Why a volume refused the start (step 2 of the module docs). The start
 /// wrote **clean** before answering.
@@ -430,6 +439,7 @@ where
     crash_point!(Recovered);
 
     let mut inboxes = std::collections::BTreeMap::new();
+    let mut readback_places = std::collections::BTreeMap::new();
     let mut workers = Vec::with_capacity(found.len());
     let mut views = std::collections::BTreeMap::new();
     for Found {
@@ -441,6 +451,7 @@ where
     {
         let (sender, inbox) = mpsc::channel(INBOX);
         inboxes.insert(volume.clone(), sender);
+        readback_places.insert(volume.clone(), Arc::new(Semaphore::new(READBACK_PLACES)));
         let mut worker = Worker::new(volume.clone(), keys, adopted.map(|a| a.state), inbox);
         worker.intents = intents;
         views.insert(volume, Arc::clone(&worker.view));
@@ -451,6 +462,7 @@ where
         inner: Arc::new(HandleInner {
             shared: Arc::clone(&shared),
             inboxes,
+            readback_places,
             views,
             ended,
         }),

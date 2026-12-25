@@ -1029,7 +1029,9 @@ async fn intent_only_files_require_marker_and_are_observed_for_unfence() {
 
 /// Records the fields of every tracing event, by field name.
 #[derive(Clone)]
-struct EventLayer(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+pub(super) struct EventLayer(
+    pub(super) Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+);
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         struct Fields(std::collections::BTreeMap<String, String>);

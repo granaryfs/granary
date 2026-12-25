@@ -444,13 +444,6 @@ async fn status_epoch_bootstrap() {
     run.join_next().await.unwrap().unwrap();
 }
 
-struct RefreshHold(Arc<crate::protected_dir::tests::Pause>);
-impl Drop for RefreshHold {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
 #[tokio::test]
 async fn observation_preserves_enrollment_snapshot_while_refresh_is_held() {
     let (fx, _driver) = Fx::new(false, &[a()], &[]).await;
@@ -487,16 +480,14 @@ async fn observation_preserves_enrollment_snapshot_while_refresh_is_held() {
         assert_eq!(fx.service.observation().unwrap().enrollment, snapshot);
     }
     let before = fx.reader.snapshot();
-    let pause = Arc::new(crate::protected_dir::tests::Pause::default());
-    let hold = RefreshHold(pause.clone());
-    fx.reader.hold_refresh(pause.clone());
+    let hold = fx.hold_lookup();
     let mut lookup = pin!(fx.reader.lookup(&DIGEST));
     poll_fn(|cx| {
         assert!(lookup.as_mut().poll(cx).is_pending());
         Poll::Ready(())
     })
     .await;
-    assert!(pause.wait_arrived(Duration::from_secs(5)));
+    assert!(hold.wait_arrived(Duration::from_secs(5)));
     let service = fx.service.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let sample = std::thread::spawn(move || {
