@@ -87,6 +87,17 @@ fn rekey(
         .unwrap();
 }
 
+/// Installs a view in which another file has replaced file `name` of the
+/// root directory, which had `size` bytes.
+pub(super) fn replace_file(fs: &GranaryFs<MutableBackend>, name: &[u8], size: u64) {
+    rekey(
+        &fs.view_handle(),
+        &[(key(&[name]), true)],
+        &[node(&[name], NodeKind::File, size)],
+        fs.mount_time,
+    );
+}
+
 /// The next preparation attempts `action` while it holds the slot and parks
 /// the answer; every later preparation appends `"prepare"` to `log`.
 fn park_next_install(

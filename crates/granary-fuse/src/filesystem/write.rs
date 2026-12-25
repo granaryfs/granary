@@ -353,7 +353,7 @@ impl<B: MountBackend> GranaryFs<B> {
     ) -> Result<FileHandle, ReplyError> {
         self.write_inner(|inner| {
             // A file a boundary's install replaced is stale, so the kernel
-            // looks its name up again; `bound_path` would answer `ENOENT`.
+            // looks its name up again; no other refusal comes before this one.
             Self::refuse_replaced(inner, ino)?;
             // Unimplemented test backends retain the immutable read seam.
             match self.overlay_attr(inner, u64::from(ino)) {
@@ -403,6 +403,11 @@ impl<B: MountBackend> GranaryFs<B> {
             .map_err(ReplyError::from)
     }
 
+    /// The path `ino` was reached by, for a request through the open handle
+    /// `fh` or by name. For a detached inode the path is given only when `fh`
+    /// itself holds an object. Otherwise the answer is `ESTALE` when an install
+    /// replaced the file, so that a request by name is looked up again, and
+    /// `ENOENT` when this mount removed it.
     pub(super) fn bound_path(
         inner: &MountInner<B>,
         ino: INodeNo,
@@ -429,6 +434,7 @@ impl<B: MountBackend> GranaryFs<B> {
         if !inner.inodes.attached(u64::from(ino))
             && fh.is_none_or(|fh| !inner.object_handles.contains_key(&u64::from(fh)))
         {
+            Self::refuse_replaced(inner, ino)?;
             return Err(fuser::Errno::ENOENT.into());
         }
         names(path)
@@ -606,8 +612,9 @@ impl<B: MountBackend> GranaryFs<B> {
     ) -> Result<Bent, ReplyError> {
         let mut planning = self.take_slot()?;
         let inner = planning.inner.as_mut().ok_or(fuser::Errno::EIO)?;
-        // Ahead of `bound_path`, which answers a replaced inode without a
-        // handle `ENOENT`.
+        // This change goes by path, and another file now has the path of a
+        // replaced inode. A handle with a held object never comes here:
+        // `setattr_overlay` changes that object instead.
         Self::refuse_replaced(inner, ino)?;
         let path = Self::bound_path(inner, ino, fh, size.is_some())?;
         let metadata = match inner.backend.overlay_setattr(&path, size, exec) {

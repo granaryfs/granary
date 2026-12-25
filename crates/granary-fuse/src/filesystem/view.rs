@@ -338,8 +338,10 @@ impl ViewAdapter<'_> {
     /// Each path's `bool` says whether it is present in the new view. Every
     /// inode attached at or under a path is detached with the metadata
     /// `displaced` gives for its own path. A write, truncate or exec change
-    /// through such an inode answers `ESTALE`; a namespace change under a
-    /// detached directory answers `ENOENT`, as under a deleted one.
+    /// through such an inode answers `ESTALE`, except that a truncate already
+    /// waiting on an open handle still completes on that handle's file. A
+    /// namespace change under a detached directory answers `ENOENT`, as under
+    /// a deleted one.
     pub fn rekey(
         &mut self,
         paths: &[(PathKey, bool)],
