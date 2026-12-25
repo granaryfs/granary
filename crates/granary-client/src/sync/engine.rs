@@ -3390,7 +3390,8 @@ where
         .await
     }
 
-    /// Send a retained Release until it is answered, under `deadline`.
+    /// Send a retained Release under `deadline` and return the base at
+    /// completion, or `None` if the base could not be read.
     /// Unlike a registration's reconciliation there is no attempt cap: the
     /// request's own expiry and `deadline` bound it. If retry admission is
     /// early, wait at least 10 ms or the remaining wall-clock delay, whichever
@@ -3404,7 +3405,7 @@ where
         self: &Arc<Self>,
         request: &PendingIntent,
         deadline: tokio::time::Instant,
-    ) -> Result<(), (CoordinationError, bool)> {
+    ) -> Result<Option<(GrainId, u64)>, (CoordinationError, bool)> {
         let expired = loop {
             match self.dispatch_after_backoff(request, deadline, None).await {
                 Ok(_) => {}
@@ -3427,22 +3428,31 @@ where
                 .unwrap_or(0);
             let completing = request.clone();
             let engine = self.clone();
-            let completed = self
+            let (completed, base) = self
                 .transaction(move |local| {
-                    Ok(local.complete_reported(
+                    let completed = local.complete_reported(
                         &completing,
                         response.as_ref().map_err(|error| *error),
                         engine.wall.as_ref(),
                         &mut RuntimeRng(engine.runtime.as_ref()),
                         retry_after,
                         None,
-                    ))
+                    );
+                    // Read the base on successful Release here because
+                    // shutdown_base locks the journal. After a cut the report
+                    // only tries the mediator for counts. shutdown_work
+                    // reads memory without taking another lock.
+                    let base = match completed {
+                        Ok(IntentCompletion::Unknown) | Err(_) => None,
+                        Ok(_) => local.shutdown_base(),
+                    };
+                    Ok((completed, base))
                 })
                 .await
                 .map_err(|error| (error, false))?;
             match completed {
                 Ok(IntentCompletion::Unknown) => {}
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(base),
                 Err((error @ CoordinationError::Refused("IntentRetryDeadline"), reported)) => {
                     break (error, reported);
                 }

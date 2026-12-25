@@ -11,10 +11,17 @@ use super::{
 use crate::sync::refused;
 use granary_core::hash::GrainId;
 use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Duration;
 
 /// Process-local shared owner of the single live [`WritableStore`] mediator.
 #[derive(Debug)]
 pub struct SharedWritableStore<P: OverlayIo = crate::OverlayDisk>(Arc<Mutex<WritableStore<P>>>);
+
+/// Wakes the floor and admission waiters, so each reads the state again.
+fn wake_waiters<P: OverlayIo>(store: &WritableStore<P>) {
+    store.floor_changed.notify_waiters();
+    store.sync_admission_changed.notify_waiters();
+}
 
 impl<P: OverlayIo> Clone for SharedWritableStore<P> {
     fn clone(&self) -> Self {
@@ -32,6 +39,37 @@ impl<P: OverlayIo> SharedWritableStore<P> {
             TryLockError::Poisoned(_) => BundleRefusal::Unavailable,
         })?;
         guard.overlay_bundle()
+    }
+
+    /// Read the outstanding work with a 50 ms budget for mediator contention.
+    /// Reads continue after the latch, so a busy mediator can clear quickly.
+    /// Poison wakes the floor and admission waiters. Poison or unreadable
+    /// state leaves the counts unknown without a retry.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Only the retry sleep can suspend. No guard survives a poll.
+    pub(crate) async fn try_shutdown_report(
+        &self,
+        runtime: &impl crate::SyncRuntime,
+    ) -> Option<crate::overlay_store::ShutdownWork> {
+        let deadline = runtime.now().checked_add(Duration::from_millis(50));
+        loop {
+            match self.0.try_lock() {
+                Ok(store) => return store.shutdown_report(),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    wake_waiters(poisoned.get_ref());
+                    return None;
+                }
+            }
+            let deadline = deadline?;
+            let remaining = deadline.saturating_duration_since(runtime.now());
+            if remaining.is_zero() {
+                return None;
+            }
+            runtime.sleep(remaining.min(Duration::from_millis(5))).await;
+        }
     }
 
     /// Wrap the admitted [`WritableStore`] in its single shared mutex owner.
@@ -83,15 +121,12 @@ impl<P: OverlayIo> SharedWritableStore<P> {
         action: impl FnOnce(&mut WritableStore<P>) -> Result<T, CoordinationError>,
     ) -> Result<T, CoordinationError> {
         let mut guard = store.lock().map_err(|poisoned| {
-            let store = poisoned.get_ref();
-            store.floor_changed.notify_waiters();
-            store.sync_admission_changed.notify_waiters();
+            wake_waiters(poisoned.get_ref());
             refused("SyncMediatorPoisoned")
         })?;
         let result = action(&mut guard);
         if result.is_err() {
-            guard.floor_changed.notify_waiters();
-            guard.sync_admission_changed.notify_waiters();
+            wake_waiters(&guard);
         }
         result
     }

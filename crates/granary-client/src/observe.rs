@@ -756,11 +756,15 @@ impl UnmountOutcome {
 /// Why a shutdown left work behind, the `cause` of `mount.unmount`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnmountCause {
-    /// The shutdown's bound ran out.
+    /// The shutdown's bound ran out or a signal cut the sequence.
     Deadline,
-    /// A step failed, or the authority fenced the mount.
+    /// A step failed, the authority fenced the mount, or the base could not
+    /// be read around a completed release.
     Failed,
-    /// The sequence itself was lost, or its residue could not be read.
+    /// The clock could not represent the shutdown's deadline. A lost
+    /// sequence or an answer that did not arrive in time carries the
+    /// `internal` cause only in the controller's `ShutdownReport` and does
+    /// not itself write a `mount.unmount` event.
     Internal,
 }
 
