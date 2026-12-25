@@ -61,6 +61,21 @@ impl Runtime {
         })
     }
 
+    /// Names a slot below `root` without the service manager's checks. Nothing
+    /// is created there.
+    #[cfg(test)]
+    pub(super) fn unchecked(root: &Path) -> Self {
+        let private = root.join("private");
+        Self {
+            id: "cache".into(),
+            invocation: "0".repeat(32),
+            root: root.to_owned(),
+            source: private.join("source"),
+            view: root.join("published"),
+            private,
+        }
+    }
+
     pub(super) fn prepare(&self) -> io::Result<()> {
         if self.published()?.is_some() {
             return Err(io::Error::other("a managed release is already published"));
