@@ -132,7 +132,7 @@ fn mount_private_floor_refuses_a_replayed_head_only_below_what_this_cache_has_se
         Err(MountError::StaleHead {
             candidate: 1,
             mount_floor: 2,
-            shared_floor: 0,
+            shared_floor: Some(0),
             kind: FloorKind::MountPrivate,
             ..
         }) => {}

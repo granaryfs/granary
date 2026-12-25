@@ -21,10 +21,9 @@
 //!
 //! **Discovery order (normative):**
 //!
-//! 1. Read the anchor floor — cheap, local, no wire call. Reading it
-//!    early and APPLYING it early are different things: the
-//!    floor is never itself a search step or a head candidate, only a
-//!    refusal gate on whatever candidate the steps below land on.
+//! 1. Read the local anchor floor. An I/O error stops discovery before
+//!    any wire call. Apply the floor only to the candidate returned
+//!    by the steps below. The floor is never itself a head candidate.
 //! 2. If the persisted hint is fresh (age under the jittered TTL) and
 //!    at or above the floor (in steady state the two are EQUAL — the
 //!    hint and the floor are written together, from the same accepted
@@ -283,9 +282,12 @@ impl From<DiscoveryError> for ResolveError {
 /// Read-only: never requires a mutable borrow of `cache`, so it can be
 /// read BEFORE `cache` is (possibly) moved into the leader's uncoalesced
 /// call.
-fn read_floor(cache: Option<&Cache>, volume: &str) -> Option<u64> {
-    let vol = VolumeName::new(volume.to_owned()).ok()?;
-    cache?.read_anchor(&vol).map(|a| a.seq)
+fn read_floor(cache: Option<&Cache>, volume: &str) -> Result<Option<u64>, ResolveError> {
+    let (Some(cache), Ok(vol)) = (cache, VolumeName::new(volume.to_owned())) else {
+        return Ok(None);
+    };
+    let anchor = cache.read_anchor(&vol).map_err(ResolveError::Cache)?;
+    Ok(anchor.map(|a| a.seq))
 }
 
 /// Refuse `seq` if it sits below `floor` — a freshness check applied to
@@ -321,7 +323,7 @@ pub(crate) async fn discover_head<R: RootStore>(
     // which can differ from the leader's — the leader's own internal
     // shortcut gate (inside `discover_head_uncoalesced`, scoped to the
     // zero-wire fresh-hint check alone) is not a substitute for this.
-    let caller_floor = read_floor(cache.as_deref(), volume);
+    let caller_floor = read_floor(cache.as_deref(), volume)?;
 
     let discovered = match ctx.join_or_lead(volume) {
         Role::Follower(mut rx) => loop {
@@ -386,7 +388,7 @@ pub(crate) async fn discover_head_forced_max_seq<R: RootStore>(
     volume: &str,
     cache: Option<&mut Cache>,
 ) -> Result<Discovered, ResolveError> {
-    let floor = read_floor(cache.as_deref(), volume);
+    let floor = read_floor(cache.as_deref(), volume)?;
     let candidate = remote
         .max_seq(volume)
         .await
@@ -400,6 +402,7 @@ pub(crate) async fn discover_head_forced_max_seq<R: RootStore>(
     })
 }
 
+/// Finds a candidate for the flight. Each caller checks its own floor.
 async fn discover_head_uncoalesced<R: RootStore>(
     ctx: &HeadContext,
     remote: &R,
@@ -408,7 +411,9 @@ async fn discover_head_uncoalesced<R: RootStore>(
 ) -> Result<Discovered, DiscoveryError> {
     let vol = VolumeName::new(volume.to_owned()).ok();
     let anchor = match (&vol, cache) {
-        (Some(v), Some(c)) => c.read_anchor(v),
+        // Only the hint is optional here. The caller already read the
+        // required floor and checks it against the returned candidate.
+        (Some(v), Some(c)) => c.read_anchor(v).ok().flatten(),
         _ => None,
     };
     let floor = anchor.as_ref().map(|a| a.seq);

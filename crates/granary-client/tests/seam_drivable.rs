@@ -2323,7 +2323,10 @@ async fn cat_receipts_follow_the_root_that_serves_the_file() {
     let scratch = ScratchDir::new();
     let mut cache = fresh_cache_with_room(&scratch);
     read(&trusted, Some(&mut cache), Some(root)).await.unwrap();
-    assert_eq!(cache.read_anchor(&volume()).map(|a| a.seq), Some(1));
+    assert_eq!(
+        cache.read_anchor(&volume()).unwrap().map(|a| a.seq),
+        Some(1)
+    );
     assert_eq!(
         cache
             .get_root_bytes(&volume(), 1)
@@ -2501,7 +2504,7 @@ async fn a_no_hint_anchor_produces_an_unknown_age_not_a_fabricated_one() {
     .await
     .unwrap_or_else(|e| panic!("the warm resolve must succeed: {e}"));
     assert_eq!(
-        cache.read_anchor(&volume()).and_then(|a| a.hint),
+        cache.read_anchor(&volume()).unwrap().and_then(|a| a.hint),
         None,
         "resolve_at must never persist a hint — or this row proves nothing"
     );
@@ -2913,7 +2916,10 @@ async fn a_cache_with_two_authentic_roots_serves_the_anchor_not_the_newest() {
     )
     .await
     .unwrap_or_else(|e| panic!("the warm resolve at seq 1 must succeed: {e}"));
-    assert_eq!(cache.read_anchor(&volume()).map(|a| a.seq), Some(1));
+    assert_eq!(
+        cache.read_anchor(&volume()).unwrap().map(|a| a.seq),
+        Some(1)
+    );
 
     // The other half of the modelled crash: seq 2's AUTHENTIC root
     // bytes land in the cache (as a real client's own `put_root_bytes`
@@ -2973,7 +2979,10 @@ async fn a_missing_anchor_root_never_walks_down_to_an_older_cached_seq() {
     )
     .await
     .unwrap_or_else(|e| panic!("the warm resolve must succeed: {e}"));
-    assert_eq!(cache.read_anchor(&volume()).map(|a| a.seq), Some(2));
+    assert_eq!(
+        cache.read_anchor(&volume()).unwrap().map(|a| a.seq),
+        Some(2)
+    );
     assert!(
         cache.get_root_bytes(&volume(), 1).is_some(),
         "seq 1 must be cached too, or this row cannot tell a refusal from a starved fixture"
@@ -3110,6 +3119,7 @@ async fn the_announced_age_is_the_computed_elapsed_seconds() {
     .unwrap_or_else(|e| panic!("warm: {e}"));
     let stamp = cache
         .read_anchor(&volume())
+        .unwrap()
         .and_then(|a| a.hint)
         .unwrap_or_else(|| panic!("the warm resolve must persist a hint"))
         .stamp_secs;

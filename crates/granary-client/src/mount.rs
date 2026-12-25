@@ -176,7 +176,7 @@ pub enum MountError {
         /// `"allow_other"` or `"allow_root"`.
         option: &'static str,
     },
-    /// `Cache::open` itself failed.
+    /// Opening the cache or reading a required freshness floor failed.
     Cache(CacheError),
     /// The cache opened read-only-degraded under a mode that keeps a
     /// floor (`--root-key`/`--trust-server`): a mount
@@ -190,8 +190,10 @@ pub enum MountError {
         candidate: u64,
         /// The mount-private floor at `anchors/<volume>.mount`.
         mount_floor: u64,
-        /// The shared floor at `anchors/<volume>`.
-        shared_floor: u64,
+        /// The shared floor at `anchors/<volume>`. `Some(0)` means the read
+        /// found no valid floor. `None` means the read failed while reporting
+        /// a published root already refused by the mount-private floor.
+        shared_floor: Option<u64>,
         /// Which floor file is the blocker, or `Both`.
         kind: FloorKind,
         /// Which trust mode is in force. The refusal's basis must
@@ -200,7 +202,7 @@ pub enum MountError {
         /// deliberate with the numbers in front of them.
         mode: &'static str,
     },
-    /// The mount-private freshness floor could not be written.
+    /// The mount-private floor raise failed during read or persistence.
     FloorNotPersisted {
         /// Why, from the cache layer.
         reason: String,
@@ -302,19 +304,19 @@ impl std::fmt::Display for MountError {
                 mode,
             } => {
                 write!(f, "Mount refused sequence {candidate} in {mode} mode. ")?;
-                match kind {
-                    FloorKind::MountPrivate => {
+                match (kind, shared_floor) {
+                    (FloorKind::MountPrivate, _) | (_, None) => {
                         write!(
                             f,
                             "It is below the mount’s saved minimum of {mount_floor}. "
                         )?;
-                        if *shared_floor == 0 {
-                            f.write_str("There is no shared minimum.")
-                        } else {
-                            write!(f, "The shared minimum is {shared_floor}.")
+                        match shared_floor {
+                            None => f.write_str("The shared minimum could not be read."),
+                            Some(0) => f.write_str("There is no shared minimum."),
+                            Some(seq) => write!(f, "The shared minimum is {seq}."),
                         }
                     }
-                    FloorKind::Shared => {
+                    (FloorKind::Shared, Some(shared_floor)) => {
                         write!(f, "It is below the shared minimum of {shared_floor}. ")?;
                         if *mount_floor == 0 {
                             f.write_str("There is no mount minimum.")
@@ -322,7 +324,7 @@ impl std::fmt::Display for MountError {
                             write!(f, "The mount’s saved minimum is {mount_floor}.")
                         }
                     }
-                    FloorKind::Both => write!(
+                    (FloorKind::Both, Some(shared_floor)) => write!(
                         f,
                         "It is below both saved minimums, {mount_floor} for this mount and \
                          {shared_floor} for the shared cache."
@@ -1308,8 +1310,8 @@ fn open_with_cache<R: RootStore + BinStore>(
             TrustMode::RootKey(_) | TrustMode::TrustServer => {
                 // R3 as narrowed: the effective lower bound is
                 // max(shared_floor, mount_private_floor).
-                let mount_floor = cache.read_mount_anchor(volume).unwrap_or(0);
-                let shared_floor = cache.read_anchor(volume).map_or(0, |a| a.seq);
+                let mount_floor = cache.read_mount_anchor(volume)?.unwrap_or(0);
+                let shared_floor = cache.read_anchor(volume)?.map_or(0, |a| a.seq);
                 let effective = mount_floor.max(shared_floor);
                 if candidate_seq < effective {
                     // Say WHICH floor blocked, and when both
@@ -1329,7 +1331,7 @@ fn open_with_cache<R: RootStore + BinStore>(
                     return Err(MountError::StaleHead {
                         candidate: candidate_seq,
                         mount_floor,
-                        shared_floor,
+                        shared_floor: Some(shared_floor),
                         kind,
                         mode: trust.name(),
                     });
@@ -1511,9 +1513,8 @@ fn accept_into_cache(
 }
 
 impl<R: RootStore + BinStore> MountSession<R> {
-    /// `MountSession::open`. The order below is normative and
-    /// is the security property: every local refusal comes before
-    /// anything that needs a server.
+    /// Opens a mount session after checking the requested trust mode.
+    /// Discovery obtains the candidate before checking its freshness.
     ///
     /// `root_key`/`manifest_root`/`trust_server` are the raw,
     /// possibly-conflicting trust-mode inputs (the trust gate lives
@@ -1526,14 +1527,10 @@ impl<R: RootStore + BinStore> MountSession<R> {
     /// `max_seq`, taken DIRECTLY (never through `resolve_head_verified`,
     /// which would raise the SHARED anchor unconditionally).
     ///
-    /// **The floor is READ only when the seq was DISCOVERED.**
-    /// The floor binds DISCOVERY'S OWN ANSWER, never a user-commanded
-    /// `--seq`; see `ResolveError::StaleHead`. The floor
-    /// answers a STORE lying about where the head is; an operator naming a
-    /// seq is not that, and the explicit `--seq` route around a
-    /// poisoned floor would be worthless if the defence it routes around
-    /// also refused it. The RAISE is unconditional, which is safe because
-    /// it takes the monotonic max.
+    /// In a mode that keeps a floor, only discovery compares the candidate
+    /// with both saved minimums. Even an explicit `--seq` must be able to
+    /// read and raise the mount-private floor, keeping any higher value.
+    /// See `open_with_cache` for why `--seq` offers a way past a poisoned floor.
     ///
     /// # Errors
     /// See [`MountError`].
@@ -1780,7 +1777,8 @@ impl<R: RootStore + BinStore> MountSession<R> {
     /// `ReservedSeqCandidate` when `root`'s seq is reserved; `StaleHead` when
     /// it is below the mount-private floor; `CachedRootEquivocation` when a
     /// cached root at the same seq also verifies; `FloorNotPersisted` when
-    /// the floor cannot be written.
+    /// the raise fails. A required floor read before the raise can fail
+    /// with `Cache`.
     pub(crate) fn accept_published(
         &mut self,
         root: &crate::sync::PublishedRoot,
@@ -1804,9 +1802,9 @@ impl<R: RootStore + BinStore> MountSession<R> {
         self.accept_above(root, true, sink)
     }
 
-    /// Accept `root` above the mount-private floor, and above the shared one
-    /// too when it was `discovered`. Each anchor is read at most once, and
-    /// the shared one only when it can decide or name the refusal.
+    /// Accept `root` at or above the mount-private floor and the shared one
+    /// too when it was `discovered`. The shared floor is read only when
+    /// it can decide or name the refusal. The raise rechecks the private floor.
     fn accept_above(
         &mut self,
         root: &crate::sync::PublishedRoot,
@@ -1851,11 +1849,17 @@ impl<R: RootStore + BinStore> MountSession<R> {
         // refused as `open_with_cache` refuses a discovered one, before the
         // same-seq comparison could evict or report anything at it. A
         // discovered root must reach the shared floor as well.
-        let mount_floor = cache.read_mount_anchor(&self.volume).unwrap_or(0);
+        let mount_floor = cache.read_mount_anchor(&self.volume)?.unwrap_or(0);
         let mount_blocks = root.seq() < mount_floor;
         if mount_blocks || discovered {
-            let shared_floor = cache.read_anchor(&self.volume).map_or(0, |a| a.seq);
-            let shared_blocks = root.seq() < shared_floor;
+            // For a locally published root the private refusal is final.
+            // The shared read can only add detail to its diagnostic.
+            let shared_floor = match cache.read_anchor(&self.volume) {
+                Ok(anchor) => Some(anchor.map_or(0, |a| a.seq)),
+                Err(_) if !discovered => None,
+                Err(error) => return Err(error.into()),
+            };
+            let shared_blocks = shared_floor.is_some_and(|floor| root.seq() < floor);
             if mount_blocks || shared_blocks {
                 return Err(MountError::StaleHead {
                     candidate: root.seq(),

@@ -223,6 +223,35 @@ async fn an_older_signed_head_is_refused_once_the_anchor_exists() {
     );
 }
 
+/// Both discovery paths need the caller's floor before contacting the store.
+#[tokio::test]
+async fn anchor_read_failure_refuses_discovery_before_wire_calls() {
+    let dir = ScratchDir::new();
+    let mut cache = fresh_cache(&dir);
+    cache.raise_anchor(&vol(), Some(9), HintUpdate::Unchanged);
+    let store = FakeRoots::with_max(5);
+    let ctx = HeadContext::new(at(0), seeded(1));
+    for forced in [false, true] {
+        let fired = cache.fail_anchor_read(&vol(), false);
+        let result = if forced {
+            discover_head_forced_max_seq(&store, vol().as_str(), Some(&mut cache)).await
+        } else {
+            discover_head(&ctx, &store, vol().as_str(), Some(&mut cache)).await
+        };
+        assert!(fired());
+        assert!(
+            matches!(
+                &result,
+                Err(ResolveError::Cache(crate::CacheError::Io { source, .. }))
+                    if source.raw_os_error() == Some(libc::EIO)
+            ),
+            "{result:?}"
+        );
+        assert_eq!(store.read_hint_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.max_seq_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
 /// The anchor only ever rises: a lower raise is a no-op, and a
 /// higher one replaces it — the max, never a lowering.
 #[tokio::test]
@@ -231,21 +260,21 @@ async fn the_anchor_only_ever_rises() {
     let mut cache = fresh_cache(&dir);
 
     cache.raise_anchor(&vol(), Some(5), HintUpdate::Unchanged);
-    assert_eq!(cache.read_anchor(&vol()).map(|a| a.seq), Some(5));
+    assert_eq!(cache.read_anchor(&vol()).unwrap().map(|a| a.seq), Some(5));
 
     cache.raise_anchor(&vol(), Some(3), HintUpdate::Unchanged);
     assert_eq!(
-        cache.read_anchor(&vol()).map(|a| a.seq),
+        cache.read_anchor(&vol()).unwrap().map(|a| a.seq),
         Some(5),
         "a lower candidate must never lower the floor"
     );
 
     cache.raise_anchor(&vol(), Some(10), HintUpdate::Unchanged);
-    assert_eq!(cache.read_anchor(&vol()).map(|a| a.seq), Some(10));
+    assert_eq!(cache.read_anchor(&vol()).unwrap().map(|a| a.seq), Some(10));
 
     cache.raise_anchor(&vol(), None, HintUpdate::Unchanged);
     assert_eq!(
-        cache.read_anchor(&vol()).map(|a| a.seq),
+        cache.read_anchor(&vol()).unwrap().map(|a| a.seq),
         Some(10),
         "no candidate at all must never touch the floor"
     );
@@ -341,6 +370,7 @@ async fn a_304_refreshes_and_a_200_replaces() {
     }
     let after_304 = cache
         .read_anchor(&vol())
+        .unwrap()
         .and_then(|a| a.hint)
         .unwrap_or_else(|| panic!("a hint must still be persisted"));
     assert_eq!(after_304.token, "t1", "a 304 must keep the same token");
@@ -372,6 +402,7 @@ async fn a_304_refreshes_and_a_200_replaces() {
     }
     let after_200 = cache
         .read_anchor(&vol())
+        .unwrap()
         .and_then(|a| a.hint)
         .unwrap_or_else(|| panic!("a hint must still be persisted"));
     assert_eq!(after_200.seq, 4, "a 200 must replace the seq");
@@ -590,7 +621,7 @@ async fn a_garbage_anchor_is_absent_not_fatal() {
 
     let mut cache = fresh_cache(&dir);
     assert_eq!(
-        cache.read_anchor(&vol()),
+        cache.read_anchor(&vol()).unwrap(),
         None,
         "garbage bytes must read back as absent, not an error"
     );
@@ -740,7 +771,7 @@ async fn an_anchor_seq_of_the_wrong_width_is_absent() {
     // 19 digits, value 5.
     std::fs::write(&path, b"seq 0000000000000000005\n").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        cache.read_anchor(&vol()),
+        cache.read_anchor(&vol()).unwrap(),
         None,
         "a 19-digit seq line must degrade the file to absent"
     );
@@ -748,7 +779,7 @@ async fn an_anchor_seq_of_the_wrong_width_is_absent() {
     // 21 digits, value 5 — parses as u64, refused by width alone.
     std::fs::write(&path, b"seq 000000000000000000005\n").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        cache.read_anchor(&vol()),
+        cache.read_anchor(&vol()).unwrap(),
         None,
         "a 21-digit seq line must degrade the file to absent"
     );
@@ -763,11 +794,15 @@ async fn an_absent_class_seq_value_in_the_file_is_absent() {
     let path = dir.0.join("anchors").join(vol().as_str());
 
     std::fs::write(&path, b"seq 00000000000000000000\n").unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(cache.read_anchor(&vol()), None, "seq 0 is absent-class");
+    assert_eq!(
+        cache.read_anchor(&vol()).unwrap(),
+        None,
+        "seq 0 is absent-class"
+    );
 
     std::fs::write(&path, b"seq 18446744073709551615\n").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        cache.read_anchor(&vol()),
+        cache.read_anchor(&vol()).unwrap(),
         None,
         "the reserved u64::MAX is absent-class"
     );
@@ -786,7 +821,7 @@ async fn an_oversized_anchor_file_is_absent_not_fatal() {
     std::fs::write(&path, &big).unwrap_or_else(|e| panic!("{e}"));
 
     assert_eq!(
-        cache.read_anchor(&vol()),
+        cache.read_anchor(&vol()).unwrap(),
         None,
         "an over-cap anchor file must read back as absent"
     );
@@ -826,7 +861,7 @@ async fn an_unpersistable_token_omits_the_hint_line_but_still_writes_the_floor()
                 stamp_secs: 1,
             }),
         );
-        let anchor = cache.read_anchor(&vol()).unwrap_or_else(|| {
+        let anchor = cache.read_anchor(&vol()).unwrap().unwrap_or_else(|| {
             panic!("the floor line must still write when the token is unpersistable")
         });
         assert_eq!(
@@ -870,7 +905,7 @@ async fn an_unpersistable_stamp_or_hint_seq_never_erases_the_floor() {
     for (i, hint) in bad_hints.into_iter().enumerate() {
         let floor = 20 + i as u64;
         cache.raise_anchor(&vol(), Some(floor), HintUpdate::Replace(hint));
-        let anchor = cache.read_anchor(&vol()).unwrap_or_else(|| {
+        let anchor = cache.read_anchor(&vol()).unwrap().unwrap_or_else(|| {
             panic!("an unpersistable hint must never erase the floor (case {i})")
         });
         assert_eq!(anchor.seq, floor);
@@ -890,25 +925,25 @@ async fn an_absent_class_floor_candidate_is_refused_not_written() {
     let mut cache = fresh_cache(&dir);
 
     cache.raise_anchor(&vol(), Some(5), HintUpdate::Unchanged);
-    assert_eq!(cache.read_anchor(&vol()).map(|a| a.seq), Some(5));
+    assert_eq!(cache.read_anchor(&vol()).unwrap().map(|a| a.seq), Some(5));
 
     // A hostile resolve claiming the reserved seq must not clobber
     // the real floor with a self-erasing line.
     cache.raise_anchor(&vol(), Some(u64::MAX), HintUpdate::Unchanged);
     assert_eq!(
-        cache.read_anchor(&vol()).map(|a| a.seq),
+        cache.read_anchor(&vol()).unwrap().map(|a| a.seq),
         Some(5),
         "a u64::MAX candidate must never erase the existing floor"
     );
 
     cache.raise_anchor(&vol(), Some(0), HintUpdate::Unchanged);
-    assert_eq!(cache.read_anchor(&vol()).map(|a| a.seq), Some(5));
+    assert_eq!(cache.read_anchor(&vol()).unwrap().map(|a| a.seq), Some(5));
 
     // And on a fresh volume, an absent-class candidate establishes
     // nothing — absent, not a self-erasing file, not a panic.
     let other = VolumeName::new("head-test-vol-b".to_owned()).unwrap_or_else(|e| panic!("{e}"));
     cache.raise_anchor(&other, Some(0), HintUpdate::Unchanged);
-    assert_eq!(cache.read_anchor(&other), None);
+    assert_eq!(cache.read_anchor(&other).unwrap(), None);
 }
 
 /// A hint below the floor is ignored, not refused, from the FILE side: a fresh
@@ -1033,13 +1068,13 @@ async fn a_degraded_reader_never_writes_an_anchor() {
 
     let mut degraded = fresh_cache(&dir); // second open: lock contention
     assert_eq!(
-        degraded.read_anchor(&vol()).map(|a| a.seq),
+        degraded.read_anchor(&vol()).unwrap().map(|a| a.seq),
         Some(3),
         "read_anchor must serve the degraded mode too"
     );
     degraded.raise_anchor(&vol(), Some(99), HintUpdate::Unchanged);
     assert_eq!(
-        writer.read_anchor(&vol()).map(|a| a.seq),
+        writer.read_anchor(&vol()).unwrap().map(|a| a.seq),
         Some(3),
         "a degraded raise must be a silent no-op"
     );
@@ -1055,7 +1090,7 @@ async fn an_unwritable_anchors_dir_warns_and_never_fails_the_operation() {
     let dir = ScratchDir::new();
     let mut cache = fresh_cache(&dir);
     cache.raise_anchor(&vol(), Some(3), HintUpdate::Unchanged);
-    assert_eq!(cache.read_anchor(&vol()).map(|a| a.seq), Some(3));
+    assert_eq!(cache.read_anchor(&vol()).unwrap().map(|a| a.seq), Some(3));
 
     let anchors_dir = dir.0.join("anchors");
     std::fs::set_permissions(&anchors_dir, std::fs::Permissions::from_mode(0o555))
@@ -1066,7 +1101,7 @@ async fn an_unwritable_anchors_dir_warns_and_never_fails_the_operation() {
     std::fs::set_permissions(&anchors_dir, std::fs::Permissions::from_mode(0o755))
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        cache.read_anchor(&vol()).map(|a| a.seq),
+        cache.read_anchor(&vol()).unwrap().map(|a| a.seq),
         Some(3),
         "after a refused write the floor stays at its old, lower value"
     );

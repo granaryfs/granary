@@ -1058,6 +1058,7 @@ async fn the_hint_stamp_is_the_wire_confirmation_time() {
 
     let anchor = cache
         .read_anchor(&volume())
+        .unwrap()
         .unwrap_or_else(|| panic!("an anchor must be persisted"));
     let hint = anchor
         .hint

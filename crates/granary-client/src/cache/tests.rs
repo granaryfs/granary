@@ -312,7 +312,7 @@ fn an_unmarked_cache_preserves_the_saved_minimum() {
     let volume = vol("saved-floor");
     let mut cache = open(&dir.0, 1_000_000);
     cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
-    assert_eq!(cache.read_anchor(&volume).map(|a| a.seq), Some(5));
+    assert_eq!(cache.read_anchor(&volume).unwrap().unwrap().seq, 5);
     cache.close().unwrap();
     let path = anchor_path(&dir.0, &volume);
     let saved = fs::read(&path).unwrap();
@@ -372,7 +372,7 @@ fn an_unmarked_cache_recheck_accounts_for_a_new_lock() {
         .unwrap()
         .push(PathReadPostStatHook {
             path: dir.0.clone(),
-            action: Box::new(move || fs::write(planted, b"keep").unwrap()),
+            action: Box::new(move || fs::write(planted, b"keep")),
         });
     let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("late guard");
     assert!(matches!(err, CacheError::Incompatible { .. }), "{err}");
@@ -401,7 +401,7 @@ fn an_unmarked_cache_rechecks_under_lock_before_normalizing_it() {
         .unwrap()
         .push(PathReadPostStatHook {
             path: dir.0.clone(),
-            action: Box::new(move || fs::write(staging, marker_contents(&origin())).unwrap()),
+            action: Box::new(move || fs::write(staging, marker_contents(&origin()))),
         });
 
     let err = open_with(&dir.0, 1_000_000, &origin()).expect_err("must not sweep staged marker");
@@ -758,7 +758,8 @@ pub(crate) fn plenty() -> Box<dyn FreeSpace> {
     })
 }
 
-pub(super) fn open(dir: &Path, quota: u64) -> Cache {
+/// Opens a fixture cache with the test origin and ample free space.
+pub(crate) fn open(dir: &Path, quota: u64) -> Cache {
     Cache::open_with_free_space(dir, quota, &origin(), plenty()).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -2271,6 +2272,7 @@ fn get_refuses_an_object_fifo_swapped_in_after_lstat_without_blocking() {
             fs::remove_file(&swapped_path).unwrap_or_else(|e| panic!("{e}"));
             crate::fsguard::testutil::mkfifo(&swapped_path);
             fired_by_hook.store(true, Ordering::SeqCst);
+            Ok(())
         }),
     });
     drop(hooks);
@@ -4270,6 +4272,7 @@ fn get_root_bytes_refuses_a_symlink_swapped_in_after_lstat() {
             fs::remove_file(&swapped_path).unwrap_or_else(|e| panic!("{e}"));
             std::os::unix::fs::symlink(&victim, &swapped_path).unwrap_or_else(|e| panic!("{e}"));
             fired_by_hook.store(true, Ordering::SeqCst);
+            Ok(())
         }),
     });
     drop(hooks);
@@ -4899,7 +4902,7 @@ fn check_mount_anchor_sync_retry(root: &Path, fail: PathBuf, context: &str) {
         .raise_mount_anchor(&volume, 5)
         .expect_err("a rename followed by a sync failure must return an error");
     assert!(error.contains("injected directory sync failure"), "{error}");
-    assert_eq!(cache.read_mount_anchor(&volume), Some(5));
+    assert_eq!(cache.read_mount_anchor(&volume).unwrap(), Some(5));
     let error = cache
         .raise_mount_anchor(&volume, 5)
         .expect_err("an unchanged floor must retry the failed sync in the same session");
@@ -4952,7 +4955,7 @@ fn check_mount_anchor_reset_sync_retry(root: &Path, fail: PathBuf) {
         .reset_mount_anchor(&volume)
         .expect_err("an unlink followed by a sync failure must return an error");
     assert!(error.contains("injected directory sync failure"), "{error}");
-    assert_eq!(cache.read_mount_anchor(&volume), None);
+    assert_eq!(cache.read_mount_anchor(&volume).unwrap(), None);
     let error = cache
         .reset_mount_anchor(&volume)
         .expect_err("reset must retry the failed sync when the floor is already absent");
@@ -4967,7 +4970,7 @@ fn check_mount_anchor_reset_sync_retry(root: &Path, fail: PathBuf) {
     assert!(error.contains("injected directory sync failure"), "{error}");
     cache.fail_anchor_sync(None);
     cache.reset_mount_anchor(&volume).unwrap();
-    assert_eq!(cache.read_mount_anchor(&volume), None);
+    assert_eq!(cache.read_mount_anchor(&volume).unwrap(), None);
 }
 
 #[test]
@@ -4978,7 +4981,7 @@ fn shared_anchor_retries_a_failed_sync_without_rewriting_the_file() {
     cache.fail_anchor_sync(Some(dir.0.join("anchors")));
     cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
     assert_eq!(cache.anchor_directory_fsync_count(), 0);
-    assert_eq!(cache.read_anchor(&volume).map(|a| a.seq), Some(5));
+    assert_eq!(cache.read_anchor(&volume).unwrap().map(|a| a.seq), Some(5));
 
     cache.fail_anchor_sync(None);
     cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
@@ -5037,6 +5040,73 @@ fn a_failed_shared_anchor_sync_makes_the_mount_anchor_sync_again() {
     cache.raise_mount_anchor(&volume, 5).unwrap();
 }
 
+impl Cache {
+    /// Injects EIO once before the selected anchor opens, even as root.
+    /// The returned check removes an unused hook and reports whether it fired.
+    pub(crate) fn fail_anchor_read(
+        &self,
+        volume: &VolumeName,
+        mount_private: bool,
+    ) -> impl FnOnce() -> bool + use<> {
+        let path = if mount_private {
+            mount_anchor_path(&self.root, volume)
+        } else {
+            anchor_path(&self.root, volume)
+        };
+        PATH_READ_POST_STAT_HOOKS
+            .lock()
+            .unwrap()
+            .push(PathReadPostStatHook {
+                path: path.clone(),
+                action: Box::new(|| Err(io::Error::from_raw_os_error(libc::EIO))),
+            });
+        move || {
+            PATH_READ_POST_STAT_HOOKS
+                .lock()
+                .unwrap()
+                .extract_if(.., |hook| hook.path == path)
+                .next()
+                .is_none()
+        }
+    }
+}
+
+/// A best-effort raise must leave the saved bytes alone on a read error.
+#[test]
+fn shared_anchor_read_failure_skips_the_write() {
+    let dir = ScratchDir::new();
+    let mut cache = open(&dir.0, 1_000_000);
+    let v = vol("shared-read");
+    cache.raise_anchor(&v, Some(16), HintUpdate::Unchanged);
+    let path = anchor_path(&dir.0, &v);
+    let before = fs::read(&path).unwrap();
+    assert_eq!(cache.anchor_write_count(), 1);
+    let fired = cache.fail_anchor_read(&v, false);
+    cache.raise_anchor(&v, Some(3), HintUpdate::Unchanged);
+    assert!(fired());
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(cache.anchor_write_count(), 1);
+}
+
+/// Even a reserved candidate must not hide a failed floor read.
+#[test]
+fn mount_anchor_read_failure_refuses_the_raise() {
+    let dir = ScratchDir::new();
+    let mut cache = open(&dir.0, 1_000_000);
+    let v = vol("mount-read");
+    cache.raise_mount_anchor(&v, 16).unwrap();
+    let path = mount_anchor_path(&dir.0, &v);
+    let before = fs::read(&path).unwrap();
+    for seq in [3, 0] {
+        let fired = cache.fail_anchor_read(&v, true);
+        let result = cache.raise_mount_anchor(&v, seq);
+        assert!(fired());
+        result.expect_err("unreadable floor");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(cache.mount_anchor_write_count(), 1);
+    }
+}
+
 #[test]
 fn a_fifo_anchor_is_treated_as_absent_without_blocking_the_writer() {
     let dir = ScratchDir::new();
@@ -5062,6 +5132,7 @@ fn a_fifo_anchor_is_treated_as_absent_without_blocking_the_writer() {
             fs::remove_file(&swapped_path).unwrap_or_else(|e| panic!("{e}"));
             crate::fsguard::testutil::mkfifo(&swapped_path);
             fired_by_hook.store(true, Ordering::SeqCst);
+            Ok(())
         }),
     });
     drop(hooks);
@@ -5075,7 +5146,7 @@ fn a_fifo_anchor_is_treated_as_absent_without_blocking_the_writer() {
                     .map_err(|e| e.to_string())?;
             let volume = vol("fifo-anchor");
             cache.raise_anchor(&volume, Some(17), HintUpdate::Unchanged);
-            Ok(cache.read_anchor(&volume))
+            cache.read_anchor(&volume).map_err(|e| e.to_string())
         },
     )
     .unwrap_or_else(|e| panic!("{e}"));
@@ -5112,6 +5183,7 @@ fn an_unpersistable_replacement_keeps_the_prior_good_hint() {
     );
     let before = cache
         .read_anchor(&v)
+        .unwrap()
         .and_then(|a| a.hint)
         .unwrap_or_else(|| panic!("a good hint must persist"));
     assert_eq!(before.token, "good");
@@ -5131,6 +5203,7 @@ fn an_unpersistable_replacement_keeps_the_prior_good_hint() {
 
     let anchor = cache
         .read_anchor(&v)
+        .unwrap()
         .unwrap_or_else(|| panic!("the anchor must still exist"));
     assert_eq!(anchor.seq, 5, "the floor must be unaffected");
     let hint = anchor
@@ -5178,6 +5251,7 @@ fn an_empty_token_omits_the_hint_line_without_warning() {
     );
     let anchor = cache
         .read_anchor(&v)
+        .unwrap()
         .unwrap_or_else(|| panic!("the floor must still write"));
     assert_eq!(anchor.seq, 9);
     assert_eq!(
@@ -5231,7 +5305,7 @@ fn the_anchor_floor_rises_even_under_the_free_space_watermark() {
 
     cache.raise_anchor(&v, Some(7), HintUpdate::Unchanged);
     assert_eq!(
-        cache.read_anchor(&v).map(|a| a.seq),
+        cache.read_anchor(&v).unwrap().map(|a| a.seq),
         Some(7),
         "the anchor floor must rise even when the free-space watermark refuses every \
          other write"
@@ -5414,7 +5488,7 @@ fn raising_the_mount_anchor_to_an_unchanged_seq_skips_the_write() {
         .raise_mount_anchor(&v, 11)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(cache.mount_anchor_write_count(), 2);
-    assert_eq!(cache.read_mount_anchor(&v), Some(11));
+    assert_eq!(cache.read_mount_anchor(&v).unwrap(), Some(11));
 }
 
 /// A floor that cannot be written REPORTS, and a reset that cannot
@@ -5473,7 +5547,7 @@ fn resetting_the_mount_anchor_in_degraded_mode_is_refused_not_silent() {
 
 /// An absent-class candidate must not REPLACE a live
 /// floor. `parse_anchor_seq` refuses a reserved seq on READ, so
-/// persisting one leaves a file that is present and unreadable — the
+/// persisting one leaves a file that is present and invalid — the
 /// rollback defence silently gone. Pins `raise_mount_anchor`'s
 /// `is_reserved_seq` refusal, which nothing else did.
 ///
@@ -5484,10 +5558,10 @@ fn resetting_the_mount_anchor_in_degraded_mode_is_refused_not_silent() {
 /// `if seq == u64::MAX` (never checking 0 at all) passes this loop
 /// identically. `v2` below has NO pre-seeded floor, so
 /// `raise_mount_anchor(&v2, 0)` reaches that branch for real. This
-/// asserts on the FILE — present-and-unreadable (the narrowed guard)
+/// asserts on the FILE — present-and-invalid (the narrowed guard)
 /// vs. genuinely absent (the real one) — because that is the actual
 /// HARM: `parse_anchor_seq` refuses a reserved seq on READ, so a
-/// persisted 0 leaves the rollback defence present and unreadable
+/// persisted 0 leaves the rollback defence present and invalid
 /// rather than merely unraised. Running the narrowed-guard mutation
 /// also moves `mount_anchor_write_count` because it reaches
 /// `fetch_add`, so the counter is not the only discriminator. Do NOT
@@ -5503,13 +5577,13 @@ fn an_absent_class_candidate_never_replaces_a_live_mount_floor() {
     cache
         .raise_mount_anchor(&v, 5)
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(cache.read_mount_anchor(&v), Some(5));
+    assert_eq!(cache.read_mount_anchor(&v).unwrap(), Some(5));
     for candidate in [0_u64, u64::MAX] {
         cache
             .raise_mount_anchor(&v, candidate)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
-            cache.read_mount_anchor(&v),
+            cache.read_mount_anchor(&v).unwrap(),
             Some(5),
             "candidate {candidate} is absent-class and must not disturb the live floor"
         );
@@ -5519,13 +5593,13 @@ fn an_absent_class_candidate_never_replaces_a_live_mount_floor() {
     // hazard. `existing` starts `None`, so a narrowed guard that only
     // checks `u64::MAX` would let `new_seq = existing.map_or(0, ...) == 0`
     // through to the write, leaving `anchors/<v2>.mount` PRESENT and
-    // UNREADABLE (`read_mount_anchor` still answers `None`, because
+    // INVALID (`read_mount_anchor` still answers `Ok(None)`, because
     // `parse_anchor_seq` refuses a reserved seq on read too — a
-    // present-but-unreadable file is worse than an absent one: it
+    // present-but-invalid file is worse than an absent one: it
     // looks like a floor was persisted when it was not).
     let v2 = vol("m-reserved-vol-fresh");
     assert_eq!(
-        cache.read_mount_anchor(&v2),
+        cache.read_mount_anchor(&v2).unwrap(),
         None,
         "fixture precondition: v2 must start with no floor at all"
     );
@@ -5533,7 +5607,7 @@ fn an_absent_class_candidate_never_replaces_a_live_mount_floor() {
         .raise_mount_anchor(&v2, 0)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        cache.read_mount_anchor(&v2),
+        cache.read_mount_anchor(&v2).unwrap(),
         None,
         "seq 0 on a volume with no existing floor must still be refused"
     );
@@ -5556,7 +5630,7 @@ fn resetting_an_absent_mount_anchor_is_success() {
     cache
         .reset_mount_anchor(&v)
         .unwrap_or_else(|e| panic!("absent is the goal state, not a failure: {e}"));
-    assert_eq!(cache.read_mount_anchor(&v), None);
+    assert_eq!(cache.read_mount_anchor(&v).unwrap(), None);
 }
 
 #[test]
@@ -5566,7 +5640,7 @@ fn mount_anchor_round_trips_and_keeps_the_monotonic_max() {
     let v = vol("anchor-round-trip-vol");
 
     assert_eq!(
-        cache.read_mount_anchor(&v),
+        cache.read_mount_anchor(&v).unwrap(),
         None,
         "no mount anchor exists before the first raise"
     );
@@ -5574,13 +5648,13 @@ fn mount_anchor_round_trips_and_keeps_the_monotonic_max() {
     cache
         .raise_mount_anchor(&v, 7)
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(cache.read_mount_anchor(&v), Some(7));
+    assert_eq!(cache.read_mount_anchor(&v).unwrap(), Some(7));
 
     cache
         .raise_mount_anchor(&v, 3)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        cache.read_mount_anchor(&v),
+        cache.read_mount_anchor(&v).unwrap(),
         Some(7),
         "a lower candidate must never lower the mount-private floor (monotonic max)"
     );
@@ -5589,7 +5663,7 @@ fn mount_anchor_round_trips_and_keeps_the_monotonic_max() {
         .raise_mount_anchor(&v, 12)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        cache.read_mount_anchor(&v),
+        cache.read_mount_anchor(&v).unwrap(),
         Some(12),
         "a higher candidate must still raise it"
     );
@@ -5607,17 +5681,17 @@ fn the_mount_anchor_and_the_shared_anchor_are_independent() {
     cache
         .raise_mount_anchor(&v, 9)
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(cache.read_mount_anchor(&v), Some(9));
+    assert_eq!(cache.read_mount_anchor(&v).unwrap(), Some(9));
     assert_eq!(
-        cache.read_anchor(&v),
+        cache.read_anchor(&v).unwrap(),
         None,
         "raising the mount-private floor must not create or move the shared anchor"
     );
 
     cache.raise_anchor(&v, Some(20), HintUpdate::Unchanged);
-    assert_eq!(cache.read_anchor(&v).map(|a| a.seq), Some(20));
+    assert_eq!(cache.read_anchor(&v).unwrap().map(|a| a.seq), Some(20));
     assert_eq!(
-        cache.read_mount_anchor(&v),
+        cache.read_mount_anchor(&v).unwrap(),
         Some(9),
         "raising the shared floor must not move the mount-private one, even to a strictly \
          higher seq"
@@ -5647,7 +5721,7 @@ fn a_mount_anchor_file_carrying_a_hint_is_refused_whole() {
     fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{e}"));
 
     assert_eq!(
-        cache.read_mount_anchor(&v),
+        cache.read_mount_anchor(&v).unwrap(),
         None,
         "a mount anchor carrying a hint line must be refused whole, never accepted with \
          the hint silently ignored"
@@ -5696,7 +5770,7 @@ fn a_mount_anchor_rejects_every_malformed_shape_the_shared_parser_does() {
     for (label, bytes) in cases {
         fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
-            cache.read_mount_anchor(&v),
+            cache.read_mount_anchor(&v).unwrap(),
             None,
             "malformed shape must degrade the whole mount anchor file to absent: {label}"
         );
@@ -5754,7 +5828,8 @@ fn an_oversized_mount_anchor_is_refused_by_the_size_bound_specifically() {
 
     let capture = MessageCapture::default();
     let subscriber = tracing_subscriber::registry().with(capture.clone());
-    let result = tracing::subscriber::with_default(subscriber, || cache.read_mount_anchor(&v));
+    let result =
+        tracing::subscriber::with_default(subscriber, || cache.read_mount_anchor(&v).unwrap());
 
     assert_eq!(
         result, None,
@@ -5793,12 +5868,12 @@ fn raise_mount_anchor_is_a_no_op_in_read_only_degraded_mode() {
         .unwrap_or_else(|e| panic!("{e}"));
 
     assert_eq!(
-        degraded.read_mount_anchor(&v),
+        degraded.read_mount_anchor(&v).unwrap(),
         None,
         "a degraded process must never write a mount anchor"
     );
     assert_eq!(
-        writer.read_mount_anchor(&v),
+        writer.read_mount_anchor(&v).unwrap(),
         None,
         "the writer sees no mount anchor either, proving the degraded call truly wrote \
          nothing rather than writing somewhere the degraded handle itself cannot see"
@@ -6077,6 +6152,7 @@ impl Cache {
                 path: path.clone(),
                 action: Box::new(move || {
                     seen.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
                 }),
             });
         }

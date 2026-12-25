@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2493
+// @file-disposition-lines: 2488
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -328,7 +328,7 @@ use granary_store::bounds::META_MAX_BYTES;
 use granary_store::codec::CodecError;
 use granary_store::crypto::{self, HeadError, TrustedKeys, TrustedKeysError};
 
-use crate::cache::{Cache, HeadAnchor, HintUpdate, PersistedHint};
+use crate::cache::{Cache, CacheError, HeadAnchor, HintUpdate, PersistedHint};
 use crate::fetcher::{FetchError, FetchState, Fetcher, Want};
 use crate::head::{self, HeadContext};
 
@@ -690,6 +690,8 @@ pub enum ResolveError {
         /// The whole in-flight budget it is measured against.
         budget: u64,
     },
+    /// The shared freshness floor could not be read before discovery.
+    Cache(CacheError),
     /// Head DISCOVERY landed on a candidate below the cache dir's
     /// per-volume freshness anchor — a store replaying an older,
     /// possibly validly-signed head, refused before a single binmap
@@ -847,6 +849,7 @@ impl std::fmt::Display for ResolveError {
                 "a duplicated grain's in-order emission would hold {need} bytes at once, \
                  over the {budget} byte in-flight budget"
             ),
+            Self::Cache(e) => write!(f, "cache: {e}"),
             Self::StaleHead { candidate, anchor } => write!(
                 f,
                 "discovery landed on seq {candidate}, below the freshness anchor at seq \
@@ -1346,7 +1349,8 @@ pub enum ResolveTarget<'a> {
 ///
 /// # Errors
 /// [`ResolveError::NoHead`] when the volume has no roots at all — a
-/// legitimate state, not a defect. [`ResolveError::StaleHead`] when
+/// legitimate state, not a defect. [`ResolveError::Cache`] when the shared
+/// floor cannot be read. [`ResolveError::StaleHead`] when
 /// discovery's candidate sits below the cache dir's anchor floor. Any
 /// other variant means the volume is broken unless that
 /// variant's own doc says otherwise, and several do; see
@@ -1591,7 +1595,7 @@ pub async fn resolve_head_verified_live<R: RootStore + BinStore>(
 /// file gets to touch.
 ///
 /// **The candidate is the anchor floor, and there is no other.**
-/// `cache.read_anchor` absent, or its own root absent
+/// An absent or unreadable anchor, or its own root absent
 /// from the cache, means this cache dir cannot answer the head question
 /// at all — the demo's `--wipe-cache` negative proof — so the ORIGINAL
 /// transport error is returned unchanged rather than a `Degraded` about
@@ -1641,7 +1645,7 @@ async fn resolve_head_degraded<R: RootStore + BinStore>(
     let Ok(vol) = VolumeName::new(volume.to_owned()) else {
         return Err(ResolveError::Remote(source));
     };
-    let Some(anchor) = cache.read_anchor(&vol) else {
+    let Ok(Some(anchor)) = cache.read_anchor(&vol) else {
         return Err(ResolveError::Remote(source));
     };
     if cache.get_root_bytes(&vol, anchor.seq).is_none() {
@@ -2116,18 +2120,9 @@ async fn resolve_at_verified_impl<R: RootStore + BinStore>(
     // bytes re-verifies through the same `RootVerifier` path the wire
     // takes.
     //
-    // **The anchor floor is raised here too, unconditionally, on EVERY
-    // successful verified resolve — including an explicit `resolve_at`
-    // seq.** The floor must never decrease: this `Some(seq)` call and
-    // `WriterState::raise_anchor`'s own `existing.max(candidate)` are
-    // the ONLY write site for this field in the crate; there is no
-    // path that ever passes a value lower than what is already stored,
-    // so there is no path that can lower it. `HintUpdate::Unchanged`:
-    // the hint half is `resolve_head_verified`'s own write, made
-    // separately once it also knows whether a wire confirmation
-    // happened this call (a bare `resolve_at`/`resolve_at_verified`
-    // call never touches the hint at all). Last use of `cache` in this
-    // function, so no further reborrow is needed.
+    // An explicit resolve proposes its verified seq without updating
+    // the hint. The writer keeps any higher valid floor and skips the
+    // update entirely if it cannot read the anchor.
     //
     // **`raise_floor`: `resolve_head_verified` passes `false`
     // here.** It still gets `put_root_bytes` (the cache stores bytes

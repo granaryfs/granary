@@ -1968,7 +1968,7 @@ fn r3_attack_root_key_refuses_at_the_verifier_before_any_floor_write() {
 
     let cache = Cache::open(&cache_dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        cache.read_mount_anchor(&tree.volume),
+        cache.read_mount_anchor(&tree.volume).unwrap(),
         None,
         "no floor may be written on a refusal that happens before the floor raise"
     );
@@ -2010,7 +2010,7 @@ fn r3_attack_manifest_root_succeeds_and_writes_no_floor_file() {
 
     let cache = Cache::open(&cache_dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        cache.read_mount_anchor(&tree.volume),
+        cache.read_mount_anchor(&tree.volume).unwrap(),
         None,
         "--manifest-root reads no floor and writes none — no floor file at all"
     );
@@ -2064,12 +2064,12 @@ fn r3_attack_trust_server_raises_the_private_floor_and_reset_floor_recovers() {
         let cache =
             Cache::open(&cache_dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
-            cache.read_mount_anchor(&tree.volume),
+            cache.read_mount_anchor(&tree.volume).unwrap(),
             Some(PLANTED_SEQ),
             "the mount-private floor must be raised to the planted seq"
         );
         assert_eq!(
-            cache.read_anchor(&tree.volume),
+            cache.read_anchor(&tree.volume).unwrap(),
             None,
             "the SHARED floor must be untouched — that is `cat`'s own rollback defence"
         );
@@ -2268,10 +2268,13 @@ fn when_only_the_shared_floor_blocks_discovery() {
             let mut cache = Cache::open(&cache_dir.0, 1_000_000, &origin()).unwrap();
             cache.raise_anchor(&tree.volume, Some(2), crate::cache::HintUpdate::Unchanged);
             assert_eq!(
-                cache.read_anchor(&tree.volume).map(|anchor| anchor.seq),
+                cache
+                    .read_anchor(&tree.volume)
+                    .unwrap()
+                    .map(|anchor| anchor.seq),
                 Some(2)
             );
-            assert_eq!(cache.read_mount_anchor(&tree.volume), None);
+            assert_eq!(cache.read_mount_anchor(&tree.volume).unwrap(), None);
         }
 
         let error = MountSession::open(
@@ -2294,7 +2297,7 @@ fn when_only_the_shared_floor_blocks_discovery() {
                 MountError::StaleHead {
                     candidate: 1,
                     mount_floor: 0,
-                    shared_floor: 2,
+                    shared_floor: Some(2),
                     kind: FloorKind::Shared,
                     mode,
                 } if mode == expected_mode
@@ -2363,6 +2366,38 @@ fn a_floor_that_cannot_be_persisted_refuses_the_mount() {
     drop(session);
 }
 
+/// Discovery cannot use zero for either saved minimum on a read error.
+#[test]
+fn anchor_read_failure_refuses_mount_discovery() {
+    let tree = PublishedTree::publish("floor-read-failure");
+    for mount_private in [true, false] {
+        let dir = scratch_cache_dir();
+        let mut cache = crate::cache::tests::open(&dir.0, 1_000_000);
+        if mount_private {
+            cache.raise_mount_anchor(&tree.volume, 9).unwrap();
+        } else {
+            cache.raise_anchor(&tree.volume, Some(9), crate::cache::HintUpdate::Unchanged);
+        }
+        let fired = cache.fail_anchor_read(&tree.volume, mount_private);
+        let result = open_with_cache(
+            &tree.remote,
+            &tree.volume,
+            &TrustMode::TrustServer,
+            &RootVerifier::unverified(),
+            None,
+            &mut cache,
+            &mut Vec::new(),
+            None,
+            false,
+        );
+        assert!(fired());
+        assert!(
+            matches!(&result, Err(MountError::Cache(CacheError::Io { source, .. })) if source.raw_os_error() == Some(libc::EIO)),
+            "expected cache I/O refusal, mount_private={mount_private}"
+        );
+    }
+}
+
 #[test]
 fn a_floor_sync_failure_refuses_mount_startup_even_on_retry() {
     let tree = PublishedTree::publish("floor-sync-failure");
@@ -2395,7 +2430,10 @@ fn a_floor_sync_failure_refuses_mount_startup_even_on_retry() {
                 ),
                 "mount startup must refuse an unsynced floor"
             );
-            assert_eq!(cache.read_mount_anchor(&tree.volume), Some(tree.seq));
+            assert_eq!(
+                cache.read_mount_anchor(&tree.volume).unwrap(),
+                Some(tree.seq)
+            );
         }
     }
 }
@@ -2431,7 +2469,10 @@ fn an_explicit_seq_is_not_bound_by_a_poisoned_floor() {
                 Some(PLANTED_SEQ + 1),
                 crate::cache::HintUpdate::Unchanged,
             );
-            assert_eq!(cache.read_mount_anchor(&tree.volume), Some(PLANTED_SEQ));
+            assert_eq!(
+                cache.read_mount_anchor(&tree.volume).unwrap(),
+                Some(PLANTED_SEQ)
+            );
         }
         let open = |seq| {
             MountSession::open(
@@ -2454,7 +2495,7 @@ fn an_explicit_seq_is_not_bound_by_a_poisoned_floor() {
             MountError::StaleHead {
                 candidate: 1,
                 mount_floor: PLANTED_SEQ,
-                shared_floor,
+                shared_floor: Some(shared_floor),
                 kind: FloorKind::Both,
                 mode: actual_mode,
             } if shared_floor == PLANTED_SEQ + 1 && actual_mode == mode
@@ -3986,12 +4027,67 @@ fn accept_published_refuses_a_root_of_another_volume_before_touching_the_cache()
                 err,
                 MountError::Resolve(ResolveError::Mismatch { what: "volume", .. })
             ),
-            after.read_mount_anchor(&tree.volume),
+            after.read_mount_anchor(&tree.volume).unwrap(),
             after.get_root_bytes(&tree.volume, 5),
         ),
         (true, Some(1), Some(garbage.to_vec())),
         "got {err:?}"
     );
+}
+
+/// A re-pin needs the private floor and, for discovery, the shared floor too.
+/// An optional shared read cannot mask a private refusal.
+#[test]
+fn anchor_read_failure_refuses_a_repin_before_caching_the_root() {
+    let tree = PublishedTree::publish("repin-read-failure");
+    let dir = scratch_cache_dir();
+    let mut sink = Vec::new();
+    let mut session = open_session(&tree, &dir.0, true, false, false, &mut sink);
+    let root = publish_and_read(&tree, &tree.volume, 2, [0xAA; 16]);
+    for mount_private in [true, false] {
+        let cache = session.cache.as_mut().unwrap();
+        cache.raise_anchor(&tree.volume, Some(1), crate::cache::HintUpdate::Unchanged);
+        let fired = cache.fail_anchor_read(&tree.volume, mount_private);
+        let result = if mount_private {
+            session.accept_published(&root, &mut sink)
+        } else {
+            session.accept_discovered(&root, &mut sink)
+        };
+        assert!(fired());
+        assert!(
+            matches!(&result, Err(MountError::Cache(CacheError::Io { source, .. })) if source.raw_os_error() == Some(libc::EIO)),
+            "{result:?}"
+        );
+    }
+    let cache = session.cache.as_mut().unwrap();
+    assert_eq!(cache.read_mount_anchor(&tree.volume).unwrap(), Some(1));
+    cache.raise_mount_anchor(&tree.volume, 3).unwrap();
+    let fired = cache.fail_anchor_read(&tree.volume, false);
+    let result = session.accept_published(&root, &mut sink);
+    assert!(fired());
+    let error = result.expect_err("the private floor already blocks this root");
+    assert!(
+        matches!(
+            error,
+            MountError::StaleHead {
+                candidate: 2,
+                mount_floor: 3,
+                shared_floor: None,
+                kind: FloorKind::MountPrivate,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "Mount refused sequence 2 in --root-key mode. It is below the mount’s saved minimum of 3. \
+         The shared minimum could not be read."
+    );
+
+    let after = close_and_reopen(session, &dir.0);
+    assert_eq!(after.get_root_bytes(&tree.volume, 2), None);
+    assert_eq!(after.read_mount_anchor(&tree.volume).unwrap(), Some(3));
 }
 
 /// Accepting a published root raises the MOUNT-PRIVATE floor to its seq and
@@ -4020,7 +4116,7 @@ fn accept_published_raises_only_the_mount_private_floor() {
     let after = close_and_reopen(session, &cache_dir.0);
     assert_eq!(
         (
-            after.read_mount_anchor(&tree.volume),
+            after.read_mount_anchor(&tree.volume).unwrap(),
             read_shared() == shared_before,
         ),
         (Some(2), true)
@@ -4051,7 +4147,7 @@ fn accept_published_refuses_a_cached_root_that_also_verifies() {
     assert_eq!(
         (
             matches!(err, MountError::CachedRootEquivocation { .. }),
-            after.read_mount_anchor(&tree.volume),
+            after.read_mount_anchor(&tree.volume).unwrap(),
         ),
         (true, Some(1)),
         "got {err:?}"
@@ -4086,7 +4182,7 @@ fn accept_published_evicts_a_cached_root_that_fails_verification() {
             sink_text.contains(
                 "the cached root at (volume=accept-unverified-cached, seq=2) did not verify"
             ),
-            after.read_mount_anchor(&tree.volume),
+            after.read_mount_anchor(&tree.volume).unwrap(),
         ),
         (None, true, Some(2)),
         "sink: {sink_text}"
@@ -4128,7 +4224,7 @@ fn accept_published_refuses_when_the_private_floor_cannot_be_persisted() {
     assert_eq!(
         (
             matches!(result, Err(MountError::FloorNotPersisted { .. })),
-            after.read_mount_anchor(&tree.volume),
+            after.read_mount_anchor(&tree.volume).unwrap(),
         ),
         (true, Some(1)),
         "got {result:?}"
@@ -4162,7 +4258,7 @@ fn accept_published_refuses_after_the_session_has_shut_down() {
                     reason: "the mount session has already shut down"
                 }
             ),
-            after.read_mount_anchor(&tree.volume),
+            after.read_mount_anchor(&tree.volume).unwrap(),
         ),
         (true, Some(1)),
         "got {err:?}"
@@ -4214,7 +4310,7 @@ fn accept_published_refuses_a_session_opened_without_a_root_key() {
             ),
             sink.is_empty(),
             after.get_root_bytes(&tree.volume, 2) == Some(garbage.to_vec()),
-            after.read_mount_anchor(&tree.volume),
+            after.read_mount_anchor(&tree.volume).unwrap(),
             floor,
         ));
     }
@@ -4271,7 +4367,7 @@ fn accept_published_refuses_a_seq_below_the_floor_before_touching_the_cache() {
             ),
             after.get_root_bytes(&tree.volume, 2),
             sink.is_empty(),
-            after.read_mount_anchor(&tree.volume),
+            after.read_mount_anchor(&tree.volume).unwrap(),
         ),
         (true, Some(garbage.to_vec()), true, Some(3)),
         "got {result:?}"
@@ -4314,7 +4410,7 @@ fn accept_published_refuses_a_reserved_seq_before_touching_the_cache() {
             ),
             after.get_root_bytes(&tree.volume, u64::MAX),
             sink.is_empty(),
-            after.read_mount_anchor(&tree.volume),
+            after.read_mount_anchor(&tree.volume).unwrap(),
         ),
         (true, Some(garbage.to_vec()), true, Some(1)),
         "got {err:?}"
