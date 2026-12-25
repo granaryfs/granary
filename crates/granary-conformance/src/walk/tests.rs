@@ -12,8 +12,9 @@
 //! tests;` — the sibling-directory form.
 
 use super::{
-    check_dot_entries, classify_child, open_root, read_bounded_payload,
-    refuse_duplicate_escaped_paths, refuse_entry_name_with_slash, walk, walk_opened_root,
+    DType, check_dot_entries, classify_child, dtype_of, libc, listing_error, open_root,
+    read_bounded_payload, refuse_duplicate_escaped_paths, refuse_entry_name_with_slash, walk,
+    walk_opened_root,
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -108,6 +109,110 @@ fn walk_records_the_exec_bit_and_dir_and_symlink_kinds() {
     match &by_name(b"link").payload {
         super::Payload::Target(t) => assert_eq!(t, b"plain"),
         other => panic!("expected a Target payload, got {other:?}"),
+    }
+}
+
+#[test]
+fn walk_records_the_dtype_each_directory_record_states() {
+    let dir = ScratchDir::new("stated-dtypes");
+    fs::write(dir.join("file"), b"x").unwrap();
+    fs::create_dir(dir.join("sub")).unwrap();
+    std::os::unix::fs::symlink("file", dir.join("link")).unwrap();
+
+    let rows = walk(&dir).expect("walk succeeds");
+    let dtypes: Vec<_> = rows.iter().map(|r| (r.path.as_slice(), r.dtype)).collect();
+    assert_eq!(
+        dtypes,
+        [
+            (b"file".as_slice(), DType::File),
+            (b"link".as_slice(), DType::Symlink),
+            (b"sub".as_slice(), DType::Dir),
+        ]
+    );
+}
+
+#[test]
+fn only_the_seven_named_d_types_are_accepted() {
+    // The values that Linux and macOS give the `DT_*` names.
+    let accepted: Vec<_> = (0..=u8::MAX)
+        .filter_map(|d_type| Some((d_type, dtype_of(d_type)?)))
+        .collect();
+    assert_eq!(
+        accepted,
+        [
+            (1, DType::Fifo),
+            (2, DType::Chr),
+            (4, DType::Dir),
+            (6, DType::Blk),
+            (8, DType::File),
+            (10, DType::Symlink),
+            (12, DType::Sock),
+        ]
+    );
+}
+
+/// The walker opens `.` below the held directory, which needs search
+/// permission. A process that bypasses permission checks lists it anyway.
+#[test]
+fn an_empty_directory_without_search_permission_is_refused() {
+    let dir = ScratchDir::new("no-search");
+    let sub = dir.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o400)).unwrap();
+    let bypassed = fs::metadata(sub.join(".")).is_ok();
+    let result = walk(&dir);
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    if bypassed {
+        assert_eq!(result.expect("walk succeeds").len(), 1);
+    } else {
+        assert!(
+            matches!(
+                result,
+                Err(super::WalkError::Nix { ref path, source: super::Errno::EACCES })
+                    if path.ends_with("sub")
+            ),
+            "unexpected result: {result:?}"
+        );
+    }
+}
+
+/// macOS filesystems refuse a name that is not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn walk_keeps_the_raw_bytes_of_a_name_that_is_not_utf_8() {
+    let dir = ScratchDir::new("raw-name");
+    fs::create_dir(dir.join(OsStr::from_bytes(b"d-\xff"))).unwrap();
+    fs::write(dir.join(OsStr::from_bytes(b"d-\xff/f-\xfe")), b"x").unwrap();
+    let rows = walk(&dir).expect("walk succeeds");
+    let paths: Vec<_> = rows.iter().map(|r| r.path.as_slice()).collect();
+    assert_eq!(paths, [b"d-\xff".as_slice(), b"d-\xff/f-\xfe"]);
+}
+
+#[test]
+fn a_listing_failure_keeps_its_errno_and_path() {
+    let path = Path::new("tree/dir");
+    let error = listing_error(path, std::io::Error::from_raw_os_error(libc::EIO));
+    assert!(
+        matches!(
+            error,
+            super::WalkError::Nix { path: ref p, source: super::Errno::EIO } if p == path
+        ),
+        "unexpected error: {error}"
+    );
+    let unnamed = std::io::Error::from_raw_os_error(9999);
+    for (source, errno) in [
+        (std::io::Error::other("no errno"), None),
+        (unnamed, Some(9999)),
+    ] {
+        let error = listing_error(path, source);
+        assert!(
+            matches!(
+                error,
+                super::WalkError::Io { path: ref p, ref source }
+                    if p == path && source.raw_os_error() == errno
+            ),
+            "unexpected error: {error}"
+        );
     }
 }
 

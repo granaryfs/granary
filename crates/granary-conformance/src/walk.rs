@@ -12,26 +12,29 @@
 //! walk answers the deep end of that range with a stack overflow
 //! (SIGABRT), never a [`WalkError`].
 //!
-//! **Readdir goes through `nix::dir::Dir`, never
+//! **Readdir goes through [`DirStream`], never
 //! `std::fs::DirEntry::file_type`.** The latter silently falls back to
 //! a `metadata()` stat on `DT_UNKNOWN` (measured on this pinned 1.97.1
 //! toolchain), which is exactly the shortcut that would hide the field
-//! the dump contract mandates be recorded RAW. **After the root is opened once,
-//! traversal is fd-relative:** raw readdir uses the pinned directory and entry
-//! classification uses `fstatat(..., AT_SYMLINK_NOFOLLOW)`, never `d_type`. A
-//! reader lying about `d_type` must have its lie recorded in the row, not obeyed
-//! by the walker that decides whether to descend.
+//! the dump contract mandates be recorded RAW. **After the root is opened
+//! once, traversal is fd-relative:** each raw readdir reads a fresh `.` of
+//! the pinned directory, from its first entry, and entry classification uses
+//! `fstatat(..., AT_SYMLINK_NOFOLLOW)`, never `d_type`. A reader lying about
+//! `d_type` must have its lie recorded in the row, not obeyed by the walker
+//! that decides whether to descend.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use nix::dir::{Dir, Type as NixType};
+use granary_dir_stream::DirStream;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, openat, readlinkat};
+use nix::fcntl::{AtFlags, OFlag, open, openat, readlinkat};
+use nix::libc;
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 
 use granary_core::hash::GrainId;
@@ -185,15 +188,18 @@ impl From<RowError> for WalkError {
     }
 }
 
-const fn dtype_of(t: NixType) -> DType {
-    match t {
-        NixType::Fifo => DType::Fifo,
-        NixType::CharacterDevice => DType::Chr,
-        NixType::Directory => DType::Dir,
-        NixType::BlockDevice => DType::Blk,
-        NixType::File => DType::File,
-        NixType::Symlink => DType::Symlink,
-        NixType::Socket => DType::Sock,
+/// The type a record's `d_type` byte states, or `None` for `DT_UNKNOWN` and
+/// any other value a row cannot record.
+const fn dtype_of(d_type: u8) -> Option<DType> {
+    match d_type {
+        libc::DT_FIFO => Some(DType::Fifo),
+        libc::DT_CHR => Some(DType::Chr),
+        libc::DT_DIR => Some(DType::Dir),
+        libc::DT_BLK => Some(DType::Blk),
+        libc::DT_REG => Some(DType::File),
+        libc::DT_LNK => Some(DType::Symlink),
+        libc::DT_SOCK => Some(DType::Sock),
+        _ => None,
     }
 }
 
@@ -208,7 +214,7 @@ fn child_rel_path(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 /// One directory entry's raw readdir answer: its name bytes and the
-/// RAW `dtype` `nix::dir::Entry::file_type()` reported.
+/// RAW `dtype` the record's `d_type` byte stated.
 struct RawChild {
     name: Vec<u8>,
     dtype: DType,
@@ -233,22 +239,33 @@ fn refuse_entry_name_with_slash(directory: &Path, name: &[u8]) -> Result<(), Wal
     }
 }
 
-/// Read one directory's raw readdir stream.
+/// Report a listing failure by its errno, like the walker's other calls.
+/// An error without an errno, or with one that nix does not name, stays
+/// [`WalkError::Io`], which keeps its number.
+fn listing_error(path: &Path, source: io::Error) -> WalkError {
+    let path = path.to_path_buf();
+    match source.raw_os_error().map(Errno::from_raw) {
+        None | Some(Errno::UnknownErrno) => WalkError::Io { path, source },
+        Some(source) => WalkError::Nix { path, source },
+    }
+}
+
+/// Read one directory's raw readdir stream from its first entry.
 ///
 /// # Errors
-/// [`WalkError::Nix`] if the pinned directory cannot be iterated,
-/// [`WalkError::EntryNameContainsSlash`] if a raw name is not one component,
-/// or [`WalkError::UnknownDType`] on the first `DT_UNKNOWN` entry.
-fn read_raw_entries(dir: &mut Dir, display_dir: &Path) -> Result<RawEntries, WalkError> {
+/// [`WalkError::Nix`] if the pinned directory cannot be opened or iterated, or
+/// [`WalkError::Io`] if nix does not name that failure's errno;
+/// [`WalkError::EntryNameContainsSlash`] if a raw name is not one component;
+/// [`WalkError::UnknownDType`] on the first entry whose type a row cannot
+/// record.
+fn read_raw_entries(dir: &OwnedFd, display_dir: &Path) -> Result<RawEntries, WalkError> {
     let mut saw_dot = false;
     let mut saw_dotdot = false;
     let mut children = Vec::new();
-    for entry in dir.iter() {
-        let entry = entry.map_err(|source| WalkError::Nix {
-            path: display_dir.to_path_buf(),
-            source,
-        })?;
-        let name = entry.file_name().to_bytes().to_vec();
+    let records = DirStream::open_fresh(dir).map_err(|error| listing_error(display_dir, error))?;
+    for record in records {
+        let record = record.map_err(|error| listing_error(display_dir, error))?;
+        let name = record.name.into_bytes();
         if name == b"." {
             saw_dot = true;
             continue;
@@ -258,13 +275,10 @@ fn read_raw_entries(dir: &mut Dir, display_dir: &Path) -> Result<RawEntries, Wal
             continue;
         }
         refuse_entry_name_with_slash(display_dir, &name)?;
-        let raw = entry.file_type().ok_or_else(|| WalkError::UnknownDType {
+        let dtype = dtype_of(record.d_type).ok_or_else(|| WalkError::UnknownDType {
             path: display_dir.join(OsStr::from_bytes(&name)),
         })?;
-        children.push(RawChild {
-            name,
-            dtype: dtype_of(raw),
-        });
+        children.push(RawChild { name, dtype });
     }
     Ok(RawEntries {
         children,
@@ -338,19 +352,19 @@ fn check_dot_entries(saw_dot: bool, saw_dotdot: bool, path: &Path) -> Result<(),
 /// only place that trusts the LSTAT kind (never `dtype`) to decide what
 /// the entry actually is.
 fn classify_child(
-    parent: &Dir,
+    parent: &OwnedFd,
     name: &OsStr,
     rel_path: Vec<u8>,
     display_path: &Path,
     dtype: DType,
-) -> Result<(Row, Option<Dir>), WalkError> {
+) -> Result<(Row, Option<OwnedFd>), WalkError> {
     let lstat =
         fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|source| WalkError::Nix {
             path: display_path.to_path_buf(),
             source,
         })?;
     if stat_kind(&lstat) == StatKind::Directory {
-        let child_dir = Dir::openat(
+        let child_dir = openat(
             parent,
             name,
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
@@ -426,8 +440,10 @@ fn classify_child(
     })
 }
 
-fn open_root(root: &Path) -> Result<Dir, WalkError> {
-    Dir::open(
+/// Open `root` as a directory, refusing a symlink or a file at the root as
+/// [`WalkError::NotADirectory`].
+fn open_root(root: &Path) -> Result<OwnedFd, WalkError> {
+    open(
         root,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
@@ -446,11 +462,14 @@ fn open_root(root: &Path) -> Result<Dir, WalkError> {
     })
 }
 
-fn walk_opened_root(root: &Path, root_dir: Dir) -> Result<Vec<Row>, WalkError> {
+/// Iteratively walk an opened root directory, returning every descendant
+/// entry as a [`Row`] sorted by raw relative path bytes.
+fn walk_opened_root(root: &Path, root_dir: OwnedFd) -> Result<Vec<Row>, WalkError> {
     let mut rows: Vec<Row> = Vec::new();
-    let mut stack: Vec<(Vec<u8>, PathBuf, Dir)> = vec![(Vec::new(), root.to_path_buf(), root_dir)];
-    while let Some((rel_prefix, display_dir, mut dir)) = stack.pop() {
-        let raw = read_raw_entries(&mut dir, &display_dir)?;
+    let mut stack: Vec<(Vec<u8>, PathBuf, OwnedFd)> =
+        vec![(Vec::new(), root.to_path_buf(), root_dir)];
+    while let Some((rel_prefix, display_dir, dir)) = stack.pop() {
+        let raw = read_raw_entries(&dir, &display_dir)?;
         check_dot_entries(raw.saw_dot, raw.saw_dotdot, &display_dir)?;
         for child in raw.children {
             let rel_path = child_rel_path(&rel_prefix, &child.name);

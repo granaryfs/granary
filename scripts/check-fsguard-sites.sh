@@ -358,7 +358,8 @@ CLIENT_CLIPPY="crates/granary-client/clippy.toml"
 #     ONLY run via `--tests` (never `--lib` — see check_resolution's own
 #     comment on why), to reach `rand` 0.9.5 through proptest's
 #     dev-dependency. It is the cheapest of the three `-conformance/
-#     -net/-bench` crates to compile (`granary-core` + `nix` only).
+#     -net/-bench` crates to compile (`granary-core`,
+#     `granary-dir-stream` and `nix` only).
 #
 # A row is refused as RE-ARM only when it resolves under the PRIMARY
 # crate AND the secondary crate does not independently confirm it is

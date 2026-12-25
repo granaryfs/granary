@@ -509,11 +509,16 @@ Checklist run and owners retrieved 2026-08-30.
   that did not have one, not a new node. The manifest line's comment in
   `crates/granary-server/Cargo.toml` carries the same reasoning.
   The other direct edges are `granary-client` for descriptor-relative
-  overlay custody, `granary-conformance` for the dump walker's
-  `nix::dir::Dir`, and `granary-dir-stream` (`fs`) for `readdir` errno
-  access, the `openat` of a fresh `.` behind its safe constructor, and
-  test fixture opens. `granary-server` lists its held directories through
-  that safe constructor, not through `nix::dir::Dir`.
+  overlay custody, `granary-conformance` (`fs`) for the dump
+  walker's descriptor-relative opens and stats, `granary-dir-stream`
+  (`fs`) for `readdir` errno access, the `openat` of a fresh `.` behind
+  its safe constructor, and test fixture opens, and
+  `granary-artifact-distribution` (`fs`; `signal` on Linux or with
+  `nix-release`, `user` with `nix-release`, `pthread` in tests) for its descriptor-relative reads of
+  a mounted release and its signal handling. `granary-server`,
+  `granary-conformance` and `granary-artifact-distribution` list their
+  held directories through that safe constructor. No crate uses
+  `nix::dir::Dir` or enables nix's `dir` feature.
 
 **`log` — NOT a direct edge, and no GranaryFS-owned `log::Log` bridge.** Neither a
 direct `log 0.4.33` edge nor a `granary-fuse` module installing a

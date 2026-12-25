@@ -16,15 +16,15 @@ description = "differential oracle for the FUSE reader (unpublished)"
 # and the SeededRng determinism seam gendir draws from — both live here,
 # never copied as literals.
 granary-core = { path = "../granary-core" }
-# `dir` feature (readdir via `Dir`/`Entry`, whose `file_type()` answers
-# `None` on DT_UNKNOWN with no metadata() fallback, unlike
-# `std::fs::DirEntry::file_type`). `dir = ["fs"]` in nix's own manifest,
-# so this also enables `fs` — no separate `fs` line needed. `nix` is
-# already a workspace-pinned dependency (`=0.31.3`, feature `"mount"` for
-# granary-fuse); this crate adds its own direct edge with a different
-# feature list and zero new packages (`dir`/`fs` add no crates of their
-# own — verified against nix's `[features]` table).
-nix = { workspace = true, features = ["dir"] }
+# The walker's raw readdir: records with their raw `d_type` byte, so
+# `DT_UNKNOWN` is seen rather than resolved by a metadata() fallback as in
+# `std::fs::DirEntry::file_type`. `DirStream::open_fresh` is a safe
+# constructor, so this crate keeps the workspace ban on unsafe code. A
+# workspace member whose own dependencies are `libc` and `nix`.
+granary-dir-stream = { path = "../granary-dir-stream" }
+# `fs`: the walker's descriptor-relative opens, stats and link reads.
+# Already a workspace-pinned dependency; `fs` adds no packages.
+nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 proptest.workspace = true
