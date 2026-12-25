@@ -22,6 +22,7 @@ mod profile;
 mod published;
 mod recovery;
 mod remote;
+mod unlinked_size;
 mod view;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

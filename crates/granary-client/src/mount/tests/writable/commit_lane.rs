@@ -11,6 +11,7 @@ mod carry_forward;
 pub(super) mod finish;
 mod refresh;
 pub(super) mod shutdown;
+mod unlinked_size;
 pub(super) mod view_install;
 use super::*;
 use crate::{PublicationOutcome, RecoveryDelay, RecoveryIntent};
@@ -56,6 +57,21 @@ pub(super) fn construct_commit_with<E: crate::SyncRuntime + 'static>(
     entropy: u8,
 ) -> Result<crate::RetainedCommit, crate::CoordinationError> {
     runtime.block_on(engine.construct_commit(options, &mut Entropy(entropy)))
+}
+
+/// Start constructing a commit, answering on the returned channel.
+pub(super) fn start_construct_commit<E: crate::SyncRuntime + 'static>(
+    engine: &Arc<CommitEngine<E>>,
+    runtime: &tokio::runtime::Runtime,
+    entropy: u8,
+) -> std::sync::mpsc::Receiver<Result<crate::RetainedCommit, crate::CoordinationError>> {
+    let (send, receive) = std::sync::mpsc::channel();
+    let constructing =
+        engine.construct_commit(crate::SyncOptions::default(), &mut Entropy(entropy));
+    drop(runtime.spawn(async move {
+        let _ = send.send(constructing.await);
+    }));
+    receive
 }
 
 pub(super) fn drive_commit<E: crate::SyncRuntime + 'static>(
