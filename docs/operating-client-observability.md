@@ -96,8 +96,9 @@ for `support-bundle`.
   generations; the oldest is overwritten. A line is never split across files.
   One process owns a log file. If the file cannot be opened `gran` exits with
   status 1 before it starts. The path must be a regular file with a single
-  hard link (a named pipe, a device or a file with other names is refused),
-  and it is opened without waiting for a reader.
+  hard link (a named pipe, a device or a file with other names is refused)
+  that neither its group nor others can write, and it is opened without waiting
+  for a reader.
 - **A log file that fails does not end logging.** If a rotation fails (a
   rename or the reopen), `gran` keeps appending to the current file, writes
   one line saying so (`cannot rotate the log file ...`) and tries again after
@@ -119,7 +120,8 @@ for `support-bundle`.
 
 Records reach the destination through a bounded queue drained by one thread.
 No producer waits on the destination, whether it is a full pipe or a slow
-disk. When the queue is full, telemetry lines are dropped first and counted;
+disk, except that `gran cat` waits up to 500 ms for its read receipt. When the
+queue is full, telemetry lines are dropped first and counted;
 the user-facing results `gran mount` prints keep a reserved share and are
 dropped only when that is full too, and counted. The counts are reported:
 
@@ -138,8 +140,11 @@ original standard error before redirection. No second worker is created. Both
 destinations share one 500 ms best-effort close allowance; a blocked write can
 delay either stream, and delivery after that allowance is not promised.
 
-`local_lost` counts Local records refused at admission. Loss notices go to the
-telemetry destination, including a selected log file, at reserved priority.
+`local_lost` counts lost Local records, for example those refused at admission,
+those whose write to original standard error failed, and a `gran cat` receipt
+withdrawn from the queue after its 500 ms wait. Loss notices go to the telemetry destination,
+including a selected log file. A notice of lost Local or Protected records goes
+ahead of queued telemetry; a notice of lost telemetry follows it.
 A permanently blocked or failed destination may prevent the notice too.
 In text the existing loss template carries an additional `local_lost=N` field.
 
@@ -636,7 +641,7 @@ Derived ratio or histogram-count overflow follows the same rule.
 The renderer emits Prometheus text 0.0.4 with a final newline and content type
 `text/plain; version=0.0.4; charset=utf-8`. It bounds output to **512 sample
 series**, **65536 bytes** and **512 bytes per line**, and refuses the whole
-response on any limit. Snapshots fit within **16384 bytes**. It emits no
+response on any limit. The in-memory snapshot fits within **16384 bytes**. It emits no
 identifying labels, timestamps, exemplars or alternate formats. Prometheus's
 floating-point storage can lose integer precision above **9007199254740992**.
 

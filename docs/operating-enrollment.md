@@ -197,7 +197,8 @@ was and is not seen; publish by rename, as under [Backups](#backups).
 
 The server logs one `warn` line when the set becomes unavailable (with the
 reason) and one `info` line when it becomes available again, not one per
-request. It keeps a counter per unavailable reason, counts of successful
+request. A `stalled` line is separate and may have no `info` line after it. It keeps a
+counter per unavailable reason, counts of successful
 reloads and of failed ones, and its current state with the number of
 principals and credentials. The [local support export](operating-support-export.md)
 carries the enrollment reader state and counters. The anonymous volume status

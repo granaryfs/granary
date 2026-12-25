@@ -17,9 +17,15 @@ to type and what it costs.
 ## Preserving overlay recovery evidence
 
 Stop all volume users and preserve the complete store, including
-`publications/`. Run B5 extraction on the preservation working copy before
-discard if you need local files. Use the scope digest S from
-`overlay/<S>/<V>` or the B5 inventory. Run both commands against the store
+`publications/`. Discard publishes nothing, so if you need files that were not
+published, first copy them out of the store as described in
+[B5: landed residual collision](operating-disk-loss-recovery.md#b5-landed-residual-collision),
+working on a copy of the store. That extraction needs the inventory that
+`gran recover` prints with some `RecoveryConflict` refusals. If you do not have
+that inventory and still need the files, keep a complete copy of the store and do
+not run discard on that copy.
+
+Use the scope digest S from `overlay/<S>/<V>` or the B5 inventory. Run both commands against the store
 you intend to retire. A healthy, unclaimed overlay refuses discard. An
 existing discard claim lets you retry the same tuple.
 
@@ -234,13 +240,13 @@ No memory-erasure guarantee is made for signing material.
 | `JournalFinished` | Journal recovery completed and the writer row was released. Start the writable mount with this store after `gran recover` exits 0. For pending refusal reports, see [finishing a journal with explicit recovery](#finishing-a-journal-with-explicit-recovery). |
 | `RecoveryLandedUnowned` | The commit landed but ownership was lost before refresh. Stop all displaced/displacing processes; preserve this store and the current selected prepared root. Inspect the selection before renewing `--acknowledge-takeover <writer>`. A fresh grant preserves the selected root; it does not prove its content published. Recovery registers the genuine landing and completes only with verified root-ID ancestry, an equal manifest on the verified chain, or immutable local journal evidence that this store registered the exact selection before the retained whole-tree capture's through-prefix. If otherwise valid evidence cannot prove the selection, it returns `RecoveryJournalBlocked` (`selected-root-not-proved-published`), keeps that exact prepared root live, and neither installs the landing nor releases the row. Corrupt ancestry instead reports `RecoveryRemoteIntegrity`, with a rule such as `root ancestry mismatch` or `prepared root ancestry`. A failed remote bin-range call during proof reports its remote error; successful range reads that remain short after one whole re-read or return more bytes than mapped report `RecoveryRemoteIntegrity`. This preservation lasts until an owner's later register legitimately supersedes the selection or an operator acts. Preserve the authority intent state; recover the selection separately with corrected recovery, or resolve reported conflicts before retrying this store. Missing/released selection, unavailable proof or damaged evidence remains refused. Renewed consent never waives the publication proof. Older `gran recover` binaries still use writer-level subsumption and do not enforce this preservation. A displaced instance can still land a publication. |
 | `RecoveryJournalBlocked` | Preserve this store. Journal recovery is incomplete; inspect the reported reason before retrying. Dirty-journal recovery also refuses with `selected-root-not-proved-published` before registering over or releasing an unproved foreign selection. |
-| `IntentFreshInstanceRequired` | Preserve this store; do not delete its overlay area. An earlier run prepared this writer's release and it is unconfirmed, so recovery cannot own the writer again. No in-place repair is available. |
+| `IntentFreshInstanceRequired` | Preserve this store; do not delete its overlay area. This run does not hold the writer's grant. Restore service, then run `gran recover` again with this store; it can still finish an earlier run's release after that release's deadline. |
 | `RecoveryConflict` | Inspect the collision evidence. A supported resolution must change the conflict or head before retrying; the same unchanged-head attempt remains blocked. |
 | `RecoveryArchivedLanded` | An acknowledged archived publication landed at the event's `seq`. Stop every process using the volume and preserve the old store unchanged; follow the archived-store steps below. |
 | `RecoveryArchivedUnresolved` | Archived evidence still owes classification. Its event's `seq` is not claimed published. Preserve the old store and follow the archived-store steps below using an independently known, verified published sequence. Never resend from the archive. |
 | `RecoveryRemoteIntegrity: archived non-landing contradicted` | A settled archive contradicts the published chain. The authority/storage administrator must investigate the numbered root, decision log and trusted storage history. No authority repair command exists. Keep the volume read-only and preserve the old store until the administrator restores or validates the chain; then follow the read and fresh-store steps below. |
 | `WritableMountAttachFailed` | Correct FUSE/mountpoint availability; ownership and registration may already have landed. |
-| `WritableCacheCloseFailed` | The cache the start opened to finish an interrupted shutdown did not close cleanly; its lock is released and the finished work is on disk. Check the cache directory's storage, then start again. |
+| `WritableCacheCloseFailed` | The cache the start opened to finish an interrupted shutdown did not close cleanly; its lock is released and the store keeps its work, which may not be finished yet. Check the cache directory's storage, then start again. |
 | `WritableFinishLeaked` | Finishing an interrupted shutdown left its engine holding the store; the finished work is on disk. Start again, and report the defect. |
 
 ### Finishing a journal with explicit recovery
@@ -302,10 +308,10 @@ The closed blocked reasons are `replay`, `publication`, `obligations`, `namespac
 reads or service before retrying transient failures. Free space outside retained
 recovery files for capacity failures. Missing evidence, namespace mismatch or
 retained debt without a supported repair requires inspection or restoration of
-matching evidence. Release uncertainty requires service restoration and exact
-retained replay before the Release deadline. After expiry, `gran recover` refuses
-`IntentFreshInstanceRequired`. Preserve this store; a same-state retry or writable
-mount is not a repair for these conditions.
+matching evidence. For release uncertainty, restore service and run `gran recover`
+again with this store; it can still finish the release after the Release deadline.
+Preserve this store. Except for release uncertainty, a writable mount is not a
+repair for these conditions.
 The archived-store refusals below retain their separate remedies.
 
 For an archived-store refusal, stop every process using the volume and leave
@@ -398,9 +404,9 @@ grains and land above the fresh-file limit; this does not promise arbitrary
 file sizes.
 
 Workspace exhaustion and a full overlay both return `ENOSPC` to sync calls.
-Use the named report and `refused` class to distinguish workspace exhaustion
-from overlay capacity exhaustion. Increasing only the workspace does not raise
-the overlay cap or rescue the measured 46 MiB stock-cap case. Deleting a dirty
+Both have class `refused`, so the class does not tell them apart. A report named
+`SyncWorkspaceExhausted` means workspace exhaustion.
+Increasing only the workspace does not raise the overlay cap or rescue the measured 46 MiB stock-cap case. Deleting a dirty
 file detaches its name but frees no staging bytes before a successful landing,
 so deletion alone cannot release a wedged overlay. Preserve retained recovery
 evidence and retry with both limits sized for the pending tree.
@@ -582,7 +588,9 @@ state began. `fresh` means the last check reached the authority. It does not mea
 with local changes or a file open for writing defers pickup as described above, and a head the mount refuses is
 logged. Reading the attribute does not itself check the authority. A mount that makes no such call reads
 `fresh` until one does. From that call the attribute can read `fresh` for up to 45 seconds more, before the
-state begins. To get a confirmed answer, open a file on the mount first, or use `--view strict`.
+state begins. To get a confirmed answer, mount with `--view strict`
+and open a file on the mount first. Without `--view strict`, that open waits at most 2 seconds for the authority and
+then goes on, so the attribute can still read `fresh`.
 
 **`--view strict`.** On a writable mount started with `--view strict`, a call that asks for the head is never
 served on an unconfirmed view. It waits up to 45 seconds for an answer, retrying a busy server every half
@@ -700,7 +708,9 @@ succeeds. When the daemon stops waiting, it logs
 `client.gran.mount.the.fuse.session.did.not.end.after.its.unmount` with
 `listed` (`gone`, `listed`, or `unknown`) and `connection` (`alive`, `gone`,
 or `unknown`). Once the kernel has begun tearing the session down, the daemon
-waits for the cache close however long it takes.
+waits for the cache close however long it takes. To end this wait, send SIGINT or
+SIGTERM, and repeat it while the daemon is still running. The daemon can then exit
+before the cache is closed.
 
 **Reusing a mountpoint.** On Linux, wait for the old daemon to exit before
 reusing its path. For both read-only and writable mounts, the daemon reads
@@ -860,7 +870,8 @@ snapshot and execute any entry carrying the signed exec bit, under their own
 credentials — root included. That is the point of the flag and it is the whole
 cost of it.
 
-Either way: writes fail `EROFS`, and the mount always carries `nosuid` and `nodev`.
+Either way: writes to a read-only mount fail `EROFS`, and the mount always carries
+`nosuid` and `nodev`. A writable mount refuses `--allow-other`.
 It deliberately does **not** carry `noexec` — executing a binary from the mount is
 a supported operation, and the exec bit it honours is the one the publisher signed.
 
@@ -943,9 +954,11 @@ it everyone's hiccup
 rather than one reader's.
 
 If you want a second mount, **give it its own `--cache-dir`** — this is not a
-performance preference, it is a refusal. A second process on the same cache
-directory cannot take the writer lock, and rather than run on with a floor it
-could never persist, the mount refuses: `another process holds the writer lock on
+performance preference, it is a refusal under `--root-key` and `--trust-server`.
+A second process on the same cache directory cannot take the writer lock, and
+rather than run on with a floor it could never persist, the mount refuses. With
+`--manifest-root`, which keeps no floor, it warns and uses the cache read-only.
+The refusal reads: `another process holds the writer lock on
 this cache directory, so every floor write would be a silent no-op, and a mount
 that cannot persist its floor must not pretend to have one — give the mount its
 own --cache-dir`. Note also that the systemd unit is one instance per volume per
@@ -959,8 +972,9 @@ unmount it. To see a later publication, close open files and leave the mounted
 directory. From another terminal, run `gran umount <mountpoint>` and wait for a
 clean stop. Repeat the original discovery-mode `gran mount` command with the
 same endpoint, TLS pins, trust mode, cache and other mount settings. Add
-`--seq N` to select a known publication. Confirm readiness with a bounded read
-of a known file, such as `timeout -k 5 30 cat "$mountpoint/$known_file"`.
+`--seq N` to select a known publication. With `--manifest-root`, give the digest
+of the later publication; the original digest refuses a changed tree. Confirm
+readiness with a bounded read of a known file, such as `timeout -k 5 30 cat "$mountpoint/$known_file"`.
 
 For a systemd mount, follow the first two steps of the
 [documented stop procedure](#recovering-a-wedged-mount) to stop the unit and
@@ -1041,7 +1055,9 @@ below names the code that enforces it.
   sequence that also verifies, the mount refuses with `CachedRootEquivocation`.
   The keyless modes print the `EQUIVOCATION` line and continue
   (`accept_into_cache`). A cache that holds no root at that sequence has nothing
-  to compare.
+  to compare. `gran mount` does not store roots itself; `gran cat` and
+  `gran publish` with this `--cache-dir` do, so two mounts that share a cache
+  directory are not compared with each other.
 
 Detecting a replay at the floor needs a second source of truth. For builds and
 rollouts, compare the read receipt with the release channel as described above.
@@ -1154,6 +1170,8 @@ The lazy validator and real read concurrency are not implemented.
 **For a consumer unit**: `After=gran-mount@<volume>.service` orders you after the
 daemon's `execve`, **not after its mount**. There is no ordering primitive that
 waits for the mount today — poll, as above, in the consumer's own `ExecStartPre=`.
+The poll and the read after it can take more than 95 seconds, and systemd stops a
+start after 90 seconds by default, so raise the consumer's `TimeoutStartSec=`.
 
 ## The systemd unit
 
@@ -1226,11 +1244,11 @@ leaves the daemon in the host's namespace but makes the mount FAIL outright
 `scripts/unit-check.sh` is what actually enforces the list; the comment is not
 the gate.
 
-The instance name is a volume name, so it is already constrained to a DNS-1123
-label — lowercase letters, digits and hyphens. It cannot contain a `/`, and
-`systemd-escape --path` refuses any path that still contains `..` after
-simplification, so there is no escaping trick that turns an instance name into a
-path traversal out of `/etc/granary/mounts/`.
+The instance name is a volume name, and `gran` accepts only a DNS-1123 label —
+lowercase letters, digits and hyphens. systemd reads the `EnvironmentFile=` before
+`gran` can check that name. What keeps the file inside `/etc/granary/mounts/` is
+`%i`, the still-escaped instance name, which cannot contain a `/`. Do not change it
+to `%I`: the unescaped name can contain `../`.
 
 **Stopping, and why not to shortcut it.** The unit deliberately sets no
 `TimeoutStopSec=`, so systemd's default of 90 s applies. That is not
@@ -1367,9 +1385,9 @@ and shared floors. The refusal names the mount-private floor, the shared
 floor, or both. `--manifest-root` checks the requested tree digest and uses
 neither floor.
 
-To mount a sequence you have selected, repeat the original mount command with
-`--seq N`. This bypasses the discovery floor comparison and keeps the original
-trust mode. With `--root-key`, the publisher signature must verify. With
+To mount a sequence you have selected, repeat the original read-only mount
+command with `--seq N`; a writable mount refuses `--seq`. This bypasses the
+discovery floor comparison and keeps the original trust mode. With `--root-key`, the publisher signature must verify. With
 `--trust-server`, the pinned server supplies the root at that sequence. With
 `--manifest-root`, the selected root must match the requested tree digest.
 A successful selection can raise the mount-private floor in either floor-backed

@@ -32,7 +32,7 @@ Shield startup cancellation skips the connection drain and wire snapshot.
 | `GRANARY_STORE_BUCKET` | with `s3:` | the bucket, which must already exist: the server never creates it |
 | `GRANARY_STORE_ENDPOINT` | with `s3:` | the endpoint URL; its scheme (`http://` or `https://`, any case) decides plaintext |
 | `GRANARY_STORE_REGION` | with `s3:` | the region |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | no | store credentials; absent, the store's own provider chain is used. No other `AWS_*` variable is read |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | no | store credentials; absent, only EC2 instance metadata is used. Web identity, ECS task and EKS pod credentials are not supported. No other `AWS_*` variable is read |
 | `GRANARY_ALLOW_UNAUTHENTICATED_WRITES` | no | In unshielded standalone serving, `true` admits storage writes (`PUT` of bins, meta, roots and hints) from every TLS peer without authentication. `false` or absent keeps standalone serving read-only. Startup refuses `true` with an origin shield, any value other than `true` or `false`, and any setting of this variable in authority mode. |
 | `RUST_LOG` | no | log filter, defaulting to `info` when unset or empty. Malformed values refuse startup. Runtime logs are JSON lines on stderr |
 
@@ -171,11 +171,16 @@ client's id, so it joins logs but proves nothing about who sent them.
 ## Scoped diagnostic capture
 
 The host installs one immutable `RUST_LOG` ceiling above all observers. Its
-in-process `CaptureHandle` starts empty and supports only authenticated-write
-admission at DEBUG. The shipped binary has no operator activation path and never
-calls `replace`; the seam remains empty. A later authorized grant requires
-`RUST_LOG=info,granary_server::scoped_capture=debug` and a restart as a precondition.
-That setting alone activates nothing. Default INFO and a more-specific INFO/OFF
+in-process `CaptureHandle` starts empty and supports only authenticated writes
+and intent readback at DEBUG. In authority mode,
+[`granary-server debug-grant`](operating-debug-grants.md) issues a grant, and
+capture starts when the running server reads and accepts it. For that, the
+server's `RUST_LOG` must enable DEBUG for `granary_server::scoped_capture`, for
+example `RUST_LOG=info,granary_server::scoped_capture=debug`; changing the
+setting needs a restart. The command does not check it: a grant can be issued to
+a server that then captures nothing. That setting alone activates nothing. A
+standalone server has no activation path. Default INFO and a more-specific
+INFO/OFF
 directive refuse scoped activation. Span/field directives retain their
 baseline behavior but make scoped activation unsupported. The host layer returns
 `None` for its maximum-level hint; changing entries never changes cached level
@@ -183,8 +188,8 @@ hints or requires rebuilding callsite interest. Compile-time exclusion of DEBUG
 or absence of the producer also makes activation unsupported.
 
 Entries select exact typed principal or volume event fields, with at most 64
-entries. Reads do not resolve principals and are outside this producer. The
-event uses the resolved enrollment principal and the admitted operation's volume
+entries. Reads of published content do not resolve principals and are outside
+this producer. The event uses the resolved enrollment principal and the admitted operation's volume
 and closed operation name. Its JSON line adds DEBUG level, fixed target/event,
 slot and revision. It contains no URI, headers, certificate digest, tenant,
 token, body, keys, error detail or inherited span fields. The host owns the
@@ -196,8 +201,9 @@ expected typed revision. New slot IDs increase monotonically. Replacement refuse
 newly introduced IDs at or below the highest retired ID; live retained IDs remain
 valid below that watermark. Retained budgets become the minimum of current and
 requested allowances, including when scope changes.
-Replacement emits no audit event. Authorization and grant ownership belong to
-the caller; this seam defines no grant file, command, expiry or persistence.
+Replacement emits no audit event. The grant file, its command and its ownership
+rules are described in [Operating local debug grants](operating-debug-grants.md).
+A slot past its grant's expiry captures nothing.
 
 Each slot allows at most 1,024 lines and 1 MiB, reserving one line and 1,024
 bytes per matching attempt without refund after queue loss. The lowest-ID
@@ -215,7 +221,7 @@ enqueue. They do not exclude one another; lock contention is against replacement
 which takes the write guard. Once replacement returns, no old scope can enqueue,
 although previously queued lines can drain. A poisoned write guard disables
 capture until restart. Scope snapshots are coherent; each slot's budget and each counter
-are sampled separately. Saturating counters expose admission, budget suppression, contention, malformed fields,
+are sampled separately. Saturating counters expose admission, suppression, contention, malformed fields,
 oversize records, queued DEBUG lines and DEBUG sink drops. Queued means local
 queue acceptance, not destination delivery. With no entries the producer checks
 one atomic flag and constructs no diagnostic fields or output buffer. Baseline
@@ -227,8 +233,8 @@ Several read servers can serve the same publications when each reads a store
 that holds them. To let readers move between them, put the servers behind one
 balancer address and give clients that address as `--endpoint`. Run the
 balancer in TCP mode so that TLS reaches each server unchanged, and give the
-client the TLS pin of every server behind it by repeating `--pin`. The client
-then accepts, at that address, any server whose key matches one of those pins.
+client the TLS pin of every server behind it by repeating `--pin`, up to 8
+pins. The client then accepts, at that address, any server whose key matches one of those pins.
 Before you send readers to a server, check that its store holds the complete
 publication they read.
 
@@ -287,7 +293,8 @@ Use the local `initialise` and `unfence` commands described in
 provisioning and fenced-marker recovery. Initialise uses the startup marker
 table, makes running durable before changing the log, and writes clean on success
 or an unfenced refusal. A successfully initialised fresh directory therefore
-admits a server start; uncertain publishing I/O requires reboot and unfence.
+admits a server start; uncertain publishing I/O requires a reboot, and unfence if
+the start then still refuses.
 The client retained-submission journal is a pre-release format. Its records
 are disposable until the format is frozen.
 

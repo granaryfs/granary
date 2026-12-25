@@ -56,6 +56,10 @@ as `not-allowlisted` manifest entries under synthetic identifiers; their
 names and contents are never copied. The snapshot holds volume views,
 enrollment reader state and all nine enrollment counters, retained refusal
 counters and principal rows, and structural debug-grant state and budgets.
+These refusal reasons are not exported, so their absence does not mean that no such
+refusal occurred: `intent-superseded`, `intent-bound`, `intent-changed`,
+`intent-absent`, `intent-cursor-changed`, `intent-epoch-exhausted`,
+`intent-quota`, `missing-reference`, `invalid-reference` and `publish-work-limit`.
 The configuration is a field allowlist of validated startup settings and
 the actual bound port.
 
@@ -99,8 +103,8 @@ check-to-link interval is inside the trusted-owner boundary.
 | --- | --- |
 | 0 | A complete archive was durably published. |
 | 64 | Invalid arguments; no export attempted. |
-| 65 | Policy, protection, required-format or incarnation refusal before publication; no final archive. |
-| 74 | I/O failure or publication uncertainty. A post-publication failure preserves the complete final artifact; inspect the destination before retrying. |
+| 65 | Policy, protection, required-format or incarnation refusal before publication, or a required snapshot or configuration file that cannot be read; no final archive. |
+| 74 | Any other I/O failure, or publication uncertainty. A post-publication failure preserves the complete final artifact; inspect the destination before retrying. |
 
 The command chooses no retention policy. Archive retention, upload and
 deletion policy remain undecided; this command produces only the local artifact.

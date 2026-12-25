@@ -232,7 +232,10 @@ summary lines; server-seam success appends `route=server-seam`.
 The direct and server-seam summary lines include the ID of the sheaf (the
 commit record), which links to the previous commit if there is one.
 
-Non-landed results and advisories go to stderr.
+Non-landed results and advisories go to stderr, except that a successful
+abandonment prints its `abandoned` line to stdout. Direct and server-seam success
+print two advisories on both streams: `hint NOT updated`, when the hint write
+failed, and `cache NOT updated`, when another process held the cache's lock.
 “submission retained” requires known live record evidence.
 Fresh Pending says “no submission started” and recommends
 rerunning the invocation, without inventing an ID. Persistence failure reports

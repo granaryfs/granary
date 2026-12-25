@@ -51,8 +51,9 @@ If you install the add-on in a different prefix, invoke
    directories. Set the group and directory permissions so the gateway can
    read the catalog through a read-only bind mount. Provision a separate
    authorization policy JSON file readable by the serving identity. Each
-   record contains `digest`, `scopes` and, in 0.2, optional `audiences` arrays.
-   Generate a random hex token and pass its exact bytes by stdin to
+   record contains a `digest` string, a `scopes` array and, in 0.2, an optional
+   `audiences` array. Generate a random token of 32 to 256 hex characters and
+   pass its exact bytes by stdin to
    `granary-artifact-admin credential-digest`. Use that command's digest in
    the policy. Replace the policy atomically when changing grants.
 3. Run the gateway and Caddy under the same unprivileged serving identity in
