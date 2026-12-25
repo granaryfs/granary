@@ -773,6 +773,27 @@ fn a_second_escape_ends_the_first_as_a_key_of_its_own() {
 }
 
 #[test]
+fn ignoring_escapes_keeps_other_keys_and_later_escapes() {
+    let now = Duration::ZERO;
+    let mut decoder = Decoder::default();
+    for &byte in b"\x1b\t\x1b" {
+        decoder.feed(byte, now);
+    }
+    decoder.ignore_escapes();
+    // The buffered Esc can still become an arrow key.
+    for &byte in b"[A\x1b" {
+        decoder.feed(byte, now);
+    }
+    decoder.ignore_escapes();
+    decoder.feed(27, now);
+    decoder.expire(Duration::from_secs(1));
+    for expected in [Key::Tab, Key::Up, Key::Escape] {
+        assert!(matches!(decoder.events.pop_front(), Some(Event::Key(key)) if key == expected));
+    }
+    assert!(decoder.events.is_empty());
+}
+
+#[test]
 fn a_control_key_after_esc_is_not_swallowed() {
     let now = Duration::ZERO;
     let mut decoder = Decoder::default();
