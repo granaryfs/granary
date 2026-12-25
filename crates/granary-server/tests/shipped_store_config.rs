@@ -48,7 +48,7 @@
 //!
 //! - the verify permit — `verifies()` is `Operation::PutBin` and
 //!   nothing else, so a `PUT meta` never queues for one;
-//! - the write budget and the whole-accept clock — both need the
+//! - the write budget and the accept clock — both need the
 //!   request content to be large or late, and this one is a few dozen
 //!   bytes written and flushed in full before the park proof begins;
 //! - and mechanically, both of those render `Drain::Overflowed`, which
@@ -246,7 +246,7 @@ fn the_shipped_binary_serves_the_s3_form_and_answers_503_on_a_stalled_store() {
         "the §8.2 token must be `unavailable`: {write_seen:?}"
     );
     // THE DISCRIMINATOR: a stall gets a status. Dispatch-deadline expiry renders
-    // `Drain::Drained`; the write budget, the whole-accept clock and
+    // `Drain::Drained`; the write budget, the accept clock and
     // every other over-cap refusal render `Drain::Overflowed`, which puts
     // `Connection: close` on the response. Its absence is what says this
     // `503` came from the deadline and not from a shed — and that the

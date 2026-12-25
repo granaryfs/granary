@@ -387,29 +387,36 @@ async fn drain_frames<B: Body + Unpin>(mut body: B, budget: &WriteBudget) -> Dra
 
 // ------------------------------------------------------- the accept path
 
-/// How long the WHOLE accept of an admitted write may take.
+/// How long an admitted write's content may take for each
+/// [`WRITE_ACCEPT_STEP_BYTES`], or for its end after the last such step.
+///
+/// **A limit per step of progress, not per body and not per frame.** One
+/// limit for the whole body would refuse a steady upload for its size
+/// alone. One per frame would be re-armed by every arriving byte, so a peer
+/// trickling one frame inside each window would hold its charge forever.
 ///
 /// **Distinct from [`DRAIN_MAX_WAIT`], and the two are not
 /// interchangeable.** The drain covers a refusal body a conforming
 /// client never sends, bounded at 64 KiB; the accept covers up to
 /// `BIN_MAX_BYTES` of content a conforming client is entitled to send.
-/// Two seconds there would refuse every large legitimate bin, and thirty
-/// seconds here would hold a refused connection fifteen times longer
+/// Two seconds for each accept step would ask for 3.75 MiB/s, and thirty
+/// seconds of drain would hold a refused connection fifteen times longer
 /// than the tarpit bound allows.
 ///
-/// Thirty seconds asks about 8.5 MB/s of a peer uploading a maximal bin
-/// — well inside any link a publish is worth doing over. It SHOULD
-/// become configurable; until then it is a constant, and a constant is
-/// what the process test can reason about.
+/// Together they cut off a peer below 256 KiB/s in a step. The operator
+/// guide asks for 300 KiB/s, because the frame that completes a step can
+/// end just after the thirty seconds. The connection's lifetime bounds the
+/// whole accept.
 ///
 /// **It is LONGER than [`SHUTDOWN_DEADLINE`].**
 /// A peer trickling one byte a second can remain on the machine for
-/// the whole thirty-second accept interval. The drain deadline expires
+/// thirty seconds, and a steady upload for longer. The drain deadline expires
 /// at ten seconds with the connection still resident. The accept is
 /// therefore still live when draining runs out of time, which forces
 /// the exit path that exists for undrained work.
-/// Shortening the accept clock to fit under the shutdown deadline would
-/// refuse every large conforming bin. Lengthening the shutdown deadline
+/// A clock below the shutdown deadline would ask for a faster pace in each
+/// step, and it would not end a steady upload in time either, because it
+/// restarts at each step. Lengthening the shutdown deadline
 /// would make every deploy wait out the slowest upload it happens to
 /// catch.
 ///
@@ -430,6 +437,31 @@ pub(crate) const WRITE_ACCEPT_MAX_WAIT: Duration = Duration::from_millis(750);
 
 /// The value a shipped server runs (see [`WRITE_ACCEPT_MAX_WAIT`]).
 pub(crate) const WRITE_ACCEPT_MAX_WAIT_SHIPPED: Duration = Duration::from_secs(30);
+
+/// The bytes that must arrive within each [`WRITE_ACCEPT_MAX_WAIT`]. Smaller
+/// under `#[cfg(test)]`, at the shipped 256 KiB/s.
+#[cfg(not(test))]
+pub(crate) const WRITE_ACCEPT_STEP_BYTES: u64 = WRITE_ACCEPT_STEP_BYTES_SHIPPED;
+#[cfg(test)]
+pub(crate) const WRITE_ACCEPT_STEP_BYTES: u64 = 192 * 1024;
+
+/// The value a shipped server runs: 7.5 MiB.
+pub(crate) const WRITE_ACCEPT_STEP_BYTES_SHIPPED: u64 = 7_864_320;
+
+/// The progress an upload must make: `step_bytes` within each `step_wait`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UploadPace {
+    step_bytes: u64,
+    step_wait: Duration,
+}
+
+impl UploadPace {
+    /// The pace this build's server holds uploads to.
+    pub(crate) const IN_FORCE: Self = Self {
+        step_bytes: WRITE_ACCEPT_STEP_BYTES,
+        step_wait: WRITE_ACCEPT_MAX_WAIT,
+    };
+}
 
 /// How many bytes of request content this PROCESS will hold across all
 /// in-flight writes at once.
@@ -925,7 +957,7 @@ impl WriteBudget {
     /// Count `bytes` that just ARRIVED as one DATA frame, toward the
     /// process-wide request-body total — called once per frame, from
     /// [`accept_body`]'s own loop, before that loop's cap comparison and
-    /// budget charge and on every one of its five outcomes, never only
+    /// budget charge and on every one of its six outcomes, never only
     /// on the success arm. See `accept_body`'s own doc for why: a
     /// refused, sheared or reset body still arrived.
     ///
@@ -1462,6 +1494,9 @@ pub(crate) enum Accepted {
     /// this server waited to find out how large the body actually was
     /// before deciding it could not hold it.
     BudgetExhausted,
+    /// The next step of progress, or the end of the body, did not arrive in
+    /// time ([`UploadPace`]).
+    TooSlow,
     /// The principal has spent its received-content allowance.
     RateLimited(crate::controls::ControlRefusal),
     /// The transport gave up on the content: a declared length the peer
@@ -1502,16 +1537,26 @@ pub(crate) enum Accepted {
 /// sheds load; it does not bound the allocator. Sizing a deployment's
 /// memory from this constant alone will under-provision it.
 ///
+/// **The clock restarts at each step of `pace`, and only there.** Bytes past
+/// the last full step count for the next one, but one large read never
+/// counts as more than the step it completes: the remainder is taken modulo
+/// the step, so a fast start leaves nothing in hand. A frame that is ready
+/// when the clock runs out still counts if it completes the step: the time
+/// can only grow by the server's own scheduling delay, and a refusal there
+/// would also refuse frames that arrived in time. A body that reports its end
+/// is complete, even if the clock has run out since its last frame.
+///
 /// **Returns the FRAMED byte count alongside the outcome.** The `served` log
 /// event needs this request's own total — never at an
 /// outcome arm, the same rule the process-wide counter below follows —
-/// so the value travels back regardless of which of the five ways this
+/// so the value travels back regardless of which of the six ways this
 /// function ends.
 async fn accept_body<B>(
     mut body: B,
     limit: u64,
     charge: &mut Reservation,
     permit: Option<&WritePermit>,
+    pace: UploadPace,
 ) -> (Accepted, u64)
 where
     B: Body<Data = Bytes> + Unpin,
@@ -1524,10 +1569,27 @@ where
     crate::authority::crash::note("BODY_WAIT");
     let mut content: Vec<u8> = Vec::new();
     let mut counted: u64 = 0;
-    while let Some(frame) = body.frame().await {
+    let mut toward_step: u64 = 0;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "upload expiry uses the same monotonic clock as the runtime timer"
+    )]
+    let now = Instant::now;
+    let mut deadline = now() + pace.step_wait;
+    while !body.is_end_stream() {
+        // The timer polls the body first, so frames that are always ready
+        // would never let it expire.
+        if now() >= deadline {
+            return (Accepted::TooSlow, counted);
+        }
+        let frame = match timeout_at(deadline, body.frame()).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_elapsed) => return (Accepted::TooSlow, counted),
+        };
         // The peer broke its own message. Classified by POSITION rather
         // than by an error type: this arm is every failure the body
-        // underneath can report, and the three refusals this function
+        // underneath can report, and the other refusals this function
         // takes are decided by its own counters.
         let Ok(frame) = frame else {
             return (Accepted::TransportRejected, counted);
@@ -1541,7 +1603,7 @@ where
         let arrived = u64::try_from(data.len()).unwrap_or(u64::MAX);
         // Counted AT THE FRAME — before the cap comparison and
         // before the budget charge below, and on every one of this
-        // function's five outcomes rather than only its success arm.
+        // function's six outcomes rather than only its success arm.
         // Counting must not depend on returning
         // `Accepted::Body`: a refused, sheared or reset body still
         // arrived, and `reset_then_retry_counts_both_attempts` is the
@@ -1565,6 +1627,11 @@ where
             return (Accepted::BudgetExhausted, counted);
         }
         content.extend_from_slice(data);
+        toward_step = toward_step.saturating_add(arrived);
+        if toward_step >= pace.step_bytes {
+            toward_step %= pace.step_bytes;
+            deadline = now() + pace.step_wait;
+        }
     }
     (Accepted::Body(content), counted)
 }
@@ -1784,12 +1851,13 @@ impl<'a> HeadParts<'a> {
 /// The handle a composition root arms when the process is going away.
 ///
 /// **This exists because a clock ordering cannot be fixed with a
-/// constant here.** The accept clock covers up to `BIN_MAX_BYTES` of
-/// legitimate content and is necessarily longer than the transport's
+/// constant here.** The accept clock allows an upload thirty seconds
+/// for each step of progress and is longer than the transport's
 /// drain deadline, whose expiry is a process exit — so a shutdown
 /// landing during an ordinary upload would take the hard-exit path with
-/// the upload's own bytes as the undrained work. Shortening the accept
-/// refuses large conforming bins; lengthening the deadline makes every
+/// the upload's own bytes as the undrained work. A shorter
+/// accept clock asks for a faster pace and still restarts at each step, so a
+/// steady upload outlives it; lengthening the deadline makes every
 /// deploy wait out the slowest upload it catches. What is left is
 /// telling the write path, which is what this does.
 ///
@@ -2848,7 +2916,7 @@ fn served(
 /// The whole of one request's policy, over a body of any shape.
 ///
 /// Generic in the body so the accept path is drivable with no socket:
-/// the write-budget shed, the whole-accept clock and the per-kind cap are all reachable
+/// the write-budget shed, the accept clock and the per-kind cap are all reachable
 /// from a unit row this way, and the loopback battery then asserts the
 /// same behaviour over a real connection rather than instead of it.
 ///
@@ -2868,7 +2936,7 @@ fn served(
 /// stays `None` on every request that never reaches the counting
 /// accept — every read, and the declared-length fast-path refusal,
 /// which reads no frame at all — and is set to `Some(counted)` on every
-/// one of `accept_body`'s five outcomes once that call has actually
+/// one of `accept_body`'s six outcomes once that call has actually
 /// run, matching the `Option` discipline the event already keeps for
 /// `operation`: absent means "no body was ever counted", never a `0`
 /// that could be confused with an empty body that was.
@@ -3339,10 +3407,10 @@ async fn shed_then_drain<T, P, B: Body + Unpin>(
 ///    might send bounds the process correctly and bills a one-kilobyte
 ///    upload 256 MiB for it, which turns a budget for eight maximal bins
 ///    into a budget for eight writes of any size at all.
-/// 3. The accept clock around the WHOLE counting read. One timeout for
-///    the whole accept and never one per frame: a per-frame bound is
-///    re-armed by every arriving byte, so a peer trickling one frame
-///    inside each window holds its charge forever.
+/// 3. The accept clock inside the counting read. It restarts at each step
+///    of progress and never per frame: a per-frame bound is re-armed by
+///    every arriving byte, so a peer trickling one frame inside each window
+///    holds its charge forever.
 /// 4. The DRAIN RACE, around the same read and around the permit below.
 ///    The clock in step 3 is longer than the transport's shutdown
 ///    deadline and cannot be shortened to fit under it, so this is what
@@ -3419,22 +3487,24 @@ where
     // content lands, so a peer that sends nothing costs nothing.
     let mut charge = bounds.budget.claim();
 
-    // 3 and 4 — the whole-accept clock, and the drain race inside it.
-    // The `else` covers BOTH ways the read can end without content: the
-    // clock expired, or the process is going away and the rest of this
-    // body is not worth the drain deadline. Both are load, so both are
-    // §5.10's answer. **The process-wide counter loses nothing here even
-    // so**: it lives on `bounds.budget`, outside this future, so every
-    // frame `accept_body` had already counted before the timeout or the
-    // drain fired stays counted. What IS lost is this one request's
-    // OWN total for the `served` field — the future carrying it was
-    // dropped mid-count — so `request_bytes` stays `None` on this arm
-    // specifically, a distinct "not recoverable" rather than "no body".
-    let Ok(Some((accepted, counted))) = timeout(
-        WRITE_ACCEPT_MAX_WAIT,
-        until_draining(
-            &mut bounds.draining,
-            accept_body(body, cap.limit, &mut charge, write.permit()),
+    // 3 and 4 — the counting read with its clock, inside the drain race.
+    // The `else` is a process that is going away: the rest of this body is
+    // not worth the drain deadline, which is load and §5.10's answer. **The
+    // process-wide counter loses nothing here even so**: it lives on
+    // `bounds.budget`, outside this future, so every frame `accept_body`
+    // had already counted before the drain fired stays counted. What IS
+    // lost is this one request's OWN total for the `served` field — the
+    // future carrying it was dropped mid-count — so `request_bytes` stays
+    // `None` on this arm specifically, a distinct "not recoverable" rather
+    // than "no body".
+    let Some((accepted, counted)) = until_draining(
+        &mut bounds.draining,
+        accept_body(
+            body,
+            cap.limit,
+            &mut charge,
+            write.permit(),
+            UploadPace::IN_FORCE,
         ),
     )
     .await
@@ -3444,7 +3514,7 @@ where
             Drain::Overflowed,
         );
     };
-    // `accept_body` ran to one of its five outcomes below, so this
+    // `accept_body` ran to one of its six outcomes below, so this
     // request's counted total is known regardless of which.
     *request_bytes = Some(counted);
     let content = match accepted {
@@ -3453,7 +3523,7 @@ where
         Accepted::RateLimited(refusal) => {
             return render(refusal.outcome().refused_on(resource), Drain::Overflowed);
         }
-        Accepted::BudgetExhausted => {
+        Accepted::BudgetExhausted | Accepted::TooSlow => {
             return render(
                 Outcome::unavailable().refused_on(resource),
                 Drain::Overflowed,
@@ -3643,9 +3713,8 @@ async fn dispatch_within(
     deadline: Option<Duration>,
     draining: &mut watch::Receiver<bool>,
 ) -> Outcome {
-    // The race is INSIDE the clock, the same nesting the accept uses: a
-    // `None` deadline is a store that cannot stop answering, and it is
-    // not a licence to outlive the drain.
+    // The race is INSIDE the clock: a `None` deadline is a store that cannot
+    // stop answering, and it is not a licence to outlive the drain.
     let raced = until_draining(draining, dispatch);
     let Some(deadline) = deadline else {
         return raced.await.unwrap_or_else(Outcome::unavailable);

@@ -818,6 +818,35 @@ async fn write_permit_drops_on_every_exit() {
     assert_eq!(fx.controls.in_flight(A), 0);
 }
 
+/// A write that is refused because it made no progress still records the bytes
+/// that arrived: in its log line, in the process total and in the principal's
+/// byte allowance.
+#[tokio::test(start_paused = true)]
+async fn a_write_without_progress_records_its_received_bytes() {
+    const SENT: u64 = 5;
+    let (capture, _writer, subscriber) = capturing();
+    let _default = tracing::subscriber::set_default(subscriber);
+    let fx = Fx::new("controls-no-progress");
+    // One frame, then silence.
+    let body = super::upload_pace::Schedule::new(vec![(0, usize::try_from(SENT).unwrap())], false);
+    let response = through(&fx.service, request(Method::PUT, ROOT, Some(DA), body)).await;
+    assert_eq!(response.status(), 503);
+
+    let logged: Vec<_> = (capture.read().served.iter())
+        .map(|row| row.request_bytes)
+        .collect();
+    assert_eq!(logged, [Some(SENT)]);
+    let total = fx.service.wire_bytes().totals().request_bytes;
+    assert_eq!(total, Some(SENT));
+    // The allowance is one maximal bin, and its clock stands still.
+    let rest = fx.controls.admit(A, false).unwrap();
+    assert!(rest.charge_bytes(BIN_MAX_BYTES - SENT).is_ok());
+    assert!(
+        rest.charge_bytes(1).is_err(),
+        "the refused bytes stay debited"
+    );
+}
+
 // Raw zstd blocks make the fixture's exact wire size independent of the
 // compressor's version. Every grain still decompresses and hashes normally.
 fn raw_frame(len: usize, byte: u8) -> granary_core::binfmt::PackedFrame {
