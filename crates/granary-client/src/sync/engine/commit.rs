@@ -20,11 +20,14 @@ use granary_core::{
 use granary_store::bounds::ROOT_MAX_BYTES;
 use std::collections::BTreeSet;
 
+mod drive_maps;
 mod driver;
 mod live;
 mod projected;
 mod rebase;
 mod reporting;
+#[cfg(test)]
+pub(crate) use drive_maps::DriveMaps;
 pub(crate) use driver::{RuntimeSeams, build_landed_entries_charged};
 pub use live::LiveEnd;
 #[cfg(test)]
@@ -676,6 +679,8 @@ where
                 capture.deadline,
                 &reporting::Conflict::default(),
                 None,
+                // One candidate, so nothing is merged.
+                &Arc::new(drive_maps::DriveMaps::new(self.volume.clone())),
             )
             .await;
         let Ok(retained) = self
@@ -1044,6 +1049,9 @@ where
             })
             .await
             .map_err(|_| refused("SyncMaterializationLost"))??;
+        let maps = Arc::new(drive_maps::DriveMaps::new(self.volume.clone()));
+        #[cfg(test)]
+        self.watch_drive_maps(&maps);
         // Rebase verification restores the foreign structure before the landed
         // manifest walk; the ordinary finisher verifies it again before install.
         self.verify_commit_record(
@@ -1052,6 +1060,7 @@ where
             deadline,
             &reporting::Conflict::default(),
             None,
+            &maps,
         )
         .await
         .map_err(|error| self.commit_error(error, &lane))?;
@@ -1096,6 +1105,7 @@ where
                 entries,
             },
             options,
+            &maps,
         )
         .await
     }
@@ -1105,6 +1115,9 @@ where
     /// reopen syncs.
     /// `proof.entries` is the caller-verified landed namespace, as required by
     /// the overlay replacement interface. A failed step keeps admission closed.
+    /// Only the check of the record reads through `maps`. The landed binmap
+    /// comes from the server unless the lane already holds the mapped IDs for
+    /// the unchanged initial candidate.
     /// # Errors
     /// Unresolved/foreign completion, readback, refresh or local persistence.
     #[expect(
@@ -1116,6 +1129,7 @@ where
         lane: &RetainedCommit,
         mut proof: LandedProof,
         options: SyncOptions,
+        maps: &Arc<drive_maps::DriveMaps>,
     ) -> Result<(), CoordinationError> {
         let (record, stored) = self.local(|local| {
             if local.snapshot().instance != lane.instance {
@@ -1155,6 +1169,7 @@ where
             deadline,
             &reporting::Conflict::default(),
             None,
+            maps,
         )
         .await
         .map_err(|error| self.commit_error(error, lane))?;

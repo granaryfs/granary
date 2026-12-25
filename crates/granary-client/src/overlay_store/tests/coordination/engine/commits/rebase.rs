@@ -7,6 +7,7 @@ use granary_core::{
     root,
 };
 
+mod drive_maps;
 mod stages;
 
 pub(super) fn load(fixture: &Fixture) -> Submission {
@@ -338,18 +339,24 @@ async fn rebase_charges_structure_to_the_recovered_lane_workspace() {
     }
 }
 
+/// Seals a lane and advances its volume with a competing publication.
+async fn lost_race() -> (Fixture, crate::RetainedCommit) {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    let lane = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(70))
+        .await
+        .unwrap();
+    foreign_head(&fixture, "remote").await;
+    (fixture, lane)
+}
+
 /// A missing ancestor leaves the lane open without a terminal observation.
 #[tokio::test]
 async fn live_rebase_reports_a_missing_ancestor_as_unresolved() {
     for missing in [false, true] {
-        let fixture = Fixture::new().await;
-        fixture.create("local", b"sealed");
-        let lane = fixture
-            .engine
-            .construct_commit(SyncOptions::default(), &mut Entropy(70))
-            .await
-            .unwrap();
-        foreign_head(&fixture, "remote").await;
+        let (fixture, lane) = lost_race().await;
         if missing {
             fixture.remote.published.lock().unwrap().remove(&1).unwrap();
         }
@@ -790,6 +797,7 @@ async fn cheap_landing_refusal(completed: bool) {
                 entries: vec![],
             },
             SyncOptions::default(),
+            &Arc::new(crate::sync::DriveMaps::new(record.volume)),
         )
         .await
         .unwrap_err();

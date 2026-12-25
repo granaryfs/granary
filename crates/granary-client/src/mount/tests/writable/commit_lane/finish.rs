@@ -908,6 +908,27 @@ fn start_finishes_a_recorded_landing() {
     assert_eq!(cases, 2);
 }
 
+/// A start checks a recorded landing twice on its way to the install, and
+/// each check merges again. The first candidate's binmap serves only these
+/// merges, so one read of it is enough.
+#[test]
+fn start_reads_the_first_candidates_map_once() {
+    let rt = runtime();
+    let (_, stopped) = recorded_landing(PROFILES[0], &["remote.txt"], DIRTY, 0);
+    assert_eq!(
+        remote_seq(&stopped.tree, &rt),
+        stopped.tree.seq + 2,
+        "premise: the commit landed after the competing head"
+    );
+    let initial = residual::retained(&stopped).frozen.initial_root;
+    let first = root::decode_root(&initial).unwrap().binmap_index;
+    stopped.state.lock().unwrap().meta_reads.clear();
+    let result = restart(&stopped, &Events::default());
+    assert_eq!(outcome(&result), "Ok", "{:?}", result.as_ref().err());
+    let reads = &stopped.state.lock().unwrap().meta_reads;
+    assert_eq!(reads.iter().filter(|&&id| id == first).count(), 1);
+}
+
 /// A shutdown's commit cut after its boundary is recorded and before its
 /// publication record begins: the next start strips the boundary, which
 /// was never sent, and one publication carries the records.

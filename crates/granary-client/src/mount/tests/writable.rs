@@ -4358,6 +4358,7 @@ where
                         entries,
                     },
                     crate::SyncOptions::default(),
+                    &Arc::new(crate::sync::DriveMaps::new(doc.volume)),
                 )
                 .await?;
             Ok::<_, crate::CoordinationError>(landed_root)
