@@ -26,7 +26,7 @@ fn rollback(stage_id: u64, content: GrainId, size: u64) -> Record {
 
 /// Asserts the findings and every exported version of a stage.
 #[track_caller]
-fn assert_stage(copied: &Copied, id: u64, findings: &str, versions: &[(&str, &[u8])]) {
+pub(super) fn assert_stage(copied: &Copied, id: u64, findings: &str, versions: &[(&str, &[u8])]) {
     assert_eq!(copied.findings(id), findings, "stage {id}");
     let name = id_field(Some(id));
     let mut expected_files = BTreeMap::new();
@@ -482,7 +482,7 @@ fn a_rollback_a_newer_mark_and_a_lost_check_keep_three_versions() {
         write(1, 0, b"XY"),
         write(1, 0, b"Z"),
     ];
-    // A restart filled the unchecked byte from the rollback's content.
+    // An older version could fill the unchecked byte from the rollback's content.
     work.staged(1, marked(new, 2, 1), b"ZB");
     assert_stage(
         &work.copied(true),

@@ -3,10 +3,11 @@
 
 //! Power cuts between the frames one truncate or one write appends (its own
 //! record, then one record per surviving fragment of an older write), and a
-//! stage body written back without its record. After the reopen, what the
-//! mount reads must be what the next fsync acknowledges and the next commit
-//! publishes, and no acknowledged byte may be replaced by one the user never
-//! wrote after the acknowledgement.
+//! stage body written back without its record. After the reopen the file has a
+//! content it really had, whole: the one after the operation if all its records
+//! are there, its last durable one if some are, and that or the one before the
+//! operation if none is. The next fsync acknowledges and the
+//! next commit publishes what the mount reads.
 
 use super::*;
 
@@ -176,15 +177,12 @@ enum Then {
     Commit,
 }
 
-/// One row: a start, work before the cut operation (which may fsync), the
-/// writes made after the newest acknowledgement, and the cut operation.
+/// One row: a start, work before the cut operation (which may fsync), and the
+/// cut operation.
 struct Row {
     label: &'static str,
     start: Start,
     before: fn(&tokio::runtime::Runtime, &Fixture, u64),
-    /// Every write after the acknowledgement the row ends on, the cut
-    /// operation's included: the only bytes that may replace acknowledged ones.
-    later_writes: &'static [(u64, &'static [u8])],
     last: fn(&Fixture, u64),
 }
 
@@ -192,7 +190,10 @@ struct Built {
     rt: tokio::runtime::Runtime,
     f: Fixture,
     y: u64,
-    acknowledged: Option<Vec<u8>>,
+    /// The file's last durable content, or empty.
+    checkpoint: Vec<u8>,
+    /// The file before and after the last operation.
+    contents: [Vec<u8>; 2],
     before: usize,
     journal: Vec<u8>,
 }
@@ -237,39 +238,42 @@ fn build(row: &Row) -> Built {
         }
     };
     (row.before)(&rt, &f, y);
-    let acknowledged = mark_bytes(&f, y).or_else(|| {
-        (row.start == Start::Published).then(|| published::head_file(&f, "y").unwrap())
-    });
+    let checkpoint = mark_bytes(&f, y)
+        .or_else(|| (row.start == Start::Published).then(|| published::head_file(&f, "y").unwrap()))
+        .unwrap_or_default();
     let before = live(&f.io, "journal").len();
+    let old = published::local_file(&f, "y").unwrap();
     (row.last)(&f, y);
+    let contents = [old, published::local_file(&f, "y").unwrap()];
     let journal = live(&f.io, "journal");
     Built {
         rt,
         f,
         y,
-        acknowledged,
+        checkpoint,
+        contents,
         before,
         journal,
     }
 }
 
-/// Byte `p` of `captured` keeps an acknowledged byte or one a later write put there.
-fn replaced_acknowledged(row: &Row, acknowledged: &[u8], captured: &[u8]) -> Option<usize> {
-    captured.iter().enumerate().position(|(p, byte)| {
-        let p = p as u64;
-        let kept = usize::try_from(p)
-            .ok()
-            .and_then(|i| acknowledged.get(i))
-            .is_some_and(|a| a == byte);
-        let written = row.later_writes.iter().any(|(offset, bytes)| {
-            p >= *offset
-                && usize::try_from(p - offset)
-                    .ok()
-                    .and_then(|i| bytes.get(i))
-                    .is_some_and(|b| b == byte)
-        });
-        !kept && !written
-    })
+/// What the file may hold if the journal ends at `cut` and its last operation
+/// began at `before`: the content after the operation with all its records, the
+/// last durable one with some, and that or the content before it with none.
+fn whole_contents<'a>(
+    journal: &[u8],
+    before: usize,
+    cut: usize,
+    [old, new]: [&'a [u8]; 2],
+    checkpoint: &'a [u8],
+) -> [&'a [u8]; 2] {
+    if records(&journal[..cut]).len() == records(&journal[..before]).len() {
+        [old, checkpoint]
+    } else if cut == journal.len() {
+        [new; 2]
+    } else {
+        [checkpoint; 2]
+    }
 }
 
 /// Keep the journal up to each frame boundary of the last operation (and one
@@ -297,7 +301,8 @@ fn cut_between_frames(row: &Row, then: Then) -> Vec<String> {
             rt,
             f,
             y,
-            acknowledged,
+            checkpoint,
+            contents,
             before,
             journal,
         } = build(row);
@@ -358,13 +363,16 @@ fn cut_between_frames(row: &Row, then: Then) -> Vec<String> {
                 text(captured.as_deref())
             ));
         }
-        if let (Some(acknowledged), Some(captured)) = (&acknowledged, &captured)
-            && let Some(p) = replaced_acknowledged(row, acknowledged, captured)
+        let sides = [contents[0].as_slice(), contents[1].as_slice()];
+        let whole = whole_contents(&journal, before, cut, sides, &checkpoint);
+        if !whole
+            .iter()
+            .any(|content| Some(*content) == read.as_deref())
         {
             bad.push(format!(
-                "{at}: byte {p} of the capture {} replaces acknowledged {} with a byte nobody wrote",
-                text(Some(captured)),
-                text(Some(acknowledged))
+                "{at}: the file reads {}, not {}",
+                text(read.as_deref()),
+                whole.map(|content| text(Some(content))).join(" or ")
             ));
         }
         let after = published::local_file(&f, "y");
@@ -411,19 +419,14 @@ fn write_zz_over_base(f: &Fixture, y: u64) {
     published::write(f, y, 4, b"ZZ");
 }
 
-const XX: &[(u64, &[u8])] = &[(2, b"XX")];
-const ABCDEF_ZZ: &[(u64, &[u8])] = &[(1, b"ABCDEF"), (3, b"zz")];
-
 /// The worst row: a new file fsynced as `y-data-1`, then only `truncate 3`
-/// (a truncate frame and a fragment frame for bytes 0-3). Nothing unsynced
-/// was written, so every capture must be `y-d`.
+/// (a truncate frame and a fragment frame for bytes 0-3).
 #[test]
 fn truncate_without_its_fragment_keeps_synced_bytes() {
     check(&Row {
         label: "truncate, synced file, no other write",
         start: Start::Synced,
         before: nothing,
-        later_writes: &[],
         last: truncate_3,
     });
 }
@@ -434,7 +437,6 @@ fn truncate_without_its_fragment_synced_file() {
         label: "XX then truncate, synced file",
         start: Start::Synced,
         before: write_xx,
-        later_writes: XX,
         last: truncate_3,
     });
 }
@@ -445,7 +447,6 @@ fn truncate_without_its_fragment_published_file() {
         label: "XX then truncate, published file",
         start: Start::Published,
         before: write_xx,
-        later_writes: XX,
         last: truncate_3,
     });
 }
@@ -456,7 +457,6 @@ fn truncate_without_its_fragment_fresh_file() {
         label: "truncate, never-synced file",
         start: Start::Fresh,
         before: write_fresh,
-        later_writes: &[],
         last: truncate_3,
     });
 }
@@ -467,7 +467,6 @@ fn write_without_its_fragments_synced_file() {
         label: "ABCDEF then zz, synced file",
         start: Start::Synced,
         before: write_abcdef,
-        later_writes: ABCDEF_ZZ,
         last: write_zz_inside,
     });
 }
@@ -478,7 +477,6 @@ fn write_without_its_fragments_published_file() {
         label: "ABCDEF then zz, published file",
         start: Start::Published,
         before: write_abcdef,
-        later_writes: ABCDEF_ZZ,
         last: write_zz_inside,
     });
 }
@@ -489,7 +487,6 @@ fn truncate_without_its_fragment_rolled_back_file() {
         label: "XX then truncate, rolled-back file",
         start: Start::RolledBack,
         before: write_xx,
-        later_writes: XX,
         last: truncate_3,
     });
 }
@@ -500,7 +497,6 @@ fn truncate_without_its_fragment_rolled_back_file_no_other_write() {
         label: "truncate, rolled-back file, no other write",
         start: Start::RolledBack,
         before: nothing,
-        later_writes: &[],
         last: truncate_3,
     });
 }
@@ -511,7 +507,6 @@ fn write_without_its_fragments_rolled_back_file() {
         label: "ABCDEF then zz, rolled-back file",
         start: Start::RolledBack,
         before: write_abcdef,
-        later_writes: ABCDEF_ZZ,
         last: write_zz_inside,
     });
 }
@@ -524,7 +519,6 @@ fn unjournaled_write_over_base_bytes_after_fsync() {
         label: "AB fsynced, then ZZ over base bytes, published file",
         start: Start::Published,
         before: write_ab_then_fsync,
-        later_writes: &[(4, b"ZZ")],
         last: write_zz_over_base,
     });
 }
@@ -621,7 +615,7 @@ fn replacement_drops_a_mirrored_mark_hidden_by_rollback() {
 }
 
 #[test]
-fn recovery_replacement_repairs_a_carried_stages_unchecked_bytes() {
+fn recovery_replacement_returns_a_cut_overwrite_to_the_landed_content() {
     let rt = rt();
     let f = rt.block_on(Fixture::new());
     f.create("y", b"ABCD");
@@ -684,7 +678,8 @@ fn recovery_replacement_repairs_a_carried_stages_unchecked_bytes() {
 
     let read = published::local_file(&f, "y");
     fsync(&rt, &f, y).unwrap();
-    let synced = mark_bytes(&f, y);
+    // The file equals its published base, so the fsync adds no mark.
+    let synced = mark_bytes(&f, y).or_else(|| published::head_file(&f, "y"));
     rt.block_on(published::commit_all(&f, 100));
     let committed = published::head_file(&f, "y");
     assert_eq!(
@@ -694,9 +689,9 @@ fn recovery_replacement_repairs_a_carried_stages_unchecked_bytes() {
             text(committed.as_deref())
         ),
         (
-            r#""ZYCD""#.to_owned(),
-            r#""ZYCD""#.to_owned(),
-            r#""ZYCD""#.to_owned()
+            r#""XYCD""#.to_owned(),
+            r#""XYCD""#.to_owned(),
+            r#""XYCD""#.to_owned()
         ),
         "the first read, fsync and commit after recovery must agree with the installed image"
     );

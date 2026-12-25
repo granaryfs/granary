@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use super::residual::ns;
 use super::*;
 
 #[test]
@@ -98,11 +99,6 @@ pub(super) fn seal(f: &mut Fixture) -> SyncBoundary {
     f.overlay
         .seal_sync(&mut f.store, &f.owner, SyncTarget::Directory(None))
         .unwrap()
-}
-fn ns(f: &mut Fixture, record: Record) {
-    f.overlay
-        .namespace_record(&mut f.store, &f.owner, record)
-        .unwrap();
 }
 pub(super) fn base(path: &str, byte: u8) -> OverlayEntry {
     OverlayEntry {
@@ -778,14 +774,7 @@ fn bound_rows(entries: &[OverlayEntry]) -> Vec<(String, Option<GrainId>, u64, Op
 }
 /// Creates a named staged file with the given bytes and returns its stage ID.
 pub(super) fn create_at(f: &mut Fixture, path: &str, bytes: &[u8]) -> u64 {
-    let stage = f
-        .overlay
-        .create_file(&mut f.store, &f.owner, at(path), false)
-        .unwrap();
-    f.overlay
-        .write(&mut f.store, &f.owner, stage, 0, bytes)
-        .unwrap();
-    stage
+    super::residual::create_at(f, at(path), bytes)
 }
 /// Seal `target`, project it with `selection` as its sync would, and record
 /// a projected boundary at that seal's cursor. Returns the boundary's index
@@ -808,16 +797,7 @@ fn projected_boundary(
     let sealed = b.project(&selected).unwrap().entries().to_vec();
     let through_seq = b.through_seq();
     f.overlay.release_sync_boundary(&b).unwrap();
-    let index = f
-        .overlay
-        .append(&Record::ProjectedBoundary {
-            candidate: grain(9),
-            through_seq,
-            publication_id: [9; 16],
-            selection,
-        })
-        .unwrap();
-    (index, sealed)
+    (super::commit::projected(f, through_seq, selection), sealed)
 }
 
 /// A restart rebuilds the projection the seal made from the journal through

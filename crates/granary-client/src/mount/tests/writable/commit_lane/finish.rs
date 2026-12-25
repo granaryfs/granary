@@ -30,6 +30,7 @@ const DIRTY: &[u8] = b"bytes a shutdown left behind\n";
 
 type Readiness = crate::WritableReadiness<Authority, OverlayDisk>;
 
+mod cut_write;
 mod release;
 
 mod ordinary_recovery;

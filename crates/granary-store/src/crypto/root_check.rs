@@ -106,7 +106,9 @@ impl TrustedKeys {
         self.keys.iter().map(|(_, public)| *public)
     }
 
-    fn public_for(&self, id: &[u8; KEY_ID_LEN]) -> Option<&[u8; PUBLIC_KEY_LEN]> {
+    /// Looks up the trusted public key named by a signature slot.
+    #[must_use]
+    pub fn public_for(&self, id: &[u8; KEY_ID_LEN]) -> Option<&[u8; PUBLIC_KEY_LEN]> {
         self.keys
             .iter()
             .find(|(candidate, _)| candidate == id)

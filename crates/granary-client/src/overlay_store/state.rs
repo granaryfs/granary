@@ -6,7 +6,7 @@
 use super::{OverlayEntry, OverlayError, OverlayKind, PathChange, ViewChange};
 use granary_core::hash::GrainId;
 use granary_core::manifest::Name;
-use granary_core::overlay_journal::{CreateKind, DeleteKind, Record, SyncedMark};
+use granary_core::overlay_journal::{CreateKind, DeleteKind, Record, RecreateAnchor, SyncedMark};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod indexes;
@@ -231,6 +231,29 @@ impl Stage {
 
     pub(super) fn agrees_with(&self, mark: SyncedMark) -> bool {
         self.checkpoint() == (Some(mark.content), mark.synced_size)
+    }
+
+    /// Sums the lengths of selected live extents, which are disjoint and
+    /// lie within the stage size limit.
+    pub(super) fn extent_bytes(&self, mut includes: impl FnMut(&u64) -> bool) -> u64 {
+        self.extents
+            .iter()
+            .filter_map(|(offset, extent)| match extent {
+                Record::WriteExtent { length, .. } if includes(offset) => Some(*length),
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Records the return of this stage to its last durable checkpoint.
+    pub(super) fn rollback_record(&self, stage_id: u64, discarded_bytes: u64) -> Record {
+        let (content, size) = self.checkpoint();
+        Record::StageRollback {
+            stage_id,
+            old_size: self.size,
+            anchor: content.map(|content| RecreateAnchor { content, size }),
+            discarded_bytes,
+        }
     }
 }
 

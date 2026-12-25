@@ -179,6 +179,15 @@ fn journal_fenced_latches_corrupt() {
 }
 
 #[test]
+fn a_cut_operation_across_an_owed_commit_latches_corrupt() {
+    let f = Fixture::new();
+    let mut retained = f.overlay.bundle_projection();
+    OverlayError::CutOperationAcrossOwedCommit(crate::OwedCommitBlock::MissingStaging)
+        .invalidate_bundle(&mut retained);
+    assert_eq!(retained, Err(BundleRefusal::Corrupt));
+}
+
+#[test]
 fn routine_refusal_literal_keeps_projection_refreshable() {
     let f = Fixture::new();
     let expected = f.overlay.bundle_projection();

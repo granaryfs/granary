@@ -4,7 +4,9 @@
 use super::*;
 use codec::CommitProgress;
 
-fn boundary(f: &mut Fixture, publication: u8) -> u64 {
+/// Seal all local changes and record a commit boundary for `publication`.
+/// Returns the boundary's sequence number.
+pub(super) fn boundary(f: &mut Fixture, publication: u8) -> u64 {
     let capture = f.overlay.capture_boundary(&mut f.store, &f.owner).unwrap();
     f.overlay
         .record_boundary(
@@ -827,7 +829,8 @@ fn commit_fence_report_uses_cached_summary_when_the_area_is_unreadable() {
     }
 }
 
-fn projected(
+/// Appends a projected boundary for a fixture cursor and saved selection.
+pub(super) fn projected(
     f: &mut Fixture,
     through_seq: u64,
     selection: Option<codec::ProjectedSelection>,

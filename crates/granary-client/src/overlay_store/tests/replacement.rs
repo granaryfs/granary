@@ -414,7 +414,7 @@ fn rebound_stage_write_crash_repairs_from_base_before_serving() {
 }
 
 #[test]
-fn in_process_replay_repairs_carried_bytes_after_landing() {
+fn in_process_replay_leaves_a_cut_overwrite_to_the_landing() {
     use granary_core::manifest::{FileGrains, GrainRef, node::file_payload};
 
     let mut f = Fixture::new();
@@ -487,14 +487,10 @@ fn in_process_replay_repairs_carried_bytes_after_landing() {
     f.overlay
         .recover(&mut f.store, &f.owner, &mut f.source)
         .unwrap();
-    let stage = &f.overlay.namespace.stages[&id];
     assert_eq!(
-        (
-            stage.extents.keys().copied().collect::<Vec<_>>(),
-            f.io.read_at(&f.overlay.stage_path(id), 160, 2).unwrap(),
-        ),
-        (vec![0], b"Z\0".to_vec()),
-        "premise: replay filled the unchecked byte from the old checkpoint"
+        f.io.read_at(&f.overlay.stage_path(id), 160, 2).unwrap(),
+        b"ZY",
+        "premise: replay leaves the bytes of a cut overwrite to the replacement"
     );
 
     f.overlay
@@ -504,8 +500,8 @@ fn in_process_replay_repairs_carried_bytes_after_landing() {
         f.overlay
             .read_stage(&mut f.store, &f.owner, id, 0, 2)
             .unwrap(),
-        b"ZY",
-        "the first read must include the carried byte from the landed image"
+        landed,
+        "the first read must be the landed content, without the cut overwrite"
     );
 }
 

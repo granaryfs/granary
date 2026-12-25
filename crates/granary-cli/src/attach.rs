@@ -22,7 +22,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4907
+// @file-disposition-lines: 4920
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -2527,6 +2527,19 @@ fn writable_start_diagnostic(
         let next = command
             .unwrap_or_else(|input| crate::terminal::command_input_remedy("gran recover", input));
         return format!("{error}.\n{next}");
+    }
+
+    if matches!(
+        error,
+        WritableStartError::Coordination(CoordinationError::Overlay(
+            granary_client::OverlayError::CutOperationAcrossOwedCommit(
+                granary_client::OwedCommitBlock::FileInUse
+            )
+        ))
+    ) {
+        let next = discovery_command(args, true, None)
+            .unwrap_or_else(|input| crate::terminal::command_input_remedy("gran mount", input));
+        return format!("{error}\n{next}");
     }
 
     if let Some(diagnostic) =

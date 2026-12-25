@@ -1577,8 +1577,20 @@ fn assert_b5_guide_extracts_store(stopped: &Stopped, error: &crate::RecoveryComm
         std::fs::metadata(&recovered).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    let cut_ids: BTreeSet<_> = error
+        .conflict_inventory()
+        .unwrap()
+        .stages()
+        .iter()
+        .filter(|stage| stage.landed_seq().is_some())
+        .map(crate::RecoveryConflictStage::id)
+        .collect();
     for (id, payload) in b5_payloads(stopped) {
         let recovered_file = recovered.join(format!("{id:016x}"));
+        if cut_ids.contains(&id) {
+            assert!(!recovered_file.try_exists().unwrap(), "cut stage={id:016x}");
+            continue;
+        }
         assert_eq!(
             std::fs::read(&recovered_file).unwrap(),
             payload,
@@ -1592,6 +1604,127 @@ fn assert_b5_guide_extracts_store(stopped: &Stopped, error: &crate::RecoveryComm
                 & 0o777,
             0o600
         );
+    }
+}
+
+/// Stops a B5 fixture inside the overwrite of a file in its recorded landing.
+fn b5_with_cut_file(foreign: Option<&[u8]>, written: &[u8]) -> Stopped {
+    let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
+    let object = overwrite(&mut fixture, written);
+    create(fixture.ready.backend_for_test(), "a", DIRTY);
+    let lane = construct_commit(&fixture.engine, &fixture.runtime, 70).unwrap();
+    publish_head(
+        &fixture.tree,
+        &fixture.runtime,
+        foreign.unwrap_or(FILE_CONTENT),
+        |source| {
+            if foreign.is_none() {
+                std::fs::remove_file(source.join("f.txt")).unwrap();
+            }
+            std::fs::write(source.join("remote-one"), FOREIGN_CONTENT).unwrap();
+        },
+    );
+    create(
+        fixture.ready.backend_for_test(),
+        "remote-one",
+        b"local collision",
+    );
+    if foreign == Some(FILE_CONTENT) {
+        fixture
+            .ready
+            .backend_for_test()
+            .overlay_mutate(M::Rename {
+                from: &handler_path(b"f.txt"),
+                to: &handler_path(b"renamed"),
+                no_replace: false,
+            })
+            .unwrap();
+    }
+    fixture
+        .faults
+        .arm("sync.commit", "before_replace", 1, crate::FaultAction::Fail);
+    assert!(drive_commit(&fixture.engine, &fixture.runtime, &lane, 80).is_err());
+    assert_eq!(fixture.faults.sync_fired()[0].phase, "before_replace");
+    fixture.faults.arm(
+        "overlay.journal.append",
+        "partial",
+        1,
+        crate::FaultAction::Crash,
+    );
+    assert!(super::cut_write::write(&mut fixture, object, 2, b"zz").is_err());
+    assert_eq!(fixture.faults.fired()[0].phase, "partial");
+    stop(fixture)
+}
+
+/// The real-store inventory leaves a cut stage out of extraction. A landing
+/// that kept the captured file names it, even across publisher rotation.
+#[test]
+fn b5_recovery_excludes_cut_payloads_and_uses_the_verified_landing() {
+    for foreign in [Some(FILE_CONTENT), None, Some(FOREIGN_CONTENT)] {
+        let kept = foreign == Some(FILE_CONTENT);
+        let written = if kept {
+            b"ABCDEF".as_slice()
+        } else {
+            FILE_CONTENT
+        };
+        let stopped = b5_with_cut_file(foreign, written);
+        let input = input(&stopped.tree, &stopped.paths);
+        let (header, records) = captured_records(&stopped.paths, &input);
+        let stage_id = records
+            .iter()
+            .find_map(|record| match record {
+                Record::StageBind { stage_id, at, .. } if at.name.as_bytes() == b"f.txt" => {
+                    Some(*stage_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(records.last(), Some(Record::WriteExtent {
+            stage_id: id, offset: 2, length: 2, ..
+        }) if *id == stage_id));
+        let seq = header.base_seq + 2;
+        let landed = root_at(&stopped, &runtime(), seq).unwrap();
+        assert_eq!(b5_landed_root(&b5_journal(&stopped)), landed);
+        let old_key = *stopped.tree.key.public_key();
+        let error = if kept {
+            let seed = [42; 32];
+            let current = SigningKey::from_seed(&seed).unwrap();
+            let keys =
+                granary_store::crypto::TrustedKeys::new([*current.public_key(), old_key]).unwrap();
+            recover_with_keys(
+                &stopped,
+                header.writer,
+                None,
+                130,
+                crate::FaultControl::default(),
+                &seed,
+                &keys,
+            )
+            .unwrap_err()
+        } else {
+            recover_stopped(&stopped, crate::FaultControl::default()).unwrap_err()
+        };
+        assert_eq!(error.to_string(), "intent refused: RecoveryConflict");
+        let inventory = error.conflict_inventory().unwrap();
+        let cut: Vec<_> = inventory
+            .stages()
+            .iter()
+            .filter(|row| row.landed_seq().is_some())
+            .collect();
+        let [row] = cut.as_slice() else {
+            panic!("expected one cut row: {inventory:?}");
+        };
+        assert_eq!(row.id(), stage_id);
+        let published_path = [Name::new(b"f.txt".to_vec()).unwrap()];
+        assert_eq!(row.path(), kept.then_some(published_path.as_slice()));
+        assert_eq!(row.landed_seq(), Some(seq));
+        assert_eq!(row.landed_root(), Some(landed));
+        assert_eq!(row.landed_publisher(), Some(old_key));
+        assert_eq!(row.discarded_bytes(), Some(written.len() as u64));
+        assert_eq!(row.size(), 0);
+        let payloads = b5_payloads(&stopped);
+        assert_eq!(&payloads[&stage_id][2..4], b"zz");
+        assert_b5_guide_extracts_store(&stopped, &error);
     }
 }
 

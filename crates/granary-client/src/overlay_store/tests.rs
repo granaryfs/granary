@@ -9,6 +9,7 @@ mod bundle;
 mod capacity_reports;
 mod carry_forward;
 mod commit;
+mod cut_operation;
 mod grouped_append;
 mod incremental;
 pub(crate) mod indexes;
@@ -795,6 +796,21 @@ impl Fixture {
         self.record_synced(&token, g, content).unwrap();
         token
     }
+    /// Captures a stage before an overwrite, then flushes that capture.
+    fn capture_before_write(&mut self, id: u64, offset: u64, bytes: &[u8]) -> CaptureToken {
+        let capture = self
+            .overlay
+            .capture(&mut self.store, &self.owner, id)
+            .unwrap();
+        self.overlay
+            .write(&mut self.store, &self.owner, id, offset, bytes)
+            .unwrap();
+        self.overlay
+            .flush_boundary(&mut self.store, &self.owner, &capture)
+            .unwrap();
+        capture
+    }
+
     /// Record the receipt of a flushed capture, registered as `content`.
     fn record_synced(
         &mut self,
@@ -1344,7 +1360,7 @@ fn reopen_with_local_content(f: &mut Fixture) -> Result<(), OverlayError> {
 }
 
 #[test]
-fn reopen_waits_for_checkpoint_grain_even_with_a_full_unchecked_body() {
+fn reopen_after_a_cut_truncate_waits_for_the_checkpoint_grain() {
     let mut f = Fixture::new();
     let id = f.create();
     let bytes = b"synced";
@@ -1362,7 +1378,8 @@ fn reopen_waits_for_checkpoint_grain_even_with_a_full_unchecked_body() {
     f.store.put(&content, &payload).unwrap();
     f.write(id, bytes);
     f.sync_with_content(id, 1, |_, _| content);
-    // Keep the truncate but lose its fragment check. All bytes still look present.
+    // Keep the truncate but lose the record of the part it kept. All bytes still
+    // look present, but the file returns to its checkpoint, which needs the grain.
     f.overlay
         .append(&Record::Truncate {
             stage_id: id,
@@ -1395,7 +1412,7 @@ fn reopen_waits_for_checkpoint_grain_even_with_a_full_unchecked_body() {
     reopen_with_local_content(&mut f).unwrap();
     let read = f
         .overlay
-        .read_stage(&mut f.store, &f.owner, id, 0, 3)
+        .read_stage(&mut f.store, &f.owner, id, 0, 64)
         .unwrap();
     let eager = f.overlay.capture(&mut f.store, &f.owner, id).unwrap();
     let lazy = f
@@ -1428,7 +1445,7 @@ fn reopen_waits_for_checkpoint_grain_even_with_a_full_unchecked_body() {
             eager.chunks.concat().as_slice(),
             captured.as_slice()
         ),
-        (&b"syn"[..], &b"syn"[..], &b"syn"[..])
+        (&bytes[..], &bytes[..], &bytes[..])
     );
 }
 
