@@ -314,6 +314,39 @@ and ADR identifiers are append-only.
     Reviewers check that the contract fits the call site. This rule alone
     authorizes no rewrite of existing code.
 
+### Commands and messages
+
+23. <a id="rule-23"></a>**Do not make users remember or copy what the program can find.**
+    This covers every new or changed command, option, setting and message
+    for users. Where an existing command does not follow this rule, do not
+    copy its design.
+
+    - **Known values.** Do not ask for an ID, hash, path or address that
+      the program can find itself. When there are several candidates, list
+      them by a readable name and accept that name as the choice.
+    - **Options.** The common case works without options where that is
+      safe. For each new option, the change report says why a default or an
+      existing option or setting is not enough. Setting up many machines
+      needs no edits by hand on each one.
+    - **Refusals.** A refusal says plainly what is wrong. In a terminal,
+      name the next command where one helps, complete and quoted for the
+      shell. Never include a secret. Logs and answers to other machines
+      follow their own redaction rules. After a failed trust check, name a
+      command that inspects, not one that accepts.
+    - **Consent.** Before losing data or taking over a writer, show a
+      readable summary and ask for explicit consent. Consent never asks for
+      a copied ID. Without a terminal, never wait for input: refuse unless
+      the call itself consents to that one action. Consent to an action is
+      not a way around a failed safety, integrity or trust check, and a
+      printed command never contains it.
+    - **Consistency.** Use the words, argument order and exit codes of the
+      existing commands.
+
+    The change report shows what a user types and sees for each affected
+    task, before and after. Reviewers check it against this rule. This rule
+    alone authorizes no change to existing commands, options, settings or
+    messages.
+
 ## SHOULD
 
 11. `clippy::pedantic = { level = "warn", priority = -1 }` with
