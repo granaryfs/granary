@@ -25,18 +25,6 @@ fn gaps(times: &Times) -> Vec<Duration> {
         .collect()
 }
 
-async fn sealed(plan: &[PublishPlan], bound: Duration) -> (Fixture, crate::RetainedCommit) {
-    let f = Fixture::new().await;
-    f.create("dirty", b"uncommitted");
-    let lane = f
-        .engine
-        .construct_commit(super::published::bounded(bound), &mut Entropy(70))
-        .await
-        .unwrap();
-    f.remote.publication_plan.lock().unwrap().extend(plan);
-    (f, lane)
-}
-
 /// Drives with the runtime's own timer, so that waits take virtual time.
 async fn drive_timed(
     f: &Fixture,

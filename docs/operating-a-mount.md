@@ -447,7 +447,9 @@ the last write once no file is open for writing, and at most five seconds after
 the first unpublished write while one is; it commits at once when its journal
 passes 48 MiB or the next tree seal's captured bytes and sync graph, together
 with its commit graph and current charges, reach three quarters of the cap. A commit that
-fails on the way is resumed by the mount. While the authority cannot be reached,
+fails on the way is resumed by the mount. That includes a commit that another
+publication overtook, when a read needed to merge the two then fails.
+While the authority cannot be reached,
 the pause before each retry starts at 1 second, grows by 1.6 times up to 2 minutes,
 and is spread by up to a fifth either way so that mounts that failed together do
 not retry together. It starts again at 1 second as soon as the authority answers.

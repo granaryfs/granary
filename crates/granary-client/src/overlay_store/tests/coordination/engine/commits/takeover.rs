@@ -33,7 +33,8 @@ async fn entered_hold(f: &Fixture, count: usize) -> bool {
     .is_ok()
 }
 
-fn sends(f: &Fixture) -> usize {
+/// How many publications the fixture's authority has received.
+pub(super) fn sends(f: &Fixture) -> usize {
     f.remote.publication_sends.lock().unwrap().len()
 }
 

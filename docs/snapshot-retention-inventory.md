@@ -100,7 +100,7 @@ In a client's retained publications:
 | `PublicationStore::begin` in `crates/granary-client/src/publication_store.rs` | the live submission of the same scope and volume, when a new publication starts | every retained submission of the volume must be complete or satisfy `terminal_non_landing` (`crates/granary-client/src/sync/engine/commit.rs`), and the publication ID must be new |
 | `remove_temporaries` in `crates/granary-client/src/publication_store.rs` | leftover temporaries | never the temporary of a `frozen` volume |
 | `PublicationStore::abandon` in `crates/granary-client/src/publication_store/archive.rs`, through `remove_duplicate` | a second name of an archived submission | for two separate files, the bytes must match and the archive must be durable first. For two names of one file, left by a crash during a rename, custody and incomplete content are checked, then `remove_duplicate` unlinks the live name and syncs the directory before `durable_archive` runs |
-| `compare` and `retire` in `crates/granary-client/src/recovery.rs`, `apply_answer_classification` in `crates/granary-client/src/recovery/coordinator.rs` | candidate bytes in a retained submission | see [candidates that client recovery releases](#candidates-that-client-recovery-releases) |
+| `compare` and `retire` in `crates/granary-client/src/recovery.rs`, `apply_answer_classification` and `drive` in `crates/granary-client/src/recovery/coordinator.rs` | candidate bytes in a retained submission | see [candidates that client recovery releases](#candidates-that-client-recovery-releases) |
 
 In a writable client's overlay area:
 
@@ -127,8 +127,9 @@ either, because it moves an overlay area to an archive and deletes nothing.
 
 ### Candidates that client recovery releases
 
-A retained submission lists the candidate roots that it tried. Recovery
-removes a candidate's bytes in three cases, and saves the updated list.
+A retained submission lists prepared candidate roots, including ones whose
+dispatch has yet to start. Recovery removes a candidate's bytes in four
+cases and saves the updated list.
 
 After an occupancy check that verified every submission and found no landing
 of its own, `compare` removes:
@@ -149,6 +150,11 @@ that match the current request, and enters `Rebase`:
 
 After `EpochMismatch`, `retire` removes the non-retired candidates that were
 proved never decided, and marks the rest as retired.
+
+When `drive` saves a rebased candidate, it drops earlier candidates with a
+saved attempt count of zero. `send_once` saves the attempt before dispatch,
+so those candidates could never have been sent. The submission keeps its
+frozen intent for later recovery.
 
 ### Server log and `DELETE`
 

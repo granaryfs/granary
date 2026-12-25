@@ -275,7 +275,8 @@ fn selected_candidates(record: &Submission, live: bool) -> Vec<&retained_submiss
     }
 }
 
-pub(super) fn candidate_seqs(record: &Submission) -> BTreeSet<u64> {
+/// Returns the distinct retained candidate sequences in ascending order.
+pub(crate) fn candidate_seqs(record: &Submission) -> BTreeSet<u64> {
     record
         .candidates
         .iter()

@@ -263,6 +263,19 @@ impl Submission {
         matches!(self.phase, Phase::Complete(_))
     }
 
+    /// Returns the next number for a rebased candidate.
+    /// Candidate 1 is reserved for the frozen manifest, even when the
+    /// catalogue is empty. Numbers above 1 order the retained candidates.
+    ///
+    /// # Errors
+    /// The last retained number cannot be incremented.
+    pub fn next_rebase_candidate_number(&self) -> Result<u64, Error> {
+        self.candidates
+            .last()
+            .map_or(Some(2), |candidate| candidate.number.checked_add(1))
+            .ok_or(Error::Exhausted)
+    }
+
     /// Observe an operation binding and select its already submitted candidate.
     /// Counters belong to candidates and are never restarted by a role change.
     /// # Errors
