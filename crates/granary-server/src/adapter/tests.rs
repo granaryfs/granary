@@ -17,11 +17,12 @@ use super::{
     Accepted, BodyCap, Bounds, DRAIN_BUDGET_BYTES, DRAIN_MAX_WAIT, Drain, GRANARY_ERROR,
     GrainService, HeadParts, OTHER_METHOD, OverCap, PERMITTED_READ_TRANSIENT_CEILING_BYTES,
     READ_BODY_BUDGET_BYTES, READ_PERMITS, READ_TRANSIENT_PEAK_BYTES, ReadBudget, ReadKind,
-    SHUTDOWN_DEADLINE, TEST_WORKER_THREADS, VERIFY_PERMIT_MAX_WAIT, VERIFY_PERMITS_MAX,
-    WRITE_ACCEPT_MAX_WAIT, WRITE_ACCEPT_MAX_WAIT_SHIPPED, WRITE_BODY_BUDGET_BYTES,
-    WRITE_BUDGET_GRANULE_BYTES, WriteBudget, accept_body, answer, charge_target, drain_to_budget,
-    modelled_transient_peak, render, respond, shed_then_drain, takes_a_read_permit, until_draining,
-    verify_permits, worker_threads, write_cap,
+    SHUTDOWN_DEADLINE, TEST_WORKER_THREADS, UploadPace, VERIFY_PERMIT_MAX_WAIT, VERIFY_PERMITS_MAX,
+    WRITE_ACCEPT_MAX_WAIT, WRITE_ACCEPT_MAX_WAIT_SHIPPED, WRITE_ACCEPT_STEP_BYTES,
+    WRITE_ACCEPT_STEP_BYTES_SHIPPED, WRITE_BODY_BUDGET_BYTES, WRITE_BUDGET_GRANULE_BYTES,
+    WriteBudget, accept_body, answer, charge_target, drain_to_budget, modelled_transient_peak,
+    render, respond, shed_then_drain, takes_a_read_permit, until_draining, verify_permits,
+    worker_threads, write_cap,
 };
 use crate::admission::{Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead, admit};
 use crate::config::STORE_DISPATCH_DEADLINE;
@@ -666,7 +667,15 @@ async fn the_accept_counts_framed_bytes_and_stops_at_the_cap() {
     let budget = ample();
 
     let at_the_cap = Full::new(Bytes::from(vec![0x11_u8; 64]));
-    match accept_body(at_the_cap, 64, &mut budget.claim(), None).await {
+    match accept_body(
+        at_the_cap,
+        64,
+        &mut budget.claim(),
+        None,
+        UploadPace::IN_FORCE,
+    )
+    .await
+    {
         (Accepted::Body(content), counted) => {
             assert_eq!(content.len(), 64, "the cap is inside the cap");
             assert_eq!(counted, 64);
@@ -676,7 +685,14 @@ async fn the_accept_counts_framed_bytes_and_stops_at_the_cap() {
 
     let one_over = Full::new(Bytes::from(vec![0x11_u8; 65]));
     assert!(matches!(
-        accept_body(one_over, 64, &mut budget.claim(), None).await,
+        accept_body(
+            one_over,
+            64,
+            &mut budget.claim(),
+            None,
+            UploadPace::IN_FORCE
+        )
+        .await,
         (Accepted::TooLarge, _)
     ));
 
@@ -684,7 +700,14 @@ async fn the_accept_counts_framed_bytes_and_stops_at_the_cap() {
     // and not a per-frame size check.
     let in_pieces = Drip::new(65, 1, Duration::ZERO);
     assert!(matches!(
-        accept_body(in_pieces, 64, &mut budget.claim(), None).await,
+        accept_body(
+            in_pieces,
+            64,
+            &mut budget.claim(),
+            None,
+            UploadPace::IN_FORCE
+        )
+        .await,
         (Accepted::TooLarge, _)
     ));
     // 64 SEPARATE one-byte frames, isolated by a
@@ -702,7 +725,7 @@ async fn the_accept_counts_framed_bytes_and_stops_at_the_cap() {
         .expect("not poisoned: ample() never overflows");
     let inside = Drip::new(64, 1, Duration::ZERO);
     assert!(matches!(
-        accept_body(inside, 64, &mut budget.claim(), None).await,
+        accept_body(inside, 64, &mut budget.claim(), None, UploadPace::IN_FORCE).await,
         (Accepted::Body(_), _)
     ));
     let after_inside = budget
@@ -720,7 +743,7 @@ async fn the_accept_counts_framed_bytes_and_stops_at_the_cap() {
     // content is a `400` from the PARSER, and the difference matters
     // because the two carry different tokens.
     assert!(matches!(
-        accept_body(Full::new(Bytes::new()), 20, &mut budget.claim(), None).await,
+        accept_body(Full::new(Bytes::new()), 20, &mut budget.claim(), None, UploadPace::IN_FORCE).await,
         (Accepted::Body(content), 0) if content.is_empty()
     ));
 
@@ -821,6 +844,7 @@ async fn a_body_that_outgrows_the_budget_mid_stream_is_shed_and_gives_it_back() 
             BIN_MAX_BYTES,
             &mut charge,
             None,
+            UploadPace::IN_FORCE,
         )
         .await;
         assert!(
@@ -843,6 +867,7 @@ async fn a_body_that_outgrows_the_budget_mid_stream_is_shed_and_gives_it_back() 
         BIN_MAX_BYTES,
         &mut ample.claim(),
         None,
+        UploadPace::IN_FORCE,
     )
     .await;
     assert!(matches!(accepted, Accepted::Body(content) if content.len() == total));
@@ -930,7 +955,14 @@ async fn a_known_length_body_leaves_the_process_counter_holding_exactly_its_leng
     let budget = Arc::new(WriteBudget::new(WRITE_BODY_BUDGET_BYTES));
     let body = Full::new(Bytes::from(vec![0x44_u8; 4096]));
     let mut charge = budget.claim();
-    let (accepted, counted) = accept_body(body, WRITE_BODY_BUDGET_BYTES, &mut charge, None).await;
+    let (accepted, counted) = accept_body(
+        body,
+        WRITE_BODY_BUDGET_BYTES,
+        &mut charge,
+        None,
+        UploadPace::IN_FORCE,
+    )
+    .await;
     assert!(matches!(accepted, Accepted::Body(_)), "{accepted:?}");
     assert_eq!(counted, 4096, "the per-request return value");
     assert_eq!(budget.request_bytes(), Some(4096), "the process-wide total");
@@ -955,16 +987,28 @@ async fn reset_then_retry_counts_both_attempts() {
     let k = 100_usize;
     let broken = BrokenAfter::new(vec![0x22_u8; k]);
     let mut first_charge = budget.claim();
-    let (first, first_counted) =
-        accept_body(broken, WRITE_BODY_BUDGET_BYTES, &mut first_charge, None).await;
+    let (first, first_counted) = accept_body(
+        broken,
+        WRITE_BODY_BUDGET_BYTES,
+        &mut first_charge,
+        None,
+        UploadPace::IN_FORCE,
+    )
+    .await;
     assert!(matches!(first, Accepted::TransportRejected), "{first:?}");
     assert_eq!(first_counted, k as u64);
 
     let n = 250_usize;
     let complete = Full::new(Bytes::from(vec![0x33_u8; n]));
     let mut second_charge = budget.claim();
-    let (second, second_counted) =
-        accept_body(complete, WRITE_BODY_BUDGET_BYTES, &mut second_charge, None).await;
+    let (second, second_counted) = accept_body(
+        complete,
+        WRITE_BODY_BUDGET_BYTES,
+        &mut second_charge,
+        None,
+        UploadPace::IN_FORCE,
+    )
+    .await;
     assert!(matches!(second, Accepted::Body(_)), "{second:?}");
     assert_eq!(second_counted, n as u64);
 
@@ -1142,6 +1186,16 @@ fn the_shipped_write_bounds_are_the_figures_the_adr_records() {
         "and thirty-two thousand writes that have sent a granule each"
     );
     assert_eq!(WRITE_ACCEPT_MAX_WAIT_SHIPPED, Duration::from_secs(30));
+    assert_eq!(
+        WRITE_ACCEPT_STEP_BYTES_SHIPPED,
+        7 * 1024 * 1024 + 512 * 1024
+    );
+    // 256 KiB/s shipped, and the same in these tests.
+    assert_eq!(WRITE_ACCEPT_STEP_BYTES_SHIPPED / 30, 256 * 1024);
+    assert_eq!(
+        u128::from(WRITE_ACCEPT_STEP_BYTES) * 1000 / WRITE_ACCEPT_MAX_WAIT.as_millis(),
+        256 * 1024
+    );
     assert!(
         WRITE_ACCEPT_MAX_WAIT <= WRITE_ACCEPT_MAX_WAIT_SHIPPED,
         "the test substitution may only be SHORTER"
@@ -1149,7 +1203,7 @@ fn the_shipped_write_bounds_are_the_figures_the_adr_records() {
     assert!(
         WRITE_ACCEPT_MAX_WAIT_SHIPPED > DRAIN_MAX_WAIT,
         "the accept covers real content and the drain covers a refusal \
-         body; a drain-sized accept refuses every large bin"
+         body; a drain-sized accept clock would ask for 3.75 MiB/s"
     );
     assert!(
         WRITE_ACCEPT_MAX_WAIT_SHIPPED > SHUTDOWN_DEADLINE,
@@ -6148,3 +6202,4 @@ async fn instrumentation_the_close_span_event_makes_two_rendered_lines_and_a_sea
 
 mod capture;
 mod controls;
+mod upload_pace;

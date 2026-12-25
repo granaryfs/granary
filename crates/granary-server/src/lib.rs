@@ -63,8 +63,8 @@
 //! or the handlers through it.
 //!
 //! **[`Draining`] is the fourth, and it is a caller OBLIGATION rather
-//! than a convenience.** The accept clock covers up to a maximal bin of
-//! legitimate content and is necessarily longer than the transport's
+//! than a convenience.** The accept clock allows an upload thirty seconds
+//! for each step of progress and is longer than the transport's
 //! drain deadline, whose expiry is a process exit — so a composition
 //! root arms this from the same trigger that shuts the accept loop down,
 //! and one that does not gets a server whose every signal landing during

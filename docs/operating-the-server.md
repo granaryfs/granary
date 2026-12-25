@@ -65,6 +65,25 @@ deadline that starts after the permit wait. The server releases the permit
 after verification, before writing to the store. Uploads waiting on storage
 still count against the server's 2 GiB budget for in-flight write bodies.
 
+An upload may take as long as it makes progress. Each further 7.5 MiB, or the
+end of the body, must arrive within 30 seconds of the last such step. Otherwise
+the server answers `503 unavailable`. A connection ends after 5 minutes at the
+latest, and all uploads on it share that time. On a fresh connection, 300 KiB/s
+is enough for bins up to about 64 MiB, the usual size: that takes 218 seconds. A
+second upload on the same connection has less time. For the largest bin, 256 MiB,
+give a client about 1 MiB/s, because verification and the store need time too.
+
+A slow upload keeps its received bytes in memory until it ends. With the
+default of four writes in flight for each identity, two very slow or hostile
+machines can hold 1.5 to 2 GiB of upload memory for about 4.5 minutes, that is,
+up to the whole budget for write bodies. Other writers then get
+`503 unavailable` until memory is free again. The allocated memory can be
+higher than the counted bytes. To lower this on a server with the publication
+authority, reduce the in-flight cap in `GRANARY_AUTHORITY_CONTROLS`. A
+standalone server refuses to start with that variable and has no limit for each
+identity. One machine can hold the whole budget there, so limit who can reach
+the listener.
+
 ## Memory for read answers
 
 Read answers in the server's own memory count against a limit of 1 GiB while the

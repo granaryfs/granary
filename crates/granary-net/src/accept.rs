@@ -112,14 +112,15 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 /// budget does not ship without it.
 ///
 /// **Five minutes, and the derivation is a floor and a ceiling.** The FLOOR is
-/// the longest legitimate single exchange: `granary-server` gives an admitted
-/// write thirty seconds of accept clock plus five in the verify queue, so a
-/// connection must outlive at least one of those by a wide margin or the bound
-/// would cut healthy publishes rather than stalled reads. The CEILING is how
+/// the shortest time that every healthy exchange must get: `granary-server`
+/// gives an admitted write thirty seconds for each step of progress plus five
+/// in the verify queue. The lifetime must exceed one such step and the queue
+/// by a wide margin. It also limits a steady upload as a whole: one that needs
+/// longer than the connection has left is cut. The CEILING is how
 /// long a charge may be pinned: every charge on this connection is released by
 /// this clock at the latest, so the recovery time of any byte budget the
-/// deployment runs is one lifetime, not unbounded. Five minutes is roughly
-/// nine times the floor and is the value a fleet frontend conventionally runs.
+/// deployment runs is one lifetime, not unbounded. Five minutes is the value a
+/// fleet frontend conventionally runs.
 ///
 /// **What it does NOT claim.** A peer may reconnect, so this bounds the HOLD
 /// and not the ATTACK: under sustained load a byte budget still sheds, which

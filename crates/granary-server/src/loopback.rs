@@ -2667,9 +2667,9 @@ async fn a_mid_stream_413_is_readable_on_both_legs() {
     );
 }
 
-/// **The whole-accept clock (the empty-frame flood).** A peer that trickles
+/// **The accept clock (the empty-frame flood).** A peer that trickles
 /// content far under every byte cap, forever, is refused `503` +
-/// `unavailable` when the WHOLE-accept bound expires.
+/// `unavailable` when no step of progress completes in time.
 ///
 /// A byte budget cannot catch this peer and neither can a per-frame
 /// clock — every frame lands inside its own window, so the bound is
@@ -3767,6 +3767,6 @@ async fn a_completed_read_gives_its_charge_back() {
 
 mod shielded;
 
-// ==================================================== the byte limits
+// ==================================================== the byte and pace limits
 
 mod limits;

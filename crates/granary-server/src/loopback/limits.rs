@@ -77,3 +77,34 @@ async fn small_answers_are_served_while_slow_downloads_hold_the_read_budget() {
     assert_eq!(server.service.read_budget().in_flight(), 0);
     assert_eq!(read_statuses(&server).await, [200; 4], "after");
 }
+
+/// Send `bin` in even pieces over `span`; the answer's status.
+async fn paced_upload(server: &Loopback, bin: &[u8], span: Duration) -> u16 {
+    const PIECES: u32 = 30;
+    let mut client = server.h2().await;
+    let (response, mut send) = client.open("PUT", &target_for(bin), &[], false).await;
+    let mut pieces = bin
+        .chunks(bin.len().div_ceil(PIECES as usize).max(1))
+        .peekable();
+    while let Some(piece) = pieces.next() {
+        let last = pieces.peek().is_none();
+        if send.send_data(Bytes::copy_from_slice(piece), last).is_err() {
+            break;
+        }
+        if !last {
+            pause(span / PIECES).await;
+        }
+    }
+    collect(response).await.status
+}
+
+/// A steady upload is stored although it outlasts the time that one step of
+/// progress may take.
+#[tokio::test]
+async fn a_steady_upload_that_outlasts_the_accept_clock_is_stored() {
+    let server = Loopback::start().await;
+    let bin = bin_of(&[fill(7, 1024 * 1024), fill(11, 1024 * 1024)]);
+    let objects = server.store.objects();
+    let status = paced_upload(&server, &bin, WRITE_ACCEPT_MAX_WAIT * 2).await;
+    assert_eq!((status, server.store.objects() - objects), (201, 1));
+}
