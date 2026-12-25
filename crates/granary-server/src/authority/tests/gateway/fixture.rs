@@ -4,7 +4,7 @@
 use super::*;
 use crate::config::authority::AuthorityConfig;
 use crate::enrollment::{EnrollmentReader, VerbOptions, mint};
-use crate::protected_dir::tests::{chmod, scratch};
+use crate::protected_dir::tests::{Pause, chmod, scratch};
 use granary_core::binstore::BinStore;
 use granary_core::enrollment::{ClientSpkiDigest, PrincipalId, TenantName};
 use granary_net::identity::ConnectionIdentity;
@@ -116,6 +116,8 @@ pub(super) struct Store {
     pub calls: Arc<AtomicUsize>,
     memory: Option<Arc<GranaryStore<Arc<InMemory>>>>,
     pub root_puts: Arc<AtomicUsize>,
+    /// Held by a test, it keeps every later root PUT from its end.
+    pub root_put_gate: Arc<tokio::sync::Mutex<()>>,
 }
 impl Store {
     fn touched(&self) {
@@ -126,6 +128,7 @@ impl RootStore for Store {
     async fn put_root(&self, v: &str, n: u64, b: Vec<u8>) -> Result<(), RootStoreError> {
         self.touched();
         self.root_puts.fetch_add(1, Ordering::Relaxed);
+        let _open = self.root_put_gate.lock().await;
         if let Some(store) = &self.memory {
             return store.put_root(v, n, b).await;
         }
@@ -214,6 +217,22 @@ pub(super) struct Fx {
     pub config: AuthorityConfig,
     admission: crate::Admission,
 }
+
+/// Holds an enrollment lookup. Dropping it lets the lookup go on, also after a
+/// failed assertion, so that the runtime can shut down.
+pub(super) struct RefreshHold(Arc<Pause>);
+impl RefreshHold {
+    /// Wait until the lookup is held; `false` if that takes longer than `bound`.
+    pub(super) fn wait_arrived(&self, bound: Duration) -> bool {
+        self.0.wait_arrived(bound)
+    }
+}
+impl Drop for RefreshHold {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 impl Fx {
     pub(super) async fn new(
         file: bool,
@@ -314,6 +333,7 @@ impl Fx {
         let store = Store {
             memory: backend.map(|(store, _)| Arc::new(GranaryStore::new(store))),
             root_puts: Arc::new(AtomicUsize::new(0)),
+            root_put_gate: Arc::default(),
             inner: TestStore::new(sim.node(1, Faults::none())),
             calls: Arc::new(AtomicUsize::new(0)),
         };
@@ -442,6 +462,22 @@ impl Fx {
         )
         .await
         .unwrap()
+    }
+    /// The status of a `GET` for `path`, with a range of the first `range`
+    /// bytes if one is given.
+    pub(super) async fn status(&self, path: &str, range: Option<usize>) -> u16 {
+        let mut read = request("GET", path, Full::default());
+        if let Some(len) = range {
+            read.headers_mut()
+                .insert("range", format!("bytes=0-{}", len - 1).parse().unwrap());
+        }
+        self.send(read).await.status().as_u16()
+    }
+    /// Hold the next enrollment lookup until the returned value is dropped.
+    pub(super) fn hold_lookup(&self) -> RefreshHold {
+        let pause = Arc::new(Pause::default());
+        self.reader.hold_refresh(pause.clone());
+        RefreshHold(pause)
     }
     pub(super) fn refill(&self, n: i128) {
         self.clock.set_secs(n);

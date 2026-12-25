@@ -1485,20 +1485,24 @@ async fn round1_intent_readback_respects_shared_read_count_and_enrollment_failur
     assert_eq!(inbox.capacity(), capacity, "recovery GET is still waiting");
     assert_eq!(fx.controls.accounting(PRINCIPAL), None);
     held.pop();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut read)
-            .await
-            .is_err()
-    );
+    let mut dispatched = std::pin::pin!(async {
+        while inbox.capacity() == capacity {
+            tokio::task::yield_now().await;
+        }
+    });
+    let raced = crate::race::race(read.as_mut(), dispatched.as_mut());
+    match tokio::time::timeout(Duration::from_secs(5), raced).await {
+        Ok(crate::race::Raced::Second(())) => {}
+        other => panic!("released permit allows real authority dispatch: {other:?}"),
+    }
+    assert_eq!(inbox.capacity(), capacity - 1);
     assert_eq!(
-        inbox.capacity(),
-        capacity - 1,
-        "released permit allows real authority dispatch"
-    );
-    assert_eq!(
-        permits.available_permits(),
-        0,
-        "GET owns the released shared permit"
+        (
+            permits.available_permits(),
+            fx.handle.readback_places_available(&a())
+        ),
+        (1, crate::authority::start::READBACK_PLACES - 1),
+        "past its lookup, the GET holds a place of its volume and no shared permit"
     );
     assert_eq!(
         fx.controls.accounting(PRINCIPAL),

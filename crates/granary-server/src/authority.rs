@@ -138,7 +138,7 @@ use granary_core::root::VolumeName;
 use granary_core::rootstore::RootStore;
 use granary_core::runmarker::{RunMarker, encode_marker};
 use granary_store::crypto::TrustedKeys;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 pub use chain::{HeadRef, VerifiedHead};
 pub use content::store::Admission;
@@ -157,6 +157,8 @@ pub use submission::{
 use gate::{FenceCell, LogGate};
 use join::{JoinAll, Joined};
 use worker::{Engine, Request, Worker};
+
+use crate::race::{Raced, race};
 
 /// The engine's pause seam: how a worker waits between re-issues. A
 /// production host waits on its runtime's timer; the simulator yields to
@@ -433,6 +435,10 @@ impl std::fmt::Debug for AdmissionRuntime {
 struct HandleInner {
     shared: Arc<Shared>,
     inboxes: BTreeMap<VolumeName, mpsc::Sender<Request>>,
+    /// The places of each volume's readbacks. One is held while a readback
+    /// waits for the worker, and until the caller has accounted for the
+    /// answer or dropped it.
+    readback_places: BTreeMap<VolumeName, Arc<Semaphore>>,
     views: BTreeMap<VolumeName, Arc<observation::VolumeSlot>>,
     ended: watch::Receiver<Option<RunEnd>>,
 }
@@ -457,14 +463,24 @@ pub struct AuthorityHandle {
     inner: Arc<HandleInner>,
 }
 
+/// One of a volume's places for readbacks, freed on drop. It holds none if
+/// the readback is going to be refused at once.
+#[derive(Debug)]
+pub(crate) struct ReadbackPlace(Option<OwnedSemaphorePermit>);
+
 impl AuthorityHandle {
+    /// Send `work` to the volume's worker and wait for its answer. A readback's
+    /// `place` goes with the request and comes back with the answer. If this
+    /// future is dropped after the send, the place is freed only when the
+    /// worker takes the request, or when the queue goes away with the engine.
     async fn intent_work(
         &self,
         volume: &VolumeName,
         work: intent_worker::Work,
-    ) -> intent_worker::ResultValue {
+        place: Option<OwnedSemaphorePermit>,
+    ) -> worker::IntentAnswer {
         use crate::wire::ErrorToken;
-        use intent_worker::refused as error;
+        let error = |token| (intent_worker::refused(token), None);
         if let Some(token) = self.terminal(ErrorToken::Fenced, ErrorToken::Stopped) {
             return error(token);
         }
@@ -476,6 +492,7 @@ impl AuthorityHandle {
             .send(Request::Intent {
                 work,
                 context: tracing::Span::current(),
+                place,
                 reply,
             })
             .await
@@ -488,7 +505,80 @@ impl AuthorityHandle {
             .unwrap_or_else(|_| error(self.down(ErrorToken::Fenced, ErrorToken::Stopped)))
     }
 
+    /// Wait for one of the volume's places for readbacks. Without a wait, none
+    /// is taken if no such volume is configured or the engine is fenced or
+    /// stopped: [`Self::readback`] then gives the matching answer at once.
+    ///
+    /// A fence ends the wait, and so does the end of the volume's worker. A
+    /// stop alone does not: until the worker ends, it can still free a place.
+    ///
+    /// # Cancellation safety
+    /// Cancel-safe: dropping this future takes no place.
+    pub(crate) async fn acquire_readback_place(&self, volume: &VolumeName) -> ReadbackPlace {
+        ReadbackPlace(self.readback_permit(volume).await)
+    }
+
+    async fn readback_permit(&self, volume: &VolumeName) -> Option<OwnedSemaphorePermit> {
+        let places = Arc::clone(self.inner.readback_places.get(volume)?);
+        let inbox = self.inner.inboxes.get(volume)?;
+        if self.terminal((), ()).is_some() {
+            return None;
+        }
+        let mut fence = self.watch_fence();
+        let mut place = std::pin::pin!(places.acquire_owned());
+        let mut refused = std::pin::pin!(async {
+            let mut fenced = std::pin::pin!(fence.wait_for(Option::is_some));
+            // Answers that nobody has taken can hold every place for good.
+            let mut worker_ended = std::pin::pin!(inbox.closed());
+            race(fenced.as_mut(), worker_ended.as_mut()).await;
+        });
+        match race(place.as_mut(), refused.as_mut()).await {
+            Raced::First(place) => place.ok(),
+            Raced::Second(()) => None,
+        }
+    }
+
+    /// Read back `principal`'s intents. An answer from the volume's worker
+    /// comes with `place`, for the caller to hold until the answer's bytes are
+    /// accounted for.
+    ///
+    /// # Cancellation safety
+    /// Cancel-safe: a readback has no effect to lose. Dropped before the
+    /// request is sent, this future frees `place`. Dropped later, it leaves
+    /// `place` taken until the worker takes the request and skips it, or until
+    /// the queue goes away with the engine.
+    pub(crate) async fn readback(
+        &self,
+        volume: &VolumeName,
+        principal: granary_core::enrollment::PrincipalId,
+        place: ReadbackPlace,
+    ) -> (crate::wire::Outcome, ReadbackPlace) {
+        let work = intent_worker::Work::Request {
+            principal,
+            operation: IntentOperation::Readback,
+            bytes: Vec::new(),
+        };
+        let (answer, place) = self.intent_work(volume, work, place.0).await;
+        (answer.into_outcome(), ReadbackPlace(place))
+    }
+
+    /// How many of `volume`'s readback places are free. Panics if the volume is
+    /// not configured.
+    #[cfg(test)]
+    pub(crate) fn readback_places_available(&self, volume: &VolumeName) -> usize {
+        self.inner.readback_places[volume].available_permits()
+    }
+
+    /// How many more requests `volume`'s inbox takes. Panics if the volume is
+    /// not configured.
+    #[cfg(test)]
+    pub(crate) fn inbox_slots_available(&self, volume: &VolumeName) -> usize {
+        self.inner.inboxes[volume].capacity()
+    }
+
     /// Execute a bounded, authenticated intent request. Cancellation drops only its reply.
+    /// A readback first waits, without a limit, for one of the volume's places. It has no
+    /// content: its `bytes` are ignored.
     pub async fn intent(
         &self,
         volume: &VolumeName,
@@ -496,20 +586,16 @@ impl AuthorityHandle {
         operation: IntentOperation,
         bytes: Vec<u8>,
     ) -> crate::wire::Outcome {
-        match self
-            .intent_work(
-                volume,
-                intent_worker::Work::Request {
-                    principal,
-                    operation,
-                    bytes,
-                },
-            )
-            .await
-        {
-            intent_worker::ResultValue::Answer(outcome) => outcome,
-            intent_worker::ResultValue::Roots(_) => crate::wire::Outcome::internal(),
+        if operation == IntentOperation::Readback {
+            let place = self.acquire_readback_place(volume).await;
+            return self.readback(volume, principal, place).await.0;
         }
+        let work = intent_worker::Work::Request {
+            principal,
+            operation,
+            bytes,
+        };
+        self.intent_work(volume, work, None).await.0.into_outcome()
     }
 
     /// Enrollment-driven maintenance, separate from HTTP admission; preserves retired cursors.
@@ -520,19 +606,11 @@ impl AuthorityHandle {
         grace_secs: u64,
     ) -> crate::wire::Outcome {
         let principals = enrollment.principals().map(|(id, _, _)| id).collect();
-        match self
-            .intent_work(
-                volume,
-                intent_worker::Work::Maintain {
-                    principals,
-                    grace: grace_secs,
-                },
-            )
-            .await
-        {
-            intent_worker::ResultValue::Answer(outcome) => outcome,
-            intent_worker::ResultValue::Roots(_) => crate::wire::Outcome::internal(),
-        }
+        let work = intent_worker::Work::Maintain {
+            principals,
+            grace: grace_secs,
+        };
+        self.intent_work(volume, work, None).await.0.into_outcome()
     }
 
     /// Visit committed live roots for future coordinated collection. No collector is run.
@@ -544,7 +622,10 @@ impl AuthorityHandle {
         &self,
         volume: &VolumeName,
     ) -> Result<Vec<IntentRoot>, crate::wire::ErrorToken> {
-        match self.intent_work(volume, intent_worker::Work::Roots).await {
+        let (answer, _) = self
+            .intent_work(volume, intent_worker::Work::Roots, None)
+            .await;
+        match answer {
             intent_worker::ResultValue::Roots(roots) => Ok(roots),
             intent_worker::ResultValue::Answer(outcome) => {
                 Err(outcome.error().unwrap_or(crate::wire::ErrorToken::Internal))

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod pool;
+mod readbacks;
 mod stop;
 mod store_faults;
 

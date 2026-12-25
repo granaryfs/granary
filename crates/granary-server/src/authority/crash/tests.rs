@@ -198,6 +198,7 @@ async fn dispatch_loss_requires_a_dispatched_submission_and_reply_timeout() {
                 shared,
                 ended,
                 views: BTreeMap::new(),
+                readback_places: BTreeMap::new(),
                 inboxes: if schedule == "unconfigured" {
                     BTreeMap::new()
                 } else {

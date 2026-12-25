@@ -57,7 +57,7 @@ use granary_core::root::VolumeName;
 use granary_core::rootstore::RootStore;
 use granary_core::secure_random::SecureRandom;
 use granary_store::crypto::TrustedKeys;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 use crate::race::{Raced, race};
 
@@ -81,13 +81,22 @@ use super::submission::{
 };
 use super::{InitialiseError, Initialised, Shared};
 
+/// The answer to a [`Request::Intent`], with the readback's place if it had one.
+pub(super) type IntentAnswer = (
+    super::intent_worker::ResultValue,
+    Option<OwnedSemaphorePermit>,
+);
+
 /// A request a handle sends a worker.
 #[derive(Debug)]
 pub(crate) enum Request {
     Intent {
         work: super::intent_worker::Work,
         context: tracing::Span,
-        reply: oneshot::Sender<super::intent_worker::ResultValue>,
+        /// A readback's place among its volume's waiting readbacks. It is
+        /// freed with this request, or by the caller once it has the answer.
+        place: Option<OwnedSemaphorePermit>,
+        reply: oneshot::Sender<IntentAnswer>,
     },
     /// Initialise the worker's volume's log.
     Initialise {
@@ -108,6 +117,13 @@ pub(crate) enum Request {
         bound: Duration,
         reply: oneshot::Sender<Option<OpenEntryRow>>,
     },
+}
+
+impl Request {
+    /// Whether this is a readback with a place whose caller no longer waits.
+    fn is_abandoned_readback(&self) -> bool {
+        matches!(self, Self::Intent { place: Some(_), reply, .. } if reply.is_closed())
+    }
 }
 
 /// What every worker borrows from the driver for the run.
@@ -502,10 +518,15 @@ impl Worker {
         E: SecureRandom,
         P: Pause,
     {
+        // A readback has no effect, so one whose caller is gone needs no work.
+        if request.is_abandoned_readback() {
+            return;
+        }
         match request {
             Request::Intent {
                 work,
                 context,
+                place,
                 reply,
             } => {
                 use tracing::Instrument as _;
@@ -521,6 +542,7 @@ impl Worker {
                     engine.shared,
                     reply,
                     answer,
+                    place,
                     #[cfg(feature = "crash-points")]
                     &binding,
                 );
@@ -1232,10 +1254,15 @@ where
     /// from the state without a log call.
     async fn answer(&mut self, request: Request) {
         let shared = self.engine.shared;
+        // A readback has no effect, so one whose caller is gone needs no work.
+        if request.is_abandoned_readback() {
+            return;
+        }
         match request {
             Request::Intent {
                 work,
                 context,
+                place,
                 reply,
             } => {
                 use tracing::Instrument as _;
@@ -1256,6 +1283,7 @@ where
                     shared,
                     reply,
                     answer,
+                    place,
                     #[cfg(feature = "crash-points")]
                     &binding,
                 );
@@ -1333,8 +1361,9 @@ fn intent_binding(work: &super::intent_worker::Work) -> String {
 
 fn send_intent(
     shared: &Shared,
-    reply: oneshot::Sender<super::intent_worker::ResultValue>,
+    reply: oneshot::Sender<IntentAnswer>,
     answer: super::intent_worker::ResultValue,
+    place: Option<OwnedSemaphorePermit>,
     #[cfg(feature = "crash-points")] binding: &str,
 ) {
     crash_point!(IntentBeforeReply, format!("BINDING {binding}"));
@@ -1346,6 +1375,6 @@ fn send_intent(
     } else {
         answer
     };
-    let _delivered = reply.send(answer);
+    let _delivered = reply.send((answer, place));
     crash_point!(IntentReplySent);
 }
