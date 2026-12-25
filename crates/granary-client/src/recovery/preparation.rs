@@ -12,9 +12,10 @@ use granary_core::{
     encoding::{self, ObjectType},
     grainsource::{GrainSource, GrainSourceError},
     hash::GrainId,
+    history_point::{HistoryBinding, HistoryPoint},
     identity::WriterIdentity,
     manifest::{self, EntryKind, FileGrains},
-    retained_submission::FrozenIntent,
+    retained_submission::{FrozenIntent, Scope},
     root::{self, VolumeName},
     sheaf,
 };
@@ -24,7 +25,15 @@ use granary_store::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
+use std::time::Duration;
+
+/// The minimum pause before another ancestor save. The head is saved separately.
+const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// Ancestor saves are spaced by at least this multiple of the preceding save's
+/// duration so repeated saves use less of the attempt's time.
+const HISTORY_SAVE_SHARE: u32 = 10;
 
 /// A head, ancestry, sheaf chain and binmap verified with publisher trust.
 /// Private fields keep unverified diagnostics out of preparation.
@@ -32,15 +41,6 @@ use std::pin::Pin;
 pub(super) struct VerifiedBase {
     volume: VolumeName,
     state: RemoteState,
-}
-
-/// Names the head whose root and sheaf history was verified down to version 1.
-/// The head's id covers its bytes, and these name every earlier root and sheaf
-/// by hash.
-#[derive(Debug)]
-pub(super) struct VerifiedHistory {
-    volume: VolumeName,
-    head: Option<GrainId>,
 }
 
 impl VerifiedBase {
@@ -51,33 +51,18 @@ impl VerifiedBase {
     pub(super) fn target_seq(&self) -> u64 {
         self.state.seq
     }
-
-    /// Splits the publish state from the evidence of the verified history.
-    pub(super) fn into_state_and_history(self) -> (RemoteState, VerifiedHistory) {
-        let history = VerifiedHistory {
-            volume: self.volume,
-            head: self.state.parent,
-        };
-        (self.state, history)
-    }
 }
 
-/// Verifies the current publish base and its history from the first version.
-pub(super) async fn verify_base<T: AuthorityTransport>(
+/// Verifies the current publish base and its history. The head's signature
+/// and sheaf are always checked. To resume from an older saved version, the
+/// check matches its root against the saved hash, skips its sheaf and all
+/// earlier versions, and checks the links to the head.
+pub(super) async fn verify_base<T: AuthorityTransport, J: PublicationJournal>(
     remote: &T,
+    journal: &mut J,
+    scope: &Scope,
     volume: &VolumeName,
     keys: &TrustedKeys,
-) -> Result<VerifiedBase, RecoveryError> {
-    verify_base_with_history(remote, volume, keys, None).await
-}
-
-/// Verifies the current base, reusing the prior walk only for an identical head.
-/// An earlier version damaged since that walk is then not noticed here.
-pub(super) async fn verify_base_with_history<T: AuthorityTransport>(
-    remote: &T,
-    volume: &VolumeName,
-    keys: &TrustedKeys,
-    prior: Option<&VerifiedHistory>,
 ) -> Result<VerifiedBase, RecoveryError> {
     let Some(seq) = remote.max_seq(volume.as_str()).await? else {
         if root::is_reserved_volume_name(volume) {
@@ -95,37 +80,20 @@ pub(super) async fn verify_base_with_history<T: AuthorityTransport>(
         .probe_root_once(volume.as_str(), seq)
         .await?
         .ok_or(RecoveryError::RemoteIntegrity("listed head missing"))?;
-    let mut doc = crypto::check_head(&head, volume.as_str(), seq, keys)
+    let doc = crypto::check_head(&head, volume.as_str(), seq, keys)
         .map_err(|_| RecoveryError::RemoteIntegrity("untrusted head"))?;
-    let mut commit = read_sheaf(remote, volume, doc.sheaf_head).await?;
-    if commit.manifest_root != doc.manifest_root || commit.timestamp != doc.timestamp {
-        return Err(RecoveryError::RemoteIntegrity("head sheaf mismatch"));
-    }
-    let same_head = prior
-        .is_some_and(|prior| &prior.volume == volume && prior.head == Some(GrainId::of(&head)));
-    if !same_head {
-        for parent_seq in (1..seq).rev() {
-            let bytes = remote
-                .probe_root_once(volume.as_str(), parent_seq)
-                .await?
-                .ok_or(RecoveryError::RemoteIntegrity("ancestor missing"))?;
-            let parent = root::check_link(doc.parent, &bytes, volume.as_str(), parent_seq)
-                .map_err(|_| RecoveryError::RemoteIntegrity("root ancestry mismatch"))?;
-            if commit.parent != Some(parent.sheaf_head) {
-                return Err(RecoveryError::RemoteIntegrity("sheaf ancestry mismatch"));
-            }
-            commit = read_sheaf(remote, volume, parent.sheaf_head).await?;
-            if commit.manifest_root != parent.manifest_root || commit.timestamp != parent.timestamp
-            {
-                return Err(RecoveryError::RemoteIntegrity("ancestor sheaf mismatch"));
-            }
-            doc = parent;
-        }
-        if commit.parent.is_some() {
-            return Err(RecoveryError::RemoteIntegrity("first sheaf has parent"));
-        }
-    }
-    let state = publish::state_from_head(remote, volume, seq, &head, keys).await?;
+    let commit = read_sheaf(remote, volume, &doc, "head sheaf mismatch").await?;
+    let binding = HistoryBinding::new(scope, volume, keys.publics())?;
+    let version = Version {
+        point: HistoryPoint {
+            seq: NonZeroU64::new(seq).ok_or(RecoveryError::RemoteIntegrity("head is version 0"))?,
+            root: GrainId::of(&head),
+        },
+        doc,
+        commit,
+    };
+    verify_history(remote, journal, binding, volume, &version).await?;
+    let state = publish::state_from_checked_head(remote, &head, &version.doc, || Ok(())).await?;
     if state.seq != target {
         return Err(RecoveryError::RemoteIntegrity(
             "candidate sequence mismatch",
@@ -136,16 +104,142 @@ pub(super) async fn verify_base_with_history<T: AuthorityTransport>(
         state,
     })
 }
+
+/// A root and its sheaf, which agree with each other.
+struct Version {
+    point: HistoryPoint,
+    doc: root::RootDoc,
+    commit: sheaf::SheafDoc,
+}
+
+impl Version {
+    /// Reads version `seq`. Nothing links it to a trusted head yet.
+    async fn read<T: AuthorityTransport>(
+        remote: &T,
+        volume: &VolumeName,
+        seq: NonZeroU64,
+    ) -> Result<Self, RecoveryError> {
+        let bytes = remote
+            .probe_root_once(volume.as_str(), seq.get())
+            .await?
+            .ok_or(RecoveryError::RemoteIntegrity("ancestor missing"))?;
+        let doc = root::decode_expected(&bytes, volume.as_str(), seq.get())
+            .map_err(|_| RecoveryError::RemoteIntegrity("root ancestry mismatch"))?;
+        let commit = read_sheaf(remote, volume, &doc, "ancestor sheaf mismatch").await?;
+        Ok(Self {
+            point: HistoryPoint {
+                seq,
+                root: GrainId::of(&bytes),
+            },
+            doc,
+            commit,
+        })
+    }
+
+    /// Checks that this version names the root and sheaf of the one below it,
+    /// or none if it is the first.
+    fn check_parent(&self, below: Option<Below>) -> Result<(), RecoveryError> {
+        if self.doc.parent != below.map(|below| below.root) {
+            return Err(RecoveryError::RemoteIntegrity("root ancestry mismatch"));
+        }
+        if self.commit.parent != below.map(|below| below.sheaf) {
+            return Err(RecoveryError::RemoteIntegrity(if below.is_some() {
+                "sheaf ancestry mismatch"
+            } else {
+                "first sheaf has parent"
+            }));
+        }
+        Ok(())
+    }
+
+    /// Returns the root and sheaf IDs the next version must name.
+    fn to_below(&self) -> Below {
+        Below {
+            root: self.point.root,
+            sheaf: self.doc.sheaf_head,
+        }
+    }
+}
+
+/// What the next version must name as its parents.
+#[derive(Clone, Copy)]
+struct Below {
+    root: GrainId,
+    sheaf: GrainId,
+}
+
+/// Checks the links to the trusted `head`, starting at version 1 or at a
+/// saved point. An older saved point is usable if its root still matches.
+/// The walk uses that root's sheaf ID and skips reading the sheaf itself.
+/// Progress is recorded as the walk advances so a later check can resume.
+async fn verify_history<T: AuthorityTransport, J: PublicationJournal>(
+    remote: &T,
+    journal: &mut J,
+    binding: HistoryBinding,
+    volume: &VolumeName,
+    head: &Version,
+) -> Result<(), RecoveryError> {
+    let saved = journal.load_history(binding).await;
+    if saved == Some(head.point) {
+        return Ok(());
+    }
+    let mut below = None;
+    let mut first = NonZeroU64::MIN;
+    if let Some(point) = saved.filter(|point| point.seq < head.point.seq)
+        && let Some(bytes) = remote
+            .probe_root_once(volume.as_str(), point.seq.get())
+            .await?
+        && let Ok(doc) =
+            root::check_link(Some(point.root), &bytes, volume.as_str(), point.seq.get())
+    {
+        below = Some(Below {
+            root: point.root,
+            sheaf: doc.sheaf_head,
+        });
+        first = point.seq.saturating_add(1);
+    }
+    // The first version is saved at once: a call that has time for no more
+    // still makes progress.
+    let mut next_save = None;
+    for seq in first.get()..head.point.seq.get() {
+        let seq = NonZeroU64::new(seq).ok_or(RecoveryError::Invalid("version 0"))?;
+        let version = Version::read(remote, volume, seq).await?;
+        version.check_parent(below)?;
+        below = Some(version.to_below());
+        let started = journal.now();
+        if next_save.is_none_or(|due| started >= due) {
+            journal.put_history(binding, version.point).await;
+            let ended = journal.now();
+            let pause = ended
+                .saturating_duration_since(started)
+                .saturating_mul(HISTORY_SAVE_SHARE)
+                .max(HISTORY_SAVE_INTERVAL);
+            next_save = ended.checked_add(pause);
+        }
+    }
+    head.check_parent(below)?;
+    journal.put_history(binding, head.point).await;
+    Ok(())
+}
+
+/// Reads the root's sheaf and checks its content address, tree and timestamp.
 async fn read_sheaf<T: AuthorityTransport>(
     remote: &T,
     volume: &VolumeName,
-    id: GrainId,
+    doc: &root::RootDoc,
+    mismatch: &'static str,
 ) -> Result<sheaf::SheafDoc, RecoveryError> {
+    let id = doc.sheaf_head;
     let bytes = remote.get_meta(volume.as_str(), &id).await?;
     if GrainId::of(&bytes) != id {
         return Err(RecoveryError::RemoteIntegrity("sheaf hash mismatch"));
     }
-    sheaf::decode_sheaf(&bytes).map_err(|_| RecoveryError::RemoteIntegrity("malformed sheaf"))
+    let commit = sheaf::decode_sheaf(&bytes)
+        .map_err(|_| RecoveryError::RemoteIntegrity("malformed sheaf"))?;
+    if commit.manifest_root != doc.manifest_root || commit.timestamp != doc.timestamp {
+        return Err(RecoveryError::RemoteIntegrity(mismatch));
+    }
+    Ok(commit)
 }
 
 /// Verified overlay; corrupt local files are never overwritten.

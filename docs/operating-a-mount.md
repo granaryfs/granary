@@ -667,6 +667,49 @@ is not refused. Descriptors
 already open keep reading what they read before, and writes through them are kept and committed as on any
 mount. `EIO` still means a closed view or corrupt content.
 
+### How the history of a volume is checked
+
+A fresh authority publication with `gran publish` checks the current head's
+history before preparing a new version. The direct S3 and legacy-server
+publication routes skip this check. A retained authority publication or a
+writable mount commit checks history if it has to be rebuilt on a new base.
+`gran recover` and a writable mount restart can also check history while
+proving a selected prepared root against the published chain.
+
+A full check reads the root and commit record of each version down to
+version 1. On a slow connection this can take more than one attempt.
+
+The client keeps its last recorded point in memory and tries to save it in the
+store's `history` directory. It also remembers a point it reads from that
+directory. The next check can resume from an older
+saved version if its root still matches the saved hash. The client reads that
+root and checks the versions after it. A mount retries by itself, and running
+`gran recover` again can continue from a usable point on disk. There is one
+small file for each combination of volume, server address, credential context
+and trusted keys.
+Files of earlier combinations stay. The store works without this directory. If
+a file cannot be read or written, or if others can change the directory, the
+client goes on without it.
+A history read can use up one mount attempt. While that read is still running,
+the mount retries using any point in memory or checks from version 1.
+
+Each history check verifies the head's signature and commit record. When it
+resumes from an older saved version, it skips that version's commit record
+and the roots and commit records of every earlier version. Damage to those
+records goes unnoticed. If the head is the saved version itself, only the head
+is checked. To make the next check start from version 1, stop the mount and
+every other GranaryFS command that uses the store, then move the directory
+aside to an unused name:
+
+```text
+mv "$STORE/history" "$STORE/history.old"
+```
+
+Moving the directory makes the next history check read the full chain.
+
+If the server shows a head older than the saved version, the client checks
+that history from version 1.
+
 ### `--commit-on-sync`
 
 Without this flag a writable mount's syncs keep the default profile: fsync,
@@ -908,12 +951,15 @@ Note which modes carry a **freshness floor**, because it is what produces a
 `--manifest-root` does not, because a caller-supplied digest pins content rather
 than currency.
 
-**What a mount reports it pinned.** Every successful mount prints, on its error
-stream, one line naming the publication it opened (its read receipt), then the
+**What a mount reports it pinned.** A successful mount prints a line on its error
+stream naming the publication it opened for reading, followed by the
 `history: not checked` line:
 
     gran mount: pinned volume=<volume> seq=<n> root=<root id> manifest-root=<manifest id>
     gran mount: history: not checked
+
+The second line describes the read view. Writable startup can separately
+[check history during recovery](#how-the-history-of-a-volume-is-checked).
 
 `root=` is the id of the root document at sequence `<n>`, as the publisher wrote
 it; only `--root-key` checks its signature, so in the two keyless modes this line

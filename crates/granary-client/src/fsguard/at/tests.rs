@@ -96,6 +96,7 @@ std::thread_local! {
     static CAPTURE: std::cell::Cell<Option<ParentSync>> = const { std::cell::Cell::new(None) };
     pub(crate) static PARENT_SYNCS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static FAIL_PARENT_SYNC: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    pub(crate) static FAIL_REGULAR_WRITE_OPEN: std::cell::Cell<Option<Errno>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

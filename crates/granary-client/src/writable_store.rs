@@ -3,6 +3,8 @@
 
 //! Sole-store ownership mediation. Transactions end before a transport attempt.
 
+// @file-disposition: STAYS — The mediator owns the carrier transitions and their persistence under the store lock. Capture, recovery, report custody and shared access have their own modules.
+
 use crate::intent_transport::{IntentReply, IntentTransportError};
 use crate::metrics::{ClientMetrics, RegistrationResult};
 use crate::observe::{self, FailureClass, OperationKind, RetryReason};
@@ -11,7 +13,7 @@ use crate::overlay_store::{
     OverlayReadiness, OverlayStore, OwnershipPermission, OwnershipStatus, SelectedWriter,
 };
 use crate::publication_store::{PublicationStore, PublicationStoreError};
-use crate::store::Store;
+use crate::store::{HistoryArea, Store};
 use granary_core::clock::Clock;
 use granary_core::intent::{
     self, Ownership, OwnershipMode, Receipt, ReceiptState, Resend, Verdict,
@@ -24,6 +26,7 @@ use granary_core::secure_random::SecureRandom;
 use granary_core::sheaf::Timestamp;
 use granary_core::support::{BundleOverlay, BundleRefusal};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 mod capacity_reports;
@@ -1091,6 +1094,12 @@ impl<P: OverlayIo> WritableStore<P> {
             .publications(self.config.euid)?
             .load(&self.config.scope, &self.config.volume)?
             .is_some_and(|record| !record.is_complete()))
+    }
+    /// Clones the history handle of a healthy store. It needs no commit lane, so the
+    /// settlement of a rejected commit can use it too.
+    pub(crate) fn clone_history(&self) -> Result<Arc<HistoryArea>, CoordinationError> {
+        self.check()?;
+        Ok(Arc::clone(self.store.history()))
     }
     fn check(&self) -> Result<(), CoordinationError> {
         if self.poisoned

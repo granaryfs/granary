@@ -23,6 +23,7 @@ use crate::{
 };
 use granary_core::{
     grainsource::GrainSourceError,
+    history_point::{HistoryBinding, HistoryPoint},
     retained_submission::{Candidate, Evidence, FrozenIntent, RequestIdentity, Role, Scope},
     rng::Rng as _,
     root::VolumeName,
@@ -395,6 +396,38 @@ where
     fn begin(&mut self, _: &Submission) -> Result<(), PublicationStoreError> {
         Err(journal_error(refused("SyncCommitAlreadyRetained")))
     }
+    fn now(&self) -> tokio::time::Instant {
+        self.engine.runtime.now()
+    }
+
+    /// Reads off the executor. An outstanding job holds neither the engine
+    /// nor the store lock, and later checks skip its disk read.
+    async fn load_history(&mut self, binding: HistoryBinding) -> Option<HistoryPoint> {
+        let history = self.engine.local(|local| local.clone_history()).ok()?;
+        match history.begin_read(binding) {
+            Ok(read) => self
+                .engine
+                .runtime
+                .blocking(move || read.read())
+                .await
+                .ok()?,
+            Err(point) => point,
+        }
+    }
+
+    /// Writes the file off the executor and without the mediator lock. The job
+    /// holds the store lock but no share of the engine or the store, so a
+    /// stalled write does not keep either of them alive.
+    async fn put_history(&mut self, binding: HistoryBinding, point: HistoryPoint) {
+        let save = self
+            .engine
+            .local(|local| Ok(local.clone_history()?.remember(binding, point)));
+        if let Ok(Some(save)) = save {
+            // A job that was lost leaves only the point in memory.
+            let _ = self.engine.runtime.blocking(move || save.write()).await;
+        }
+    }
+
     /// Returns this drive's verified objects.
     fn recovered(&mut self) -> Option<&mut crate::RecoveredObjects> {
         Some(&mut self.objects)

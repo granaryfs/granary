@@ -102,10 +102,10 @@ fn refusal_delivery_lock_creates_owner_mode_under_restrictive_umask() {
 /// Test-only scratch dir: unique per test, removed on drop. 0444
 /// files resist removal of their PARENT on some systems — chmod
 /// the tree writable first if the plain remove fails.
-struct ScratchDir(std::path::PathBuf);
+pub(super) struct ScratchDir(pub(super) std::path::PathBuf);
 
 impl ScratchDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir()
             .canonicalize()

@@ -636,6 +636,32 @@ pub fn runmarker_decode_probe(data: &[u8]) {
     }
 }
 
+/// Fuzz body for the history point's decoder: never panics, and a byte string
+/// it accepts must be exactly what the encoder writes for the value. The input
+/// is also decoded with the check recomputed over its body, which is what
+/// reaches the format, version and canonical-form rules. The binding is taken
+/// from the input itself.
+pub fn history_point_decode_probe(data: &[u8]) {
+    use crate::history_point::{
+        BODY_LEN, CHECK_CONTEXT, HistoryBinding, decode_point, encode_point,
+    };
+
+    let field = data.get(8..40).and_then(|bytes| bytes.try_into().ok());
+    let binding = HistoryBinding(field.unwrap_or_default());
+    let mut rebuilt = data.get(..BODY_LEN).unwrap_or(data).to_vec();
+    let check = blake3::derive_key(CHECK_CONTEXT, &rebuilt);
+    rebuilt.extend_from_slice(&check);
+    for input in [data, &rebuilt] {
+        if let Some(point) = decode_point(binding, input) {
+            assert_eq!(
+                encode_point(binding, point),
+                input,
+                "canonical-form violation (history point)"
+            );
+        }
+    }
+}
+
 /// The input [`enrollment_decode_probe`] decodes a second time: `data` long
 /// enough to carry the header and a check, with its check recomputed over
 /// everything before it, or `None` for a shorter input.

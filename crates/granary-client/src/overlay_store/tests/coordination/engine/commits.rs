@@ -9,6 +9,7 @@ use crate::{
     PublishResponse, RecoveryDelay, RecoveryIntent, StatusResponse, validate_publish_answer,
     validate_status_observation,
 };
+use granary_core::history_point::{HistoryBinding, HistoryPoint};
 use granary_core::rootstore::RootStore as _;
 use granary_core::{
     authlog::Epoch,
@@ -333,6 +334,10 @@ impl AuthorityTransport for Remote {
         let delay = self.probe_delay.lock().unwrap().take();
         if let Some(delay) = delay {
             TokioSyncRuntime.sleep(delay).await;
+        }
+        let every = self.every_probe_ms.load(Ordering::Relaxed);
+        if every > 0 {
+            TokioSyncRuntime.sleep(Duration::from_millis(every)).await;
         }
         if probe == self.failed_probe.load(Ordering::Relaxed) {
             return Err(RootStoreError::Backend("probe fixture".into()));
@@ -4158,6 +4163,13 @@ impl crate::PublicationJournal for RecoveryJournal {
         self.0 = Some(record.clone());
         Ok(())
     }
+    fn now(&self) -> tokio::time::Instant {
+        TokioSyncRuntime.now()
+    }
+    async fn load_history(&mut self, _: HistoryBinding) -> Option<HistoryPoint> {
+        None
+    }
+    async fn put_history(&mut self, _: HistoryBinding, _: HistoryPoint) {}
 }
 
 fn subsumed(remote: &Remote, prepared: &[u8]) -> bool {

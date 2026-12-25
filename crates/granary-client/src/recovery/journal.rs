@@ -11,6 +11,7 @@ use crate::{
 use granary_core::{
     grainsource::{GrainSource, GrainSourceError},
     hash::GrainId,
+    history_point::{HistoryBinding, HistoryPoint},
     retained_submission::{FrozenIntent, Scope, Submission},
     root::{self, VolumeName},
     secure_random::SecureRandom,
@@ -201,6 +202,7 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
     pub(crate) async fn dirty_witness(
         &mut self,
     ) -> Result<Option<DirtyWitness>, CoordinationError> {
+        let scope = self.store.snapshot().scope.clone();
         let volume = self.store.snapshot().volume.clone();
         let selected = self.store.snapshot().root.clone();
         let writer = self.store.writer_uuid();
@@ -208,11 +210,11 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             prepared,
             head,
             relation,
-            ..
         } = super::coordinator::selected_relation(
             self.transport,
             self,
             self.keys,
+            &scope,
             &volume,
             writer,
             &selected,
@@ -599,6 +601,17 @@ impl<P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> PublicationJourna
         self.store
             .publication_transaction(|store| store.replace(generation, record))
             .map_err(owner_error)
+    }
+    fn now(&self) -> tokio::time::Instant {
+        crate::SyncRuntime::now(&crate::TokioSyncRuntime)
+    }
+    async fn load_history(&mut self, binding: HistoryBinding) -> Option<HistoryPoint> {
+        self.store.clone_history().ok()?.load(binding)
+    }
+    async fn put_history(&mut self, binding: HistoryBinding, point: HistoryPoint) {
+        if let Ok(history) = self.store.clone_history() {
+            history.put(binding, point);
+        }
     }
     fn recovered(&mut self) -> Option<&mut RecoveredObjects> {
         Some(&mut self.objects)

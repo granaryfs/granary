@@ -146,6 +146,7 @@ fn two_reinitialisations_keep_a_and_b_when_a_lands_late() {
 
 mod admission;
 mod frozen;
+mod history_point;
 mod lost;
 mod mount_owned;
 mod probe;
@@ -1408,10 +1409,6 @@ pub(crate) fn sign_doc(mut doc: RootDoc, key: &SigningKey) -> Vec<u8> {
     root::encode_root(&doc).unwrap()
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "trust overlap and the two chain counterexamples share a real signed fixture"
-)]
 #[tokio::test]
 async fn rebase_requires_publisher_trust_overlap_and_root_and_sheaf_ancestry() {
     let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
@@ -1491,43 +1488,24 @@ async fn rebase_requires_publisher_trust_overlap_and_root_and_sheaf_ancestry() {
         .unwrap()
         .roots
         .insert(2, sign_doc(head, &other));
-    assert!(
-        super::preparation::verify_base(&transport, &record().volume, &overlap)
-            .await
-            .is_err()
-    );
-    transport
-        .remote
-        .lock()
-        .unwrap()
-        .roots
-        .insert(2, original.clone());
-    let mut head = root::decode_root(&original).unwrap();
-    let commit_bytes = transport
-        .remote
-        .lock()
-        .unwrap()
-        .meta
-        .get(&head.sheaf_head)
-        .unwrap()
-        .clone();
-    let mut commit = granary_core::sheaf::decode_sheaf(&commit_bytes).unwrap();
-    commit.parent = Some(GrainId::of(b"unrelated sheaf"));
+    assert!(support::verify_base(&transport, &overlap).await.is_err());
+    transport.remote.lock().unwrap().roots.insert(2, original);
+    replace_sheaf_parent(&transport, 2, GrainId::of(b"unrelated sheaf"), &other);
+    assert!(support::verify_base(&transport, &overlap).await.is_err());
+}
+
+/// Replaces one commit parent and signs the matching root without changing
+/// the root's parent.
+fn replace_sheaf_parent(transport: &Transport, seq: u64, parent: GrainId, key: &SigningKey) {
+    let mut remote = transport.remote.lock().unwrap();
+    let mut head = root::decode_root(&remote.roots[&seq]).unwrap();
+    let mut commit = granary_core::sheaf::decode_sheaf(&remote.meta[&head.sheaf_head]).unwrap();
+    commit.parent = Some(parent);
     let bytes = granary_core::sheaf::encode_sheaf(&commit).unwrap();
     let id = GrainId::of(&bytes);
-    transport.remote.lock().unwrap().meta.insert(id, bytes);
+    remote.meta.insert(id, bytes);
     head.sheaf_head = id;
-    transport
-        .remote
-        .lock()
-        .unwrap()
-        .roots
-        .insert(2, sign_doc(head, &other));
-    assert!(
-        super::preparation::verify_base(&transport, &record().volume, &overlap)
-            .await
-            .is_err()
-    );
+    remote.roots.insert(seq, sign_doc(head, key));
 }
 
 #[tokio::test]
@@ -1542,11 +1520,7 @@ async fn terminal_head_never_prepares_a_reserved_candidate() {
         .unwrap()
         .roots
         .insert(doc.seq, sign_doc(doc, &key));
-    assert!(
-        super::preparation::verify_base(&transport, &record().volume, &keys)
-            .await
-            .is_err()
-    );
+    assert!(support::verify_base(&transport, &keys).await.is_err());
     assert_eq!(transport.remote.lock().unwrap().probes, 0);
 }
 
@@ -2739,11 +2713,7 @@ async fn verified_base_checks_sheaf_hash_metadata_and_first_parent() {
         .await
         .unwrap();
     }
-    assert!(
-        super::preparation::verify_base(&transport, &record().volume, &keys)
-            .await
-            .is_ok()
-    );
+    assert!(support::verify_base(&transport, &keys).await.is_ok());
     let (roots, meta) = {
         let r = transport.remote.lock().unwrap();
         (r.roots.clone(), r.meta.clone())
@@ -2789,9 +2759,7 @@ async fn verified_base_checks_sheaf_hash_metadata_and_first_parent() {
                 }
             }
         }
-        let error = super::preparation::verify_base(&transport, &record().volume, &keys)
-            .await
-            .unwrap_err();
+        let error = support::verify_base(&transport, &keys).await.unwrap_err();
         assert!(
             matches!(error, RecoveryError::RemoteIntegrity(_)),
             "fault {fault}: remote history failures are not local state: {error:?}"

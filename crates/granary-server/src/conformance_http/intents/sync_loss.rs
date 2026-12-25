@@ -16,6 +16,7 @@ use granary_core::{
     binstore::BinStore,
     grainsource::{GrainSource, GrainSourceError},
     hash::GrainId,
+    history_point::{HistoryBinding, HistoryPoint},
     manifest::{self, FileGrains, Name},
     overlay_journal::{JournalHeader, Location, Record},
     retained_submission::Submission,
@@ -132,6 +133,13 @@ impl PublicationJournal for Journal {
     ) -> Result<(), PublicationStoreError> {
         self.local(|j| j.replace(generation, record))
     }
+    fn now(&self) -> tokio::time::Instant {
+        granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime)
+    }
+    async fn load_history(&mut self, _: HistoryBinding) -> Option<HistoryPoint> {
+        None
+    }
+    async fn put_history(&mut self, _: HistoryBinding, _: HistoryPoint) {}
 }
 
 struct PauseJournal<'a> {
@@ -176,6 +184,15 @@ impl PublicationJournal for PauseJournal<'_> {
                 .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
         }
         self.inner.replace(generation, record)
+    }
+    fn now(&self) -> tokio::time::Instant {
+        self.inner.now()
+    }
+    async fn load_history(&mut self, binding: HistoryBinding) -> Option<HistoryPoint> {
+        self.inner.load_history(binding).await
+    }
+    async fn put_history(&mut self, binding: HistoryBinding, point: HistoryPoint) {
+        self.inner.put_history(binding, point).await;
     }
 }
 /// Spends the production backoff by advancing the held clock, which a wait

@@ -113,6 +113,7 @@ struct Peer {
     operations: Mutex<Vec<Vec<u8>>>,
     puts: AtomicUsize,
     probes: AtomicUsize,
+    root_reads: AtomicUsize,
     hints: Mutex<Vec<u64>>,
     fail_hint: bool,
     lock_path: Option<PathBuf>,
@@ -126,6 +127,7 @@ impl Peer {
             operations: Mutex::new(Vec::new()),
             puts: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
+            root_reads: AtomicUsize::new(0),
             hints: Mutex::new(Vec::new()),
             fail_hint: false,
             lock_path: None,
@@ -147,6 +149,7 @@ impl RootStore for Peer {
         self.remote.put_root(volume, seq, bytes).await
     }
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
+        self.root_reads.fetch_add(1, Ordering::SeqCst);
         self.remote.get_root(volume, seq).await
     }
     async fn read_hint(
@@ -211,7 +214,7 @@ impl AuthorityTransport for Peer {
         seq: u64,
     ) -> Result<Option<Vec<u8>>, RootStoreError> {
         self.probes.fetch_add(1, Ordering::SeqCst);
-        self.remote.get_root(volume, seq).await
+        self.get_root(volume, seq).await
     }
     async fn publish_once(
         &self,
@@ -478,6 +481,58 @@ async fn served_publication_uses_coordinator_post_and_holds_store_lock() {
             .entry_seq,
         77
     );
+}
+/// A fresh publication with an older saved point reads the head and that
+/// point's root. Without the point it reads every version.
+#[tokio::test]
+async fn publication_root_reads_do_not_grow_with_recorded_history() {
+    let (dir, mut a, store, key, protected) = setup();
+    drop(store);
+    let peer = Peer::new((0..32).map(|_| observed()).collect());
+    let mut reads = Vec::new();
+    for run_index in 0..14 {
+        if run_index == 10 {
+            rename(&a.store_dir.join("history"), &dir.0.join("history.old"));
+        }
+        if run_index == 12 {
+            // Something else at that name costs the whole check, no refusal.
+            rename(&a.store_dir.join("history"), &dir.0.join("history.older"));
+            write(&a.store_dir.join("history"), b"foreign");
+        }
+        // The first ordinary invocation has no completion to resume.
+        a.selection = if run_index == 0 {
+            Selection::Ordinary
+        } else {
+            Selection::New
+        };
+        write(
+            &a.source.join("file"),
+            format!("content {run_index}").as_bytes(),
+        );
+        let mut store = Store::open(&a.store_dir).unwrap();
+        let retained = select(
+            &a,
+            &mut store,
+            process_credentials().euid,
+            scope(&a).unwrap().as_ref(),
+            &mut InvocationReport::new(Some(a.volume.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            retained.as_ref().map(Submission::is_complete),
+            (run_index > 0).then_some(true)
+        );
+        let before = peer.root_reads.load(Ordering::SeqCst);
+        let report = run(&a, &peer, &mut store, &key, &protected, retained).await;
+        assert_eq!(report.outcome, Outcome::Landed, "run {run_index}");
+        assert_eq!(report.completion.unwrap().seq, run_index + 1);
+        reads.push(peer.root_reads.load(Ordering::SeqCst) - before);
+    }
+    assert_eq!(reads[2..10], [reads[2]; 8], "{reads:?}");
+    assert_eq!(reads[10], reads[2] + 8, "{reads:?}");
+    assert_eq!(reads[11], reads[2], "{reads:?}");
+    assert_eq!(reads[12], reads[2] + 10, "{reads:?}");
+    assert_eq!(reads[13], reads[2] + 11, "{reads:?}");
 }
 /// The one publish a `gran publish` run sends is named by `op.publish_bound`
 /// under the session's id, with the identity the authority received. The wrong

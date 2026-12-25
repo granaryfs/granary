@@ -793,6 +793,7 @@ impl<
                         self.transport,
                         &mut RecoveryJournal::new(store, self.transport, self.publisher_keys),
                         self.publisher_keys,
+                        &scope,
                         &volume,
                         writer,
                         &selected,

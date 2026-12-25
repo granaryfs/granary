@@ -33,6 +33,7 @@ use granary_core::{
     clock::Clock as _,
     grainsource::{GrainSource, GrainSourceError},
     hash::GrainId,
+    history_point::{HistoryBinding, HistoryPoint},
     retained_submission::{Completion, Scope, Submission},
     root::VolumeName,
     rootstore::{RootStore, RootStoreError},
@@ -113,6 +114,15 @@ impl PublicationJournal for NewJournal<'_, '_> {
         record: &Submission,
     ) -> Result<(), PublicationStoreError> {
         self.store.replace(generation, record)
+    }
+    fn now(&self) -> tokio::time::Instant {
+        self.store.now()
+    }
+    async fn load_history(&mut self, binding: HistoryBinding) -> Option<HistoryPoint> {
+        self.store.load_history(binding).await
+    }
+    async fn put_history(&mut self, binding: HistoryBinding, point: HistoryPoint) {
+        self.store.put_history(binding, point).await;
     }
 }
 

@@ -4,6 +4,7 @@
 use super::super::archive::{archive_read_error, durable_archive, move_archive, remove_duplicate};
 use super::*;
 use crate::fsguard::at::native_no_replace;
+use crate::fsguard::testutil::set_mode;
 use granary_core::{hash::GrainId, retained_archive::ArchiveName};
 use std::os::unix::ffi::OsStrExt as _;
 mod vectors;
@@ -1839,13 +1840,6 @@ fn read_inspection_resyncs_archives_and_a_failed_sync_is_io() {
 
 #[test]
 fn a_custody_failure_inside_the_barrier_is_refused_not_retried_as_io() {
-    fn set_mode(path: &Path, mode: u32) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test-owned private scratch directory"
-        )]
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-    }
     let scratch = Scratch::new();
     let mut store = Store::open(&scratch.0).unwrap();
     let mut p = store.publications(scratch.uid()).unwrap();

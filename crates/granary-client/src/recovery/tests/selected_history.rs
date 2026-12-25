@@ -6,15 +6,15 @@ use granary_core::{clock::Clock, identity::WriterIdentity};
 
 const WRITER: [u8; 16] = [31; 16];
 
-struct History {
-    seed: Transport,
-    roots: BTreeMap<u64, Vec<u8>>,
-    key: SigningKey,
+pub(super) struct History {
+    pub(super) seed: Transport,
+    pub(super) roots: BTreeMap<u64, Vec<u8>>,
+    pub(super) key: SigningKey,
 }
 
 impl History {
     /// Prepares a signed chain with real sheaves and a changed tree at the candidate.
-    async fn new(head: u64, last: u64) -> Self {
+    pub(super) async fn new(head: u64, last: u64) -> Self {
         let (seed, mut journal, key, keys, _, _) = setup();
         let volume = record().volume;
         let tree = journal.tree();
@@ -65,6 +65,7 @@ impl History {
     ) -> (Result<SelectedPublication, RecoveryError>, Transport) {
         let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
         let candidate = self.roots[&(head + 1)].clone();
+        journal.history = Some(SavedPoint::default());
         journal.recovered = Some(crate::RecoveredObjects {
             writer: Some(WRITER),
             ..Default::default()
@@ -139,8 +140,8 @@ async fn selected_exact_publication_verifies_changed_heads() {
     forked.insert(HEAD + 1, sign_doc(child, &history.key));
 
     for (case, roots, damage, expected) in [
-        ("advanced", history.roots_through(HEAD + 3), None, (10, 15)),
-        ("forked", forked, None, (8, 13)),
+        ("advanced", history.roots_through(HEAD + 3), None, (8, 12)),
+        ("forked", forked, None, (9, 13)),
         (
             "rolled back",
             history.roots_through(HEAD - 1),
@@ -148,7 +149,7 @@ async fn selected_exact_publication_verifies_changed_heads() {
             (6, 11),
         ),
         ("replaced", replaced.clone(), None, (7, 12)),
-        ("replaced with damaged history", replaced, Some(1), (7, 9)),
+        ("replaced with damaged history", replaced, Some(1), (6, 8)),
     ] {
         let (result, transport) = history
             .publish(HEAD, |remote| {

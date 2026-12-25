@@ -12,6 +12,7 @@ use granary_core::{
     binstore::BinStore,
     clock::Clock,
     grainsource::{GrainSource, GrainSourceError},
+    history_point::{HistoryBinding, HistoryPoint},
     manifest, retained_submission,
     rootstore::{HintRead, HintToken, RefusalKind, RootStore, RootStoreError, filter_above},
     secure_random::{EntropyUnavailable, SecureRandom},
@@ -71,6 +72,8 @@ pub(crate) struct Remote {
     pub(super) roots_on_send: Vec<(u64, Vec<u8>)>,
     pub(super) range_wrong_hash: bool,
     pub(super) range_overdeclared: bool,
+    /// How long each root probe takes.
+    pub(super) probe_time: Duration,
 }
 pub(super) enum Plan {
     Reply(PublishResponse),
@@ -97,7 +100,15 @@ pub(super) struct Journal {
     pub(super) reads: Mutex<BTreeMap<GrainId, usize>>,
     pub(super) read_fault: Option<(GrainId, ReadFault)>,
     pub(super) recovered: Option<crate::RecoveredObjects>,
+    /// The saved history point; `None` keeps none.
+    pub(super) history: Option<SavedPoint>,
+    /// Every save of the history point, in order.
+    pub(super) history_saves: Vec<HistoryPoint>,
+    /// How long each save of the history point takes.
+    pub(super) history_save_time: Duration,
 }
+/// A history point that outlives the journal that saved it.
+pub(super) type SavedPoint = Arc<Mutex<Option<(HistoryBinding, HistoryPoint)>>>;
 pub(super) enum ReadFault {
     WrongOk,
     Backend,
@@ -113,6 +124,9 @@ impl Journal {
             reads: Mutex::new(BTreeMap::new()),
             read_fault: None,
             recovered: None,
+            history: None,
+            history_saves: Vec::new(),
+            history_save_time: Duration::ZERO,
         }
     }
     pub(super) fn put(&mut self, bytes: Vec<u8>) -> GrainId {
@@ -212,6 +226,26 @@ impl PublicationJournal for Journal {
     ) -> Result<(), crate::PublicationStoreError> {
         assert_eq!(self.durable.lock().unwrap().as_ref().unwrap().generation, g);
         self.persist(r)
+    }
+    fn now(&self) -> tokio::time::Instant {
+        crate::SyncRuntime::now(&crate::TokioSyncRuntime)
+    }
+    async fn load_history(&mut self, binding: HistoryBinding) -> Option<HistoryPoint> {
+        self.history
+            .as_ref()?
+            .lock()
+            .unwrap()
+            .filter(|(saved, _)| *saved == binding)
+            .map(|(_, point)| point)
+    }
+    async fn put_history(&mut self, binding: HistoryBinding, point: HistoryPoint) {
+        self.history_saves.push(point);
+        if let Some(history) = &self.history {
+            *history.lock().unwrap() = Some((binding, point));
+        }
+        if !self.history_save_time.is_zero() {
+            crate::SyncRuntime::sleep(&crate::TokioSyncRuntime, self.history_save_time).await;
+        }
     }
     fn recovered(&mut self) -> Option<&mut crate::RecoveredObjects> {
         self.recovered.as_mut()
@@ -484,6 +518,10 @@ impl AuthorityTransport for Transport {
                 );
             }
         }
+        let probe_time = self.remote.lock().unwrap().probe_time;
+        if !probe_time.is_zero() {
+            crate::SyncRuntime::sleep(&crate::TokioSyncRuntime, probe_time).await;
+        }
         let mut r = self.remote.lock().unwrap();
         r.probes += 1;
         for (seq, bytes) in std::mem::take(&mut r.roots_on_probe) {
@@ -632,4 +670,14 @@ pub(super) fn mismatch(epoch: u8) -> Plan {
         epoch: Epoch::from_bytes([epoch; 16]),
         head: None,
     })
+}
+
+/// Verifies the current base of [`record`]'s volume without a saved history point.
+pub(super) async fn verify_base(
+    transport: &Transport,
+    keys: &granary_store::crypto::TrustedKeys,
+) -> Result<preparation::VerifiedBase, RecoveryError> {
+    let mut journal = Journal::new(Arc::default());
+    let record = record();
+    preparation::verify_base(transport, &mut journal, &record.scope, &record.volume, keys).await
 }

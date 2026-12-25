@@ -258,6 +258,12 @@ impl Store {
         })
     }
 }
+impl PublicationStore<'_> {
+    /// The history point of the store under this handle.
+    pub(crate) fn history(&self) -> &std::sync::Arc<crate::store::HistoryArea> {
+        self.store.history()
+    }
+}
 impl Drop for PublicationStore<'_> {
     fn drop(&mut self) {
         self.store.publication_poisoned |= self.poisoned;
@@ -736,7 +742,9 @@ fn read_bounded(reader: impl Read, length: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn protected(file: &File, path: &Path, euid: u32, mode: Option<u32>) -> io::Result<()> {
+/// Checks that `file` has the caller's owner, the access bits `mode` (or, for
+/// `None`, no write access for others) and no ACL that grants access.
+pub(crate) fn protected(file: &File, path: &Path, euid: u32, mode: Option<u32>) -> io::Result<()> {
     let meta = file.metadata()?;
     if meta.uid() != euid {
         return Err(io::Error::other("wrong owner"));

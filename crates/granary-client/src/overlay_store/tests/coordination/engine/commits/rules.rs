@@ -1396,6 +1396,7 @@ fn with_recovery_command<T>(
     )
 }
 
+/// Runs the recovery command with the fixture's explicit consent settings.
 #[expect(
     clippy::too_many_arguments,
     reason = "recovery command inputs and explicit consent controls"
@@ -4139,6 +4140,7 @@ impl crate::WritableAuthority for Remote {
             publish_hold: crate::overlay_store::tests::publish_hold::PublishHold::default(),
             probes: AtomicU64::new(0),
             probe_delay: Mutex::new(None),
+            every_probe_ms: AtomicU64::new(self.every_probe_ms.load(Ordering::Relaxed)),
             failed_probe: AtomicU64::new(0),
             listing_fault: Mutex::new(None),
             root_probe_fault: Mutex::new(None),

@@ -8,7 +8,8 @@ use crate::{
 };
 use granary_client::{
     AuthorityError, AuthorityTransport, PublicationJournal, PublicationStoreError, PublishRequest,
-    PublishResponse, StatusResponse, validate_publish_answer, validate_status_observation,
+    PublishResponse, StatusResponse, SyncRuntime as _, TokioSyncRuntime, validate_publish_answer,
+    validate_status_observation,
 };
 use granary_core::{
     authlog::Epoch,
@@ -16,6 +17,7 @@ use granary_core::{
     binstore::BinStore,
     grainsource::{GrainSource, GrainSourceError},
     hash::GrainId,
+    history_point::{HistoryBinding, HistoryPoint},
     retained_submission::{self, Scope, Submission},
     root::{self, RootSig, VolumeName},
     rootstore::{HintRead, HintToken, RootStore, RootStoreError},
@@ -77,6 +79,9 @@ pub(super) struct World {
     pub(super) answer_roots: Vec<(u64, Vec<u8>)>,
     invocation: u64,
     oracle: Oracle,
+    /// No time passes in this simulation, so every reading is this one.
+    now: tokio::time::Instant,
+    history: Option<(HistoryBinding, HistoryPoint)>,
 }
 impl World {
     pub(super) fn new(sim: Sim, seed: u64) -> Self {
@@ -107,6 +112,8 @@ impl World {
             answer_roots: Vec::new(),
             invocation: 0,
             oracle: Oracle::default(),
+            now: TokioSyncRuntime.now(),
+            history: None,
         }
     }
     pub(super) fn failure(&self, reason: &str) -> RecoveryRunError {
@@ -149,6 +156,9 @@ impl World {
         }
         self.canonical = self.durable.clone();
         self.temporary = None;
+        if self.seed & 64 != 0 {
+            self.history = None;
+        }
         self.event("client-crash volatile generation discarded".into());
     }
     pub(super) fn reinitialise(&mut self, n: u32) {
@@ -255,6 +265,18 @@ impl PublicationJournal for Journal {
             return Err(journal_error("replacement refused"));
         }
         self.persist(r)
+    }
+    fn now(&self) -> tokio::time::Instant {
+        lock(&self.world).now
+    }
+    async fn load_history(&mut self, binding: HistoryBinding) -> Option<HistoryPoint> {
+        lock(&self.world)
+            .history
+            .filter(|(saved, _)| *saved == binding)
+            .map(|(_, point)| point)
+    }
+    async fn put_history(&mut self, binding: HistoryBinding, point: HistoryPoint) {
+        lock(&self.world).history = Some((binding, point));
     }
 }
 

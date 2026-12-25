@@ -145,6 +145,13 @@ that the disk with the store is mounted`. Check that before you repeat the comma
 with `--acknowledge-takeover`: a takeover from an empty store can take away the
 right of the missing store to publish its work.
 
+Recovery checks history when it proves a selected prepared root against the
+published chain, checks whether retained work can be rebased, or prepares a
+publication on the current head.
+If that check reaches the 30-second recovery deadline, run the same command
+again. It can resume from the last version
+[checked and recorded](operating-a-mount.md#how-the-history-of-a-volume-is-checked).
+
 An empty readback for this writer only establishes that there is no Live
 selection. A hidden Released row can cause `IntentSelectionChanged` on mount
 until eviction. A lost Release reply followed by eviction still fences when

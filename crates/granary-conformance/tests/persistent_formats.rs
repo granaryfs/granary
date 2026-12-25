@@ -17,6 +17,8 @@ use granary_core::{
     },
     enrollment::{self, ClientSpkiDigest, EnrollmentSet, PrincipalId, TenantName},
     hash::GrainId,
+    history_point::{self, HistoryBinding, HistoryPoint},
+    retained_submission::Scope,
     root::{self, RootDoc, RootSig, VolumeName},
     runmarker::{self, BootId, RunMarker},
     sheaf::Timestamp,
@@ -364,6 +366,18 @@ proptest! {
         let bytes=runmarker::encode_marker(&value);
         prop_assert_eq!(runmarker::decode_marker(bytes.as_bytes()),Ok(value));
         prop_assert_eq!(runmarker::encode_marker(&runmarker::decode_marker(bytes.as_bytes()).unwrap()),bytes);
+    }
+    #[test]
+    fn history_point_round_trip(seq in any::<std::num::NonZeroU64>(),seed in any::<[u8;32]>(),base in "[!-~]{1,255}",context in "[!-~]{1,255}") {
+        let scope=Scope{authority_base:base.into_bytes(),pins:Vec::new(),credential_context:context.into_bytes()};
+        let binding=HistoryBinding::new(&scope,&volume(),[seed]).unwrap();
+        let value=HistoryPoint{seq,root:GrainId::of(&seed)};
+        let bytes=history_point::encode_point(binding,value);
+        prop_assert_eq!(history_point::decode_point(binding,&bytes),Some(value));
+    }
+    #[test]
+    fn arbitrary_history_point_bytes_do_not_panic(bytes in prop::collection::vec(any::<u8>(),0..200)) {
+        granary_core::testkit::history_point_decode_probe(&bytes);
     }
     #[test]
     fn enrollment_set_round_trip(ids in prop::collection::btree_map(any::<[u8;16]>(),any::<bool>(),0..16),tenant in "[!-~]{1,255}",attach in any::<bool>()) {

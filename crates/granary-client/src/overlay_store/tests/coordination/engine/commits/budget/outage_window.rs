@@ -20,18 +20,18 @@ fn watch_sends(remote: &Arc<Remote>, times: &Times) {
 }
 
 /// The real live loop, polled on the test task beside a virtual-time tick.
-struct Live {
+pub(super) struct Live {
     future: Pin<Box<dyn Future<Output = crate::sync::LiveEnd>>>,
-    ended: bool,
+    pub(super) ended: bool,
 }
 impl Live {
-    fn new(f: &Fixture) -> Self {
+    pub(super) fn new(f: &Fixture) -> Self {
         Self {
             future: Box::pin(Arc::clone(&f.engine).drive_live(SyncOptions::default(), Entropy(90))),
             ended: false,
         }
     }
-    async fn run(&mut self, duration: Duration) {
+    pub(super) async fn run(&mut self, duration: Duration) {
         let mut tick = Box::pin(TokioSyncRuntime.sleep(duration));
         std::future::poll_fn(|cx| {
             if !self.ended && self.future.as_mut().poll(cx).is_ready() {

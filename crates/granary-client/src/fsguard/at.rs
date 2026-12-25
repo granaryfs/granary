@@ -43,7 +43,7 @@ use tests::{renameat, unlinkat};
 mod stream;
 
 #[cfg(test)]
-pub(crate) use tests::{FAIL_PARENT_SYNC, PARENT_SYNCS, ParentSync};
+pub(crate) use tests::{FAIL_PARENT_SYNC, FAIL_REGULAR_WRITE_OPEN, PARENT_SYNCS, ParentSync};
 
 const NOFOLLOW: OFlag = OFlag::O_NOFOLLOW.union(OFlag::O_CLOEXEC).union(LARGEFILE);
 
@@ -255,6 +255,10 @@ pub(super) fn regular_write_with_mode(
     let mut flags = NOFOLLOW | OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NONBLOCK;
     if exclusive {
         flags |= OFlag::O_EXCL;
+    }
+    #[cfg(test)]
+    if let Some(error) = FAIL_REGULAR_WRITE_OPEN.take() {
+        return Err(error.into());
     }
     let fd = retrying(|| openat(parent, name, flags, mode))?;
     super::refuse_non_sole_regular(File::from(fd), display, "a writable structural file")
