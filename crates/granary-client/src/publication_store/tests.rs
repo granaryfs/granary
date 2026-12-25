@@ -1051,6 +1051,34 @@ fn writable_nonsticky_store_root_refuses_with_fix() {
 }
 
 #[test]
+/// Refuses group and other write bits and preserves the ordinary open diagnostic.
+fn walk_control_root_refuses_group_or_other_write() {
+    let scratch = Scratch::new();
+    let uid = scratch.uid();
+    let spelled = scratch.0.join(".");
+    let (_, metadata) = walk_control_root(&scratch.0, uid, ControlRootOpen::Existing).unwrap();
+    assert_eq!(metadata.mode() & 0o777, 0o700);
+    assert!(open_control_root(&spelled, uid, ControlRootOpen::Existing).is_ok());
+    for mode in [0o775, 0o707] {
+        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(mode)).unwrap();
+        let result = walk_control_root(&scratch.0, uid, ControlRootOpen::Existing);
+        assert!(
+            matches!(&result, Err(StoreOpenError::RootMode { path, mode: found })
+                if path == &scratch.0 && *found == mode),
+            "expected refusal for root mode {mode:04o}, got {result:?}"
+        );
+    }
+    let err = open_control_root(&spelled, uid, ControlRootOpen::Existing).unwrap_err();
+    let path = scratch.0.display();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "incompatible store: {path}: store root is group/other-writable; chmod go-w {path}"
+        )
+    );
+}
+
+#[test]
 fn trust_sticky_writable_root_refuses_with_fix() {
     let scratch = Scratch::new();
     fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o1777)).unwrap();
@@ -1319,7 +1347,7 @@ fn trust_store_reports_parent_open_before_creation() {
     let leaf = path.file_name().unwrap();
     let result = create_control_child(&parent, leaf, &path, |_| unreachable!());
     fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
-    let StoreError::Io { context, source } = result.unwrap_err() else {
+    let StoreOpenError::Store(StoreError::Io { context, source }) = result.unwrap_err() else {
         panic!("expected a parent open error");
     };
     assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
@@ -2001,11 +2029,27 @@ fn clear_acl(path: &Path) {
 
 #[cfg(target_vendor = "apple")]
 #[test]
+/// Only group or other write bits take precedence over the root ACL check.
 fn trust_root_granting_acl_refuses_with_fix() {
     let scratch = Scratch::new();
+    assert!(Store::open_for_writable_mount(&scratch.0).is_ok());
     let mut store = Store::open(&scratch.0).unwrap();
     add_acl(&scratch.0, "everyone allow read");
     let result = store.publications(scratch.uid());
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o775)).unwrap();
+    let mode_result = Store::open_for_writable_mount(&scratch.0);
+    assert!(
+        matches!(&mode_result, Err(StoreOpenError::RootMode { path, mode: 0o775 }) if path == &scratch.0),
+        "expected mode refusal before ACL inspection, got {mode_result:?}"
+    );
+    for mode in [0o700, 0o755] {
+        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(mode)).unwrap();
+        let result = Store::open_for_writable_mount(&scratch.0);
+        assert!(
+            matches!(&result, Err(StoreOpenError::Store(error)) if error.to_string().contains("ls -le")),
+            "expected ACL refusal with mode {mode:04o}, got {result:?}"
+        );
+    }
     clear_acl(&scratch.0);
     let err = result.unwrap_err();
     assert_eq!(err.path, scratch.0);
@@ -2064,8 +2108,15 @@ fn ancestor_judge_accepts_sticky_write() {
     assert_eq!(judge_ancestor(456, 0o1777, 456), Ok(()));
 }
 #[test]
+/// A wrong root owner is refused before root mode can be considered.
 fn root_judge_refuses_root_owner_for_nonroot_caller() {
-    assert_eq!(judge_root(0, 0o700, 456), Err(Broken::RootOwner));
+    assert_eq!(judge_root(0, 0o775, 456), Err(Broken::RootOwner));
+    let root = Path::new("/");
+    let other_uid = root.metadata().unwrap().uid() ^ 1;
+    assert!(
+        matches!(walk_control_root(root, other_uid, ControlRootOpen::Create), Err(StoreOpenError::Store(error))
+        if error.to_string().contains("store root must be owned by the effective uid"))
+    );
 }
 #[test]
 fn root_judge_accepts_readable_mode() {

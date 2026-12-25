@@ -9,6 +9,7 @@ use crate::SyncRuntime as _;
 use crate::authority_transport::{AuthorityError, StatusRefusal, StatusResponse};
 use crate::mount::MountMetrics;
 use crate::observe::{self, FailureClass, OperationKind};
+use crate::publication_store::StoreOpenError;
 use crate::{
     Cache, CacheOrigin, CoordinationError, FaultControl, HttpStore, IntentCompletion, IntentReply,
     IntentTransportError, MountError, MountOptions, MountSession, OverlayConfig, OverlayEntry,
@@ -28,7 +29,7 @@ use granary_core::{
     secure_random::SecureRandom,
 };
 use granary_store::crypto::{self, SigningKey, TrustedKeys};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod finish;
 #[cfg(test)]
@@ -105,14 +106,20 @@ pub struct WritableStart<'a> {
     pub view: ViewMode,
 }
 
-/// Closed startup diagnostics; no input path, response body or key is formatted.
+/// Startup diagnostics with stable refusal names and a local path for store mode refusals.
 #[derive(Debug)]
 pub enum WritableStartError {
     Refused(&'static str, FailureClass),
+    /// The store root's access bits are incompatible with a writable mount.
+    StoreRootMode {
+        path: PathBuf,
+        mode: u32,
+    },
     ReadView(MountError),
     Coordination(CoordinationError),
 }
 impl WritableStartError {
+    /// Returns the stable refusal name.
     #[must_use]
     pub fn name(&self) -> &'static str {
         match self {
@@ -122,6 +129,9 @@ impl WritableStartError {
                 | CoordinationError::Overlay(OverlayError::Refused(name))
                 | CoordinationError::Codec(granary_core::overlay_ownership::Error(name)),
             ) => name,
+            // Modes that the later custody check used to refuse keep its name.
+            Self::StoreRootMode { mode, .. } if mode & 0o722 == 0o700 => "unmerged custody",
+            Self::StoreRootMode { .. } => "WritableStoreInputRefused",
             Self::ReadView(MountError::NoTrustMode) => "NoTrustMode",
             Self::ReadView(MountError::ConflictingTrustModes) => "ConflictingTrustModes",
             Self::ReadView(MountError::StaleHead { .. }) => "StaleHead",
@@ -160,7 +170,7 @@ impl WritableStartError {
                 FailureClass::Refused
             }
             Self::ReadView(MountError::Resolve(_)) => FailureClass::Corrupt,
-            Self::ReadView(_) => FailureClass::Refused,
+            Self::ReadView(_) | Self::StoreRootMode { .. } => FailureClass::Refused,
         }
     }
 }
@@ -1705,7 +1715,10 @@ where
     // The session opened on a runtime of its own while nothing drove these
     // connections, so the server may have closed them unseen.
     remote = remote.read_facade();
-    let store = Store::open(store_path).map_err(|_| refusal("WritableStoreInputRefused"))?;
+    let store = Store::open_for_writable_mount(store_path).map_err(|error| match error {
+        StoreOpenError::RootMode { path, mode } => WritableStartError::StoreRootMode { path, mode },
+        StoreOpenError::Store(_error) => refusal("WritableStoreInputRefused"),
+    })?;
     let io = io(&store);
     let mut mediator = WritableStore::new(
         store,

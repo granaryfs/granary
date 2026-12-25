@@ -95,6 +95,8 @@ gran mount <volume> <mountpoint> --writable
   [--shutdown-bound <seconds>] [--uid N] [--gid N] [--force]
 ```
 
+The store directory for a writable mount must have mode `0700` to protect unpublished file contents. Running `chmod 700 <store-dir>` does not take back what other local users have already read or still hold open.
+
 Exit codes: **0** clean · **1** runtime failure · **2** usage error · **3**
 unmounted, but the cache could not be closed cleanly · **4** a writable mount's
 shutdown stopped at its bound or by a signal after the first stop request, everything kept · **5**

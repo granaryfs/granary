@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::fsguard::{self, MarkerProbe, at, file_identity};
 use crate::lock::LockedFile;
-use crate::publication_store::ControlRootOpen;
+use crate::publication_store::{ControlRootOpen, StoreOpenError, walk_control_root};
 
 use granary_core::grainsource::{GrainSource, GrainSourceError};
 use granary_core::hash::GrainId;
@@ -379,8 +379,30 @@ impl Store {
         Self::open_writer(root, ControlRootOpen::RequireMarker)
     }
 
+    /// Opens a writable mount store whose held root has access bits 0700.
+    pub(crate) fn open_for_writable_mount(root: &Path) -> Result<Self, StoreOpenError> {
+        let root = Self::root_for_open(root)?;
+        let (directory, metadata) = walk_control_root(
+            &root,
+            nix::unistd::geteuid().as_raw(),
+            ControlRootOpen::Create,
+        )?;
+        let mode = metadata.mode() & 0o777;
+        if mode != 0o700 {
+            return Err(StoreOpenError::RootMode { path: root, mode });
+        }
+        Self::open_at(root, directory, ControlRootOpen::Create).map_err(StoreOpenError::from)
+    }
+
     /// Prepare the store for writes after applying the root admission policy.
     fn open_writer(root: &Path, mode: ControlRootOpen) -> Result<Self, StoreError> {
+        let root = Self::root_for_open(root)?;
+        let directory = open_control_root(&root, mode)?;
+        Self::open_at(root, directory, mode)
+    }
+
+    /// Resolves and normalizes the nonempty root for a store open.
+    fn root_for_open(root: &Path) -> Result<PathBuf, StoreError> {
         #[cfg(test)]
         OPENS.set(OPENS.get() + 1);
         if root.as_os_str().is_empty() {
@@ -389,11 +411,14 @@ impl Store {
                 "store root must not be empty",
             )));
         }
-        let root: PathBuf = absolute_store_root(root)
+        Ok(absolute_store_root(root)
             .map_err(io_err("current directory"))?
             .components()
-            .collect();
-        let directory = open_control_root(&root, mode)?;
+            .collect())
+    }
+
+    /// Initializes or opens store contents relative to the checked root descriptor.
+    fn open_at(root: PathBuf, directory: File, mode: ControlRootOpen) -> Result<Self, StoreError> {
         let txn_path = root.join("txn");
         let txn = create_structural_dir(&directory, OsStr::new("txn"))
             .map_err(io_err(format!("open {}", txn_path.display())))?;
