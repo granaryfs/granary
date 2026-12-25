@@ -166,6 +166,17 @@ impl<P: OverlayIo> OverlayStore<P> {
         })
     }
 
+    /// Read one stage's current size, including a held detached stage's.
+    pub(crate) fn query_stage_size(
+        &mut self,
+        store: &Store,
+        ownership: &OwnershipStatus,
+        id: u64,
+    ) -> Result<u64, OverlayError> {
+        self.ready_to_serve(store, ownership)?;
+        Ok(self.accessible_stage(id)?.size)
+    }
+
     /// Validate the parent and copy only the requested child.
     /// # Errors
     /// Readiness, custody or sticky index-consistency failure.

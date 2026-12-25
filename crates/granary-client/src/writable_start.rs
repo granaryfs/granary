@@ -624,6 +624,22 @@ struct OpenObject {
     replaced: Option<std::sync::Arc<crate::writable_store::ViewContext>>,
 }
 
+impl OpenObject {
+    /// The stage these handles hold. A stage the entry names without a hold
+    /// can be gone once its name is.
+    fn held_stage(&self) -> Option<u64> {
+        self.node.stage_id.filter(|_| self.stage_holds)
+    }
+
+    /// Record that the object has no name, taking `size` when its stage gave one.
+    fn detach(&mut self, size: Option<u64>) {
+        self.attached = false;
+        if let Some(size) = size {
+            self.node.size = size;
+        }
+    }
+}
+
 /// One consumed proof and the exact owner-only RW attachment configuration.
 #[expect(
     missing_debug_implementations,
@@ -1131,7 +1147,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
             return Err(granary_fuse::WriteError::Invalid);
         }
         held.handles -= 1;
-        let stage = held.node.stage_id.filter(|_| held.stage_holds);
+        let stage = held.held_stage();
         let last = held.handles == 0;
         let result = if let Some(stage) = stage {
             self.mediator
@@ -2664,6 +2680,22 @@ fn overlay_node(entry: OverlayEntry) -> granary_fuse::OverlayNode {
     }
 }
 
+/// The current size of the stage an open object holds when `query` found no
+/// name for the object. A deferred truncate changes the stage without the
+/// open object, and a detached object has no namespace entry to refresh from.
+fn detached_size<P: OverlayIo, T>(
+    overlay: &mut crate::WritableOverlay<'_, P>,
+    query: &crate::OverlayQuery<T>,
+    stage: Option<u64>,
+) -> Result<Option<u64>, OverlayError> {
+    match stage {
+        Some(stage) if matches!(query, crate::OverlayQuery::Missing) => {
+            overlay.query_stage_size(stage).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Where [`change_staged`] finds a file's stage.
 enum StageSource {
     Stage(u64),
@@ -2872,16 +2904,25 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
     }
 
     fn refresh_object(&mut self, object: u64) -> Result<(), granary_fuse::WriteError> {
-        let query = self
+        let stage = self
+            .objects
+            .get(&object)
+            .ok_or(granary_fuse::WriteError::Missing)?
+            .held_stage();
+        let (query, detached_size) = self
             .mediator
-            .overlay_transaction(|overlay| overlay.query_inode(object))
+            .overlay_transaction(|overlay| {
+                let query = overlay.query_inode(object)?;
+                let size = detached_size(overlay, &query, stage)?;
+                Ok((query, size))
+            })
             .map_err(|error| write_error(&error))?;
         let held = self
             .objects
             .get_mut(&object)
             .ok_or(granary_fuse::WriteError::Missing)?;
         if matches!(query, crate::overlay_store::OverlayQuery::Missing) {
-            held.attached = false;
+            held.detach(detached_size);
         } else if held.attached {
             held.node = query_value(query)?
                 .entry
@@ -2894,14 +2935,18 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
     }
 
     fn refresh_bound_object(&mut self, object: u64) -> Result<(), granary_fuse::WriteError> {
-        let expected = &self
+        let held = self
             .objects
             .get(&object)
-            .ok_or(granary_fuse::WriteError::Missing)?
-            .node;
-        let (query, view) = self
+            .ok_or(granary_fuse::WriteError::Missing)?;
+        let (expected, stage) = (&held.node, held.held_stage());
+        let (query, view, detached_size) = self
             .mediator
-            .overlay_transaction(|overlay| overlay.preparation_view(expected))
+            .overlay_transaction(|overlay| {
+                let (query, view) = overlay.preparation_view(expected)?;
+                let size = detached_size(overlay, &query, stage)?;
+                Ok((query, view, size))
+            })
             .map_err(|error| write_error(&error))?;
         self.admit_mount_view(view)?;
         let held = self
@@ -2909,7 +2954,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
             .get_mut(&object)
             .ok_or(granary_fuse::WriteError::Missing)?;
         if matches!(query, crate::overlay_store::OverlayQuery::Missing) {
-            held.attached = false;
+            held.detach(detached_size);
         } else {
             let changed = query_value(query)?;
             if held.attached
