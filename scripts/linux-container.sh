@@ -107,6 +107,9 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 REPO_ROOT="$(pwd -P)"
 
+# shellcheck source=gran-version.sh
+source "$REPO_ROOT/scripts/gran-version.sh"
+
 die() {
   echo "linux-container: $*" >&2
   exit 1
@@ -1850,35 +1853,6 @@ assert_safe_for_remote_shell() {
 
 vm_mountinfo() {
   podman machine ssh -- 'cat /proc/self/mountinfo'
-}
-
-# The bare-VM execution proof's acceptance: exit 0 with stdout exactly one
-# line `gran <version>`, a strict SemVer 2.0.0 version (no leading zeros in a
-# numeric identifier, prerelease included; build metadata allowed) and
-# nothing else, or the exit-2 usage banner older gran binaries print, at the
-# start of a stderr line. stderr may also carry the ssh transport's own
-# lines, so the version is read from stdout alone, from its file. Arguments:
-# exit status, stdout file, stderr file.
-gran_version_accepted() {
-  local num='(0|[1-9][0-9]*)'
-  local pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-  local build='[0-9A-Za-z-]+'
-  local version="^gran $num\.$num\.$num(-$pre(\.$pre)*)?(\+$build(\.$build)*)?$"
-  local line
-  if [ "$1" -eq 0 ]; then
-    # The first line must match, and that line plus its newline must equal
-    # stdout byte for byte (`cmp`): a NUL, a missing newline or anything
-    # after the line makes them differ.
-    IFS= read -r line <"$2" || return 1
-    # In a subshell with nocasematch off: an inherited `shopt -s nocasematch`
-    # (exported BASHOPTS) would make the match case-insensitive. And in the C
-    # locale: elsewhere a range such as [A-Za-z] follows the locale's
-    # collation (glibc sv_SE.UTF-8 admits `e` with an accent and `ß`).
-    (shopt -u nocasematch; LC_ALL=C; [[ $line =~ $version ]]) &&
-      printf '%s\n' "$line" | cmp -s - "$2"
-  else
-    [ "$1" -eq 2 ] && grep -q '^usage: gran ' "$3"
-  fi
 }
 
 vm_run_gran_version() {

@@ -24,6 +24,11 @@ spec = importlib.util.spec_from_file_location("guard", Path(__file__).with_name(
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
 
+FORK_GUARD = runpy.run_path(str(Path(__file__).with_name("check-fork-guard.py")))
+WORKFLOW_MAPPINGS = runpy.run_path(str(Path(__file__).with_name("workflow-test-support.py")))["workflow_mappings"]
+CI = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
+CUSTODY = "GRANARY_REQUIRE_DISCARD_CUSTODY"
+
 
 class Exclusion(unittest.TestCase):
     def test_accessor_gate_valid_and_malformed_controls(self):
@@ -95,29 +100,55 @@ class Exclusion(unittest.TestCase):
             self.assertEqual((rc, output.getvalue().strip()), (2, "OVERLAY-FAULT REFUSED: cannot read artifact or symbols: ValueError"))
             self.assertEqual(count + 2, 11)
 
+    def check_ci_wiring(self, ci):
+        """Assert one step per part that has no condition and can fail its job, with the custody flag on the client step and not in the server job."""
+        _, jobs = WORKFLOW_MAPPINGS(FORK_GUARD, "ci.yml", ci)
+        for part, job, custody in (("client", "overlay-faults", "'1'"), ("server", "overlay-faults-server", None)):
+            steps = [step for step in jobs[job]["steps"] if "check-overlay-faults.sh" in str(step)]
+            self.assertEqual([(step.get("run"), (step.get("env") or {}).get(CUSTODY)) for step in steps],
+                             [(f"./scripts/check-overlay-faults.sh --part {part}", custody)], job)
+            self.assertTrue(FORK_GUARD["unconditional_step"](steps[0]), f"{job}: the step must be unconditional")
+            self.assertFalse(FORK_GUARD["matching_keys"](steps[0], "continue-on-error", "shell", "working-directory"),
+                             f"{job}: the step must fail its job and use the default shell and directory")
+        self.assertNotIn(CUSTODY, str(jobs["overlay-faults-server"]))
+        needs = jobs["ci-green"]["needs"]
+        self.assertIsInstance(needs, list, "ci-green needs must be a list")
+        self.assertLessEqual({"overlay-faults", "overlay-faults-server"}, set(needs), "ci-green needs both parts")
+
+    def test_changed_ci_wiring_is_refused(self):
+        ci = CI.read_text()
+        client, server = (f"      - run: ./scripts/check-overlay-faults.sh --part {part}\n" for part in ("client", "server"))
+        flag = f"          {CUSTODY}: '1'\n"
+        needs, = (line for line in ci.splitlines(keepends=True) if line.startswith("    needs: [") and "overlay-faults," in line)
+
+        def with_first_key(step, key):
+            return step.replace("- run:", f"- {key}\n        run:")
+
+        # The client step keeps its env block, which also sets GRANARY_OVERLAY_JOBS.
+        for label, old, new, diagnostic in (
+                ("flag on another step", f"{client}        env:\n{flag}", f"        env:\n{flag}{client}        env:\n",
+                 r"--part client', None\)"),
+                ("conditional client", client, with_first_key(client, "if: github.event_name == 'push'"),
+                 "overlay-faults: the step must be unconditional"),
+                ("conditional server", server, with_first_key(server, "if: github.event_name == 'push'"),
+                 "overlay-faults-server: the step must be unconditional"),
+                ("ignored server failure", server, with_first_key(server, "continue-on-error: true"),
+                 "overlay-faults-server: the step must fail its job"),
+                ("server shell that runs nothing", server, with_first_key(server, "shell: bash -n {0}"),
+                 "overlay-faults-server: the step must fail its job and use the default shell"),
+                ("server working directory", server, with_first_key(server, "working-directory: scripts"),
+                 "overlay-faults-server: the step must fail its job and use the default shell and directory"),
+                ("client part not needed", needs, needs.replace("overlay-faults, ", ""), "ci-green needs both parts"),
+                ("scalar needs", needs, "    needs: overlay-faults-server\n", "ci-green needs must be a list")):
+            with self.subTest(label):
+                self.assertEqual(ci.count(old), 1)
+                self.assertNotEqual(old, new)
+                with self.assertRaisesRegex(AssertionError, diagnostic):
+                    self.check_ci_wiring(ci.replace(old, new))
+
     def test_gate_and_ci_wiring(self):
         root = Path(__file__).resolve().parent.parent
-        ci = (root / ".github/workflows/ci.yml").read_text()
-        lines = [line.partition("#")[0].rstrip() for line in ci.splitlines()]
-
-        def job_block(job):
-            start = lines.index(f"  {job}:")
-            end = next(
-                (index for index in range(start + 1, len(lines))
-                 if lines[index].startswith("  ") and not lines[index].startswith("    ")),
-                len(lines),
-            )
-            return lines[start + 1 : end]
-
-        for part, job, custody in (("client", "overlay-faults", True), ("server", "overlay-faults-server", False)):
-            block = job_block(job)
-            self.assertEqual([line.strip() for line in block if "check-overlay-faults.sh" in line],
-                             [f"- run: ./scripts/check-overlay-faults.sh --part {part}"], job)
-            self.assertEqual(any("GRANARY_REQUIRE_DISCARD_CUSTODY: '1'" in line for line in block), custody, job)
-        _, needs_line = next(line.split(":", 1) for line in job_block("ci-green") if line.startswith("    needs: ["))
-        needs = needs_line.strip().removeprefix("[").removesuffix("]").split(", ")
-        self.assertIn("overlay-faults", needs)
-        self.assertIn("overlay-faults-server", needs)
+        self.check_ci_wiring(CI.read_text())
         lane = (root / "scripts/check-overlay-faults.sh").read_text()
         for command in [
             "python3 scripts/check-overlay-fault-exclusion.py --self-test",
