@@ -51,10 +51,19 @@ stop_server() {
 }
 
 cleanup() {
+    # Keep the status the script is exiting with. A failed removal is
+    # reported, and becomes the status only when nothing failed before it.
+    local status=$? removal_status=0
     if [ -n "$server_pid" ]; then
         stop_server || :
     fi
-    rm -rf -- "$work"
+    rm -rf -- "$work" || removal_status=$?
+    if [ "$removal_status" -ne 0 ]; then
+        # A failed write to stderr must not replace the status kept above.
+        echo "Could not remove the demo work directory: $work" >&2 || :
+        [ "$status" -ne 0 ] || status=$removal_status
+    fi
+    exit "$status"
 }
 
 trap cleanup EXIT

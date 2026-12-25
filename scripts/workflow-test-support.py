@@ -14,11 +14,14 @@ def check_reviewed_workflow_fixture(guard, workflow, text):
 
 
 def workflow_mappings(guard, name, text):
+    """Read the workflow and its jobs with the guard's reader.
+
+    The reader refuses keys that are not lowercase at workflow, job and step
+    scope, as the guard does.
+    """
     lines = guard["uncommented"](text, keep_literal_runs=True)
-    mapping = guard["public_mapping"]
-    jobs = guard["jobs"](lines, name)
-    header = mapping(guard["workflow_root"](lines), 0)
-    return header, {job: mapping(body, 4) for job, body in jobs.items()}
+    jobs = {job: guard["workflow_job"](body) for job, body in guard["jobs"](lines, name).items()}
+    return guard["workflow_header"](lines), jobs
 
 
 def check_ref_step(test, guard, header, job, workflow_concurrency_diagnostic):
@@ -35,24 +38,26 @@ def check_ref_step(test, guard, header, job, workflow_concurrency_diagnostic):
 
 
 def assert_check_ref_concurrency_refused(test, check_fixture, replay, text):
-    diagnostic = "check-ref job cannot use concurrency"
-    for key in ("concurrency", "Concurrency"):
+    for key, guard_error, replay_error, diagnostic in (
+            ("concurrency", ValueError, AssertionError, "check-ref job cannot use concurrency"),
+            ("Concurrency", ValueError, ValueError, "job keys must be lowercase: Concurrency")):
         changed = text.replace("  check-ref:\n", f"  check-ref:\n    {key}:\n"
                                "      group: all-runs\n      cancel-in-progress: true\n", 1)
         test.assertNotEqual(changed, text)
-        with test.subTest(key=key, check="guard"), test.assertRaisesRegex(ValueError, diagnostic):
+        with test.subTest(key=key, check="guard"), test.assertRaisesRegex(guard_error, diagnostic):
             check_fixture(changed)
-        with test.subTest(key=key, check="replay"), test.assertRaisesRegex(AssertionError, diagnostic):
+        with test.subTest(key=key, check="replay"), test.assertRaisesRegex(replay_error, diagnostic):
             replay(changed)
 
 
 def assert_shell_overrides_refused(test, check_fixture, text, selector, diagnostic):
     line, = (line for line in text.splitlines() if line.strip().removeprefix("- ") == selector)
-    for override in ("shell: bash -n {0}", "shell: bash", "shell:", "Shell: bash"):
+    for override, expected in (("shell: bash -n {0}", diagnostic), ("shell: bash", diagnostic),
+                               ("shell:", diagnostic), ("Shell: bash", "step keys must be lowercase: Shell")):
         with test.subTest(selector=selector, override=override):
             changed = text.replace(f"{line}\n", f"{line}\n        {override}\n", 1)
             test.assertNotEqual(changed, text)
-            with test.assertRaisesRegex(ValueError, diagnostic):
+            with test.assertRaisesRegex(ValueError, expected):
                 check_fixture(changed)
 
 
