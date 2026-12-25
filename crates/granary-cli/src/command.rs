@@ -128,6 +128,12 @@ pub(super) fn cat_trust_flag(name: &str) -> bool {
     matches!(cat_option_kind(name), Some(TrustWord))
 }
 
+/// Whether the catalog lists `name` as an option of `gran mount`.
+pub(super) fn mount_has_option(name: &str) -> bool {
+    find_command(COMMANDS, &OsString::from("mount"))
+        .is_some_and(|mount| mount.options.iter().any(|&(option, _)| option == name))
+}
+
 pub(super) const REFUSES_LOGGING: &[&str] = &["addon", "overlay", "profile"];
 
 const COMMANDS: &[Command] = &[

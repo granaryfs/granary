@@ -8,7 +8,8 @@
 //! `parse_umount`, `parse_mount_gran`, `parse_construction_workspace`,
 //! `cmd_mount`, `cmd_umount`, `MOUNT_ATTACHED_VALUE_REFUSED`,
 //! `PREFETCH_OPT_OUT_READ_ONLY`, `PREFETCH_OPT_OUT_TAKES_NO_VALUE`,
-//! `writable_flag_given`, and the inferred `MountArgs` return type.
+//! `writable_flag_given`, `writable_argument_rule`,
+//! `unlisted_option_lacks_value`, and the inferred `MountArgs` return type.
 //! Dispatch tests also read `MountOutcome` and `mount_exit_code`. On feature
 //! builds they also read `MountRefusal` and `mount_attempt_with_credentials`.
 //! The refusal payload also exposes the `MountPreflightError` type.
@@ -21,7 +22,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4732
+// @file-disposition-lines: 4833
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -390,10 +391,17 @@ fn parse_mount_u32_flag(flag: &str, value: &str) -> Result<u32, String> {
         .map_err(|_| format!("{flag}: {value:?} is not a u32"))
 }
 
+/// The sizes `--construction-workspace-mib` accepts.
+const CONSTRUCTION_WORKSPACE_MIB: std::ops::RangeInclusive<u32> = 1024..=16384;
+
 pub(crate) fn parse_construction_workspace(value: &str) -> Result<u64, String> {
     let mib = parse_mount_u32_flag("--construction-workspace-mib", value)?;
-    if !(1024..=16384).contains(&mib) {
-        return Err("--construction-workspace-mib must be between 1024 and 16384 MiB".into());
+    if !CONSTRUCTION_WORKSPACE_MIB.contains(&mib) {
+        return Err(format!(
+            "--construction-workspace-mib must be between {} and {} MiB",
+            CONSTRUCTION_WORKSPACE_MIB.start(),
+            CONSTRUCTION_WORKSPACE_MIB.end()
+        ));
     }
     u64::from(mib)
         .checked_mul(1_048_576)
@@ -404,14 +412,18 @@ pub(crate) fn parse_construction_workspace(value: &str) -> Result<u64, String> {
 /// `--overlay-cap-bytes` is not given.
 pub(crate) const DEFAULT_OVERLAY_CAP_BYTES: u64 = 134_217_728;
 
+/// The smallest value `--overlay-cap-bytes` accepts.
+const MIN_OVERLAY_CAP_BYTES: u64 = 44_938_292;
+
 /// Parses an `--overlay-cap-bytes` value and refuses one below the minimum.
 pub(crate) fn parse_overlay_cap(value: &str) -> Result<u64, String> {
-    const MIN_OVERLAY_CAP_BYTES: u64 = 44_938_292;
     let cap = value
         .parse::<u64>()
         .map_err(|_| format!("--overlay-cap-bytes: {value:?} is not a decimal u64"))?;
     if cap < MIN_OVERLAY_CAP_BYTES {
-        return Err("--overlay-cap-bytes must be at least 44938292 bytes".into());
+        return Err(format!(
+            "--overlay-cap-bytes must be at least {MIN_OVERLAY_CAP_BYTES} bytes"
+        ));
     }
     Ok(cap)
 }
@@ -422,6 +434,95 @@ const DEFAULT_SHUTDOWN_BOUND_SECS: u32 = 30;
 
 /// The bounds `--shutdown-bound` accepts, in seconds.
 const SHUTDOWN_BOUND_SECS: std::ops::RangeInclusive<u32> = 1..=3600;
+
+/// Whether a [`parse_mount`] refusal says that an option `gran mount` does not
+/// list needs a value. That text repeats what the user typed.
+pub(crate) fn unlisted_option_lacks_value(error: &str) -> bool {
+    error
+        .strip_suffix(" needs a value")
+        .is_some_and(|option| !crate::command::mount_has_option(option))
+}
+
+/// States the rule behind a [`parse_mount`] refusal without repeating the
+/// operand, which can be a secret given to the wrong option.
+///
+/// Every returned text is fixed vocabulary and bounds. A refusal that starts
+/// with an option without a rule here gets a general sentence. `None` means
+/// that it starts with no option and is neither a volume name refusal nor
+/// that of an unknown flag.
+pub(crate) fn writable_argument_rule(error: &str) -> Option<String> {
+    const UNKNOWN_OR_WRONG: &str = "an option is unknown, or its value is missing or wrong";
+    /// How each `VolumeNameError` text starts.
+    const VOLUME_NAME_REFUSALS: [&str; 5] = [
+        "empty volume name",
+        "volume name is ",
+        "volume name byte ",
+        "volume name starts with ",
+        "volume name ends with ",
+    ];
+    if VOLUME_NAME_REFUSALS
+        .iter()
+        .any(|start| error.starts_with(start))
+    {
+        return Some(format!(
+            "the volume name must be 1 to {} lowercase letters, digits or '-', and must not \
+             start or end with '-'",
+            granary_core::root::VOLUME_NAME_MAX
+        ));
+    }
+    if error.starts_with("unknown flag ") {
+        return Some("an option is unknown".to_owned());
+    }
+    if unlisted_option_lacks_value(error) {
+        return Some(UNKNOWN_OR_WRONG.to_owned());
+    }
+    let subject = error.split([':', ' ', '/']).next()?;
+    let rule = match subject {
+        "--pin" => {
+            "--pin must be sha256/ followed by the 44 base64 characters of the server's key digest"
+        }
+        "--root-key" => "--root-key must be ed25519: followed by 64 lowercase hex digits",
+        "--manifest-root" => {
+            "--manifest-root must be a hash algorithm name, a colon and 64 lowercase hex digits"
+        }
+        "--contention-rate" => "--contention-rate must be a number greater than 0 and at most 1",
+        "--construction-workspace-mib" => {
+            return Some(format!(
+                "--construction-workspace-mib must be a whole number from {} to {}",
+                CONSTRUCTION_WORKSPACE_MIB.start(),
+                CONSTRUCTION_WORKSPACE_MIB.end()
+            ));
+        }
+        "--overlay-cap-bytes" => {
+            return Some(format!(
+                "--overlay-cap-bytes must be a whole number of bytes, at least {MIN_OVERLAY_CAP_BYTES}"
+            ));
+        }
+        "--view" => "--view accepts only the value strict",
+        // This refusal is the rule itself, a fixed text.
+        "--credential-context" if error.starts_with("--credential-context must contain ") => error,
+        "--shutdown-bound" => {
+            return Some(format!(
+                "--shutdown-bound must be a whole number of seconds from {} to {}",
+                SHUTDOWN_BOUND_SECS.start(),
+                SHUTDOWN_BOUND_SECS.end()
+            ));
+        }
+        "--uid" | "--gid" => {
+            return Some(format!(
+                "{subject} must be a whole number from 0 to {}",
+                u32::MAX
+            ));
+        }
+        "--wire-snapshot" | "--wire-run-id" | "--wire-role" => {
+            "--wire-snapshot, --wire-run-id and --wire-role must be given together and not be \
+             empty, and --wire-role must be a known role"
+        }
+        option if option.starts_with("--") => UNKNOWN_OR_WRONG,
+        _ => return None,
+    };
+    Some(rule.to_owned())
+}
 
 /// The exact stderr line an armed binary prints. Every
 /// breakage round greps FOR this string with `<name>` the same token

@@ -3388,7 +3388,170 @@ fn writable_refusal_stays_redacted_after_support_bundle() {
     let args = ["--support-bundle", "--writable", "--uid", "private-value"].map(OsString::from);
     let (error, output) = mount_argument_refusal(&args);
     assert!(error.contains("private-value"), "{error}");
-    assert_eq!(output, "gran mount: WritableArgumentsRefused");
+    assert_eq!(
+        output,
+        "gran mount: WritableArgumentsRefused: --uid must be a whole number from 0 to 4294967295"
+    );
+}
+
+/// Each refused option is named with its rule, and its value stays private.
+#[test]
+fn writable_argument_refusal_names_the_option_and_its_rule() {
+    for (option, rule) in [
+        (
+            "--pin",
+            "--pin must be sha256/ followed by the 44 base64 characters of the server's key digest",
+        ),
+        (
+            "--root-key",
+            "--root-key must be ed25519: followed by 64 lowercase hex digits",
+        ),
+        (
+            "--manifest-root",
+            "--manifest-root must be a hash algorithm name, a colon and 64 lowercase hex digits",
+        ),
+        (
+            "--contention-rate",
+            "--contention-rate must be a number greater than 0 and at most 1",
+        ),
+        (
+            "--construction-workspace-mib",
+            "--construction-workspace-mib must be a whole number from 1024 to 16384",
+        ),
+        (
+            "--overlay-cap-bytes",
+            "--overlay-cap-bytes must be a whole number of bytes, at least 44938292",
+        ),
+        ("--view", "--view accepts only the value strict"),
+        (
+            "--credential-context",
+            "--credential-context must contain 1–255 ASCII letters, digits, '.', '_' or '-'",
+        ),
+        (
+            "--shutdown-bound",
+            "--shutdown-bound must be a whole number of seconds from 1 to 3600",
+        ),
+        ("--uid", "--uid must be a whole number from 0 to 4294967295"),
+        ("--gid", "--gid must be a whole number from 0 to 4294967295"),
+        ("--private-value", "an option is unknown"),
+    ] {
+        let args = ["--writable", option, "private/value"].map(OsString::from);
+        let (_, output) = mount_argument_refusal(&args);
+        assert_eq!(
+            output,
+            format!("gran mount: WritableArgumentsRefused: {rule}")
+        );
+    }
+    for option in [
+        "--private-value",
+        "--metrics-private-value",
+        "--metrics-listen private-value",
+        "--uid:private-value",
+    ] {
+        let (error, output) = mount_argument_refusal(&["--writable", option].map(OsString::from));
+        assert!(error.contains(option), "{error}");
+        assert_eq!(
+            output,
+            "gran mount: WritableArgumentsRefused: an option is unknown, or its value is missing or wrong"
+        );
+    }
+}
+
+/// The refusal of a listed metrics option holds no value and stays as it is.
+#[test]
+fn writable_argument_refusal_keeps_the_texts_of_the_metrics_options() {
+    for (args, text) in [
+        (
+            &["--writable", "--metrics-listen"][..],
+            "--metrics-listen needs a value",
+        ),
+        (
+            &["--writable", "--metrics-listen", "private-value"],
+            "--metrics-listen requires 127.0.0.1 or [::1] with a nonzero port",
+        ),
+        (
+            &["--writable", "--metrics-token-file", ""],
+            "--metrics-token-file needs a nonempty file path",
+        ),
+    ] {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        let (_, output) = mount_argument_refusal(&args);
+        assert_eq!(output, format!("gran mount: {text}"));
+    }
+}
+
+/// A number outside an option's bounds gets the same rule as a wrong word.
+#[test]
+fn writable_argument_refusal_states_the_bounds_of_a_number() {
+    for (option, value, rule) in [
+        (
+            "--contention-rate",
+            "2",
+            "a number greater than 0 and at most 1",
+        ),
+        (
+            "--construction-workspace-mib",
+            "1023",
+            "a whole number from 1024 to 16384",
+        ),
+        (
+            "--overlay-cap-bytes",
+            "44938291",
+            "a whole number of bytes, at least 44938292",
+        ),
+        (
+            "--shutdown-bound",
+            "3601",
+            "a whole number of seconds from 1 to 3600",
+        ),
+        ("--uid", "4294967296", "a whole number from 0 to 4294967295"),
+        ("--gid", "4294967296", "a whole number from 0 to 4294967295"),
+    ] {
+        let (_, output) =
+            mount_argument_refusal(&["--writable", option, value].map(OsString::from));
+        assert_eq!(
+            output,
+            format!("gran mount: WritableArgumentsRefused: {option} must be {rule}")
+        );
+    }
+}
+
+/// The three wire options share one rule, for a missing one and a wrong value.
+#[test]
+fn writable_argument_refusal_states_the_rule_of_the_wire_options() {
+    let others = ["--wire-snapshot", "/tmp/wire.json", "--wire-run-id", "run"];
+    let wrong_role = [&others[..], &["--wire-role", "private/value"]].concat();
+    for (wire, cause) in [
+        (others.to_vec(), "--wire-role (absent)"),
+        (wrong_role, "vocabulary"),
+    ] {
+        let args: Vec<_> = ["v", "mountpoint", "--writable"]
+            .into_iter()
+            .chain(wire)
+            .map(OsString::from)
+            .collect();
+        let (error, output) = mount_argument_refusal(&args);
+        assert!(error.contains(cause), "{error}");
+        assert_eq!(
+            output,
+            "gran mount: WritableArgumentsRefused: --wire-snapshot, --wire-run-id and --wire-role must be given together and not be empty, and --wire-role must be a known role"
+        );
+    }
+}
+
+/// The volume rule is stated without any byte of the refused name.
+#[test]
+fn writable_argument_refusal_states_the_volume_name_rule() {
+    let too_long = "v".repeat(granary_core::root::VOLUME_NAME_MAX + 1);
+    let pin = format!("sha256/{}=", "A".repeat(43));
+    for name in ["", "Private_value", "-value", "value-", too_long.as_str()] {
+        let args = [name, "/mnt/v", "--writable", "--pin", &pin].map(OsString::from);
+        let (_, output) = mount_argument_refusal(&args);
+        assert_eq!(
+            output,
+            "gran mount: WritableArgumentsRefused: the volume name must be 1 to 63 lowercase letters, digits or '-', and must not start or end with '-'"
+        );
+    }
 }
 
 #[test]
