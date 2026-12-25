@@ -97,7 +97,7 @@ Implementers follow [rules 20–22](docs/coding-standards.md#rule-20): reuse exi
 
 Add a test for each behaviour change and show that it fails against the old behaviour and passes with the change. Run the local check and report any checks you could not run.
 
-Check your diff against [rules 18–22](docs/coding-standards.md#rule-18). Put code with the invariant it maintains. Look for partial copies that skip a required step and follow the [helper reuse rules](#before-you-write-a-helper). For each new public or crate-visible name, show the closest existing names and explain any difference in the change report, as rule 21 asks. Check that each function you call or write meets rule 22. Check comments against current behaviour and follow the surrounding code's conventions.
+Check your diff against [rules 18–22](docs/coding-standards.md#rule-18). Put code with the invariant it maintains. Look for partial copies that skip a required step and follow the [helper reuse rules](#before-you-write-a-helper). For each new public or crate-visible name, show the closest existing names and explain any difference in the change report, as rule 21 asks. Check that each function you call or write meets rule 22. If the change adds or alters a command, option, setting or message for users, check it against [rule 23](docs/coding-standards.md#rule-23) and show what a user types and sees. Check comments against current behaviour and follow the surrounding code's conventions.
 
 The CI-enforced consistency pass is being built in [issue #204](https://github.com/granaryfs/granary/issues/204). This file will point to its steps when it lands.
 
