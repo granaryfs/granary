@@ -3,6 +3,7 @@
 
 //! A drive's held maps while a merge outlives its caller, and at the landing.
 
+use super::super::takeover::sends;
 use super::*;
 
 /// The metadata objects read from the remote so far.
@@ -68,6 +69,18 @@ async fn a_publish_answer_refuses_a_changed_record() {
     assert_eq!(saved(&fixture), newer);
 }
 
+/// Releases the paused read even if the test panics.
+struct ResumeOnDrop<'a>(&'a (Mutex<bool>, std::sync::Condvar));
+impl Drop for ResumeOnDrop<'_> {
+    fn drop(&mut self) {
+        let (ready, wake) = self.0;
+        *ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.notify_all();
+    }
+}
+
 /// A merge that reads a local object past its drive's deadline keeps the
 /// commit driver. Another drive is refused before it reads anything, and the
 /// live loop waits. The end of the merge frees its maps before the driver, and
@@ -92,6 +105,7 @@ async fn a_merge_that_outlives_its_drive_keeps_other_drives_out() {
     hold_at_seam(&mut driving, &faults, "sync.commit", "before_rebase").await;
     let entered = Arc::new(Notify::new());
     let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let resume = ResumeOnDrop(&release);
     *fixture.content.pause_get.lock().unwrap() = Some((entered.clone(), release.clone()));
     faults.resume();
     hold_until(&mut driving, entered.notified(), "its merge's local read").await;
@@ -150,8 +164,7 @@ async fn a_merge_that_outlives_its_drive_keeps_other_drives_out() {
     );
 
     tokio::time::resume();
-    *release.0.lock().unwrap() = true;
-    release.1.notify_all();
+    drop(resume);
     let landed = || fixture.store.lock().unwrap().sync_admission_open().unwrap();
     let landing = async {
         for _ in 0..5_000 {
@@ -167,7 +180,7 @@ async fn a_merge_that_outlives_its_drive_keeps_other_drives_out() {
         (
             maps.strong_count(),
             fixture.engine.live_pauses_for_test().len(),
-            fixture.remote.publication_sends.lock().unwrap().len(),
+            sends(&fixture),
         ),
         (0, 0, 1),
         "(maps held, failures counted, sends)"

@@ -697,11 +697,10 @@ impl HookedMount {
     }
     /// The retained submission, if the engine still holds a commit lane.
     fn submission(&self) -> Option<granary_core::retained_submission::Submission> {
-        let loaded = self.mount().shared_mediator().with(|store| {
-            let scope = store.snapshot().scope.clone();
-            let volume = store.snapshot().volume.clone();
-            store.publication_transaction(|j| j.load(&scope, &volume))
-        });
+        let loaded = self
+            .mount()
+            .shared_mediator()
+            .with(load_retained_submission);
         match loaded {
             Err(crate::CoordinationError::Refused("SyncCommitLaneRequired")) => None,
             loaded => loaded.unwrap(),

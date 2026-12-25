@@ -2018,8 +2018,14 @@ fn residual_sealed_journal_refuses_actual_workspace_exhaustion() {
     );
 }
 
-/// Lets the deadline pass at each of the given checks, in a start and in a
-/// recovery, and checks that both send nothing and keep the store.
+/// Checks that start and recovery send nothing and preserve the store when
+/// residual validation stops. The test compares bytes and checks that file
+/// modification times stay the same from the first residual check.
+///
+/// Entries 1 through 7 inject `SyncDeadline` at that check. An entry above 7
+/// is the control: all seven checks pass and the result is
+/// `RecoveryResidualValidatedAwaitingExecution`. Zero advances the clock
+/// during the first check so the runtime itself reports `SyncDeadline`.
 #[track_caller]
 #[expect(
     clippy::too_many_lines,

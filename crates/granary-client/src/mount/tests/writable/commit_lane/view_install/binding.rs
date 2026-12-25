@@ -310,14 +310,11 @@ impl BoundMount {
             },
         )))
     }
+    /// Treats the lane as retained unless the store reports it is absent.
     fn retained(&self) -> bool {
         self.with_mount(|mount| {
             let store = mount.shared_mediator();
-            let loaded = store.with(|store| {
-                let scope = store.snapshot().scope.clone();
-                let volume = store.snapshot().volume.clone();
-                store.publication_transaction(|j| j.load(&scope, &volume))
-            });
+            let loaded = store.with(load_retained_submission);
             !matches!(
                 loaded,
                 Err(crate::CoordinationError::Refused("SyncCommitLaneRequired"))
@@ -799,14 +796,6 @@ fn a_retried_landing_after_a_kept_open_install_is_accepted() {
             0,
         )
     );
-}
-
-fn multi_thread() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 /// A root whose time the kernel cannot hold can never install, so its

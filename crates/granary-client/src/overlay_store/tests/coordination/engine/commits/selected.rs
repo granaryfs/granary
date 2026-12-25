@@ -4,6 +4,7 @@
 //! Explicit recovery of a lost store's registered root through the bounded
 //! recovery journal: it is merged against its own parent onto a newer head.
 
+use super::takeover::sends;
 use super::*;
 use crate::PublicationJournal as _;
 pub(super) use crate::test_events::Events;
@@ -588,7 +589,7 @@ async fn recovery_names_a_local_object_it_cannot_read() {
     );
     let kept = std::fs::symlink_metadata(&path).unwrap();
     assert_eq!((kept.ino(), kept.len()), (planted.ino(), length));
-    assert_eq!(fx.remote.publication_sends.lock().unwrap().len(), 0);
+    assert_eq!(sends(&fx), 0);
 }
 
 #[test]

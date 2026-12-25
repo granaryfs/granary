@@ -1256,21 +1256,13 @@ impl Authority {
         };
         let mut state = self.state.lock().unwrap();
         state.head_seq = candidate.seq();
-        if state.publish_accepted > 0 {
+        let answer = if state.publish_accepted > 0 {
             state.publish_accepted -= 1;
-            let candidate_id = candidate.id();
-            return (
-                202,
-                None,
-                PublishAnswer::Accepted {
-                    position,
-                    candidate_id,
-                },
-            );
-        }
-        (
-            200,
-            None,
+            PublishAnswer::Accepted {
+                position,
+                candidate_id: candidate.id(),
+            }
+        } else {
             PublishAnswer::Landed {
                 receipt: authority_answer::Receipt {
                     position,
@@ -1278,8 +1270,10 @@ impl Authority {
                     stored_id: candidate.id(),
                 },
                 head: None,
-            },
-        )
+            }
+        };
+        let (status, token) = crate::authority_transport::answer_tuple(answer);
+        (status, token, answer)
     }
 }
 impl AuthorityTransport for Authority {

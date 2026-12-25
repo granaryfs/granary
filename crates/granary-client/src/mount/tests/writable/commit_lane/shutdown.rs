@@ -323,15 +323,6 @@ impl crate::SyncRuntime for WallRuntime {
     }
 }
 
-/// A two-worker runtime, as the engine fixture drives its engine.
-fn multi_thread() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
 /// [`Attached`] on a [`WallRuntime`], with its controller and `bound`.
 fn walled(
     runtime: &tokio::runtime::Runtime,

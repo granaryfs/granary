@@ -72,6 +72,7 @@ fn payload_failure(error: CoordinationError) -> CoordinationError {
     }
 }
 
+/// Classifies a coordination error for observability.
 pub(crate) fn failure_class(error: &CoordinationError) -> crate::observe::FailureClass {
     use crate::observe::FailureClass as Class;
     match error {
