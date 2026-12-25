@@ -835,7 +835,7 @@ fn a_replace_over_a_dead_omitted_file_replays_as_a_move() {
     );
 }
 
-/// A step of `a_projected_residual_drops_only_a_superseded_rollback`.
+/// A change of one stage in the tests of superseded rollbacks.
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Write(u64, &'static [u8]),
@@ -875,19 +875,7 @@ impl Step {
                 let captured = capture.chunks.concat();
                 let content = GrainId::of(&captured);
                 f.source.0.insert(content, captured);
-                f.overlay
-                    .record_file_synced(
-                        &mut f.store,
-                        &f.owner,
-                        &RegisteredCapture {
-                            capture,
-                            writer: [17; 16],
-                            generation: *generation,
-                            prepared_root: grain(2),
-                            content,
-                        },
-                    )
-                    .unwrap();
+                f.record_synced(&capture, *generation, content).unwrap();
             }
             Step::Rollback => {
                 let stage = &f.overlay.namespace.stages[&y];
@@ -1108,17 +1096,10 @@ fn a_receipt_before_the_install_must_name_the_new_base_of_a_dropped_rollback() {
 fn a_deleted_file_with_a_superseded_rollback_is_retired() {
     let mut f = Fixture::new();
     let y = create_at(&mut f, at("y"), b"AAAA");
-    f.overlay
-        .append(&Record::StageRollback {
-            stage_id: y,
-            old_size: 4,
-            anchor: None,
-            discarded_bytes: 4,
-        })
-        .unwrap();
-    f.reopen().unwrap();
-    f.write(y, b"BBBB");
-    f.sync(y, 1);
+    let mut generation = 0;
+    for step in [Step::Rollback, Step::Write(0, b"BBBB"), Step::Sync] {
+        step.apply(&mut f, y, &mut generation);
+    }
     unlink(&mut f, "y", y);
     let x = create_at(&mut f, at("x"), b"x");
     let boundary = publish(&mut f, Some(x), 2);

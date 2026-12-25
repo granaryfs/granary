@@ -5,7 +5,7 @@
 
 use super::{
     BTreeMap, BUFFER, CompletionReserve, ContentSource, FaultControl, Journal, JournalHeader,
-    JournalState, MarkState, Mutex, Namespace, OverlayConfig, OverlayEntry, OverlayError,
+    JournalState, MarkState, Mutex, Name, Namespace, OverlayConfig, OverlayEntry, OverlayError,
     OverlayIo, OverlayReadiness, OverlayStore, OverlaySummary, OwnershipStatus, Path, Record,
     StagingHeader, Store, SweepEntry, SyncedMark, UnmergedInventory, VolumeName, WriterRecord,
     codec, durable_file, observe, point, stage_id, state::Stage, sync_step, usize_bound, verified,
@@ -25,6 +25,14 @@ struct StageReplay {
     first_payload: Option<u64>,
     rollback_report: Option<(u64, u64, u64)>,
     mirrored_mark: Option<SyncedMark>,
+}
+
+/// One staged file in the list that a refused recovery prints.
+#[derive(Debug, Clone)]
+pub(crate) struct RecoveryStageRow {
+    pub(crate) path: Option<Vec<Name>>,
+    pub(crate) id: u64,
+    pub(crate) size: u64,
 }
 
 impl StageReplay {
@@ -1106,6 +1114,19 @@ impl<P: OverlayIo> OverlayStore<P> {
             self.summary,
         );
         Ok(())
+    }
+
+    /// Every staged file, for an operator to keep by hand after a conflict.
+    pub(crate) fn recovery_stages(&self) -> Vec<RecoveryStageRow> {
+        self.namespace
+            .stages
+            .iter()
+            .map(|(id, stage)| RecoveryStageRow {
+                path: stage.path.clone(),
+                id: *id,
+                size: stage.size,
+            })
+            .collect()
     }
 
     /// Reconcile carried stages using the checkpoint bound by the installed image.

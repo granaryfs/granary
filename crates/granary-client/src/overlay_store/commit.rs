@@ -53,6 +53,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 publication_id,
                 attempt,
             },
+            &[],
             false,
         )
     }
@@ -73,6 +74,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 boundary_seq,
                 publication_id,
             },
+            &[],
             false,
         )
     }

@@ -320,8 +320,8 @@ impl Lift {
 /// detached at the boundary is carried detached when held or named later,
 /// and retired otherwise.
 ///
-/// A carried stage drops its last rollback, and its payload records before it,
-/// once a receipt through the boundary follows that rollback and the
+/// Outside recovery, a carried stage drops its last rollback, and its payload
+/// records before it, once a receipt through the boundary follows that rollback and the
 /// projection holds the receipt's content.
 /// # Errors
 /// `projected residual unsupported` when an omitted effect cannot be lifted
@@ -661,16 +661,23 @@ mod tests {
         assert!(matches!(lift.path_of(1), Err(OverlayError::Poisoned)));
     }
 
+    fn file() -> codec::Location {
+        location(&[Name::new(b"file".to_vec()).unwrap()]).unwrap()
+    }
+
+    fn folded(records: &[Record]) -> Namespace {
+        let mut namespace = Namespace::base(&[]).unwrap();
+        for record in records {
+            namespace.fold(record).unwrap();
+        }
+        namespace
+    }
+
     #[test]
     fn recovery_residual_requires_equivalent_checkpoint() {
-        let at = codec::Location {
-            parent: codec::Parent::new(vec![]).unwrap(),
-            name: Name::new(b"file".to_vec()).unwrap(),
-        };
-        let mut original = Namespace::base(&[]).unwrap();
-        for record in [
+        let original = folded(&[
             Record::Create {
-                at,
+                at: file(),
                 kind: codec::CreateKind::File {
                     stage_id: 1,
                     exec: false,
@@ -693,9 +700,7 @@ mod tests {
                 stage_id: 1,
                 new_size: 3,
             },
-        ] {
-            original.fold(&record).unwrap();
-        }
+        ]);
         let mut residual = original.clone();
         residual.stages.get_mut(&1).unwrap().mark = None;
         let compare = |candidate| {
@@ -715,25 +720,14 @@ mod tests {
     /// and only with the original's checkpoint.
     #[test]
     fn a_missing_rollback_requires_a_superseded_stage_and_its_checkpoint() {
-        let at = codec::Location {
-            parent: codec::Parent::new(vec![]).unwrap(),
-            name: Name::new(b"file".to_vec()).unwrap(),
-        };
         let recreated = |content: &[u8]| Record::RecreateFile {
-            at: Some(at.clone()),
+            at: Some(file()),
             exec: false,
             stage_id: 1,
             anchor: Some(codec::RecreateAnchor {
                 content: GrainId::of(content),
                 size: 4,
             }),
-        };
-        let folded = |records: &[Record]| {
-            let mut namespace = Namespace::base(&[]).unwrap();
-            for record in records {
-                namespace.fold(record).unwrap();
-            }
-            namespace
         };
         let original = folded(&[
             recreated(b"base"),

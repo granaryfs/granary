@@ -8,6 +8,7 @@ use crate::test_events::Events as LogBytes;
 mod bundle;
 mod carry_forward;
 mod commit;
+mod grouped_append;
 mod incremental;
 pub(crate) mod indexes;
 mod projection;
@@ -659,6 +660,13 @@ impl Fixture {
             .write(&mut self.store, &self.owner, id, 0, b)
             .unwrap();
     }
+    /// Keep all that was written, as a process kill does, and start again.
+    fn reopen_after_kill(&mut self, id: u64) -> Result<(), OverlayError> {
+        self.io.sync(&self.overlay.stage_path(id)).unwrap();
+        self.io.sync(&self.overlay.journal_path()).unwrap();
+        self.io.crash();
+        self.reopen()
+    }
     fn reopen(&mut self) -> Result<(), OverlayError> {
         self.reopen_with_faults(FaultControl::default())
     }
@@ -729,20 +737,27 @@ impl Fixture {
             .flush_boundary(&mut self.store, &self.owner, &token)
             .unwrap();
         let content = content(&mut self.source, &token);
-        self.overlay
-            .record_file_synced(
-                &mut self.store,
-                &self.owner,
-                &RegisteredCapture {
-                    capture: token.clone(),
-                    writer: [17; 16],
-                    generation: g,
-                    prepared_root: grain(2),
-                    content,
-                },
-            )
-            .unwrap();
+        self.record_synced(&token, g, content).unwrap();
         token
+    }
+    /// Record the receipt of a flushed capture, registered as `content`.
+    fn record_synced(
+        &mut self,
+        capture: &CaptureToken,
+        generation: u64,
+        content: GrainId,
+    ) -> Result<(), OverlayError> {
+        self.overlay.record_file_synced(
+            &mut self.store,
+            &self.owner,
+            &RegisteredCapture {
+                capture: capture.clone(),
+                writer: [17; 16],
+                generation,
+                prepared_root: grain(2),
+                content,
+            },
+        )
     }
     fn landing(&mut self, proof: LandedProof) -> LandedProof {
         self.overlay
@@ -3543,17 +3558,13 @@ fn round1_truncate_journals_before_resize() {
             record_index: 0
         }]
     );
-    // Persist the stage and journal as a possible writeback order at the cut.
-    f.io.sync(&f.overlay.stage_path(id)).unwrap();
-    f.io.sync(&f.overlay.journal_path()).unwrap();
-    f.io.crash();
-    f.reopen().unwrap();
-    // The truncate retired the extent before its fragment was journaled.
+    f.reopen_after_kill(id).unwrap();
+    // One journal write holds the truncate and the part of the extent it keeps.
     assert_eq!(
         f.overlay
             .read_stage(&mut f.store, &f.owner, id, 0, 2)
             .unwrap(),
-        b"\0\0"
+        b"ex"
     );
 }
 

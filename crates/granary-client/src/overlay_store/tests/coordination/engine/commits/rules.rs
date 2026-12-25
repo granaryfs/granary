@@ -21,9 +21,44 @@ mod journal_finish;
 mod landed_reselect;
 mod owned_landing;
 mod power_loss;
+mod receipt_order;
 mod recover_refusals;
 mod reselect;
 mod torn_operation;
+
+/// The content and size that `journal` alone names as the last durable state
+/// of `stage`: its last receipt, else its last rollback, else its bound or
+/// recreated base. No content means empty.
+fn journal_checkpoint(journal: &[u8], stage: u64) -> Option<(Option<GrainId>, u64)> {
+    let (mut mark, mut rollback, mut base) = (None, None, None);
+    granary_core::overlay_journal::scan_journal_with(journal, |_, record| match record {
+        Record::FileSynced {
+            stage_id,
+            synced_size,
+            content,
+            ..
+        } if *stage_id == stage => mark = Some((Some(*content), *synced_size)),
+        Record::StageRollback {
+            stage_id, anchor, ..
+        } if *stage_id == stage => {
+            rollback = Some(anchor.map_or((None, 0), |a| (Some(a.content), a.size)));
+        }
+        Record::StageBind {
+            stage_id,
+            staged_size,
+            base_content,
+            ..
+        } if *stage_id == stage => base = Some((Some(*base_content), *staged_size)),
+        Record::RecreateFile {
+            stage_id, anchor, ..
+        } if *stage_id == stage => {
+            base = Some(anchor.map_or((None, 0), |a| (Some(a.content), a.size)));
+        }
+        _ => {}
+    })
+    .unwrap();
+    mark.or(rollback).or(base)
+}
 
 fn exhausted_boundary(
     runtime: &tokio::runtime::Runtime,

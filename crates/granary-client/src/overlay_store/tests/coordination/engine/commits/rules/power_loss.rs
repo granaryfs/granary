@@ -56,7 +56,7 @@ fn truncate(f: &Fixture, stage: u64, size: u64) {
         .unwrap();
 }
 
-fn unlink(f: &Fixture, path: &str, stage: u64) {
+pub(super) fn unlink(f: &Fixture, path: &str, stage: u64) {
     f.store
         .lock()
         .unwrap()

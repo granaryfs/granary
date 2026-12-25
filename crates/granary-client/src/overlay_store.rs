@@ -50,7 +50,7 @@ pub use query::{
     OverlayQueryEntry,
 };
 pub(crate) use recovery::{LandedJournal, journal_condition, landed_commits, settle_area};
-pub(crate) use recovery::{read_writer, refusal_report_journal};
+pub(crate) use recovery::{RecoveryStageRow, read_writer, refusal_report_journal};
 pub use replacement::ReplacementPlan;
 pub(crate) use replacement::scan_clean;
 pub(crate) use residual::{ResidualAnchors, ResidualSnapshot};
@@ -501,13 +501,6 @@ pub struct SweepEntry {
     pub modified: Option<(i64, i64)>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct RecoveryStageRow {
-    pub(crate) path: Option<Vec<Name>>,
-    pub(crate) id: u64,
-    pub(crate) size: u64,
-}
-
 /// What a recovered boundary's candidate holds: the whole prefix, or the
 /// per-file projection of it with the sync's selection, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,6 +548,16 @@ struct CompletionSlot {
     refreshed: bool,
     attempts: u64,
     fenced: bool,
+}
+/// Records folded and encoded for one journal append at `length`.
+struct PreparedAppend {
+    namespace: Namespace,
+    length: u64,
+    first_seq: u64,
+    state: JournalState,
+    completion: CompletionReserve,
+    bytes: Vec<u8>,
+    effects: Vec<(provenance::NamespaceEffect, provenance::Touched)>,
 }
 impl CompletionReserve {
     fn fold(&mut self, index: u64, record: &Record) -> Result<(), OverlayError> {
@@ -777,18 +780,6 @@ pub(crate) fn retained_entry_bytes(entry: &OverlayEntry) -> u64 {
 }
 
 impl<P: OverlayIo> OverlayStore<P> {
-    pub(crate) fn recovery_stages(&self) -> Vec<RecoveryStageRow> {
-        self.namespace
-            .stages
-            .iter()
-            .map(|(id, stage)| RecoveryStageRow {
-                path: stage.path.clone(),
-                id: *id,
-                size: stage.size,
-            })
-            .collect()
-    }
-
     #[must_use]
     pub(crate) fn initial_state_ready(&self) -> bool {
         self.replayed
@@ -1400,7 +1391,7 @@ impl<P: OverlayIo> OverlayStore<P> {
 
     /// No generic public append exists: callers cannot bypass staging/mark gates.
     fn append(&mut self, record: &Record) -> Result<u64, OverlayError> {
-        self.append_effect(record, true)
+        self.append_effect(record, &[], true)
     }
 
     fn fold_candidate(&mut self, ns: &mut Namespace, record: &Record) -> Result<(), OverlayError> {
@@ -1411,16 +1402,21 @@ impl<P: OverlayIo> OverlayStore<P> {
         result
     }
 
-    fn append_effect(
+    /// Fold and encode `record`, then its extent `fragments`, behind the current
+    /// journal.
+    fn prepare_append(
         &mut self,
         record: &Record,
+        fragments: &[Record],
         content_change: bool,
-    ) -> Result<u64, OverlayError> {
-        #[cfg(test)]
-        let _storage = work::StorageScope::enter();
-        let mut ns = self.namespace.clone();
-        self.fold_candidate(&mut ns, record)?;
-        let (header, length, state, mut completion) = {
+    ) -> Result<PreparedAppend, OverlayError> {
+        debug_assert!(
+            fragments
+                .iter()
+                .all(|fragment| matches!(fragment, Record::WriteExtent { .. }))
+        );
+        let mut namespace = self.namespace.clone();
+        let (header, length, mut state, mut completion) = {
             let journal = self.journal.lock().map_err(Self::lock_error)?;
             (
                 journal.header,
@@ -1429,20 +1425,59 @@ impl<P: OverlayIo> OverlayStore<P> {
                 journal.completion.clone(),
             )
         };
-        let mut prospective = state;
-        prospective
-            .admit(record)
-            .map_err(|_| OverlayError::refused("journal value rule"))?;
-        let seq = prospective.next_seq() - 1;
-        let before = provenance::touched(&self.namespace, record);
-        let mut effect = self.history.annotate(seq, record, &before, &ns)?;
-        effect.content_change = content_change;
-        let bytes = codec::encode_record(&header, seq, record)
-            .map_err(|_| OverlayError::refused("record encode"))?;
+        let first_seq = state.next_seq();
+        let mut bytes = Vec::new();
+        let mut effects = Vec::with_capacity(1 + fragments.len());
+        for next in std::iter::once(record).chain(fragments) {
+            let before = provenance::touched(&namespace, next);
+            self.fold_candidate(&mut namespace, next)?;
+            let seq = state.next_seq();
+            state
+                .admit(next)
+                .map_err(|_| OverlayError::refused("journal value rule"))?;
+            let mut effect = self.history.annotate(seq, next, &before, &namespace)?;
+            effect.content_change = content_change && effects.is_empty();
+            bytes.extend(
+                codec::encode_record(&header, seq, next)
+                    .map_err(|_| OverlayError::refused("record encode"))?,
+            );
+            completion.fold(seq, next)?;
+            effects.push((effect, before));
+        }
+        Ok(PreparedAppend {
+            namespace,
+            length,
+            first_seq,
+            state,
+            completion,
+            bytes,
+            effects,
+        })
+    }
+
+    /// Append `record` and the `fragments` of the extents it supersedes in one
+    /// journal append and return the sequence number of `record`, which alone
+    /// receives `content_change`. A failed append that can be cut back leaves none.
+    fn append_effect(
+        &mut self,
+        record: &Record,
+        fragments: &[Record],
+        content_change: bool,
+    ) -> Result<u64, OverlayError> {
+        #[cfg(test)]
+        let _storage = work::StorageScope::enter();
+        let PreparedAppend {
+            namespace: ns,
+            length,
+            first_seq: seq,
+            state: prospective,
+            completion,
+            bytes,
+            effects,
+        } = self.prepare_append(record, fragments, content_change)?;
         let new_length = length
             .checked_add(bytes.len() as u64)
             .ok_or_else(OverlayError::no_space)?;
-        completion.fold(seq, record)?;
         self.capacity_with(bytes.len() as u64, new_length, ns.stages.len(), &completion)?;
         let path = self.journal_path();
         let mut journal = self.journal.lock().map_err(Self::lock_error)?;
@@ -1493,9 +1528,13 @@ impl<P: OverlayIo> OverlayStore<P> {
             journal.state = prospective;
             journal.length = new_length;
             journal.completion = completion;
-            self.history.accept(effect, &before, &ns);
+            // Callers pass only extents after the first record. They change no
+            // path or checkpoint, so `ns` serves each effect.
+            for (effect, before) in effects {
+                self.summary.records = effect.seq;
+                self.history.accept(effect, &before, &ns);
+            }
             self.namespace = ns;
-            self.summary.records = seq;
             self.summary.charged_bytes = self
                 .summary
                 .charged_bytes
@@ -2170,10 +2209,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 bytes,
                 0,
             )?;
-            let seq = self.append(&record)?;
-            for fragment in fragments {
-                self.append_effect(&fragment, false)?;
-            }
+            let seq = self.append_effect(&record, &fragments, true)?;
             self.update_summary()?;
             self.note_dirty_mutation(seq);
             Ok::<(), OverlayError>(())
@@ -2238,16 +2274,13 @@ impl<P: OverlayIo> OverlayStore<P> {
         let path = self.stage_path(id);
         self.header(id)?;
         let result = (|| {
-            let seq = self.append(&record)?;
+            let seq = self.append_effect(&record, &fragments, true)?;
             if size > previous {
                 dense_zero(&mut self.io, &self.faults, &path, previous, size)?;
             } else {
                 self.point("overlay.stage.truncate", "before", 0)?;
                 self.io.resize(&path, 160 + size)?;
                 self.point("overlay.stage.truncate", "after", 0)?;
-            }
-            for fragment in fragments {
-                self.append_effect(&fragment, false)?;
             }
             self.update_summary()?;
             if size != previous {

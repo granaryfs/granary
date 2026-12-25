@@ -12,14 +12,14 @@ use super::*;
 
 mod superseded_rollback;
 
-fn rt() -> tokio::runtime::Runtime {
+pub(super) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
 }
 
-fn fsync(rt: &tokio::runtime::Runtime, f: &Fixture, stage: u64) -> Result<(), String> {
+pub(super) fn fsync(rt: &tokio::runtime::Runtime, f: &Fixture, stage: u64) -> Result<(), String> {
     rt.block_on(async {
         f.engine
             .sync(SyncTarget::Stage(stage), SyncOptions::default())
@@ -29,7 +29,7 @@ fn fsync(rt: &tokio::runtime::Runtime, f: &Fixture, stage: u64) -> Result<(), St
     .map_err(|e| e.to_string())
 }
 
-fn fsyncdir(rt: &tokio::runtime::Runtime, f: &Fixture) {
+pub(super) fn fsyncdir(rt: &tokio::runtime::Runtime, f: &Fixture) {
     rt.block_on(async {
         f.engine
             .sync(SyncTarget::Directory(None), SyncOptions::default())
@@ -77,7 +77,7 @@ pub(super) fn copy_up_y(f: &Fixture) -> u64 {
         .unwrap()
 }
 
-fn live(io: &SimIo, file_name: &str) -> Vec<u8> {
+pub(super) fn live(io: &SimIo, file_name: &str) -> Vec<u8> {
     let m = io.0.lock().unwrap();
     let (_, id) = m
         .names
@@ -90,7 +90,7 @@ fn live(io: &SimIo, file_name: &str) -> Vec<u8> {
     m.files[id].0.clone()
 }
 
-fn records(journal: &[u8]) -> Vec<String> {
+pub(super) fn records(journal: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     granary_core::overlay_journal::scan_journal_with(journal, |seq, record| {
         let text = format!("{record:?}");
@@ -125,13 +125,24 @@ fn marks(f: &Fixture, stage: u64) -> Vec<(GrainId, u64)> {
     out
 }
 
-fn mark_bytes(f: &Fixture, stage: u64) -> Option<Vec<u8>> {
+pub(super) fn mark_bytes(f: &Fixture, stage: u64) -> Option<Vec<u8>> {
     let (content, size) = *marks(f, stage).last()?;
     Some(
         f.content
             .read_content(content, 0, usize::try_from(size).unwrap())
             .unwrap(),
     )
+}
+
+/// The bytes of the checkpoint that the journal alone names for `stage`.
+pub(super) fn checkpoint(f: &Fixture, stage: u64) -> String {
+    let (content, size) = journal_checkpoint(&live(&f.io, "journal"), stage).unwrap();
+    let bytes = content.map_or_else(Vec::new, |content| {
+        f.content
+            .read_content(content, 0, usize::try_from(size).unwrap())
+            .unwrap()
+    });
+    String::from_utf8(bytes).unwrap()
 }
 
 fn text(bytes: Option<&[u8]>) -> String {
