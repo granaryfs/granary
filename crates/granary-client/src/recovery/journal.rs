@@ -87,7 +87,7 @@ fn owner_error(error: CoordinationError) -> PublicationStoreError {
     }
 }
 
-/// Reports a failed object write against the publication's object store.
+/// Reports a failed object read or write against the publication's object store.
 fn object_error(error: &crate::StoreError) -> PublicationStoreError {
     PublicationStoreError {
         path: "objects".into(),
@@ -603,19 +603,24 @@ impl<P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> PublicationJourna
     fn recovered(&mut self) -> Option<&mut RecoveredObjects> {
         Some(&mut self.objects)
     }
-    /// Stores a missing object, leaving a corrupt leaf for operator action.
+    /// Writes a missing object. A corrupt one is left for the operator to
+    /// quarantine, and one that cannot be read is left as it is; both are
+    /// errors.
     fn put_recovered(&mut self, id: &GrainId, bytes: &[u8]) -> Result<(), PublicationStoreError> {
-        if matches!(
-            self.store.recovery_store().get(id),
-            Err(crate::StoreError::Corrupt { .. })
-        ) {
-            return Err(PublicationStoreError {
-                path: "objects".into(),
-                kind: PublicationStoreErrorKind::Corrupt,
-                reason: format!(
-                    "RecoveryLocalObjectCorrupt: {id}; preserve the store and quarantine the corrupt object before retrying"
-                ),
-            });
+        match self.store.recovery_store().get(id) {
+            Ok(_) => return Ok(()),
+            Err(crate::StoreError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(crate::StoreError::Corrupt { .. }) => {
+                return Err(PublicationStoreError {
+                    path: "objects".into(),
+                    kind: PublicationStoreErrorKind::Corrupt,
+                    reason: format!(
+                        "RecoveryLocalObjectCorrupt: {id}; preserve the store and quarantine the corrupt object before retrying"
+                    ),
+                });
+            }
+            Err(error) => return Err(object_error(&error)),
         }
         self.store
             .recovery_store()
