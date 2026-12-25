@@ -4617,7 +4617,8 @@ fn replace_pair_cache<R>(
         }
     }
 
-    drop(session.cache.take());
+    let replaced = session.cache.take().expect("the session has a cache");
+    replaced.close().unwrap();
     session.cache = Some(
         Cache::open_with_free_space(
             &scratch.0,
