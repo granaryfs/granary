@@ -48,8 +48,9 @@ impl MountBackend for Backend {
     fn overlay_directory(
         &mut self,
         path: &[granary_core::manifest::Name],
+        after: Option<&granary_core::manifest::Name>,
     ) -> Result<crate::OverlayDirectory<Self::DirectoryCursor>, crate::WriteError> {
-        crate::test_queries::directory(&self.nodes, path)
+        crate::test_queries::directory(&self.nodes, path, after)
     }
     fn overlay_children(
         &mut self,

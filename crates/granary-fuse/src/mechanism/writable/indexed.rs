@@ -121,31 +121,39 @@ fn cookies(plus: bool, name: &str) {
     let actor_root = mountpoint.clone();
     std::thread::spawn(move || {
         drop(std::fs::File::create(at(&actor_root, b"aaa-new")).unwrap());
+        drop(std::fs::File::create(at(&actor_root, b"zzz-new")).unwrap());
         std::fs::remove_file(at(&actor_root, b"child-000599")).unwrap();
     })
     .join()
     .unwrap();
-    let mut tails = Vec::new();
-    for _ in 0..2 {
-        rustix::fs::seek(file.as_fd(), rustix::fs::SeekFrom::Start(cookie)).unwrap();
+    let mut passes = Vec::new();
+    for start in [cookie, cookie, 0] {
+        rustix::fs::seek(file.as_fd(), rustix::fs::SeekFrom::Start(start)).unwrap();
         let mut buffer = [MaybeUninit::uninit(); 256];
         let mut dir = rustix::fs::RawDir::new(file.as_fd(), &mut buffer);
-        let mut tail = Vec::new();
+        let mut names = Vec::new();
         while let Some(entry) = dir.next() {
-            tail.push(entry.unwrap().file_name().to_bytes().to_vec());
+            names.push(entry.unwrap().file_name().to_bytes().to_vec());
         }
-        tails.push(tail);
+        passes.push(names);
     }
-    assert_eq!(tails[0], tails[1], "same-handle cookie replay");
-    let all: Vec<_> = head.into_iter().chain(tails.remove(0)).collect();
+    assert_eq!(passes[0], passes[1], "same-handle cookie replay");
+    let rewound = passes.remove(2);
+    let all: Vec<_> = head.into_iter().chain(passes.remove(0)).collect();
     let actual: BTreeSet<_> = all.iter().cloned().collect();
     let mut expected: BTreeSet<_> = FIXTURE_ROOT_NAMES.iter().map(|n| n.to_vec()).collect();
-    expected.extend([b".".to_vec(), b"..".to_vec(), b"aaa-new".to_vec()]);
+    expected.extend([b".".to_vec(), b"..".to_vec(), b"zzz-new".to_vec()]);
     expected.extend((0..599).map(|n| format!("child-{n:06}").into_bytes()));
     assert_eq!(
-        (all.len(), actual),
-        (607, expected),
-        "no duplicates, removed name absent, earlier-sorting new name retained"
+        (all.len(), &actual),
+        (607, &expected),
+        "no duplicates, removed name absent, only the later-sorting new name listed"
+    );
+    expected.insert(b"aaa-new".to_vec());
+    assert_eq!(
+        (rewound.len(), rewound.into_iter().collect()),
+        (608, expected),
+        "a rewound listing holds both new names"
     );
     drop(file);
     guard.teardown();
@@ -159,7 +167,7 @@ fn cookies(plus: bool, name: &str) {
             calls.1 > 2,
             captures.lock().unwrap().clone()
         ),
-        (true, 0, true, vec!["create", "delete"]),
+        (true, 0, true, vec!["create", "create", "delete"]),
         "actual opcode/query tuple: state={state:?}, calls={calls:?}"
     );
     eprintln!(

@@ -994,7 +994,7 @@ fn engine_landing_closes_old_mount_view() {
     let prepare = backend.prepare_object(object);
     let read = backend.read_object(object, 0, 65_536);
     let lookup = backend.overlay_lookup(&[], &Name::new(b"f.txt".to_vec()).unwrap());
-    let directory = backend.overlay_directory(&[]).err();
+    let directory = backend.overlay_directory(&[], None).err();
     let nodes = backend.overlay_nodes();
     let mutate = backend.overlay_mutate(M::BoundWrite {
         object,
@@ -2482,7 +2482,7 @@ fn view_path_case(case: usize, landing: Landing) -> (ViewPathOutcome, (u64, Vec<
         .unwrap();
     let cursor = ready
         .backend_for_test()
-        .overlay_directory(&[])
+        .overlay_directory(&[], None)
         .unwrap()
         .cursor;
     let pinned = ready.verified_base().2;
@@ -2521,7 +2521,7 @@ fn view_path_case(case: usize, landing: Landing) -> (ViewPathOutcome, (u64, Vec<
         1 => backend
             .overlay_lookup(&[], &Name::new(b"f.txt".to_vec()).unwrap())
             .map(|_| ()),
-        2 => backend.overlay_directory(&[]).map(|_| ()),
+        2 => backend.overlay_directory(&[], None).map(|_| ()),
         3 => backend.overlay_children(&cursor).map(|_| ()),
         4 => backend.overlay_nodes().map(|_| ()),
         5 => backend.overlay_capacity().map(|_| ()),

@@ -74,7 +74,7 @@ fn namespace_scale(total: usize) {
             let start = clock.start().unwrap();
             let directory = found(
                 f.overlay
-                    .query_directory(&f.store, &f.owner, &[name("d")])
+                    .query_directory(&f.store, &f.owner, &[name("d")], None)
                     .unwrap(),
             );
             let page = found(

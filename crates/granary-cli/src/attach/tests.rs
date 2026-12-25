@@ -5779,6 +5779,7 @@ impl granary_fuse::MountBackend for LiveBackend {
     fn overlay_directory(
         &mut self,
         path: &[granary_core::manifest::Name],
+        after: Option<&granary_core::manifest::Name>,
     ) -> Result<granary_fuse::OverlayDirectory<Self::DirectoryCursor>, granary_fuse::WriteError>
     {
         self.query_calls.push("directory");
@@ -5791,7 +5792,7 @@ impl granary_fuse::MountBackend for LiveBackend {
         Ok(granary_fuse::OverlayDirectory {
             directory,
             parent: live_metadata(&self.nodes, &parent)?,
-            cursor: (path.to_vec(), None),
+            cursor: (path.to_vec(), after.cloned()),
         })
     }
     fn overlay_children(
@@ -6228,7 +6229,7 @@ fn daemon_backend_forwards_owned_queries_and_exclusive_continuations() {
             .path,
         last
     );
-    let directory = backend.overlay_directory(&[]).unwrap();
+    let directory = backend.overlay_directory(&[], None).unwrap();
     assert_eq!((directory.directory.nlink, directory.parent.nlink), (2, 2));
     let first = backend.overlay_children(&directory.cursor).unwrap();
     assert_eq!((first.entries.len(), first.next.is_some()), (256, true));
@@ -6248,7 +6249,7 @@ fn daemon_backend_forwards_owned_queries_and_exclusive_continuations() {
         Err(WriteError::NotDirectory)
     );
     assert_eq!(
-        backend.overlay_directory(&last).err(),
+        backend.overlay_directory(&last, None).err(),
         Some(WriteError::NotDirectory)
     );
     assert_eq!(
@@ -6301,7 +6302,7 @@ fn daemon_backend_forwards_empty_and_missing_queries_without_whole_views() {
         cache_close: std::sync::Arc::default(),
         exit: std::sync::mpsc::channel().0,
     };
-    let directory = backend.overlay_directory(&empty).unwrap();
+    let directory = backend.overlay_directory(&empty, None).unwrap();
     let page = backend.overlay_children(&directory.cursor).unwrap();
     assert_eq!(
         (page.entries.len(), page.next, directory.directory.nlink),
@@ -6325,7 +6326,7 @@ fn daemon_backend_forwards_empty_and_missing_queries_without_whole_views() {
     );
     assert_eq!(
         backend
-            .overlay_directory(std::slice::from_ref(&missing))
+            .overlay_directory(std::slice::from_ref(&missing), None)
             .err(),
         Some(WriteError::Missing)
     );

@@ -30,19 +30,6 @@ fn key(parts: &[&[u8]]) -> PathKey {
     parts.iter().map(|part| part.to_vec()).collect()
 }
 
-fn node(parts: &[&[u8]], kind: NodeKind, size: u64) -> crate::OverlayNode {
-    crate::OverlayNode {
-        path: parts
-            .iter()
-            .map(|part| Name::new(part.to_vec()).unwrap())
-            .collect(),
-        kind,
-        size,
-        exec: false,
-        stage: None,
-    }
-}
-
 /// Runs a fixture action with the adapter state present under the gate.
 pub(super) fn with<R>(
     fs: &GranaryFs<MutableBackend>,
@@ -1467,6 +1454,55 @@ fn strict_new_names_answer_etimedout() {
             false,
         )
     );
+}
+
+// Catches a PLUS listing that failed after its first page and still counts as
+// never listed: its accepted entries were delivered, so offset 0 is a rewind.
+// A plain listing that failed delivered nothing, so offset 0 starts it again.
+#[test]
+fn a_rewind_after_a_partial_plus_listing_is_a_boundary() {
+    for plus in [false, true] {
+        let boundary = Arc::new(RecordingBoundary::default());
+        let fs = boundary_adapter(true, &boundary);
+        for index in 0..300 {
+            make(
+                &fs,
+                1,
+                format!("child-{index:03}").as_bytes(),
+                NodeKind::File,
+            );
+        }
+        let fh = fs.opendir_handle(INodeNo::ROOT).unwrap();
+        let list = |sink: &mut LiveSink| {
+            if plus {
+                fs.directory_entries_plus_handle(1, fh, 0, sink)
+            } else {
+                fs.directory_entries_handle(1, fh, 0, sink)
+            }
+        };
+        fs.write_inner(|inner| {
+            inner.backend.page_changes = 3;
+            Ok(())
+        })
+        .unwrap();
+        let mut partial = LiveSink::default();
+        let failed = list(&mut partial).map_err(ReplyError::errno);
+        *boundary.outcome.lock().unwrap() = Some(crate::BoundaryOutcome::Unreachable);
+        let again = list(&mut LiveSink::default());
+        assert_eq!(
+            (failed, partial.plain.len() + partial.plus.len(), again),
+            (
+                Err(fuser::Errno::EAGAIN),
+                258,
+                if plus {
+                    Err(ReplyError::Backend(crate::MountError::Unreachable))
+                } else {
+                    Ok(())
+                },
+            ),
+            "plus={plus}"
+        );
+    }
 }
 
 // Catches mapping `BoundaryOutcome::Unreachable` to `Served` or `EIO` instead

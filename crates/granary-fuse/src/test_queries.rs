@@ -47,9 +47,11 @@ pub(crate) fn lookup(
     path(nodes, &child)
 }
 
+/// Begins a fixture directory observation with an exclusive child-name bound.
 pub(crate) fn directory(
     nodes: &BTreeMap<Vec<Name>, OverlayNode>,
     directory_path: &[Name],
+    after: Option<&Name>,
 ) -> Result<OverlayDirectory<Cursor>, WriteError> {
     let directory = path(nodes, directory_path)?;
     if directory.node.kind != NodeKind::Dir {
@@ -60,7 +62,7 @@ pub(crate) fn directory(
     Ok(OverlayDirectory {
         directory,
         parent: path(nodes, &parent)?,
-        cursor: (directory_path.to_vec(), None),
+        cursor: (directory_path.to_vec(), after.cloned()),
     })
 }
 

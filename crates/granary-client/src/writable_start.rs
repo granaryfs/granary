@@ -975,12 +975,13 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
     fn overlay_directory(
         &mut self,
         path: &[granary_core::manifest::Name],
+        after: Option<&granary_core::manifest::Name>,
     ) -> Result<granary_fuse::OverlayDirectory<Self::DirectoryCursor>, granary_fuse::WriteError>
     {
         self.check_mount_view()?;
         let result = self
             .mediator
-            .overlay_transaction(|o| o.query_directory(path))
+            .overlay_transaction(|o| o.query_directory(path, after))
             .map_err(|e| write_error(&e))
             .and_then(query_value)?;
         Ok(granary_fuse::OverlayDirectory {

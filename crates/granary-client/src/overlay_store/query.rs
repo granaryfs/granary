@@ -223,7 +223,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         })
     }
 
-    /// Begin a directory observation; a continuation is never a FUSE cookie.
+    /// Begin a directory observation whose children start strictly after `after`.
     /// # Errors
     /// Readiness, custody or sticky index-consistency failure.
     pub fn query_directory(
@@ -231,6 +231,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         store: &Store,
         ownership: &OwnershipStatus,
         path: &[Name],
+        after: Option<&Name>,
     ) -> Result<OverlayQuery<OverlayDirectoryQuery>, OverlayError> {
         self.query_ready(store, ownership, |s| {
             match directory(&s.namespace, path)? {
@@ -252,7 +253,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                     inode: s.namespace.query_entry(path)?.map(|e| e.inode),
                     incarnation: context.0,
                     revision: context.1,
-                    after: None,
+                    after: after.cloned(),
                 },
             }))
         })

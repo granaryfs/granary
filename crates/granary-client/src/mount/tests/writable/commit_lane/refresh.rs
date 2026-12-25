@@ -91,7 +91,7 @@ fn commit_lane_refresh_window_serves_queries_and_writes() {
     shutdown::wait_fired(&fixture.faults, "sync.commit", "landed_refresh");
     let mediator = fixture.ready.backend_for_test().shared_mediator().clone();
     let backend = fixture.ready.backend_for_test();
-    let directory = backend.overlay_directory(&[]).map(|_| ());
+    let directory = backend.overlay_directory(&[], None).map(|_| ());
     let lookup = backend
         .overlay_lookup(
             &[],

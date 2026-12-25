@@ -76,7 +76,7 @@ fn direct_mode_store_has_no_base_mover() {
             .overlay_lookup(&[], &name)
             .is_ok_and(|node| node.node.path == file),
     ));
-    let directory = backend.overlay_directory(&[]);
+    let directory = backend.overlay_directory(&[], None);
     sites.push((
         "overlay_directory",
         directory

@@ -90,7 +90,12 @@ fn oracle_nlink(f: &Fixture, path: &[Name]) -> u32 {
     .unwrap()
 }
 
+/// Compares indexed queries and bounded directory walks to the primary entries.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the point and page query controls share one primary-entry oracle"
+)]
 fn indexed_queries_match_primary_oracle_and_all_pages() {
     let mut f = fixture(521, 3);
     let primary = f.overlay.namespace.entries.clone();
@@ -128,15 +133,17 @@ fn indexed_queries_match_primary_oracle_and_all_pages() {
         routes[2] += 1;
     }
     assert_eq!(routes, [528; 3], "query route counts: {routes:?}");
-    for path in [
-        vec![],
-        vec![name("d")],
-        vec![name("empty")],
-        vec![name("d"), name("child-0000")],
+    for (path, after) in [
+        (vec![], None),
+        (vec![name("d")], None),
+        (vec![name("d")], Some(name("child-0255"))),
+        (vec![name("d")], Some(name("child-0255a"))),
+        (vec![name("empty")], None),
+        (vec![name("d"), name("child-0000")], None),
     ] {
         let observation = found(
             f.overlay
-                .query_directory(&f.store, &f.owner, &path)
+                .query_directory(&f.store, &f.owner, &path, after.as_ref())
                 .unwrap(),
         );
         assert_eq!(observation.directory.nlink, oracle_nlink(&f, &path));
@@ -163,10 +170,18 @@ fn indexed_queries_match_primary_oracle_and_all_pages() {
         }
         let expected: Vec<_> = primary
             .values()
-            .filter(|e| e.path.len() == path.len() + 1 && e.path.starts_with(&path))
+            .filter(|e| {
+                e.path.len() == path.len() + 1
+                    && e.path.starts_with(&path)
+                    && e.path.last() > after.as_ref()
+            })
             .cloned()
             .collect();
-        assert_eq!((actual, pages > 0), (expected, true), "directory {path:?}");
+        assert_eq!(
+            (actual, pages > 0),
+            (expected, true),
+            "directory {path:?} after {after:?}"
+        );
     }
     assert_eq!(
         f.overlay
@@ -186,7 +201,7 @@ fn indexed_queries_match_primary_oracle_and_all_pages() {
     );
     assert_eq!(
         f.overlay
-            .query_directory(&f.store, &f.owner, &[name("a")])
+            .query_directory(&f.store, &f.owner, &[name("a")], None)
             .unwrap(),
         OverlayQuery::NotDirectory
     );
@@ -219,8 +234,10 @@ fn indexed_query_work_is_directory_local_and_bounded() {
             (found(answer.unwrap()).entry.unwrap().path, work),
             (path, (0, 0, 1))
         );
-        let (answer, work) =
-            measure_query(|| f.overlay.query_directory(&f.store, &f.owner, &[name("d")]));
+        let (answer, work) = measure_query(|| {
+            f.overlay
+                .query_directory(&f.store, &f.owner, &[name("d")], None)
+        });
         let mut cursor = found(answer.unwrap()).cursor;
         assert_eq!(work, (0, 0, 1));
         for expected in [256, 256, 1] {
@@ -243,7 +260,11 @@ fn indexed_query_work_is_directory_local_and_bounded() {
 #[test]
 fn changed_page_context_is_retry_and_never_eof_or_poison() {
     let mut f = fixture(1, 0);
-    let observed = found(f.overlay.query_directory(&f.store, &f.owner, &[]).unwrap());
+    let observed = found(
+        f.overlay
+            .query_directory(&f.store, &f.owner, &[], None)
+            .unwrap(),
+    );
     f.overlay
         .namespace_record(
             &mut f.store,
@@ -262,7 +283,11 @@ fn changed_page_context_is_retry_and_never_eof_or_poison() {
         (actual, f.overlay.readiness()),
         (OverlayQuery::Changed, OverlayReadiness::Ready)
     );
-    let current = found(f.overlay.query_directory(&f.store, &f.owner, &[]).unwrap());
+    let current = found(
+        f.overlay
+            .query_directory(&f.store, &f.owner, &[], None)
+            .unwrap(),
+    );
     let page = found(
         f.overlay
             .query_children(&f.store, &f.owner, &current.cursor)
@@ -361,8 +386,10 @@ fn path_lookup_and_directory_faults_refuse_before_success() {
                 refusal(&mut f, answer);
             }
             "directory" => {
-                let (answer, _) =
-                    measure_query(|| f.overlay.query_directory(&f.store, &f.owner, &[name("d")]));
+                let (answer, _) = measure_query(|| {
+                    f.overlay
+                        .query_directory(&f.store, &f.owner, &[name("d")], None)
+                });
                 refusal(&mut f, answer);
             }
             _ => unreachable!(),
@@ -497,7 +524,7 @@ fn wrong_parent_page_reference_refuses_instead_of_false_rows() {
     let mut f = fixture(1, 0);
     let observation = found(
         f.overlay
-            .query_directory(&f.store, &f.owner, &[name("d")])
+            .query_directory(&f.store, &f.owner, &[name("d")], None)
             .unwrap(),
     );
     let valid = found(
@@ -554,7 +581,11 @@ fn primary_children(f: &Fixture, path: &[Name]) -> Vec<OverlayEntry> {
 
 fn queried_children(f: &mut Fixture, path: &[Name]) -> Vec<OverlayEntry> {
     let (observed, _) = measure_query(|| {
-        let observation = found(f.overlay.query_directory(&f.store, &f.owner, path).unwrap());
+        let observation = found(
+            f.overlay
+                .query_directory(&f.store, &f.owner, path, None)
+                .unwrap(),
+        );
         let page = found(
             f.overlay
                 .query_children(&f.store, &f.owner, &observation.cursor)
@@ -764,7 +795,7 @@ fn indexed_page_copy_bound_is_per_attempt_including_discarded_pages() {
             let ((owned, next), work) = measure_query(|| {
                 let directory = found(
                     f.overlay
-                        .query_directory(&f.store, &f.owner, &[name("d")])
+                        .query_directory(&f.store, &f.owner, &[name("d")], None)
                         .unwrap(),
                 );
                 let page = found(
@@ -1054,7 +1085,11 @@ fn cursor_lifecycle(route: &str) {
                 )
                 .unwrap();
         }
-        let before = found(f.overlay.query_directory(&f.store, &f.owner, &[]).unwrap());
+        let before = found(
+            f.overlay
+                .query_directory(&f.store, &f.owner, &[], None)
+                .unwrap(),
+        );
         assert!(
             matches!(
                 f.overlay.query_children(&f.store, &f.owner, &before.cursor),
@@ -1086,7 +1121,11 @@ fn cursor_lifecycle(route: &str) {
             }
             _ => unreachable!(),
         }
-        let after = found(f.overlay.query_directory(&f.store, &f.owner, &[]).unwrap());
+        let after = found(
+            f.overlay
+                .query_directory(&f.store, &f.owner, &[], None)
+                .unwrap(),
+        );
         assert_eq!(
             before.cursor.revision_for_test(),
             after.cursor.revision_for_test(),

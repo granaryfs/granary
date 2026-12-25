@@ -793,6 +793,7 @@ impl<R: RootStore + BinStore + Send + 'static> granary_fuse::MountBackend for Mo
     fn overlay_directory(
         &mut self,
         _path: &[granary_core::manifest::Name],
+        _after: Option<&granary_core::manifest::Name>,
     ) -> Result<granary_fuse::OverlayDirectory<()>, granary_fuse::WriteError> {
         Err(granary_fuse::WriteError::Unimplemented)
     }

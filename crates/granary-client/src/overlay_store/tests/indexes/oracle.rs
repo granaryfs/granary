@@ -91,7 +91,7 @@ pub(super) fn answers(f: &mut Fixture) -> Result<[usize; 5], &'static str> {
             .collect::<Vec<_>>();
         let observation = found(
             f.overlay
-                .query_directory(&f.store, &f.owner, &path)
+                .query_directory(&f.store, &f.owner, &path, None)
                 .map_err(|_| "directory refused")?,
         )?;
         let mut parent = path.clone();

@@ -82,6 +82,7 @@ impl MountBackend for TestBackend {
     fn overlay_directory(
         &mut self,
         _path: &[granary_core::manifest::Name],
+        _after: Option<&granary_core::manifest::Name>,
     ) -> Result<crate::OverlayDirectory<()>, crate::WriteError> {
         Err(crate::WriteError::Unimplemented)
     }
@@ -2113,6 +2114,7 @@ struct MutableBackend {
     attempt_child_rows: Vec<usize>,
     attempt_copy_starts: Vec<usize>,
     page_changes: usize,
+    page_io_at: Option<usize>,
     child_reply: ChildReply,
     view_error: Option<crate::WriteError>,
     failure: Option<(&'static str, crate::MountError)>,
@@ -2171,6 +2173,7 @@ impl MountBackend for MutableBackend {
     fn overlay_directory(
         &mut self,
         path: &[granary_core::manifest::Name],
+        after: Option<&granary_core::manifest::Name>,
     ) -> Result<crate::OverlayDirectory<Self::DirectoryCursor>, crate::WriteError> {
         self.inject("overlay_directory")
             .map_err(crate::WriteError::Backend)?;
@@ -2178,7 +2181,7 @@ impl MountBackend for MutableBackend {
             return Err(error);
         }
         self.attempt_copy_starts.push(crate::source::entry_copies());
-        let directory = crate::test_queries::directory(&self.nodes, path)?;
+        let directory = crate::test_queries::directory(&self.nodes, path, after)?;
         if matches!(self.child_reply, ChildReply::ExtraDirectoryCopy) {
             let _extra = directory.directory.node.clone();
         }
@@ -2195,6 +2198,9 @@ impl MountBackend for MutableBackend {
             return Err(error);
         }
         self.page_calls += 1;
+        if self.page_io_at == Some(self.page_calls) {
+            return Err(crate::WriteError::Backend(crate::MountError::Io));
+        }
         if cursor.1.is_some() && self.page_changes > 0 {
             self.page_changes -= 1;
             return Err(crate::WriteError::Backend(
@@ -3844,7 +3850,380 @@ fn writable_unbound_setter_owns_preparation_and_final_attributes() {
     fs.release_handle(fh, HandleKind::File).unwrap();
 }
 
-// Partial observations must not reach a sink or acquire PLUS credits.
+/// Builds a fixture node with validated names and no staged object.
+fn node(parts: &[&[u8]], kind: NodeKind, size: u64) -> crate::OverlayNode {
+    crate::OverlayNode {
+        path: parts
+            .iter()
+            .map(|part| Name::new(part.to_vec()).unwrap())
+            .collect(),
+        kind,
+        size,
+        exec: false,
+        stage: None,
+    }
+}
+
+/// Measures backend work and verifies the full name and cookie sequence under churn.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "all workloads share the same reply loop, counters and sequence assertions"
+)]
+fn writable_listing_work_is_linear() {
+    let mut samples = Vec::new();
+    let mut over_budget = 0;
+    for (count, workload) in [
+        (2048, 0),
+        (2048, 1),
+        (2048, 2),
+        (2048, 3),
+        (10, 0),
+        (100, 0),
+        (1000, 0),
+    ] {
+        let fs = mutable_adapter(true);
+        let directory = fs
+            .create_overlay(INodeNo::ROOT, b"dir", NodeKind::Dir, 0o755, None)
+            .unwrap()
+            .0
+            .ino;
+        let sibling = vec![Name::new(b"sibling".to_vec()).unwrap()];
+        let names: Vec<_> = (0..count)
+            .map(|index| format!("child-{index:04}").into_bytes())
+            .collect();
+        fs.write_inner(|inner| {
+            for name in &names {
+                let child = node(&[b"dir", name], NodeKind::File, 7);
+                inner.backend.nodes.insert(child.path.clone(), child);
+            }
+            let child = node(&[b"sibling"], NodeKind::File, 0);
+            inner.backend.nodes.insert(child.path.clone(), child);
+            Ok(())
+        })
+        .unwrap();
+        let fh = fs.opendir_handle(INodeNo(directory)).unwrap();
+        let mut listed = Vec::new();
+        let mut offset = 0;
+        let mut replies = 0;
+        let mut work = (0, 0, 0, 0);
+        loop {
+            if workload == 1 {
+                fs.write_inner(|inner| {
+                    inner.backend.nodes.get_mut(&sibling).unwrap().size += 1;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let mut sink = LiveSink {
+                capacity: Some(7),
+                ..LiveSink::default()
+            };
+            let page: Vec<_> = if replies % 2 == 0 {
+                fs.directory_entries_handle(directory, fh, offset, &mut sink)
+                    .unwrap();
+                sink.plain
+                    .into_iter()
+                    .map(|(_, _, name, next)| (name, next))
+                    .collect()
+            } else {
+                fs.directory_entries_plus_handle(directory, fh, offset, &mut sink)
+                    .unwrap();
+                sink.plus
+                    .into_iter()
+                    .map(|(_, name, next)| (name, next))
+                    .collect()
+            };
+            replies += 1;
+            let current = fs
+                .write_inner(|inner| {
+                    Ok((
+                        inner.backend.attempt_child_rows.len(),
+                        inner.backend.page_calls,
+                        inner.backend.lookup_queries,
+                        inner.backend.copied_child_rows,
+                    ))
+                })
+                .unwrap();
+            let pages = page.len().div_ceil(256) + 1;
+            if current.0 - work.0 > 1
+                || current.1 - work.1 > pages
+                || current.2 != work.2
+                || current.3 - work.3 > 256 * pages
+            {
+                over_budget += 1;
+            }
+            if workload == 3 && replies == 2 {
+                eprintln!(
+                    "deleted tail reply: {:?}",
+                    (
+                        current.0 - work.0,
+                        current.1 - work.1,
+                        current.2 - work.2,
+                        current.3 - work.3,
+                    )
+                );
+            }
+            work = current;
+            if page.is_empty() {
+                break;
+            }
+            assert!(
+                replies <= (count + 2_usize).div_ceil(7),
+                "listing must progress to EOF"
+            );
+            offset = page.last().unwrap().1;
+            if workload == 2 {
+                for (name, _) in &page {
+                    if name != b"." && name != b".." {
+                        fs.remove_overlay(INodeNo(directory), name, false).unwrap();
+                    }
+                }
+            }
+            listed.extend(page);
+            if workload == 3 {
+                fs.write_inner(|inner| {
+                    inner.backend.nodes.retain(|path, _| path.len() < 2);
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+        let expected: Vec<_> = [b".".to_vec(), b"..".to_vec()]
+            .into_iter()
+            .chain(names)
+            .take(if workload == 3 { 7 } else { count + 2 })
+            .zip(1..)
+            .collect();
+        assert_eq!(
+            (replies, listed),
+            (expected.len().div_ceil(7) + 1, expected)
+        );
+        samples.push(work);
+        fs.release_handle(fh, HandleKind::Directory).unwrap();
+    }
+    eprintln!("observations, pages, lookups, child copies: {samples:?}");
+    assert_eq!(over_budget, 0, "replies over the backend work bound");
+    assert_eq!(
+        samples,
+        [
+            (294, 294, 0, 70_418),
+            (294, 294, 0, 70_418),
+            (294, 294, 0, 70_418),
+            (2, 2, 0, 256),
+            (3, 3, 0, 15),
+            (16, 16, 0, 793),
+            (145, 145, 0, 32_091),
+        ]
+    );
+}
+
+/// Checks partial PLUS errors, retry, and the exact credit count for accepted and refused rows.
+#[test]
+fn writable_listing_plus_retries_from_last_accepted_cookie() {
+    for fault in [false, true] {
+        let (fs, dir, file, link) = live_fixture();
+        let last = b"z-253";
+        fs.write_inner(|inner| {
+            for index in 0..254 {
+                let child = node(&[format!("z-{index:03}").as_bytes()], NodeKind::File, 7);
+                inner.backend.nodes.insert(child.path.clone(), child);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let fh = fs.opendir_handle(INodeNo::ROOT).unwrap();
+        let mut dots = LiveSink {
+            capacity: Some(2),
+            ..LiveSink::default()
+        };
+        fs.directory_entries_handle(1, fh, 0, &mut dots).unwrap();
+        fs.write_inner(|inner| {
+            if fault {
+                inner.backend.page_io_at = Some(inner.backend.page_calls + 2);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut first = LiveSink {
+            capacity: Some(256),
+            ..LiveSink::default()
+        };
+        let result = fs
+            .directory_entries_plus_handle(1, fh, 2, &mut first)
+            .map_err(super::ReplyError::errno);
+        assert_eq!(first.plus.len(), 256);
+        assert_eq!(first.plus[0].0.ino, dir);
+        assert_eq!(first.plus[1].0.ino, file);
+        assert_eq!(first.plus[2].0.ino, link);
+        assert_eq!(first.plus.last().unwrap().2, 258);
+        assert_eq!(
+            result,
+            if fault {
+                Err(fuser::Errno::EIO)
+            } else {
+                Ok(())
+            }
+        );
+        fs.write_inner(|inner| {
+            assert_eq!(
+                inner.inodes.peek(&vec![last.to_vec()]),
+                None,
+                "unaccepted row has no credit"
+            );
+            for ino in [dir, file, link] {
+                inner.inodes.forget(ino, 1);
+                assert!(
+                    inner.inodes.resolve(ino).is_ok(),
+                    "accepted row added one credit"
+                );
+                inner.inodes.forget(ino, 1);
+                assert!(inner.inodes.resolve(ino).is_err());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut tail = LiveSink::default();
+        fs.directory_entries_plus_handle(1, fh, 258, &mut tail)
+            .unwrap();
+        assert_eq!(
+            tail.plus
+                .iter()
+                .map(|row| (row.1.as_slice(), row.2))
+                .collect::<Vec<_>>(),
+            [(last.as_slice(), 259)]
+        );
+        fs.release_handle(fh, HandleKind::Directory).unwrap();
+    }
+}
+
+/// Checks live metadata and stable cookies across mutations, an install and interleaved offsets.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the assertions replay cookies from one handle across a sequence of mutations"
+)]
+fn writable_listing_refreshes_after_changes_eof_and_rewind() {
+    let (fs, _, file, _) = live_fixture();
+    fs.create_overlay(INodeNo::ROOT, b"live-mid", NodeKind::File, 0o644, None)
+        .unwrap();
+    let fh = fs.opendir_handle(INodeNo::ROOT).unwrap();
+    let mut head = LiveSink {
+        capacity: Some(3),
+        ..LiveSink::default()
+    };
+    fs.directory_entries_handle(1, fh, 0, &mut head).unwrap();
+    let cookie = head.plain.last().unwrap().3;
+    assert_eq!(cookie, 3);
+    for size in [513, 1024] {
+        fs.setattr_overlay(INodeNo(file), None, Some(size), false, None)
+            .unwrap();
+        let mut reply = LiveSink {
+            capacity: Some(1),
+            ..LiveSink::default()
+        };
+        fs.directory_entries_plus_handle(1, fh, cookie, &mut reply)
+            .unwrap();
+        assert_eq!((reply.plus[0].0.size, reply.plus[0].2), (size, 4));
+    }
+    let mut seek = LiveSink {
+        capacity: Some(1),
+        ..LiveSink::default()
+    };
+    fs.directory_entries_handle(1, fh, 2, &mut seek).unwrap();
+    assert_eq!(
+        (seek.plain[0].2.as_slice(), seek.plain[0].3),
+        (b"live-dir".as_slice(), 3)
+    );
+    fs.rename_overlay(INodeNo::ROOT, b"live-link", INodeNo::ROOT, b"zzz-link", 0)
+        .unwrap();
+    fs.remove_overlay(INodeNo::ROOT, b"live-dir", true).unwrap();
+    fs.create_overlay(INodeNo::ROOT, b"aaa-file", NodeKind::File, 0o644, None)
+        .unwrap();
+    // Another reader rewinds while the first reader's next name is absent.
+    fs.remove_overlay(INodeNo::ROOT, b"live-file", false)
+        .unwrap();
+    let mut other = LiveSink::default();
+    fs.directory_entries_handle(1, fh, 0, &mut other).unwrap();
+    assert_eq!(
+        other
+            .plain
+            .iter()
+            .map(|row| row.2.as_slice())
+            .collect::<Vec<_>>(),
+        [
+            b".".as_slice(),
+            b"..",
+            b"aaa-file",
+            b"live-mid",
+            b"zzz-link"
+        ]
+    );
+    fs.create_overlay(INodeNo::ROOT, b"live-file", NodeKind::File, 0o644, None)
+        .unwrap();
+    for eof_cookie in [7, u64::MAX] {
+        let mut tail = LiveSink::default();
+        fs.directory_entries_plus_handle(1, fh, cookie, &mut tail)
+            .unwrap();
+        assert_eq!(
+            tail.plus
+                .iter()
+                .map(|(_, name, next)| (name.as_slice(), *next))
+                .collect::<Vec<_>>(),
+            [
+                (b"live-file".as_slice(), 4),
+                (b"live-mid", 6),
+                (b"zzz-link", 7)
+            ],
+        );
+        let mut eof = LiveSink::default();
+        fs.directory_entries_handle(1, fh, eof_cookie, &mut eof)
+            .unwrap();
+        assert!(eof.plain.is_empty());
+    }
+    fs.write_inner(|inner| {
+        assert_eq!(inner.inodes.peek(&vec![b"live-link".to_vec()]), None);
+        assert_eq!(inner.inodes.peek(&vec![b"live-dir".to_vec()]), None);
+        Ok(())
+    })
+    .unwrap();
+    fs.view_handle()
+        .try_install(|backend, adapter| {
+            let path = vec![Name::new(b"live-file".to_vec()).unwrap()];
+            backend.nodes.get_mut(&path).unwrap().size = 17;
+            adapter.rekey(
+                &[(super::write::path_key(&path), true)],
+                &|_| None,
+                std::time::SystemTime::UNIX_EPOCH,
+            );
+        })
+        .map_err(|(error, _)| error)
+        .unwrap();
+    let mut installed = LiveSink {
+        capacity: Some(1),
+        ..LiveSink::default()
+    };
+    fs.directory_entries_plus_handle(1, fh, cookie, &mut installed)
+        .unwrap();
+    assert_eq!((installed.plus[0].0.size, installed.plus[0].2), (17, 4));
+    fs.create_overlay(
+        INodeNo::ROOT,
+        b"fresh-on-rewind",
+        NodeKind::File,
+        0o644,
+        None,
+    )
+    .unwrap();
+    let mut rewound = LiveSink::default();
+    fs.directory_entries_handle(1, fh, 0, &mut rewound).unwrap();
+    assert_eq!(
+        rewound.plain.iter().map(|row| row.3).collect::<Vec<_>>(),
+        [1, 2, 5, 8, 4, 6, 7]
+    );
+    fs.release_handle(fh, HandleKind::Directory).unwrap();
+}
+
+/// Checks that page retries resume after the offered prefix and stay bounded.
 #[test]
 fn writable_listing_restarts_partial_pages_and_exhausts_three_attempts() {
     let mut cases = 0;
@@ -3888,42 +4267,58 @@ fn writable_listing_restarts_partial_pages_and_exhausts_three_attempts() {
                     Ok((
                         i.backend.page_calls,
                         i.inodes.resident_count(),
-                        i.directory_cursors.get(&u64::from(fh)).unwrap().len(),
+                        i.directory_cursors.get(&u64::from(fh)).unwrap().is_empty(),
                     ))
                 })
                 .unwrap();
-            let offered = if plus {
-                sink.plus.len()
+            let names: Vec<_> = if plus {
+                sink.plus.into_iter().map(|row| row.1).collect()
             } else {
-                sink.plain.len()
+                sink.plain.into_iter().map(|row| row.2).collect()
             };
             let expected = if changes == 3 {
-                (Err(fuser::Errno::EAGAIN), 0, (6, 1, 0))
+                (
+                    Err(fuser::Errno::EAGAIN),
+                    258,
+                    (4, if plus { 257 } else { 1 }, !plus),
+                )
             } else {
                 (
                     Ok(()),
                     515,
-                    (changes * 2 + 3, if plus { 514 } else { 1 }, 515),
+                    (changes + 3, if plus { 514 } else { 1 }, false),
                 )
             };
             assert_eq!(
-                (result, offered, actual),
+                (result, names.len(), actual),
                 expected,
                 "listing plus={plus}, context changes={changes}"
             );
             if changes < 3 {
-                let names: Vec<_> = if plus {
-                    sink.plus.iter().map(|r| r.1.clone()).collect()
-                } else {
-                    sink.plain.iter().map(|r| r.2.clone()).collect()
-                };
                 assert_eq!(
-                    (
-                        names.first().unwrap().as_slice(),
-                        names.last().unwrap().as_slice()
-                    ),
-                    (b".".as_slice(), b"child-0512".as_slice())
+                    names,
+                    [b".".to_vec(), b"..".to_vec()]
+                        .into_iter()
+                        .chain((0..513).map(|index| format!("child-{index:04}").into_bytes()))
+                        .collect::<Vec<_>>()
                 );
+            } else if !plus {
+                let mut unknown = LiveSink::default();
+                fs.directory_entries_handle(1, fh, u64::MAX, &mut unknown)
+                    .unwrap();
+                assert!(
+                    unknown.plain.is_empty(),
+                    "a cookie never given has no position"
+                );
+                let mut resumed = LiveSink::default();
+                fs.directory_entries_handle(1, fh, 258, &mut resumed)
+                    .unwrap();
+                assert_eq!(resumed.plain.len(), 257);
+                assert_eq!(resumed.plain[0].2, b"child-0256");
+                let mut retry = LiveSink::default();
+                fs.directory_entries_handle(1, fh, 0, &mut retry).unwrap();
+                assert_eq!(retry.plain.len(), 515);
+                assert_eq!(retry.plain[257].3, 258);
             }
             fs.release_handle(fh, HandleKind::Directory).unwrap();
             cases += 1;
@@ -3933,7 +4328,7 @@ fn writable_listing_restarts_partial_pages_and_exhausts_three_attempts() {
 }
 
 #[test]
-fn writable_listing_io_fault_never_retries_or_offers_rows() {
+fn writable_listing_first_page_fault_never_retries_or_offers_rows() {
     let mut cases = 0;
     for plus in [false, true] {
         for fault in [false, true] {
@@ -3971,14 +4366,14 @@ fn writable_listing_io_fault_never_retries_or_offers_rows() {
                     Ok((
                         i.backend.failures_seen,
                         i.inodes.resident_count(),
-                        i.directory_cursors.get(&u64::from(fh)).unwrap().len(),
+                        i.directory_cursors.get(&u64::from(fh)).unwrap().is_empty(),
                     ))
                 })
                 .unwrap();
             let expected = if fault {
-                (Err(fuser::Errno::EIO), 0, (1, 1, 0))
+                (Err(fuser::Errno::EIO), 0, (1, 1, true))
             } else {
-                (Ok(()), 3, (0, if plus { 2 } else { 1 }, 3))
+                (Ok(()), 3, (0, if plus { 2 } else { 1 }, false))
             };
             assert_eq!(
                 (result, sink.plain.len() + sink.plus.len(), actual),
@@ -4033,14 +4428,14 @@ fn writable_listing_malformed_child_refuses_before_cookie_publication() {
                     Ok((
                         i.backend.page_calls,
                         i.inodes.resident_count(),
-                        i.directory_cursors.get(&u64::from(fh)).unwrap().len(),
+                        i.directory_cursors.get(&u64::from(fh)).unwrap().is_empty(),
                     ))
                 })
                 .unwrap();
             let expected = if malformed {
-                (Err(fuser::Errno::EIO), 0, (1, 1, 0))
+                (Err(fuser::Errno::EIO), 0, (1, 1, true))
             } else {
-                (Ok(()), 3, (1, if plus { 2 } else { 1 }, 3))
+                (Ok(()), 3, (1, if plus { 2 } else { 1 }, false))
             };
             assert_eq!(
                 (result, sink.plain.len() + sink.plus.len(), actual),
@@ -4130,12 +4525,14 @@ fn writable_live_access_follows_exec_changes() {
     );
 }
 
+/// Checks that plain replies resume on the same handle without taking lookup credits.
 #[test]
 fn writable_live_plain_listing_uses_current_namespace_without_credits() {
     let (fs, dir, file, link) = live_fixture();
     let before = fs.write_inner(|i| Ok(i.inodes.resident_count())).unwrap();
+    let fh = fs.opendir_handle(INodeNo::ROOT).unwrap();
     let mut sink = LiveSink::default();
-    fs.directory_entries(1, 0, &mut sink)
+    fs.directory_entries_handle(1, fh, 0, &mut sink)
         .map_err(super::ReplyError::errno)
         .unwrap();
     assert_eq!(
@@ -4156,11 +4553,12 @@ fn writable_live_plain_listing_uses_current_namespace_without_credits() {
         before
     );
     let mut resumed = LiveSink::default();
-    fs.directory_entries(1, 3, &mut resumed)
+    fs.directory_entries_handle(1, fh, 3, &mut resumed)
         .map_err(super::ReplyError::errno)
         .unwrap();
     assert_eq!(resumed.plain.len(), 2);
     assert_eq!(resumed.plain.first().unwrap().2, b"live-file");
+    fs.release_handle(fh, HandleKind::Directory).unwrap();
 }
 
 #[test]
@@ -4214,6 +4612,7 @@ fn writable_live_opendir_refuses_a_regular_file_without_a_handle_hold() {
     .unwrap();
 }
 
+/// Checks dot, accepted and refused credits and the visibility of their cookies.
 #[test]
 fn writable_live_plus_full_rolls_back_only_the_unoffered_credit() {
     let (fs, dir, file, link) = live_fixture();
@@ -4225,11 +4624,12 @@ fn writable_live_plus_full_rolls_back_only_the_unoffered_credit() {
         Ok(())
     })
     .unwrap();
+    let fh = fs.opendir_handle(INodeNo::ROOT).unwrap();
     let mut sink = LiveSink {
         capacity: Some(3),
         ..LiveSink::default()
     };
-    fs.directory_entries_plus(1, 0, &mut sink)
+    fs.directory_entries_plus_handle(1, fh, 0, &mut sink)
         .map_err(super::ReplyError::errno)
         .unwrap();
     assert_eq!(
@@ -4256,8 +4656,14 @@ fn writable_live_plus_full_rolls_back_only_the_unoffered_credit() {
         Ok(())
     })
     .unwrap();
+    let mut unknown = LiveSink::default();
+    fs.directory_entries_handle(1, fh, 4, &mut unknown).unwrap();
+    assert!(
+        unknown.plain.is_empty(),
+        "the refused cookie was never handed out"
+    );
     let mut plain = LiveSink::default();
-    fs.directory_entries(1, 2, &mut plain)
+    fs.directory_entries_handle(1, fh, 2, &mut plain)
         .map_err(super::ReplyError::errno)
         .unwrap();
     assert_eq!(
@@ -4275,7 +4681,7 @@ fn writable_live_plus_full_rolls_back_only_the_unoffered_credit() {
         1
     );
     let mut resumed = LiveSink::default();
-    fs.directory_entries_plus(1, 3, &mut resumed)
+    fs.directory_entries_plus_handle(1, fh, 3, &mut resumed)
         .map_err(super::ReplyError::errno)
         .unwrap();
     assert_eq!(
@@ -4286,6 +4692,7 @@ fn writable_live_plus_full_rolls_back_only_the_unoffered_credit() {
             .collect::<Vec<_>>(),
         [(b"live-file".as_slice(), 4), (b"live-link", 5)]
     );
+    fs.release_handle(fh, HandleKind::Directory).unwrap();
 }
 
 #[test]
@@ -4999,8 +5406,16 @@ fn writable_guard_live_parents_detachment_dots_and_resume() {
         Err(fuser::Errno::EISDIR),
         "directory resize refuses before preparation"
     );
+    let fh = fs.opendir_handle(INodeNo::ROOT).unwrap();
+    let mut head = LiveSink {
+        capacity: Some(3),
+        ..LiveSink::default()
+    };
+    fs.directory_entries_handle(1, fh, 0, &mut head).unwrap();
     let mut resumed = LiveSink::default();
-    fs.directory_entries_plus(1, 3, &mut resumed).unwrap();
+    fs.directory_entries_plus_handle(1, fh, head.plain.last().unwrap().3, &mut resumed)
+        .unwrap();
+    fs.release_handle(fh, HandleKind::Directory).unwrap();
     assert_eq!(
         (
             resumed.plus.len(),
@@ -5441,32 +5856,7 @@ impl<B: MountBackend> GranaryFs<B> {
     }
 }
 
-#[test]
-fn writable_directory_cookie_exhaustion_refuses_without_reuse() {
-    let fs = mutable_adapter(true);
-    let fh = fs.opendir_handle(INodeNo::ROOT).unwrap();
-    fs.write_inner(|inner| {
-        inner
-            .directory_cursors
-            .get_mut(&u64::from(fh))
-            .unwrap()
-            .insert(b".".to_vec(), u64::MAX);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(
-        fs.directory_entries_handle(1, fh, 0, &mut LiveSink::default())
-            .map_err(super::ReplyError::errno),
-        Err(fuser::Errno::EOVERFLOW)
-    );
-    assert_eq!(
-        fs.directory_entries_plus_handle(1, fh, 0, &mut LiveSink::default())
-            .map_err(super::ReplyError::errno),
-        Err(fuser::Errno::EOVERFLOW)
-    );
-}
-
-// Discarded pages are owned by their attempt even when no row reaches a sink.
+/// Measures owned rows and directory attributes for each observation, including retries.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -5541,21 +5931,22 @@ fn writable_listing_copy_bound_counts_each_attempt_owned_rows() {
             } else {
                 sink.plain.len()
             };
-            let mut expected_attempts = vec![256; changes.min(3)];
-            if changes < 3 {
-                expected_attempts.push(513);
-            }
+            let expected_attempts = match changes {
+                0 => vec![513],
+                1 => vec![256, 257],
+                2 => vec![256, 0, 257],
+                _ => vec![256, 0, 0],
+            };
             let expected = if changes == 3 {
-                (Err(fuser::Errno::EAGAIN), 0, 768, 6)
+                (Err(fuser::Errno::EAGAIN), 258, 256, 4)
             } else {
-                (Ok(()), 515, 513 + changes * 256, 3 + changes * 2)
+                (Ok(()), 515, 513, 3 + changes)
             };
             assert_eq!(
                 ((result, offered, copied, pages), &attempts, whole_views),
                 (expected, &expected_attempts, 0),
                 "listing plus={plus}, context changes={changes}"
             );
-            // Directory and parent copies are the only entries beyond owned children.
             let per_attempt: Vec<_> = attempts
                 .iter()
                 .zip(measured_copies)
@@ -5721,6 +6112,7 @@ fn writable_creation_and_detach_query_sequences_are_bounded() {
     );
 }
 
+/// Checks that malformed pages produce one failure and contribute no rows.
 fn malformed_backend_row(fault: ChildReply) {
     let mut cases = 0;
     for plus in [false, true] {
@@ -5771,7 +6163,11 @@ fn malformed_backend_row(fault: ChildReply) {
             } else {
                 (
                     Err(fuser::Errno::EIO),
-                    0,
+                    if matches!(fault, ChildReply::Repeated) {
+                        258
+                    } else {
+                        0
+                    },
                     crate::CallbackOutcome::Failed(crate::MountError::Io),
                 )
             };

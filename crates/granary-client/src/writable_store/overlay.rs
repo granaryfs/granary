@@ -393,14 +393,15 @@ impl<P: OverlayIo> WritableOverlay<'_, P> {
     ) -> Result<OverlayQuery<bool>, OverlayError> {
         self.run(|o, s, p| o.query_has_children(s, p, path))
     }
-    /// Start a revision-bound directory observation.
+    /// Start a revision-bound directory observation whose children start strictly after `after`.
     /// # Errors
     /// Readiness, custody or index-consistency failure.
     pub fn query_directory(
         &mut self,
         path: &[granary_core::manifest::Name],
+        after: Option<&granary_core::manifest::Name>,
     ) -> Result<OverlayQuery<OverlayDirectoryQuery>, OverlayError> {
-        self.run(|o, s, p| o.query_directory(s, p, path))
+        self.run(|o, s, p| o.query_directory(s, p, path, after))
     }
     /// Copy one bounded page under its original observation.
     /// # Errors

@@ -20,7 +20,8 @@ fn query(f: &mut Fixture, callback: Callback, inode: u64) -> Result<(), OverlayE
         Callback::Getattr => f.overlay.query_path(&f.store, &f.owner, &path)?,
         Callback::Readdir | Callback::Readdirplus => {
             let OverlayQuery::Found(directory) =
-                f.overlay.query_directory(&f.store, &f.owner, &names("d"))?
+                f.overlay
+                    .query_directory(&f.store, &f.owner, &names("d"), None)?
             else {
                 panic!("fixture directory must exist")
             };

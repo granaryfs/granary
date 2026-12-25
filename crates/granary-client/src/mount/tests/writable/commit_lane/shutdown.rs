@@ -1994,7 +1994,7 @@ fn latch_never_gates_a_read() {
     let outcome = begin_on_thread(&controller);
     wait_fired(&fixture.faults, "sync.commit", "before_submit");
     let backend = fixture.ready.backend_for_test();
-    let directory = backend.overlay_directory(&[]);
+    let directory = backend.overlay_directory(&[], None);
     let served = (
         backend
             .overlay_lookup(

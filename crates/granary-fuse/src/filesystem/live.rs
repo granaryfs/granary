@@ -3,6 +3,9 @@
 
 //! Current namespace queries and directory credits under the adapter gate.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use super::{Bent, GranaryFs, MountInner, ReplyError, to_file_type};
 use crate::{
     DirPlusSink, DirSink, MountBackend, MountError, OverlayMetadata, SinkOutcome, WriteError, errno,
@@ -10,46 +13,111 @@ use crate::{
 use fuser::INodeNo;
 use granary_core::manifest::Name;
 
-fn directory_rows<B: MountBackend>(
-    backend: &mut B,
-    path: &[Name],
-) -> Result<Vec<(Vec<u8>, OverlayMetadata)>, ReplyError> {
-    for _ in 0..3 {
-        let observation = backend.overlay_directory(path).map_err(ReplyError::from)?;
-        let mut rows = vec![
-            (b".".to_vec(), observation.directory),
-            (b"..".to_vec(), observation.parent),
-        ];
-        let mut cursor = observation.cursor;
-        let mut previous: Option<Name> = None;
-        loop {
-            let page = match backend.overlay_children(&cursor) {
-                Ok(page) => page,
-                Err(WriteError::Backend(MountError::PlanningExhausted)) => break,
-                Err(error) => return Err(error.into()),
-            };
-            if page.entries.is_empty() && page.next.is_some() {
-                return Err(fuser::Errno::EIO.into());
-            }
-            for child in page.entries {
-                let (name, parent) = child.node.path.split_last().ok_or(fuser::Errno::EIO)?;
-                if parent != path || previous.as_ref().is_some_and(|last| name <= last) {
-                    return Err(fuser::Errno::EIO.into());
-                }
-                previous = Some(name.clone());
-                rows.push((name.as_bytes().to_vec(), child));
-            }
-            if let Some(next) = page.next {
-                cursor = next;
-            } else {
-                return Ok(rows);
-            }
-        }
-    }
-    Err(WriteError::Backend(MountError::PlanningExhausted).into())
+const FIRST_CHILD_COOKIE: u64 = 3;
+
+/// Name positions of the cookies given to accepted rows, retained until release.
+#[derive(Debug, Default)]
+pub(super) struct DirectoryListing {
+    listed: bool,
+    names: Vec<Arc<Name>>,
+    cookies: BTreeMap<Arc<Name>, u64>,
 }
 
-type CookieRow<'a> = (u64, Vec<u8>, &'a OverlayMetadata);
+impl DirectoryListing {
+    /// Whether no reply of the handle has listed anything yet.
+    pub(super) fn is_empty(&self) -> bool {
+        !self.listed
+    }
+
+    /// Resolves a child cookie to its exclusive name bound.
+    fn name(&self, cookie: u64) -> Option<&Name> {
+        let index = usize::try_from(cookie.checked_sub(FIRST_CHILD_COOKIE)?).ok()?;
+        self.names.get(index).map(Arc::as_ref)
+    }
+
+    /// Offers pages only as needed, resuming after the last accepted name on context changes.
+    fn list<B: MountBackend>(
+        &mut self,
+        inner: &mut MountInner<B>,
+        path: &[Name],
+        mut offset: u64,
+        mut offer: impl FnMut(
+            &mut MountInner<B>,
+            u64,
+            &[u8],
+            &OverlayMetadata,
+        ) -> Result<SinkOutcome, ReplyError>,
+    ) -> Result<(), ReplyError> {
+        // An unissued child cookie has no name position and reads as EOF.
+        if offset >= FIRST_CHILD_COOKIE && self.name(offset).is_none() {
+            return Ok(());
+        }
+        // A pass is ordered by name. Insertions behind its current position
+        // are visible on rewind or a new open.
+        'observation: for _ in 0..3 {
+            let observation = inner.backend.overlay_directory(path, self.name(offset))?;
+            let mut cursor = observation.cursor;
+            loop {
+                let page = match inner.backend.overlay_children(&cursor) {
+                    Ok(page) => page,
+                    Err(WriteError::Backend(MountError::PlanningExhausted)) => {
+                        continue 'observation;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if page.entries.is_empty() && page.next.is_some() {
+                    return Err(fuser::Errno::EIO.into());
+                }
+                let mut previous = self.name(offset);
+                for row in &page.entries {
+                    let (name, parent) = row.node.path.split_last().ok_or(fuser::Errno::EIO)?;
+                    if parent != path || previous.is_some_and(|last| name <= last) {
+                        return Err(fuser::Errno::EIO.into());
+                    }
+                    previous = Some(name);
+                }
+
+                for (cookie, name, metadata) in [
+                    (1, b".".as_slice(), &observation.directory),
+                    (2, b"..".as_slice(), &observation.parent),
+                ] {
+                    if offset < cookie {
+                        if offer(inner, cookie, name, metadata)? == SinkOutcome::Full {
+                            return Ok(());
+                        }
+                        offset = cookie;
+                    }
+                }
+                for row in &page.entries {
+                    let name = row.node.path.last().ok_or(fuser::Errno::EIO)?;
+                    let known = self.cookies.get(name).copied();
+                    let cookie = match known {
+                        Some(cookie) => cookie,
+                        None => u64::try_from(self.names.len())
+                            .ok()
+                            .and_then(|count| count.checked_add(FIRST_CHILD_COOKIE))
+                            .ok_or(fuser::Errno::EOVERFLOW)?,
+                    };
+                    if offer(inner, cookie, name.as_bytes(), row)? == SinkOutcome::Full {
+                        return Ok(());
+                    }
+                    if known.is_none() {
+                        let name = Arc::new(name.clone());
+                        self.names.push(Arc::clone(&name));
+                        self.cookies.insert(name, cookie);
+                    }
+                    offset = cookie;
+                }
+
+                let Some(next) = page.next else {
+                    return Ok(());
+                };
+                cursor = next;
+            }
+        }
+        Err(MountError::PlanningExhausted.into())
+    }
+}
 
 impl<B: MountBackend> GranaryFs<B> {
     /// Resolves an attached inode to its validated path components.
@@ -61,6 +129,7 @@ impl<B: MountBackend> GranaryFs<B> {
         super::write::names(path)
     }
 
+    /// Resolves one live child and takes its kernel lookup credit.
     pub(super) fn lookup_overlay(
         &self,
         inner: &mut MountInner<B>,
@@ -99,38 +168,37 @@ impl<B: MountBackend> GranaryFs<B> {
         Ok(self.node_attr(inner, node, ino, metadata.nlink))
     }
 
-    fn directory_cookie_rows<'a>(
+    /// Uses the handle's cookies to serve one reply under the adapter gate.
+    fn list_overlay_rows(
         inner: &mut MountInner<B>,
         ino: u64,
         fh: u64,
-        directory: &'a [(Vec<u8>, OverlayMetadata)],
-    ) -> Result<Vec<CookieRow<'a>>, ReplyError> {
+        offset: u64,
+        offer: impl FnMut(
+            &mut MountInner<B>,
+            u64,
+            &[u8],
+            &OverlayMetadata,
+        ) -> Result<SinkOutcome, ReplyError>,
+    ) -> Result<(), ReplyError> {
+        let path = Self::live_path(inner, ino)?;
         if !inner
             .handles
             .matches(fh, ino, granary_vfs::HandleKind::Directory)
         {
             return Err(fuser::Errno::EBADF.into());
         }
-        let cursor = inner
+        let mut listing = inner
             .directory_cursors
-            .get_mut(&fh)
+            .remove(&fh)
             .ok_or(fuser::Errno::EBADF)?;
-        let mut next = cursor.values().copied().max().unwrap_or(0);
-        let mut rows = Vec::new();
-        for (name, node) in directory {
-            let cookie = if let Some(cookie) = cursor.get(name) {
-                *cookie
-            } else {
-                next = next.checked_add(1).ok_or(fuser::Errno::EOVERFLOW)?;
-                cursor.insert(name.clone(), next);
-                next
-            };
-            rows.push((cookie, name.clone(), node));
-        }
-        rows.sort_by_key(|row| row.0);
-        Ok(rows)
+        let result = listing.list(inner, &path, offset, offer);
+        listing.listed |= result.is_ok();
+        inner.directory_cursors.insert(fh, listing);
+        result
     }
 
+    /// Offers live names without taking kernel lookup credits.
     pub(super) fn list_overlay<S: DirSink>(
         inner: &mut MountInner<B>,
         ino: u64,
@@ -138,25 +206,17 @@ impl<B: MountBackend> GranaryFs<B> {
         offset: u64,
         sink: &mut S,
     ) -> Result<(), ReplyError> {
-        let path = Self::live_path(inner, ino)?;
-        let directory = directory_rows(&mut inner.backend, &path)?;
-        let rows = Self::directory_cookie_rows(inner, ino, fh, &directory)?;
-        for (next, name, metadata) in rows {
+        Self::list_overlay_rows(inner, ino, fh, offset, |inner, next, name, metadata| {
             let node = &metadata.node;
-            if next <= offset {
-                continue;
-            }
             let child = inner
                 .inodes
                 .peek(&super::write::path_key(&node.path))
                 .unwrap_or(0);
-            if sink.offer(child, to_file_type(node.kind), &name, next) == SinkOutcome::Full {
-                break;
-            }
-        }
-        Ok(())
+            Ok(sink.offer(child, to_file_type(node.kind), name, next))
+        })
     }
 
+    /// Offers live names and credits only the PLUS entries accepted by the sink.
     pub(super) fn list_overlay_plus<S: DirPlusSink>(
         &self,
         inner: &mut MountInner<B>,
@@ -165,37 +225,36 @@ impl<B: MountBackend> GranaryFs<B> {
         offset: u64,
         sink: &mut S,
     ) -> Result<(), ReplyError> {
-        let path = Self::live_path(inner, ino)?;
-        let directory = directory_rows(&mut inner.backend, &path)?;
-        let rows = Self::directory_cookie_rows(inner, ino, fh, &directory)?;
-        for (next, name, metadata) in rows {
-            let node = &metadata.node;
-            if next <= offset {
-                continue;
-            }
-            let nlink = metadata.nlink;
-            let dot = name == b"." || name == b"..";
-            let key = super::write::path_key(&node.path);
-            let child = if dot {
-                inner.inodes.peek(&key).unwrap_or(0)
-            } else {
-                inner
-                    .inodes
-                    .lookup(key, self.snapshot.manifest_root(), node.kind)
-                    .map_err(errno)?
-                    .0
-            };
-            // Raw attributes are bent exactly once by the terminal PLUS sink.
-            // The time is read here: the sink cannot retake the held gate.
-            let attr = self.node_raw_attr(inner, node, child, nlink);
-            let time = Self::node_time(inner, node, child);
-            if sink.offer_timed(attr, time, &name, next) == SinkOutcome::Full {
-                if !dot {
+        let mut added = false;
+        let result =
+            Self::list_overlay_rows(inner, ino, fh, offset, |inner, next, name, metadata| {
+                let node = &metadata.node;
+                let dot = next < FIRST_CHILD_COOKIE;
+                let key = super::write::path_key(&node.path);
+                let child = if dot {
+                    inner.inodes.peek(&key).unwrap_or(0)
+                } else {
+                    inner
+                        .inodes
+                        .lookup(key, self.snapshot.manifest_root(), node.kind)
+                        .map_err(errno)?
+                        .0
+                };
+                // Raw attributes are bent exactly once by the terminal PLUS sink.
+                // The time is read here: the sink cannot retake the held gate.
+                let attr = self.node_raw_attr(inner, node, child, metadata.nlink);
+                let time = Self::node_time(inner, node, child);
+                let outcome = sink.offer_timed(attr, time, name, next);
+                if outcome == SinkOutcome::Full && !dot {
                     inner.inodes.forget(child, 1);
                 }
-                break;
-            }
+                added |= outcome == SinkOutcome::Added;
+                Ok(outcome)
+            });
+        // A PLUS reply delivers its accepted entries even when a later page fails.
+        if added && let Some(listing) = inner.directory_cursors.get_mut(&fh) {
+            listing.listed = true;
         }
-        Ok(())
+        result
     }
 }
