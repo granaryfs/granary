@@ -3591,14 +3591,14 @@ fn detach_failure_class(error: &granary_fuse::UnmountError) -> granary_client::F
 /// refuses that case because its result feeds a PRIVILEGED `umount2(2)`
 /// call, and a symlinked ancestor is a TOCTOU vector for redirecting
 /// it — that function's own "path guard" doc section. This function's
-/// result never reaches a syscall; it is only ever compared, byte for
-/// byte, against `findmnt`'s own TARGET column, which is itself a fully
-/// resolved absolute path. Using the canonical parent unconditionally is
-/// what makes THAT comparison correct; refusing here would buy no
-/// additional safety (the actual detach is independently guarded by
-/// `resolve_target`'s own check, immediately before the privileged call)
-/// and would only make ordinary use through a symlinked ancestor
-/// mismatch verification instead.
+/// result is compared, byte for byte, against `findmnt`'s own TARGET
+/// column, which is itself a fully resolved absolute path. It is also the
+/// daemon's fallback unmount target ([`DetachTarget`]), which
+/// `resolve_target` checks once, before the first unmount attempt and not
+/// before a helper's. Using the canonical parent unconditionally is what
+/// makes both work; refusing here would make ordinary use through a
+/// symlinked ancestor fail instead. A symlinked ancestor is followed here,
+/// so `resolve_target` does not see it.
 ///
 /// **REFUSES on failure rather than falling back to the argument AS
 /// GIVEN.** A fallback would be the fail-open shape this crate refuses

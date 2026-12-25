@@ -175,12 +175,13 @@ pub struct WireSnapshotRequest {
 /// connection tasks are resident on a runtime whose workers may be inside
 /// a poll that never yields, so a synchronous tracing sink under
 /// backpressure could block before the exit ever runs. The same argument
-/// binds the whole drain path — `serve` logs NOTHING once shutdown is
-/// observed, because a blocked write before the deadline is armed wedges
-/// shutdown one step earlier — so the exit CODE is the outcome's only
-/// record, by design. Dropping the runtime instead of exiting is worse
-/// still: its drop joins the workers, and a non-yielding poll holds it
-/// open forever.
+/// binds `serve` itself — it logs NOTHING once shutdown is observed,
+/// because a blocked write before the deadline is armed wedges shutdown
+/// one step earlier — so the exit CODE is the outcome's only record, by
+/// design. The connection tasks it waits for can still log, so the tracing
+/// subscriber must not block. Dropping the runtime instead of exiting is
+/// worse still: its drop joins the workers, and a non-yielding poll holds
+/// it open forever.
 ///
 /// `std::process::exit` runs no destructors and does not join the
 /// runtime. That is the point.

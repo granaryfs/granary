@@ -1040,6 +1040,9 @@ impl<P: OverlayIo> WritableStore<P> {
     pub(crate) fn recovery_stages(&self) -> Option<Vec<overlay_store::RecoveryStageRow>> {
         Some(self.overlay.as_ref()?.recovery_stages())
     }
+    /// Whether the selected publication is retained and not complete. This
+    /// loads the record, which writes it back with the next generation;
+    /// [`PublicationStore::observe_unsettled`] does not write.
     pub(crate) fn publication_unsettled(&mut self) -> Result<bool, CoordinationError> {
         Ok(self
             .store

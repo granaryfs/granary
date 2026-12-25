@@ -1108,6 +1108,9 @@ impl<P: OverlayIo> WritableStore<P> {
     }
 
     /// Publication evidence is bound to the carrier's exact signed root.
+    /// An empty root, or one that is already the overlay's base, is proved
+    /// without it. Otherwise this loads the record, which writes a selected
+    /// one back with the next generation.
     pub(crate) fn finish_publication_proved(&mut self) -> Result<bool, CoordinationError> {
         self.check()?;
         let root = &self.carrier.root;

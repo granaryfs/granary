@@ -112,9 +112,10 @@ macro_rules! statuses {
 }
 
 statuses! {
-    /// `200` — a stored object served (§5.4, §5.6, §5.7, §5.8), or a
+    /// `200` — a stored object served (§5.4, §5.6, §5.7, §5.8), a
     /// content-addressed `PUT` that found its object already present
-    /// (§5.1, §5.3).
+    /// (§5.1, §5.3), or a publish, volume status or intent operation
+    /// answered.
     Ok = 200;
     /// `201` — a novel object stored (§5.1, §5.3) or a seq created
     /// (§5.5).
@@ -142,8 +143,9 @@ statuses! {
     NotFound = 404;
     /// `405` — the method is not defined for this resource (§4.2).
     MethodNotAllowed = 405;
-    /// `409` — the seq is occupied (§5.5), or one of publish's five
-    /// refusals, each with its answer body (§5.11).
+    /// `409` — the seq is occupied (§5.5), one of publish's five
+    /// refusals, each with its answer body (§5.11), or a refused intent
+    /// operation.
     Conflict = 409;
     /// `413` — the body exceeds the cap for its object kind (§5a.1).
     ContentTooLarge = 413;
@@ -1465,7 +1467,7 @@ impl Outcome {
     }
 
     /// `409` + one of publish's five tokens, with its REQUIRED answer body
-    /// (§5.11, §8.3's one exception); `no-store`.
+    /// (§5.11, an exception to §8.3); `no-store`.
     #[must_use]
     pub fn publish_conflict(conflict: PublishConflict, answer: Vec<u8>) -> Self {
         Self {
@@ -1540,14 +1542,16 @@ impl Outcome {
 
     /// The `Content-Type`, present on exactly the responses that serve a
     /// representation: `GET meta`, `GET root`, `GET max-seq`, `GET hint`,
-    /// the bin `206`, the volume status's `200`, and publish's `200`,
-    /// `202` and `409`.
+    /// the bin `206`, the volume status's `200`, publish's `200`, `202`
+    /// and `409`, an intent operation's `200`, and an intent `409` that
+    /// carries a receipt.
     ///
     /// §11 fixes it per row and makes it a MUST on "every `2xx` response
     /// with a body", so it is carried on those rows whether or not the
     /// stored bytes happen to be empty — the row is what decides, not the
-    /// length. The bodyless successes (`201`, `204`, the `304`) and every
-    /// refusal carry none.
+    /// length. The bodyless successes (`201`, `204`, the `304`, and the
+    /// `200` of [`Self::already_present`]) and every other refusal carry
+    /// none.
     #[must_use]
     pub const fn content_type(&self) -> Option<ContentType> {
         self.content_type

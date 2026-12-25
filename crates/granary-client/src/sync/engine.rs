@@ -1034,7 +1034,7 @@ pub(crate) trait MountViewHook: Send + Sync {
 
     /// Close the view over a store that refuses its own reads, and collect
     /// its open inodes to revoke. `Ok` only when the close ran under the
-    /// gate; every earlier failure changes nothing.
+    /// gate; `ViewAdapterLost` does not prove that the view is still open.
     fn close(&self, error: CoordinationError, deadline: tokio::time::Instant) -> ViewInstall<'_>;
 }
 
@@ -1044,7 +1044,8 @@ pub(crate) type ViewInstall<'a, T = ()> =
     std::pin::Pin<Box<dyn Future<Output = (Result<T, CoordinationError>, Revocation)> + Send + 'a>>;
 
 /// How an adoption that ran to a verdict ended. An `Err` beside it is "no
-/// answer yet": nothing changed, and the same head may be tried again.
+/// answer yet": it does not prove that the view is unchanged, and the same
+/// head may be tried again.
 #[derive(Debug)]
 pub(crate) enum Adopted {
     /// The mount now serves the head.
@@ -1059,7 +1060,7 @@ pub(crate) enum Adopted {
         )]
         cause: CoordinationError,
     },
-    /// The view is closed and its held inodes are revoked.
+    /// The view is closed.
     Closed,
 }
 

@@ -581,7 +581,8 @@ impl AuthorityHandle {
 
     /// Submit a candidate (spec §3): its volume's worker answers it by the
     /// rules in order, and an accepted submission is answered only after
-    /// its decision record is durable. Every other answer writes nothing.
+    /// its decision record is durable. Every other answer writes nothing,
+    /// except [`Answer::Fenced`], after which the log may hold the record.
     /// A submission made after a stop is requested or the run has ended answers
     /// [`Answer::Stopped`] even for an unconfigured volume, unless fenced.
     ///
