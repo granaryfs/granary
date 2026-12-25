@@ -8,6 +8,7 @@ use super::*;
 use crate::PublicationJournal as _;
 pub(super) use crate::test_events::Events;
 use granary_core::manifest::{DirEntry, EntryKind, GrainRef, Name};
+use std::os::unix::fs::MetadataExt as _;
 
 pub(super) fn signer() -> SigningKey {
     SigningKey::from_seed(&[39; 32]).unwrap()
@@ -512,11 +513,19 @@ async fn selected_rebase_merge_keeps_a_persistently_short_extent_remote() {
     );
 }
 
-#[tokio::test]
+/// Creates the local object file of `id`, empty, in the store at `scratch`.
 #[expect(
     clippy::disallowed_methods,
-    reason = "test plants a corrupt regular CAS leaf to prove recovery's operator-actionable refusal"
+    reason = "tests create local object files directly on disk to exercise recovery's refusal of corrupt or unreadable ones"
 )]
+fn plant_object(scratch: &Scratch, id: GrainId) -> (std::path::PathBuf, std::fs::File) {
+    let path = crate::cache::object_path(&scratch.0, &id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    (path, file)
+}
+
+#[tokio::test]
 async fn recovery_corrupt_local_leaf_refuses_with_an_operator_remedy() {
     for (corrupt, rebased) in [(false, false), (true, false), (false, true), (true, true)] {
         let fx = Fixture::new().await;
@@ -530,10 +539,8 @@ async fn recovery_corrupt_local_leaf_refuses_with_an_operator_remedy() {
             let id = granary_core::root::decode_root(&prepared)
                 .unwrap()
                 .manifest_root;
-            let hex = id.digest_hex();
-            let fanout = scratch.0.join("objects").join(&hex[..2]);
-            std::fs::create_dir_all(&fanout).unwrap();
-            std::fs::write(fanout.join(hex), b"corrupt local leaf").unwrap();
+            let (_, mut file) = plant_object(&scratch, id);
+            std::io::Write::write_all(&mut file, b"corrupt local leaf").unwrap();
         }
         let result = try_recover(&fx, &mut client, WRITER, prepared).await;
         assert_eq!(
@@ -548,6 +555,40 @@ async fn recovery_corrupt_local_leaf_refuses_with_an_operator_remedy() {
             "corrupt={corrupt}, rebased={rebased}: {result:?}"
         );
     }
+}
+
+/// The first root is needed only as history, so recovery stores it without
+/// having read the local copy. A file over the read limit fails to be read
+/// without a wrong hash.
+#[tokio::test]
+async fn recovery_names_a_local_object_it_cannot_read() {
+    let fx = Fixture::new().await;
+    let prepared = one_file(&fx.remote, b"a", b"recovered a", WRITER).await;
+    let foreign = one_file(&fx.remote, b"b", b"foreign b", [77; 16]).await;
+    fx.remote.published.lock().unwrap().insert(2, foreign);
+    let first = GrainId::of(&fx.remote.published.lock().unwrap()[&1]);
+    let (scratch, _io, mut client, _authority) = granted(&prepared);
+    let (path, file) = plant_object(&scratch, first);
+    let length = granary_store::bounds::META_MAX_BYTES + 1;
+    file.set_len(length).unwrap();
+    let planted = file.metadata().unwrap();
+
+    let error = try_recover(&fx, &mut client, WRITER, prepared)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, crate::RecoveryError::Journal(journal)
+            if journal.kind == crate::PublicationStoreErrorKind::Io),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains(&path.display().to_string()),
+        "{error}"
+    );
+    let kept = std::fs::symlink_metadata(&path).unwrap();
+    assert_eq!((kept.ino(), kept.len()), (planted.ino(), length));
+    assert_eq!(fx.remote.publication_sends.lock().unwrap().len(), 0);
 }
 
 #[test]

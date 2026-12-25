@@ -254,9 +254,13 @@ pub trait PublicationJournal: GrainSource {
         None
     }
     /// Store one object the recovery verified; only a journal with a
-    /// verified set holds a store to receive it.
+    /// verified set holds a store to receive it. An object that is already
+    /// there is never written again: a valid one is success, any other is
+    /// left as it is and is an error.
     /// # Errors
-    /// Refused without a verified set; otherwise the store's write failure.
+    /// `Refused` without a verified set; `Corrupt` when the stored object does
+    /// not match its id; `Io` when it cannot be read, or a missing one cannot
+    /// be written.
     fn put_recovered(&mut self, _id: &GrainId, _bytes: &[u8]) -> Result<(), PublicationStoreError> {
         Err(PublicationStoreError {
             path: "journal".into(),
