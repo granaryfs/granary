@@ -332,6 +332,16 @@ impl EngineMount {
         if let Some(options) = live {
             ready.backend_for_test().set_live_driver_for_test(options);
         }
+        Self::attached(ready, state, runtime, tree, paths)
+    }
+    /// The engine mount over a mount already started, its engine driven by `runtime`.
+    fn attached(
+        mut ready: crate::WritableReadiness<Authority, OverlayDisk>,
+        state: Arc<Mutex<AuthorityState>>,
+        runtime: tokio::runtime::Runtime,
+        tree: PublishedTree,
+        paths: Paths,
+    ) -> Self {
         let remote = Arc::new(Authority::new(&tree, &state).with_publication());
         let content = Arc::new(
             ready
@@ -408,14 +418,8 @@ impl EngineMount {
     }
     /// Whether a submission is retained for the volume.
     fn retained(&mut self) -> bool {
-        self.ready
-            .backend_for_test()
-            .shared_mediator()
-            .with(|store| {
-                let scope = store.snapshot().scope.clone();
-                let volume = store.snapshot().volume.clone();
-                store.publication_transaction(|j| j.load(&scope, &volume))
-            })
+        self.mediator()
+            .with(load_retained_submission)
             .unwrap()
             .is_some()
     }
@@ -439,6 +443,15 @@ impl EngineMount {
         };
         sync_tree_with(&self.engine, &self.runtime, options)
     }
+}
+
+/// Loads the retained submission for the store's bound scope and volume.
+fn load_retained_submission(
+    store: &mut crate::WritableStore<OverlayDisk>,
+) -> Result<Option<granary_core::retained_submission::Submission>, crate::CoordinationError> {
+    let scope = store.snapshot().scope.clone();
+    let volume = store.snapshot().volume.clone();
+    store.publication_transaction(|journal| journal.load(&scope, &volume))
 }
 
 /// Syncs the whole tree with the default options.
@@ -465,6 +478,11 @@ fn dirty_bytes() -> Vec<u8> {
 }
 
 fn dirty(fixture: &mut EngineMount) -> u64 {
+    overwrite(fixture, b"commit-route")
+}
+
+/// Writes `bytes` at the start of `f.txt` and returns its open object.
+fn overwrite(fixture: &mut EngineMount, bytes: &[u8]) -> u64 {
     use granary_fuse::{MountBackend as _, OverlayMutation as M};
     let backend = fixture.ready.backend_for_test();
     let object = backend
@@ -476,7 +494,7 @@ fn dirty(fixture: &mut EngineMount) -> u64 {
         .overlay_mutate(M::BoundWrite {
             object,
             offset: 0,
-            bytes: b"commit-route",
+            bytes,
             append: false,
         })
         .unwrap();

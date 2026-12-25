@@ -274,6 +274,15 @@ fn start_errors_print_the_error_they_hold() {
                 .to_owned(),
         ),
         (
+            CoordinationError::CommitFenced {
+                publication: [7; 16],
+            }
+            .into(),
+            "WritableRecoveryRequired",
+            "commit publication 07070707070707070707070707070707 fenced (ESTALE)"
+                .to_owned(),
+        ),
+        (
             CoordinationError::Recovery(crate::RecoveryError::Authority(
                 crate::AuthorityError::Elapsed,
             ))

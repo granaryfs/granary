@@ -824,6 +824,70 @@ fn the_resend_remedy_distinguishes_an_attempt_from_a_probe_without_a_send() {
     assert_eq!(cases, 4);
 }
 
+/// A shell paste round-trips the recovery inputs, with consent left unset.
+#[test]
+fn recovery_command_round_trips_through_shell_and_parser() {
+    let store = Path::new("--writer's store");
+    let volume = VolumeName::new("software".into()).unwrap();
+    let writer = [1; 16];
+    let endpoint = "https://authority.example";
+    let pins = [[0xab; 32], [0xcd; 32]];
+    let seed = Path::new("/srv/publisher seed");
+    let context = CredentialContext::new("operator").unwrap();
+    let certificate = Path::new("/srv/client's cert");
+    let key = Path::new("/srv/client key");
+    let publisher = [0x12; 32];
+    let workspace = 2_147_483_648;
+    let overlay_cap = 268_435_456;
+    let command = recover_command(
+        Some(store),
+        &volume,
+        writer,
+        endpoint,
+        &pins,
+        Some(seed),
+        Some(&context),
+        Some(certificate),
+        Some(key),
+        &[publisher],
+        workspace,
+        overlay_cap,
+    );
+    let output = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("gran() {{ printf '%s\\000' \"$@\"; }}\n{command}"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let words = output
+        .stdout
+        .strip_suffix(b"\0")
+        .unwrap()
+        .split(|byte| *byte == 0)
+        .map(|word| OsString::from(String::from_utf8(word.to_vec()).unwrap()))
+        .collect::<Vec<_>>();
+    let (verb, arguments) = words.split_first().unwrap();
+    assert_eq!(verb, "recover");
+    let args = parse(arguments, &|_| None).unwrap();
+    assert_eq!(args.store_dir, Path::new(".").join(store));
+    assert_eq!(args.volume, volume);
+    assert_eq!(args.writer, writer);
+    assert_eq!(args.endpoint, endpoint);
+    assert_eq!(args.pins, pins);
+    assert_eq!(args.key_seed, seed);
+    assert_eq!(args.configuration.context.as_ref(), Some(&context));
+    assert_eq!(args.configuration.certificate.as_deref(), Some(certificate));
+    assert_eq!(args.configuration.key.as_deref(), Some(key));
+    assert!(args.configuration.publishers.is_explicit());
+    assert!(args.configuration.publishers.build(publisher).is_ok());
+    assert_eq!(args.configuration.publishers.configured_count(), 1);
+    assert_eq!(args.construction_workspace_bytes, workspace);
+    assert_eq!(args.overlay_cap_bytes, overlay_cap);
+    assert_eq!(args.acknowledge_takeover, None);
+    assert_eq!(args.acknowledge_resend, None);
+}
+
 fn arguments() -> Vec<OsString> {
     [
         "store",

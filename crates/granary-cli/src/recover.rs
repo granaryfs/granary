@@ -14,11 +14,22 @@ use crate::{
 use granary_client::{
     ClientEvent, LogPaths, OverlayConfig, OverlayDisk, PublishRoute, RecoveryCommand,
     RecoveryCommandError, RecoveryConflictInventory, RecoveryOutcome, Store,
-    open_publish_route_with_client_credential, publication_config::publication_scope,
+    open_publish_route_with_client_credential,
+    publication_config::{CredentialContext, publication_scope},
 };
-use granary_core::{rng::ProcessRng, root::VolumeName};
-use granary_net::{config::ENV_TLS_PINS, pin::SpkiPin, secure_random::OsSecureRandom};
-use std::{ffi::OsString, io::Write, path::PathBuf, process::ExitCode};
+use granary_core::{encoding::hex, rng::ProcessRng, root::VolumeName};
+use granary_net::{
+    config::{ENV_TLS_PINS, render_tls_pin},
+    endpoint::check_base,
+    pin::SpkiPin,
+    secure_random::OsSecureRandom,
+};
+use std::{
+    ffi::{OsStr, OsString},
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 pub(crate) const HELP: &str = "gran recover <store-dir> <volume> --writer <32 lowercase hex> --key-seed <file>\n         --endpoint <url> --pin sha256/... --credential-context <name>\n         [--construction-workspace-mib N] [--overlay-cap-bytes N] [--acknowledge-takeover <writer>] [--acknowledge-resend <publication-id>]\n         [--client-cert FILE --client-key FILE] [--publisher-key ed25519:<64 lowercase hex>]\n\
          \x20        Repeat --publisher-key to trust multiple public keys.\n\
@@ -143,6 +154,108 @@ pub(crate) fn parse(
         key_seed: key_seed.ok_or("--key-seed is required")?,
         configuration,
     })
+}
+
+/// Renders a consent-free recovery command or names the first input to supply manually.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one input of the recovery command line"
+)]
+pub(crate) fn recover_command(
+    store: Option<&Path>,
+    volume: &VolumeName,
+    writer: [u8; 16],
+    endpoint: &str,
+    pins: &[SpkiPin],
+    key_seed: Option<&Path>,
+    context: Option<&CredentialContext>,
+    certificate: Option<&Path>,
+    key: Option<&Path>,
+    publisher_keys: &[[u8; 32]],
+    construction_workspace_bytes: u64,
+    overlay_cap_bytes: u64,
+) -> String {
+    const VERB: &str = "gran recover";
+    let render = || -> Result<String, &'static str> {
+        let mut command = VERB.to_owned();
+        let mut append = |name, flag: Option<&str>, value: &OsStr| {
+            let word = terminal::shell_word(value).ok_or(name)?;
+            if let Some(flag) = flag {
+                command.push(' ');
+                command.push_str(flag);
+            }
+            command.push(' ');
+            command.push_str(&word);
+            Ok::<_, &'static str>(())
+        };
+
+        let store = store.ok_or("the store path")?;
+        // Recovery parses option-like positionals as flags even when quoted.
+        let relative_store = store
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"--")
+            .then(|| Path::new(".").join(store));
+        let store = relative_store.as_deref().unwrap_or(store);
+        append("the store path", None, store.as_os_str())?;
+        append("the volume", None, OsStr::new(volume.as_str()))?;
+        append("--writer", Some("--writer"), OsStr::new(&hex(&writer)))?;
+
+        // A caller can refuse before route admission, so check before echoing the endpoint.
+        let endpoint = check_base(endpoint).map_err(|_| "--endpoint")?;
+        append("--endpoint", Some("--endpoint"), OsStr::new(endpoint))?;
+        if pins.is_empty() {
+            return Err("--pin");
+        }
+        for pin in pins {
+            append("--pin", Some("--pin"), OsStr::new(&render_tls_pin(pin)))?;
+        }
+        let key_seed = key_seed.ok_or("--key-seed")?;
+        append("--key-seed", Some("--key-seed"), key_seed.as_os_str())?;
+        let context = context.ok_or("--credential-context")?;
+        append(
+            "--credential-context",
+            Some("--credential-context"),
+            OsStr::new(context.as_str()),
+        )?;
+        for (flag, path) in [("--client-cert", certificate), ("--client-key", key)] {
+            if let Some(path) = path {
+                append(flag, Some(flag), path.as_os_str())?;
+            }
+        }
+        for key in publisher_keys {
+            append(
+                "--publisher-key",
+                Some("--publisher-key"),
+                OsStr::new(&format!("ed25519:{}", hex(key))),
+            )?;
+        }
+        if construction_workspace_bytes != granary_client::SyncOptions::default().workspace_bytes {
+            if !construction_workspace_bytes.is_multiple_of(1_048_576) {
+                return Err("--construction-workspace-mib");
+            }
+            let mib = construction_workspace_bytes / 1_048_576;
+            append(
+                "--construction-workspace-mib",
+                Some("--construction-workspace-mib"),
+                OsStr::new(&mib.to_string()),
+            )?;
+        }
+        if overlay_cap_bytes != crate::attach::DEFAULT_OVERLAY_CAP_BYTES {
+            append(
+                "--overlay-cap-bytes",
+                Some("--overlay-cap-bytes"),
+                OsStr::new(&overlay_cap_bytes.to_string()),
+            )?;
+        }
+        Ok(command)
+    };
+    match render() {
+        Ok(command) => command,
+        Err(input) => format!(
+            "Supply {input} when running {VERB}; its value cannot be included in a terminal command."
+        ),
+    }
 }
 
 pub(crate) fn invoke(args: &RecoverArgs, paths: LogPaths) -> ExitCode {

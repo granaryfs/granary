@@ -11,7 +11,6 @@ use crate::{
 use granary_core::{
     overlay_discard::{Outcome as DiscardOutcome, parse_hex},
     overlay_ownership::{Operation, RefusalReport, ReportRefusal},
-    retained_submission,
 };
 use std::path::{Path, PathBuf};
 
@@ -410,12 +409,7 @@ fn changed(before: &BTreeMap<PathBuf, Entry>, after: &BTreeMap<PathBuf, Entry>) 
     out
 }
 
-fn counted(stopped: &Stopped) -> (usize, usize) {
-    let state = stopped.state.lock().unwrap();
-    (state.sends.len(), state.publications.len())
-}
-
-/// Keep the archived bytes and the still-open journal from the archival cut.
+/// Creates an open archive with the given refusal and syncs the changed record.
 fn open_refusal_archive(stopped: &Stopped, status: u16, token: &[u8]) -> PathBuf {
     let faults = crate::FaultControl::default();
     faults.arm("recover.archive", "renamed", 1, crate::FaultAction::Fail);
@@ -429,14 +423,7 @@ fn open_refusal_archive(stopped: &Stopped, status: u16, token: &[u8]) -> PathBuf
         .list_archives(&input.volume)
         .unwrap()
         .remove(0);
-    let answer = archive.submission.last_response.as_mut().unwrap();
-    answer.status = status;
-    answer.token = token.to_vec();
-    std::fs::write(
-        &archive.path,
-        retained_submission::encode(&archive.submission).unwrap(),
-    )
-    .unwrap();
+    write_saved_answer(&archive.path, &mut archive.submission, status, token);
     crate::fsguard::open_regular_read(&archive.path)
         .unwrap()
         .sync_all()
@@ -456,7 +443,19 @@ fn writable_start_refuses_own_open_refusal_archive_before_sending() {
         let before = snapshot(&store_root(&stopped));
         let started = restart(&stopped, &Events::default());
         assert_eq!(outcome(&started), "WritableRefusalReportsPending");
-        assert!(started.err().unwrap().to_string().contains("gran recover"));
+        let error = started.err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read"
+        );
+        let writer = carrier(&stopped).writer;
+        assert!(matches!(
+            error,
+            WritableStartError::Coordination(crate::CoordinationError::RefusalReportsPending {
+                writer: actual,
+            }) if actual == writer
+        ));
+        assert_eq!(error.class(), crate::FailureClass::Refused);
         assert_eq!(counted(&stopped), sent);
         assert!(changed(&before, &snapshot(&store_root(&stopped))).is_empty());
     }
@@ -477,6 +476,10 @@ fn unreadable_open_refusal_archive_keeps_start_and_discard_from_proceeding() {
     let sent = counted(&stopped);
     let started = restart(&stopped, &Events::default());
     assert_eq!(outcome(&started), "WritableRefusalReportsPending");
+    assert_eq!(
+        started.err().unwrap().to_string(),
+        "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read"
+    );
     assert_eq!(counted(&stopped), sent);
     assert!(changed(&before, &snapshot(&root)).is_empty());
 }

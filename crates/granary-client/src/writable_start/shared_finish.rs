@@ -156,9 +156,10 @@ where
         if !lane && matches!(commits.as_slice(), [RecoveryCommit::Boundary { .. }]) {
             mediator.reconcile_unsubmitted_commit()?;
         }
-        Ok::<_, WritableStartError>((base, lane))
+        let refused_lane = lane && record.is_some_and(|r| crate::sync::terminal_non_landing(&r));
+        Ok::<_, WritableStartError>((base, lane, refused_lane))
     })();
-    let (mut base, lane) = match steps {
+    let (mut base, mut lane, refused_lane) = match steps {
         Ok(state) => state,
         Err(error) => {
             report(
@@ -199,14 +200,21 @@ where
         );
         error
     };
-    // Every other selected root needs the journal's publication witness.
-    if selected_evidence
-        && !base_equivalent
-        && (lane
+    // Every other selected root needs the journal's publication witness, which
+    // is read once no boundary is open. A refused commit is the one boundary
+    // removed for it below, and only if nothing else here refuses.
+    let selected_unproved = selected_evidence && !base_equivalent;
+    let provable = if refused_lane {
+        crate::RecoveryRule::BoundaryRecorded
+    } else {
+        crate::RecoveryRule::DirtyJournal
+    };
+    if selected_unproved
+        && (lane != refused_lane
             || landing.is_some()
             || !may_publish
             || mediator.snapshot().root.is_empty()
-            || mediator.recovery_rule()? != crate::RecoveryRule::DirtyJournal)
+            || mediator.recovery_rule()? != provable)
     {
         return Err(proof_failure(
             &mediator,
@@ -214,14 +222,34 @@ where
         ));
     }
 
+    // A lane whose saved answer proves that it never landed has nothing left to
+    // finish. Its boundary goes before the engine attaches, so that the work it
+    // held registers and commits like any other residual. A refusal that owes
+    // the operator a report stops here, before either is sent, and so does a
+    // selected root whose witness can still not be read.
+    if refused_lane && may_publish {
+        mediator
+            .reconcile_commit_rejection()
+            .and_then(|()| mediator.check_refusal_report_custody())
+            .map_err(|error| proof_failure(&mediator, error.into()))?;
+        lane = false;
+        if selected_unproved && mediator.recovery_rule()? != crate::RecoveryRule::DirtyJournal {
+            return Err(proof_failure(
+                &mediator,
+                refused("WritableRecoveryRequired").into(),
+            ));
+        }
+    }
+
     // Classify the selection only after settling requests that may change it.
+    // The checks above already established DirtyJournal for selected_unproved.
     if let Some(transport) = selection_transport
         && !base_equivalent
         && !lane
         && landing.is_none()
         && may_publish
         && !mediator.snapshot().root.is_empty()
-        && mediator.recovery_rule()? == crate::RecoveryRule::DirtyJournal
+        && (selected_unproved || mediator.recovery_rule()? == crate::RecoveryRule::DirtyJournal)
     {
         let mut journal = crate::RecoveryJournal::new(&mut mediator, transport, &keys);
         let witness = super::run_before(runtime, Some(deadline), journal.dirty_witness())
