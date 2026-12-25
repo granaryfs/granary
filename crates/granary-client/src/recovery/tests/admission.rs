@@ -246,3 +246,79 @@ async fn explicit_publication_recovery_charges_checked_unavailable() {
         "ordinary explicit recovery must charge all eight answers"
     );
 }
+
+/// A small version whose check starts near the budget stands for one that is
+/// too large. A new publication refuses it before anything is uploaded,
+/// retained or sent, and lands it when it fits. A root that is already signed
+/// is not checked. Case count 3.
+#[tokio::test]
+async fn a_new_publication_no_reader_could_open_leaves_nothing_behind() {
+    use crate::resolve::{METADATA_BUDGET_BYTES, publisher};
+    for (signed, start, lands) in [
+        (false, METADATA_BUDGET_BYTES, false),
+        (false, 0, true),
+        (true, METADATA_BUDGET_BYTES, true),
+    ] {
+        let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
+        let tree = journal.tree();
+        let bytes = crate::publish::prepare_from_state(
+            &transport,
+            &journal,
+            tree,
+            crate::HarvestStats::default(),
+            &record().volume,
+            &key,
+            &granary_core::identity::WriterIdentity::from_bytes([7; 16]),
+            Timestamp { secs: 1, nanos: 0 },
+            Policy::default(),
+            crate::publish::RemoteState::empty(),
+            crate::publish::ReaderBudget::Unchecked,
+        )
+        .await
+        .unwrap()
+        .root_bytes;
+        let writer = root::decode_root(&bytes).unwrap().writer_uuid;
+        let uploads = || {
+            let remote = transport.remote.lock().unwrap();
+            (remote.bin_uploads, remote.meta_uploads)
+        };
+        let before = uploads();
+        transport.remote.lock().unwrap().plans.push_back(Plan::Land);
+        let _start = publisher::start_at(start);
+        let parts = parts(
+            &transport,
+            &mut journal,
+            &key,
+            &keys,
+            &mut entropy,
+            &FixedClock(1),
+            &mut delay,
+        );
+        let (scope, volume) = (record().scope, record().volume);
+        let result = if signed {
+            begin_exact_publication(parts, scope, volume, writer, bytes).await
+        } else {
+            begin_publication(parts, scope, volume, tree, Policy::default()).await
+        };
+        let sends = transport.remote.lock().unwrap().sends.len();
+        let retained = transport.durable.lock().unwrap().is_some();
+        if lands {
+            assert!(
+                matches!(result.unwrap().outcome, PublicationOutcome::Landed(_)),
+                "signed={signed}"
+            );
+            assert_eq!((sends, retained), (1, true), "signed={signed}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(RecoveryError::Preparation(
+                        crate::PublishError::MetadataBudgetExceeded { .. }
+                    ))
+                ),
+                "{result:?}"
+            );
+            assert_eq!((sends, retained, uploads()), (0, false, before));
+        }
+    }
+}

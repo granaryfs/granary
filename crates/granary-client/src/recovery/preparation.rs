@@ -742,6 +742,7 @@ pub(super) async fn prepare<T: AuthorityTransport, J: PublicationJournal>(
             p.clock.now(),
             policy,
             base.state,
+            publish::ReaderBudget::Unchecked,
         )
         .await?
         .root_bytes

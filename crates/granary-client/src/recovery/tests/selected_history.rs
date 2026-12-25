@@ -34,6 +34,7 @@ impl History {
                 FixedClock(i64::try_from(seq).unwrap()).now(),
                 Policy::default(),
                 state,
+                crate::publish::ReaderBudget::Unchecked,
             )
             .await
             .unwrap();

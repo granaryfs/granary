@@ -234,6 +234,7 @@ async fn lost_store_exact_recovery_reads_structure_nodes_and_never_file_grains()
             Timestamp { secs: 1, nanos: 0 },
             Policy::default(),
             crate::publish::RemoteState::empty(),
+            crate::publish::ReaderBudget::Unchecked,
         )
         .await
         .unwrap();
@@ -340,6 +341,7 @@ async fn exact_prepared_candidate_preserves_bytes_writer_and_retention() {
         Timestamp { secs: 1, nanos: 0 },
         Policy::default(),
         crate::publish::RemoteState::empty(),
+        crate::publish::ReaderBudget::Unchecked,
     )
     .await
     .unwrap();
@@ -1943,6 +1945,7 @@ async fn overlay_wrong_ok_grain_is_never_uploaded() {
         Timestamp { secs: 1, nanos: 0 },
         Policy::default(),
         crate::publish::RemoteState::empty(),
+        crate::publish::ReaderBudget::Unchecked,
     )
     .await;
     assert!(prepared.is_err(), "mismatched Ok bytes reached preparation");

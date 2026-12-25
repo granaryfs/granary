@@ -936,6 +936,7 @@ async fn accept_with<R: BinStore>(
         state,
         &extra,
         &tree.reuse,
+        crate::publish::ReaderBudget::Unchecked,
     )
     .await?;
     Ok(AcceptedSyncProjection {

@@ -104,6 +104,17 @@ when they are fetched. A revision that would cross the budget does not open:
 Explore shows `resolving would retain N bytes of metadata, over the 268435456
 byte budget` and does not try another sequence.
 
+`gran publish` makes the same check for a version it prepares, before it uploads
+anything for it. It refuses a version whose metadata would cross the budget with
+`the check of this version reached N bytes of metadata`, and the head does not
+move. N is where the check stopped, so the whole version can need more.
+The check can also refuse a version that a reader could still open, when it is
+less than one structure node below the budget, plus 32 bytes for each bin to
+upload that the volume's bin table already lists. It does not cover commits from a
+writable mount or versions that `gran recover` publishes. Through an authority,
+it does not cover a version that `gran publish` prepares again on a newer head,
+after another writer published first or when it resumes an earlier publication.
+
 The charge grows with the number of files, folders, grains and bins and with
 the length of names, symlink targets and other variable-length metadata. File
 contents are not charged, but file sizes and history move the charge
@@ -114,7 +125,8 @@ binmap entry in every shard is charged, including entries the publisher
 carries forward from earlier revisions, so deleting files does not necessarily
 lower the charge.
 
-The table records where the budget refused two generated trees. These are
+The table records where the budget refused two generated trees when a reader
+opened them, before `gran publish` made its own check. These are
 measurements of those trees, not a guaranteed limit; a tree with longer names
 or a different shape may be refused at another size. Each top-level folder name is
 37 to 40 bytes, every other folder name 2 bytes and every file name 5 bytes.
@@ -133,8 +145,9 @@ container with 4 vCPUs (Intel Xeon, 2.10 GHz), 15.7 GiB of memory and Linux
 `19bc34c9`, in the same kind of container, gave the same results and entry
 counts. The ignored `metadata_scale_sweep` test publishes each tree into an
 in-process store and opens it with the reader Explore uses, so no network or
-terminal is involved. The budget counts bytes, so the machine should change
-only how long a run takes. To repeat the first row:
+terminal is involved. It now stops at the publication of a refused tree, so it
+no longer reports that tree's entries. The budget counts bytes, so the machine
+should change only how long a run takes. To repeat the first row:
 
 ```sh
 env -u GRANARY_SCALE_SOURCE \
@@ -149,7 +162,7 @@ For the second row, use
 The command unsets `GRANARY_SCALE_SOURCE` because, when it is set, the sweep
 publishes that directory instead and ignores `GRANARY_SCALE_ROWS`.
 Each row prints a `SCALE-ROW` line: an opened tree has an `open` object and a
-refused one an `open_refused` object with the error. Each row of the first
+refused one a `publish_refused` object with the error. Each row of the first
 tree took 11 to 13 minutes in the first run.
 
 ## Checking which publication supplied a file

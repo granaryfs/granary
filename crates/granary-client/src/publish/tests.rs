@@ -767,7 +767,7 @@ fn collect_objects_opens_each_shared_node_exactly_once() {
     // the shape at each step rather than at a sampled one.
     let mut level = root;
     for depth in 0..levels_below_root {
-        let items = expand(&src.source(), &level).unwrap_or_else(|e| panic!("{e}"));
+        let (items, _) = expand(&src.source(), &level).unwrap_or_else(|e| panic!("{e}"));
         let kids: Vec<GrainId> = items
             .iter()
             .filter_map(|item| match item {

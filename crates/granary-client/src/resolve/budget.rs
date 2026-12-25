@@ -205,5 +205,95 @@ impl MetadataBudget {
     }
 }
 
+/// A publisher's charge for a version it has not published yet, made with
+/// the prices and checks of [`MetadataBudget`]. The publisher gives each
+/// distinct structure node's length while it walks the tree, and then the
+/// sizes of the binmap and the sheaf.
+#[derive(Debug, Default)]
+pub(crate) struct VersionBudget {
+    /// The structure nodes alone.
+    nodes: MetadataBudget,
+    smallest: Option<usize>,
+}
+
+impl VersionBudget {
+    /// Count one structure node of `bytes` encoded bytes. The refusal ends
+    /// the walk as soon as the nodes alone pass the budget.
+    ///
+    /// # Errors
+    /// [`ResolveError::MetadataBudgetExceeded`].
+    pub(crate) fn node(&mut self, bytes: usize) -> Result<(), ResolveError> {
+        self.nodes
+            .charge_before_structure_node(u64::from(MANIFEST_NODE_MAX_BYTES))?;
+        self.nodes.fold_structure_node(bytes);
+        self.smallest = Some(self.smallest.map_or(bytes, |least| least.min(bytes)));
+        Ok(())
+    }
+
+    /// Charge the counted nodes with `binmap_bytes`, the encoded index, bin
+    /// table and shards, their `entries`, and the encoded sheaf. A resolve
+    /// fetches the sheaf last of the general metadata, so its check covers
+    /// those before it. A resolve meets the nodes in tree order. Here the
+    /// smallest is the last, which gives the highest total of any order: a
+    /// version this admits is admitted by a resolve, and one a resolve
+    /// admits can be refused here only within one node's size of the budget,
+    /// plus 32 bytes for each planned bin that the bin table already lists.
+    ///
+    /// # Errors
+    /// [`ResolveError::MetadataBudgetExceeded`].
+    pub(crate) fn check(
+        &self,
+        binmap_bytes: usize,
+        entries: usize,
+        sheaf_bytes: usize,
+    ) -> Result<(), ResolveError> {
+        let mut budget = MetadataBudget::default();
+        #[cfg(test)]
+        {
+            budget.retained_bytes = publisher::START.get();
+        }
+        budget.fold(binmap_bytes);
+        budget.bump_entries(entries);
+        budget.charge_before_fetch(META_MAX_BYTES)?;
+        budget.fold(sheaf_bytes);
+        if let Some(smallest) = self.smallest {
+            let others = self.nodes.retained_bytes.saturating_sub(smallest as u64);
+            budget.retained_bytes = budget.retained_bytes.saturating_add(others);
+            budget.retained_nodes = self.nodes.retained_nodes.saturating_sub(1);
+            budget.charge_before_structure_node(u64::from(MANIFEST_NODE_MAX_BYTES))?;
+            budget.fold_structure_node(smallest);
+        }
+        #[cfg(test)]
+        publisher::TOTAL.set(budget.retained_total() - publisher::START.get());
+        Ok(())
+    }
+}
+
+/// Brings a publisher's check near the unchanged budget with a small version,
+/// and reads the total it reached, on the test's own thread.
+#[cfg(test)]
+pub(crate) mod publisher {
+    use std::cell::Cell;
+    std::thread_local! {
+        pub(super) static START: Cell<u64> = const { Cell::new(0) };
+        pub(super) static TOTAL: Cell<u64> = const { Cell::new(0) };
+    }
+    #[derive(Debug)]
+    pub(crate) struct Guard(u64);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            START.set(self.0);
+        }
+    }
+    /// Start every check on this thread with `bytes` already retained.
+    pub(crate) fn start_at(bytes: u64) -> Guard {
+        Guard(START.replace(bytes))
+    }
+    /// What the last admitted version was charged, without the start.
+    pub(crate) fn total() -> u64 {
+        TOTAL.get()
+    }
+}
+
 #[cfg(test)]
 mod tests;

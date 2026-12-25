@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2488
+// @file-disposition-lines: 2490
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -1129,7 +1129,9 @@ mod budget;
 // them would be `unused_imports` in a non-test build. Contrast
 // `WHOLE_TREE_PATH_BUDGET` at the emission cut, where the re-export had no
 // consumer at all and the compiler refused it outright.
-pub(crate) use budget::{METADATA_BUDGET_BYTES, MetadataBudget};
+#[cfg(test)]
+pub(crate) use budget::publisher;
+pub(crate) use budget::{METADATA_BUDGET_BYTES, MetadataBudget, VersionBudget};
 
 /// Map one [`FetchError`] back into a role-scoped [`ResolveError`],
 /// keeping the richness a direct `RootStoreError` match would carry:
