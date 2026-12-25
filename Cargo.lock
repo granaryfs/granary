@@ -823,6 +823,7 @@ dependencies = [
  "rustls",
  "tokio",
  "tokio-rustls",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
 ]

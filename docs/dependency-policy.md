@@ -392,6 +392,27 @@ left as adopted.
   on both ALPN legs exists to catch. That is protocol state, not a
   helper.
 
+- **`tower-service 0.3.3` — FAILS RULE 4a, and this is its written
+  exception.** Regular dependency of `granary-client`, for one trait:
+  the connector wrapper that counts a connection's silence must implement
+  `Service<Uri>` to go under `HttpsConnector`, and neither `hyper-util`
+  nor `hyper-rustls` re-exports the trait. Latest release **2024-08-13,
+  28 months old** against 4a's 24-month floor. crates.io owners, verbatim
+  (API, 2026-12-24): users `carllerche` (Carl Lerche) and `seanmonstar`
+  (Sean McArthur), team `github:tower-rs:publish` (Publish). MIT, no
+  `build.rs`, no proc-macro, no dependencies of its own.
+  **The failing criterion is RECENCY.** *Accepted anyway* because the crate
+  is one trait with nothing left to do, and because it is in the shipped
+  client already: `hyper-util`'s client and `hyper-rustls` depend on it at
+  exactly this version, so the lock gains an edge and no package. **What this
+  costs: the 24-month floor becomes advisory for this crate**. Both libraries
+  ask for `0.3`, so a newer 0.3 release can be taken without them, and a 0.4
+  only together with them. *If the named owners
+  stop:* the trait itself needs no upkeep, and `hyper-util` would have to
+  replace it first. The alternative is a connection pool of our own in place
+  of `hyper-util`'s client, which is far outside rule 1's ~200 lines; a trait
+  of our own does not help, because `HttpsConnector` is bound to this one.
+
 - **`httpdate 1.0.3` — FAILS RULE 4a, and this is its written
   exception.** Latest release **2023-08-13, ~36 months old** against 4a's
   24-month floor. Sole owner `pyfisch` (user; no team), personal

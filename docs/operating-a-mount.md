@@ -582,6 +582,13 @@ visible. That is a deliberate exception to close-to-open, and `--view strict` re
 files can be opened, created and written as usual, and the changes are kept locally and committed when the
 authority returns.
 
+**A connection that dies without a sign.** A mount keeps its connections to the server open and uses them again. A
+firewall that forgets such a connection, or a server host that loses power, can leave it dead without an error. A read
+on it then fails with `EIO` after its full time limit: 45 seconds, plus one second for each full 64 KiB of compressed data it asks for. Once a
+request ends without its answer and requests have waited 40 seconds on that HTTP/2 connection without receiving
+anything, the mount stops using it for new requests, so later reads use a new connection. The failed read is not
+repeated.
+
 **Checking the view.** Reading the `user.granary.view` attribute of the mount's root directory, for example
 `getfattr -n user.granary.view /mnt/vol`, answers `fresh:<seq>` or `stale:<seq>:<since>`. `<seq>` is the
 sequence number of the view the mount serves, and `<since>` is the Unix time, in seconds, when the unreachable

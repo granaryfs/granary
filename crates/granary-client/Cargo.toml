@@ -91,6 +91,10 @@ hyper-rustls = { workspace = true, features = ["http1", "http2"] }
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
 http-body-util = { workspace = true }
+# The `Service` trait that `http_store/silence.rs` implements for its
+# connector: `HttpsConnector` accepts nothing else, and neither hyper-util
+# nor hyper-rustls re-exports it. Zero new packages.
+tower-service = { workspace = true }
 # `retry.rs`'s classifier downcasts a transport failure's
 # source() chain to `h2::Error` to tell a REFUSED_STREAM reset
 # (RFC 9113 §8.7's non-processing guarantee) and a remote GOAWAY apart from

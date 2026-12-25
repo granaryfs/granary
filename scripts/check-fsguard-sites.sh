@@ -3148,7 +3148,10 @@ check_stray_configs() {
 # check-unsafe-sites.sh's table, not this gate's). Not a proc-macro
 # crate — it has no `[lib] proc-macro = true` and emits no attributes —
 # so it cannot hide a lint path from this scanner.
-CLIENT_DEPS_AUDITED="granary-core granary-dir-stream granary-fuse granary-net granary-store granary-vfs h2 http-body-util hyper hyper-rustls hyper-util libc nix object_store rcgen rustix rustls tokio tokio-rustls tracing tracing-subscriber"
+# `tower-service` holds only the `Service` trait, which the client's own
+# connector implements. Not a proc-macro crate, and it emits no
+# attributes.
+CLIENT_DEPS_AUDITED="granary-core granary-dir-stream granary-fuse granary-net granary-store granary-vfs h2 http-body-util hyper hyper-rustls hyper-util libc nix object_store rcgen rustix rustls tokio tokio-rustls tower-service tracing tracing-subscriber"
 CLIENT_FUZZ_MANIFEST="crates/granary-client/fuzz/Cargo.toml"
 CLIENT_FUZZ_DEPS_AUDITED="granary-client libfuzzer-sys"
 
