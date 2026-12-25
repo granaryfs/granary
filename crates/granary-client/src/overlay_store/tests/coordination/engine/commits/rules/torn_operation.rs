@@ -10,6 +10,8 @@
 
 use super::*;
 
+mod superseded_rollback;
+
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

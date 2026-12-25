@@ -319,6 +319,10 @@ impl Lift {
 /// checkpoint, when that checkpoint is its projected payload. A stage
 /// detached at the boundary is carried detached when held or named later,
 /// and retired otherwise.
+///
+/// A carried stage drops its last rollback, and its payload records before it,
+/// once a receipt through the boundary follows that rollback and the
+/// projection holds the receipt's content.
 /// # Errors
 /// `projected residual unsupported` when an omitted effect cannot be lifted
 /// by identity, a name is occupied, the residual breaks a journal value rule
@@ -343,8 +347,25 @@ pub(super) fn residual(
             .as_ref()
             .is_some_and(|ids| ids.contains(&id))
     };
+    let recovery = prefix.unchanged.is_some();
+    // Each stage's last rollback through the boundary, and whether a receipt
+    // follows it.
+    let mut rollbacks: BTreeMap<u64, (u64, bool)> = BTreeMap::new();
     let mut referenced = BTreeSet::new();
     let scan = codec::scan_journal_with(old, |seq, record| {
+        if seq <= through && !recovery {
+            match record {
+                Record::StageRollback { stage_id, .. } => {
+                    rollbacks.insert(*stage_id, (seq, false));
+                }
+                Record::FileSynced { stage_id, .. } => {
+                    if let Some((_, synced)) = rollbacks.get_mut(stage_id) {
+                        *synced = true;
+                    }
+                }
+                _ => {}
+            }
+        }
         if seq > through
             && !control(record)
             && let Some(id) = reference(record)
@@ -460,7 +481,19 @@ pub(super) fn residual(
                 .map_err(|_| unsupported())?;
         }
     }
-    let recovery = prefix.unchanged.is_some();
+    // Where the lifted base already is the checkpoint of a receipt after the
+    // rollback, the payload records through that rollback have no effect left.
+    let superseded: BTreeMap<u64, u64> = rollbacks
+        .into_iter()
+        .filter(|(id, (_, synced))| {
+            let lifted = lift.namespace.stages.get(id);
+            *synced
+                && lifted
+                    .zip(prefix.namespace.stages.get(id))
+                    .is_some_and(|(got, want)| got.checkpoint() == want.checkpoint())
+        })
+        .map(|(id, (rollback, _))| (id, rollback))
+        .collect();
     // Check the original replay and the prefix's stage ceiling in the
     // same pass that emits the remaining records.
     let mut original = Namespace::base(base)?;
@@ -479,22 +512,24 @@ pub(super) fn residual(
             return;
         }
         let reconciled_payload = payload_reference(record).is_some_and(|id| {
-            (reconciled.contains(id) || unchanged(id))
-                && retired_payloads.contains_key(&id)
+            (reconciled.contains(id) || unchanged(id)) && retired_payloads.contains_key(&id)
         });
         // Recovery drops the staging mirror when it drops a journal mark.
         // Keep the receipt for a carried stage without a proved projection.
         let checkpoint = recovery
             && matches!(record, Record::FileSynced { stage_id, .. }
                 if !coverage.contains_key(stage_id) && !retired_payloads.contains_key(stage_id));
-        let keep = checkpoint || if seq <= through {
-            matches!(record, Record::WriteExtent { stage_id, .. }
+        let keep = checkpoint
+            || if seq <= through {
+                matches!(record, Record::WriteExtent { stage_id, .. }
                         | Record::Truncate { stage_id, .. }
                         | Record::StageRollback { stage_id, .. }
-                if carried.contains(stage_id) && coverage.get(stage_id).is_none_or(|cut| seq > *cut))
-        } else {
-            !control(record) && !reconciled_payload
-        };
+                if carried.contains(stage_id)
+                    && coverage.get(stage_id).is_none_or(|cut| seq > *cut)
+                    && superseded.get(stage_id).is_none_or(|rollback| seq > *rollback))
+            } else {
+                !control(record) && !reconciled_payload
+            };
         if keep {
             if seq > through {
                 lift.anchors.record(record);
@@ -513,6 +548,7 @@ pub(super) fn residual(
         &original,
         &retired_payloads,
         coverage,
+        &superseded,
         recovery,
     ) {
         return Err(unsupported());
@@ -556,12 +592,14 @@ fn admissible(
 /// the same kinds, exec bits and sizes; a staged file under the same stage, a
 /// clean retired stage's name at its payload and any other file at the same
 /// immutable content; and every stage not retired under the same name and
-/// size, with the same extents unless its absorbed prefix was dropped.
+/// size, with the same extents unless its absorbed prefix was dropped. A stage
+/// in `superseded` may lack its rollback if its checkpoint is the same.
 fn equivalent(
     residual: &Namespace,
     original: &Namespace,
     retired: &BTreeMap<u64, Option<GrainId>>,
     coverage: &BTreeMap<u64, u64>,
+    superseded: &BTreeMap<u64, u64>,
     recovery: bool,
 ) -> bool {
     let entries = residual.entries.len() == original.entries.len()
@@ -595,7 +633,10 @@ fn equivalent(
                     && got.size == want.size
                     && (coverage.contains_key(id)
                         || (got.extents == want.extents
-                            && got.rollback == want.rollback
+                            && (got.rollback == want.rollback
+                                || (superseded.contains_key(id)
+                                    && got.rollback.is_none()
+                                    && got.checkpoint() == want.checkpoint()))
                             && (!recovery
                                 || (got.checkpoint() == want.checkpoint()
                                     && got.zeros == want.zeros))))
@@ -663,9 +704,73 @@ mod tests {
                 &original,
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &BTreeMap::new(),
                 true,
             )
         };
         assert_eq!((compare(&original), compare(&residual)), (true, false));
+    }
+
+    /// A dropped rollback is equivalent only for a stage it is superseded in,
+    /// and only with the original's checkpoint.
+    #[test]
+    fn a_missing_rollback_requires_a_superseded_stage_and_its_checkpoint() {
+        let at = codec::Location {
+            parent: codec::Parent::new(vec![]).unwrap(),
+            name: Name::new(b"file".to_vec()).unwrap(),
+        };
+        let recreated = |content: &[u8]| Record::RecreateFile {
+            at: Some(at.clone()),
+            exec: false,
+            stage_id: 1,
+            anchor: Some(codec::RecreateAnchor {
+                content: GrainId::of(content),
+                size: 4,
+            }),
+        };
+        let folded = |records: &[Record]| {
+            let mut namespace = Namespace::base(&[]).unwrap();
+            for record in records {
+                namespace.fold(record).unwrap();
+            }
+            namespace
+        };
+        let original = folded(&[
+            recreated(b"base"),
+            Record::StageRollback {
+                stage_id: 1,
+                old_size: 4,
+                anchor: Some(codec::RecreateAnchor {
+                    content: GrainId::of(b"base"),
+                    size: 4,
+                }),
+                discarded_bytes: 4,
+            },
+            Record::FileSynced {
+                stage_id: 1,
+                synced_size: 4,
+                generation: 1,
+                content: GrainId::of(b"mark"),
+                prepared_root: GrainId::of(b"root"),
+            },
+        ]);
+        let compare = |content: &[u8], superseded: &[(u64, u64)]| {
+            equivalent(
+                &folded(&[recreated(content)]),
+                &original,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &superseded.iter().copied().collect(),
+                false,
+            )
+        };
+        assert_eq!(
+            (
+                compare(b"mark", &[(1, 2)]),
+                compare(b"base", &[(1, 2)]),
+                compare(b"mark", &[]),
+            ),
+            (true, false, false)
+        );
     }
 }
