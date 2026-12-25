@@ -1064,8 +1064,9 @@ impl<P: OverlayIo> WritableReadiness<HttpStore, P> {
         self.mount.session.remote_wire_bytes()
     }
 }
-/// How long a stopped sync executor waits for its blocking work before its
-/// worker thread ends anyway.
+/// How long a runtime's shutdown waits for its blocking work. The start's
+/// runtime shuts down when the start returns. The serving mount's does so once
+/// the sync worker leaves `block_on`, and a blocked poll can delay that exit.
 const RUNTIME_SHUTDOWN_SLACK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Keeps the current-thread sync executor driven for the serving mount.
@@ -1085,8 +1086,7 @@ impl WritableSyncRuntime {
                 runtime.block_on(async {
                     let _ = stopped.await;
                 });
-                // Blocking work a shutdown cut runs on until the process
-                // exits, so the join does not wait for it.
+                // Blocking tasks can outlive the runtime's shutdown wait.
                 runtime.shutdown_timeout(RUNTIME_SHUTDOWN_SLACK);
             })?;
         Ok(Self {
@@ -1780,9 +1780,9 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
 
     fn shutdown(&mut self) -> Result<(), String> {
         if let Some(shutdown) = self.shutdown.clone() {
-            // The sequence answers within its bound; the cache closes after
-            // it. Its outcome is the handle's to report, so only the cache's
-            // result is returned.
+            // Close the cache after the controller answers, even if it lost
+            // the sequence. The handle reports the outcome, so only the
+            // cache's result is returned.
             let outcome = shutdown.begin(crate::sync::Trigger::SessionEnd).outcome;
             let cache = granary_fuse::MountBackend::shutdown(&mut self.session);
             if !outcome.released() {

@@ -29,7 +29,8 @@ use std::{
     time::Duration,
 };
 
-/// How long a shutdown may take, from its latch to its report.
+/// Default budget for a shutdown's steps, measured from the request that
+/// starts it, before mutations are closed.
 pub(crate) const DEFAULT_SHUTDOWN_BOUND: Duration = Duration::from_secs(30);
 
 /// How long past its bound the session thread waits for the sequence's
@@ -66,9 +67,15 @@ impl Trigger {
 pub enum Cause {
     /// The bound ran out, or a signal after the first stop request cut the sequence.
     Deadline,
-    /// A step failed before the bound, with its error's class.
+    /// A step failed before the bound, with its error's class, or the base
+    /// could not be read around a completed release (with
+    /// [`FailureClass::Internal`]).
     Failed(FailureClass),
-    /// The sequence was lost, or its answer never arrived.
+    /// The clock could not represent the shutdown's deadline (which emits
+    /// `mount.unmount` with `cause=internal`), or the controller reported a
+    /// lost sequence or an answer that did not arrive in time (which is
+    /// returned in [`ShutdownReport`] without itself writing a
+    /// `mount.unmount` event).
     Internal,
 }
 
@@ -201,8 +208,10 @@ pub(crate) trait MountShutdown: Send + Sync {
     /// its margin; a second call answers the first one's report.
     fn begin(&self, trigger: Trigger) -> ShutdownReport;
 
-    /// Cut the sequence at its next poll, whichever trigger began it, or at
-    /// its first poll when it has not begun: the expiry is never cleared.
+    /// Request a cut of the unfinished steps after the latch.
+    /// An expiry set before the run cuts the steps immediately after the
+    /// latch, before their first poll. The expiry is never cleared and
+    /// cannot interrupt a blocking poll.
     fn expire(&self);
 
     /// The report of a sequence that has ended, `None` before it has.
@@ -242,8 +251,9 @@ impl ShutdownHandle {
         self.0.begin(trigger)
     }
 
-    /// Cut the shutdown at once: a running sequence stops at its next
-    /// poll, and one not yet begun stops at its first.
+    /// Request a cut of the unfinished steps after the latch.
+    /// An expiry set before the run cuts the steps immediately after the
+    /// latch. A synchronous transaction can delay the next poll.
     pub fn expire(&self) {
         self.0.expire();
     }
@@ -576,8 +586,13 @@ where
     E: SyncRuntime + 'static,
     T: SecureRandom + Clone + Send + Sync + 'static,
 {
-    /// Latch, run the steps under the deadline and the expiry, read what is
-    /// left, report.
+    /// Close mutations, run the steps and report what remains.
+    /// The latch precedes the timer. Neither the timer nor a signal can
+    /// interrupt a step blocked on the mediator. Even after a cut,
+    /// `LandingRefresh::drop` can delay the answer while it locks the
+    /// mediator to clear the refresh marker. The short retry for the counts
+    /// yields the executor, so another task that blocks on the mediator can
+    /// delay it too.
     async fn run(self) -> ShutdownReport {
         observe::op_begin(OperationKind::Unmount);
         let started = self.started;
@@ -644,12 +659,12 @@ where
             Ok(None) => (None, Some(Cut::Signal)),
             Err(_) => (None, Some(Cut::Bound)),
         };
-        // Step 7, after the cut: read from memory, whatever phase the
-        // steps left the store in.
-        let (work, now) = self
-            .mediator
-            .with(|store| Ok((store.shutdown_report(), store.shutdown_base())))
-            .unwrap_or((None, None));
+        // Step 7: a successful Release carries its own base. A kept
+        // outcome needs only the counts, with a short budget for readers.
+        let now = match steps {
+            Some(Ok(base)) => base,
+            _ => None,
+        };
         let from_complete = matches!(steps, Some(Err((_, true))));
         let steps = steps.map(|result| result.map_err(|(error, _)| error));
         let (outcome, cut) = match steps {
@@ -667,7 +682,7 @@ where
             // A step's error outranks a moved base, so only a sequence that
             // ran every step reads its seq from the base, however late it
             // answered.
-            Some(Ok(())) => (
+            Some(Ok(_)) => (
                 match (base, now) {
                     (Some(base), Some(now)) if now != base => Outcome::Committed(now.1),
                     (Some(_), Some(_)) => Outcome::Clean,
@@ -675,6 +690,13 @@ where
                 },
                 None,
             ),
+        };
+        let work = if outcome.released() {
+            None
+        } else {
+            self.mediator
+                .try_shutdown_report(self.runtime.as_ref())
+                .await
         };
         report_outcome(
             self.trigger.label(),
@@ -795,13 +817,13 @@ where
         Ok(())
     }
 
-    /// Step 6: release the intent, never once the deadline has passed: a
-    /// cut polls the steps once more, and the release's preparation changes
-    /// the phase before its first wait.
+    /// Step 6: release the intent and return the base at completion.
+    /// Check the deadline before preparation because a cut polls the steps
+    /// once more and preparation changes the phase.
     async fn release(
         &self,
         deadline: tokio::time::Instant,
-    ) -> Result<(), (CoordinationError, bool)> {
+    ) -> Result<Option<(GrainId, u64)>, (CoordinationError, bool)> {
         if self.runtime.now() >= deadline {
             return Err((refused("SyncDeadline"), false));
         }
@@ -851,7 +873,7 @@ where
 
 /// Emit the event of a shutdown `trigger` ran, `elapsed` milliseconds
 /// after it began, and its operation's end, then answer. `work` and `base`
-/// are what it left, read after its cut; `from_complete` says the failure
+/// describe what was left when available. `from_complete` says the failure
 /// came from [`crate::WritableStore::complete`]'s Release verdict, which
 /// emitted its own `op.failed`.
 pub(crate) fn report_outcome(

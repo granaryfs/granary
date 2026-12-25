@@ -217,8 +217,8 @@ extended attributes are explicitly refused. Closing a
 file (flush) does not sync; fsync, fdatasync, fsyncdir and `O_SYNC` or `O_DSYNC`
 writes are durable as `--commit-on-sync` below describes. Ownership and
 recovery files remain retained after refusal or after a shutdown that kept its
-work; inspect them before retrying. Stopping the mount commits and releases its
-intent within a bound: see "Stopping a writable mount" below.
+work; inspect them before retrying. Stopping the mount attempts to commit
+and release its intent as described under "Stopping a writable mount" below.
 No memory-erasure guarantee is made for signing material.
 
 Each start that opens local state for the volume tries once to print one of
@@ -605,8 +605,8 @@ program can call fsync again. When the commit ends in time, the fsync goes on
 with the time that remains, so it can still fail at its limit. A conflict with
 another writer and lost ownership end the wait early. A signal may cause the fsync
 to return `EINTR`, and the mount may still finish the sync; a signal does not
-guarantee an immediate return. A shutdown does not end the wait: the fsync keeps
-its own limit, and `--shutdown-bound` still ends the shutdown.
+guarantee an immediate return. An fsync already waiting keeps its own limit
+during shutdown. `--shutdown-bound` sets a separate budget for the shutdown steps.
 
 While a commit is stalled, writes still land in the local
 overlay and `fsync` fails with `EIO` (capacity refusals use `ENOSPC`); a restart finishes the commit. A commit still
@@ -791,17 +791,23 @@ its native writable operands pass every common admission gate.
 
 ### Stopping a writable mount
 
-The owner’s `gran umount`, `SIGTERM`, `SIGINT` and `systemctl stop` run one bounded shutdown **before** the
-mount is unmounted: the mount syncs each dirty file, commits once and releases its
-ownership, all within `--shutdown-bound <seconds>`. If a scoped pass returns
+The owner’s `gran umount`, `SIGTERM`, `SIGINT` and `systemctl stop` start one
+shutdown **before** unmount. The mount has a budget of `--shutdown-bound <seconds>`
+to sync each dirty file, commit once and release ownership. If a scoped pass returns
 `SyncSelectionUnrepresentable`, shutdown releases that preparation, skips the
 remaining scoped syncs and proceeds to its complete commit. Other errors still
 stop shutdown. The failed scoped caller receives no success acknowledgement.
 The bound is 1 to 3600 seconds,
 default 30; any other value, or the flag without `--writable`, is a usage error
-(exit 2). `mount.gran` has no `-o` form for it. From the first stop request, writes and
-syncs answer `EROFS` and reads continue to be served. **A signal after that request stops the
-shutdown at once**: nothing is discarded, and what was not committed is kept.
+(exit 2). `mount.gran` has no `-o` form for it. Once shutdown closes the store to
+mutations, new writes and syncs answer `EROFS` and reads continue to be served.
+A signal after the first stop request asks shutdown to stop early. Nothing is
+discarded: the overlay keeps all uncommitted work.
+
+The controller reports a lost sequence if it has no answer by the bound plus
+500 ms. A deadline or signal cannot interrupt a thread waiting for the store
+lock. Stalled local I/O can delay closing the store to mutations or keep the
+sync worker blocked during daemon exit.
 
 When a writable daemon exits it prints one status line to standard error (the
 journal, under systemd). The table shows its data outcome; every line also names
@@ -819,8 +825,9 @@ store and say counts were not reported; a clean report also names elapsed time.
 | fenced | `gran mount: shutdown fenced after <ms> ms: <f> files (<b> bytes) unsynced, <o> operations uncommitted; the authority refused this mount's ownership or its commit; the overlay is kept in <store>: preserve it; recovery is explicit` |
 | no shutdown ran | `gran mount: the shutdown did not run; the overlay is kept in <store>: preserve it; the next mount with this store can finish interrupted non-fenced shutdown before serving; fenced or damaged state needs explicit recovery` |
 
-When the counts cannot be read, `what was left could not be read` stands in their
-place. The same outcome is logged as `mount.unmount`
+When the store is busy or the counts otherwise cannot be read,
+`what was left could not be read` stands in their place. The sequence logs
+its outcome as `mount.unmount`
 ([`operating-client-observability.md`](operating-client-observability.md)).
 
 The exit code reports the data first, then the session, then the cache; the first

@@ -78,6 +78,26 @@ pub(super) fn capture(client: &mut WritableStore<SimIo>, stage: u64) -> CaptureT
         .unwrap()
 }
 
+/// A captured file still counts as dirty when a reader holds the mediator
+/// for the report's first poll.
+#[tokio::test(start_paused = true)]
+async fn shutdown_counts_survive_brief_contention_after_capture() {
+    use std::task::{Context, Waker};
+
+    let (_scratch, _io, mut client, _authority) = serving();
+    let stage = create_staged_file(&mut client, "file", b"dirty");
+    let _capture = capture(&mut client, stage);
+    let shared = crate::SharedWritableStore::new(client);
+    let mut report = std::pin::pin!(shared.try_shutdown_report(&crate::TokioSyncRuntime));
+    {
+        let owner = shared.clone_arc();
+        let _held = owner.lock().unwrap();
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(report.as_mut().poll(&mut context).is_pending());
+    }
+    assert_eq!(report.await.unwrap().stages, [(stage, 5)]);
+}
+
 #[test]
 fn capture_flush_orders_barriers_before_marking_capture() {
     for (point, phase, steps, fails) in [

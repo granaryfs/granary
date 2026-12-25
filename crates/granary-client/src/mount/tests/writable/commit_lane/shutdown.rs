@@ -5,6 +5,8 @@
 //! one sync per dirty file, one commit and the release, under one deadline,
 //! and the report of what each ending leaves.
 
+#![cfg(test)]
+
 use super::*;
 use crate::overlay_test_support::within_wall_bound;
 use crate::sync::{Cause, Cut, MountShutdown as _, Outcome, Shutdown, ShutdownReport, Trigger};
@@ -2072,18 +2074,89 @@ fn drain_orders_a_held_pre_latch_sync_before_the_shutdowns_syncs() {
         .unwrap();
 }
 
-/// A shutdown over a poisoned mediator reads no residue: its event carries
-/// no counts, never a guessed one.
+/// A sync parked after capture leaves one dirty file at the bound. Holding
+/// the mediator through the answer costs the counts but preserves the cut.
+#[test]
+fn shutdown_at_the_bound_does_not_wait_for_a_busy_mediator() {
+    let bound = std::time::Duration::from_secs(1);
+    for busy in [false, true] {
+        let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
+        fixture.create("a", b"dirty");
+        let operations = u64::try_from(non_bookkeeping_operations(&fixture.records())).unwrap();
+        fixture
+            .faults
+            .arm("sync.capture", "after", 1, crate::FaultAction::Block);
+        let _resume = ResumeOnDrop(fixture.faults.clone());
+        let store = fixture.mediator().clone_arc();
+        let controller = Arc::new(fixture.controller(bound));
+        let outcome = begin_on_thread(&controller);
+        wait_fired(&fixture.faults, "sync.capture", "after");
+        let held = busy.then(|| store.lock().unwrap());
+        let answer = outcome.recv_timeout(HANG);
+        drop(held);
+        let deadline = Outcome::Incomplete(Cause::Deadline);
+        assert_eq!(answer, Ok(deadline), "busy={busy}");
+        let report = controller.report().unwrap();
+        assert_eq!(report.cut, Some(Cut::Bound));
+        assert!(report.elapsed_ms >= 1000, "{report:?}");
+        let counts = (!busy).then_some([1, 5, operations]);
+        assert_eq!(report_fields(report).2, counts);
+    }
+}
+
+/// A clean or committed shutdown answers while another task holds the store
+/// from the release on. The phase and the base come from one transaction, so
+/// a phase seen as released means that the base has been read.
+#[test]
+fn shutdown_after_its_release_does_not_wait_for_a_busy_mediator() {
+    for (dirty, expected) in [(false, Outcome::Clean), (true, Outcome::Committed(2))] {
+        let runtime = multi_thread();
+        let (mut fixture, controller) = walled(&runtime, std::time::Duration::from_secs(5));
+        if dirty {
+            create(fixture.ready.backend_for_test(), "a", b"dirty");
+        }
+        controller.answer_late_for_test();
+        let probe = fixture.probe();
+        let store = probe.mediator.clone_arc();
+        let outcome = begin_on_thread(&Arc::new(controller));
+        wait_until("released", || probe.phase() == Phase::Released);
+        let held = store.lock().unwrap();
+        let answer = outcome.recv_timeout(HANG);
+        drop(held);
+        assert_eq!(answer, Ok(expected), "dirty={dirty}");
+    }
+}
+
+/// A report read wakes both sets of waiters on poison. A shutdown over the
+/// poisoned mediator leaves the counts out of its event.
 #[test]
 fn shutdown_over_a_poisoned_mediator_reports_no_counts() {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     let mediator = fixture.mediator();
+    let (floor, admission) = mediator
+        .with(|store| {
+            Ok((
+                store.floor_changed.clone(),
+                store.sync_admission_changed.clone(),
+            ))
+        })
+        .unwrap();
     let store = mediator.clone_arc();
     let _ = std::thread::spawn(move || {
         let _held = store.lock().unwrap();
         panic!("a mediator transaction panics");
     })
     .join();
+    let mut floor = std::pin::pin!(floor.notified());
+    let mut admission = std::pin::pin!(admission.notified());
+    assert!(
+        fixture
+            .runtime
+            .block_on(mediator.try_shutdown_report(&crate::TokioSyncRuntime))
+            .is_none()
+    );
+    assert!(floor.as_mut().enable());
+    assert!(admission.as_mut().enable());
     let controller = fixture.controller(std::time::Duration::from_secs(5));
     let events = Events::default();
     let outcome = tracing::subscriber::with_default(events.subscriber(), || {
