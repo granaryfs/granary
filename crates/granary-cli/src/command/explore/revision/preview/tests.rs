@@ -1288,6 +1288,7 @@ const PARENT_PAINTED: &str = "folder frame completed with input pending";
 const PARTIAL_PARENT_WRITE: &str = "first chunk ends after the parent footer";
 const PARENT_FOOTER: &str = "Preview cancelled  Esc Parent\x1b[K";
 const FRAME_END_READY: &str = "\x1b]2;ready to finish the pending frame\x07";
+const STATUS_SETTLED: &str = "\x1b]2;Esc Status has settled\x07";
 const CONFLICTING_FOOTERS: &str = "\x1b]2;conflicting Escape footers\x07";
 const SPLIT_F1_START: &str = "send P and the first byte of F1";
 const SPLIT_F1_CONTINUATION: &str = "first byte of F1 buffered after P";
@@ -2156,6 +2157,146 @@ fn escape_during_initial_status_frame_end_child() {
 }
 
 #[test]
+fn escape_as_the_status_footer_commits_stays_in_the_revision() {
+    check_escape_at_status_commit("escape_at_status_commit_child");
+}
+
+#[test]
+#[ignore = "run in a foreground terminal by the Status commit test"]
+fn escape_at_status_commit_child() {
+    check_status_commit(StatusCommit::FirstDraw);
+}
+
+#[test]
+fn escape_as_the_next_frame_commits_a_pending_status_footer_stays_in_the_revision() {
+    check_escape_at_status_commit("escape_at_status_commit_by_next_frame_child");
+}
+
+#[test]
+#[ignore = "run in a foreground terminal by the next frame's Status commit test"]
+fn escape_at_status_commit_by_next_frame_child() {
+    check_status_commit(StatusCommit::NextDraw);
+}
+
+#[test]
+fn escape_as_a_retry_commits_a_pending_status_footer_stays_in_the_revision() {
+    check_escape_at_status_commit("escape_at_status_commit_by_retry_child");
+}
+
+#[test]
+#[ignore = "run in a foreground terminal by the retried Status commit test"]
+fn escape_at_status_commit_by_retry_child() {
+    check_status_commit(StatusCommit::EventRetry);
+}
+
+#[test]
+fn ctrl_c_while_the_next_frame_settles_the_footer_stops_the_draw() {
+    run_plan_pty(
+        "ctrl_c_at_status_commit_by_next_frame_child",
+        &[(FRAME_END_READY, PtyAction::Key("\x03"))],
+    );
+}
+
+#[test]
+#[ignore = "run in a foreground terminal by the Ctrl-C status footer test"]
+fn ctrl_c_at_status_commit_by_next_frame_child() {
+    check_status_commit(StatusCommit::NextDrawExits);
+}
+
+/// Send Escape between the last input check and the write that commits
+/// Esc Status, then again once that footer has settled.
+#[track_caller]
+fn check_escape_at_status_commit(child: &str) {
+    run_plan_pty(
+        child,
+        &[
+            (FRAME_END_READY, PtyAction::Key("\x1b")),
+            (STATUS_SETTLED, PtyAction::Key("\x1b")),
+        ],
+    );
+}
+
+/// The write that commits the Status footer of a cancelled preview.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusCommit {
+    /// The frame that draws the footer completes.
+    FirstDraw,
+    /// The preview has closed, and the folder's frame first ends the stalled one.
+    NextDraw,
+    /// As `NextDraw`, but the key read then is Ctrl-C.
+    NextDrawExits,
+    /// The preview has closed, and the event loop ends the stalled frame.
+    EventRetry,
+}
+
+/// Lets a key arrive at the write that completes the `Esc Status` footer. An
+/// Escape is dropped then, and the next one follows the footer; Ctrl-C stops
+/// the draw.
+#[track_caller]
+fn check_status_commit(commit: StatusCommit) {
+    let mut console = Console::nested(&[b"Content in flight"]);
+    console.show_plan('p');
+    console.expect_request();
+    let mut stdout = io::stdout().lock();
+    let mut session = tty::Session::open(&io::stdin(), &mut stdout).unwrap();
+    let draw = |session: &mut tty::Session<'_>, console: &Console| {
+        session
+            .draw(console.view.frame(SIZE, &console.target), Appearance::Plain)
+            .unwrap()
+    };
+    assert_eq!(draw(&mut session, &console), Drawn::Ready);
+    console.press(Key::Escape);
+    if commit != StatusCommit::FirstDraw {
+        tty::cut_frame_at("Esc Status", true, true);
+        assert_eq!(draw(&mut session, &console), Drawn::Incomplete);
+        session.assert_frame_end_pending();
+        console.release.notify_one();
+        console.wait_for("Preview cancelled");
+    }
+    session.interrupt_write(tty::WriteInterrupt::KeyAtEnd, |_| {
+        eprint!("{FRAME_END_READY}");
+    });
+    if commit == StatusCommit::EventRetry {
+        assert!(matches!(session.event(false).unwrap(), Event::Resize));
+    } else if commit == StatusCommit::NextDrawExits {
+        assert_eq!(draw(&mut session, &console), Drawn::Unstarted);
+        assert_eq!(
+            session.escape_action(),
+            Escape::Labelled(EscapeAction::Status)
+        );
+        assert!(matches!(session.pending_event().unwrap(), Event::Exit(130)));
+        return;
+    } else {
+        assert_eq!(
+            draw(&mut session, &console),
+            Drawn::Ready,
+            "an ignored Escape counted as waiting input"
+        );
+    }
+    let settled = if commit == StatusCommit::NextDraw {
+        EscapeAction::Parent
+    } else {
+        EscapeAction::Status
+    };
+    assert_eq!(session.escape_action(), Escape::Labelled(settled));
+    assert!(
+        matches!(session.pending_event().unwrap(), Event::Idle),
+        "an Escape from before Esc Status settled reached the view"
+    );
+
+    eprint!("{STATUS_SETTLED}");
+    assert!(matches!(
+        session.event(true).unwrap(),
+        Event::Key(Key::Escape)
+    ));
+    assert_eq!(
+        console.view.escape(session.escape_action()),
+        commit == StatusCommit::NextDraw,
+        "Escape must follow the footer once it has settled"
+    );
+}
+
+#[test]
 fn escape_arriving_between_frame_end_polls_keeps_the_footer_pending() {
     check_escape_precedes_frame_end("escape_during_frame_end_retry_child");
 }
@@ -2292,6 +2433,66 @@ fn escape_cancels_a_read_after_an_interrupted_resize_clears_the_footer() {
     ]);
     assert!(console.frame().contains("Folder  nested/"));
     console.assert_no_more_requests();
+}
+
+#[test]
+fn escape_cancels_a_read_while_the_restored_cancel_footer_is_pending() {
+    let mut console = Console::nested(&[b"Never display this", b"Do not fetch this"]);
+    console.show_plan('p');
+    console.drive([
+        Step::Draw("Esc Cancel", Paint::Fit),
+        Step::WaitForGrain,
+        Step::Resize(Size { rows: 1, ..SIZE }),
+        Step::Draw("Resize terminal", Paint::Fit),
+        Step::Resize(SIZE),
+        Step::Draw("Esc Cancel", Paint::InterruptedWithPendingEnd("Esc Cancel")),
+        Step::CheckEscape(Escape::Conflicting {
+            committed: None,
+            delivered: Some(EscapeAction::Cancel),
+        }),
+        Step::Event(Event::Key(Key::Escape), true),
+        Step::Draw("Cancelling preview", Paint::Fit),
+        Step::ReleaseGrain,
+        Step::Draw("Preview cancelled", Paint::Fit),
+        Step::Event(Event::Eof, false),
+    ]);
+    assert!(console.frame().contains("Folder  nested/"));
+    console.assert_no_more_requests();
+}
+
+#[test]
+fn escape_closes_a_finished_preview_while_its_frame_is_pending() {
+    // Each cut ends at the first byte that changes the old footer, "Esc Cancel".
+    for (wrong, result, first_change) in [
+        (None, "Text preview", "\x1b[24;1HA"),
+        (
+            Some(b"Untrusted data".as_slice()),
+            "Preview failed",
+            "\x1b[24;1HEsc B",
+        ),
+    ] {
+        for (cut, delivered) in [
+            (first_change, None),
+            ("Esc Back\x1b[K", Some(EscapeAction::Back)),
+        ] {
+            let mut console = Console::new("file", &[b"Small text"], wrong);
+            console.plan();
+            console.drive([
+                Step::Draw("Esc Cancel", Paint::Fit),
+                Step::WaitForGrain,
+                Step::ReleaseGrain,
+                Step::Draw(result, Paint::InterruptedWithPendingEnd(cut)),
+                Step::CheckEscape(Escape::Conflicting {
+                    committed: Some(EscapeAction::Cancel),
+                    delivered,
+                }),
+                Step::Event(Event::Key(Key::Escape), false),
+                Step::Draw("Root folder", Paint::Fit),
+                Step::Event(Event::Eof, false),
+            ]);
+            assert!(console.view.preview().is_none(), "{result} at {cut:?}");
+        }
+    }
 }
 
 #[test]

@@ -377,8 +377,13 @@ impl Redraw {
             .is_some_and(|painted| painted.fits_rows)
     }
 
+    /// The action of the last footer delivered by a finished frame.
+    fn committed_action(&self) -> Option<EscapeAction> {
+        self.footer.map(|footer| footer.action)
+    }
+
     fn escape_action(&self) -> Escape {
-        let committed = self.footer.map(|footer| footer.action);
+        let committed = self.committed_action();
         // A synchronized terminal can keep showing the committed footer (or
         // its absence) until the frame ends.
         if let Some(delivered) = self
@@ -641,12 +646,16 @@ impl<'a> Session<'a> {
         self.check_foreground()?;
         self.enter_screen()?;
         if self.entered {
-            let size = self.size()?;
-            let mut redraw = std::mem::take(&mut self.redraw);
-            let result = redraw.draw(frame, size, appearance, |bytes, give_way| {
-                self.write(bytes, give_way)
+            let size = self.clip_footer()?;
+            // Settle an earlier frame's footer before this frame can replace it.
+            if !self.finish_frame(GiveWay::InputFirstEndFrame)? {
+                return Ok(Drawn::Unstarted);
+            }
+            let result = self.update_redraw(|redraw, session| {
+                redraw.draw(frame, size, appearance, |bytes, give_way| {
+                    session.write(bytes, give_way)
+                })
             });
-            self.redraw = redraw;
             if result? == Written::Unstarted {
                 return Ok(Drawn::Unstarted);
             }
@@ -665,10 +674,32 @@ impl<'a> Session<'a> {
     }
 
     fn finish_frame(&mut self, give_way: GiveWay) -> io::Result<bool> {
+        self.update_redraw(|redraw, session| redraw.finish(|bytes| session.write(bytes, give_way)))
+    }
+
+    /// Run one redraw step. If it commits a Status footer that was not
+    /// committed before, read the waiting input and ignore any Escape in it:
+    /// the key can have been pressed while the earlier footer was visible.
+    fn update_redraw<T>(
+        &mut self,
+        step: impl FnOnce(&mut Redraw, &mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let before = self.redraw.committed_action();
         let mut redraw = std::mem::take(&mut self.redraw);
-        let result = redraw.finish(|bytes| self.write(bytes, give_way));
+        let result = step(&mut redraw, self);
         self.redraw = redraw;
-        result
+        let result = result?;
+        // Outside raw mode the input is not the console's to read.
+        if self.original.is_some()
+            && before != Some(EscapeAction::Status)
+            && self.redraw.committed_action() == Some(EscapeAction::Status)
+        {
+            if poll_terminal(Some(self.input), None, 0)?.0 {
+                self.read_keys()?;
+            }
+            self.decoder.ignore_escapes();
+        }
+        Ok(result)
     }
 
     /// Give the terminal back: the saved modes first, then leave the
@@ -941,6 +972,8 @@ impl Drop for Session<'_> {
 struct Decoder {
     events: VecDeque<Event>,
     escape: Vec<u8>,
+    // The Esc that started `escape` produces no key if it stays alone.
+    escape_ignored: bool,
     deadline: Option<Duration>,
     paste: Option<Paste>,
     utf8: Vec<u8>,
@@ -1001,12 +1034,28 @@ impl Paste {
 
 impl Decoder {
     fn input_pending(&self) -> bool {
-        // A lone Esc can still turn into a cancellation key when it expires.
-        !self.events.is_empty() || self.lone_escape()
+        // A lone Esc can still turn into a cancellation key when it expires,
+        // unless it is ignored.
+        !self.events.is_empty() || (self.lone_escape() && !self.escape_ignored)
     }
 
     fn lone_escape(&self) -> bool {
         self.escape == [27]
+    }
+
+    /// Drop the queued Escape keys, and the buffered Esc if it stays alone.
+    /// An Esc that starts a longer sequence still produces that key.
+    fn ignore_escapes(&mut self) {
+        self.events
+            .retain(|event| !matches!(event, Event::Key(Key::Escape)));
+        self.escape_ignored = self.lone_escape();
+    }
+
+    /// Queue the Escape key for a buffered Esc that stayed alone, unless it is ignored.
+    fn queue_lone_escape(&mut self) {
+        if self.lone_escape() && !self.escape_ignored {
+            self.events.push_back(Event::Key(Key::Escape));
+        }
     }
 
     /// An exit or end of input is waiting to be handled.
@@ -1020,8 +1069,8 @@ impl Decoder {
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             if self.paste.take().is_some() {
                 // A paste that never ended is dropped.
-            } else if self.lone_escape() {
-                self.events.push_back(Event::Key(Key::Escape));
+            } else {
+                self.queue_lone_escape();
             }
             self.escape.clear();
             self.deadline = None;
@@ -1057,9 +1106,7 @@ impl Decoder {
         if byte < 0x20 && !self.escape.is_empty() {
             // A new Esc or another control key ends an unfinished sequence;
             // a lone Esc before it was a key of its own.
-            if self.lone_escape() {
-                self.events.push_back(Event::Key(Key::Escape));
-            }
+            self.queue_lone_escape();
             self.escape.clear();
         }
         if !self.escape.is_empty() {
@@ -1100,6 +1147,7 @@ impl Decoder {
             26 => Event::Suspend,
             27 => {
                 self.escape.push(byte);
+                self.escape_ignored = false;
                 self.deadline = Some(now + ESCAPE_WINDOW);
                 return;
             }

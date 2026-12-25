@@ -349,21 +349,14 @@ impl View {
 
     fn escape(&mut self, displayed: Escape) -> bool {
         match displayed {
-            // A repaint can erase Cancel. Either interpretation cancels the active read.
-            Escape::Conflicting {
-                committed: Some(EscapeAction::Cancel),
-                delivered: None,
-            } if self.preview().is_some_and(preview::View::waiting) => {
-                self.parent();
-                return true;
-            }
-            // Before dispatch, Back, Parent, Cancel and an unlabelled Escape
-            // all dismiss the preview. Status can leave the revision.
+            // With a preview open, Back, Parent, Cancel and an unlabelled Escape
+            // all cancel its running read or close it. Status can leave the
+            // revision.
             Escape::Conflicting {
                 committed,
                 delivered,
             } if [committed, delivered].contains(&Some(EscapeAction::Status))
-                || !self.preview().is_some_and(preview::View::before_dispatch) =>
+                || self.preview().is_none() =>
             {
                 return true;
             }

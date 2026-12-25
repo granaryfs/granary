@@ -138,10 +138,6 @@ impl View {
         matches!(self.state, State::Reading(_))
     }
 
-    pub(super) fn before_dispatch(&self) -> bool {
-        matches!(self.state, State::Planned { .. } | State::Starting(_))
-    }
-
     pub(super) fn take_reply(&self, opened: &mut Opened) -> Option<Result<Preview, BrowseError>> {
         match &self.state {
             State::Reading(reading) => reading.take_reply(opened),
