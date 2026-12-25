@@ -34,21 +34,24 @@
 //! with the fence read immediately before, and no await between.
 //!
 //! Between requests the worker waits on [`Next`], which also ends the
-//! wait when the engine is fenced or asked to stop. A request already
-//! taken runs to its end, and no log call or PUT is ever dropped by a
-//! stop. A stop seen while a publication step runs lets the step finish
-//! and records nothing of it; a step that finished first has its outcome
-//! recorded (the engine's module docs, "The stop").
+//! wait when the engine is fenced or asked to stop. Either also ends a
+//! submission taken with no entry open while it is still only reading
+//! (`Worker::admit`); every other request already taken runs to its end,
+//! and no log call or PUT is ever dropped by a stop. A stop seen while a
+//! publication step runs lets the step finish and records nothing of it; a
+//! step that finished first has its outcome recorded (the engine's module
+//! docs, "The stop").
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use granary_core::authlog::{Record, RecordBody, encode_append, encode_envelope};
+use granary_core::authlog::{Epoch, Record, RecordBody, encode_append, encode_envelope};
 use granary_core::clock::Clock;
 use granary_core::decisionlog::DecisionLog;
+use granary_core::hash::GrainId;
 use granary_core::rng::Rng;
 use granary_core::root::VolumeName;
 use granary_core::rootstore::RootStore;
@@ -189,6 +192,21 @@ impl Tracking {
     }
 }
 
+/// A submission rules 0 to 8 passed, ready for rule 9's append.
+struct Checked {
+    epoch: Epoch,
+    /// The position the decision takes in the log.
+    seq: u64,
+    candidate_id: GrainId,
+    /// The decision record's body.
+    body: RecordBody,
+    /// The checked content's proof, kept once the decision is recorded.
+    proof: Option<PendingProof>,
+    /// Whether the content was checked.
+    #[cfg(feature = "crash-points")]
+    validated: bool,
+}
+
 /// Whether a worker carries on after a publication round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -205,9 +223,33 @@ enum Event {
     Closed,
 }
 
-/// A worker's wait for its next request (module docs). Registers the
-/// task's waker with the stop signal before it reads the flags, so a stop
-/// raised after the read still wakes it.
+/// What ends a worker's work from outside.
+enum Halt {
+    Fenced,
+    Stop,
+}
+
+/// Ready once the engine is fenced or asked to stop, the fence first.
+/// Registers the task's waker with the stop signal before it reads the
+/// flags, so a stop raised after the read still wakes the task.
+///
+/// The fence does not wake a waiting worker directly: after another volume's
+/// worker has set it, this worker sees it only when it is polled again. The
+/// server's host asks for a stop once it observes the fence, and that wakes
+/// the task.
+fn poll_halt(shared: &Shared, cx: &Context<'_>) -> Poll<Halt> {
+    shared.stop.register(cx.waker());
+    if shared.fence.is_set() {
+        return Poll::Ready(Halt::Fenced);
+    }
+    if shared.stop.requested() {
+        return Poll::Ready(Halt::Stop);
+    }
+    Poll::Pending
+}
+
+/// A worker's wait for its next request (module docs), which [`poll_halt`]
+/// also ends.
 struct Next<'a> {
     inbox: &'a mut mpsc::Receiver<Request>,
     shared: &'a Shared,
@@ -218,12 +260,10 @@ impl Future for Next<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Event> {
         let this = self.get_mut();
-        this.shared.stop.register(cx.waker());
-        if this.shared.fence.is_set() {
-            return Poll::Ready(Event::Fenced);
-        }
-        if this.shared.stop.requested() {
-            return Poll::Ready(Event::Stop);
+        match poll_halt(this.shared, cx) {
+            Poll::Ready(Halt::Fenced) => return Poll::Ready(Event::Fenced),
+            Poll::Ready(Halt::Stop) => return Poll::Ready(Event::Stop),
+            Poll::Pending => {}
         }
         match this.inbox.poll_recv(cx) {
             Poll::Ready(Some(request)) => Poll::Ready(Event::Request(request)),
@@ -527,6 +567,12 @@ impl Worker {
     /// Spec §3's rules 0 to 9, in order, for a submission taken with no
     /// entry open. Only rule 9's decision writes, and it is answered only
     /// after its append returned.
+    ///
+    /// A stop, or a fence seen at the next poll, ends the checks, which only
+    /// read: the answer is then [`Answer::Fenced`] or [`Answer::Stopped`]
+    /// and nothing was written. The checks are polled first, so checks that
+    /// complete with the stop are decided. Once they have completed, a stop
+    /// interrupts nothing, the wait for the log token included.
     pub(crate) async fn admit<L, S, C, R, E, P>(
         &mut self,
         engine: &Engine<'_, L, S, C, R, E, P>,
@@ -534,6 +580,61 @@ impl Worker {
     ) -> Answer
     where
         L: DecisionLog,
+        S: RootStore,
+        C: Clock,
+    {
+        let checked = {
+            let checks = pin!(self.check_submission(engine, submission));
+            let halt = pin!(poll_fn(|cx| poll_halt(engine.shared, cx)));
+            match race(checks, halt).await {
+                Raced::First(checked) => checked,
+                Raced::Second(Halt::Fenced) => Err(Answer::Fenced),
+                Raced::Second(Halt::Stop) => Err(Answer::Stopped),
+            }
+        };
+        let Checked {
+            epoch,
+            seq,
+            candidate_id,
+            body,
+            proof,
+            #[cfg(feature = "crash-points")]
+            validated,
+        } = match checked {
+            Ok(checked) => checked,
+            Err(answer) => return answer,
+        };
+        match self.commit_body(engine, seq, body).await {
+            Ok(()) => {
+                self.pending_proof = proof;
+                #[cfg(feature = "crash-points")]
+                if validated {
+                    crash_point!(ValidatedDecisionCommitted);
+                }
+                accepted(epoch, seq, candidate_id)
+            }
+            Err(answer) => answer,
+        }
+    }
+
+    /// Everything [`Self::admit`] does before its append: rules 0 to 8,
+    /// and the decision record rule 9 commits.
+    ///
+    /// # Cancellation safety
+    /// Dropping it writes no log record and releases its validation slot,
+    /// or its place in the queue for one, except that a detached
+    /// verification job keeps the slot until it exits. An intake handoff
+    /// already taken is lost with it, so the caller drops this only when
+    /// the worker is about to end.
+    ///
+    /// # Errors
+    /// The answer, when one of rules 0 to 8 gives it.
+    async fn check_submission<L, S, C, R, E, P>(
+        &mut self,
+        engine: &Engine<'_, L, S, C, R, E, P>,
+        submission: &Submission,
+    ) -> Result<Checked, Answer>
+    where
         S: RootStore,
         C: Clock,
     {
@@ -549,42 +650,39 @@ impl Worker {
         )
         .await
         {
-            Ok(answer) => return answer,
+            Ok(answer) => return Err(answer),
             Err(candidate) => candidate,
         };
         let Some(state) = state else {
-            return Answer::NoLog;
+            return Err(Answer::NoLog);
         };
         let epoch = state.envelope().epoch();
         let next_seq = state.next_seq();
         if matches!(self.intake, Intake::Running)
             || (matches!(self.intake, Intake::Requested) && !self.has_intake_handoff())
         {
-            return Answer::Validation(Unavailable);
+            return Err(Answer::Validation(Unavailable));
         }
         let mut admission = match &engine.shared.admission {
             Some(runtime) => match runtime.config.preflight(runtime.clock.clone()) {
                 Ok(attempt) => attempt.map(|attempt| (&runtime.config, attempt)),
-                Err(error) => return Answer::Validation(error),
+                Err(error) => return Err(Answer::Validation(error)),
             },
             #[cfg(test)]
             None => None,
             #[cfg(not(test))]
-            None => return Answer::Validation(Unavailable),
+            None => return Err(Answer::Validation(Unavailable)),
         };
         let admission_reads = admission.as_mut().map(|(source, work)| (*source, work));
-        let head = match self.admission_head(engine.store, admission_reads).await {
-            Ok(head) => head,
-            Err(answer) => return answer,
-        };
+        let head = self.admission_head(engine.store, admission_reads).await?;
         // Rule 7 writes nothing: the answer is a function of the
         // candidate and the head, derived afresh on every submission.
         if !head.extended_by(candidate.seq, candidate.parent) {
-            return Answer::StaleBase { head };
+            return Err(Answer::StaleBase { head });
         }
         if let Intake::LengthLimit(at) = self.intake {
             if head.head == Some(at) {
-                return Answer::Validation(ValidationError::LengthLimit);
+                return Err(Answer::Validation(ValidationError::LengthLimit));
             }
             self.intake = Intake::Idle;
         }
@@ -595,23 +693,18 @@ impl Worker {
         #[cfg(feature = "crash-points")]
         let validated = admission.is_some();
         let proof = if let Some((source, attempt)) = admission {
-            match self
+            let proof = self
                 .validate_candidate(engine.store, source, attempt, head, &candidate)
-                .await
-            {
-                Ok(proof) => {
-                    crash_point!(ValidatedBeforeAppend);
-                    proof
-                }
-                Err(answer) => return answer,
-            }
+                .await?;
+            crash_point!(ValidatedBeforeAppend);
+            proof
         } else {
             None
         };
         // Past `u64::MAX` records, which no log can hold: answered as
         // damage, never a wrap.
         let Some(seq) = next_seq else {
-            return Answer::VolumeDamaged;
+            return Err(Answer::VolumeDamaged);
         };
         let body = RecordBody::Decision {
             identity: candidate.identity,
@@ -620,17 +713,15 @@ impl Worker {
             decided_at: engine.clock.now(),
             candidate: candidate.candidate,
         };
-        match self.commit_body(engine, seq, body).await {
-            Ok(()) => {
-                self.pending_proof = proof;
-                #[cfg(feature = "crash-points")]
-                if validated {
-                    crash_point!(ValidatedDecisionCommitted);
-                }
-                accepted(epoch, seq, candidate_id)
-            }
-            Err(answer) => answer,
-        }
+        Ok(Checked {
+            epoch,
+            seq,
+            candidate_id,
+            body,
+            proof,
+            #[cfg(feature = "crash-points")]
+            validated,
+        })
     }
 
     async fn validate_candidate<S: RootStore>(

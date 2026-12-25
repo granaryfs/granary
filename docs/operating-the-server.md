@@ -313,6 +313,26 @@ same deadline; later causes do not restart the host budget. Every cause cancels
 writes before forwarding transport shutdown. The process exits with the host's
 code without joining the engine or destroying the runtime.
 
+A stop also ends a publication that is still being checked, including one that
+waits for a validation slot. Without a stop, these steps can take more than a
+minute: the read of the current root, the wait and the check each have a limit
+of their own. Nothing has been written at that point, so the server still
+writes its clean marker, unless it is fenced. The process exits with code 0 if
+the open HTTP connections also drain within the budget. The publisher
+sees `503 stopped`, `503 unavailable` or a lost connection. Each of these means
+that the result is unknown, and the same publication can be sent again. Once
+the checks are complete, the stop no longer interrupts the decision.
+If the decision is saved and the server stops cleanly, the next start
+continues the publication, even if the publisher never got the answer.
+
+Some work can still outlast the budget if the store or the disk hangs: writing
+a root after its decision, the reads that check whether it landed, the head
+read for a second submission during an open publication, and log writes. The
+process then exits with code 3 and leaves no clean marker, and a start before
+the next host reboot is refused. The one exception is the write of the clean
+marker itself: if only its last disk sync hangs, the marker can already read
+clean, and a start in the same boot is then admitted.
+
 The held state and enrollment directories must have distinct `(st_dev, st_ino)`
 identities. Equality refuses before engine startup, naming both configuration
 variables, including when different accepted paths name the same directory.

@@ -69,8 +69,12 @@
 //!
 //! [`AuthorityHandle::stop`] asks every worker to finish at its next step
 //! boundary: a request already taken runs to its end, and a log call is
-//! never dropped mid-flight. When every worker has stopped and the engine
-//! is not fenced, `run()` writes **clean** and returns
+//! never dropped mid-flight. The exception is a submission taken with no
+//! entry open: until its checks complete it has only read, and the stop
+//! ends it there, unwritten, with [`Answer::Stopped`]. Checks that complete
+//! with the stop are decided. When every
+//! worker has stopped and the engine is not fenced, `run()` writes
+//! **clean** and returns
 //! [`RunEnd::Stopped`]. An open entry stays open in the log and resumes
 //! at the next start.
 //!
@@ -582,10 +586,10 @@ impl AuthorityHandle {
     /// [`Answer::Stopped`] even for an unconfigured volume, unless fenced.
     ///
     /// # Cancellation safety
-    /// Cancel-safe: dropping this future drops only its reply. A
-    /// submission the worker has taken runs to its end, its decision
-    /// record included, and a later submission of the same accepted
-    /// candidate gets its recorded answer.
+    /// Cancel-safe: dropping this future drops only its reply. Unless a
+    /// stop or the fence ends its checks, a submission the worker has taken
+    /// runs to its end, its decision record included, and a later
+    /// submission of the same accepted candidate gets its recorded answer.
     pub async fn submit(&self, submission: Submission) -> Answer {
         self.submit_inner(
             submission,
