@@ -105,7 +105,7 @@ fn extend_head(tree: &PublishedTree, runtime: &tokio::runtime::Runtime, seq: u64
 }
 
 /// Replace the journal on disk with `header` and `records`.
-fn plant_journal(
+pub(super) fn plant_journal(
     paths: &Paths,
     input: &WritableStart<'_>,
     header: journal::JournalHeader,

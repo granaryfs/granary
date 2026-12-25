@@ -1604,7 +1604,7 @@ fn build_suffix(
             return;
         }
         if let Some(spans) = dirty_spans
-            && super::recovery::dirty_record(&prefix, record)
+            && super::recovery::dirty_record(record, |id| prefix.stages.get(&id).map(|s| s.size))
             && let Some(span) = spans
                 .iter()
                 .find(|span| (span.first_seq..=span.last_seq).contains(&seq))
@@ -1924,9 +1924,9 @@ fn append_image(
     Ok(())
 }
 
-/// Whether a journal record is disposable bookkeeping. Namespace and stage
-/// records hold unpublished local work; a residual disposition holds a choice
-/// that must survive until replacement executes it.
+/// Whether a journal record is disposable bookkeeping for adoption. Namespace
+/// and stage records require replay on their own base. A residual disposition
+/// holds a choice that must survive until replacement executes it.
 pub(super) fn clean_record(record: &Record) -> bool {
     match record {
         Record::Create { .. }
@@ -1952,9 +1952,8 @@ pub(super) fn clean_record(record: &Record) -> bool {
 
 /// The journal `bytes` scanned, and whether it is clean: bound to `writer`,
 /// scanned to a clean end, every record bookkeeping ([`clean_record`]), no
-/// boundary open and no completion slot held. The one check a start's
-/// reading of its journal, a carry and an adoption share. `None` for a
-/// journal that does not scan.
+/// boundary open and no completion slot held. Carry and adoption share this
+/// check. Returns `None` for a journal that does not scan.
 pub(crate) fn scan_clean(
     bytes: &[u8],
     writer: &WriterRecord,

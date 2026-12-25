@@ -41,6 +41,7 @@ pub use content::{ImmutableContent, MountViewContext};
 mod overlay;
 pub use overlay::WritableOverlay;
 mod recovery;
+pub(crate) use recovery::find_unpublished_commit_id;
 pub use recovery::{AcknowledgedRecovery, RecoveryRule, SelectedRecovery};
 mod report_custody;
 mod shared;

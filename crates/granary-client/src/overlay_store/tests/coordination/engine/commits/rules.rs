@@ -7,6 +7,7 @@
 //! the prologue that settles its retained requests before the classifier.
 
 use super::*;
+use crate::overlay_test_support::current_thread_runtime;
 use crate::{RecoveryRule, RetainedCommit};
 use granary_core::sheaf::NANOS_PER_SEC;
 use std::cell::Cell;
@@ -2136,12 +2137,27 @@ fn deferred_answer_blocks_terminal_store_consumers() {
     );
 }
 
+/// Replaces the durable journal with its prefix before the commit, or just its header.
+fn journal_without_boundary(io: &SimIo, keep_changes: bool) {
+    io.mutate_recovered("journal", |bytes| {
+        let mut prefix = Vec::new();
+        let mut reached_boundary = false;
+        let scan = codec::scan_journal_with(bytes, |_, record| {
+            reached_boundary |= matches!(record, Record::CommitBoundary { .. });
+            if keep_changes && !reached_boundary {
+                prefix.push(record.clone());
+            }
+        })
+        .unwrap();
+        assert!(reached_boundary);
+        *bytes = codec::encode_journal(&scan.header, &prefix).unwrap();
+    });
+}
+
+/// With changes still in the journal, a terminal record is archived before replay.
 #[test]
 fn terminal_no_boundary_archives_before_resume() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut cases = 0;
     for terminal in [true, false] {
         let fixture = terminal_boundary(&runtime);
@@ -2157,12 +2173,7 @@ fn terminal_no_boundary_archives_before_resume() {
                 .publication_transaction(|journal| journal.replace(record.generation, &unknown))
                 .unwrap();
         }
-        fixture.io.mutate_recovered("journal", |bytes| {
-            let header = granary_core::overlay_journal::scan_journal(bytes)
-                .unwrap()
-                .header;
-            *bytes = header.encode().unwrap();
-        });
+        journal_without_boundary(&fixture.io, true);
         let (scratch, io, remote, mut local) = fixture.reload_carrier();
         let writer = local.writer_uuid();
         assert_eq!(local.recovery_rule().unwrap(), RecoveryRule::ResumeRecovery);
@@ -2233,25 +2244,247 @@ fn terminal_no_boundary_archives_before_resume() {
     assert_eq!(cases, 2);
 }
 
+/// Recovery can retry its own selected root after a refusal, even when the
+/// refused candidate was rebased and carries different signed bytes.
 #[test]
-fn terminal_no_boundary_cleanup_continues_to_release() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let fixture = terminal_boundary(&runtime);
-    let record = budget::saved(&fixture);
-    let Fixture {
-        _scratch: scratch, ..
-    } = &fixture;
-    let area = crate::overlay_store::area_path(&scratch.0, &record.scope, &record.volume).unwrap();
-    let mut io = fixture.io.clone();
+fn recovery_retries_its_own_refused_selected_publication() {
+    let runtime = current_thread_runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    runtime.block_on(authenticate_registration(&fixture));
+    let (scratch, mut io, remote, local) = fixture.reload_carrier();
+    let (writer, registered) = (local.writer_uuid(), local.snapshot().root.clone());
+    let area = crate::overlay_store::area_path(
+        &scratch.0,
+        &local.snapshot().scope,
+        &local.snapshot().volume,
+    )
+    .unwrap();
+    drop(local);
     io.remove(&area.join("journal")).unwrap();
     published::settle_disk(&io);
+    remote
+        .publication_plan
+        .lock()
+        .unwrap()
+        .extend([PublishPlan::StaleForeign, PublishPlan::Reject]);
+
+    for expected_seq in [2, 3] {
+        let refused = boundary_command(
+            &scratch,
+            &io,
+            &remote,
+            &runtime,
+            writer,
+            None,
+            FaultControl::default(),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(crate::RecoveryCommandError::Coordination(
+                    CoordinationError::Refused("RecoveryPublicationUnresolved")
+                ))
+            ),
+            "{refused:?}"
+        );
+        let mut reopened = start(&scratch, &io, 137);
+        let saved = super::selected::retained(&mut reopened).unwrap();
+        assert!(crate::sync::terminal_non_landing(&saved));
+        assert_eq!(saved.frozen.initial_root, registered);
+        assert_eq!(reopened.snapshot().root, registered);
+        assert_eq!(saved.candidates.last().unwrap().seq, expected_seq);
+    }
+
+    let recovered = recovery_outcome(
+        &scratch,
+        &io,
+        &remote,
+        &runtime,
+        writer,
+        None,
+        None,
+        FaultControl::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        recovered,
+        crate::RecoveryOutcome::Released {
+            landed_seq: Some(3)
+        }
+    ));
+    assert_eq!(remote.publication_sends.lock().unwrap().len(), 3);
+}
+
+/// A journal that is absent, holds only its header, or holds only a cut first
+/// record leaves the refused commit's record live.
+#[test]
+fn terminal_commit_without_its_journal_is_named_and_kept() {
+    let runtime = current_thread_runtime();
+    for (journal_present, torn) in [(false, false), (true, false), (true, true)] {
+        let fixture = terminal_boundary(&runtime);
+        let record = budget::saved(&fixture);
+        let Fixture {
+            _scratch: scratch, ..
+        } = &fixture;
+        let area =
+            crate::overlay_store::area_path(&scratch.0, &record.scope, &record.volume).unwrap();
+        let mut io = fixture.io.clone();
+        if !journal_present {
+            io.remove(&area.join("journal")).unwrap();
+        }
+        published::settle_disk(&io);
+        if torn {
+            io.mutate_recovered("journal", |bytes| {
+                assert!(bytes.len() > codec::JOURNAL_HEADER_LEN + 1);
+                bytes.truncate(codec::JOURNAL_HEADER_LEN + 1);
+            });
+        } else if journal_present {
+            journal_without_boundary(&io, false);
+        }
+        let (scratch, mut io, remote, local) = fixture.reload_carrier();
+        assert!(!io.entries(&area.join("staging")).unwrap().is_empty());
+        assert_eq!(
+            crate::overlay_store::journal_condition(&mut io, &area)
+                .unwrap()
+                .map(|(_, clean)| clean),
+            journal_present.then_some(false),
+            "premise: leftover staging keeps an existing area from being clean"
+        );
+        assert_eq!(
+            crate::overlay_store::scan_journal_condition(&mut io, &area)
+                .unwrap()
+                .map(|(_, unchanged)| unchanged),
+            journal_present.then_some(true),
+            "premise: absent journal or no whole record"
+        );
+        let writer = local.writer_uuid();
+        drop(local);
+        for attempt in ["first", "second"] {
+            let refused = boundary_command(
+                &scratch,
+                &io,
+                &remote,
+                &runtime,
+                writer,
+                None,
+                FaultControl::default(),
+            );
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::RecoveryCommandError::UnpublishedCommit { publication_id, .. })
+                        if publication_id == record.publication_id
+                ),
+                "journal_present={journal_present}, torn={torn}, {attempt}: {refused:?}"
+            );
+        }
+        let mut kept = start(&scratch, &io, 137);
+        let archived = kept
+            .publication_transaction(|journal| {
+                journal.archived(
+                    &record.scope.digest().unwrap(),
+                    &record.volume,
+                    record.publication_id,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            (
+                kept.recovery_rule().unwrap(),
+                archived,
+                remote.publication_sends.lock().unwrap().len(),
+            ),
+            (RecoveryRule::ResumeRecovery, false, 0),
+            "(recovery rule, terminal archive, publication sends)"
+        );
+    }
+}
+
+/// Prepares an unsent commit and removes its journal.
+fn unsent_without_journal(runtime: &tokio::runtime::Runtime) -> Fixture {
+    let (fixture, _) = sealed_boundary(runtime);
+    let mut io = fixture.io.clone();
+    io.remove(&budget::paths(&fixture).0).unwrap();
+    published::settle_disk(&io);
+    fixture
+}
+
+/// Recovery names the same commit on both runs and includes the first refusal.
+#[test]
+fn first_admission_refusal_without_a_journal_names_the_saved_commit() {
+    let runtime = current_thread_runtime();
+    for (plan, reason) in [
+        (PublishPlan::InvalidReference, "invalid-reference"),
+        (
+            PublishPlan::WorkLimit,
+            "publish-work-limit against this head",
+        ),
+    ] {
+        let fixture = unsent_without_journal(&runtime);
+        let record = budget::saved(&fixture);
+        let (scratch, io, remote, local) = fixture.reload_carrier();
+        let writer = local.writer_uuid();
+        assert_ne!(record.frozen.initial_root, local.snapshot().root, "premise");
+        drop(local);
+        remote.publication_plan.lock().unwrap().push_back(plan);
+        let id = granary_core::encoding::hex(&record.publication_id);
+        for first in [true, false] {
+            let refusal = boundary_command(
+                &scratch,
+                &io,
+                &remote,
+                &runtime,
+                writer,
+                None,
+                FaultControl::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    refusal,
+                    crate::RecoveryCommandError::UnpublishedCommit { publication_id, .. }
+                        if publication_id == record.publication_id
+                ),
+                "{refusal:?}"
+            );
+            let message = refusal.to_string();
+            assert!(message.contains(&id), "{message}");
+            assert_eq!(message.contains(reason), first, "{message}");
+            let kept = selected::retained(&mut start(&scratch, &io, 137)).unwrap();
+            assert_eq!(kept.publication_id, record.publication_id);
+            assert!(crate::sync::terminal_non_landing(&kept));
+            assert_eq!(remote.publication_sends.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+/// A stopped generation counter after a saved stale-base answer is still reported.
+#[test]
+fn recovery_preserves_record_exhaustion_after_a_refusal() {
+    let runtime = current_thread_runtime();
+    let fixture = unsent_without_journal(&runtime);
+    let mut record = budget::saved(&fixture);
+    // The two loads, probe start and result, send and answer each save a
+    // generation. The next probe cannot save after the answered refusal.
+    record.generation = u64::MAX - 6;
+    fixture
+        .store
+        .lock()
+        .unwrap()
+        .publication_transaction(|journal| {
+            journal.inject_selected_for_test(&record.scope, &record.volume, Some(&record))
+        })
+        .unwrap();
     let (scratch, io, remote, local) = fixture.reload_carrier();
     let writer = local.writer_uuid();
+    assert_ne!(record.frozen.initial_root, local.snapshot().root, "premise");
     drop(local);
-    boundary_command(
+    remote
+        .publication_plan
+        .lock()
+        .unwrap()
+        .push_back(PublishPlan::StaleForeign);
+    let refusal = boundary_command(
         &scratch,
         &io,
         &remote,
@@ -2260,45 +2493,31 @@ fn terminal_no_boundary_cleanup_continues_to_release() {
         None,
         FaultControl::default(),
     )
-    .unwrap();
-    let mut released = start(&scratch, &io, 137);
-    let archived = released
-        .publication_transaction(|journal| {
-            journal.archived(
-                &record.scope.digest().unwrap(),
-                &record.volume,
-                record.publication_id,
-            )
-        })
-        .unwrap();
-    assert_eq!(
-        (
-            released.snapshot().phase,
-            released.recovery_rule().unwrap(),
-            archived,
-            remote.publication_sends.lock().unwrap().len(),
+    .unwrap_err();
+    assert!(
+        matches!(
+            refusal,
+            crate::RecoveryCommandError::Publication(crate::RecoveryError::Record(
+                granary_core::retained_submission::Error::Exhausted
+            ))
         ),
-        (Phase::Released, RecoveryRule::Nothing, true, 1),
-        "(carrier phase, recovery rule, terminal archive, publication sends)"
+        "{refusal:?}"
     );
+    let kept = selected::retained(&mut start(&scratch, &io, 137)).unwrap();
+    assert_eq!(kept.publication_id, record.publication_id);
+    assert_eq!(kept.generation, u64::MAX);
+    assert!(crate::sync::terminal_non_landing(&kept));
+    assert_eq!(remote.publication_sends.lock().unwrap().len(), 1);
 }
 
 #[test]
 fn terminal_no_boundary_archive_cuts_reenter_rule_three() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut cases = 0;
     for cut in ["saved", "renamed", "synced"] {
         let fixture = terminal_boundary(&runtime);
         let record = budget::saved(&fixture);
-        fixture.io.mutate_recovered("journal", |bytes| {
-            let header = granary_core::overlay_journal::scan_journal(bytes)
-                .unwrap()
-                .header;
-            *bytes = header.encode().unwrap();
-        });
+        journal_without_boundary(&fixture.io, true);
         let (scratch, io, remote, local) = fixture.reload_carrier();
         let writer = local.writer_uuid();
         drop(local);

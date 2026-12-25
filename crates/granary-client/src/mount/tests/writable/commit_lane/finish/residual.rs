@@ -74,7 +74,7 @@ fn sealed(advanced: bool, bytes: &[u8], empty_files: usize) -> Stopped {
 }
 
 /// Snapshot every store file, including publication temporaries and CAS objects.
-fn store_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+pub(super) fn store_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut result = BTreeMap::new();
     for entry in std::fs::read_dir(root).unwrap() {
         let entry = entry.unwrap();

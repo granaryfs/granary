@@ -827,6 +827,71 @@ fn the_resend_remedy_distinguishes_an_attempt_from_a_probe_without_a_send() {
     assert_eq!(cases, 4);
 }
 
+/// An unpublished commit prints its ID and ends with retry instructions.
+#[test]
+fn unpublished_commit_prints_the_id_and_retry_command() {
+    let (success, stderr) = recovery_probe_stderr("recover::tests::unpublished_commit_probe");
+    assert!(success, "{stderr}");
+    let refusal = concat!(
+        "gran recover: archived publication refusal reports pending: report pending\n",
+        "gran recover: RecoveryUnpublishedCommit: the saved commit 000102030405060708090a0b0c0d0e0f ",
+        "was not published, and no mount journal in this store holds its changes.\n",
+        "Preserve this store. To recover only the registered version, use a new store directory and approve writer takeover. ",
+        "To retry recovery of the saved changes, put its overlay directory or mount journal back.\n",
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            concat!(
+                "{}",
+                "gran --log-paths 'redacted' recover 'publisher'\\''s store' 'v' --writer '01010101010101010101010101010101' ",
+                "--endpoint 'https://authority' --pin 'sha256/q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=' ",
+                "--key-seed 'seed' --credential-context 'operator' ",
+                "--publisher-key '{}'\n",
+                "{}Supply --key-seed when running gran recover; its value cannot be included in a terminal command.\n",
+            ),
+            refusal,
+            crate::tests::root_key_str(),
+            refusal
+        )
+    );
+}
+
+/// Child process of `unpublished_commit_prints_the_id_and_retry_command`.
+#[test]
+fn unpublished_commit_probe() {
+    let mut argv = arguments();
+    argv[0] = "publisher's store".into();
+    argv.extend([
+        OsString::from("--publisher-key"),
+        OsString::from(crate::tests::root_key_str()),
+        OsString::from("--acknowledge-takeover"),
+        argv[3].clone(),
+    ]);
+    for key_seed in ["seed", "seed\nfile"] {
+        argv[5] = key_seed.into();
+        let mut parsed = parse(&argv, &|_| None).unwrap();
+        (parsed.logging, _) =
+            crate::logging::Flags::split(["--log-paths", "redacted"].map(OsString::from)).unwrap();
+        let error = RecoveryCommandError::UnpublishedCommit {
+            publication_id: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            admission_refusal: None,
+        };
+        let mut stdout = Vec::new();
+        assert_eq!(
+            invoke_result(
+                Err(RecoverRunError::Command(error)),
+                Some("report pending"),
+                LogPaths::Redacted,
+                &mut stdout,
+                Some(&parsed),
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(stdout.is_empty());
+    }
+}
+
 /// A shell paste round-trips the recovery inputs, with consent left unset.
 #[test]
 fn recovery_command_round_trips_through_shell_and_parser() {

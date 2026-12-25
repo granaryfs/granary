@@ -637,7 +637,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             let mut through = 0;
             let mut evidence: BTreeMap<u64, StageReplay> = BTreeMap::new();
             let scan = codec::scan_journal_with(&bytes, |index, record| {
-                let dirty = dirty_record(&namespace, record);
+                let dirty = dirty_record(record, |id| namespace.stages.get(&id).map(|s| s.size));
                 if folded.is_ok() {
                     let prior = match record {
                         Record::WriteExtent { stage_id, .. }
@@ -1532,6 +1532,49 @@ pub(crate) fn journal_condition(
     io: &mut impl OverlayIo,
     area: &Path,
 ) -> Result<Option<(JournalHeader, bool)>, OverlayError> {
+    let Some((scan, clean)) = scan_area_journal(io, area, super::replacement::scan_clean)? else {
+        return Ok(None);
+    };
+    let clean = clean && io.entries(&area.join("staging"))?.is_empty();
+    Ok(Some((scan.header, clean)))
+}
+
+/// Scans the journal and checks whether its admitted records add no unpublished work.
+/// The check uses journal records alone. It ignores a torn tail and returns
+/// `None` if the journal is absent. A journal with any boundary still needs
+/// settlement or landing installation before its remaining work can be judged.
+///
+/// # Errors
+/// The area's I/O, discard gate, journal scan or writer binding may refuse.
+pub(crate) fn scan_journal_condition(
+    io: &mut impl OverlayIo,
+    area: &Path,
+) -> Result<Option<(codec::JournalScan, bool)>, OverlayError> {
+    scan_area_journal(io, area, |bytes, _| {
+        let header = JournalHeader::decode(bytes.get(..codec::JOURNAL_HEADER_LEN)?).ok()?;
+        // A truncate needs the size before admission changes it. The codec's
+        // prefix state supplies that size without opening the base tree.
+        let mut prefix = JournalState::new(&header);
+        let mut unchanged = true;
+        let scan = codec::scan_journal_with(bytes, |_, record| {
+            if unchanged {
+                unchanged = !matches!(record, Record::LandedCommit { .. })
+                    && !dirty_record(record, |id| prefix.stage(id).map(|stage| stage.size))
+                    && prefix.admit(record).is_ok();
+            }
+        })
+        .ok()?;
+        unchanged &= scan.state.open_boundaries().next().is_none();
+        Some((scan, unchanged))
+    })
+}
+
+/// Reads and scans an optional journal under the area's discard and writer gates.
+fn scan_area_journal(
+    io: &mut impl OverlayIo,
+    area: &Path,
+    scan: impl FnOnce(&[u8], &WriterRecord) -> Option<(codec::JournalScan, bool)>,
+) -> Result<Option<(codec::JournalScan, bool)>, OverlayError> {
     crate::overlay_discard::claims::gate_area(io, area)?;
     let path = area.join("journal");
     if io.length(&path)?.is_none() {
@@ -1539,12 +1582,11 @@ pub(crate) fn journal_condition(
     }
     let writer = read_writer(io, &area.join("writer"))?;
     let bytes = read_journal(io, &path)?;
-    let (scan, clean) = super::replacement::scan_clean(&bytes, &writer)
-        .ok_or_else(|| OverlayError::refused("journal fenced"))?;
+    let (scan, clean) =
+        scan(&bytes, &writer).ok_or_else(|| OverlayError::refused("journal fenced"))?;
     scan.check_writer(&writer)
         .map_err(|_| OverlayError::refused("writer ceiling or identity"))?;
-    let clean = clean && io.entries(&area.join("staging"))?.is_empty();
-    Ok(Some((scan.header, clean)))
+    Ok(Some((scan, clean)))
 }
 
 pub(crate) struct OpenBoundary {
@@ -1713,15 +1755,12 @@ pub(super) fn next_incarnation() -> Result<u64, OverlayError> {
 }
 
 /// Whether `record` leaves local work an ordinary commit still owes, folded
-/// over `namespace` as it stands before the record: a same-size truncate,
-/// a re-bind, a detached recreate, a rollback and the publication records
-/// add no unpublished local work.
-pub(super) fn dirty_record(namespace: &Namespace, record: &Record) -> bool {
+/// using the stage size before the record. A truncate with unknown size is
+/// treated as a change. A same-size truncate, rebind, detached recreate,
+/// rollback, sync receipt and publication record add no unpublished work.
+pub(super) fn dirty_record(record: &Record, stage_size: impl FnOnce(u64) -> Option<u64>) -> bool {
     match record {
-        Record::Truncate { stage_id, new_size } => namespace
-            .stages
-            .get(stage_id)
-            .is_some_and(|stage| stage.size != *new_size),
+        Record::Truncate { stage_id, new_size } => stage_size(*stage_id) != Some(*new_size),
         Record::Create { .. }
         | Record::RecreateFile { at: Some(_), .. }
         | Record::StageBind {
