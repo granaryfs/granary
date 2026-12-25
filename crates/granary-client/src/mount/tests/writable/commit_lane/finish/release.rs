@@ -61,47 +61,14 @@ fn start_remount(stopped: &Stopped, entropy: u8) -> Result<Readiness, WritableSt
 
 /// The next start with its own instance entropy, its engine attached.
 fn remount(stopped: Stopped, entropy: u8) -> Result<EngineMount, WritableStartError> {
-    let mut ready = start_remount(&stopped, entropy)?;
+    let ready = start_remount(&stopped, entropy)?;
     let Stopped { tree, paths, state } = stopped;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let remote = Arc::new(Authority::new(&tree, &state).with_publication());
-    let content = Arc::new(
-        ready
-            .backend_for_test()
-            .sync_content(remote.clone())
-            .unwrap(),
-    );
-    let metrics = crate::ClientMetrics::new(&mut Entropy(35));
-    let engine = runtime
-        .block_on(ready.backend_for_test().attach_sync_with_runtime(
-            remote,
-            content,
-            Arc::new(Time(state.clone())),
-            Arc::new(crate::InstantClock::default()),
-            metrics.clone(),
-            Arc::new(FastWaitRuntime),
-            Entropy(36),
-        ))
-        .unwrap();
-    let faults = ready
-        .backend_for_test()
-        .shared_mediator()
-        .with(|store| Ok(store.fault_control()))
-        .unwrap();
-    Ok(EngineMount {
-        ready,
-        engine,
-        runtime,
-        faults,
-        state,
-        metrics,
-        tree,
-        paths,
-    })
+    Ok(EngineMount::attached(ready, state, runtime, tree, paths))
 }
 
 fn shut_down_as(

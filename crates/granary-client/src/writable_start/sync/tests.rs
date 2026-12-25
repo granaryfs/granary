@@ -16,6 +16,10 @@ fn sync_mount_error_table_rows() {
     use std::io::ErrorKind as I;
     let rows = [
         (
+            CoordinationError::RefusalReportsPending { writer: [0; 16] },
+            S::Backend(M::Io),
+        ),
+        (
             CoordinationError::SyncRefusal(crate::SyncRefusalKind::Authorization),
             S::Backend(M::Access),
         ),
@@ -182,7 +186,7 @@ fn sync_mount_error_table_rows() {
             S::Backend(M::Io),
         ),
     ];
-    assert_eq!(rows.len(), 39);
+    assert_eq!(rows.len(), 40);
     for (error, expected) in rows {
         assert_eq!(sync_mount_error(&error), expected, "input: {error:?}");
     }
@@ -406,7 +410,6 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("WritableIntentUnavailable", S::Backend(M::Unavailable)),
         ("WritableVolumeUnserved", S::Backend(M::Io)),
         ("WritableRecoveryRequired", S::Backend(M::Io)),
-        ("WritableRefusalReportsPending", S::Backend(M::Io)),
         ("adoption journal not clean", S::Backend(M::Io)),
         ("base read missing", S::Backend(M::Io)),
         ("base read type", S::Backend(M::Io)),
@@ -681,7 +684,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("writer volume/identity", S::Backend(M::Io)),
         ("zero bound", S::Backend(M::Io)),
     ];
-    assert_eq!(rows.len(), 445);
+    assert_eq!(rows.len(), 444);
     let mut mismatches = Vec::new();
     for (reason, expected) in rows {
         let expected_overlay = match reason {

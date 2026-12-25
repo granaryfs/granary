@@ -75,7 +75,9 @@ fn payload_failure(error: CoordinationError) -> CoordinationError {
 pub(crate) fn failure_class(error: &CoordinationError) -> crate::observe::FailureClass {
     use crate::observe::FailureClass as Class;
     match error {
-        CoordinationError::SyncRefusal(_) => Class::Refused,
+        CoordinationError::SyncRefusal(_) | CoordinationError::RefusalReportsPending { .. } => {
+            Class::Refused
+        }
         CoordinationError::Fenced { .. } | CoordinationError::CommitFenced { .. } => {
             Class::Conflict
         }

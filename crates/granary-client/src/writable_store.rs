@@ -85,8 +85,17 @@ pub enum CoordinationError {
     Recovery(crate::RecoveryError),
     Refused(&'static str),
     SyncRefusal(SyncRefusalKind),
-    Fenced { recorded_generation: Option<u64> },
-    CommitFenced { publication: [u8; 16] },
+    /// Publication refusal reports are pending or their archive could not be read.
+    RefusalReportsPending {
+        /// The writer bound to the store.
+        writer: [u8; 16],
+    },
+    Fenced {
+        recorded_generation: Option<u64>,
+    },
+    CommitFenced {
+        publication: [u8; 16],
+    },
     Overlay(OverlayError),
     Codec(codec::Error),
     Publication(PublicationStoreError),
@@ -145,6 +154,9 @@ impl std::fmt::Display for CoordinationError {
             }
             Self::Recovery(e) => e.fmt(f),
             Self::Refused(reason) => write!(f, "intent refused: {reason}"),
+            Self::RefusalReportsPending { .. } => {
+                f.write_str("intent refused: WritableRefusalReportsPending")
+            }
             Self::Fenced {
                 recorded_generation,
             } => write!(

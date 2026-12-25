@@ -2795,7 +2795,9 @@ pub fn sync_mount_error(error: &CoordinationError) -> granary_fuse::MountSyncErr
     let backend = match error {
         CoordinationError::Fenced { .. } | CoordinationError::CommitFenced { .. } => M::Stale,
         CoordinationError::SyncRefusal(SyncRefusalKind::Authorization) => M::Access,
-        CoordinationError::SyncRefusal(_) | CoordinationError::Publication(_) => M::Io,
+        CoordinationError::SyncRefusal(_)
+        | CoordinationError::RefusalReportsPending { .. }
+        | CoordinationError::Publication(_) => M::Io,
         CoordinationError::Codec(_) => M::Corrupt,
         CoordinationError::Recovery(_) => match crate::sync::failure_class(error) {
             crate::observe::FailureClass::Conflict => M::Stale,

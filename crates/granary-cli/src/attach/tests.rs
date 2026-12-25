@@ -7216,11 +7216,15 @@ fn mount_stale_head_falls_back_when_retry_arguments_cannot_be_safely_rendered() 
 fn writable_start_diagnostic_quotes_store_path() {
     use granary_client::WritableStartError;
 
+    let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
     let diagnostic = |path: &str, mode| {
-        super::writable_start_diagnostic(&WritableStartError::StoreRootMode {
-            path: path.into(),
-            mode,
-        })
+        super::writable_start_diagnostic(
+            &WritableStartError::StoreRootMode {
+                path: path.into(),
+                mode,
+            },
+            &args,
+        )
     };
     for (mode, name) in [
         (0o755, "unmerged custody"),
@@ -7243,10 +7247,12 @@ fn writable_start_diagnostic_quotes_store_path() {
 /// its path does not fit on one line.
 #[test]
 fn writable_start_diagnostic_ends_with_the_mkdir_command() {
+    let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
     let diagnostic = |path: &str| {
-        super::writable_start_diagnostic(&granary_client::WritableStartError::MountpointMissing {
-            path: path.into(),
-        })
+        super::writable_start_diagnostic(
+            &granary_client::WritableStartError::MountpointMissing { path: path.into() },
+            &args,
+        )
     };
     assert_eq!(
         diagnostic("/mnt/my v"),
@@ -7255,5 +7261,67 @@ fn writable_start_diagnostic_ends_with_the_mkdir_command() {
     assert_eq!(
         diagnostic("/mnt/a\nb"),
         r"MountpointNotFound: the mountpoint /mnt/a\nb does not exist; create it as an empty directory"
+    );
+}
+
+/// The writable startup diagnostic carries mount values and names unsafe inputs.
+#[test]
+fn writable_refusal_reports_pending_offers_recovery() {
+    use granary_client::{CoordinationError, WritableStartError};
+
+    let flags = [
+        "--writable",
+        "--root-key",
+        &root_key_str(),
+        "--store-dir",
+        "/srv/writer's store",
+        "--key-seed",
+        "/srv/publisher seed",
+        "--credential-context",
+        "operator",
+        "--client-cert",
+        "/srv/client cert",
+        "--client-key",
+        "/srv/client key",
+    ];
+    let mut args = parse_mount(&mount_argv(&flags)).unwrap();
+    let error = WritableStartError::Coordination(CoordinationError::RefusalReportsPending {
+        writer: [1; 16],
+    });
+    assert_eq!(
+        writable_start_diagnostic(&error, &args),
+        format!(
+            "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
+             gran recover '/srv/writer'\\''s store' 'vol' --writer '01010101010101010101010101010101' \
+             --endpoint 'https://h' --pin '{}' --key-seed '/srv/publisher seed' \
+             --credential-context 'operator' --client-cert '/srv/client cert' \
+             --client-key '/srv/client key' --publisher-key '{}'",
+            a_pin(),
+            root_key_str(),
+        )
+    );
+
+    let workspace = args.construction_workspace_bytes;
+    args.construction_workspace_bytes = 2_147_483_649;
+    assert_eq!(
+        writable_start_diagnostic(&error, &args),
+        "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
+         Supply --construction-workspace-mib when running gran recover; its value cannot be included in a terminal command."
+    );
+    args.construction_workspace_bytes = workspace;
+
+    args.key_seed = Some("/srv/private\nseed".into());
+    assert_eq!(
+        writable_start_diagnostic(&error, &args),
+        "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
+         Supply --key-seed when running gran recover; its value cannot be included in a terminal command."
+    );
+
+    args.key_seed = Some("/srv/publisher seed".into());
+    args.endpoint = "https://operator:secret@h".into();
+    assert_eq!(
+        writable_start_diagnostic(&error, &args),
+        "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
+         Supply --endpoint when running gran recover; its value cannot be included in a terminal command."
     );
 }

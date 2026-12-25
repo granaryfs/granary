@@ -163,6 +163,9 @@ impl WritableStartError {
             }
             Self::ReadView(_) => "WritableReadViewRefused",
             Self::Coordination(CoordinationError::Fenced { .. }) => "IntentFenced (ESTALE)",
+            Self::Coordination(CoordinationError::RefusalReportsPending { .. }) => {
+                "WritableRefusalReportsPending"
+            }
             Self::Coordination(_) => "WritableRecoveryRequired",
         }
     }
@@ -222,9 +225,12 @@ impl std::fmt::Display for WritableStartError {
             Self::ReadView(MountError::DegradedCacheRefused) => f.write_str(
                 "DegradedCacheRefused: another writer holds the cache lock. Give this mount its own --cache-dir.",
             ),
-            Self::Coordination(CoordinationError::Refused("WritableRefusalReportsPending")) => {
-                f.write_str("WritableRefusalReportsPending: run gran recover with this store.")
-            }
+            Self::Coordination(CoordinationError::RefusalReportsPending { .. }) => write!(
+                f,
+                "{}: publication refusal reports are pending or the publication archive could not be read",
+                self.name()
+            ),
+            Self::Coordination(error @ CoordinationError::CommitFenced { .. }) => error.fmt(f),
             Self::RefusedBecause { name, reason, .. } => write!(f, "{name}: {reason}"),
             Self::Refused(name, _) => match refusal_sentence(name) {
                 Some(sentence) => write!(f, "{name}: {sentence}"),

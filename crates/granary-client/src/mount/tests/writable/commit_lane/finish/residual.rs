@@ -93,7 +93,8 @@ fn residual_preflight_preserves_every_store_file_at_both_entries() {
     assert_ending(|| sealed(false, DIRTY, 0), "RecoveryResidualInventoryCount");
 }
 
-fn submission_path(stopped: &Stopped) -> std::path::PathBuf {
+/// The path of the stopped mount's durable submission.
+pub(super) fn submission_path(stopped: &Stopped) -> std::path::PathBuf {
     let input = input(&stopped.tree, &stopped.paths);
     stopped
         .paths
@@ -104,7 +105,7 @@ fn submission_path(stopped: &Stopped) -> std::path::PathBuf {
 }
 
 /// Decodes the stopped mount's durable submission.
-fn retained(stopped: &Stopped) -> submission::Submission {
+pub(super) fn retained(stopped: &Stopped) -> submission::Submission {
     submission::decode(&std::fs::read(submission_path(stopped)).unwrap()).unwrap()
 }
 
@@ -1143,28 +1144,35 @@ fn collision_disposition(case: &str) -> Stopped {
     stopped
 }
 
-fn restart_or_recover(stopped: &Stopped, explicit: bool) -> Result<(), String> {
+/// Runs client recovery if `explicit`, or restarts the mount, with `faults`.
+pub(super) fn restart_or_recover(
+    stopped: &Stopped,
+    explicit: bool,
+    faults: &crate::FaultControl,
+) -> Result<(), String> {
     if explicit {
-        recover_stopped(stopped, crate::FaultControl::default()).map_err(|error| error.to_string())
-    } else {
-        restart(stopped, &Events::default())
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        return recover_stopped(stopped, faults.clone()).map_err(|error| error.to_string());
     }
+    restart_with_faults(stopped, faults)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
+/// Checks that a start and a recovery both refuse with `expected`, send
+/// nothing and leave the store unchanged.
+#[track_caller]
 fn assert_ending(mut fixture: impl FnMut() -> Stopped, expected: &str) {
     let mut rows = Vec::new();
     for explicit in [false, true] {
         let stopped = fixture();
         let before = store_bytes(&stopped.paths.store);
-        let sent = sends(&stopped);
-        let result = restart_or_recover(&stopped, explicit);
+        let sent = counted(&stopped);
+        let result = restart_or_recover(&stopped, explicit, &crate::FaultControl::default());
         rows.push((
             explicit,
             result,
             store_bytes(&stopped.paths.store) == before,
-            sends(&stopped) == sent,
+            counted(&stopped) == sent,
         ));
     }
     assert_eq!(
@@ -2010,6 +2018,9 @@ fn residual_sealed_journal_refuses_actual_workspace_exhaustion() {
     );
 }
 
+/// Lets the deadline pass at each of the given checks, in a start and in a
+/// recovery, and checks that both send nothing and keep the store.
+#[track_caller]
 #[expect(
     clippy::too_many_lines,
     reason = "one table keeps expiry injection, both entries and preservation assertions together"
@@ -2023,12 +2034,12 @@ fn residual_expiry_on_entries(expirations: &[usize]) {
             let paths: Vec<_> = before.keys().cloned().collect();
             let modified = std::rc::Rc::new(std::cell::RefCell::new(None));
             let at_entry = modified.clone();
-            let sent = sends(&stopped);
+            let sent = counted(&stopped);
             let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-            let counted = calls.clone();
+            let observed = calls.clone();
             crate::recovery::RESIDUAL_CHECK.set(Some(Box::new(move || {
-                let n = counted.get() + 1;
-                counted.set(n);
+                let n = observed.get() + 1;
+                observed.set(n);
                 if n == 1 {
                     *at_entry.borrow_mut() = Some(
                         paths
@@ -2078,7 +2089,7 @@ fn residual_expiry_on_entries(expirations: &[usize]) {
                     Ok(())
                 }
             })));
-            let result = restart_or_recover(&stopped, explicit);
+            let result = restart_or_recover(&stopped, explicit, &crate::FaultControl::default());
             crate::recovery::RESIDUAL_CHECK.set(None);
             let preserved = store_bytes(&stopped.paths.store) == before;
             let no_writes = modified.borrow().as_ref().is_some_and(|modified| {
@@ -2093,7 +2104,7 @@ fn residual_expiry_on_entries(expirations: &[usize]) {
                 calls.get(),
                 preserved,
                 no_writes,
-                sends(&stopped) == sent,
+                counted(&stopped) == sent,
             ));
         }
     }

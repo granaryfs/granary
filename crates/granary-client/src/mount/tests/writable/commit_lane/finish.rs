@@ -18,7 +18,9 @@ use granary_core::overlay_journal::{
     self as journal, Location, MarkState, Parent, Record, StagingHeader, SyncedMark,
 };
 use granary_core::overlay_ownership::Phase;
+use granary_core::retained_submission::{self, Submission};
 use granary_fuse::MountBackend as _;
+use std::path::Path;
 
 /// How long a first process's shutdown runs before its cut.
 const BOUND: std::time::Duration = std::time::Duration::from_secs(2);
@@ -33,7 +35,16 @@ mod release;
 mod ordinary_recovery;
 mod outage;
 mod recovery;
+mod refused_commit;
 mod residual;
+
+/// Replaces the saved answer status and token in a test submission file.
+fn write_saved_answer(path: &Path, record: &mut Submission, status: u16, token: &[u8]) {
+    let answer = record.last_response.as_mut().unwrap();
+    answer.status = status;
+    answer.token = token.to_vec();
+    std::fs::write(path, retained_submission::encode(record).unwrap()).unwrap();
+}
 
 fn exhausted_recovery_fixture(uncertain: bool) -> Stopped {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
@@ -327,6 +338,17 @@ fn restart(stopped: &Stopped, events: &Events) -> Result<Readiness, WritableStar
     restart_with(&input, &stopped.tree, &stopped.state, events)
 }
 
+/// Restarts the stopped mount with the supplied fault control.
+fn restart_with_faults(
+    stopped: &Stopped,
+    faults: &crate::FaultControl,
+) -> Result<Readiness, WritableStartError> {
+    start_faults_for_test(faults.clone());
+    let result = restart(stopped, &Events::default());
+    start_faults_for_test(crate::FaultControl::default());
+    result
+}
+
 fn restart_with(
     input: &WritableStart<'_>,
     tree: &PublishedTree,
@@ -368,6 +390,12 @@ fn handshakes(stopped: &Stopped, from: usize) -> usize {
 
 fn sends(stopped: &Stopped) -> usize {
     stopped.state.lock().unwrap().sends.len()
+}
+
+/// Returns the request and publication counts from one authority-state snapshot.
+fn counted(stopped: &Stopped) -> (usize, usize) {
+    let state = stopped.state.lock().unwrap();
+    (state.sends.len(), state.publications.len())
 }
 
 fn publications(stopped: &Stopped) -> usize {

@@ -22,7 +22,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4833
+// @file-disposition-lines: 4859
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -2489,19 +2489,45 @@ fn writable_attach_diagnostic(mountpoint: &Path, error: &dyn std::fmt::Display) 
     ))
 }
 
-/// Renders writable startup errors, ending with a shell-quoted `mkdir` or
-/// `chmod` command when that is the whole next step.
-fn writable_start_diagnostic(error: &granary_client::WritableStartError) -> String {
+/// Renders writable startup errors, ending with a shell-quoted recovery,
+/// `mkdir` or `chmod` command when that is the whole next step.
+fn writable_start_diagnostic(
+    error: &granary_client::WritableStartError,
+    args: &MountArgs,
+) -> String {
+    use granary_client::{CoordinationError, WritableStartError};
     use std::fmt::Write as _;
 
-    if let granary_client::WritableStartError::MountpointMissing { path } = error {
+    if let WritableStartError::Coordination(CoordinationError::RefusalReportsPending { writer }) =
+        error
+    {
+        return format!(
+            "{error}.\n{}",
+            crate::recover::recover_command(
+                args.store_dir.as_deref(),
+                &args.volume,
+                *writer,
+                &args.endpoint,
+                &args.tls_pins,
+                args.key_seed.as_deref(),
+                args.credential.context.as_ref(),
+                args.credential.certificate.as_deref(),
+                args.credential.key.as_deref(),
+                args.root_key.as_slice(),
+                args.construction_workspace_bytes,
+                args.overlay_cap_bytes,
+            )
+        );
+    }
+
+    if let WritableStartError::MountpointMissing { path } = error {
         let mut diagnostic = crate::terminal::one_line(&error.to_string());
         if let Some(word) = shell_word(path.as_os_str()) {
             let _ = write!(diagnostic, ". Run `mkdir -p -- {word}`");
         }
         return diagnostic;
     }
-    let granary_client::WritableStartError::StoreRootMode { path, mode } = error else {
+    let WritableStartError::StoreRootMode { path, mode } = error else {
         return crate::terminal::one_line(&error.to_string());
     };
     let path_text = escaped_path(path.as_os_str().as_encoded_bytes());
@@ -3467,7 +3493,7 @@ fn writable_mount_attempt(
     let proof = match proof {
         Ok(proof) => proof,
         Err(error) => {
-            let diagnostic = writable_start_diagnostic(&error);
+            let diagnostic = writable_start_diagnostic(&error, args);
             report(format_args!("gran mount: {diagnostic}"));
             return Err(MountRefusal::Writable);
         }
