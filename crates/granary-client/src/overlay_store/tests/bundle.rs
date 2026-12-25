@@ -233,8 +233,8 @@ fn every_overlay_refusal_literal_has_exactly_one_bundle_class() {
             refusal_literals(&text, "refused(", &mut source);
         } else {
             refusal_literals(&text, "OverlayError::refused(", &mut source);
-            refusal_literals(&text, "OverlayError::Refused(", &mut source);
         }
+        refusal_literals(&text, "OverlayError::Refused(", &mut source);
     }
     assert!(
         source.contains("journal fenced") && source.contains("create destination exists"),

@@ -95,7 +95,8 @@ async fn resume(
     .await
 }
 
-fn record() -> Submission {
+/// Decodes the retained-submission vector for a ready submission.
+pub(super) fn record() -> Submission {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../granary-core/tests/vectors/retained-submission/ready.bin");
     let mut bytes = Vec::new();

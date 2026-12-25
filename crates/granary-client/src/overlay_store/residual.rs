@@ -146,7 +146,8 @@ pub(super) fn control(record: &Record) -> bool {
     )
 }
 
-fn location(path: &[Name]) -> Result<codec::Location, OverlayError> {
+/// Splits a nonempty path into its journal parent and leaf.
+pub(crate) fn location(path: &[Name]) -> Result<codec::Location, OverlayError> {
     let (name, parent) = path.split_last().ok_or_else(unsupported)?;
     Ok(codec::Location {
         parent: codec::Parent::new(parent.to_vec()).map_err(|_| unsupported())?,

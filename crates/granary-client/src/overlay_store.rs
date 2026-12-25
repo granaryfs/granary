@@ -8,6 +8,7 @@ mod accounting;
 mod bundle;
 mod capacity_reports;
 mod commit;
+pub(crate) mod export;
 mod fault;
 mod io;
 pub(crate) mod local_content;
@@ -18,6 +19,8 @@ mod recovery;
 mod replacement;
 pub(crate) use replacement::{RecoveredSuffix, RecoveryPrefix};
 mod residual;
+#[cfg(test)]
+pub(crate) use residual::location;
 mod residual_inventory;
 mod residual_validation;
 mod snapshot;
@@ -95,7 +98,8 @@ pub(crate) fn area_path(
     Ok(root.join("overlay").join(digest).join(volume.as_str()))
 }
 
-const BUFFER: usize = 65536;
+/// Chunk size for bounded overlay reads and export I/O.
+pub(crate) const BUFFER: usize = 65536;
 /// The smallest byte cap accepted by the mount and recovery commands.
 pub const MIN_OVERLAY_CAP_BYTES: u64 = 44_938_292;
 
@@ -164,11 +168,16 @@ impl OverlayError {
         Self::Poisoned
     }
     pub(crate) fn refused(reason: &'static str) -> Self {
+        Self::report_refusal();
+        Self::Refused(reason)
+    }
+
+    /// Reports a refused overlay operation.
+    fn report_refusal() {
         observe::op_failed(
             observe::OperationKind::OverlayWrite,
             observe::FailureClass::Refused,
         );
-        Self::Refused(reason)
     }
 }
 impl From<std::io::Error> for OverlayError {
@@ -2297,25 +2306,13 @@ impl<P: OverlayIo> OverlayStore<P> {
         result
     }
     fn fragments(&mut self, id: u64, later: &Record) -> Result<Vec<Record>, OverlayError> {
-        let extents: Vec<_> = self
-            .accessible_stage(id)?
-            .extents
-            .values()
-            .filter(|e| e.extent_superseded_by(later))
-            .cloned()
-            .collect();
         let mut fragments = Vec::new();
-        for old in extents {
-            let Record::WriteExtent { offset, length, .. } = old else {
+        for (old, ranges) in self.accessible_stage(id)?.surviving(later)? {
+            let Record::WriteExtent { offset, .. } = old else {
                 continue;
             };
             let bytes = self.verify_extent(id, &old)?;
-            let cut = match later {
-                Record::WriteExtent { offset, length, .. } => (*offset, offset + length),
-                Record::Truncate { new_size, .. } => (*new_size, u64::MAX),
-                _ => return Err(OverlayError::refused("fragment supersession")),
-            };
-            for (a, b) in state::subtract(&[(offset, offset + length)], cut.0, cut.1) {
+            for (a, b) in ranges {
                 let range = bytes
                     .get(usize_bound(a - offset)?..usize_bound(b - offset)?)
                     .ok_or_else(|| OverlayError::refused("fragment length"))?;
@@ -2852,7 +2849,8 @@ fn usize_bound(value: u64) -> Result<usize, OverlayError> {
     usize::try_from(value).map_err(|_| OverlayError::refused("platform buffer bound"))
 }
 
-fn stage_id(name: &str) -> Option<u64> {
+/// Parse a canonical staging leaf and check the stage ID range.
+pub(crate) fn stage_id(name: &str) -> Option<u64> {
     if name.len() != 16
         || !name
             .bytes()

@@ -30,6 +30,11 @@ use granary_core::overlay_ownership::Phase;
 use granary_core::retained_submission::Scope;
 use granary_core::root::{Timestamp, VolumeName};
 #[cfg(test)]
+use granary_core::{
+    manifest::Name,
+    overlay_journal::{CreateKind, Location, Record, RecreateAnchor},
+};
+#[cfg(test)]
 pub(crate) use granary_fuse::within_wall_bound;
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::SigningKey;
@@ -46,6 +51,58 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "overlay-fault-tests", target_os = "linux"))]
 use std::time::Duration;
+
+/// Splits a fixture path into validated journal names.
+#[cfg(test)]
+pub(crate) fn path_names(path: &[u8]) -> Vec<Name> {
+    path.split(|&byte| byte == b'/')
+        .map(|name| Name::new(name.to_vec()).unwrap())
+        .collect()
+}
+
+/// Builds a journal location from a slash-separated byte path.
+#[cfg(test)]
+pub(crate) fn location(path: &[u8]) -> Location {
+    crate::overlay_store::location(&path_names(path)).unwrap()
+}
+
+/// Builds a journal record for creating a non-executable staged file.
+#[cfg(test)]
+pub(crate) fn file_create_record(path: &[u8], stage_id: u64) -> Record {
+    Record::Create {
+        at: location(path),
+        kind: CreateKind::File {
+            exec: false,
+            stage_id,
+        },
+    }
+}
+
+/// Recreates an issued stage, executable only when it still has a name.
+#[cfg(test)]
+pub(crate) fn recreate(
+    at: Option<Location>,
+    stage_id: u64,
+    anchor: Option<RecreateAnchor>,
+) -> Record {
+    Record::RecreateFile {
+        exec: at.is_some(),
+        at,
+        stage_id,
+        anchor,
+    }
+}
+
+/// A write of `bytes` with its check.
+#[cfg(test)]
+pub(crate) fn write(stage_id: u64, offset: u64, bytes: &[u8]) -> Record {
+    Record::WriteExtent {
+        stage_id,
+        offset,
+        length: bytes.len() as u64,
+        check: granary_core::overlay_journal::extent_check(stage_id, offset, bytes),
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn block_for_test(delay: std::time::Duration) {

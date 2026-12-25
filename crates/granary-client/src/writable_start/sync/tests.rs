@@ -646,6 +646,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("sync stage missing", S::Backend(M::Io)),
         ("synced mark beyond journal", S::Backend(M::Io)),
         ("through cursor mapping", S::Backend(M::Io)),
+        ("too large to rebuild", S::Backend(M::Io)),
         ("truncate fold", S::Backend(M::Io)),
         ("truncate size", S::Backend(M::Io)),
         ("unmerged capacity", S::Backend(M::Io)),
@@ -685,7 +686,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("writer volume/identity", S::Backend(M::Io)),
         ("zero bound", S::Backend(M::Io)),
     ];
-    assert_eq!(rows.len(), 445);
+    assert_eq!(rows.len(), 446);
     let mut mismatches = Vec::new();
     for (reason, expected) in rows {
         let expected_overlay = match reason {

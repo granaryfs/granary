@@ -592,7 +592,8 @@ pub(crate) fn capacity_warning(
     format!("{first} {need}. {action} --overlay-cap-bytes {accepted}{suffix}.\n")
 }
 
-fn header() -> JournalHeader {
+/// Builds an empty journal header for the overlay fixtures.
+pub(super) fn header() -> JournalHeader {
     JournalHeader {
         writer: [17; 16],
         base_root: grain(1),

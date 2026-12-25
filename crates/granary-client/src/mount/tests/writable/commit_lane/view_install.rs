@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::SyncRuntime as _;
+use crate::overlay_test_support::path_names;
 use crate::sync::{Adopted, AdoptionCommit, LandedCommit, MountViewHook, Revocation, ViewInstall};
 use crate::writable_start::{ViewInstallError, adoption_verdict, rebuild_verdict};
 use std::sync::Condvar;
@@ -2810,12 +2811,6 @@ fn backoff_count(events: &Events, cause: &str, outcome: &str) -> usize {
                 && line.contains(&format!("\"outcome\":\"{outcome}\""))
         })
         .count()
-}
-
-fn path_names(path: &[u8]) -> Vec<granary_core::manifest::Name> {
-    path.split(|byte| *byte == b'/')
-        .map(|name| granary_core::manifest::Name::new(name.to_vec()).unwrap())
-        .collect()
 }
 
 fn names(path: &[granary_core::manifest::Name]) -> String {

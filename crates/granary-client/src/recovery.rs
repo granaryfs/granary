@@ -32,6 +32,7 @@ std::thread_local! {
     };
 }
 mod coordinator;
+pub(crate) use command::encoded_path;
 pub use command::{
     RecoveryCommand, RecoveryCommandError, RecoveryConflictInventory, RecoveryConflictStage,
     RecoveryOutcome,

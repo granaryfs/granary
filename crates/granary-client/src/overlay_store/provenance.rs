@@ -44,6 +44,7 @@ fn locations(record: &Record) -> u64 {
     }
 }
 
+/// The entries at and below `prefix`.
 fn subtree<'a>(
     entries: &'a BTreeMap<Vec<Name>, OverlayEntry>,
     prefix: &[Name],

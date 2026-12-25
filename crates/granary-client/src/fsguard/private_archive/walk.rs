@@ -4,7 +4,10 @@
 //! Held descriptor walk and source separation for private archives.
 
 use super::{PrivateArchiveError, PrivateArchiveRefusal as Refusal, identity, refused};
-use crate::{custody::refuse_granting_directory_acl_on_fd, fsguard::open_directory};
+use crate::{
+    custody::refuse_granting_directory_acl_on_fd,
+    fsguard::{file_identity, open_directory},
+};
 use nix::{
     fcntl::{OFlag, openat},
     sys::stat::Mode,
@@ -104,10 +107,20 @@ impl PrivateArchiveParent {
         self.invoking_uid
     }
 
-    pub(super) fn descriptor(&self) -> Result<&File, PrivateArchiveError> {
+    /// The held parent directory.
+    pub(crate) fn descriptor(&self) -> Result<&File, PrivateArchiveError> {
         self.held
             .last()
             .ok_or_else(|| refused(Refusal::OutputPathUnavailable))
+    }
+
+    /// Checks whether the held path passes through a directory with a listed identity.
+    /// A bind mount keeps the directory's identity.
+    pub(crate) fn leads_through(
+        &self,
+        directories: &[(u64, u64)],
+    ) -> Result<bool, PrivateArchiveError> {
+        contains_source_identity(self.held.iter().map(file_identity), directories)
     }
 
     /// Reopen the descriptor-relative path and confirm it still reaches this parent.
@@ -169,6 +182,20 @@ fn raw_components(path: &Path, root_allowed: bool) -> Result<Vec<Vec<u8>>, ()> {
         return Err(());
     }
     Ok(names)
+}
+
+/// Checks the held path's identities and refuses a failed lookup.
+fn contains_source_identity(
+    held: impl Iterator<Item = io::Result<(u64, u64)>>,
+    sources: &[(u64, u64)],
+) -> Result<bool, PrivateArchiveError> {
+    for id in held {
+        let id = id.map_err(|_| refused(Refusal::SourceSeparationUnavailable))?;
+        if sources.contains(&id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn output_components(output: &Path) -> Result<(PathBuf, Vec<Vec<u8>>), PrivateArchiveError> {

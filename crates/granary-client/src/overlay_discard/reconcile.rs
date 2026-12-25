@@ -221,7 +221,8 @@ fn read_publications(
     tuple: Tuple,
 ) -> Result<BTreeMap<[u8; 16], Option<Publication>>, Refusal> {
     let read = |leaf, max| {
-        Walk::bound_file(selection.mount, &selection.area, leaf, max, tree)?.ok_or(UNRESOLVED)
+        Walk::bound_file(selection.mount, &selection.area, leaf, max, tree, false)?
+            .ok_or(UNRESOLVED)
     };
     let writer = WriterRecord::decode(&read("writer", 133)?).map_err(|_| UNRESOLVED)?;
     let mut boundaries = BTreeMap::<u64, Boundary>::new();
@@ -305,7 +306,7 @@ fn settle_without_boundaries(
     let live = format!("{}.sub", volume.as_str());
     if let Some(dir) = &selection.publication_scope {
         let read = |leaf: &str| {
-            Walk::bound_file(selection.mount, dir, leaf, p::MAX_BYTES, inventory)?
+            Walk::bound_file(selection.mount, dir, leaf, p::MAX_BYTES, inventory, false)?
                 .map(|bytes| p::decode(&bytes).map_err(|_| UNRESOLVED))
                 .transpose()
         };
@@ -369,7 +370,8 @@ fn bind_publication(
     let Some(dir) = &selection.publication_scope else {
         return Ok(None);
     };
-    let read = |leaf: &str| Walk::bound_file(selection.mount, dir, leaf, p::MAX_BYTES, inventory);
+    let read =
+        |leaf: &str| Walk::bound_file(selection.mount, dir, leaf, p::MAX_BYTES, inventory, false);
     let mut owned = None;
     let mut settled = false;
     for (leaf, archive) in std::iter::once((format!("{}.sub", volume.as_str()), None)).chain(

@@ -137,7 +137,8 @@ pub use profile_store::{ProfileLocation, ProfileMatches, ProfileStore, ProfileSt
 pub(crate) mod published;
 mod volume_cards;
 pub use overlay_discard::{
-    ArchiveReconciliation, DiscardError, OverlayRefusal, ReconcileRow, discard_overlay,
+    ArchiveReconciliation, DiscardError, OverlayExport, OverlayExportError, OverlayRefusal,
+    ReconcileRow, discard_overlay, export_overlay,
 };
 pub use volume_cards::{
     ConfiguredVolume, ConfiguredVolumeError, LoadedVolumeCard, VolumeCardError, VolumeCards,

@@ -443,3 +443,32 @@ mod linux_attacks {
         );
     }
 }
+
+#[test]
+fn a_parent_knows_every_directory_on_its_path_by_identity() {
+    let scratch = Scratch::new();
+    let uid = scratch.uid();
+    let (inner, beside) = (scratch.0.join("inner"), scratch.0.join("beside"));
+    for path in [&inner, &beside] {
+        std::fs::create_dir(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let output = inner.join("out");
+    let parent =
+        prepare_private_archive_parent(&output, ArchiveSources::new(&[], None), uid).unwrap();
+    let id = crate::fsguard::testutil::directory_identity;
+    assert!(parent.leads_through(&[id(&beside), id(&inner)]).unwrap());
+    assert!(parent.leads_through(&[id(&scratch.0)]).unwrap());
+    assert!(!parent.leads_through(&[id(&beside)]).unwrap());
+}
+
+#[test]
+fn a_failed_identity_lookup_refuses_source_separation() {
+    let held = [Ok((1, 2)), Err(io::Error::other("identity lookup failed"))];
+    assert!(matches!(
+        contains_source_identity(held.into_iter(), &[(3, 4)]),
+        Err(PrivateArchiveError::Refused(
+            Refusal::SourceSeparationUnavailable
+        ))
+    ));
+}
