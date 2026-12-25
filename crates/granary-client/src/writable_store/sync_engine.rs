@@ -776,15 +776,20 @@ impl<P: OverlayIo> WritableStore<P> {
         proof: &crate::LandedProof,
     ) -> Result<(), CoordinationError> {
         self.check_commit_lane(serial)?;
-        self.overlay_transaction(|t| {
+        let landed = self.overlay_transaction(|t| {
             let landed = t.recovery_commits()?.into_iter().any(|c| matches!(c,
                 crate::RecoveryCommit::Landed { boundary_seq, root, seq, .. }
                 if boundary_seq == proof.boundary_seq && root == proof.landed_root && seq == proof.landed_seq));
             if !landed { t.record_landed(proof)?; }
-            Ok(())
-        })
+            Ok(landed)
+        })?;
+        if !landed {
+            self.refusals = crate::local_report::RefusalWarningLimit::default();
+        }
+        Ok(())
     }
 
+    /// Install a verified landing as the next base and reopen the commit lane.
     pub(crate) fn install_commit_base(
         &mut self,
         serial: u64,
@@ -833,6 +838,7 @@ impl<P: OverlayIo> WritableStore<P> {
             next.phase = granary_core::overlay_ownership::Phase::Serving;
             self.persist(next)?;
         }
+        self.refusals = crate::local_report::RefusalWarningLimit::default();
         self.open_commit_lane();
         self.engine_attached = true;
         Ok(change)

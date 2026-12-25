@@ -13,7 +13,10 @@ use crate::overlay_store::{
     LandedJournal, area_path, read_writer, refusal_report_journal, settle_area,
 };
 use crate::store::{RefusalReportBinding, StoreError};
-use crate::writable_store::{check_carrier_capacity, read_carrier, replace_carrier};
+use crate::writable_store::{
+    carrier_charge, carrier_minimum, check_carrier_charge, read_carrier, replace_carrier,
+    warn_carrier_refused,
+};
 use crate::{FaultControl, OverlayConfig, OverlayIo};
 
 const UNAVAILABLE: &str = "report evidence unavailable";
@@ -101,8 +104,20 @@ impl<P: OverlayIo> ReportPass<'_, P> {
             return Ok(pending);
         }
 
-        check_carrier_capacity(&mut self.io, root, &area, &self.config, Some(&unmerged))
+        let charged = carrier_charge(&mut self.io, root, &area, &self.config, Some(&unmerged))
             .map_err(|_| UNAVAILABLE)?;
+        if check_carrier_charge(charged, &self.config).is_err() {
+            warn_carrier_refused(
+                &self.config,
+                crate::local_report::RefusalFigures {
+                    names: None,
+                    minimum: carrier_minimum(charged),
+                    cap: self.config.cap,
+                },
+                crate::local_report::CapRetry::Recover,
+            );
+            return Err(UNAVAILABLE);
+        }
         let revision = carrier
             .revision
             .checked_add(1)

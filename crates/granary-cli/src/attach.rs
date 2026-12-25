@@ -22,7 +22,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4859
+// @file-disposition-lines: 4857
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -34,7 +34,8 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use granary_client::WireByteHandle;
 use granary_client::{
-    AmbientNetwork, Cache, HttpStore, MountError, MountOpenOptions, MountOptions, MountSession,
+    AmbientNetwork, Cache, HttpStore, MIN_OVERLAY_CAP_BYTES, MountError, MountOpenOptions,
+    MountOptions, MountSession,
 };
 use granary_core::clock::Clock;
 use granary_core::hash::GrainId;
@@ -411,9 +412,6 @@ pub(crate) fn parse_construction_workspace(value: &str) -> Result<u64, String> {
 /// The overlay cap in bytes (128 MiB) of a writable mount or a recovery when
 /// `--overlay-cap-bytes` is not given.
 pub(crate) const DEFAULT_OVERLAY_CAP_BYTES: u64 = 134_217_728;
-
-/// The smallest value `--overlay-cap-bytes` accepts.
-const MIN_OVERLAY_CAP_BYTES: u64 = 44_938_292;
 
 /// Parses an `--overlay-cap-bytes` value and refuses one below the minimum.
 pub(crate) fn parse_overlay_cap(value: &str) -> Result<u64, String> {

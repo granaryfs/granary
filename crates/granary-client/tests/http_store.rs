@@ -5286,7 +5286,7 @@ async fn user_operations_send_their_logged_correlation_id_on_every_http_request(
         cold_on_next_get: Arc::clone(&cold_on_next_get),
         cold_fetched: Arc::clone(&cold_fetched),
     });
-    let (shared_writable, engine) = async {
+    let (shared_writable, engine) = Box::pin(async {
         commit_http.status_once(VOLUME).await.unwrap();
         commit_http
             .intent_readback_once(&scope, &volume(), |_, _| true)
@@ -5373,7 +5373,7 @@ async fn user_operations_send_their_logged_correlation_id_on_every_http_request(
             granary_client::Outcome::Ok,
         );
         (shared_writable, engine)
-    }
+    })
     .instrument(mount_span)
     .await;
     let after_mount = peer.seen().len();

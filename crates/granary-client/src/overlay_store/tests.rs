@@ -6,6 +6,7 @@
 use super::*;
 use crate::test_events::Events as LogBytes;
 mod bundle;
+mod capacity_reports;
 mod carry_forward;
 mod commit;
 mod grouped_append;
@@ -538,6 +539,53 @@ fn config(root: &Path) -> OverlayConfig {
         instance: [34; 16],
     }
 }
+
+/// Which cap warning the fixture expects.
+#[derive(Clone, Copy)]
+pub(crate) enum CapacityWarning {
+    Tree,
+    Overlay,
+    Carrier,
+}
+
+/// Build the expected local warning for the fixture volume.
+pub(crate) fn capacity_warning(
+    warning: CapacityWarning,
+    names: Option<u64>,
+    cap: u64,
+    minimum: Option<u64>,
+    retry: crate::local_report::CapRetry,
+) -> String {
+    let prefix = match retry {
+        crate::local_report::CapRetry::Mount => "gran mount",
+        crate::local_report::CapRetry::Recover => "gran recover",
+    };
+    let reason = match warning {
+        CapacityWarning::Tree => "the overlay cap is too small to start a commit of this tree",
+        CapacityWarning::Overlay => {
+            "a step did not fit under the overlay cap (OverlayCapacityExhausted)"
+        }
+        CapacityWarning::Carrier => {
+            "the ownership record did not fit under the overlay cap (IntentCapExhausted)"
+        }
+    };
+    let names = names.map_or_else(String::new, |names| format!(" names={names}"));
+    let first = format!("{prefix}: warning: {reason}: volume=v{names} cap={cap}");
+    let Some(minimum) = minimum else {
+        return format!("{first}. No overlay cap is enough.\n");
+    };
+    let (need, suffix) = match warning {
+        CapacityWarning::Tree => (format!("(lower bound of {minimum} bytes)"), " or higher"),
+        _ => (format!("minimum={minimum}"), ""),
+    };
+    let action = match retry {
+        crate::local_report::CapRetry::Mount => "Unmount, then mount again with",
+        crate::local_report::CapRetry::Recover => "Run gran recover again with",
+    };
+    let accepted = minimum.max(44_938_292);
+    format!("{first} {need}. {action} --overlay-cap-bytes {accepted}{suffix}.\n")
+}
+
 fn header() -> JournalHeader {
     JournalHeader {
         writer: [17; 16],
@@ -1283,6 +1331,7 @@ fn reopen_with_local_content(f: &mut Fixture) -> Result<(), OverlayError> {
         f.io.clone(),
         FaultControl::default(),
         false,
+        f.overlay.cap_retry,
     )?;
     Ok(())
 }
@@ -3096,7 +3145,9 @@ fn cap_exhaustion_records_the_failing_measurement_not_the_cached_summary() {
         f.overlay.capacity(1, length, stages),
         Err(OverlayError::NoSpace)
     ));
-    let exhausted = f.overlay.capacity_exhaustion.unwrap();
+    let Some(CapacityExhaustion::Measured(exhausted)) = f.overlay.capacity_exhaustion else {
+        panic!("expected a measured cap refusal");
+    };
     assert_eq!(
         (
             exhausted.charged,

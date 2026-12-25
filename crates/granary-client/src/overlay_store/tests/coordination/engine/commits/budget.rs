@@ -64,7 +64,8 @@ fn rewrite(f: &Fixture, edit: impl FnOnce(&mut Submission)) {
         .unwrap();
 }
 
-fn journal(f: &Fixture) -> codec::JournalScan {
+/// The records of the fixture's journal, scanned from its bytes now.
+pub(super) fn journal(f: &Fixture) -> codec::JournalScan {
     codec::scan_journal(&f.io.bytes(&paths(f).0)).unwrap()
 }
 
@@ -741,11 +742,15 @@ async fn commit_outage_attempt_frame_capacity_refuses_without_a_send_or_fence() 
         );
         advance_outage(Duration::from_mins(1)).await;
     }
-    {
+    let cap = {
         let mut local = f.store.lock().unwrap();
         let summary = local.overlay_transaction(|t| Ok(t.summary())).unwrap();
-        local.cap_for_test(summary.charged_bytes + summary.reserved_bytes + summary.captured_bytes);
-    }
+        let cap = summary.charged_bytes + summary.reserved_bytes + summary.captured_bytes;
+        local.cap_for_test(cap);
+        cap
+    };
+    let reports = Arc::new(crate::local_report::Capture::default());
+    let guard = reports.enter();
     let result = Box::pin(f.engine.drive_commit(
         &lane,
         &mut Entropy(80),
@@ -754,6 +759,7 @@ async fn commit_outage_attempt_frame_capacity_refuses_without_a_send_or_fence() 
         options,
     ))
     .await;
+    drop(guard);
     let error = result.as_ref().err();
     let record = saved(&f);
     let scan = journal(&f);
@@ -778,6 +784,14 @@ async fn commit_outage_attempt_frame_capacity_refuses_without_a_send_or_fence() 
             vec![lane.boundary_seq()]
         ),
         "the ninth attempt frame was refused for room: {result:?}"
+    );
+    let mut lines = reports.since(0);
+    lines.retain(|line| line.contains("CapacityExhausted"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("OverlayCapacityExhausted"), "{lines:?}");
+    assert!(
+        lines[0].contains(&format!("volume=v names=0 cap={cap} minimum=")),
+        "{lines:?}"
     );
 }
 

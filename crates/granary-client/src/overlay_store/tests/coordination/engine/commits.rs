@@ -32,6 +32,7 @@ mod reporting;
 mod rules;
 mod selected;
 mod takeover;
+mod tree_minimum;
 
 #[derive(Clone, Copy)]
 pub(super) enum PublishPlan {
@@ -635,6 +636,35 @@ async fn restart_finishes_landed_commit_before_sync_admission() {
         .unwrap();
     land_without_refresh(&fixture, &lane).await;
     let fixture = fixture.restart().await;
+    let now = TokioSyncRuntime.now();
+    fixture
+        .store
+        .lock()
+        .unwrap()
+        .install_coalescer(crate::overlay_store::CoalesceClock(Arc::new(move || now)));
+
+    let refuse_for_room = || {
+        let mut local = fixture.store.lock().unwrap();
+        local.cap_for_test(0);
+        let ((), reports) = crate::local_report::reports_of(|| {
+            assert!(matches!(
+                local.reserve_engine_graph(1),
+                Err(CoordinationError::Overlay(OverlayError::Refused(
+                    "OverlayCapacityExhausted"
+                )))
+            ));
+            assert!(matches!(
+                local.set_carrier_root_for_test(Vec::new()),
+                Err(CoordinationError::Refused("IntentCapExhausted"))
+            ));
+        });
+        local.cap_for_test(RECOVERY_CAP);
+        reports
+    };
+    let before = refuse_for_room();
+    assert_eq!(before.len(), 2, "{before:?}");
+    assert!(refuse_for_room().is_empty());
+
     let lane = fixture
         .engine
         .recover_commit(SyncOptions::default())
@@ -653,6 +683,11 @@ async fn restart_finishes_landed_commit_before_sync_admission() {
         1,
         "restart resubmitted a complete candidate"
     );
+    let after = refuse_for_room();
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(after[0].contains("OverlayCapacityExhausted"));
+    assert!(after[1].contains("IntentCapExhausted"));
+
     let stage = fixture.create("later", b"after restart");
     fixture
         .engine

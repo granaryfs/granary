@@ -26,6 +26,7 @@ use granary_core::support::{BundleOverlay, BundleRefusal};
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod capacity_reports;
 pub(crate) mod capture;
 mod sync_capture;
 pub(crate) mod sync_engine;
@@ -481,6 +482,10 @@ pub struct WritableStore<P: OverlayIo> {
     bundle_overlay: Result<BundleOverlay, BundleRefusal>,
     range_cache: crate::overlay_store::verified_range::VerifiedRangeCache,
     poisoned: bool,
+    refusals: crate::local_report::RefusalWarningLimit,
+    /// How the operator retries. Every overlay this store opens gets the same value.
+    cap_retry: crate::local_report::CapRetry,
+
     startup_attempts: u32,
     release_deadline: Option<u64>,
     faults: FaultControl,
@@ -532,12 +537,35 @@ impl<P: OverlayIo> WritableStore<P> {
     /// # Errors
     /// Custody, entropy, bounds, invalid canonical evidence or persistence uncertainty.
     pub fn new(
+        store: Store,
+        config: OverlayConfig,
+        io: P,
+        random: &mut impl SecureRandom,
+        faults: FaultControl,
+        verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+    ) -> Result<Self, CoordinationError> {
+        Self::new_with_cap_retry(
+            store,
+            config,
+            io,
+            random,
+            faults,
+            verify,
+            crate::local_report::CapRetry::Mount,
+        )
+    }
+
+    /// Opens canonical evidence or establishes a fresh area for the calling command.
+    /// # Errors
+    /// Custody, entropy, bounds, invalid canonical evidence or persistence uncertainty.
+    pub(crate) fn new_with_cap_retry(
         mut store: Store,
         mut config: OverlayConfig,
         mut io: P,
         random: &mut impl SecureRandom,
         faults: FaultControl,
         mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+        cap_retry: crate::local_report::CapRetry,
     ) -> Result<Self, CoordinationError> {
         random
             .fill(&mut config.instance)
@@ -600,6 +628,9 @@ impl<P: OverlayIo> WritableStore<P> {
             bundle_overlay: Err(BundleRefusal::Unavailable),
             range_cache: crate::overlay_store::verified_range::VerifiedRangeCache::default(),
             poisoned: false,
+            refusals: crate::local_report::RefusalWarningLimit::default(),
+            cap_retry,
+
             startup_attempts: 0,
             release_deadline: None,
             faults,
@@ -1103,13 +1134,17 @@ impl<P: OverlayIo> WritableStore<P> {
             .checked_add(1)
             .ok_or_else(|| refused("IntentRevisionExhausted"))?;
         let bytes = codec::encode(&next)?;
-        check_carrier_capacity(
+        let charged = carrier_charge(
             &mut self.io,
             self.store.publication_root(),
             &self.area,
             &self.config,
             self.overlay.as_ref().map(OverlayStore::unmerged_lengths),
         )?;
+        if let Err(error) = check_carrier_charge(charged, &self.config) {
+            self.report_carrier_refusal(charged);
+            return Err(error);
+        }
         self.poisoned = true;
         replace_carrier(
             &mut self.io,
@@ -1161,8 +1196,8 @@ impl<P: OverlayIo> WritableStore<P> {
     ) -> Result<(), CoordinationError> {
         let permission = self.permission()?;
         self.invalidate_clean_content()?;
-        let result = OverlayStore::open(
-            &mut self.store,
+        let result = OverlayStore::open_shared(
+            &self.store,
             self.config.clone(),
             header,
             base,
@@ -1170,6 +1205,8 @@ impl<P: OverlayIo> WritableStore<P> {
             source,
             io,
             self.faults.clone(),
+            false,
+            self.cap_retry,
         );
         self.retain_overlay_bundle(result.as_ref().err());
         self.install_overlay(result?);
@@ -2743,13 +2780,14 @@ pub(crate) fn read_carrier(
     Ok(c)
 }
 
-pub(crate) fn check_carrier_capacity(
+/// The bytes of the area's files that count against the cap.
+pub(crate) fn carrier_charge(
     io: &mut impl OverlayIo,
     root: &std::path::Path,
     area: &std::path::Path,
     config: &OverlayConfig,
     unmerged: Option<&std::collections::BTreeMap<String, u64>>,
-) -> Result<(), CoordinationError> {
+) -> Result<u64, CoordinationError> {
     io.check_root(root, config.euid)?;
     io.directory(area)?;
     let mut charged = 0u64;
@@ -2806,15 +2844,34 @@ pub(crate) fn check_carrier_capacity(
             }
         }
     }
+    Ok(charged)
+}
+
+/// Refuse an ownership record that does not fit beside `charged` bytes.
+pub(crate) fn check_carrier_charge(
+    charged: u64,
+    config: &OverlayConfig,
+) -> Result<(), CoordinationError> {
     // The combined reserve covers both complete carrier names and completion
     // growth. Ordinary overlay admission retains this same credit.
-    if charged
-        .checked_add(codec::REPLACEMENT_RESERVE)
-        .is_none_or(|n| n > config.cap)
-    {
+    if carrier_minimum(charged).is_none_or(|n| n > config.cap) {
         return Err(refused("IntentCapExhausted"));
     }
     Ok(())
+}
+
+/// Compute the cap an ownership record needs beside the local files.
+pub(crate) fn carrier_minimum(charged: u64) -> Option<u64> {
+    charged.checked_add(codec::REPLACEMENT_RESERVE)
+}
+
+/// Emit an ownership cap refusal for the calling operation.
+pub(crate) fn warn_carrier_refused(
+    config: &OverlayConfig,
+    figures: crate::local_report::RefusalFigures,
+    retry: crate::local_report::CapRetry,
+) {
+    crate::LocalReport::carrier_exhausted(config.volume.clone(), figures, retry).emit();
 }
 
 pub(crate) fn replace_carrier(

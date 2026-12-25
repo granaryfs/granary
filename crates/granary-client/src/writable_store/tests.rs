@@ -7,6 +7,38 @@ use crate::{OverlayDisk, PublicationStoreErrorKind};
 use std::cell::Cell;
 use std::fs;
 
+#[test]
+fn overflowing_carrier_refusals_warn_once_without_a_clock() {
+    use crate::overlay_store::tests::{CapacityWarning, capacity_warning};
+
+    let (_scratch, mut store) = writable_store_fixture();
+    let cap = store.config.cap;
+    let ((), reports) = crate::local_report::reports_of(|| {
+        store.report_carrier_refusal(u64::MAX - 10);
+        store.report_carrier_refusal(u64::MAX - 5);
+        store.report_carrier_refusal(u64::MAX - codec::REPLACEMENT_RESERVE);
+    });
+    assert_eq!(
+        reports,
+        [
+            capacity_warning(
+                CapacityWarning::Carrier,
+                None,
+                cap,
+                None,
+                crate::local_report::CapRetry::Mount
+            ),
+            capacity_warning(
+                CapacityWarning::Carrier,
+                None,
+                cap,
+                Some(u64::MAX),
+                crate::local_report::CapRetry::Mount
+            )
+        ]
+    );
+}
+
 /// Plants a publication temporary in a foreign scope and volume.
 fn plant_leftover(store: &WritableStore<SimIo>) -> (OverlayDisk, PathBuf) {
     let root = store.store.publication_root();

@@ -75,6 +75,7 @@ fn carry(f: &mut Fixture, faults: FaultControl) -> Result<(), OverlayError> {
         f.io.clone(),
         faults,
         true,
+        f.overlay.cap_retry,
     )?;
     Ok(())
 }
@@ -469,6 +470,7 @@ fn a_carry_enabled_at_open_does_not_carry_at_a_later_recovery() {
         f.io.clone(),
         FaultControl::default(),
         true,
+        f.overlay.cap_retry,
     )
     .unwrap();
     assert_eq!(
@@ -476,6 +478,8 @@ fn a_carry_enabled_at_open_does_not_carry_at_a_later_recovery() {
         OverlayReadiness::PendingReconciliation,
         "fixture precondition: the open waits for ownership"
     );
+    assert_eq!(pending.name_count(), None);
+
     let result = pending.recover(&mut f.store, &f.owner, &mut f.source);
     assert_eq!(
         (

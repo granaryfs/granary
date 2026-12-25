@@ -337,6 +337,9 @@ impl<P: OverlayIo> WritableStore<P> {
             faults,
             metrics: None,
             contention: crate::contention::Window::default(),
+            refusals: crate::local_report::RefusalWarningLimit::default(),
+            cap_retry: crate::local_report::CapRetry::Recover,
+
             generation_floor: writer.ceiling,
             capture_queue: std::collections::BTreeMap::new(),
             failed_sync_registrations: std::collections::BTreeSet::new(),
