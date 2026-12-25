@@ -9,7 +9,7 @@ use crate::config::parse_signing_key;
 use granary_core::root::VolumeName;
 
 const HRP: &str = "grancard-v1";
-use super::fixtures::{fixture, fixture_cases};
+use super::fixtures::{fixture, fixture_cases, organization, other_key};
 const KEY_TEXT: &str = "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 const PINS: [u8; 33] = {
     let mut pins = [0x11; 33];
@@ -132,6 +132,11 @@ fn connection_card_v1_vector() {
         pins: vec![[0x11; 32]],
         volume: VolumeName::from_bytes(b"example").unwrap(),
         publisher_key: key,
+        organization: None,
+    };
+    let with_organization = ConnectionCard {
+        organization: Some(organization("example.com")),
+        ..settings.clone()
     };
     let golden = fixture("demo-v1");
     assert_eq!(encode(&settings).unwrap().as_bytes(), golden);
@@ -139,11 +144,20 @@ fn connection_card_v1_vector() {
         card_with_body(HRP, &body(&demo_fields(&key))).as_bytes(),
         golden
     );
+    assert_eq!(
+        encode(&with_organization).unwrap().as_bytes(),
+        fixture("organization-v1")
+    );
     for (name, class, raw) in fixture_cases() {
         match decode(&raw) {
             Ok(decoded) => {
                 assert_eq!(class, "ok", "{name}");
-                assert_eq!(decoded.card(), &settings, "{name}");
+                let expected = if name == "organization-v1" {
+                    &with_organization
+                } else {
+                    &settings
+                };
+                assert_eq!(decoded.card(), expected, "{name}");
                 let canonical = match name {
                     "expiry-v1-uppercase" => fixture("expiry-v1"),
                     "ascii-surrounding" => golden.clone(),
@@ -170,6 +184,7 @@ fn connection_card_displays_fixed_refusal_reasons() {
             "unsupported-critical-field",
             "card contains an unsupported critical field",
         ),
+        ("unassigned-0b-extension", "invalid card organization name"),
     ] {
         assert_eq!(decode(&fixture(name)).unwrap_err().to_string(), reason);
     }
@@ -312,8 +327,7 @@ fn connection_card_refuses_invalid_field_values() {
 #[test]
 fn connection_card_encoder_sorts_and_validates_pins() {
     let decoded = decode(&fixture("demo-v1")).unwrap();
-    let mut settings = decoded.card().clone();
-    settings.publisher_key[31] ^= 0x80;
+    let mut settings = other_key(decoded.card().clone());
     assert_eq!(
         decode(encode(&settings).unwrap().as_bytes())
             .unwrap()
@@ -394,10 +408,10 @@ fn connection_card_refusals() {
         Err(CardError::Sha256Checksum),
     );
     let mut unknown = fields.to_vec();
-    unknown.push((0x8b, b""));
+    unknown.push((0x8c, b""));
     assert_eq!(
         decode_fields(&unknown),
-        Err(CardError::UnsupportedCriticalField(0x8b))
+        Err(CardError::UnsupportedCriticalField(0x8c))
     );
 }
 
@@ -415,7 +429,7 @@ fn connection_card_refuses_noncanonical_or_unconsumed_bytes() {
 
     // A one-byte extension adds four bytes, leaving no pad bits before the extra symbol.
     let mut aligned_fields = fields.to_vec();
-    aligned_fields.push((0x0b, b"x"));
+    aligned_fields.push((0x0c, b"x"));
     let aligned_payload = payload(HRP, &body(&aligned_fields));
     assert_eq!(aligned_payload.len() % 5, 0);
     let mut five_surplus_bits = symbols(&aligned_payload);
@@ -476,7 +490,7 @@ fn connection_card_extension_and_limits() {
         (0x84, &pins),
         (0x85, &[b'z'; 63]),
         (0x86, &key),
-        (0x0b, &[0xfe; 27]),
+        (0x0c, &[0xfe; 27]),
     ];
     let at_limit = body(fields);
     assert_eq!(payload(HRP, &at_limit).len(), 1024);
@@ -581,7 +595,7 @@ fn connection_card_refuses_reserved_field_id_zero() {
         let first_field = decode_fields(&[(tag, b"")]);
         assert_eq!(first_field, expected);
         assert_eq!(first_field.unwrap_err().to_string(), reason);
-        assert_eq!(decode_fields(&[(0x0b, b""), (tag, b"")]), expected);
+        assert_eq!(decode_fields(&[(0x0c, b""), (tag, b"")]), expected);
     }
 }
 
@@ -593,12 +607,93 @@ fn connection_card_refuses_short_payload() {
     assert_eq!(error, CardError::Malformed("card is too short"));
     assert_eq!(error.to_string(), "card is too short");
 
-    let at_minimum = body(&[(0x0b, b"")]);
+    let at_minimum = body(&[(0x0c, b"")]);
     assert_eq!(payload(HRP, &at_minimum).len(), 36);
     assert_eq!(
         decode(card_with_body(HRP, &at_minimum).as_bytes()),
         Err(CardError::Malformed(
             "card is missing the suggested profile"
         )),
+    );
+}
+
+#[test]
+fn connection_card_refuses_invalid_organization() {
+    let key = parse_signing_key(KEY_TEXT).unwrap();
+    let too_long = format!("{}comm", "a.".repeat(125));
+    assert_eq!(too_long.len(), 254);
+    for bad in ["", "example", "Example.com", &too_long] {
+        let mut fields = demo_fields(&key).to_vec();
+        fields.push((0x0b, bad.as_bytes()));
+        assert_eq!(
+            decode_fields(&fields),
+            Err(CardError::Malformed("invalid card organization name")),
+            "{bad:?}"
+        );
+    }
+
+    // The required settings are reported first.
+    let mut fields = demo_fields(&key).to_vec();
+    fields[0].1 = b"Demo";
+    fields.push((0x0b, b"example"));
+    assert_eq!(
+        decode_fields(&fields),
+        Err(CardError::Malformed("invalid suggested profile name"))
+    );
+}
+
+#[test]
+fn connection_card_organization_follows_the_field_rules() {
+    let key = parse_signing_key(KEY_TEXT).unwrap();
+    let mut critical = demo_fields(&key).to_vec();
+    critical.push((0x8b, b"example.com"));
+    assert_eq!(
+        decode_fields(&critical),
+        Err(CardError::Malformed(
+            "card field has the wrong critical bit"
+        ))
+    );
+
+    let mut fields = demo_fields(&key).to_vec();
+    fields.push((0x0b, b"example.com"));
+    let mut repeated = fields.clone();
+    repeated.push((0x0b, b"example.com"));
+    assert_eq!(
+        decode_fields(&repeated),
+        Err(CardError::Malformed(
+            "card field IDs must increase strictly"
+        ))
+    );
+
+    fields.push((0x0c, b"later"));
+    let text = card_with_body(HRP, &body(&fields));
+    let decoded = decode(text.as_bytes()).unwrap();
+    assert_eq!(
+        decoded.card().organization,
+        Some(organization("example.com"))
+    );
+    assert_eq!(decoded.canonical_text(), text);
+}
+
+#[test]
+fn connection_card_refuses_an_organization_without_room() {
+    let label = "a".repeat(63);
+    let mut settings = decode(&fixture("demo-v1")).unwrap().card().clone();
+    settings.suggested_profile = ProfileName::parse(label.as_bytes()).unwrap();
+    settings.volume = VolumeName::new(label).unwrap();
+    settings.endpoint = format!("https://h/{}", "p".repeat(502));
+    settings.pins = (1..=8).map(|byte| [byte; 32]).collect();
+
+    settings.organization = Some(organization(&format!("{}.com", "a".repeat(23))));
+    let text = encode(&settings).unwrap();
+    assert_eq!(text.len(), CARD_TEXT_MAX);
+    assert_eq!(decode(text.as_bytes()).unwrap().card(), &settings);
+
+    settings.organization = Some(organization(&format!("{}.com", "a".repeat(24))));
+    assert_eq!(
+        encode(&settings),
+        Err(CardError::Malformed(
+            "card has no room for the organization"
+        ))
     );
 }

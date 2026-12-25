@@ -57,6 +57,7 @@ use std::path::Path;
 pub(crate) mod at;
 mod private_archive;
 pub(crate) mod profile;
+pub(crate) mod volume_cards;
 pub use private_archive::{
     ArchiveSources, MountedNamespace, PrivateArchiveError, PrivateArchiveErrorClass,
     PrivateArchiveParent, PrivateArchiveRefusal, prepare_private_archive_parent, prove_mountpoint,
@@ -68,6 +69,29 @@ pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = file.metadata()?;
     Ok((meta.dev(), meta.ino()))
+}
+
+/// Check that `owner` owns the entry and that its `0o777` mode has no bit of
+/// `forbidden_mode`.
+fn check_owner_mode(meta: &Metadata, owner: u32, forbidden_mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    if meta.uid() != owner {
+        return Err(io::Error::other(format!(
+            "entry is owned by uid {}, expected {owner}",
+            meta.uid()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    let violated = mode & forbidden_mode;
+    if violated != 0 {
+        let message = if violated & !0o077 == 0 {
+            format!("permissions {mode:03o} grant unsafe access to group or other")
+        } else {
+            format!("permissions {mode:03o} grant forbidden access")
+        };
+        return Err(io::Error::other(message));
+    }
+    Ok(())
 }
 
 /// The failed step of a no-replace file installation.

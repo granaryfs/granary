@@ -69,14 +69,12 @@ fn saved_profile() -> (ScratchDir, ProfileDirectory, ProfileStore) {
 
 #[test]
 fn profile_store_read_replacement_retries_are_bounded() {
-    fn profile_record(card: &[u8]) -> Vec<u8> {
-        [b"granary-profile-v1\n", card, b"\n"].concat()
-    }
+    use crate::profile_store::record;
 
     let (_scratch, directory, store) = saved_profile();
     let _lock = directory.try_lock().unwrap();
     // Retire every opened inode except the last permitted attempt.
-    let expected = profile_record(&fixture("noncritical-extension"));
+    let expected = record(&fixture("noncritical-extension"));
     let mut opens = 0;
     let saved = directory
         .read(LEAF, expected.len(), || {
@@ -94,7 +92,7 @@ fn profile_store_read_replacement_retries_are_bounded() {
 
     // Replacing the last inode too must surface the conflict.
     let card = fixture("expiry-v1");
-    let record = profile_record(&card);
+    let record = record(&card);
     opens = 0;
     let result = directory.read(LEAF, record.len(), || {
         opens += 1;

@@ -6,8 +6,14 @@
 #![cfg(test)]
 #![deny(clippy::disallowed_methods)]
 
+use std::fs::File;
+use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
+
+use nix::fcntl::{AT_FDCWD, OFlag, open};
+use nix::sys::stat::{Mode, fchmod};
+use nix::unistd::{UnlinkatFlags, mkdir, symlinkat, unlinkat};
 
 /// Identify the directory whose descriptor should reach fsync.
 pub(crate) fn directory_identity(path: &Path) -> (u64, u64) {
@@ -36,6 +42,49 @@ pub(crate) fn mkfifo(path: &Path) {
         .status()
         .unwrap_or_else(|e| panic!("mkfifo: {e}"));
     assert!(status.success(), "mkfifo {} failed", path.display());
+}
+
+/// Open or create a fixture file without following a symlink at `path`.
+pub(crate) fn open_fixture(path: &Path, flags: OFlag, mode: libc::mode_t) -> File {
+    open(
+        path,
+        flags | OFlag::O_NOFOLLOW,
+        Mode::from_bits_truncate(mode),
+    )
+    .unwrap()
+    .into()
+}
+
+/// Set the exact mode of a file or directory that its owner can read.
+pub(crate) fn set_mode(path: &Path, mode: libc::mode_t) {
+    let file = open_fixture(path, OFlag::O_RDONLY, 0);
+    fchmod(&file, Mode::from_bits_truncate(mode)).unwrap();
+}
+
+/// Write a whole file, creating it with mode 0600.
+pub(crate) fn write(path: &Path, bytes: &[u8]) {
+    open_fixture(
+        path,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC,
+        0o600,
+    )
+    .write_all(bytes)
+    .unwrap();
+}
+
+/// Create one directory with mode 0700.
+pub(crate) fn create_dir(path: &Path) {
+    mkdir(path, Mode::S_IRWXU).unwrap();
+}
+
+/// Remove a fixture file or symbolic link.
+pub(crate) fn remove_file(path: &Path) {
+    unlinkat(AT_FDCWD, path, UnlinkatFlags::NoRemoveDir).unwrap();
+}
+
+/// Create a symbolic link at `path` that names `target`.
+pub(crate) fn symlink(target: &Path, path: &Path) {
+    symlinkat(target, AT_FDCWD, path).unwrap();
 }
 
 #[cfg(target_vendor = "apple")]

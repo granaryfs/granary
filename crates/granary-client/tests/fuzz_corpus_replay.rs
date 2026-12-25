@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use granary_core::testkit::contains_uncommented;
+use granary_core::{organization::OrganizationName, testkit::contains_uncommented};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
@@ -268,7 +268,7 @@ fn the_committed_corpus_replays_clean() {
         let dir = corpus_root().join(name);
         let files = names_in(&dir, Path::is_file);
         if *name == "connection_card_decode" {
-            for seed in ["demo-v1", "expiry-v1-uppercase"] {
+            for seed in ["demo-v1", "expiry-v1-uppercase", "organization-v1"] {
                 assert!(files.contains(seed), "missing connection card seed {seed}");
             }
         }
@@ -277,6 +277,17 @@ fn the_committed_corpus_replays_clean() {
             let bytes =
                 std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
             probe(&bytes);
+            if *name == "connection_card_decode" && file == "organization-v1" {
+                let decoded = granary_net::connection_card::decode(&bytes).unwrap();
+                assert_eq!(
+                    decoded
+                        .card()
+                        .organization
+                        .as_ref()
+                        .map(OrganizationName::as_str),
+                    Some("example.com")
+                );
+            }
         }
         assert!(
             !files.is_empty(),

@@ -135,8 +135,12 @@ pub(crate) mod overlay_discard;
 mod profile_store;
 pub use profile_store::{ProfileLocation, ProfileMatches, ProfileStore, ProfileStoreError};
 pub(crate) mod published;
+mod volume_cards;
 pub use overlay_discard::{
     ArchiveReconciliation, DiscardError, OverlayRefusal, ReconcileRow, discard_overlay,
+};
+pub use volume_cards::{
+    ConfiguredVolume, ConfiguredVolumeError, LoadedVolumeCard, VolumeCardError, VolumeCards,
 };
 mod overlay_store;
 pub use overlay_store::{

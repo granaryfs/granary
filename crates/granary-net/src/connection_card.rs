@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use aws_lc_rs::{digest, signature};
+use granary_core::organization::OrganizationName;
 use granary_core::root::VolumeName;
 
 use crate::config::SIGNING_KEY_LEN;
@@ -67,8 +68,9 @@ impl fmt::Display for ProfileName {
     }
 }
 
-/// The six v1 settings. [`encode`] validates the endpoint, instance ID, pins
-/// and publisher key before writing a card.
+/// The six required v1 settings and the optional organization. [`encode`]
+/// validates the endpoint, instance ID, pins and publisher key before writing
+/// a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionCard {
     /// Suggested name for the saved profile.
@@ -83,6 +85,8 @@ pub struct ConnectionCard {
     pub volume: VolumeName,
     /// Raw Ed25519 publisher public key.
     pub publisher_key: [u8; SIGNING_KEY_LEN],
+    /// Organization the volume belongs to, if the card names one.
+    pub organization: Option<OrganizationName>,
 }
 
 /// A card whose framing, checksums and settings passed validation.
@@ -198,13 +202,15 @@ pub fn decode(raw: &[u8]) -> Result<DecodedCard, CardError> {
     })
 }
 
-/// Encode the six settings as a lowercase, unsigned v1 card.
+/// Encode the settings as a lowercase, unsigned v1 card.
 ///
-/// The encoder sorts the pins by their raw bytes.
+/// The encoder sorts the pins by their raw bytes and writes the organization
+/// only if it is set.
 ///
 /// # Errors
 /// Returns [`CardError`] for an invalid instance, endpoint, pin set or
-/// publisher key.
+/// publisher key, or if the organization does not fit beside the other
+/// settings.
 pub fn encode(card: &ConnectionCard) -> Result<String, CardError> {
     check_instance(&card.instance_id)?;
     check_endpoint(card.endpoint.as_bytes())?;
@@ -220,7 +226,7 @@ pub fn encode(card: &ConnectionCard) -> Result<String, CardError> {
     for pin in &pins {
         pin_field.extend_from_slice(pin);
     }
-    let fields: [(u8, &[u8]); 6] = [
+    let mut fields: Vec<(u8, &[u8])> = vec![
         (0x81, card.suggested_profile.as_str().as_bytes()),
         (0x82, &card.instance_id),
         (0x83, card.endpoint.as_bytes()),
@@ -228,13 +234,22 @@ pub fn encode(card: &ConnectionCard) -> Result<String, CardError> {
         (0x85, card.volume.as_str().as_bytes()),
         (0x86, &card.publisher_key),
     ];
-    let mut body = vec![6];
+    if let Some(organization) = &card.organization {
+        fields.push((0x0b, organization.as_str().as_bytes()));
+    }
+    let mut body =
+        vec![u8::try_from(fields.len()).map_err(|_| CardError::Malformed("too many card fields"))?];
     for (tag, value) in fields {
         let len = u16::try_from(value.len())
             .map_err(|_| CardError::Malformed("card field value is too long"))?;
         body.push(tag);
         body.extend_from_slice(&len.to_be_bytes());
         body.extend_from_slice(value);
+    }
+    if card.organization.is_some() && body.len() > PAYLOAD_MAX - SHA256_LEN {
+        return Err(CardError::Malformed(
+            "card has no room for the organization",
+        ));
     }
     frame_body(body)
 }
@@ -432,6 +447,7 @@ fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
     }
     let mut previous_id = 0;
     let mut required = [None; 6];
+    let mut organization = None;
     for _ in 0..count {
         let Some((&[tag, high, low], value_start)) = rest.split_first_chunk::<3>() else {
             return Err(CardError::Malformed("truncated card field header"));
@@ -458,12 +474,13 @@ fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
                     .ok_or(CardError::Malformed("invalid required card field ID"))?;
                 *slot = Some(value);
             }
-            0x01..=0x06 | 0x87 | 0x08..=0x0a => {
+            0x01..=0x06 | 0x87 | 0x08..=0x0a | 0x8b => {
                 return Err(CardError::Malformed(
                     "card field has the wrong critical bit",
                 ));
             }
             0x80..=0xff => return Err(CardError::UnsupportedCriticalField(tag)),
+            0x0b => organization = Some(value),
             _ => {}
         }
     }
@@ -493,6 +510,10 @@ fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
         .try_into()
         .map_err(|_| CardError::Malformed("invalid publisher key length"))?;
     check_publisher_key(&publisher_key)?;
+    let organization = organization
+        .map(OrganizationName::from_bytes)
+        .transpose()
+        .map_err(|_| CardError::Malformed("invalid card organization name"))?;
     Ok(ConnectionCard {
         suggested_profile,
         instance_id,
@@ -500,6 +521,7 @@ fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
         pins,
         volume,
         publisher_key,
+        organization,
     })
 }
 

@@ -401,7 +401,9 @@ mechanics 3; Milestone 22) could build on.
 
 **Connection cards.** Cards version their human-readable prefix (`HRP`,
 `grancard-v1`, in [`connection_card.rs`][card-rs]) and refuse every other
-version in `decode` (`CardError::UnsupportedVersion`).
+version in `decode` (`CardError::UnsupportedVersion`). Field `0x0b` is optional
+and not critical. It holds the organization name; readers that do not know it
+ignore it.
 
 **House pattern.** Internal core formats carry and check a single version:
 the authority answer's `decode` refuses an unknown version

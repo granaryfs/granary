@@ -25,6 +25,7 @@ pub mod intent;
 pub mod manifest;
 pub mod mount_control;
 pub mod netid;
+pub mod organization;
 pub mod overlay_discard;
 pub mod overlay_journal;
 pub mod overlay_ownership;

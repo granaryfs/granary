@@ -65,7 +65,7 @@ enrollment and support versioning (#231) and the rights model of #235.
   allows up to eight publisher keys per volume
   (`crates/granary-server/src/config.rs:414-426`).
 - **Connection card.** A card names one volume and one publisher key
-  (`crates/granary-net/src/connection_card.rs:73-86`).
+  (`ConnectionCard` in `crates/granary-net/src/connection_card.rs`).
 - **Rotation.** Authority publication can trust old and new keys together.
   A mount using the old key must switch to verify a root signed only by
   the new key. See
