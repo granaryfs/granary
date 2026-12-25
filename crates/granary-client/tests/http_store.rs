@@ -70,6 +70,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
+mod silent_connection;
 mod support;
 use support::base_url;
 
@@ -3327,6 +3328,22 @@ async fn drive_to_completion<T>(task: &mut tokio::task::JoinHandle<T>, guard: Du
     }
 }
 
+/// Lets the parked call of `task` reach its `deadline`, then gives its
+/// follow-up REAL time until `task` finishes. The follow-up runs on a new
+/// connection, because the silent one is retired, so it needs a TCP and a
+/// TLS handshake that virtual steps alone do not wait for. Fails after 5 s
+/// of real time: a missing deadline would leave the task parked for good.
+async fn drive_past_cut<T>(task: &tokio::task::JoinHandle<T>, deadline: Duration) {
+    advance_settled(deadline + Duration::from_secs(2)).await;
+    for _ in 0..5_000 {
+        if task.is_finished() {
+            return;
+        }
+        settle_real(1).await;
+    }
+    panic!("the task is still running past its deadline");
+}
+
 /// The SLACK past which [`drive_delayed_call`] panics, checked after each
 /// real-time round of its phases 1 and 3 and once when its phase 2 ends:
 /// virtual time since the call started, beyond the stub's own delay.
@@ -3984,14 +4001,7 @@ async fn a_blackholed_put_root_probes_before_surfacing() {
 
     tokio::time::pause();
     let task = spawn(async move { granary_client::commit(&remote, prepared).await });
-    advance_settled(deadline + Duration::from_secs(2)).await;
-    // Fail closed — same reason as the sibling rows: a regressed
-    // deadline leaves the task parked with no timer, and awaiting it
-    // wedges the binary instead of failing it.
-    assert!(
-        task.is_finished(),
-        "commit is still running past the put deadline — the wrap is missing"
-    );
+    drive_past_cut(&task, deadline).await;
     let got = task
         .await
         .unwrap_or_else(|e| panic!("client task panicked: {e}"));
@@ -4030,12 +4040,8 @@ async fn a_landed_but_blackholed_put_root_reports_success_via_the_probe() {
         + Duration::from_secs(root_bytes.len() as u64 / SEAM_FLOOR_RATE_BYTES_PER_SEC);
 
     tokio::time::pause();
-    let mut task = spawn(async move { granary_client::commit(&remote, prepared).await });
-    // `put_root` itself must elapse (~`deadline`) before the probe even
-    // runs; the guard leaves it room to do that AND complete the fast
-    // probe afterward, while staying well inside what a SECOND elapse
-    // (the probe timing out too) would need.
-    drive_to_completion(&mut task, deadline + Duration::from_secs(10)).await;
+    let task = spawn(async move { granary_client::commit(&remote, prepared).await });
+    drive_past_cut(&task, deadline).await;
     let got = task
         .await
         .unwrap_or_else(|e| panic!("client task panicked: {e}"));

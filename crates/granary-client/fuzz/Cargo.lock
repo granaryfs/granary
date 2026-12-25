@@ -479,6 +479,7 @@ dependencies = [
  "object_store",
  "rustix",
  "tokio",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
 ]

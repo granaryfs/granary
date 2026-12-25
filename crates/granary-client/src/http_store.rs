@@ -55,7 +55,7 @@ use granary_net::pin::{PinSetError, PinnedServerVerifier, SpkiPin};
 use granary_net::tls::client_tls_config;
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::Bytes;
 use hyper::header::{
     CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, IF_NONE_MATCH, RANGE,
 };
@@ -385,7 +385,7 @@ const _: () = assert!(
 /// pins every request body to an in-memory buffer of known length, which
 /// is what the seam hands over (`Vec<u8>`), and what makes a streaming
 /// request body a compile error rather than a design drift.
-type Connector = HttpsConnector<HttpConnector>;
+type Connector = HttpsConnector<SilenceConnector>;
 
 /// Why an [`HttpStore`] could not be built.
 ///
@@ -420,6 +420,8 @@ impl std::fmt::Display for HttpStoreError {
 }
 
 impl std::error::Error for HttpStoreError {}
+
+mod silence;
 
 /// The URL builders, and the newtype that makes them the ONLY ones.
 ///
@@ -498,6 +500,7 @@ mod target {
 }
 
 use self::extent::RequestedExtent;
+use self::silence::{RequestSilence, ResponseBody, SilenceConnector};
 use self::target::Target;
 
 /// The client's own process-wide response-byte counter — bytes
@@ -787,7 +790,7 @@ impl HttpStore {
             .https_only()
             .enable_http1()
             .enable_http2()
-            .wrap_connector(http);
+            .wrap_connector(SilenceConnector(http));
         let client = Self::build_client(connector.clone());
         // Read the network identity once. Not stored: a cache is the Phase-2 mechanism
         // this deliberately does not build.
@@ -897,16 +900,18 @@ impl HttpStore {
     /// the enclosing timeout reports the probe or pair diagnostic.
     fn request_attempt(
         &self,
-        req: Request<Full<Bytes>>,
+        mut req: Request<Full<Bytes>>,
         retry: Option<crate::observe::OperatorDiagnostic>,
-    ) -> impl std::future::Future<Output = Result<Response<Incoming>, hyper_util::client::legacy::Error>>
-    {
+    ) -> impl std::future::Future<
+        Output = Result<Response<ResponseBody>, hyper_util::client::legacy::Error>,
+    > {
         use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
 
         let bytes = hyper::body::Body::size_hint(req.body())
             .exact()
             .unwrap_or(0);
         let mut offer = Some((bytes, retry));
+        let mut wait = Some(RequestSilence::new(&mut req));
         let mut response = self.client.request(req);
         std::future::poll_fn(move |cx| {
             // Hyper dispatches on first poll. Tokio polls us before its timer,
@@ -915,6 +920,9 @@ impl HttpStore {
                 return std::task::Poll::Pending;
             }
             let result = std::pin::Pin::new(&mut response).poll(cx);
+            if let Some(wait) = &mut wait {
+                wait.observe();
+            }
             if let Some((bytes, retry)) = offer.take() {
                 if let Some(metrics) = &self.metrics {
                     metrics.record_transport(crate::ByteDirection::Up, bytes);
@@ -923,7 +931,10 @@ impl HttpStore {
                     diagnostic.emit();
                 }
             }
-            result
+            result.map(|answer| {
+                let wait = wait.take();
+                answer.map(|response| ResponseBody::wrap(response, wait))
+            })
         })
     }
 
@@ -1014,7 +1025,7 @@ impl HttpStore {
         req: Request<Full<Bytes>>,
         seam: &'static str,
         policy: RetryPolicy,
-    ) -> Result<Response<Incoming>, RootStoreError> {
+    ) -> Result<Response<ResponseBody>, RootStoreError> {
         let (mut parts, body) = req.into_parts();
         insert_request_id(&mut parts.headers);
         let retry_req = Request::from_parts(parts.clone(), body.clone());
@@ -1239,7 +1250,7 @@ impl HttpStore {
         url: Target,
         seam: &'static str,
         policy: RetryPolicy,
-    ) -> Result<Response<Incoming>, RootStoreError> {
+    ) -> Result<Response<ResponseBody>, RootStoreError> {
         let req = Request::builder()
             .method(Method::GET)
             .uri(url.as_str())
@@ -1265,7 +1276,7 @@ impl HttpStore {
         extent: &RequestedExtent,
         seam: &'static str,
         policy: RetryPolicy,
-    ) -> Result<Response<Incoming>, RootStoreError> {
+    ) -> Result<Response<ResponseBody>, RootStoreError> {
         let req = Request::builder()
             .method(Method::GET)
             .uri(url.as_str())
@@ -1361,7 +1372,7 @@ pub(crate) fn is_token_shaped(token: &str) -> bool {
 
 /// The `Granary-Error` token, if the response carries exactly one that is
 /// valid UTF-8.
-fn error_token(resp: &Response<Incoming>) -> Option<&str> {
+fn error_token(resp: &Response<ResponseBody>) -> Option<&str> {
     let mut it = resp.headers().get_all(GRANARY_ERROR).iter();
     let first = it.next()?;
     if it.next().is_some() {
@@ -1380,7 +1391,7 @@ fn error_token(resp: &Response<Incoming>) -> Option<&str> {
 /// `GranaryFS` server answers when the base URL's path is wrong, and an absent
 /// field is what everything that is not a `GranaryFS` server answers. Both map
 /// to a backend error.
-fn is_not_found(resp: &Response<Incoming>) -> bool {
+fn is_not_found(resp: &Response<ResponseBody>) -> bool {
     error_token(resp) == Some(TOKEN_NOT_FOUND)
 }
 
@@ -1525,7 +1536,7 @@ where
 /// [`HttpStore::get_bin_range`]'s own `read_capped` call, which does not
 /// go through this function.
 async fn read_bounded(
-    body: Incoming,
+    body: ResponseBody,
     cap: u64,
     what: &str,
     counter: &ResponseByteCounter,
@@ -2173,7 +2184,7 @@ fn refused(reason: &str) -> RootStoreError {
 
 /// EXTENT-GATE CHECK 0, the field half: exactly one `Content-Range`, valid
 /// UTF-8, matching §7.2's grammar.
-fn content_range_of(resp: &Response<Incoming>) -> Result<(u64, u64), RootStoreError> {
+fn content_range_of(resp: &Response<ResponseBody>) -> Result<(u64, u64), RootStoreError> {
     let mut fields = resp.headers().get_all(CONTENT_RANGE).iter();
     let (Some(raw), None) = (fields.next(), fields.next()) else {
         return Err(refused("a 206 must carry exactly one Content-Range field"));
