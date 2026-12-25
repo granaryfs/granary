@@ -5,6 +5,7 @@
 
 pub(crate) mod codec;
 pub(crate) mod persistence;
+mod stored_root;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -15,14 +16,14 @@ use granary_core::hash::GrainId;
 use granary_core::intent::{self as wire, OwnershipMode, Receipt, ReceiptState};
 use granary_core::root::VolumeName;
 use granary_core::sheaf::Timestamp;
-use granary_store::crypto::{TrustedKeys, check_signatures};
+use granary_store::crypto::TrustedKeys;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use stored_root::StoredRoot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Row {
     pub receipt: Receipt,
-    pub root: Arc<[u8]>,
+    pub root: StoredRoot,
     pub grant: wire::Grant,
     pub changed: Timestamp,
 }
@@ -30,6 +31,14 @@ pub(crate) struct Row {
 pub(crate) struct Principal {
     pub h: u64,
     pub rows: BTreeMap<[u8; 16], Row>,
+}
+impl Principal {
+    /// Whether one of this principal's live roots is not known to carry a
+    /// signature by a trusted key. This reads what is recorded with each root
+    /// and checks no signature.
+    pub(crate) fn has_unverified_root(&self) -> bool {
+        self.rows.values().any(|row| row.root.is_unverified())
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), derive(Clone))]
@@ -148,6 +157,14 @@ pub(crate) fn transition(
     let p = current.unwrap_or(&empty);
     match operation {
         IntentOperation::Readback => {
+            // Leaving the root out would report its writer as not registered,
+            // so the whole readback is refused.
+            if p.has_unverified_root() {
+                return unchanged(Outcome::intent_refused(
+                    Status::ServiceUnavailable,
+                    ErrorToken::Unavailable,
+                ));
+            }
             let rows: Vec<_> = p
                 .rows
                 .values()
@@ -156,7 +173,7 @@ pub(crate) fn transition(
                     writer: r.receipt.writer,
                     epoch: r.receipt.epoch,
                     generation: r.receipt.generation,
-                    root: &r.root,
+                    root: r.root.as_bytes(),
                 })
                 .collect();
             match wire::encode_readback(p.h, &rows) {
@@ -223,7 +240,7 @@ pub(crate) fn transition(
                     generation: 0,
                     state: ReceiptState::Released,
                 },
-                root: Arc::from([]),
+                root: StoredRoot::released(),
                 grant: wire::Grant {
                     request_id: q,
                     receipt: Receipt {
@@ -256,10 +273,17 @@ pub(crate) fn transition(
         }
         IntentOperation::Register | IntentOperation::Release => {
             let (writer, epoch, instance, g, root) = if operation == IntentOperation::Register {
-                match wire::decode_register(bytes, volume, |doc, signed| {
-                    check_signatures(doc, signed, keys).is_ok()
-                }) {
-                    Ok(r) => (r.writer, r.epoch, r.instance, r.generation, Some(r.root)),
+                let checked = StoredRoot::decode_registration(bytes, volume, Some(keys)).and_then(
+                    |(r, root)| {
+                        if root.is_unverified() {
+                            Err(wire::Error::RootBadSignature)
+                        } else {
+                            Ok((r, root))
+                        }
+                    },
+                );
+                match checked {
+                    Ok((r, root)) => (r.writer, r.epoch, r.instance, r.generation, Some(root)),
                     Err(e) => {
                         let token = match e {
                             wire::Error::RootInvalid(_)
@@ -290,7 +314,7 @@ pub(crate) fn transition(
             if old.receipt.epoch != epoch || old.receipt.instance != instance {
                 return receipt(old, Some(ErrorToken::IntentSuperseded));
             }
-            if let Some(root) = root {
+            if let Some(root) = &root {
                 if g < old.receipt.generation
                     || (g == old.receipt.generation && old.root.is_empty())
                 {
@@ -299,7 +323,7 @@ pub(crate) fn transition(
                 if g == old.receipt.generation {
                     return receipt(
                         old,
-                        if GrainId::of(root) == GrainId::of(&old.root) {
+                        if GrainId::of(root.as_bytes()) == GrainId::of(old.root.as_bytes()) {
                             None
                         } else {
                             Some(ErrorToken::IntentBound)
@@ -307,10 +331,10 @@ pub(crate) fn transition(
                     );
                 }
                 let live = p.rows.values().filter(|r| !r.root.is_empty()).count();
-                let total: usize = p.rows.values().map(|r| r.root.len()).sum();
+                let total: usize = p.rows.values().map(|r| r.root.as_bytes().len()).sum();
                 let projected = total
-                    .checked_sub(old.root.len())
-                    .and_then(|v| v.checked_add(root.len()));
+                    .checked_sub(old.root.as_bytes().len())
+                    .and_then(|v| v.checked_add(root.as_bytes().len()));
                 if (old.root.is_empty() && live >= wire::MAX_LIVE_ROWS)
                     || projected.is_none_or(|n| n > wire::MAX_ROOT_BYTES)
                 {
@@ -321,10 +345,12 @@ pub(crate) fn transition(
             }
             let mut row = old.clone();
             row.receipt.generation = g.max(old.receipt.generation);
-            row.receipt.state = root.map_or(ReceiptState::Released, |root| ReceiptState::Live {
-                prepared_root_id: GrainId::of(root),
-            });
-            row.root = root.map_or_else(|| Arc::from([]), Arc::from);
+            row.receipt.state =
+                root.as_ref()
+                    .map_or(ReceiptState::Released, |root| ReceiptState::Live {
+                        prepared_root_id: GrainId::of(root.as_bytes()),
+                    });
+            row.root = root.unwrap_or_else(StoredRoot::released);
             row.changed = changed_at(row.changed, now);
             let mut result = receipt(&row, None);
             let mut next = p.clone();

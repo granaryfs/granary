@@ -78,7 +78,21 @@ impl Intents {
     ) -> Self {
         let (state, readable) = match &store {
             Some(store) => match store.io.load(volume, None, keys) {
-                Ok(state) => (state, true),
+                Ok(state) => {
+                    for (id, principal) in state.iter().flat_map(|state| &state.principals) {
+                        if principal.has_unverified_root() {
+                            tracing::warn!(
+                                event = "op.failed",
+                                kind = intent::STORE_KIND,
+                                volume = volume.as_str(),
+                                principal = %id,
+                                class = "unavailable",
+                                "a live intent root has no signature by a trusted publisher key"
+                            );
+                        }
+                    }
+                    (state, true)
+                }
                 Err(_) => {
                     tracing::error!(
                         event = "op.failed",
@@ -270,6 +284,14 @@ impl Intents {
                 let Some(state) = committed.as_ref().filter(|s| Some(s.epoch) == epoch) else {
                     return refused(ErrorToken::Unavailable);
                 };
+                // A shorter list would pass for a complete one.
+                if state
+                    .principals
+                    .values()
+                    .any(Principal::has_unverified_root)
+                {
+                    return refused(ErrorToken::Unavailable);
+                }
                 ResultValue::Roots(
                     state
                         .principals
@@ -278,7 +300,7 @@ impl Intents {
                         .filter(|r| !r.root.is_empty())
                         .map(|r| IntentRoot {
                             volume: volume.clone(),
-                            bytes: Arc::clone(&r.root),
+                            bytes: r.root.clone_bytes(),
                         })
                         .collect(),
                 )

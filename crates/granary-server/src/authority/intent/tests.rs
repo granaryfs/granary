@@ -7,7 +7,7 @@ use super::*;
 use crate::wire::CacheControl;
 use granary_core::intent::{Ownership, OwnershipMode, Release};
 use granary_core::root::{self, RootDoc, RootSig};
-use granary_store::crypto::SigningKey;
+use granary_store::crypto::{SigningKey, check_signatures};
 
 pub(crate) fn volume() -> VolumeName {
     VolumeName::new("intent-test".into()).unwrap()
@@ -987,10 +987,10 @@ fn intent_snapshot_encoder_checks_each_structural_bound_before_any_output() {
             }
             1 => {
                 for row in p.rows.values_mut() {
-                    row.root = Arc::from(root(3, &volume()));
+                    row.root = StoredRoot::assume_verified(root(3, &volume()));
                     row.receipt.generation = 1;
                     row.receipt.state = ReceiptState::Live {
-                        prepared_root_id: GrainId::of(&row.root),
+                        prepared_root_id: GrainId::of(row.root.as_bytes()),
                     };
                 }
             }
@@ -1006,13 +1006,13 @@ fn intent_snapshot_encoder_checks_each_structural_bound_before_any_output() {
                 } else {
                     volume()
                 };
-                row.root = Arc::from(root(3, &v));
+                row.root = StoredRoot::assume_verified(root(3, &v));
                 row.receipt.generation = 1;
                 row.receipt.state = ReceiptState::Live {
                     prepared_root_id: if mode == 3 {
                         GrainId::of(b"wrong")
                     } else {
-                        GrainId::of(&row.root)
+                        GrainId::of(row.root.as_bytes())
                     },
                 };
             }
@@ -1304,10 +1304,10 @@ fn intent_snapshot_check_valid_structure_refusals_are_independent_of_hashes() {
         );
     }
     for (writer, row) in &mut principal.rows {
-        row.root = Arc::from(root(writer[0], &volume()));
+        row.root = StoredRoot::assume_verified(root(writer[0], &volume()));
         row.receipt.generation = 1;
         row.receipt.state = ReceiptState::Live {
-            prepared_root_id: GrainId::of(&row.root),
+            prepared_root_id: GrainId::of(row.root.as_bytes()),
         };
     }
     let over = snapshot(principal);
@@ -1345,11 +1345,11 @@ fn intent_snapshot_check_valid_structure_refusals_are_independent_of_hashes() {
         .values_mut()
         .next()
         .unwrap();
-    let mut corrupt = row.root.to_vec();
+    let mut corrupt = row.root.as_bytes().to_vec();
     *corrupt.last_mut().unwrap() ^= 1;
-    row.root = Arc::from(corrupt);
+    row.root = StoredRoot::assume_verified(corrupt);
     row.receipt.state = ReceiptState::Live {
-        prepared_root_id: GrainId::of(&row.root),
+        prepared_root_id: GrainId::of(row.root.as_bytes()),
     };
     assert_eq!(
         codec::decode(
@@ -1448,13 +1448,19 @@ fn intent_snapshot_footer_fields_are_checked_independently_of_footer_hash() {
     );
 }
 
-fn judge_success(operation: IntentOperation, bytes: &[u8], outcome: &Outcome) {
-    let reply = wire::Reply {
+/// `outcome` as a client receives it.
+pub(crate) fn reply(outcome: &Outcome) -> wire::Reply<'_> {
+    wire::Reply {
         status: outcome.status().as_u16(),
         media_type: outcome.content_type().map(ContentType::as_str),
         token: outcome.error().map(ErrorToken::as_str),
         body: outcome.body(),
-    };
+    }
+}
+
+/// Assert that a client accepts `outcome` as the answer to the request `bytes`.
+pub(crate) fn judge_success(operation: IntentOperation, bytes: &[u8], outcome: &Outcome) {
+    let reply = reply(outcome);
     match operation {
         IntentOperation::Ownership => assert!(matches!(
             wire::judge_ownership(bytes, &reply).unwrap(),
@@ -1601,4 +1607,81 @@ fn released_row_is_evicted_and_its_succession_answers_absent() {
         200,
         None,
     );
+}
+
+/// A stored root needs no signature by a trusted key, but every signature by
+/// a trusted key must verify, whatever the other signatures say.
+#[test]
+fn intent_snapshot_keeps_a_root_without_a_trusted_signature_and_refuses_a_bad_one() {
+    let trusted = SigningKey::from_seed(&[23; 32]).unwrap();
+    let second = SigningKey::from_seed(&[24; 32]).unwrap();
+    let removed = SigningKey::from_seed(&[25; 32]).unwrap();
+    let keys = TrustedKeys::new([*trusted.public_key(), *second.public_key()]).unwrap();
+    // The signers of the root, the one whose signature is damaged, and
+    // whether the load accepts the root and the readback serves it.
+    for (signers, damaged, loads, served) in [
+        (vec![&trusted], None, true, true),
+        (vec![&trusted, &removed], None, true, true),
+        (vec![&trusted, &removed], Some(&removed), true, true),
+        (vec![&removed], None, true, false),
+        (vec![&removed], Some(&removed), true, false),
+        (vec![&trusted], Some(&trusted), false, false),
+        (vec![&trusted, &second], Some(&trusted), false, false),
+        (vec![&trusted, &removed], Some(&trusted), false, false),
+    ] {
+        let bytes = crate::authority::tests::signed_root(&volume(), 1, None, 3, &signers);
+        let mut doc = root::decode_root(&bytes).unwrap();
+        for slot in &mut doc.sigs {
+            if damaged.is_some_and(|key| key.key_id() == slot.key_id) {
+                slot.sig[0] ^= 1;
+            }
+        }
+        let bytes = root::encode_root(&doc).unwrap();
+        let mut principal = owned(1);
+        let row = principal.rows.get_mut(&[1; 16]).unwrap();
+        row.root = StoredRoot::assume_verified(bytes);
+        row.receipt.generation = 1;
+        row.receipt.state = ReceiptState::Live {
+            prepared_root_id: GrainId::of(row.root.as_bytes()),
+        };
+        let stored = snapshot(principal);
+        let context = format!("{} signers, damaged {}", signers.len(), damaged.is_some());
+        let decoded = codec::decode(encoded(&stored).as_slice(), &volume(), None, &keys);
+        if !loads {
+            assert_eq!(
+                decoded.unwrap_err().to_string(),
+                "root-invalid",
+                "{context}"
+            );
+            continue;
+        }
+        let decoded = decoded.unwrap();
+        assert_eq!(encoded(&decoded), encoded(&stored), "{context}");
+        let principal = decoded.principals.values().next().unwrap();
+        assert_eq!(principal.has_unverified_root(), !served, "{context}");
+        // The readback uses the result of the load: other keys change nothing.
+        let others = TrustedKeys::new([*removed.public_key()]).unwrap();
+        let judged = transition(
+            Some(principal),
+            IntentOperation::Readback,
+            &[],
+            &volume(),
+            &others,
+            now(),
+        );
+        let status = if served { 200 } else { 503 };
+        assert_eq!(judged.outcome.status().as_u16(), status, "{context}");
+        // Once the removed key is trusted again, its bad signature is found.
+        let returned = codec::decode(encoded(&stored).as_slice(), &volume(), None, &others);
+        assert_eq!(returned.is_err(), damaged.is_some(), "{context}");
+        // Without keys nothing is checked, so nothing counts as verified.
+        let rebound = codec::decode_for_rebind(encoded(&stored).as_slice(), &volume()).unwrap();
+        assert!(
+            rebound
+                .principals
+                .values()
+                .all(Principal::has_unverified_root)
+        );
+        assert_eq!(encoded(&rebound), encoded(&stored), "{context}");
+    }
 }

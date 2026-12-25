@@ -25,6 +25,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+mod removed_key;
+
 #[derive(Clone)]
 pub(crate) struct Recording {
     real: Arc<StdFileOps>,
@@ -138,8 +140,12 @@ pub(crate) fn scratch() -> PathBuf {
     path
 }
 pub(crate) fn enrolled() -> EnrollmentSet {
+    enrollment_of(&[1, 2])
+}
+/// The enrollment of the principals with these numbers.
+fn enrollment_of(principals: &[u8]) -> EnrollmentSet {
     let mut set = EnrollmentSet::empty();
-    for n in [1, 2] {
+    for &n in principals {
         set.mint(
             PrincipalId::from_bytes([n; 16]),
             TenantName::new(b"tenant").unwrap(),
@@ -173,6 +179,17 @@ pub(crate) async fn start(
     authority::AuthorityHandle,
     impl std::future::Future<Output = RunEnd>,
 ) {
+    start_trusting(rec, at, fixture::keys()).await
+}
+/// Start an intent authority whose volume trusts the publisher `keys`.
+async fn start_trusting(
+    rec: Recording,
+    at: u8,
+    keys: granary_store::crypto::TrustedKeys,
+) -> (
+    authority::AuthorityHandle,
+    impl std::future::Future<Output = RunEnd>,
+) {
     let (log, io) = recording_log(rec);
     let parts = AuthorityParts {
         admission: crate::Admission::chain_fixture(),
@@ -183,7 +200,7 @@ pub(crate) async fn start(
         secure_random: SeededSecureRandom::for_incarnation(1, 1),
         pause: YieldPause,
     };
-    let configs = vec![VolumeConfig::new(fixture::volume(), fixture::keys()).with_intents(io)];
+    let configs = vec![VolumeConfig::new(fixture::volume(), keys).with_intents(io)];
     let (handle, driver) = authority::start(parts, boot(at), configs).await.unwrap();
     (handle, driver.run())
 }
@@ -196,6 +213,7 @@ pub(crate) async fn initialise_and_enroll(
         .await
 }
 
+/// Assert the status and the error token of `outcome`.
 fn check(outcome: &crate::wire::Outcome, status: u16, token: Option<ErrorToken>) {
     assert_eq!(
         (outcome.status().as_u16(), outcome.error()),
@@ -1009,6 +1027,7 @@ async fn intent_only_files_require_marker_and_are_observed_for_unfence() {
     assert_eq!(cases, 2);
 }
 
+/// Records the fields of every tracing event, by field name.
 #[derive(Clone)]
 struct EventLayer(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventLayer {

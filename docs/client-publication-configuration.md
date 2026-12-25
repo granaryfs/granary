@@ -131,9 +131,28 @@ gran cat "$VOLUME" "$FILE" --endpoint "$ENDPOINT" --pin "$TLS_PIN" \
   --root-key "$PUBLISHER_KEY"
 ```
 
-After the new publisher is authorized, start a new publication with its
-signing seed. List both public keys so the client can verify roots signed by
-either key during the overlap.
+To move a volume to a new key, keep this order:
+
+1. Trust the old and the new key on the server and restart it.
+2. Stop the publishers and unmount the writable mounts. Settle work that is still
+   open under the old key. Keep them all stopped until step 5 is done.
+3. Publish the newest tree with the new signing seed.
+4. Check that the new key signed the newest version.
+5. Remove the old key from the server and restart it. If the server warns about a
+   root without a trusted signature, see
+   [removing a publisher key](operating-the-authority-lifecycle.md#removing-a-publisher-key).
+6. Give readers the new `--root-key` and a new cache directory. Writable mounts
+   also need the new seed and a new store directory. Publishers need the new seed.
+   If they list keys with `--publisher-key`, the list must contain the new key. If
+   they use a cache, it needs a new directory.
+
+**Warning:** A resumed whole-tree publication replaces the tree with the one it
+froze. Writable mounts publish by themselves in the meantime, so finishing it can
+remove newer mount changes from the newest version. Before step 3, compare the
+newest version with the version before that publication, and publish what is
+missing. The older version stays readable with `--seq`.
+
+Step 3 lists both public keys, so that the client can verify the old version:
 
 ```sh
 gran publish "$STORE" "$SOURCE" "$VOLUME" --new --publish-mode authority \
@@ -141,6 +160,17 @@ gran publish "$STORE" "$SOURCE" "$VOLUME" --new --publish-mode authority \
   --client-cert "$CLIENT_CERT" --client-key "$CLIENT_KEY" --key-seed "$NEW_KEY_SEED" \
   --publisher-key "$PUBLISHER_KEY" --publisher-key "$NEW_PUBLISHER_KEY"
 ```
+
+For step 4, read a file of the newest version without `--seq` and without a
+cache. This fails if the new key did not sign that version:
+
+```sh
+gran cat "$VOLUME" "$FILE" --endpoint "$ENDPOINT" --pin "$TLS_PIN" \
+  --root-key "$NEW_PUBLISHER_KEY"
+```
+
+For a tree without a regular file, start a new read-only mount with the new key
+instead.
 
 For a read, supply the public key that signed the revision you want.
 If you repeat `--root-key`, only the last key is used.

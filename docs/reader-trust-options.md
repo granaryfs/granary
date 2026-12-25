@@ -68,7 +68,8 @@ enrollment and support versioning (#231) and the rights model of #235.
   (`crates/granary-net/src/connection_card.rs:73-86`).
 - **Rotation.** Authority publication can trust old and new keys together.
   A mount using the old key must switch to verify a root signed only by
-  the new key (`docs/client-publication-configuration.md:134-146`).
+  the new key. See
+  [Using publisher keys during rotation](client-publication-configuration.md#using-publisher-keys-during-rotation).
 
 ### Pins
 
@@ -238,8 +239,8 @@ Expiry leaves held handles on their generation.
 - **R1, configured set.** The publisher signs with both keys during
   overlap so readers can update their trusted sets at different times.
   Today publication uses one signer even when it trusts both keys
-  (`crates/granary-client/src/publish.rs:1262-1274`,
-  `docs/client-publication-configuration.md:134-146`).
+  (`crates/granary-client/src/publish.rs:1262-1274`). See
+  [Using publisher keys during rotation](client-publication-configuration.md#using-publisher-keys-during-rotation).
 
   The CLI includes the publisher-key digest and the TLS pin set digest
   in the mount cache origin

@@ -3,6 +3,7 @@
 
 //! Streaming, bounded snapshot framing and complete-state validation.
 
+use super::stored_root::StoredRoot;
 use super::{Principal, Row, Snapshot};
 use granary_core::authlog::Epoch;
 use granary_core::enrollment::PrincipalId;
@@ -10,10 +11,9 @@ use granary_core::hash::GrainId;
 use granary_core::intent::{self as wire, Receipt, ReceiptState};
 use granary_core::root::VolumeName;
 use granary_core::sheaf::Timestamp;
-use granary_store::crypto::{TrustedKeys, check_signatures};
+use granary_store::crypto::TrustedKeys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
-use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"GRNINSTO";
 const END: &[u8; 8] = b"GRNINEND";
@@ -84,19 +84,24 @@ pub(crate) fn validate_principal(principal: &Principal, volume: &VolumeName) -> 
         } else {
             if r.state
                 != (ReceiptState::Live {
-                    prepared_root_id: GrainId::of(&row.root),
+                    prepared_root_id: GrainId::of(row.root.as_bytes()),
                 })
             {
                 return Err(bad("root-shape"));
             }
-            let bytes =
-                wire::encode_register(writer, r.epoch, &r.instance, r.generation, &row.root)
-                    .map_err(|_| bad("root-invalid"))?;
+            let bytes = wire::encode_register(
+                writer,
+                r.epoch,
+                &r.instance,
+                r.generation,
+                row.root.as_bytes(),
+            )
+            .map_err(|_| bad("root-invalid"))?;
             wire::decode_register(&bytes, volume, |_, _| true).map_err(|_| bad("root-invalid"))?;
             live += 1;
         }
         root_bytes = root_bytes
-            .checked_add(row.root.len())
+            .checked_add(row.root.as_bytes().len())
             .ok_or(bad("root-over"))?;
         if live > wire::MAX_LIVE_ROWS || root_bytes > wire::MAX_ROOT_BYTES {
             return Err(bad("quota-over"));
@@ -149,7 +154,7 @@ pub(crate) fn encode_frames(snapshot: &Snapshot, mut out: impl Write) -> io::Res
         frame(&mut out, 1, &block, &mut chain, &mut length)?;
         frames = frames.checked_add(1).ok_or(bad("count-over"))?;
         for row in principal.rows.values() {
-            let mut payload = Vec::with_capacity(row.root.len() + 192);
+            let mut payload = Vec::with_capacity(row.root.as_bytes().len() + 192);
             payload.extend_from_slice(&row.receipt.writer);
             payload.extend_from_slice(&row.receipt.epoch.to_be_bytes());
             payload.extend_from_slice(&row.receipt.instance);
@@ -158,11 +163,11 @@ pub(crate) fn encode_frames(snapshot: &Snapshot, mut out: impl Write) -> io::Res
             payload.extend_from_slice(&row.changed.secs.to_be_bytes());
             payload.extend_from_slice(&row.changed.nanos.to_be_bytes());
             payload.extend_from_slice(
-                &u32::try_from(row.root.len())
+                &u32::try_from(row.root.as_bytes().len())
                     .map_err(|_| bad("root-over"))?
                     .to_be_bytes(),
             );
-            payload.extend_from_slice(&row.root);
+            payload.extend_from_slice(row.root.as_bytes());
             let grant = wire::encode_grant(row.grant).map_err(|_| bad("grant-invalid"))?;
             payload.extend_from_slice(
                 &u16::try_from(grant.len())
@@ -287,6 +292,16 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// Decode a snapshot and check it whole, live roots' signatures included.
+///
+/// A root without a signature by any key in `keys` is accepted, so that one
+/// principal's root of a removed key does not refuse every principal's state.
+/// Nothing shows that a removed key really signed it. The caller must not
+/// serve it: [`Principal::has_unverified_root`] finds it.
+///
+/// # Errors
+/// Any break of the format, a checksum or a rule of the state, and any
+/// signature by a key in `keys` that does not verify.
 pub(crate) fn decode(
     input: impl Read,
     volume: &VolumeName,
@@ -296,6 +311,11 @@ pub(crate) fn decode(
     decode_inner(input, volume, epoch, Some(keys))
 }
 
+/// Decode a snapshot without a check of its roots' signatures, to store it
+/// again. All its live roots count as unverified.
+///
+/// # Errors
+/// Any break of the format, a checksum or a rule of the state.
 pub(crate) fn decode_for_rebind(input: impl Read, volume: &VolumeName) -> io::Result<Snapshot> {
     decode_inner(input, volume, None, None)
 }
@@ -386,7 +406,7 @@ fn decode_inner(
                 live += 1;
             }
             root_bytes = root_bytes
-                .checked_add(row.root.len())
+                .checked_add(row.root.as_bytes().len())
                 .ok_or(bad("root-over"))?;
             if live > wire::MAX_LIVE_ROWS || root_bytes > wire::MAX_ROOT_BYTES {
                 return Err(bad("quota-over"));
@@ -456,14 +476,15 @@ fn decode_row(payload: &[u8], volume: &VolumeName, keys: Option<&TrustedKeys>) -
         },
     };
     wire::encode_receipt(receipt).map_err(|_| bad("receipt-invalid"))?;
-    if !root.is_empty() {
+    let root = if root.is_empty() {
+        StoredRoot::released()
+    } else {
         let register = wire::encode_register(&writer, epoch, &instance, generation, root)
             .map_err(|_| bad("root-invalid"))?;
-        wire::decode_register(&register, volume, |doc, signed| {
-            keys.is_none_or(|keys| check_signatures(doc, signed, keys).is_ok())
-        })
-        .map_err(|_| bad("root-invalid"))?;
-    }
+        let (_, root) = StoredRoot::decode_registration(&register, volume, keys)
+            .map_err(|_| bad("root-invalid"))?;
+        root
+    };
     let grant_len = usize::from(c.u16()?);
     if grant_len > wire::GRANT_MAX_BYTES {
         return Err(bad("grant-over"));
@@ -483,7 +504,7 @@ fn decode_row(payload: &[u8], volume: &VolumeName, keys: Option<&TrustedKeys>) -
     c.end()?;
     Ok(Row {
         receipt,
-        root: Arc::from(root),
+        root,
         grant,
         changed,
     })
