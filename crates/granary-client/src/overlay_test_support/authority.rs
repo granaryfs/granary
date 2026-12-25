@@ -41,6 +41,12 @@ pub(crate) struct AuthorityState {
     pub(crate) unretried_facades: Vec<usize>,
     /// Every bin range read, as `(bin digest, offset, length)`.
     pub(crate) ranges: Vec<([u8; DIGEST_LEN], u64, u32)>,
+    /// Every metadata object asked for, in order.
+    #[cfg(test)]
+    pub(crate) meta_reads: Vec<GrainId>,
+    /// Metadata objects answered with one byte altered, as if damaged at rest.
+    #[cfg(test)]
+    pub(crate) damaged_meta: Vec<GrainId>,
     pub(crate) cursor: u64,
     pub(crate) row: Option<Receipt>,
     pub(crate) root: Vec<u8>,
@@ -77,6 +83,9 @@ pub(crate) struct AuthorityState {
     /// Refuse this many publications as `503 enrollment-unavailable`, which
     /// proves no write and uses up an attempt, before answering any.
     pub(crate) publish_refusals: usize,
+    /// Answer this many landings `202 accepted`, the root already stored for
+    /// the client's next look.
+    pub(crate) publish_accepted: usize,
     #[cfg(test)]
     pub(crate) publish_timeouts: usize,
     /// Answer this many publications `503 unavailable`, each after the
@@ -413,13 +422,29 @@ impl BinStore for Authority {
         reason = "the fixture authority state is unpoisoned before a generated metadata read"
     )]
     async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
-        if std::mem::take(&mut self.state.lock().unwrap().fail_next_read) {
-            return Err(RootStoreError::Unavailable {
-                operation: "GET meta",
-                status: 503,
-            });
+        {
+            let mut state = self.state.lock().unwrap();
+            #[cfg(test)]
+            state.meta_reads.push(*id);
+            if std::mem::take(&mut state.fail_next_read) {
+                return Err(RootStoreError::Unavailable {
+                    operation: "GET meta",
+                    status: 503,
+                });
+            }
         }
-        remote_handle(&self.mem).get_meta(volume, id).await
+        let bytes = remote_handle(&self.mem).get_meta(volume, id).await?;
+        #[cfg(test)]
+        let bytes = {
+            let mut bytes = bytes;
+            if self.state.lock().unwrap().damaged_meta.contains(id)
+                && let Some(last) = bytes.last_mut()
+            {
+                *last ^= 0xff;
+            }
+            bytes
+        };
+        Ok(bytes)
     }
     #[expect(
         clippy::unwrap_used,
@@ -1097,6 +1122,50 @@ impl granary_core::secure_random::SecureRandom for Entropy {
         Ok(())
     }
 }
+impl Authority {
+    /// Records the candidate just stored as the head, and returns the status
+    /// and answer for its landing.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the fixture authority state is unpoisoned while a publication is answered"
+    )]
+    fn answer_landing(
+        &self,
+        request: &PublishRequest,
+    ) -> (u16, Option<&'static str>, PublishAnswer) {
+        let candidate = request.candidate();
+        let position = Position {
+            epoch: request.epoch(),
+            entry_seq: 1,
+        };
+        let mut state = self.state.lock().unwrap();
+        state.head_seq = candidate.seq();
+        if state.publish_accepted > 0 {
+            state.publish_accepted -= 1;
+            let candidate_id = candidate.id();
+            return (
+                202,
+                None,
+                PublishAnswer::Accepted {
+                    position,
+                    candidate_id,
+                },
+            );
+        }
+        (
+            200,
+            None,
+            PublishAnswer::Landed {
+                receipt: authority_answer::Receipt {
+                    position,
+                    root_seq: candidate.seq(),
+                    stored_id: candidate.id(),
+                },
+                head: None,
+            },
+        )
+    }
+}
 impl AuthorityTransport for Authority {
     #[expect(
         clippy::unwrap_used,
@@ -1169,22 +1238,7 @@ impl AuthorityTransport for Authority {
                 )
                 .await
                 .unwrap();
-            self.state.lock().unwrap().head_seq = candidate.seq();
-            (
-                200,
-                None,
-                PublishAnswer::Landed {
-                    receipt: authority_answer::Receipt {
-                        position: Position {
-                            epoch: request.epoch(),
-                            entry_seq: 1,
-                        },
-                        root_seq: candidate.seq(),
-                        stored_id: candidate.id(),
-                    },
-                    head: None,
-                },
-            )
+            self.answer_landing(request)
         };
         let reply_delay = self.state.lock().unwrap().reply_delay.take();
         if let Some(delay) = reply_delay {

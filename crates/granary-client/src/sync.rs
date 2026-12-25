@@ -290,7 +290,9 @@ pub(crate) use engine::{
 };
 mod head;
 #[cfg(test)]
-pub(crate) use engine::{AdopterFuture, EngineHold, HeadAdopter, Resumed, RetentionPanic};
+pub(crate) use engine::{
+    AdopterFuture, DriveMaps, EngineHold, HeadAdopter, Resumed, RetentionPanic,
+};
 pub use engine::{
     LiveEnd, RetainedCommit, SyncContent, SyncEngine, SyncOptions, SyncRemote, SyncWaiter,
 };

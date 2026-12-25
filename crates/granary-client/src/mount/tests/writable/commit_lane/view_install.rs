@@ -20,6 +20,7 @@ type Mount = crate::WritableMount<Authority, OverlayDisk>;
 const DEEP_CONTENT: &[u8] = b"a file the head adds three directories deep\n";
 
 mod binding;
+mod map_reads;
 
 /// A point the hook stops at, once armed, until the test releases it.
 #[derive(Default)]

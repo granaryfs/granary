@@ -1189,8 +1189,8 @@ pub struct SyncEngine<P: OverlayIo, R, S, C, M, E = TokioSyncRuntime> {
     floor_changed: Arc<Notify>,
     sync_admission_changed: Arc<Notify>,
     coalesce_wake: Arc<Notify>,
-    /// Holders of the commit driver: a driving caller, and an install that
-    /// outlives it.
+    /// Holders of the commit driver: a driving caller, and an install or a
+    /// merge's reads that outlive it.
     commit_driver: Arc<AtomicUsize>,
     workspace_ledger: Arc<AtomicU64>,
     view_hook: OnceLock<Arc<dyn MountViewHook>>,
@@ -1236,6 +1236,12 @@ pub struct SyncEngine<P: OverlayIo, R, S, C, M, E = TokioSyncRuntime> {
     /// Minimum remaining time to dispatch a finishing start's publish.
     #[cfg(test)]
     start_dispatch_floor: OnceLock<Duration>,
+    /// The maps of the latest drive.
+    #[cfg(test)]
+    drive_maps: Mutex<std::sync::Weak<DriveMaps>>,
+    /// Bytes of maps a drive may hold, in place of the workspace's share.
+    #[cfg(test)]
+    drive_maps_limit: OnceLock<u64>,
     /// Run after the retry wait's first admission read.
     #[cfg(test)]
     after_live_retry_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1868,6 +1874,10 @@ where
                 #[cfg(test)]
                 start_dispatch_floor: OnceLock::new(),
                 #[cfg(test)]
+                drive_maps: Mutex::default(),
+                #[cfg(test)]
+                drive_maps_limit: OnceLock::new(),
+                #[cfg(test)]
                 after_live_retry_read: Mutex::new(None),
                 #[cfg(any(test, feature = "overlay-fault-tests"))]
                 live_constructions: AtomicU64::new(0),
@@ -2011,6 +2021,36 @@ where
     #[cfg(test)]
     pub(crate) fn set_start_dispatch_floor_for_test(&self, floor: Duration) {
         assert!(self.start_dispatch_floor.set(floor).is_ok());
+    }
+
+    /// Remembers `maps` as the latest drive's. An earlier drive's are freed by
+    /// then: whatever holds them holds the commit driver too.
+    #[cfg(test)]
+    fn watch_drive_maps(&self, maps: &Arc<DriveMaps>) {
+        let mut latest = self
+            .drive_maps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(latest.strong_count(), 0, "an earlier drive's maps are held");
+        *latest = Arc::downgrade(maps);
+    }
+
+    /// The latest drive's maps, which the drive and any outliving merge hold until they end.
+    #[cfg(test)]
+    pub(crate) fn drive_maps_for_test(&self) -> std::sync::Weak<DriveMaps> {
+        self.drive_maps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sets the encoded byte limit for the held maps.
+    ///
+    /// # Panics
+    /// Panics if the limit has already been set on this engine.
+    #[cfg(test)]
+    pub(crate) fn set_drive_maps_limit_for_test(&self, limit: u64) {
+        assert!(self.drive_maps_limit.set(limit).is_ok());
     }
 
     #[cfg(test)]
@@ -3461,10 +3501,10 @@ where
 }
 
 mod commit;
-#[cfg(test)]
-pub(crate) use commit::Resumed;
 pub(crate) use commit::{
     CommitDrive, RuntimeSeams, build_landed_entries_charged, commit_send_budget,
     terminal_non_landing,
 };
+#[cfg(test)]
+pub(crate) use commit::{DriveMaps, Resumed};
 pub use commit::{LiveEnd, RetainedCommit};

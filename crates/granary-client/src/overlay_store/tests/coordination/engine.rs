@@ -905,13 +905,24 @@ async fn hold_at_seam<F: Future + Unpin>(
     name: &str,
     phase: &str,
 ) {
-    let mut entered = Box::pin(fired(faults, name, phase));
+    let seam = format!("its {name} {phase} seam");
+    hold_until(driving, fired(faults, name, phase), &seam).await;
+}
+
+/// Poll `driving` until `reached` is ready and hold it there. A drive that
+/// finishes first fails the test, which names `point`.
+async fn hold_until<F: Future + Unpin>(
+    driving: &mut F,
+    reached: impl Future<Output = ()>,
+    point: &str,
+) {
+    let mut reached = Box::pin(reached);
     std::future::poll_fn(|cx| {
         assert!(
             std::pin::Pin::new(&mut *driving).poll(cx).is_pending(),
-            "drive finished before its {name} {phase} seam"
+            "drive finished before {point}"
         );
-        entered.as_mut().poll(cx)
+        reached.as_mut().poll(cx)
     })
     .await;
 }
@@ -985,6 +996,7 @@ async fn fsync_waits_for_inflight_commit() {
     let engine = fixture.engine.clone();
     let finishing = lane.clone();
     let root = GrainId::of(&bytes);
+    let maps = Arc::new(crate::sync::DriveMaps::new(done.volume));
     let mut refresh = Box::pin(engine.finish_landed_commit(
         &finishing,
         LandedProof {
@@ -995,6 +1007,7 @@ async fn fsync_waits_for_inflight_commit() {
             entries: vec![],
         },
         SyncOptions::default(),
+        &maps,
     ));
     hold_at_seam(&mut refresh, &faults, "sync.commit", "landed_refresh").await;
     assert_eq!(

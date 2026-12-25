@@ -3,6 +3,7 @@
 
 //! Sealed construction and retained submission with short mediator transactions.
 
+use super::drive_maps::DriveMaps;
 use super::{
     Arc, AtomicBool, Clock, CommitCapture, CommitDrive, CoordinationError, Duration, FloorWake,
     GrainId, GrainSource, LandedProof, LocalContent, MonotonicClock, Mutex, Notify, OverlayIo,
@@ -49,6 +50,7 @@ struct Journal<'a, P: OverlayIo, R, S, C, M, E> {
     deadline: tokio::time::Instant,
     drive: CommitDrive,
     conflict: super::reporting::Conflict,
+    maps: Arc<DriveMaps>,
     objects: crate::RecoveredObjects,
     /// A merge ran and its candidate is not saved yet.
     merged: bool,
@@ -62,6 +64,7 @@ impl<'a, P: OverlayIo, R, S, C, M, E> Journal<'a, P, R, S, C, M, E> {
         deadline: tokio::time::Instant,
         drive: CommitDrive,
         conflict: super::reporting::Conflict,
+        maps: Arc<DriveMaps>,
     ) -> Self {
         let mut objects = crate::RecoveredObjects::default();
         objects.verifies_frozen = true;
@@ -71,6 +74,7 @@ impl<'a, P: OverlayIo, R, S, C, M, E> Journal<'a, P, R, S, C, M, E> {
             deadline,
             drive,
             conflict,
+            maps,
             objects,
             merged: false,
         }
@@ -92,8 +96,9 @@ pub(super) struct DriverGuard {
     released: Arc<Notify>,
 }
 impl DriverGuard {
-    /// A second holder of a driver the caller already holds, for work that
-    /// must keep the driver after the caller stops waiting.
+    /// Adds a holder, for work that must keep other drives out after its
+    /// caller stops waiting. Such a caller holds the driver itself or runs
+    /// before the engine's first drive.
     pub(super) fn share(holders: &Arc<AtomicUsize>, released: &Arc<Notify>) -> Self {
         holders.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Self {
@@ -420,6 +425,7 @@ where
                 None,
                 self.deadline,
                 super::rebase::MergePurpose::Attempt(self.conflict.clone(), anchors),
+                &self.maps,
             )
             .await
             .map_err(journal_error)?;
@@ -459,6 +465,7 @@ where
                 self.deadline,
                 &self.conflict,
                 anchors,
+                &self.maps,
             )
             .await
             .map_err(journal_error)?;
@@ -546,6 +553,7 @@ where
             lane.deadline,
             CommitDrive::Direct(RecoveryIntent::Continue),
             super::reporting::Conflict::default(),
+            Arc::new(DriveMaps::new(self.volume.clone())),
         )
         .rebase_manifest(frozen, parent, seq)
         .await
@@ -565,6 +573,7 @@ where
             lane.deadline,
             CommitDrive::Direct(RecoveryIntent::Continue),
             super::reporting::Conflict::default(),
+            Arc::new(DriveMaps::new(self.volume.clone())),
         )
         .replace(generation, record)
         .await
@@ -1002,7 +1011,10 @@ where
             return Ok((crate::recovery::waiting_result(&record), None));
         }
         let writer = self.local(|local| Ok(local.writer_uuid()))?;
-        self.verify_commit_record(&record, &lane.entries, deadline, conflict, None)
+        let maps = Arc::new(DriveMaps::new(self.volume.clone()));
+        #[cfg(test)]
+        self.watch_drive_maps(&maps);
+        self.verify_commit_record(&record, &lane.entries, deadline, conflict, None, &maps)
             .await
             .map_err(|error| self.commit_error(error, lane))?;
         let budget = if record.is_complete() {
@@ -1019,7 +1031,7 @@ where
             | CommitDrive::Start(intent)
             | CommitDrive::Background(intent) => intent,
         };
-        let mut journal = Journal::new(self, lane, deadline, drive, conflict.clone());
+        let mut journal = Journal::new(self, lane, deadline, drive, conflict.clone(), maps.clone());
         let parts = RecoveryParts {
             transport: self.remote.as_ref(),
             journal: &mut journal,
@@ -1071,6 +1083,7 @@ where
                     deadline: Some(deadline),
                     ..options
                 },
+                &maps,
             )
             .await?;
             return Ok((result, Some(CommitResult::Ok)));

@@ -3,6 +3,7 @@
 
 //! Reconstruct a retained commit's merge from its immutable inputs.
 
+use super::drive_maps::{DriveMaps, MapReader, drive_maps_limit};
 use super::reporting::Conflict;
 use super::{
     Arc, BTreeMap, Clock, CoordinationError, GrainId, LocalContent, MonotonicClock, OverlayIo,
@@ -11,11 +12,20 @@ use super::{
 };
 use granary_core::{retained_submission::FrozenIntent, root};
 
+#[cfg(test)]
+mod tests;
+
 pub(super) enum MergePurpose {
     Verification(Conflict),
     /// A rebase about to dispatch, with the anchors of a projected lane's
     /// residual: the merged base must equal the projection at each.
     Attempt(Conflict, Option<crate::overlay_store::ResidualAnchors>),
+}
+
+/// Owns the worker's map reference and drops it before releasing the driver.
+struct MergeReadGuard {
+    maps: Arc<DriveMaps>,
+    _driver: driver::DriverGuard,
 }
 
 impl<P, R, S, C, M, E> SyncEngine<P, R, S, C, M, E>
@@ -74,7 +84,8 @@ where
     }
 
     /// Verifies the retained candidates and checks the outgoing rebase
-    /// against any supplied residual anchors.
+    /// against any supplied residual anchors. `maps` serves the binmaps that
+    /// an earlier merge of this drive has read.
     pub(super) async fn verify_commit_record(
         self: &Arc<Self>,
         record: &Submission,
@@ -82,6 +93,7 @@ where
         deadline: tokio::time::Instant,
         conflict: &Conflict,
         mut anchors: Option<crate::overlay_store::ResidualAnchors>,
+        maps: &Arc<DriveMaps>,
     ) -> Result<(), CoordinationError> {
         granary_core::retained_submission::validate(record)
             .map_err(|_| refused("SyncCommitRecord"))?;
@@ -133,6 +145,7 @@ where
                         } else {
                             MergePurpose::Verification(conflict.clone())
                         },
+                        maps,
                     )
                     .await?;
             } else {
@@ -164,7 +177,8 @@ where
         Ok(())
     }
 
-    /// Loads mapped nodes and selects the frozen root's novel grain references.
+    /// Loads mapped nodes and selects the frozen root's novel grain references,
+    /// reading binmaps through `maps`.
     /// Only the frozen input supplies its parent. A competing head may already
     /// contain one of our new grains, so it cannot establish novelty.
     async fn load_commit_structure(
@@ -174,6 +188,7 @@ where
         budget: &crate::sync::Budget<'_, ()>,
         nodes: &mut BTreeMap<GrainId, Vec<u8>>,
         deadline: tokio::time::Instant,
+        maps: &MapReader<'_, R>,
     ) -> Result<(crate::publish::RemoteState, BTreeMap<GrainId, u32>), CoordinationError> {
         let doc = root::decode_root(bytes).map_err(|_| refused("SyncCommitSignature"))?;
         let unavailable = || {
@@ -192,7 +207,7 @@ where
             let checked =
                 granary_store::crypto::check_head(bytes, self.volume.as_str(), seq, &self.trusted)
                     .map_err(|_| unavailable())?;
-            crate::publish::state_from_checked_head(remote, bytes, &checked, before_read)
+            crate::publish::state_from_checked_head(maps, bytes, &checked, before_read)
                 .await
                 .map_err(|_| unavailable())
         };
@@ -280,6 +295,13 @@ where
     }
 
     /// Recomputes the merge and returns verified object lengths for publication.
+    /// The worker that reads the inputs shares `maps` and holds the commit
+    /// driver, so no other drive starts while it runs past a caller that
+    /// stopped waiting.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the retained inputs, the expected result, its bound and the drive's maps are independent"
+    )]
     #[expect(
         clippy::too_many_lines,
         reason = "one operation authenticates ancestry, verifies the inputs and reconstructs the merge"
@@ -292,6 +314,7 @@ where
         expected_manifest: Option<GrainId>,
         deadline: tokio::time::Instant,
         purpose: MergePurpose,
+        maps: &Arc<DriveMaps>,
     ) -> Result<(GrainId, BTreeMap<GrainId, usize>), CoordinationError> {
         let initial =
             root::decode_root(&frozen.initial_root).map_err(|_| refused("SyncCommitSignature"))?;
@@ -346,12 +369,26 @@ where
             .ok_or_else(|| refused("SyncCommitContext"))?
             .bytes;
         let budget = crate::sync::Budget::new(&(), limit, None);
+        let maps_limit = drive_maps_limit(limit);
+        #[cfg(test)]
+        let maps_limit = self.drive_maps_limit.get().copied().unwrap_or(maps_limit);
+        let read = MergeReadGuard {
+            maps: maps.clone(),
+            _driver: driver::DriverGuard::share(&self.commit_driver, &self.floor_changed),
+        };
         let engine = self.clone();
         let frozen = frozen.initial_root.clone();
         let parent_base = base.clone();
         let (head, recovered, budget, verified) = self
             .runtime
             .blocking_async(move || async move {
+                // Capture the whole guard even if the future is never polled.
+                let read = read;
+                let reader = MapReader {
+                    remote: engine.remote.as_ref(),
+                    maps: &read.maps,
+                    limit: maps_limit,
+                };
                 let mut nodes = BTreeMap::new();
                 let (state, novel) = bounded(
                     engine.runtime.as_ref(),
@@ -362,6 +399,7 @@ where
                         &budget,
                         &mut nodes,
                         deadline,
+                        &reader,
                     ),
                 )
                 .await??;
@@ -387,7 +425,9 @@ where
                     let (state, _) = bounded(
                         engine.runtime.as_ref(),
                         deadline,
-                        engine.load_commit_structure(&bytes, None, &budget, &mut nodes, deadline),
+                        engine.load_commit_structure(
+                            &bytes, None, &budget, &mut nodes, deadline, &reader,
+                        ),
                     )
                     .await??;
                     Some((bytes, state))
