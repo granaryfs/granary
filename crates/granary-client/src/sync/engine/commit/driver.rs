@@ -1092,7 +1092,11 @@ where
         let terminal = if result.outcome == PublicationOutcome::Exhausted {
             self.local(|local| local.exhaust_commit(lane.serial, lane.boundary, lane.publication))?;
             Some(CommitResult::Exhausted)
-        } else if terminal_non_landing(&retained) {
+        } else if result.outcome != PublicationOutcome::Unresolved
+            && terminal_non_landing(&retained)
+        {
+            // An unresolved run does not end the commit: a later run tries
+            // again.
             self.finish_rejected_commit(lane)?;
             Some(CommitResult::Failed)
         } else {

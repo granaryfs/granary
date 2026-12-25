@@ -46,6 +46,8 @@ pub(crate) use landing::finish_landing_matches;
 pub(crate) use landing::{LandingHooks, landing_hooks_for_test};
 mod preparation;
 mod probe;
+#[cfg(test)]
+pub(crate) use probe::candidate_seqs;
 pub(crate) use probe::probe_archive;
 pub use probe::{NeverLandedProof, ProbeOutcome, probe_submission};
 pub(crate) use probe::{refetch_landing, same_landing};

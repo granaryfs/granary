@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use super::takeover::sends;
 use super::*;
 use granary_core::retained_submission::{self as retained, Phase, Submission};
 
@@ -50,6 +51,19 @@ pub(super) fn saved(f: &Fixture) -> Submission {
     retained::decode(&std::fs::read(paths(f).1).unwrap()).unwrap()
 }
 
+/// Replace the durable record through the store's own transaction.
+fn rewrite(f: &Fixture, edit: impl FnOnce(&mut Submission)) {
+    let mut record = saved(f);
+    let generation = record.generation;
+    record.generation += 1;
+    edit(&mut record);
+    f.store
+        .lock()
+        .unwrap()
+        .publication_transaction(|j| j.replace(generation, &record))
+        .unwrap();
+}
+
 fn journal(f: &Fixture) -> codec::JournalScan {
     codec::scan_journal(&f.io.bytes(&paths(f).0)).unwrap()
 }
@@ -68,6 +82,27 @@ fn outcome(result: &crate::PublicationResult) -> String {
         PublicationOutcome::Landed(_) => "Landed".to_owned(),
         other => format!("{other:?}"),
     }
+}
+
+/// Whether the store refuses local work because of a fence.
+fn fenced(f: &Fixture) -> bool {
+    matches!(
+        f.store.lock().unwrap().overlay_transaction(|_| Ok(())),
+        Err(CoordinationError::Fenced { .. } | CoordinationError::CommitFenced { .. })
+    )
+}
+
+/// A sealed commit of one new file, `dirty`, and the answers to its next sends.
+async fn sealed(plan: &[PublishPlan], bound: Duration) -> (Fixture, crate::RetainedCommit) {
+    let f = Fixture::new().await;
+    f.create("dirty", b"uncommitted");
+    let lane = f
+        .engine
+        .construct_commit(super::published::bounded(bound), &mut Entropy(70))
+        .await
+        .unwrap();
+    f.remote.publication_plan.lock().unwrap().extend(plan);
+    (f, lane)
 }
 
 pub(super) async fn drive(
@@ -1002,10 +1037,7 @@ async fn commit_retry_stops_at_exact_eight_attempts_and_surfaces_exhaustion() {
         let record = saved(&f);
         let scan = journal(&f);
         let progress = scan.state.commit_progress(&record.publication_id);
-        let fenced = matches!(
-            f.store.lock().unwrap().overlay_transaction(|_| Ok(())),
-            Err(CoordinationError::Fenced { .. } | CoordinationError::CommitFenced { .. })
-        );
+        let fenced = fenced(&f);
         // One 503 starts the slow poll; the other exempt answers get there
         // after seven quick tries.
         let unavailable = matches!(answer, PublishPlan::Unavailable);
@@ -1124,10 +1156,7 @@ async fn commit_stale_base_retry_stops_at_exact_eight_attempts_with_backoff() {
     };
     let record = saved(&f);
     let progress = journal(&f).state.commit_progress(&record.publication_id);
-    let fenced = matches!(
-        f.store.lock().unwrap().overlay_transaction(|_| Ok(())),
-        Err(CoordinationError::Fenced { .. } | CoordinationError::CommitFenced { .. })
-    );
+    let fenced = fenced(&f);
     assert_eq!(
         (
             f.remote.publication_sends.lock().unwrap().len(),
@@ -1812,6 +1841,259 @@ async fn deferred_eighth_answer_is_classified_before_commit_exhaustion() {
     );
 }
 
+/// Another writer publishes first, the send is answered `stale-base`, and one
+/// later root probe fails. The answer proves that this commit wrote nothing, but
+/// not that it is over: the mount stays open, and the next drive merges and
+/// lands the same commit. Each probe between the two sends fails in turn.
+#[tokio::test]
+async fn commit_survives_one_failed_root_probe_after_a_stale_base_answer() {
+    let overtaken = || sealed(&[PublishPlan::StaleForeign], Duration::from_mins(5));
+    let (f, lane) = overtaken().await;
+    let landed = drive(&f, &lane, &mut Delay).await;
+    assert_eq!((outcome(&landed), sends(&f)), ("Landed".to_owned(), 2));
+    let probes = f.remote.probes.load(Ordering::Relaxed);
+    assert!(probes > 2, "no probe between the two sends: {probes}");
+
+    // Probe 1 precedes the first send.
+    for failing in 2..=probes {
+        let (f, lane) = overtaken().await;
+        f.remote.failed_probe.store(failing, Ordering::Relaxed);
+        let first = drive(&f, &lane, &mut Delay).await;
+        assert_eq!(
+            (
+                f.remote.probes.load(Ordering::Relaxed) >= failing,
+                outcome(&first),
+                fenced(&f),
+                sends(&f),
+            ),
+            (true, "Unresolved".to_owned(), false, 1),
+            "probe {failing}: (reached, outcome, fenced, sends): {first:?}"
+        );
+        let second = drive(&f, &lane, &mut Delay).await;
+        assert_eq!(
+            (
+                outcome(&second),
+                sends(&f),
+                super::published::head_file(&f, "dirty"),
+            ),
+            ("Landed".to_owned(), 2, Some(b"uncommitted".to_vec())),
+            "probe {failing}: (outcome, sends, published file): {second:?}"
+        );
+    }
+}
+
+/// A verified stale answer to an exact retry releases the old candidate before
+/// the merge reads its base. A failed read leaves the empty record resumable.
+#[tokio::test]
+async fn commit_lands_after_exact_stale_retry_leaves_an_empty_rebase() {
+    let (f, lane) = sealed(
+        &[PublishPlan::Timeout, PublishPlan::StaleCurrent],
+        Duration::from_mins(5),
+    )
+    .await;
+    let entered = Arc::new(Notify::new());
+    let mut delay = HeldDelay {
+        calls: 0,
+        at: 1,
+        entered: entered.clone(),
+    };
+    {
+        let mut driving = Box::pin(drive(&f, &lane, &mut delay));
+        let mut held = Box::pin(entered.notified());
+        std::future::poll_fn(|cx| {
+            assert!(
+                driving.as_mut().poll(cx).is_pending(),
+                "drive ended before its wait after the timeout"
+            );
+            held.as_mut().poll(cx)
+        })
+        .await;
+    }
+    let unanswered = saved(&f);
+    assert_eq!(sends(&f), 1);
+    assert_eq!(unanswered.candidates[0].evidence.started, 1);
+    assert!(unanswered.last_response.is_none());
+
+    rebase::foreign_head(&f, "remote").await;
+    // The retry and its answer check read the occupied slot. The merge also
+    // walks back to the first root, where this one read fails.
+    f.remote.unavailable_parent_read.store(1, Ordering::Relaxed);
+    let interrupted = drive(&f, &lane, &mut Delay).await;
+    let empty = saved(&f);
+    assert_eq!(interrupted.outcome, PublicationOutcome::Unresolved);
+    assert_eq!(sends(&f), 2);
+    assert_eq!(
+        f.remote.publication_sends.lock().unwrap()[1],
+        unanswered.candidates[0].root
+    );
+    assert_eq!(f.remote.unavailable_parent_read.load(Ordering::Relaxed), 0);
+    assert_eq!(empty.phase, Phase::Rebase);
+    assert!(empty.candidates.is_empty());
+    assert!(empty.last_response.is_none());
+    assert!(!fenced(&f));
+
+    let landed = drive(&f, &lane, &mut Delay).await;
+    assert!(matches!(landed.outcome, PublicationOutcome::Landed(_)));
+    assert_eq!(sends(&f), 3);
+    assert_eq!(saved(&f).candidates[0].number, 2);
+    assert_eq!(
+        published::head_file(&f, "dirty"),
+        Some(b"uncommitted".to_vec())
+    );
+    assert_eq!(published::head_file(&f, "remote"), Some(Vec::new()));
+}
+
+/// An epoch refusal can release the only candidate after it has merged a
+/// foreign file. The next epoch can save and send the merge again.
+#[tokio::test]
+async fn commit_lands_after_epoch_mismatch_retires_the_only_candidate() {
+    let epoch = Epoch::from_bytes([4; 16]);
+    let (f, lane) = sealed(&[PublishPlan::EpochMismatch(epoch)], Duration::from_mins(5)).await;
+    let initial = saved(&f);
+    rebase::foreign_head(&f, "remote").await;
+    let remote = Arc::downgrade(&f.remote);
+    *f.remote.publication_observer.lock().unwrap() = Some(Box::new(move || {
+        *remote.upgrade().unwrap().root_probe_fault.lock().unwrap() =
+            Some(RootStoreError::Backend("probe fixture".into()));
+    }));
+
+    let interrupted = drive(&f, &lane, &mut Delay).await;
+    let empty = saved(&f);
+    assert_eq!(interrupted.outcome, PublicationOutcome::Unresolved);
+    assert_eq!(sends(&f), 1);
+    assert_ne!(
+        f.remote.publication_sends.lock().unwrap()[0],
+        initial.frozen.initial_root
+    );
+    assert!(f.remote.root_probe_fault.lock().unwrap().is_none());
+    assert_eq!(empty.phase, Phase::Rebase);
+    assert!(empty.candidates.is_empty());
+    assert!(empty.last_response.is_none());
+    assert_eq!(empty.current.unwrap().epoch, epoch.to_bytes());
+    assert!(!fenced(&f));
+
+    let landed = drive(&f, &lane, &mut Delay).await;
+    assert!(matches!(landed.outcome, PublicationOutcome::Landed(_)));
+    assert_eq!(sends(&f), 2);
+    let done = saved(&f);
+    let candidate = &done.candidates[0];
+    assert_eq!(candidate.number, 2);
+    assert_eq!(candidate.request, empty.current.unwrap());
+    assert_eq!(candidate.evidence.started, 1);
+    assert_eq!(done.last_response.unwrap().candidate, candidate.number);
+    assert_eq!(
+        published::head_file(&f, "dirty"),
+        Some(b"uncommitted".to_vec())
+    );
+    assert_eq!(published::head_file(&f, "remote"), Some(Vec::new()));
+}
+
+/// The probe before a prepared candidate's first send fails in more runs than a
+/// record has room for candidates. Each run replaces the unsent candidate of
+/// the run before, so the commit still lands once the probes answer.
+#[tokio::test]
+async fn commit_lands_after_more_failed_dispatch_probes_than_a_record_holds() {
+    for plan in [&[][..], &[PublishPlan::StaleForeign]] {
+        let earlier = plan.len();
+        let (f, lane) = sealed(plan, Duration::from_mins(5)).await;
+        // The first run ends at the probe before its first send, or at the
+        // claimed root's second probe after the `stale-base` answer.
+        let first = if plan.is_empty() { 1 } else { 3 };
+        f.remote.failed_probe.store(first, Ordering::Relaxed);
+        let result = drive(&f, &lane, &mut Delay).await;
+        assert_eq!(
+            (outcome(&result), fenced(&f), sends(&f)),
+            ("Unresolved".to_owned(), false, earlier),
+            "{earlier} earlier sends: {result:?}"
+        );
+        for run in 0..=retained::MAX_CANDIDATES {
+            let before = saved(&f);
+            let head = *f
+                .remote
+                .published
+                .lock()
+                .unwrap()
+                .last_key_value()
+                .unwrap()
+                .0;
+            let slots = crate::recovery::candidate_seqs(&before);
+            // A run probes each candidate position, then the whole published
+            // chain to merge, then the positions of the new record.
+            let failing = f.remote.probes.load(Ordering::Relaxed)
+                + u64::try_from(slots.len()).unwrap()
+                + head
+                + 1;
+            f.remote.failed_probe.store(failing, Ordering::Relaxed);
+            let result = drive(&f, &lane, &mut Delay).await;
+            let after = saved(&f);
+            let unsent = |record: &Submission| {
+                record
+                    .candidates
+                    .iter()
+                    .filter(|c| c.evidence.started == 0)
+                    .count()
+            };
+            assert_eq!(
+                (
+                    outcome(&result),
+                    f.remote.probes.load(Ordering::Relaxed),
+                    after.candidates.last().unwrap().number,
+                    unsent(&after),
+                    fenced(&f),
+                    sends(&f),
+                ),
+                (
+                    "Unresolved".to_owned(),
+                    failing,
+                    before.candidates.last().unwrap().number + 1,
+                    1,
+                    false,
+                    earlier,
+                ),
+                "{earlier} earlier sends run {run}: (outcome, last probe, last candidate, unsent, fenced, sends): {result:?}"
+            );
+        }
+        let landed = drive(&f, &lane, &mut Delay).await;
+        assert_eq!(
+            (
+                outcome(&landed),
+                sends(&f),
+                super::published::head_file(&f, "dirty"),
+            ),
+            (
+                "Landed".to_owned(),
+                earlier + 1,
+                Some(b"uncommitted".to_vec())
+            ),
+            "{earlier} earlier sends: (outcome, sends, published file): {landed:?}"
+        );
+    }
+}
+
+/// A saved record that unsent candidates fill still has room for the next one.
+#[tokio::test]
+async fn commit_lands_from_a_record_full_of_unsent_candidates() {
+    let (f, lane) = sealed(&[], Duration::from_mins(5)).await;
+    rewrite(&f, |record| {
+        record.phase = Phase::Rebase;
+        record.candidates[0].role = retained::Role::History;
+        let unsent = record.candidates[0].clone();
+        record
+            .candidates
+            .extend((2..=128).map(|number| retained::Candidate {
+                number,
+                ..unsent.clone()
+            }));
+    });
+    assert_eq!(saved(&f).candidates.len(), retained::MAX_CANDIDATES);
+    let landed = drive(&f, &lane, &mut Delay).await;
+    assert_eq!(
+        (outcome(&landed), sends(&f), saved(&f).candidates.len()),
+        ("Landed".to_owned(), 1, 1),
+        "(outcome, sends, candidates): {landed:?}"
+    );
+}
+
 #[tokio::test]
 async fn commit_eighth_terminal_answer_still_exhausts_the_logical_commit() {
     let mut count = 0;
@@ -1833,10 +2115,7 @@ async fn commit_eighth_terminal_answer_still_exhausts_the_logical_commit() {
             .extend([COUNTED_NO_WRITE; 7]);
         f.remote.publication_plan.lock().unwrap().push_back(answer);
         let result = drive(&f, &lane, &mut CeilingDelay::default()).await;
-        let fenced = matches!(
-            f.store.lock().unwrap().overlay_transaction(|_| Ok(())),
-            Err(CoordinationError::Fenced { .. } | CoordinationError::CommitFenced { .. })
-        );
+        let fenced = fenced(&f);
         assert_eq!(
             (
                 outcome(&result),

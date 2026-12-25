@@ -975,7 +975,7 @@ async fn commit_faults_leave_the_crash_state_a_restart_recovers() {
         ),
         (
             "after_rebase",
-            Some(("ready", 2)),
+            Some(("ready", 1)),
             (false, false),
             None,
             RecoveryIntent::Continue,

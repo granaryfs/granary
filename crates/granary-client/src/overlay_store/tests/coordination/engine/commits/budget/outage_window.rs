@@ -116,19 +116,6 @@ async fn outage_live_loop_20() {
     live_loop_window(20).await;
 }
 
-/// Replace the durable record through the store's own transaction.
-fn rewrite(f: &Fixture, edit: impl FnOnce(&mut Submission)) {
-    let mut record = saved(f);
-    let generation = record.generation;
-    record.generation += 1;
-    edit(&mut record);
-    f.store
-        .lock()
-        .unwrap()
-        .publication_transaction(|j| j.replace(generation, &record))
-        .unwrap();
-}
-
 fn progress(f: &Fixture) -> Option<codec::CommitProgress> {
     journal(f).state.commit_progress(&saved(f).publication_id)
 }

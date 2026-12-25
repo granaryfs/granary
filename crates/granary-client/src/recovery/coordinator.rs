@@ -1517,7 +1517,10 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                     Some("exact candidate requires unchanged parent".into()),
                 ));
             }
-            if record.candidates.len() >= retained::MAX_CANDIDATES {
+            // The saved count precedes each send, so a zero proves that none was
+            // made. Only a candidate that may have been sent must be kept.
+            let sent = |c: &Candidate| c.evidence.started != 0;
+            if record.candidates.iter().filter(|c| sent(c)).count() >= retained::MAX_CANDIDATES {
                 return Ok(result(
                     record,
                     PublicationOutcome::Unresolved,
@@ -1574,14 +1577,12 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                     ));
                 }
             };
-            let number = record
-                .candidates
-                .last()
-                .map_or(Some(1), |c| c.number.checked_add(1))
-                .ok_or(retained::Error::Exhausted)?;
+            let number = record.next_rebase_candidate_number()?;
             let identity = record
                 .current
                 .ok_or(RecoveryError::Invalid("no current identity"))?;
+            // The number above still follows the last candidate dropped here.
+            record.candidates.retain(sent);
             for c in &mut record.candidates {
                 if c.role == Role::Active {
                     c.role = Role::History;

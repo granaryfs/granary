@@ -1377,7 +1377,7 @@ fn assert_generation_barrier(
 fn assert_three_growth(rows: &[(usize, usize, u64, u64)]) {
     let first = rows.first().unwrap();
     assert_eq!(first.1 - first.0, 87);
-    assert_eq!((first.2, first.3), (15, 22));
+    assert_eq!((first.2, first.3), (13, 20));
     let (journal, generation) = (first.0, first.2);
     assert_eq!(
         rows,

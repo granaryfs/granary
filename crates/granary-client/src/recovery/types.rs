@@ -10,7 +10,7 @@ use granary_core::{
     clock::Clock,
     grainsource::GrainSource,
     hash::GrainId,
-    retained_submission::{Completion, Scope, Submission},
+    retained_submission::{Completion, MAX_CANDIDATES, Scope, Submission},
     root::VolumeName,
     rootstore::{RootStore, RootStoreError},
     secure_random::SecureRandom,
@@ -21,6 +21,10 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 /// Charged dispatches per ordinary drive, or across the lifetime of one mount commit.
 pub(crate) const DISPATCH_ATTEMPTS: u32 = 8;
 pub(crate) const MAX_UNAVAILABLE_EXEMPTIONS: u16 = 64;
+// A replacement keeps only candidates that may have been sent. The attempt
+// budget of one mount commit leaves room in its record for a replacement.
+const _: () =
+    assert!(DISPATCH_ATTEMPTS as usize + (MAX_UNAVAILABLE_EXEMPTIONS as usize) < MAX_CANDIDATES);
 /// The longest wait between two sends of one drive. A longer one ends the drive.
 pub(crate) const MAX_RESEND_BACKOFF: Duration = Duration::from_secs(5);
 
