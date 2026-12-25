@@ -229,7 +229,7 @@ where
     /// lane is cancelled with no snapshot of its own.
     fn cancel_projected(&self, serial: Option<u64>, charge: u64) -> Result<(), CoordinationError> {
         if let Some(serial) = serial {
-            return self.cancel_construction(serial, None, charge);
+            return self.cancel_construction(serial, None, charge, None);
         }
         // A released projected lane wakes a shutdown draining the engine.
         let _wake = FloorWake(&self.floor_changed);
@@ -656,6 +656,7 @@ where
                 operation,
             )
             .await
+            .map_err(super::driver::commit_bootstrap_refusal)
             .and_then(|record| {
                 let selection = capture.accepted.selection()?;
                 let instance = self.local(|local| Ok(local.snapshot().instance))?;

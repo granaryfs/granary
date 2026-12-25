@@ -675,9 +675,7 @@ async fn table_reuse_append_dedup_and_cap() {
         "a new mapping to an existing ordinal PUT the unchanged table"
     );
     assert!(binmap::encode_bin_table(&[[7; 32], [7; 32]]).is_err());
-    let bins: Vec<_> = (0..binmap::BIN_TABLE_MAX_BINS)
-        .map(|n| *GrainId::of(&n.to_le_bytes()).digest())
-        .collect();
+    let bins = crate::publish::full_bin_table();
     assert!(binmap::encode_bin_table(&bins).is_ok());
     let mut overflow = bins;
     overflow.push([255; 32]);

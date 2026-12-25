@@ -7,7 +7,7 @@ mod authority;
 
 pub use authority::Authority;
 #[cfg(test)]
-pub(crate) use authority::{AcquireRace, RangeFault, RangeReadPause};
+pub(crate) use authority::{AcquireRace, BinPutFault, BinPuts, RangeFault, RangeReadPause};
 pub(crate) use authority::{AuthorityState, Entropy, ReleaseAnswer, Time};
 
 #[cfg(feature = "overlay-fault-tests")]
@@ -1175,6 +1175,16 @@ mod tests {
 pub(crate) fn current_thread_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .build()
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Builds a current-thread test runtime with its clock paused.
+#[cfg(test)]
+pub(crate) fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
         .build()
         .unwrap_or_else(|error| panic!("{error}"))
 }

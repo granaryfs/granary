@@ -241,6 +241,7 @@ pub(super) async fn base_with_policy(
         now(),
         policy,
         crate::publish::RemoteState::empty(),
+        crate::publish::uploads::UploadContext::default(),
     )
     .await
     .unwrap();
@@ -1195,7 +1196,8 @@ async fn corrupt_source_never_uploads_novel_objects() {
             &VolumeName::from_bytes(b"v").unwrap(),
             now(),
             Policy::default(),
-            crate::publish::RemoteState::empty()
+            crate::publish::RemoteState::empty(),
+            crate::publish::uploads::UploadContext::default(),
         )
         .await
         .is_err(),

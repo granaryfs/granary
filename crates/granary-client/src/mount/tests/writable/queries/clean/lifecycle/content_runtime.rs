@@ -51,61 +51,6 @@ impl SyncRuntime for OffsetRuntime {
     }
 }
 
-type Finished = Arc<(Mutex<bool>, std::sync::Condvar)>;
-/// Releases `pause` unless [`finish`] is called within 20 s, and answers
-/// whether it had to.
-pub(super) fn watchdog(pause: Arc<RangeReadPause>) -> (Finished, std::thread::JoinHandle<bool>) {
-    let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let finished = done.clone();
-    let worker = std::thread::spawn(move || {
-        let (lock, wake) = &*finished;
-        let (finished, _) = wake
-            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(20), |finished| {
-                !*finished
-            })
-            .unwrap();
-        let overdue = !*finished;
-        if overdue {
-            pause.release();
-        }
-        overdue
-    });
-    (done, worker)
-}
-/// Tells the [`watchdog`] that the guarded operation has returned.
-pub(super) fn finish(done: &Finished) {
-    let (lock, wake) = &**done;
-    *lock.lock().unwrap() = true;
-    wake.notify_all();
-}
-
-/// Starts a task that advances the runtime's paused clock past `bound` once a
-/// range read has entered `pause`. The returned join fails if no read enters it,
-/// or if the clock has moved from `started` before one does.
-pub(super) fn expire_once_entered(
-    pause: Arc<RangeReadPause>,
-    started: tokio::time::Instant,
-    bound: Duration,
-) -> impl Future<Output = Result<(), SyncRuntimeError>> + Send {
-    // Tokio does not auto-advance a paused clock while blocking work runs, so
-    // this wait keeps the deadline from passing before the range read.
-    TokioSyncRuntime.spawn(async move {
-        assert!(
-            TokioSyncRuntime
-                .blocking(move || pause.wait_entered())
-                .await
-                .unwrap(),
-            "premise: the range read is entered before the clock advances"
-        );
-        assert_eq!(
-            TokioSyncRuntime.now(),
-            started,
-            "premise: no time passes before the range read"
-        );
-        tokio::time::advance(bound * 2).await;
-    })
-}
-
 struct LostRegistration {
     authority: Authority,
     first: std::sync::atomic::AtomicBool,

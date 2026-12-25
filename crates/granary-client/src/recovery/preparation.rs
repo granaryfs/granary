@@ -5,8 +5,8 @@ use super::{
     AuthorityTransport, PublicationJournal, RecoveredObjects, RecoveryError, RecoveryParts,
 };
 use crate::{
-    OwnedCandidate, Policy,
-    publish::{self, RemoteState},
+    OwnedCandidate, Policy, PublishError,
+    publish::{self, AcceptedManifest, RemoteState},
 };
 use granary_core::{
     encoding::{self, ObjectType},
@@ -23,6 +23,8 @@ use granary_store::{
     crypto::{self, TrustedKeys},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 
 /// A head, ancestry, sheaf chain and binmap verified with publisher trust.
 /// Private fields keep unverified diagnostics out of preparation.
@@ -681,12 +683,58 @@ fn children(bytes: &[u8]) -> Result<Vec<Item>, RecoveryError> {
     Ok(out)
 }
 
+type RebaseFuture = Pin<Box<dyn Future<Output = Result<AcceptedManifest, PublishError>> + Send>>;
+
+/// Accepts verified rebase inputs under the caller's execution and upload policy.
+pub(crate) type AcceptRebase<'a> = &'a (dyn Fn(RebaseInput) -> RebaseFuture + Sync);
+
+/// Owns the verified inputs so the live mount can accept them on its worker.
+pub(crate) struct RebaseInput {
+    objects: VerifiedObjects,
+    manifest: GrainId,
+    volume: VolumeName,
+    now: granary_core::root::Timestamp,
+    policy: Policy,
+    state: RemoteState,
+}
+
+impl RebaseInput {
+    /// Accepts the merged manifest against the verified base.
+    ///
+    /// # Errors
+    /// Invalid or unavailable content, upload refusal or invalid mappings.
+    ///
+    /// # Cancellation safety
+    /// A dropped call can leave immutable uploads but creates no submission.
+    pub(crate) async fn accept(
+        self,
+        remote: &impl granary_core::binstore::BinStore,
+        local: &impl GrainSource,
+        uploads: publish::uploads::UploadContext<'_>,
+    ) -> Result<AcceptedManifest, PublishError> {
+        publish::accept_from_state(
+            remote,
+            &self.objects.overlay(local),
+            self.manifest,
+            crate::HarvestStats::default(),
+            &self.volume,
+            self.now,
+            self.policy,
+            self.state,
+            uploads,
+        )
+        .await
+    }
+}
+
+/// Prepares a signed candidate from the merged manifest and verified content.
 pub(super) async fn prepare<T: AuthorityTransport, J: PublicationJournal>(
     p: &mut RecoveryParts<'_, T, J>,
-    objects: &VerifiedObjects,
+    objects: VerifiedObjects,
     base: VerifiedBase,
     frozen: &FrozenIntent,
     writer: Option<[u8; 16]>,
+    accept_rebase: Option<AcceptRebase<'_>>,
 ) -> Result<OwnedCandidate, RecoveryError> {
     let doc = root::decode_root(&frozen.initial_root)
         .map_err(|_| RecoveryError::Invalid("frozen root"))?;
@@ -697,30 +745,36 @@ pub(super) async fn prepare<T: AuthorityTransport, J: PublicationJournal>(
         .journal
         .rebase_manifest(frozen, base.state.parent, base.state.seq)
         .await?;
-    let merged;
     // A recovered set grew during the rebase, even when the merge reproduced
     // the frozen manifest, so its check always reads the set as it is now.
     let objects = if p.journal.recovered().is_some() {
-        merged = check_recovered(&mut *p.journal, &base.state.known, manifest)?;
-        &merged
+        check_recovered(&mut *p.journal, &base.state.known, manifest)?
     } else if manifest == doc.manifest_root {
         objects
     } else {
-        merged = closure(p, &base.volume, manifest, None).await?;
-        &merged
+        closure(p, &base.volume, manifest, None).await?
     };
+    let volume = base.volume;
     let bytes = if let Some(writer) = writer {
-        let accepted = publish::accept_from_state(
-            p.transport,
-            &objects.overlay(&*p.journal),
+        let input = RebaseInput {
+            objects,
             manifest,
-            crate::HarvestStats::default(),
-            &base.volume,
-            p.clock.now(),
+            volume: volume.clone(),
+            now: p.clock.now(),
             policy,
-            base.state,
-        )
-        .await?;
+            state: base.state,
+        };
+        let accepted = if let Some(accept) = accept_rebase {
+            accept(input).await?
+        } else {
+            input
+                .accept(
+                    p.transport,
+                    &*p.journal,
+                    publish::uploads::UploadContext::default(),
+                )
+                .await?
+        };
         let mut doc = accepted.doc;
         doc.writer_uuid = writer;
         let prefix =
@@ -736,7 +790,7 @@ pub(super) async fn prepare<T: AuthorityTransport, J: PublicationJournal>(
             &objects.overlay(&*p.journal),
             manifest,
             crate::HarvestStats::default(),
-            &base.volume,
+            &volume,
             p.signer,
             &WriterIdentity::from_bytes(frozen.writer_identity),
             p.clock.now(),
@@ -747,6 +801,6 @@ pub(super) async fn prepare<T: AuthorityTransport, J: PublicationJournal>(
         .await?
         .root_bytes
     };
-    OwnedCandidate::new(base.volume.as_str(), bytes.into())
+    OwnedCandidate::new(volume.as_str(), bytes.into())
         .map_err(|_| RecoveryError::Invalid("prepared candidate"))
 }

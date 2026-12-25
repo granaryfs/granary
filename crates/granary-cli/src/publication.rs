@@ -1187,6 +1187,7 @@ fn direct_error(report: &mut InvocationReport, error: &PublishError, commit_star
         | PublishError::RootTooLarge { .. }
         | PublishError::MetadataBudgetExceeded { .. }
         | PublishError::FrameTooLong { .. }
+        | PublishError::Coordination(_)
         | PublishError::CounterOverflow { .. } => (Outcome::LocalError, error.to_string()),
         PublishError::BadPlan => (
             Outcome::LocalError,

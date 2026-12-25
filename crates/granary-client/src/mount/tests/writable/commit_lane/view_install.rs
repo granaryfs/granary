@@ -21,6 +21,7 @@ const DEEP_CONTENT: &[u8] = b"a file the head adds three directories deep\n";
 
 mod binding;
 mod map_reads;
+mod uploads;
 
 /// A point the hook stops at, once armed, until the test releases it.
 #[derive(Default)]
@@ -166,11 +167,7 @@ impl RunningLoop {
         entropy: u8,
         events: Events,
     ) -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
+        let runtime = crate::overlay_test_support::paused_runtime();
         let handle = runtime.handle().clone();
         let origin = {
             let _entered = handle.enter();
@@ -245,6 +242,22 @@ impl RunningLoop {
         self.begin_advance(duration)
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the live loop's paused clock advanced within five seconds");
+    }
+
+    /// Moves the paused clock in one step. The clock does not run by itself
+    /// while a blocking worker is alive, as it is during a held rebase upload.
+    fn step(&self, duration: std::time::Duration) {
+        let (send, receive) = std::sync::mpsc::channel();
+        {
+            let _entered = self.handle.enter();
+            drop(crate::TokioSyncRuntime.spawn(async move {
+                tokio::time::advance(duration).await;
+                let _ = send.send(());
+            }));
+        }
+        receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the paused clock moved within five seconds");
     }
 
     fn elapsed(&self) -> std::time::Duration {

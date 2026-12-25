@@ -2362,15 +2362,14 @@ fn mount_sync_content_bounds_cold_fetch_by_sync_deadline() {
         .unwrap();
 
     pause.arm();
-    let (done, watch) = content_runtime::watchdog(Arc::clone(&pause));
+    let (done, watch) = watchdog(Arc::clone(&pause));
     let bound = std::time::Duration::from_secs(1);
     let sync_err = refused_reason(
         runtime
             .block_on(async {
                 tokio::time::pause();
                 let started = crate::TokioSyncRuntime.now();
-                let expire =
-                    content_runtime::expire_once_entered(Arc::clone(&pause), started, bound);
+                let expire = expire_once_entered(Arc::clone(&pause), started, bound);
                 let result = engine
                     .sync(
                         crate::SyncTarget::Tree,
@@ -2381,7 +2380,7 @@ fn mount_sync_content_bounds_cold_fetch_by_sync_deadline() {
                     )
                     .wait()
                     .await;
-                content_runtime::finish(&done);
+                finish(&done);
                 expire.await.unwrap();
                 result
             })

@@ -62,7 +62,7 @@ pub(crate) use residual::{CapturedPayload, ResidualEvidence, ResidualSource, pre
 mod settlement;
 #[cfg(test)]
 pub(crate) use preparation::read_closure;
-pub(crate) use preparation::{read_novel, read_structure};
+pub(crate) use preparation::{RebaseInput, read_novel, read_structure};
 #[cfg(test)]
 pub(crate) use settlement::finish_landed_boundary_for_test;
 pub(crate) use settlement::reportable_refusal;

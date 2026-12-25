@@ -920,6 +920,8 @@ struct State {
     /// construction ends: what its monitor releases if its task is lost.
     construction: Option<Construction>,
     commit_workspace: Option<WorkspaceLease>,
+    /// Progress for the live lane or its next construction after an unsent failure.
+    uploads: Option<crate::publish::uploads::Uploads>,
 }
 
 /// Per-engine policy bookkeeping, not a memory reservation or memory bound.
@@ -1535,7 +1537,11 @@ async fn before_send<T: Send>(
 }
 // Only this engine's own workspace refusing is local capacity; the same text
 // arriving from the remote stays an authority failure.
+/// Restores coordination failures and reports captured-workspace refusals.
 fn preparation_error(error: crate::PublishError, workspace_refused: bool) -> CoordinationError {
+    if let crate::PublishError::Coordination(error) = error {
+        return *error;
+    }
     if workspace_refused
         && matches!(
             &error,
@@ -2075,6 +2081,7 @@ where
             self.runtime.now() + Duration::from_secs(30),
             &queue,
             full,
+            None,
         )
         .await
         .map(|_| ())
@@ -2254,6 +2261,16 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.constructing_commit, state.commit.is_some())
+    }
+
+    /// Whether the engine currently owns upload state for a commit.
+    #[cfg(test)]
+    pub(crate) fn has_commit_uploads_for_test(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .uploads
+            .is_some()
     }
 
     /// Forget the process-local lane while leaving its durable retention held.
@@ -2675,7 +2692,15 @@ where
             .queue
             .clone();
         let (mut accepted, payloads) = self
-            .accept_boundary(boundary, workspace.bytes, reply, deadline, &queue, full)
+            .accept_boundary(
+                boundary,
+                workspace.bytes,
+                reply,
+                deadline,
+                &queue,
+                full,
+                None,
+            )
             .await?;
         let mapped = if full {
             let mapped = accepted
@@ -2745,6 +2770,11 @@ where
         })
     }
 
+    /// Runs captured-boundary acceptance on a blocking worker.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "acceptance uses the capture and its lane"
+    )]
     async fn accept_boundary(
         self: &Arc<Self>,
         boundary: &SyncBoundary,
@@ -2753,6 +2783,7 @@ where
         deadline: tokio::time::Instant,
         queue: &SyncProjectionQueue,
         full: bool,
+        upload_serial: Option<u64>,
     ) -> Result<
         (
             crate::AcceptedSyncProjection,
@@ -2773,7 +2804,15 @@ where
                 #[cfg(test)]
                 let _injected = injection();
                 engine
-                    .accept_boundary_inner(&boundary, charge, &reply, deadline, &queue, full)
+                    .accept_boundary_inner(
+                        &boundary,
+                        charge,
+                        &reply,
+                        deadline,
+                        &queue,
+                        full,
+                        upload_serial,
+                    )
                     .await
             })
             .await
@@ -2828,8 +2867,10 @@ where
         Ok(manifest)
     }
 
+    /// Materializes and accepts a captured boundary under one workspace budget.
     #[expect(
         clippy::too_many_lines,
+        clippy::too_many_arguments,
         reason = "bounded captured object preparation and closure acceptance share one budget"
     )]
     async fn accept_boundary_inner(
@@ -2840,6 +2881,7 @@ where
         deadline: tokio::time::Instant,
         queue: &SyncProjectionQueue,
         full: bool,
+        upload_serial: Option<u64>,
     ) -> Result<
         (
             crate::AcceptedSyncProjection,
@@ -2913,6 +2955,19 @@ where
             .lock()
             .map_err(|_| refused("SyncBasePoisoned"))?
             .clone();
+        let update = |change: &mut dyn FnMut(&mut crate::publish::uploads::Uploads)| {
+            let serial = upload_serial.ok_or(crate::PublishError::BadPlan)?;
+            self.update_uploads(
+                serial,
+                |state| {
+                    state
+                        .construction
+                        .as_ref()
+                        .is_some_and(|owner| owner.serial == serial)
+                },
+                change,
+            )
+        };
         let accepted = before_send(self.runtime.as_ref(), reply, deadline, async {
             if full {
                 super::objects::accept_commit_projection(
@@ -2935,6 +2990,11 @@ where
                     self.wall.now(),
                     Policy::default(),
                     |error| budget.publication_error(error),
+                    crate::publish::uploads::UploadContext {
+                        access: upload_serial
+                            .map(|_| &update as crate::publish::uploads::UploadAccess<'_>),
+                        ..Default::default()
+                    },
                 )
                 .await
             } else {

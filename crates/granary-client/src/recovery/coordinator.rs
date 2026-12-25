@@ -129,6 +129,7 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
         None,
         RecoveryIntent::Continue,
         None,
+        None,
     )
     .await
 }
@@ -211,6 +212,7 @@ async fn begin_exact_publication_with_history<T: AuthorityTransport, J: Publicat
         true,
         None,
         RecoveryIntent::Continue,
+        None,
         None,
     )
     .await
@@ -331,6 +333,7 @@ pub async fn begin_selected_publication<T: AuthorityTransport, J: PublicationJou
                 false,
                 Some(writer),
                 RecoveryIntent::ExplicitRecovery,
+                None,
                 None,
             )
             .await?;
@@ -459,7 +462,7 @@ pub async fn resume_publication<T: AuthorityTransport, J: PublicationJournal>(
     handle: &PublicationHandle,
     intent: RecoveryIntent,
 ) -> Result<PublicationResult, RecoveryError> {
-    resume_publication_mode(p, handle, intent, false, None, None).await
+    resume_publication_mode(p, handle, intent, false, None, None, None).await
 }
 
 /// Resume an exact prepared candidate; changed parents require a separate
@@ -471,7 +474,7 @@ pub async fn resume_exact_publication<T: AuthorityTransport, J: PublicationJourn
     handle: &PublicationHandle,
     intent: RecoveryIntent,
 ) -> Result<PublicationResult, RecoveryError> {
-    resume_publication_mode(p, handle, intent, true, None, None).await
+    resume_publication_mode(p, handle, intent, true, None, None, None).await
 }
 
 /// Resumes a retained store publication for the given writer.
@@ -481,8 +484,18 @@ pub(crate) async fn resume_store_publication<T: AuthorityTransport, J: Publicati
     intent: RecoveryIntent,
     writer: [u8; 16],
     budget: Option<CommitAttemptBudget>,
+    accept_rebase: Option<preparation::AcceptRebase<'_>>,
 ) -> Result<PublicationResult, RecoveryError> {
-    resume_publication_mode(p, handle, intent, false, Some(writer), budget).await
+    resume_publication_mode(
+        p,
+        handle,
+        intent,
+        false,
+        Some(writer),
+        budget,
+        accept_rebase,
+    )
+    .await
 }
 
 /// Loads and verifies the retained publication before driving it.
@@ -493,6 +506,7 @@ async fn resume_publication_mode<T: AuthorityTransport, J: PublicationJournal>(
     exact: bool,
     writer: Option<[u8; 16]>,
     budget: Option<CommitAttemptBudget>,
+    accept_rebase: Option<preparation::AcceptRebase<'_>>,
 ) -> Result<PublicationResult, RecoveryError> {
     let mut record = p
         .journal
@@ -533,7 +547,16 @@ async fn resume_publication_mode<T: AuthorityTransport, J: PublicationJournal>(
     if record.is_complete() {
         return Ok(result(&record, PublicationOutcome::Pending, None, None));
     }
-    Box::pin(drive(&mut p, &mut record, exact, writer, intent, budget)).await
+    Box::pin(drive(
+        &mut p,
+        &mut record,
+        exact,
+        writer,
+        intent,
+        budget,
+        accept_rebase,
+    ))
+    .await
 }
 
 fn draw<T, J>(p: &mut RecoveryParts<'_, T, J>) -> Result<[u8; 16], RecoveryError> {
@@ -1380,6 +1403,7 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
     writer: Option<[u8; 16]>,
     intent: RecoveryIntent,
     budget: Option<CommitAttemptBudget>,
+    accept_rebase: Option<preparation::AcceptRebase<'_>>,
 ) -> Result<PublicationResult, RecoveryError> {
     let mut resume = Some(intent);
     let mut sends = 0_u32;
@@ -1537,7 +1561,7 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                     ));
                 }
                 let objects = preparation::reconstruct(p, &record.volume, &record.frozen).await?;
-                preparation::prepare(p, &objects, base, &record.frozen, writer).await
+                preparation::prepare(p, objects, base, &record.frozen, writer, accept_rebase).await
             }
             .await;
             // A live journal also holds verified objects, but a broken
@@ -1548,6 +1572,9 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                 .is_some_and(|set| !set.verifies_frozen);
             let owned = match prepared {
                 Ok(c) => c,
+                Err(error @ RecoveryError::Preparation(crate::PublishError::Coordination(_))) => {
+                    return Err(error);
+                }
                 Err(error @ RecoveryError::RemoteIntegrity(_)) if lost_store => return Err(error),
                 Err(RecoveryError::Journal(crate::PublicationStoreError {
                     kind: crate::PublicationStoreErrorKind::RemoteIntegrity,

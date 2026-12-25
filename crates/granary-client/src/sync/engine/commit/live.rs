@@ -224,7 +224,7 @@ where
             return LiveEnd::Closed;
         }
         let mut schedule = Schedule::default();
-        loop {
+        let end = loop {
             #[cfg(test)]
             if let Some(hook) = self
                 .before_live_drive
@@ -343,7 +343,13 @@ where
                     }
                 }
             }
+        };
+        if let Ok(mut state) = self.state.lock()
+            && (end == LiveEnd::Fenced || (!state.constructing_commit && state.commit.is_none()))
+        {
+            state.uploads = None;
         }
+        end
     }
 
     /// Report a live-loop end unless shutdown already owns the store.
