@@ -220,6 +220,7 @@ import heapq
 import io
 import json
 import math
+import os
 import random
 import sys
 import warnings
@@ -417,6 +418,19 @@ def percentile(values, q):
 def percentile_summary(values):
     """Return p50, p95 and p99 in the sample's units, or None for each if empty."""
     return {f"p{q}": percentile(values, q) for q in (50, 95, 99)}
+
+
+# PARALLEL-BY-DESIGN with fleet-loadgen.py so both scripts run standalone.
+def same_file(first, second):
+    """Check whether two output paths name one regular file, even before it exists."""
+    try:
+        return os.path.samefile(first, second) and os.path.isfile(first)
+    except OSError:
+        pass
+    try:
+        return os.path.realpath(first) == os.path.realpath(second)
+    except OSError:  # The working directory is gone, so opening the file reports it.
+        return False
 
 
 def time_percentiles(values):
@@ -1353,6 +1367,8 @@ def main(argv=None):
             parser.error(f"unknown scenario {name!r}")
     if len(set(names)) != len(names):
         parser.error("duplicate scenario selection")
+    if args.json and args.csv and same_file(args.json, args.csv):
+        parser.error("argument --csv: names the same file as --json")
     try:
         overrides = parse_overrides(args.set)
         rows = [(name, run_named(name, overrides)) for name in names]

@@ -13,6 +13,8 @@ import ipaddress
 import json
 from pathlib import Path
 import random
+import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -595,18 +597,19 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(row["achieved_ok_per_s"])
 
     async def test_late_completion_stops_sweep_despite_finished_worker(self):
+        # The fake sleep never yields, so the worker finishes before the
+        # event loop can process the sweep's 10 ms timer.
         async def stall(conn, path, first, length):
             clock.now += 0.04
             return 206, length
 
         for rate, scheduled in ((100, 1), (400, 4)):
             clock = FakeClock()
-            with (self.subTest(rate=rate), patch.object(loadgen, "time", clock),
-                  patch.object(loadgen, "tls_context"), patch.object(loadgen, "check_readiness"),
-                  patch.object(loadgen.Conn, "get_range", stall), redirect_stdout(io.StringIO())):
+            with (self.subTest(rate=rate), self.load_with_fake_clock(clock),
+                  patch.object(loadgen.Conn, "get_range", stall)):
                 rows, records = await loadgen.sweep(
                     load_args(rate=[rate, 500], duration_s=0.01, drain_s=0))
-                self.assertEqual(records[0]["end_s"], 0.04)
+                self.assertAlmostEqual(records[0]["end_s"], records[0]["scheduled_s"] + 0.04)
                 self.assertEqual(rows[0]["not_started"], scheduled - 1)
                 self.assertTrue(rows[0]["drain_timed_out"])
                 self.assertIsNone(rows[0]["achieved_ok_per_s"])
@@ -659,6 +662,20 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
         summary = loadgen.percentile_summary
         self.assertEqual(summary(list(range(20, 0, -1))), {"p50": 10, "p95": 19, "p99": 20})
         self.assertEqual(summary([]), {"p50": None, "p95": None, "p99": None})
+
+    def test_limits_match_protocol_table(self):
+        checker = runpy.run_path(str(Path(__file__).with_name("check-protocol-constants.py")))
+        limits = checker["read_expected"]()["Limit"]
+        for name in ("DECLARED_MAX_EXTENT", "MAX_CONNECTIONS"):
+            with self.subTest(protocol_limit=name):
+                self.assertEqual(getattr(loadgen, name), int(limits[name]))
+
+    def test_fetch_window_adjustments_round_and_clamp(self):
+        self.assertEqual(loadgen.decrease_fetch_window(11), 5)
+        self.assertEqual(loadgen.decrease_fetch_window(7), 4)
+        self.assertEqual(loadgen.decrease_fetch_window(4), 4)
+        self.assertEqual(loadgen.grow_fetch_window(30), 31)
+        self.assertEqual(loadgen.grow_fetch_window(32), 32)
 
     async def test_rest_only_between_steps(self):
         sleeps = []
@@ -1086,6 +1103,39 @@ class ArgumentTests(unittest.TestCase):
                 else:
                     self.assertEqual(json.loads(content), [summary])
 
+    def test_same_output_file_is_refused_before_it_is_opened(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            target = Path(scratch) / "result"
+            link = Path(scratch) / "link"
+            link.symlink_to(target)
+            hard_link = Path(scratch) / "hard-link"
+            for exists in (False, True):
+                others = [target, Path(scratch) / "." / "result", link]
+                if exists:
+                    target.write_text("keep", encoding="utf-8")
+                    hard_link.hardlink_to(target)
+                    others.append(hard_link)
+                for other in others:
+                    with self.subTest(exists=exists, other=other):
+                        error = io.StringIO()
+                        with (redirect_stderr(error), self.assertRaises(SystemExit) as refused,
+                              patch.object(loadgen, "load_target",
+                                           side_effect=AssertionError("started the run"))):
+                            loadgen.main(["fetchers", *self.LOAD_TARGET_ARGS, "--clients=1",
+                                          "--bin-bytes=3", "--range-bytes=3",
+                                          "--json", str(target), "--records", str(other)])
+                        self.assertEqual(refused.exception.code, 2)
+                        self.assertIn("argument --records:", error.getvalue())
+                        self.assertEqual(target.exists(), exists)
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+    def test_both_outputs_may_be_the_null_device(self):
+        with (patch.object(loadgen, "load_target", side_effect=RuntimeError("started the run")),
+              self.assertRaisesRegex(RuntimeError, "started the run")):
+            loadgen.main(["fetchers", *self.LOAD_TARGET_ARGS, "--clients=1",
+                          "--bin-bytes=3", "--range-bytes=3",
+                          "--json", "/dev/null", "--records", "/dev/null"])
+
     def assert_cacert_usage_error(self, command, option, cafile):
         error = io.StringIO()
         with (redirect_stderr(error), self.assertRaises(SystemExit) as refused,
@@ -1219,6 +1269,29 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
                                                   listen_port=port, delay_s=0))
                     except ValueError as exc:
                         self.fail(f"bad upstream escaped validation: {exc}")
+
+    def test_proxy_reports_a_refused_listen_address(self):
+        for upstream, port in (("127.0.0.1:9000", 9001), ("[::1]:9000", 9001), ("[::1]:9000", 0)):
+            with self.subTest(upstream=upstream, port=port):
+                with (patch.object(asyncio, "start_server",
+                                   side_effect=OSError(errno.EADDRINUSE, "address already in use")),
+                      self.assertRaises(SystemExit) as refused):
+                    loadgen.main(["delay-proxy", "--upstream", upstream,
+                                  "--listen-port", str(port), "--delay-s", "0.01"])
+                message = refused.exception.code
+                self.assertIn(f"cannot listen on 127.0.0.1:{port}: ", message)
+                self.assertIn("address already in use", message)
+                _, hint, command = message.partition("\nTo use any free port, run: ")
+                self.assertEqual(bool(hint), port != 0)
+                if hint:
+                    python, script, *arguments = shlex.split(command)
+                    self.assertEqual(python, sys.executable)
+                    self.assertTrue(Path(script).samefile(loadgen.__file__))
+                    with patch.object(loadgen, "delay_proxy", AsyncMock()) as proxy:
+                        self.assertEqual(loadgen.main(arguments), 0)
+                    retried = proxy.await_args.args[0]
+                    self.assertEqual((retried.upstream, retried.listen_port, retried.delay_s),
+                                     (upstream, 0, 0.01))
 
     async def test_proxy_cannot_forward_to_itself(self):
         for host in ("127.0.0.1", "[::ffff:7f00:1]", "[::ffff:127.0.0.1]"):
