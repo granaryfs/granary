@@ -104,7 +104,7 @@ requests. Restore an existing log and its matching intent store together
 using [manual restoration](#manual-restoration).
 
 Configuration does not initialise a volume. Before intent availability, stop the
-host and run explicit `granary-server initialise` under the directory lock and
+server and run explicit `granary-server initialise` under the directory lock and
 marker rules above. Creation installs and syncs the intent snapshot before
 publishing the log; an existing snapshot is validated and rebound while preserving
 all allocator, row, exact root and saved-grant state. Startup and minute maintenance
