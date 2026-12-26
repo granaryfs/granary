@@ -8,7 +8,7 @@
 #![cfg(test)]
 
 use super::*;
-use crate::overlay_test_support::within_wall_bound;
+use crate::overlay_test_support::{paused_runtime, within_wall_bound};
 use crate::sync::{Cause, Cut, MountShutdown as _, Outcome, Shutdown, ShutdownReport, Trigger};
 use granary_core::overlay_ownership::Phase;
 use granary_fuse::{MountBackend as _, OverlayMutation as M};
@@ -549,6 +549,79 @@ impl Drop for ResumeOnDrop {
     }
 }
 
+/// Whether the armed fault point `name` has fired at `phase` on `faults`.
+fn has_fired(faults: &crate::FaultControl, name: &str, phase: &str) -> bool {
+    faults
+        .sync_fired()
+        .iter()
+        .any(|event| event.name == name && event.phase == phase)
+}
+
+/// Move the current runtime's paused clock by `bound`, then advance up to
+/// `slack_ms` in 1 ms steps spaced at least 10 ms apart in real time. Use a
+/// blocking worker for the real pauses so the runtime can drive the timers.
+/// The held blocking task inhibits auto-advance throughout.
+///
+/// # Cancellation safety
+/// Any advance already made stays in effect, and an in-flight pause finishes.
+pub(super) async fn run_clock_past(bound: std::time::Duration, slack_ms: u64) {
+    tokio::time::advance(bound).await;
+    for _ in 0..slack_ms {
+        crate::SyncRuntime::blocking(&crate::TokioSyncRuntime, || {
+            // A paused-clock sleep cannot give concurrent work real time.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        })
+        .await
+        .expect("clock step's real pause");
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// Run `fixture`'s session-end sequence on the paused clock of `runtime` and
+/// advance it across `bound` once the blocking fault at `name` and `phase`
+/// fires. The fault waiter inhibits auto-advance until the hold. Pacing
+/// the later steps gives work on the blocking pool time to clear mediator
+/// contention before the report's 50 ms retry budget expires.
+#[track_caller]
+pub(super) fn cut_while_held(
+    fixture: &mut EngineMount,
+    runtime: &tokio::runtime::Runtime,
+    bound: std::time::Duration,
+    (name, phase): (&'static str, &'static str),
+) -> ShutdownReport {
+    // Drive past the tests' upper limit of bound plus 100 ms so they can
+    // observe a late cut. An on-time cut needs two ticks for timer rounding
+    // and up to another 50 ms plus rounding for the residue retry.
+    const REPORT_SLACK_MS: u64 = 200;
+    let controller = fixture.controller(bound);
+    let faults = fixture.faults.clone();
+    runtime.block_on(async {
+        let mut sequence = std::pin::pin!(controller.run_session_end_sequence_for_test());
+        let advance = async {
+            crate::SyncRuntime::blocking(&crate::TokioSyncRuntime, move || {
+                wait_fired(&faults, name, phase);
+            })
+            .await
+            .unwrap_or_else(|_| {
+                fixture.faults.resume();
+                panic!("{name}/{phase} never fired within {HANG:?}");
+            });
+            run_clock_past(bound, REPORT_SLACK_MS).await;
+        };
+        let mut advance = std::pin::pin!(advance);
+        let mut advancing = true;
+        // Poll the sequence before each step and stop driving time when it reports.
+        std::future::poll_fn(|cx| {
+            let report = sequence.as_mut().poll(cx);
+            if report.is_pending() && advancing {
+                advancing = advance.as_mut().poll(cx).is_pending();
+            }
+            report
+        })
+        .await
+    })
+}
+
 /// Waits until fault point `name` has fired at `phase` on `faults`, or
 /// panics naming the hang once `HANG` has passed.
 pub(in crate::mount::tests::writable) fn wait_fired(
@@ -557,11 +630,7 @@ pub(in crate::mount::tests::writable) fn wait_fired(
     phase: &str,
 ) {
     let started = std::time::Instant::now();
-    while !faults
-        .sync_fired()
-        .iter()
-        .any(|event| event.name == name && event.phase == phase)
-    {
+    while !has_fired(faults, name, phase) {
         assert!(started.elapsed() < HANG, "{name}/{phase} never fired");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -651,7 +720,8 @@ fn shutdown_of_a_clean_mount_releases_only() {
 /// At the bound a sync held before its registration is prepared, or one
 /// whose registration never sends, leaves the journal, the staging and the
 /// intent exactly as they were: the outcome names the deadline, no Release
-/// is sent, and the event reports the bound.
+/// is sent, and the event reports the bound. See [`cut_while_held`] for the
+/// clock.
 #[test]
 fn shutdown_past_the_bound_keeps_journal_staging_and_intent() {
     let bound = std::time::Duration::from_secs(2);
@@ -667,11 +737,11 @@ fn shutdown_past_the_bound_keeps_journal_staging_and_intent() {
             fixture
                 .faults
                 .arm(name, phase, 1, crate::FaultAction::Block);
+            let runtime = paused_runtime();
             let resume = ResumeOnDrop(fixture.faults.clone());
-            let controller = fixture.controller(bound);
             let events = Events::default();
             let outcome = tracing::subscriber::with_default(events.subscriber(), || {
-                controller.begin(Trigger::SessionEnd).outcome
+                cut_while_held(&mut fixture, &runtime, bound, (name, phase)).outcome
             });
             let lines = unmount_lines(&events);
             let elapsed = lines
@@ -685,9 +755,9 @@ fn shutdown_past_the_bound_keeps_journal_staging_and_intent() {
                     fixture.staging() == staging,
                     fixture.phase(),
                     fixture.releases(),
-                    // From `begin`: the cut, at the bound, to `begin`'s
-                    // answer, by the bound and its margin.
-                    elapsed.is_some_and(|elapsed| (2000..=2500).contains(&elapsed)),
+                    // On the paused clock: the cut, at the bound, then the
+                    // short wait for the counts.
+                    elapsed.is_some_and(|elapsed| (2000..=2100).contains(&elapsed)),
                     lines
                         .first()
                         .is_some_and(|line| line.contains("\"level\":\"WARN\"")
@@ -734,7 +804,8 @@ fn non_bookkeeping_operations(records: &[granary_core::overlay_journal::Record])
 /// Five dirty files, the third registration held past the bound: the first
 /// two register, and the residue is the other three, counted by their dirty
 /// spans, one of them a partial write to a larger base file, with every
-/// record since the base that is not bookkeeping.
+/// record since the base that is not bookkeeping. The report must arrive
+/// within 100 ms of the bound on the paused clock.
 #[test]
 fn shutdown_graduated_residue_counts_the_unsynced_files() {
     let bound = std::time::Duration::from_secs(2);
@@ -759,18 +830,24 @@ fn shutdown_graduated_residue_counts_the_unsynced_files() {
             3,
             crate::FaultAction::Block,
         );
+        let runtime = paused_runtime();
         let resume = ResumeOnDrop(fixture.faults.clone());
-        let controller = fixture.controller(bound);
         let events = Events::default();
-        let outcome = tracing::subscriber::with_default(events.subscriber(), || {
-            controller.begin(Trigger::SessionEnd).outcome
+        let report = tracing::subscriber::with_default(events.subscriber(), || {
+            cut_while_held(
+                &mut fixture,
+                &runtime,
+                bound,
+                ("sync.registration", "before_dispatch"),
+            )
         });
         let operations = non_bookkeeping_operations(&fixture.records());
         let registered = fixture.registered(before);
         let lines = unmount_lines(&events);
         assert_eq!(
             (
-                outcome,
+                report.outcome,
+                (2000..=2100).contains(&report.elapsed_ms),
                 registered
                     .iter()
                     .map(|files| files.contains_key(b"a".as_slice())
@@ -784,10 +861,11 @@ fn shutdown_graduated_residue_counts_the_unsynced_files() {
             ),
             (
                 Outcome::Incomplete(Cause::Deadline),
+                true,
                 vec![false, true],
                 true
             ),
-            "profile={profile:?}, operations={operations}: {lines:?}"
+            "profile={profile:?}, report={report:?}, operations={operations}: {lines:?}"
         );
         drop(resume);
         cases += 1;
@@ -1101,16 +1179,15 @@ fn shutdown_commit_rejected_or_exhausted_is_fenced() {
 #[test]
 fn shutdown_release_unknown_at_the_bound_stays_retained() {
     let bound = std::time::Duration::from_secs(2);
-    let runtime = multi_thread();
+    // Paused, so disk work uses up none of the bound the retries run under.
+    let runtime = paused_runtime();
     let (mut fixture, controller) = walled(&runtime, bound);
     fixture.state.lock().unwrap().release_answer = ReleaseAnswer::Unavailable;
     let probe = fixture.probe();
     let events = Events::default();
-    let started = std::time::Instant::now();
-    let outcome = tracing::subscriber::with_default(events.subscriber(), || {
-        controller.begin(Trigger::SessionEnd).outcome
+    let report = tracing::subscriber::with_default(events.subscriber(), || {
+        runtime.block_on(controller.run_session_end_sequence_for_test())
     });
-    let elapsed = started.elapsed();
     let release = probe
         .mediator
         .with(|store| {
@@ -1132,8 +1209,8 @@ fn shutdown_release_unknown_at_the_bound_stays_retained() {
     let lines = unmount_lines(&events);
     assert_eq!(
         (
-            outcome,
-            elapsed >= bound,
+            report.outcome,
+            u128::from(report.elapsed_ms) >= bound.as_millis(),
             probe.releases() > 1,
             // It expires with the shutdown: within the bound of its first try.
             release.map(|(terminal, horizon)| (terminal, horizon <= 2000)),
@@ -2454,24 +2531,35 @@ fn drain_waits_for_an_engine_sync_with_no_admission_count() {
 }
 
 /// A step that fails before the deadline is a failure, though the outcome
-/// is decided after the deadline has passed.
+/// is decided after the deadline has passed. The sequence runs on a paused
+/// clock, so a slow disk cannot move the failure past the deadline. That
+/// clock stands still only during work on the runtime's own thread or in
+/// `spawn_blocking`, which [`crate::SyncRuntime::blocking`] uses; it does
+/// not wait for any other thread. The test awaits the sequence itself,
+/// because `begin` waits in real time. The bound is shorter than the sync's
+/// own [`crate::DEFAULT_RESOLUTION_BOUND`], and the count of registrations
+/// shows that the step failed because its attempts were used up.
 #[test]
 fn a_step_error_before_the_deadline_is_failed_though_answered_late() {
-    let runtime = multi_thread();
-    let (mut fixture, controller) = walled(&runtime, std::time::Duration::from_secs(3));
+    let bound = std::time::Duration::from_secs(20);
+    let runtime = paused_runtime();
+    let (mut fixture, controller) = walled(&runtime, bound);
     create(fixture.ready.backend_for_test(), "a", b"never registers");
+    let probe = fixture.probe();
+    let before = probe.registration_count();
     fixture.state.lock().unwrap().registrations_served = Some(0);
     controller.answer_late_for_test();
-    let started = std::time::Instant::now();
-    let outcome = controller.begin(Trigger::SessionEnd).outcome;
+    let report = runtime.block_on(controller.run_session_end_sequence_for_test());
     assert_eq!(
         (
-            outcome,
-            started.elapsed() >= std::time::Duration::from_secs(3)
+            report.outcome,
+            u128::from(report.elapsed_ms) >= bound.as_millis(),
+            probe.registration_count() - before,
         ),
         (
             Outcome::Incomplete(Cause::Failed(crate::FailureClass::Unavailable)),
-            true
+            true,
+            usize::try_from(crate::STARTUP_ATTEMPTS).unwrap(),
         )
     );
 }

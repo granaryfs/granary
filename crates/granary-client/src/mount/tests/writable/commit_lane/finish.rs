@@ -5,14 +5,17 @@
 //! shutdown or a crash can leave, restarted on the same store and cache.
 
 use super::shutdown::{
-    HANG, PROFILES, controller, create, fixture_with, unmount_lines, wait_until,
+    HANG, PROFILES, ResumeOnDrop, controller, create, cut_while_held, fixture_with, run_clock_past,
+    unmount_lines, wait_fired, wait_until,
 };
 use super::*;
-use crate::overlay_test_support::{current_thread_runtime as runtime, within_wall_bound};
+use crate::overlay_test_support::{
+    current_thread_runtime as runtime, paused_runtime, within_wall_bound,
+};
 use crate::sync::{Cause, Cut, MountShutdown as _, Outcome, Trigger};
 use crate::writable_start::{
     FinishFault, FinishHooks, finish_hooks_for_test, finish_report_for_test,
-    late_local_work_for_test, start_faults_for_test,
+    late_local_work_for_test, start_faults_for_test, start_runtime_for_test,
 };
 use granary_core::overlay_journal::{
     self as journal, Location, MarkState, Parent, Record, StagingHeader, SyncedMark,
@@ -53,8 +56,16 @@ fn write_saved_answer(path: &Path, record: &mut Submission, status: u16, token: 
     std::fs::write(path, retained_submission::encode(record).unwrap()).unwrap();
 }
 
+/// A stopped process whose publication used up its attempts, each answered
+/// with a timeout when `uncertain` and with a refusal otherwise. The clock is
+/// paused, so a slow disk cannot use up the commit's own deadline first.
 fn exhausted_recovery_fixture(uncertain: bool) -> Stopped {
-    let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
+    let mut fixture = EngineMount::with_profile(
+        Paths::new(),
+        mounted_operation_tree(),
+        paused_runtime(),
+        crate::SyncProfile::DurablePrepared,
+    );
     create(fixture.ready.backend_for_test(), "a", DIRTY);
     if uncertain {
         fixture.state.lock().unwrap().publish_timeouts = 8;
@@ -110,7 +121,9 @@ fn recover_with_faults(
     )
 }
 
-/// Run recovery with both signing keys derived from the supplied seed.
+/// Run recovery with both signing keys derived from the supplied seed. Its
+/// clock is paused and also read between the runtime's steps, so a slow disk
+/// cannot use up the command's deadline.
 fn recover_with_keys(
     stopped: &Stopped,
     writer: [u8; 16],
@@ -121,7 +134,8 @@ fn recover_with_keys(
     keys: &granary_store::crypto::TrustedKeys,
 ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
     let input = input(&stopped.tree, &stopped.paths);
-    let runtime = runtime();
+    let runtime = paused_runtime();
+    let _entered = runtime.enter();
     let store = Store::open(&stopped.paths.store).unwrap();
     let io = OverlayDisk::new(store.publication_root(), input.euid);
     let authority = Authority::new(&stopped.tree, &stopped.state).with_publication();
@@ -231,7 +245,7 @@ fn proof_settlement_returns_both_exhausted_lanes_to_normal_service() {
             .iter()
             .any(|a| a.uncertain);
         let events = Events::default();
-        let mut result = restart(&stopped, &events);
+        let mut result = restart_paused(&stopped, &events);
         logs.push(String::from_utf8(events.0.lock().unwrap().clone()).unwrap());
         let refusal = result.as_ref().err().map(|e| format!("{e:?}"));
         let bytes = result.as_mut().ok().map(|ready| read_back(ready, b"a"));
@@ -336,6 +350,20 @@ fn shut_down(
     (outcome, stop(fixture))
 }
 
+/// Stop the process after a shutdown cut at [`BOUND`] while its first
+/// registration is held at `phase`, as [`cut_while_held`] does.
+fn shut_down_held(mut fixture: EngineMount, phase: &'static str) -> (Outcome, Stopped) {
+    let point = ("sync.registration", phase);
+    fixture
+        .faults
+        .arm(point.0, point.1, 1, crate::FaultAction::Block);
+    let runtime = paused_runtime();
+    let outcome = cut_while_held(&mut fixture, &runtime, BOUND, point).outcome;
+    // The held call still blocks; `stop` releases it.
+    runtime.shutdown_background();
+    (outcome, stop(fixture))
+}
+
 fn no_shutdown_change(_: &mut EngineMount, _: Outcome) {}
 
 /// The next start on the stopped store and cache, through an authority that
@@ -343,6 +371,82 @@ fn no_shutdown_change(_: &mut EngineMount, _: Outcome) {}
 fn restart(stopped: &Stopped, events: &Events) -> Result<Readiness, WritableStartError> {
     let input = input(&stopped.tree, &stopped.paths);
     restart_with(&input, &stopped.tree, &stopped.state, events)
+}
+
+/// [`restart`] on a paused clock, which excludes wall time spent on the
+/// runtime thread or in its blocking tasks from timer budgets.
+fn restart_paused(stopped: &Stopped, events: &Events) -> Result<Readiness, WritableStartError> {
+    restart_on(stopped, paused_runtime(), events)
+}
+
+/// [`restart`] on `runtime`, entered so that the start reads that runtime's
+/// clock between its steps too.
+fn restart_on(
+    stopped: &Stopped,
+    runtime: tokio::runtime::Runtime,
+    events: &Events,
+) -> Result<Readiness, WritableStartError> {
+    let clock = runtime.handle().clone();
+    start_runtime_for_test(Some(runtime));
+    let result = {
+        let _entered = clock.enter();
+        restart(stopped, events)
+    };
+    // A start refused before it took the runtime leaves it for the next one.
+    start_runtime_for_test(None);
+    result
+}
+
+/// Restarts with the finish's commit held at `phase` of `sync.commit` and
+/// checks that it reports a cut within two ticks after `bound` on the paused
+/// clock. Returns the start's result and whether it returned before the hold
+/// was released.
+#[track_caller]
+fn restart_cut_while_held(
+    stopped: &Stopped,
+    phase: &'static str,
+    bound: std::time::Duration,
+    events: &Events,
+) -> (Result<Readiness, WritableStartError>, bool) {
+    // Tokio can round the deadline up and the current time down to a
+    // millisecond. Two ticks let the timer fire with the call still held.
+    const TIMER_ROUNDING_MS: u64 = 2;
+    let faults = crate::FaultControl::default();
+    faults.arm("sync.commit", phase, 1, crate::FaultAction::Block);
+    start_faults_for_test(faults.clone());
+    let (returned, release) = std::sync::mpsc::channel::<()>();
+    let runtime = paused_runtime();
+    let start = runtime.handle().clone();
+    let holder = std::thread::spawn(move || {
+        let _resume = ResumeOnDrop(faults.clone());
+        wait_fired(&faults, "sync.commit", phase);
+        {
+            let _entered = start.enter();
+            drop(crate::SyncRuntime::spawn::<()>(
+                &crate::TokioSyncRuntime,
+                run_clock_past(bound, TIMER_ROUNDING_MS),
+            ));
+        }
+        // A start that waits for the held call is released here, and fails
+        // its row, instead of hanging.
+        release.recv_timeout(HANG).is_ok()
+    });
+    let result = restart_on(stopped, runtime, events);
+    start_faults_for_test(crate::FaultControl::default());
+    let _ = returned.send(());
+    let returned_while_held = holder.join().unwrap();
+    let report = finish_report_for_test();
+    let elapsed_ms = bound.as_millis()..=bound.as_millis() + u128::from(TIMER_ROUNDING_MS);
+    assert_eq!(
+        report.map(|report| (
+            report.outcome,
+            report.cut,
+            elapsed_ms.contains(&u128::from(report.elapsed_ms)),
+        )),
+        Some((Outcome::Incomplete(Cause::Deadline), Some(Cut::Bound), true)),
+        "held at {phase}: {report:?}"
+    );
+    (result, returned_while_held)
 }
 
 /// Restarts the stopped mount with the supplied fault control.
@@ -491,19 +595,13 @@ fn start_finishes_a_dirty_journal_on_its_base() {
     for profile in PROFILES {
         let mut fixture = fixture_with(profile);
         create(fixture.ready.backend_for_test(), "a", DIRTY);
-        fixture.faults.arm(
-            "sync.registration",
-            "before_dispatch",
-            1,
-            crate::FaultAction::Block,
-        );
         let carrier = GrainId::of(
             &fixture
                 .mediator()
                 .with(|s| Ok(s.snapshot().root.clone()))
                 .unwrap(),
         );
-        let (cut, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+        let (cut, stopped) = shut_down_held(fixture, "before_dispatch");
         let base = stopped.tree.seq;
         let before = sends(&stopped);
         let events = Events::default();
@@ -616,13 +714,7 @@ fn journal_absent_unmerged_prevents_stage_id_restart() {
 
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     create(fixture.ready.backend_for_test(), "a", DIRTY);
-    fixture.faults.arm(
-        "sync.registration",
-        "before_dispatch",
-        1,
-        crate::FaultAction::Block,
-    );
-    let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+    let (_, stopped) = shut_down_held(fixture, "before_dispatch");
     finish_hooks_for_test(FinishHooks {
         fault: FinishFault::JournalAbsentWithUnmerged,
         ..FinishHooks::default()
@@ -673,16 +765,10 @@ fn start_finishes_on_an_advanced_head() {
         for registered_root in [true, false] {
             let mut fixture = fixture_with(profile);
             create(fixture.ready.backend_for_test(), "a", DIRTY);
-            fixture.faults.arm(
-                "sync.registration",
-                "before_dispatch",
-                1,
-                crate::FaultAction::Block,
-            );
             if !registered_root {
                 clear_registered_root(&mut fixture);
             }
-            let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+            let (_, stopped) = shut_down_held(fixture, "before_dispatch");
             let base = stopped.tree.seq;
             let (base_id, base_doc) = root_doc(&stopped.tree, &rt, base);
             disjoint_head(&stopped.tree, &rt);
@@ -999,13 +1085,7 @@ fn start_fails_a_reopened_capture_and_commits_its_stage() {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     create(fixture.ready.backend_for_test(), "a", DIRTY);
     fixture.state.lock().unwrap().registrations_served = Some(0);
-    fixture.faults.arm(
-        "sync.registration",
-        "after_response",
-        1,
-        crate::FaultAction::Block,
-    );
-    let (cut, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+    let (cut, stopped) = shut_down_held(fixture, "after_response");
     stopped.state.lock().unwrap().registrations_served = None;
     let base = stopped.tree.seq;
     let contexts = {
@@ -1422,12 +1502,10 @@ fn failed_authenticated_read_after_repair_never_reports_completion() {
 /// the authority's unavailability, keeps every journal record, every
 /// staging file and the carrier, and reports the deadline; the next start
 /// finds the lane and lands it, or finishes the recorded landing without
-/// publishing again.
+/// publishing again. See [`restart_cut_while_held`] for the clock.
 #[test]
 fn a_phase_past_its_bound_refuses_and_keeps_everything() {
-    // The finish bound under test. Wider than the module's BOUND so that the
-    // restart reaches the held phase before it expires, even when its durable
-    // syncs are contended full-device flushes (F_FULLFSYNC on Apple).
+    // The finish bound under test, on the start's paused clock.
     const PHASE_BOUND: std::time::Duration = std::time::Duration::from_secs(6);
     let rt = runtime();
     let mut cases = 0;
@@ -1435,37 +1513,24 @@ fn a_phase_past_its_bound_refuses_and_keeps_everything() {
         for phase in ["before_submit", "landed_readback"] {
             let mut fixture = fixture_with(profile);
             create(fixture.ready.backend_for_test(), "a", DIRTY);
-            fixture.faults.arm(
-                "sync.registration",
-                "before_dispatch",
-                1,
-                crate::FaultAction::Block,
-            );
-            let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+            let (_, stopped) = shut_down_held(fixture, "before_dispatch");
             let base = stopped.tree.seq;
             let input = input(&stopped.tree, &stopped.paths);
             let (_, records) = captured_records(&stopped.paths, &input);
             let staging = captured_staging(&stopped.paths, &input);
-            let faults = crate::FaultControl::default();
-            faults.arm("sync.commit", phase, 1, crate::FaultAction::Block);
-            start_faults_for_test(faults.clone());
             finish_hooks_for_test(FinishHooks {
                 bound: Some(PHASE_BOUND),
                 budget: Some(PHASE_BOUND),
                 dispatch_floor: Some(BOUND / 2),
                 ..FinishHooks::default()
             });
-            let resume = std::thread::spawn({
-                let faults = faults.clone();
-                move || {
-                    super::shutdown::wait_fired(&faults, "sync.commit", phase);
-                    std::thread::sleep(PHASE_BOUND + std::time::Duration::from_secs(1));
-                    faults.resume();
-                }
-            });
             let events = Events::default();
-            let result = restart(&stopped, &events);
-            resume.join().unwrap();
+            let (result, returned_while_held) =
+                restart_cut_while_held(&stopped, phase, PHASE_BOUND, &events);
+            assert!(
+                returned_while_held,
+                "held at {phase}: the start waited for it"
+            );
             finish_hooks_for_test(FinishHooks::default());
             let (_, kept) = captured_records(&stopped.paths, &input);
             let carrier = granary_core::overlay_ownership::decode(
@@ -1539,13 +1604,7 @@ fn a_pre_engine_retry_wait_uses_the_finish_bound() {
         within_wall_bound("pre-engine retry test", HANG, || {
             let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
             create(fixture.ready.backend_for_test(), "a", DIRTY);
-            fixture.faults.arm(
-                "sync.registration",
-                "before_dispatch",
-                1,
-                crate::FaultAction::Block,
-            );
-            let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+            let (_, stopped) = shut_down_held(fixture, "before_dispatch");
             {
                 let mut state = stopped.state.lock().unwrap();
                 state.intent_retry_after = Some(RETRY_AFTER.as_secs());
@@ -1616,13 +1675,7 @@ fn an_open_that_returns_after_the_finish_bound_does_not_replay() {
     const FINISH_BOUND: std::time::Duration = std::time::Duration::from_millis(100);
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     create(fixture.ready.backend_for_test(), "a", DIRTY);
-    fixture.faults.arm(
-        "sync.registration",
-        "before_dispatch",
-        1,
-        crate::FaultAction::Block,
-    );
-    let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+    let (_, stopped) = shut_down_held(fixture, "before_dispatch");
     let faults = crate::FaultControl::default();
     faults.arm(
         "overlay.replay.authenticated_read",
@@ -1673,13 +1726,7 @@ fn a_late_pre_engine_answer_is_recorded_before_the_deadline_cut() {
     const FINISH_BOUND: std::time::Duration = std::time::Duration::from_millis(100);
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     create(fixture.ready.backend_for_test(), "a", DIRTY);
-    fixture.faults.arm(
-        "sync.registration",
-        "before_dispatch",
-        1,
-        crate::FaultAction::Block,
-    );
-    let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+    let (_, stopped) = shut_down_held(fixture, "before_dispatch");
     stopped.state.lock().unwrap().intent_reply_block = Some(FINISH_BOUND * 2);
     finish_hooks_for_test(FinishHooks {
         bound: Some(FINISH_BOUND),
@@ -1733,13 +1780,7 @@ fn every_finish_exit_reports_its_own_outcome_once() {
     for case in ["base", "pin", "poison"] {
         let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
         create(fixture.ready.backend_for_test(), "a", DIRTY);
-        fixture.faults.arm(
-            "sync.registration",
-            "before_dispatch",
-            1,
-            crate::FaultAction::Block,
-        );
-        let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+        let (_, stopped) = shut_down_held(fixture, "before_dispatch");
         finish_hooks_for_test(FinishHooks {
             unchanged_base: case == "poison",
             fault: match case {
@@ -1792,13 +1833,7 @@ fn every_finish_exit_reports_its_own_outcome_once() {
 fn an_engine_finish_that_does_not_move_the_base_is_refused() {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     create(fixture.ready.backend_for_test(), "a", DIRTY);
-    fixture.faults.arm(
-        "sync.registration",
-        "before_dispatch",
-        1,
-        crate::FaultAction::Block,
-    );
-    let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+    let (_, stopped) = shut_down_held(fixture, "before_dispatch");
     finish_hooks_for_test(FinishHooks {
         unchanged_base: true,
         ..FinishHooks::default()
@@ -1899,13 +1934,7 @@ fn the_phase_hands_the_store_back() {
     for held in [false, true] {
         let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
         create(fixture.ready.backend_for_test(), "a", DIRTY);
-        fixture.faults.arm(
-            "sync.registration",
-            "before_dispatch",
-            1,
-            crate::FaultAction::Block,
-        );
-        let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+        let (_, stopped) = shut_down_held(fixture, "before_dispatch");
         stopped_seq = stopped.tree.seq;
         let before = sends(&stopped);
         finish_hooks_for_test(FinishHooks {
@@ -1980,13 +2009,7 @@ fn the_phase_closes_its_cache_before_the_serving_open() {
     for kept in [false, true] {
         let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
         create(fixture.ready.backend_for_test(), "a", DIRTY);
-        fixture.faults.arm(
-            "sync.registration",
-            "before_dispatch",
-            1,
-            crate::FaultAction::Block,
-        );
-        let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+        let (_, stopped) = shut_down_held(fixture, "before_dispatch");
         finish_hooks_for_test(FinishHooks {
             keep_session: kept,
             ..FinishHooks::default()
@@ -2437,13 +2460,7 @@ fn two_keys_from_one_seed() {
         .is_none();
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     create(fixture.ready.backend_for_test(), "a", DIRTY);
-    fixture.faults.arm(
-        "sync.registration",
-        "before_dispatch",
-        1,
-        crate::FaultAction::Block,
-    );
-    let (_, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+    let (_, stopped) = shut_down_held(fixture, "before_dispatch");
     let events = Events::default();
     let mut ready = restart(&stopped, &events).unwrap();
     let rt = runtime();
@@ -2520,119 +2537,31 @@ fn another_writers_journal_is_refused_before_any_phase() {
     );
 }
 
-/// A finish cut at its bound while a blocking call it made runs on past
-/// it: the start returns within the bound and budget, its runtime's
-/// shutdown slack and a 1 s margin, leaving the blocking call to end on its
-/// own. The
-/// blocking call is the landed readback, reached and held at its fault
-/// point before the start reports its cut; a call first reaching it between
-/// the cut and the report is not told apart.
+/// A finish cut at its bound while a blocking call it made runs on past it:
+/// the start returns with that call still held and leaves it to end on its
+/// own. The bound applies to the finish report on the paused clock. See
+/// [`restart_cut_while_held`] for the held landed readback and its clock.
 #[test]
 fn a_cut_finish_returns_within_its_bound_and_slack() {
-    // The finish bound and budget under test. Wider than the module's BOUND,
-    // with a small dispatch floor, so that a loaded restart reaches the held
-    // readback before its deadline cuts or its floor refuses the engine.
+    // The finish bound and budget under test, on the start's paused clock,
+    // with a dispatch floor that lets the engine start under them.
     const CUT_BOUND: std::time::Duration = std::time::Duration::from_secs(6);
     const DISPATCH_FLOOR: std::time::Duration = std::time::Duration::from_millis(100);
-    const BOUND_TOLERANCE: std::time::Duration = std::time::Duration::from_millis(10);
-    // The engine's deadline is the later of the pre-engine deadline and the
-    // handoff plus the budget, so it falls at most about the bound plus the
-    // budget after the finish begins, later only if the start is descheduled
-    // between its deadline check and the budget's time sample. The start's
-    // runtime then has a 1 s shutdown slack, and a 1 s margin allows for that
-    // descheduling and for a loaded worker to be rescheduled.
-    const RETURN_LIMIT: std::time::Duration = CUT_BOUND
-        .saturating_add(CUT_BOUND)
-        .saturating_add(std::time::Duration::from_secs(2));
-
-    // A guard against a hang: a start that waits for the blocking call fails
-    // this test, at HANG or, if the cleanup timeout releases the call first,
-    // on the start's return check.
-    let (start_returned, held_and_cut, result, report, elapsed) =
-        within_wall_bound("cut finish test", HANG, || {
-            let stopped = outage::residual_work();
-            let faults = crate::FaultControl::default();
-            faults.arm(
-                "sync.commit",
-                "landed_readback",
-                1,
-                crate::FaultAction::Block,
-            );
-            start_faults_for_test(faults.clone());
-            finish_hooks_for_test(FinishHooks {
-                bound: Some(CUT_BOUND),
-                budget: Some(CUT_BOUND),
-                dispatch_floor: Some(DISPATCH_FLOOR),
-                ..FinishHooks::default()
-            });
-            // The start's return triggers the release. The backstop is
-            // cleanup for a failed row: a release it triggers fails the row.
-            let (returned, release) = std::sync::mpsc::channel::<()>();
-            let resume = std::thread::spawn({
-                let faults = faults.clone();
-                move || {
-                    let start_returned = release.recv_timeout(HANG).is_ok();
-                    faults.resume();
-                    start_returned
-                }
-            });
-            let events = Events::default();
-            let started = std::time::Instant::now();
-            let result = restart(&stopped, &events);
-            let elapsed = started.elapsed();
-            let report = finish_report_for_test();
-            // The held point emits its firing under the fault lock, holding
-            // it until it waits for a release, and in a passing row nothing
-            // releases it before the start returns, so a firing line before
-            // the start's ending line shows the call reached and held at the
-            // readback point before the start reported its cut.
-            let lines = String::from_utf8(events.0.lock().unwrap().clone()).unwrap();
-            let lines: Vec<_> = lines.lines().collect();
-            let held = lines.iter().position(|line| {
-                line.contains("\"event\":\"sync.fault\"")
-                    && line.contains("\"point\":\"sync.commit\"")
-                    && line.contains("\"phase\":\"landed_readback\"")
-            });
-            let cut = lines
-                .iter()
-                .position(|line| line.contains("\"event\":\"mount.unmount\""));
-            let _ = returned.send(());
-            let start_returned = resume.join().unwrap();
-            finish_hooks_for_test(FinishHooks::default());
-            (
-                start_returned,
-                (held, cut),
-                outcome(&result),
-                report.map(|report| {
-                    (
-                        report.outcome,
-                        report.cut,
-                        std::time::Duration::from_millis(report.elapsed_ms)
-                            >= CUT_BOUND.saturating_sub(BOUND_TOLERANCE),
-                    )
-                }),
-                elapsed,
-            )
-        });
+    let stopped = outage::residual_work();
+    finish_hooks_for_test(FinishHooks {
+        bound: Some(CUT_BOUND),
+        budget: Some(CUT_BOUND),
+        dispatch_floor: Some(DISPATCH_FLOOR),
+        ..FinishHooks::default()
+    });
+    let events = Events::default();
+    let (result, returned_while_held) =
+        restart_cut_while_held(&stopped, "landed_readback", CUT_BOUND, &events);
+    finish_hooks_for_test(FinishHooks::default());
     assert_eq!(
-        (
-            start_returned,
-            held_and_cut
-                .0
-                .zip(held_and_cut.1)
-                .is_some_and(|(held, cut)| held < cut),
-            result,
-            report,
-            elapsed < RETURN_LIMIT,
-        ),
-        (
-            true,
-            true,
-            "WritableAuthorityUnavailable",
-            Some((Outcome::Incomplete(Cause::Deadline), Some(Cut::Bound), true)),
-            true,
-        ),
-        "held readback and cut report lines={held_and_cut:?}, restart elapsed={elapsed:?}"
+        (returned_while_held, outcome(&result)),
+        (true, "WritableAuthorityUnavailable"),
+        "held readback"
     );
 }
 

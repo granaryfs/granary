@@ -10,6 +10,7 @@ use super::super::super::shutdown::{
     unmount_lines, wait_fired, wait_until,
 };
 use super::*;
+use crate::overlay_test_support::paused_runtime;
 use crate::sync::{Cause, MountShutdown as _, Outcome, ShutdownReport, Trigger};
 use granary_core::overlay_ownership::{Operation, Phase};
 use granary_fuse::{MountBackend as _, OverlayMutation as M};
@@ -84,11 +85,7 @@ impl BoundMount {
     /// Run the sequence under paused time. Only its virtual deadline governs
     /// the retry waits, even when disk transactions take real time.
     fn shutdown_sequence(&self, bound: std::time::Duration) -> ShutdownReport {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
+        let runtime = paused_runtime();
         let controller = controller(
             &self.engine,
             self.mediator(),
@@ -132,12 +129,15 @@ fn shutdown_installs_locally_with_the_adapter_gone() {
         crate::FaultAction::Block,
     );
     let resume = ResumeOnDrop(fixture.faults.clone());
-    let controller = Arc::new(fixture.controller(std::time::Duration::from_secs(15)));
-    let outcome = begin_on_thread(&controller);
+    // On a paused clock, so a slow disk cannot use up the bound.
+    let controller = fixture.controller(std::time::Duration::from_secs(15));
+    let sequence = std::thread::spawn(move || {
+        paused_runtime().block_on(controller.run_session_end_sequence_for_test())
+    });
     wait_fired(&fixture.faults, "sync.registration", "before_dispatch");
     let after_step_1 = fixture.pin_and_base();
     drop(resume);
-    let outcome = outcome.recv_timeout(HANG).ok();
+    let outcome = sequence.join().unwrap().outcome;
     let (pin, base) = fixture.pin_and_base();
     assert_eq!(
         (
@@ -152,7 +152,7 @@ fn shutdown_installs_locally_with_the_adapter_gone() {
         (
             Some(2),
             true,
-            Some(Outcome::Committed(3)),
+            Outcome::Committed(3),
             0,
             Some(3),
             true,

@@ -382,8 +382,9 @@ async fn expired_lane(f: &Fixture, projected: bool) -> Result<String, String> {
 /// A lane whose own deadline has passed is driven to its landing under the
 /// next published caller's fresh deadline, before that caller's own
 /// capture lands: a projected or a whole-tree first lane, live or after a
-/// restart.
-#[tokio::test]
+/// restart. The clock is paused, so a slow disk cannot use up the first
+/// lane's bound before its send.
+#[tokio::test(start_paused = true)]
 async fn projected_takeover_uses_caller_deadline() {
     let mut outcomes = Vec::new();
     for (projected, restart) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -572,8 +573,10 @@ fn start(f: &Fixture, name: &str, seed: u8, options: SyncOptions) -> crate::Sync
 /// loser waits holding nothing: admission and engine state stay free, a
 /// write proceeds, and only one send is made. Released, both land their
 /// own captures. A third waiting caller that is cancelled still has its
-/// capture published by its supervisor.
-#[tokio::test]
+/// capture published by its supervisor. The clock is paused, so a slow disk
+/// cannot use up a bound before its send, and the pause before the release
+/// ends only once every caller waits.
+#[tokio::test(start_paused = true)]
 async fn projected_driver_race_waits_without_locks() {
     let f = Fixture::new().await;
     let first = expired_lane(&f, true).await;
@@ -638,8 +641,9 @@ async fn projected_driver_race_waits_without_locks() {
 /// waiting caller is woken by that drive's end, takes the lane over and
 /// lands it and then its own capture. A caller overtaken until its
 /// deadline answers that deadline, with no authority refusal, fence or
-/// send of its own.
-#[tokio::test]
+/// send of its own. The clock is paused: it stands still during disk work,
+/// so a slow disk cannot use up the driver's bound before its send.
+#[tokio::test(start_paused = true)]
 async fn projected_driver_race_survives_the_drivers_deadline() {
     let f = Fixture::new().await;
     let first = expired_lane(&f, true).await;
@@ -833,8 +837,9 @@ async fn stale_mark(
 /// landing L, and x's older mark M1 does not checkpoint L: x's next
 /// published sync carries L's edits outside its own dirty ranges, at L's
 /// size, grown or shrunk from M1's, and a clean x in the next whole-tree
-/// commit names L, never M1.
-#[tokio::test]
+/// commit names L, never M1. The clock is paused, so a slow disk cannot use up
+/// the first lane's bound before its send.
+#[tokio::test(start_paused = true)]
 async fn projected_kind11_takeover_ignores_stale_mark() {
     let mut outcomes = Vec::new();
     let arms: [(&str, Edits, Edits, &str); 4] = [
@@ -882,8 +887,8 @@ async fn projected_kind11_takeover_ignores_stale_mark() {
 /// The takeover installs L, then the client crashes and reopens before x's
 /// next sync: the reopened stage must not fold M1 back from its header.
 /// x's published sync lands L's edits and its own; a clean x in the next
-/// whole-tree commit names L.
-#[tokio::test]
+/// whole-tree commit names L. The clock is paused, as above.
+#[tokio::test(start_paused = true)]
 async fn projected_kind11_takeover_ignores_stale_mark_after_reopen() {
     let mut outcomes = Vec::new();
     for dirty in [true, false] {
@@ -1103,8 +1108,10 @@ impl crate::sync::MountViewHook for HeldRefusal {
 /// The driver's caller leaves at its deadline while the install it started
 /// keeps the driver. When that install ends without switching the view,
 /// releasing the driver is the only change: it wakes the waiting caller,
-/// whose own drive meets the view's refusal well before its deadline.
-#[tokio::test]
+/// whose own drive meets the view's refusal well before its deadline. The
+/// clock is paused, so a slow disk cannot use up the driver's bound before
+/// its install, and the release comes only once the waiting caller is idle.
+#[tokio::test(start_paused = true)]
 async fn projected_driver_race_wakes_on_the_last_drivers_release() {
     let f = Fixture::new().await;
     let first = expired_lane(&f, true).await;

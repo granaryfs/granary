@@ -7,8 +7,6 @@ use super::{PublishedTree, remote_handle, vol};
 #[cfg(test)]
 use crate::SyncRuntime as _;
 use crate::authority_transport::{AuthorityError, StatusRefusal, StatusResponse};
-#[cfg(test)]
-use crate::sync::{InstantClock, MonotonicClock as _, MonotonicToken};
 use crate::writable_start::WritableAuthority;
 use crate::{
     AuthorityTransport, IntentReply, IntentTransportError, MountMetrics, PendingIntent,
@@ -111,12 +109,10 @@ pub(crate) struct AuthorityState {
     /// often it polls.
     #[cfg(test)]
     pub(crate) blocked_probes: usize,
-    /// Keep a selected test probe pending until its enclosing deadline cancels it.
+    /// Refuse a probe the limit has made wait after this long, in place of
+    /// waiting for the limit to change.
     #[cfg(test)]
-    pub(crate) probe_pending_at_limit: bool,
-    /// Monotonic clock and start token for the first blocked test probe.
-    #[cfg(test)]
-    pub(crate) probe_wait_started: Option<(InstantClock, MonotonicToken)>,
+    pub(crate) probe_hold: Option<std::time::Duration>,
     /// Refuse this many publications as `503 enrollment-unavailable`, which
     /// proves no write and uses up an attempt, before answering any.
     pub(crate) publish_refusals: usize,
@@ -658,6 +654,7 @@ impl Authority {
         self.range_pause = Some(pause);
         self
     }
+    /// Lists the head subject to the fixture's probe limits and errors.
     #[expect(
         clippy::unwrap_used,
         reason = "the fixture authority state is unpoisoned before a generated head probe"
@@ -670,7 +667,7 @@ impl Authority {
         let mut blocked = false;
         loop {
             #[cfg(test)]
-            let pending;
+            let hold;
             {
                 let mut state = self.state.lock().unwrap();
                 if state.probe_limit.is_none_or(|limit| state.probes < limit) {
@@ -686,17 +683,15 @@ impl Authority {
                     if !std::mem::replace(&mut blocked, true) {
                         state.blocked_probes += 1;
                     }
-                    state.probe_wait_started.get_or_insert_with(|| {
-                        let clock = InstantClock::default();
-                        let start = clock.start().unwrap();
-                        (clock, start)
-                    });
-                    pending = state.probe_pending_at_limit;
+                    hold = state.probe_hold;
                 }
             }
             #[cfg(test)]
-            if pending {
-                return std::future::pending::<Result<Option<u64>, RootStoreError>>().await;
+            if let Some(hold) = hold {
+                crate::SyncRuntime::sleep(&crate::TokioSyncRuntime, hold).await;
+                return Err(RootStoreError::Backend(
+                    "held head read answered late".into(),
+                ));
             }
             crate::SyncRuntime::sleep(
                 &crate::TokioSyncRuntime,

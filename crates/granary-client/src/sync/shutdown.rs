@@ -864,7 +864,7 @@ where
             deadline: started.checked_add(bound),
             expiry: self.expiry.clone(),
             panics: false,
-            answers_late: false,
+            answers_late: self.answers_late.load(std::sync::atomic::Ordering::Acquire),
         }
         .run()
         .await

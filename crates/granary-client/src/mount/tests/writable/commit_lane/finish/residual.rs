@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::sync::MonotonicClock as _;
 use granary_core::{manifest::Name, retained_submission as submission};
 use granary_fuse::OverlayMutation as M;
 use object_store::ObjectStoreExt as _;
@@ -461,83 +460,62 @@ fn residual_preflight_refuses_changed_frozen_root() {
     source_refusal("frozen", "RecoveryResidualCaptureChanged");
 }
 
+/// A head read that stalls past the entry's deadline is cut there by an
+/// implicit start and by an explicit recovery, with nothing sent and the store
+/// kept. The read returns a backend error one second after the deadline on a
+/// paused clock, so a missed read deadline produces a different refusal.
 #[test]
 fn residual_stalled_read_obeys_both_entry_deadlines() {
-    // The implicit start keeps real time. These leave a loaded machine time to
-    // reach the stalled read before the bound, and to return once it is cut.
-    const PHASE_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
-    const RETURN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
-    // A missing deadline must fail this test without releasing the pending read.
-    let rows = within_wall_bound("residual deadline test", HANG, || {
-        let mut rows = Vec::new();
-        for explicit in [false, true] {
-            let stopped = sealed(false, DIRTY, 0);
-            let before = store_bytes(&stopped.paths.store);
-            let sends_before = sends(&stopped);
-            {
-                let mut state = stopped.state.lock().unwrap();
-                state.probe_waits = 0;
-                state.probe_wait_started = None;
-                state.probe_pending_at_limit = true;
-                // Writable discovery reads one head before residual admission.
-                state.probe_limit = Some(state.probes + usize::from(!explicit));
-            }
-            let result = if explicit {
-                super::recovery::recover_with_paused_finish_delays(
-                    &stopped,
-                    Default::default(),
-                    crate::SyncOptions::default().workspace_bytes,
-                )
-                .0
+    let mut rows = Vec::new();
+    for explicit in [false, true] {
+        let stopped = sealed(false, DIRTY, 0);
+        let before = store_bytes(&stopped.paths.store);
+        let sends_before = sends(&stopped);
+        {
+            let mut state = stopped.state.lock().unwrap();
+            state.probe_waits = 0;
+            state.probe_hold =
+                Some(crate::sync::DEFAULT_SHUTDOWN_BOUND + std::time::Duration::from_secs(1));
+            // Writable discovery reads one head before residual admission.
+            state.probe_limit = Some(state.probes + usize::from(!explicit));
+        }
+        let result = if explicit {
+            super::recovery::recover_with_paused_finish_delays(
+                &stopped,
+                Default::default(),
+                crate::SyncOptions::default().workspace_bytes,
+            )
+            .0
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        } else {
+            restart_paused(&stopped, &Events::default())
                 .map(|_| ())
                 .map_err(|e| e.to_string())
-            } else {
-                finish_hooks_for_test(FinishHooks {
-                    bound: Some(PHASE_BOUND),
-                    ..Default::default()
-                });
-                let result = restart(&stopped, &Events::default())
-                    .map(|_| ())
-                    .map_err(|e| e.to_string());
-                finish_hooks_for_test(FinishHooks::default());
-                result
-            };
-            let state = stopped.state.lock().unwrap();
-            assert_eq!(state.probe_waits, 1, "the stalled read must stay pending");
-            let (clock, entered) = state.probe_wait_started.as_ref().unwrap();
-            // Explicit recovery pauses Tokio. The implicit row measures real
-            // elapsed time with the monotonic clock from the stalled probe.
-            let within_bound = explicit || clock.elapsed(entered).unwrap() <= RETURN_LIMIT;
-            drop(state);
-            rows.push((
-                explicit,
-                result,
-                within_bound,
-                store_bytes(&stopped.paths.store) == before,
-                sends(&stopped) == sends_before,
-            ));
-        }
-        rows
-    });
+        };
+        // Drop the guard before `sends` locks the same authority state.
+        let probe_waits = stopped.state.lock().unwrap().probe_waits;
+        rows.push((
+            explicit,
+            result,
+            probe_waits,
+            store_bytes(&stopped.paths.store) == before,
+            sends(&stopped) == sends_before,
+        ));
+    }
     assert_eq!(
-        (&rows, rows.len()),
-        (
-            &[false, true]
-                .map(|explicit| (
-                    explicit,
-                    Err(if explicit {
-                        "intent refused: SyncDeadline"
-                    } else {
-                        "SyncDeadline"
-                    }
-                    .to_owned()),
-                    true,
-                    true,
-                    true
-                ))
-                .to_vec(),
-            2
-        )
+        rows,
+        [
+            (false, Err("SyncDeadline".to_owned()), 1, true, true),
+            (
+                true,
+                Err("intent refused: SyncDeadline".to_owned()),
+                1,
+                true,
+                true
+            ),
+        ],
+        "(explicit, result, stalled reads, store kept, nothing sent)"
     );
 }
 
@@ -2163,8 +2141,8 @@ fn residual_sealed_journal_refuses_actual_workspace_exhaustion() {
 ///
 /// Entries 1 through 7 inject `SyncDeadline` at that check. An entry above 7
 /// is the control: all seven checks pass and the result is
-/// `RecoveryResidualValidatedAwaitingExecution`. Zero advances the clock
-/// during the first check so the runtime itself reports `SyncDeadline`.
+/// `RecoveryResidualValidatedAwaitingExecution`. Zero advances each entry's
+/// paused clock during the first check so the runtime itself reports `SyncDeadline`.
 #[track_caller]
 #[expect(
     clippy::too_many_lines,
@@ -2200,11 +2178,10 @@ fn residual_expiry_on_entries(expirations: &[usize]) {
                 }
                 if expire_at == 0 {
                     if n == 1 {
-                        tokio::time::pause();
                         let before = crate::SyncRuntime::now(&crate::TokioSyncRuntime);
-                        let mut advance = std::pin::pin!(tokio::time::advance(
-                            std::time::Duration::from_secs(31)
-                        ));
+                        let advance_by =
+                            crate::sync::DEFAULT_SHUTDOWN_BOUND + std::time::Duration::from_secs(1);
+                        let mut advance = std::pin::pin!(tokio::time::advance(advance_by));
                         let _ = std::future::Future::poll(
                             advance.as_mut(),
                             &mut std::task::Context::from_waker(std::task::Waker::noop()),
@@ -2218,13 +2195,7 @@ fn residual_expiry_on_entries(expirations: &[usize]) {
                         );
                         assert_eq!(
                             crate::SyncRuntime::now(&crate::TokioSyncRuntime) - before,
-                            std::time::Duration::from_secs(31)
-                        );
-                        tokio::time::resume();
-                        let elapsed = crate::SyncRuntime::now(&crate::TokioSyncRuntime) - before;
-                        assert!(
-                            elapsed >= std::time::Duration::from_secs(31),
-                            "clock advanced by {elapsed:?}"
+                            advance_by
                         );
                     }
                     Ok(())
@@ -2234,7 +2205,13 @@ fn residual_expiry_on_entries(expirations: &[usize]) {
                     Ok(())
                 }
             })));
-            let result = restart_or_recover(&stopped, explicit, &crate::FaultControl::default());
+            let result = if expire_at == 0 && !explicit {
+                restart_paused(&stopped, &Events::default())
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            } else {
+                restart_or_recover(&stopped, explicit, &crate::FaultControl::default())
+            };
             crate::recovery::RESIDUAL_CHECK.set(None);
             let preserved = store_bytes(&stopped.paths.store) == before;
             let no_writes = modified.borrow().as_ref().is_some_and(|modified| {

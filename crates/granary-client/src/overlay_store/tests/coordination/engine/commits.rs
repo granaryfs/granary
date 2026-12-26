@@ -364,6 +364,10 @@ fn with_recovery_command_fixture<T>(
     faults: FaultControl,
     run: impl FnOnce(crate::RecoveryCommand<'_, Remote, SimIo>, SigningKey) -> T,
 ) -> T {
+    // The command takes its deadline between the runtime's steps. Entered, it
+    // reads the runtime's clock there too; otherwise a paused clock would lag
+    // behind that deadline by the real time the test has used.
+    let _entered = runtime.enter();
     let key = selected::signer();
     let keys = TrustedKeys::new([*key.public_key()]).unwrap();
     let command = crate::RecoveryCommand {
