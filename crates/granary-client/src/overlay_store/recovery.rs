@@ -1900,8 +1900,9 @@ pub(crate) fn journal_condition(
 
 /// Scans the journal and checks whether its admitted records add no unpublished work.
 /// The check uses journal records alone. It ignores a torn tail and returns
-/// `None` if the journal is absent. A journal with any boundary still needs
-/// settlement or landing installation before its remaining work can be judged.
+/// `None` if the journal is absent. An open boundary or a landed commit also
+/// counts as work: it needs settlement or installation before the rest of the
+/// journal can be judged.
 ///
 /// # Errors
 /// The area's I/O, discard gate, journal scan or writer binding may refuse.

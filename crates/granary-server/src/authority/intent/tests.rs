@@ -1459,6 +1459,7 @@ pub(crate) fn reply(outcome: &Outcome) -> wire::Reply<'_> {
 }
 
 /// Assert that a client accepts `outcome` as the answer to the request `bytes`.
+#[track_caller]
 pub(crate) fn judge_success(operation: IntentOperation, bytes: &[u8], outcome: &Outcome) {
     let reply = reply(outcome);
     match operation {

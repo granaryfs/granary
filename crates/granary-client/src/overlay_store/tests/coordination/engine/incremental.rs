@@ -6,6 +6,7 @@
 use super::*;
 use crate::overlay_store::tests::incremental::{Base, World, file, manifest_of};
 use crate::overlay_store::tests::sync_objects::Remote as ObjectRemote;
+use crate::overlay_test_support::{get_bin_table, put_bin_table};
 use granary_core::manifest::GrainRef;
 use granary_core::overlay_journal::{Location, Parent};
 
@@ -1162,35 +1163,10 @@ async fn enlarged_table_refuses_before_shards_or_bin_put() {
     base.file("keep", b"keep");
     let mut basis = basis_at(&mut base, 8).await;
     let mut doc = granary_core::root::decode_root(&basis.bytes).unwrap();
-    let mut index = granary_core::binmap::decode_binmap_index(
-        &basis
-            .objects
-            .get_meta("v", &doc.binmap_index)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mut bins = granary_core::binmap::decode_bin_table(
-        &basis.objects.get_meta("v", &index.bin_table).await.unwrap(),
-    )
-    .unwrap();
+    let (index, mut bins) = get_bin_table(&basis.objects, "v", &doc.binmap_index).await;
     bins.extend((0..65_536_u32).map(|n| *GrainId::of(&n.to_le_bytes()).digest()));
-    let table = granary_core::binmap::encode_bin_table(&bins).unwrap();
-    let refused_bytes = table.len() as u64;
-    index.bin_table = GrainId::of(&table);
-    basis
-        .objects
-        .put_meta("v", &index.bin_table, table)
-        .await
-        .unwrap();
-    let bytes =
-        granary_core::binmap::encode_binmap_index(8, index.bin_table, &index.shards).unwrap();
-    doc.binmap_index = GrainId::of(&bytes);
-    basis
-        .objects
-        .put_meta("v", &doc.binmap_index, bytes)
-        .await
-        .unwrap();
+    let refused_bytes = granary_core::binmap::encode_bin_table(&bins).unwrap().len() as u64;
+    doc.binmap_index = put_bin_table(&basis.objects, "v", &index, &bins).await;
     doc.sigs.clear();
     let key = SigningKey::from_seed(&[39; 32]).unwrap();
     doc.sigs.push(RootSig {
@@ -1417,18 +1393,8 @@ async fn bad_final_binmap_never_registers() {
 async fn seed_mappings(basis: &mut Basis, count: u32) {
     use granary_core::{binfmt, binmap};
     let mut doc = granary_core::root::decode_root(&basis.bytes).unwrap();
-    let index = binmap::decode_binmap_index(
-        &basis
-            .objects
-            .get_meta("v", &doc.binmap_index)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let (mut index, mut bins) = get_bin_table(&basis.objects, "v", &doc.binmap_index).await;
     assert_eq!(index.prefix_bits, 0);
-    let mut bins =
-        binmap::decode_bin_table(&basis.objects.get_meta("v", &index.bin_table).await.unwrap())
-            .unwrap();
     let mut entries = binmap::decode_shard(
         &basis
             .objects
@@ -1466,16 +1432,8 @@ async fn seed_mappings(basis: &mut Basis, count: u32) {
     let bytes = binmap::encode_shard(&entries).unwrap();
     let shard = GrainId::of(&bytes);
     basis.objects.put_meta("v", &shard, bytes).await.unwrap();
-    let bytes = binmap::encode_bin_table(&bins).unwrap();
-    let table = GrainId::of(&bytes);
-    basis.objects.put_meta("v", &table, bytes).await.unwrap();
-    let bytes = binmap::encode_binmap_index(0, table, &[shard]).unwrap();
-    doc.binmap_index = GrainId::of(&bytes);
-    basis
-        .objects
-        .put_meta("v", &doc.binmap_index, bytes)
-        .await
-        .unwrap();
+    index.shards = vec![shard];
+    doc.binmap_index = put_bin_table(&basis.objects, "v", &index, &bins).await;
     doc.sigs.clear();
     let key = SigningKey::from_seed(&[39; 32]).unwrap();
     doc.sigs.push(RootSig {

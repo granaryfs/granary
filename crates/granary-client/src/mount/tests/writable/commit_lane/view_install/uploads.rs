@@ -4,7 +4,8 @@
 use super::*;
 use crate::mount::tests::writable::{expire_once_entered, finish, watchdog};
 use crate::overlay_test_support::{
-    AuthorityState, BinPutFault, BinPuts, RangeReadPause, paused_runtime,
+    BinPutFault, BinPuts, RangeReadPause, bin_put_attempt_count, get_bin_table, paused_runtime,
+    put_bin_table,
 };
 use std::time::Duration;
 
@@ -14,18 +15,6 @@ fn trace(fixture: &HookedMount, faults: impl IntoIterator<Item = (usize, BinPutF
         faults: faults.into_iter().collect(),
         ..BinPuts::default()
     });
-}
-
-/// Counts PUT attempts, including unanswered requests.
-fn attempt_count(state: &Mutex<AuthorityState>) -> usize {
-    state
-        .lock()
-        .unwrap()
-        .bin_puts
-        .as_ref()
-        .unwrap()
-        .attempts
-        .len()
 }
 
 /// Reads the verified current table and shard entries from the stored landing.
@@ -99,7 +88,9 @@ fn rebase_after_cut(forget_lane: bool) {
         80,
         Events::default(),
     );
-    assert!(within_five_seconds(|| attempt_count(&fixture.state) == 2));
+    assert!(within_five_seconds(|| bin_put_attempt_count(
+        &fixture.state
+    ) == 2));
     driver.step(budget.checked_sub(Duration::from_secs(1)).unwrap());
     assert!(fixture.engine.live_pauses_for_test().is_empty());
     driver.step(Duration::from_secs(1));
@@ -248,7 +239,7 @@ fn published_fsync_takes_over_with_its_own_deadline_and_keeps_progress_on_instal
         fixture.take_over_latched(82),
         crate::sync::Resumed::Ended { landed: true }
     ));
-    assert_eq!(attempt_count(&fixture.state), 3);
+    assert_eq!(bin_put_attempt_count(&fixture.state), 3);
     assert!(!fixture.engine.has_commit_uploads_for_test());
     assert_eq!(fixture.pin().1, 3);
 }
@@ -284,14 +275,14 @@ fn terminal_fence_clears_uploads_and_refuses_the_old_lane() {
         );
     }
     assert!(!fixture.engine.has_commit_uploads_for_test());
-    let attempts = attempt_count(&fixture.state);
+    let attempts = bin_put_attempt_count(&fixture.state);
     assert!(matches!(
         fixture.drive(&lane, 81),
         Err(crate::CoordinationError::Fenced {
             recorded_generation: None
         })
     ));
-    assert_eq!(attempt_count(&fixture.state), attempts);
+    assert_eq!(bin_put_attempt_count(&fixture.state), attempts);
     assert!(!fixture.engine.has_commit_uploads_for_test());
 }
 
@@ -342,7 +333,7 @@ fn a_refused_second_construction_discards_retry_progress() {
             ));
         }
         assert_eq!(
-            attempt_count(&fixture.state),
+            bin_put_attempt_count(&fixture.state),
             if explicit_put { 2 } else { 1 }
         );
         assert!(!fixture.engine.has_commit_uploads_for_test());
@@ -407,7 +398,7 @@ fn metadata_read_failure_settles_confirmed_uploads_by_cause() {
                 crate::PublishError::Remote(actual)
             ))) if actual == error
         ));
-        assert_eq!(attempt_count(&fixture.state), 1);
+        assert_eq!(bin_put_attempt_count(&fixture.state), 1);
         fixture.construct_latched(72).unwrap();
         let state = fixture.state.lock().unwrap();
         let puts = &state.bin_puts.as_ref().unwrap().attempts;
@@ -456,10 +447,13 @@ fn bootstrap_status_failure_settles_confirmed_uploads_by_cause() {
             fixture.construct_latched(70),
             Err(crate::CoordinationError::Refused("SyncCommitBootstrap"))
         ));
-        assert_eq!(attempt_count(&fixture.state), 1);
+        assert_eq!(bin_put_attempt_count(&fixture.state), 1);
         assert_eq!(fixture.engine.has_commit_uploads_for_test(), retain);
         fixture.construct_latched(71).unwrap();
-        assert_eq!(attempt_count(&fixture.state), if retain { 1 } else { 2 });
+        assert_eq!(
+            bin_put_attempt_count(&fixture.state),
+            if retain { 1 } else { 2 }
+        );
     }
 }
 
@@ -475,7 +469,7 @@ fn a_fence_before_the_next_construction_discards_retry_progress() {
         fixture.construct_latched(71),
         Err(crate::CoordinationError::Fenced { .. })
     ));
-    assert_eq!(attempt_count(&fixture.state), 1);
+    assert_eq!(bin_put_attempt_count(&fixture.state), 1);
     assert!(!fixture.engine.has_commit_uploads_for_test());
 }
 
@@ -525,24 +519,10 @@ fn tree_with_one_bin_slot() -> PublishedTree {
     runtime.block_on(async {
         let volume = tree.volume.as_str();
         let remote = &tree.remote;
-        let index =
-            binmap::decode_binmap_index(&remote.get_meta(volume, &doc.binmap_index).await.unwrap())
-                .unwrap();
-        let mut bins =
-            binmap::decode_bin_table(&remote.get_meta(volume, &index.bin_table).await.unwrap())
-                .unwrap();
+        let (index, mut bins) = get_bin_table(remote, volume, &doc.binmap_index).await;
         let available = binmap::BIN_TABLE_MAX_BINS as usize - 1 - bins.len();
         bins.extend(crate::publish::full_bin_table().into_iter().take(available));
-        let table = binmap::encode_bin_table(&bins).unwrap();
-        let table_id = GrainId::of(&table);
-        remote.put_meta(volume, &table_id, table).await.unwrap();
-        let bytes =
-            binmap::encode_binmap_index(index.prefix_bits, table_id, &index.shards).unwrap();
-        doc.binmap_index = GrainId::of(&bytes);
-        remote
-            .put_meta(volume, &doc.binmap_index, bytes)
-            .await
-            .unwrap();
+        doc.binmap_index = put_bin_table(remote, volume, &index, &bins).await;
     });
     doc.parent = Some(parent);
     doc.seq += 1;
@@ -619,7 +599,7 @@ fn a_landing_resets_the_next_background_construction_to_large_bins() {
     let lane = fixture.construct_latched(71).unwrap();
     assert!(landed(&fixture.drive(&lane, 80)));
     assert!(!fixture.engine.has_commit_uploads_for_test());
-    let attempts = attempt_count(&fixture.state);
+    let attempts = bin_put_attempt_count(&fixture.state);
     let bytes = granary_core::testkit::fill(2, 8 * 1024 * 1024);
     fixture.close(fixture.dirty_with(&bytes));
     fixture.construct_latched(72).unwrap();

@@ -278,8 +278,9 @@ the server answers `503 unavailable` if none becomes available. A writable
 mount also reads back its registered roots (`GET /volume/<volume>/intent`). That
 request uses a read permit only while the server looks up the client's
 enrollment. It then takes one of eight places of its volume and keeps it until
-the volume's worker answers, so a volume that is busy with a publication does
-not use up the read permits. A slow enrollment lookup can still do so. The 5
+the size of the worker's answer is counted against the server's read memory, or
+the answer is dropped, so a volume that is busy with a publication does not use
+up the read permits. A slow enrollment lookup can still do so. The 5
 seconds cover the two waits together. The time of the lookup counts too, but the
 lookup has its own limit of 2 seconds and is not cut off. Once the 5 seconds are
 over, the request takes only a place that is free at once. Otherwise the answer is

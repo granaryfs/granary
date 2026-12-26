@@ -594,13 +594,6 @@ fn records_that_contradict_the_names_are_refused() {
             [true, true],
         ),
         (
-            "move identity or cycle",
-            vec![],
-            [renamed(b"a", b"a"), renamed(b"a", b"a/b")],
-            None,
-            [true, true],
-        ),
-        (
             "move to own parent",
             vec![],
             [renamed(b"a/b", b"a"), dir()],
@@ -781,8 +774,11 @@ fn records_that_contradict_the_names_are_refused() {
         }
     }
 
-    let events = crate::observe::tests::capture(crate::observe::LogFormat::Json, "trace", || {
+    without_write_failure(|| {
         for (what, records) in [
+            ("move onto itself", vec![renamed(b"a", b"a")]),
+            ("replace itself", vec![replaced(b"a", b"a")]),
+            ("move below itself", vec![renamed(b"a", b"a/b")]),
             (
                 "replace file with directory",
                 vec![file(), directory(b"d"), replaced(b"d", b"a")],
@@ -807,17 +803,7 @@ fn records_that_contradict_the_names_are_refused() {
         ] {
             assert_eq!(export(records), Err(Error::Journal), "{what}");
         }
-        // The writer refusal verifies that the subscriber records failures.
-        let _control = OverlayError::refused("stage missing");
     });
-    assert_eq!(
-        events
-            .iter()
-            .filter(|line| line.contains(r#""event":"op.failed""#))
-            .count(),
-        1,
-        "{events:?}"
-    );
 }
 
 #[test]

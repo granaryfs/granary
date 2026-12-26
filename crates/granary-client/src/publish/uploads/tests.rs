@@ -4,7 +4,8 @@
 use super::*;
 use crate::WritableAuthority as _;
 use crate::overlay_test_support::{
-    Authority, AuthorityState, BinPutFault, BinPuts, PublishedTree, paused_runtime, stamp,
+    Authority, AuthorityState, BinPutFault, BinPuts, PublishedTree, bin_put_attempt_count,
+    paused_runtime, stamp,
 };
 use crate::publish::{AcceptedManifest, Policy, RemoteState, accept_from_state};
 use crate::verified_grains::VerifiedGrains;
@@ -377,14 +378,7 @@ fn pruning_releases_accepted_entries_and_a_forgotten_piece_is_sent_again() {
         let uploads = Mutex::new(Uploads::default());
         let access = upload_access(&uploads);
         for replacement in ids[8..].chunks_exact(4) {
-            let before = state
-                .lock()
-                .unwrap()
-                .bin_puts
-                .as_ref()
-                .unwrap()
-                .attempts
-                .len();
+            let before = bin_put_attempt_count(&state);
             upload_bins(&remote, &source, &ids[..8], &[], tracked(&access), |_| {
                 Ok(())
             })
@@ -402,18 +396,7 @@ fn pruning_releases_accepted_entries_and_a_forgotten_piece_is_sent_again() {
                 assert_eq!(retained[0].id, ids[0]);
                 assert_eq!(records.accepted.len(), 2);
             }
-            assert_eq!(
-                state
-                    .lock()
-                    .unwrap()
-                    .bin_puts
-                    .as_ref()
-                    .unwrap()
-                    .attempts
-                    .len()
-                    - before,
-                2
-            );
+            assert_eq!(bin_put_attempt_count(&state) - before, 2);
             let base = super::super::shards::State::from_full(RemoteState::empty());
             let policy = Policy::default();
             let built =
@@ -472,16 +455,7 @@ fn exact_capacity_precedes_puts_and_existing_ordinals_supply_mappings() {
             Err(PublishError::EncodeBinmap(EncodeBinmapError::TooManyBins { count }))
                 if count == BIN_TABLE_MAX_BINS as usize + 1)
         );
-        assert!(
-            state
-                .lock()
-                .unwrap()
-                .bin_puts
-                .as_ref()
-                .unwrap()
-                .attempts
-                .is_empty()
-        );
+        assert_eq!(bin_put_attempt_count(&state), 0);
         bins.pop().unwrap();
         let seed = upload_bins(&remote, &source, &ids[..1], &[], tracked(&access), |_| {
             Ok(())
@@ -545,14 +519,7 @@ fn capacity_replans_small_or_remembered_bins_with_the_normal_target() {
             if remember {
                 ship(&ids[..1], &[]).await.unwrap();
             }
-            let before = state
-                .lock()
-                .unwrap()
-                .bin_puts
-                .as_ref()
-                .unwrap()
-                .attempts
-                .len();
+            let before = bin_put_attempt_count(&state);
             let uploaded = ship(&ids, &bins).await.unwrap();
             assert_eq!(uploaded.planned, 1);
             assert_eq!(uploaded.bins.len(), BIN_TABLE_MAX_BINS as usize);

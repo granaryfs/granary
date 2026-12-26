@@ -57,6 +57,19 @@ pub(crate) struct BinPuts {
     pub(crate) next_pause: Option<Arc<RangeReadPause>>,
 }
 
+/// Counts the traced bin PUT attempts, including unanswered requests.
+#[cfg(test)]
+pub(crate) fn bin_put_attempt_count(state: &Mutex<AuthorityState>) -> usize {
+    state
+        .lock()
+        .unwrap()
+        .bin_puts
+        .as_ref()
+        .unwrap()
+        .attempts
+        .len()
+}
+
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,

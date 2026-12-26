@@ -289,6 +289,28 @@ pub(crate) fn read_export(output: &Path) -> Copied {
     Copied { rows, files }
 }
 
+/// Runs `action` and checks that it reports no failed operation. One writer
+/// refusal made on purpose shows that such a report would be recorded.
+#[track_caller]
+fn without_write_failure<T>(action: impl FnOnce() -> T) -> T {
+    let mut output = None;
+    let events = crate::observe::tests::capture(crate::observe::LogFormat::Json, "trace", || {
+        output = Some(action());
+        let _control = OverlayError::refused("stage missing");
+    });
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|line| line.contains(r#""event":"op.failed""#))
+        .collect();
+    assert_eq!(failures.len(), 1, "{events:?}");
+    assert!(
+        failures[0].contains(r#""kind":"overlay_write""#)
+            && failures[0].contains(r#""class":"refused""#),
+        "{events:?}"
+    );
+    output.unwrap()
+}
+
 fn truncate(stage_id: u64, new_size: u64) -> Record {
     Record::Truncate { stage_id, new_size }
 }

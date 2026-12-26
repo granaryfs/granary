@@ -247,7 +247,7 @@ type ShrinkReply = std::sync::mpsc::Receiver<Result<(u64, u32, u64), fuser::Errn
 /// Opens `retry` and asks for a truncate that has to wait, through the handle
 /// or by name. Returns the inode, the open handle and the waiting file's
 /// identity.
-fn wait_to_shrink(fs: &GranaryFs<MutableBackend>, by_handle: bool) -> (INodeNo, FileHandle, u64) {
+fn defer_shrink(fs: &GranaryFs<MutableBackend>, by_handle: bool) -> (INodeNo, FileHandle, u64) {
     let (ino, fh) = view::open_file(fs, 1, b"retry");
     let ino = INodeNo(ino);
     fs.write_overlay(ino, fh, 0, b"retained").unwrap();
@@ -294,7 +294,7 @@ fn pending_setattr(
     fs: &GranaryFs<MutableBackend>,
     replace: bool,
 ) -> (crate::SyncCompletion, ShrinkReply) {
-    let (ino, _, inode) = wait_to_shrink(fs, false);
+    let (ino, _, inode) = defer_shrink(fs, false);
     let path = vec![Name::new(b"retry".to_vec()).unwrap()];
     if replace {
         view::with(fs, |inner| {
@@ -354,7 +354,7 @@ fn detach(fs: &GranaryFs<MutableBackend>, replaced: bool) {
 fn pending_setattr_by_name_is_stale_for_a_replaced_file_and_missing_for_an_unlinked_one() {
     for (replaced, admitted) in [(true, false), (true, true), (false, false), (false, true)] {
         let fs = bound_adapter();
-        let (ino, fh, inode) = wait_to_shrink(&fs, false);
+        let (ino, fh, inode) = defer_shrink(&fs, false);
         fs.release_handle(fh, HandleKind::File).unwrap();
         if !admitted {
             detach(&fs, replaced);
@@ -387,7 +387,7 @@ fn pending_setattr_by_name_is_stale_for_a_replaced_file_and_missing_for_an_unlin
 fn pending_setattr_by_handle_completes_on_the_open_file() {
     for (replaced, admitted) in [(true, false), (true, true), (false, false), (false, true)] {
         let fs = bound_adapter();
-        let (ino, fh, object) = wait_to_shrink(&fs, true);
+        let (ino, fh, object) = defer_shrink(&fs, true);
         if !admitted {
             detach(&fs, replaced);
         }

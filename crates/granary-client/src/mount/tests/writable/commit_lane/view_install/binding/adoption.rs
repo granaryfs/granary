@@ -6,6 +6,7 @@
 //! and closes, the install itself, and a restart after a cut at each step.
 
 use super::*;
+use crate::overlay_test_support::{get_bin_table, put_bin_table};
 use crate::sync::Adopted;
 use crate::writable_store::sync_engine::AdoptionHold;
 
@@ -615,21 +616,13 @@ fn publish_with_fifo(tree: &PublishedTree, runtime: &tokio::runtime::Runtime, se
     let digest = *GrainId::of(&bin).digest();
     runtime.block_on(async {
         remote.put_bin(&digest, bin).await.unwrap();
-        let index =
-            binmap::decode_binmap_index(&remote.get_meta(volume, &doc.binmap_index).await.unwrap())
-                .unwrap();
-        let mut bins =
-            binmap::decode_bin_table(&remote.get_meta(volume, &index.bin_table).await.unwrap())
-                .unwrap();
+        let (mut index, mut bins) = get_bin_table(&remote, volume, &doc.binmap_index).await;
         let ordinal = u32::try_from(bins.len()).unwrap();
         bins.push(digest);
-        let table = binmap::encode_bin_table(&bins).unwrap();
-        let table_id = GrainId::of(&table);
-        remote.put_meta(volume, &table_id, table).await.unwrap();
-        let mut shards = index.shards.clone();
         let at = binmap::shard_for(&id, index.prefix_bits);
         let mut shard =
-            binmap::decode_shard(&remote.get_meta(volume, &shards[at]).await.unwrap()).unwrap();
+            binmap::decode_shard(&remote.get_meta(volume, &index.shards[at]).await.unwrap())
+                .unwrap();
         shard.push(binmap::ShardEntry {
             id,
             bin_ordinal: ordinal,
@@ -638,15 +631,12 @@ fn publish_with_fifo(tree: &PublishedTree, runtime: &tokio::runtime::Runtime, se
         });
         shard.sort_by_key(|entry| entry.id);
         let bytes = binmap::encode_shard(&shard).unwrap();
-        shards[at] = GrainId::of(&bytes);
-        remote.put_meta(volume, &shards[at], bytes).await.unwrap();
-        let index_bytes =
-            binmap::encode_binmap_index(index.prefix_bits, table_id, &shards).unwrap();
-        doc.binmap_index = GrainId::of(&index_bytes);
+        index.shards[at] = GrainId::of(&bytes);
         remote
-            .put_meta(volume, &doc.binmap_index, index_bytes)
+            .put_meta(volume, &index.shards[at], bytes)
             .await
             .unwrap();
+        doc.binmap_index = put_bin_table(&remote, volume, &index, &bins).await;
     });
     doc.manifest_root = id;
     doc.parent = Some(parent);

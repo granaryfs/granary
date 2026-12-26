@@ -20,6 +20,24 @@ fn plan_frame(comp_len: u32, unpacked_len: u32) -> FramePlan {
     }
 }
 
+/// A frame of few compressed bytes whose decompressed size does not divide the
+/// bin target, and how many such frames fit under it.
+fn frame_not_dividing_unpacked_target() -> (FramePlan, usize) {
+    // One byte under maximal: 128 of these are 128 bytes under the
+    // target and 129 are 8 MiB over it, so the target falls strictly
+    // between two frame counts.
+    let unpacked_len = GRAIN_UNPACKED_MAX - 1;
+    let per_bin = usize::try_from(BIN_UNPACKED_TARGET_BYTES / u64::from(unpacked_len)).unwrap();
+    assert!(per_bin > 1, "the target must hold more than one grain");
+    let fits = per_bin as u64 * u64::from(unpacked_len);
+    assert!(
+        fits < BIN_UNPACKED_TARGET_BYTES,
+        "the row needs a size the target does not divide, or the \
+         post-add form it exists to refuse fires at the same frame"
+    );
+    (plan_frame(200, unpacked_len), per_bin)
+}
+
 fn frame(seed: u64, payload_len: u32) -> Vec<u8> {
     let mut f = encode_frame_header(payload_len)
         .unwrap_or_else(|e| panic!("{e}"))
@@ -315,20 +333,7 @@ fn planner_splits_on_target_and_count() {
 /// refuse. One byte under maximal is enough to separate them.
 #[test]
 fn planner_closes_on_the_declared_decompressed_target() {
-    // One byte under maximal: 128 of these are 128 bytes under the
-    // target and 129 are 8 MiB over it, so the target falls strictly
-    // between two frame counts.
-    let unpacked_len = GRAIN_UNPACKED_MAX - 1;
-    let per_bin =
-        usize::try_from(BIN_UNPACKED_TARGET_BYTES / u64::from(unpacked_len)).unwrap_or(usize::MAX);
-    assert!(per_bin > 1, "the target must hold more than one grain");
-    let fits = per_bin as u64 * u64::from(unpacked_len);
-    assert!(
-        fits < BIN_UNPACKED_TARGET_BYTES,
-        "the row needs a size the target does not divide, or the \
-         post-add form it exists to refuse fires at the same frame"
-    );
-    let grain = plan_frame(200, unpacked_len);
+    let (grain, per_bin) = frame_not_dividing_unpacked_target();
 
     // As many as fit: ONE bin.
     let at = vec![grain; per_bin];
@@ -351,7 +356,7 @@ fn planner_closes_on_the_declared_decompressed_target() {
     let many = vec![grain; per_bin * 3 + 1];
     let plans = plan_bins(&many).unwrap_or_else(|e| panic!("{e}"));
     for plan in &plans {
-        let declared = plan.len() as u64 * u64::from(unpacked_len);
+        let declared = plan.len() as u64 * u64::from(grain.unpacked_len);
         assert!(
             declared <= BIN_UNPACKED_TARGET_BYTES,
             "a planned bin declares {declared} bytes, past the \
@@ -451,10 +456,8 @@ fn retry_plans_split_at_each_limit() {
         Ok(vec![0..count, count..count + 1])
     );
 
-    // The target lies strictly between two frame counts.
-    let unpacked_len = GRAIN_UNPACKED_MAX - 1;
-    let count = usize::try_from(BIN_UNPACKED_TARGET_BYTES / u64::from(unpacked_len)).unwrap();
-    let compressible = vec![plan_frame(200, unpacked_len); count + 1];
+    let (grain, count) = frame_not_dividing_unpacked_target();
+    let compressible = vec![grain; count + 1];
     assert_eq!(
         plan_retry_bins(&compressible),
         Ok(vec![0..count, count..count + 1])

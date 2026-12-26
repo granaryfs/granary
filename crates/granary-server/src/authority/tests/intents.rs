@@ -214,6 +214,7 @@ pub(crate) async fn initialise_and_enroll(
 }
 
 /// Assert the status and the error token of `outcome`.
+#[track_caller]
 fn check(outcome: &crate::wire::Outcome, status: u16, token: Option<ErrorToken>) {
     assert_eq!(
         (outcome.status().as_u16(), outcome.error()),
