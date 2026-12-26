@@ -21,6 +21,13 @@ field then or pass `MountOptions` to `MountSession::open`. See
 [Operating a mount](operating-a-mount.md#manifest-prefetch) for remount
 and rollback instructions.
 
+On a writable mount a file's time now moves when the file changes, so `make`,
+`rsync` and `git` see the change. New files, directories whose entries change
+and files that another writer changed get a new time too. Until now every
+local change kept the time of the published version. See
+[File times on a writable mount](operating-a-mount.md#file-times-on-a-writable-mount)
+for the limits, among them: after a remount, build from clean.
+
 The CLI no longer reads `GRANARY_BENCH_MANIFEST_PREFETCH`. Use the
 explicit opt-out to measure a prefetch-off baseline.
 

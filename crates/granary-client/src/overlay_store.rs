@@ -28,6 +28,8 @@ mod residual_inventory;
 mod residual_validation;
 mod snapshot;
 mod state;
+mod times;
+pub(crate) use times::start_time;
 #[cfg(test)]
 pub(crate) mod tests;
 mod unmerged;
@@ -64,8 +66,8 @@ pub(crate) use recovery::{
     remove_interrupted_journal_temporary, scan_journal_clean, scan_journal_condition, settle_area,
     settle_area_at,
 };
-pub use replacement::ReplacementPlan;
 pub(crate) use replacement::scan_clean;
+pub use replacement::{PathChange, ReplacementPlan, ViewChange};
 pub(crate) use residual::{ResidualAnchors, ResidualSnapshot};
 pub(crate) use residual_inventory::{
     RESIDUAL_PREFLIGHT_WORKSPACE_BYTES, ResidualInventory, inventory,
@@ -74,7 +76,7 @@ pub(crate) use residual_validation::validate_residual_sources;
 pub(crate) use snapshot::ShutdownWork;
 pub use snapshot::{CapturedFile, CapturedPart, CapturedRange, SyncBoundary, SyncTarget};
 use state::Namespace;
-pub(crate) use state::validate_tree_paths;
+pub(crate) use state::{ROOT_INODE, validate_tree_paths};
 
 #[cfg(test)]
 pub(crate) mod work;
@@ -382,31 +384,6 @@ pub struct LandedProof {
     pub entries: Vec<OverlayEntry>,
 }
 
-/// The identities a replacement did not carry from the view it replaced.
-///
-/// A path keeps its overlay inode only when its identity is unchanged:
-/// the same kind discriminant, and the same stage, or a retired stage whose
-/// captured version is what landed, or the same kind and exec bit.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ViewChange {
-    /// Sorted by path: every new path given a fresh inode, and every old path
-    /// absent from the new view whose ancestors are not listed themselves.
-    pub paths: Vec<PathChange>,
-    /// Each old inode the replacement did not carry, with its old entry,
-    /// including every entry under a removed directory.
-    pub retired: BTreeMap<u64, OverlayEntry>,
-}
-
-/// One path whose identity a replacement changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PathChange {
-    pub path: Vec<Name>,
-    /// The old view's inode at this path, if it had an entry there.
-    pub old: Option<u64>,
-    /// The fresh inode, or `None` where the new view has no entry here.
-    pub new: Option<u64>,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OverlaySummary {
     pub charged_bytes: u64,
@@ -647,6 +624,7 @@ pub struct OverlayStore<P: OverlayIo = OverlayDisk> {
     refusals: crate::local_report::RefusalWarningLimit,
     path_refusals: crate::local_report::RefusalWarningLimit<(Vec<Name>, JournalPathLimit)>,
     cap_retry: crate::local_report::CapRetry,
+    times: times::ChangeTimes,
 }
 
 /// The room left when a commit was refused for it, and when the coalescer
@@ -1579,6 +1557,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             return Err(OverlayError::refused("namespace record kind"));
         }
         let seq = self.append(&record)?;
+        self.stamp_names(&record);
         self.update_summary()?;
         self.note_dirty_mutation(seq);
         Ok(seq)
@@ -1779,6 +1758,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             kind: codec::CreateKind::File { exec, stage_id: id },
         };
         self.prepare_stage(&record, id, 0, None)?;
+        self.stamp_names(&record);
         Ok(id)
     }
     /// # Errors
@@ -2146,7 +2126,8 @@ impl<P: OverlayIo> OverlayStore<P> {
             return Err(OverlayError::refused("write extent bound"));
         }
         self.check_journal_version()?;
-        let size = self.accessible_stage(id)?.size;
+        let stage = self.accessible_stage(id)?;
+        let (size, inode) = (stage.size, stage.inode);
         let record = Record::WriteExtent {
             stage_id: id,
             offset,
@@ -2190,6 +2171,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                     0,
                 )?;
             }
+            self.times.stamp([inode]);
             self.update_summary()?;
             self.note_dirty_mutation(seq);
             Ok::<(), OverlayError>(())
@@ -2245,7 +2227,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         if stage.captures.values().any(|floor| size < *floor) {
             return Err(OverlayError::PendingShrink);
         }
-        let previous = stage.size;
+        let (previous, inode) = (stage.size, stage.inode);
         let record = Record::Truncate {
             stage_id: id,
             new_size: size,
@@ -2256,6 +2238,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.header(id)?;
         let result = (|| {
             let seq = self.append_effect(&record, &fragments, true)?;
+            self.times.stamp([inode]);
             if size > previous {
                 dense_zero(&mut self.io, &self.faults, &path, previous, size)?;
             } else {

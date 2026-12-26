@@ -14,6 +14,7 @@ use crate::overlay_store::{
 };
 use granary_core::hash::GrainId;
 use granary_core::overlay_journal::{Location, Record};
+use granary_core::sheaf::Timestamp;
 
 pub struct WritableOverlay<'a, P: OverlayIo> {
     pub(super) overlay: &'a mut OverlayStore<P>,
@@ -374,6 +375,11 @@ impl<P: OverlayIo> WritableOverlay<'_, P> {
     ) -> Result<OverlayQuery<Option<OverlayEntry>>, OverlayError> {
         self.run(|o, s, p| o.query_inode_change(s, p, expected))
     }
+    /// When `inode` last changed through this mount, if it did. Asked in the
+    /// transaction whose query admitted the inode, it belongs to that answer.
+    pub(crate) fn modified(&self, inode: u64) -> Option<Timestamp> {
+        self.overlay.modified(inode)
+    }
     pub(crate) fn query_stage_size(&mut self, stage: u64) -> Result<u64, OverlayError> {
         self.run(|o, s, p| o.query_stage_size(s, p, stage))
     }
@@ -550,6 +556,26 @@ impl<P: OverlayIo> WritableStore<P> {
         overlay.install_coalescer(self.coalesce_clock.clone(), self.coalesce_wake.clone());
         self.bundle_overlay = overlay.bundle_projection();
         self.overlay = Some(overlay);
+    }
+
+    /// Record the times of the changes the opened overlay accepts from now on.
+    /// `start` is the time every file shows now.
+    pub(crate) fn start_times(
+        &mut self,
+        clock: std::sync::Arc<dyn granary_core::clock::Clock>,
+        start: Timestamp,
+    ) {
+        if let Some(overlay) = &mut self.overlay {
+            overlay.start_times(clock, start);
+        }
+    }
+
+    /// Give an installed view's `change` its time, in the acquisition that
+    /// installed it. `signed` is the installed version's signed time.
+    pub(crate) fn stamp_view_change(&mut self, change: &mut crate::ViewChange, signed: Timestamp) {
+        if let Some(overlay) = &mut self.overlay {
+            overlay.stamp_view_change(change, signed);
+        }
     }
 
     pub(crate) fn overlay_bundle(&self) -> Result<BundleOverlay, BundleRefusal> {

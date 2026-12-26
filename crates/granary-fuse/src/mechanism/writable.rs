@@ -135,6 +135,7 @@ impl MountBackend for Backend {
                         exec,
                         size: if kind == NodeKind::Dir { 4096 } else { 0 },
                         stage: None,
+                        modified: None,
                     },
                 );
                 "create"
@@ -150,6 +151,7 @@ impl MountBackend for Backend {
                         exec: false,
                         size: u64::from(target.wire_len()),
                         stage: None,
+                        modified: None,
                     },
                 );
                 "symlink"
@@ -239,6 +241,7 @@ fn fixture() -> (Snapshot, Backend, Arc<Mutex<Vec<&'static str>>>) {
                 size,
                 exec: false,
                 stage: None,
+                modified: None,
             },
         );
     }

@@ -129,6 +129,8 @@ pub struct OverlayNode {
     pub size: u64,
     pub exec: bool,
     pub stage: Option<u64>,
+    /// When it last changed through this mount, if it did.
+    pub modified: Option<granary_core::sheaf::Timestamp>,
 }
 
 #[cfg(test)]
@@ -151,6 +153,7 @@ impl Clone for OverlayNode {
             size: self.size,
             exec: self.exec,
             stage: self.stage,
+            modified: self.modified,
         }
     }
 }

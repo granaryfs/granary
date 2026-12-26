@@ -1007,6 +1007,9 @@ struct OpenObject {
     /// landing gave its path another identity: it keeps reading what it
     /// opened, and refuses every change as stale.
     replaced: Option<std::sync::Arc<crate::writable_store::ViewContext>>,
+    /// When the object last changed through this mount, as of its last
+    /// refresh, or of its replacement.
+    modified: Option<granary_core::sheaf::Timestamp>,
 }
 
 impl OpenObject {
@@ -1383,30 +1386,9 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
         &mut self,
     ) -> Result<Vec<granary_fuse::OverlayNode>, granary_fuse::WriteError> {
         self.check_mount_view()?;
-        let entries = self.nodes()?;
-        let mut nodes = vec![granary_fuse::OverlayNode {
-            path: Vec::new(),
-            kind: granary_vfs::NodeKind::Dir,
-            size: 4096,
-            exec: false,
-            stage: None,
-        }];
-        nodes.extend(entries.into_iter().map(|entry| granary_fuse::OverlayNode {
-            path: entry.path,
-            kind: match entry.kind {
-                OverlayKind::File { .. } => granary_vfs::NodeKind::File,
-                OverlayKind::Directory => granary_vfs::NodeKind::Dir,
-                OverlayKind::Symlink { .. } => granary_vfs::NodeKind::Symlink,
-            },
-            size: match entry.kind {
-                OverlayKind::Directory => 4096,
-                OverlayKind::Symlink { target } => u64::from(target.wire_len()),
-                OverlayKind::File { .. } => entry.size,
-            },
-            exec: entry.exec,
-            stage: entry.stage_id,
-        }));
-        Ok(nodes)
+        self.mediator
+            .overlay_transaction(mediated_nodes)
+            .map_err(|error| write_error(&error))
     }
 
     fn overlay_capacity(
@@ -1486,6 +1468,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
                 stage_holds,
                 attached: true,
                 replaced: None,
+                modified: None,
             },
         );
         Ok(Some(id))
@@ -1521,6 +1504,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
             size: held.node.size,
             exec: held.node.exec,
             stage: held.node.stage_id,
+            modified: held.modified,
         })
     }
 
@@ -1771,17 +1755,20 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
         }
         // Compare the owned result with authority even after a metadata-only
         // effect; the comparison also admits readiness and index consistency.
-        if let Some(current) = self
+        let (query, modified) = self
             .mediator
-            .overlay_transaction(|overlay| overlay.query_inode_change(&node))
-            .map_err(|error| write_error(&error))
-            .and_then(query_value)?
-        {
+            .overlay_transaction(|overlay| {
+                let query = overlay.query_inode_change(&node)?;
+                Ok((query, overlay.modified(node.inode)))
+            })
+            .map_err(|error| write_error(&error))?;
+        if let Some(current) = query_value(query)? {
             node = current;
         }
         Ok(query_metadata(crate::overlay_store::OverlayQueryEntry {
             entry: Some(node),
             nlink: 1,
+            modified,
         }))
     }
     fn overlay_mutate(
@@ -2297,8 +2284,12 @@ where
     let mut prepared = session.pre.doc.clone();
     let base_seq = prepared.seq;
     let pin_nodes = session.pre.nodes.clone();
-    let snapshot = session
+    let mut snapshot = session
         .snapshot(input.policy)
+        .map_err(|_| invalid("WritableSnapshotRefused"))?;
+    let start_time = crate::overlay_store::start_time(snapshot.timestamp(), clock);
+    snapshot
+        .set_shown_time(start_time)
         .map_err(|_| invalid("WritableSnapshotRefused"))?;
     let base = overlay_base(&snapshot)?;
     let pin_files = pinned_files(&snapshot, &base)?;
@@ -2391,6 +2382,7 @@ where
     mediator.bind_mount(std::sync::Arc::new(finish::session_view(
         &session, pin_nodes, pin_files,
     )));
+    mediator.start_times(std::sync::Arc::new(clock.clone()), start_time);
     // Nothing below can fail: only a start that succeeds warns.
     mediator.warn_if_tree_above_cap();
     Ok(WritableReadiness {
@@ -2965,10 +2957,19 @@ fn mediated_capacity<P: OverlayIo>(
     overlay.observation()
 }
 
-fn mediated_entries<P: OverlayIo>(
+/// The root and every entry, from one observation.
+fn mediated_nodes<P: OverlayIo>(
     overlay: &mut crate::WritableOverlay<'_, P>,
-) -> Result<Vec<OverlayEntry>, OverlayError> {
-    overlay.entries()
+) -> Result<Vec<granary_fuse::OverlayNode>, OverlayError> {
+    let entries = overlay.entries()?;
+    let mut nodes = vec![root_node(
+        overlay.modified(crate::overlay_store::ROOT_INODE),
+    )];
+    nodes.extend(entries.into_iter().map(|entry| {
+        let modified = overlay.modified(entry.inode);
+        overlay_node(entry, modified)
+    }));
+    Ok(nodes)
 }
 
 pub(crate) fn write_error(error: &CoordinationError) -> granary_fuse::WriteError {
@@ -3048,17 +3049,14 @@ fn query_value<T>(
 }
 
 fn query_metadata(query: crate::overlay_store::OverlayQueryEntry) -> granary_fuse::OverlayMetadata {
-    let inode = query.entry.as_ref().map_or(0, |entry| entry.inode);
+    let inode = query
+        .entry
+        .as_ref()
+        .map_or(crate::overlay_store::ROOT_INODE, |entry| entry.inode);
     let node = if let Some(entry) = query.entry {
-        overlay_node(entry)
+        overlay_node(entry, query.modified)
     } else {
-        granary_fuse::OverlayNode {
-            path: Vec::new(),
-            kind: granary_vfs::NodeKind::Dir,
-            size: 4096,
-            exec: false,
-            stage: None,
-        }
+        root_node(query.modified)
     };
     granary_fuse::OverlayMetadata {
         inode,
@@ -3067,7 +3065,23 @@ fn query_metadata(query: crate::overlay_store::OverlayQueryEntry) -> granary_fus
     }
 }
 
-fn overlay_node(entry: OverlayEntry) -> granary_fuse::OverlayNode {
+/// The root directory, which has no entry.
+fn root_node(modified: Option<granary_core::sheaf::Timestamp>) -> granary_fuse::OverlayNode {
+    granary_fuse::OverlayNode {
+        path: Vec::new(),
+        kind: granary_vfs::NodeKind::Dir,
+        size: 4096,
+        exec: false,
+        stage: None,
+        modified,
+    }
+}
+
+/// `entry` as the adapter shows it, last changed at `modified`.
+fn overlay_node(
+    entry: OverlayEntry,
+    modified: Option<granary_core::sheaf::Timestamp>,
+) -> granary_fuse::OverlayNode {
     let (kind, size) = match entry.kind {
         OverlayKind::File { .. } => (granary_vfs::NodeKind::File, entry.size),
         OverlayKind::Directory => (granary_vfs::NodeKind::Dir, 4096),
@@ -3081,6 +3095,7 @@ fn overlay_node(entry: OverlayEntry) -> granary_fuse::OverlayNode {
         size,
         exec: entry.exec,
         stage: entry.stage_id,
+        modified,
     }
 }
 
@@ -3313,18 +3328,21 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
             .get(&object)
             .ok_or(granary_fuse::WriteError::Missing)?
             .held_stage();
-        let (query, detached_size) = self
+        let (query, detached_size, modified) = self
             .mediator
             .overlay_transaction(|overlay| {
                 let query = overlay.query_inode(object)?;
                 let size = detached_size(overlay, &query, stage)?;
-                Ok((query, size))
+                Ok((query, size, overlay.modified(object)))
             })
             .map_err(|error| write_error(&error))?;
         let held = self
             .objects
             .get_mut(&object)
             .ok_or(granary_fuse::WriteError::Missing)?;
+        if held.replaced.is_none() {
+            held.modified = modified;
+        }
         if matches!(query, crate::overlay_store::OverlayQuery::Missing) {
             held.detach(detached_size);
         } else if held.attached {
@@ -3489,12 +3507,6 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
             held.node.exec = exec;
         }
         Ok(())
-    }
-
-    fn nodes(&mut self) -> Result<Vec<OverlayEntry>, granary_fuse::WriteError> {
-        self.mediator
-            .overlay_transaction(mediated_entries)
-            .map_err(|error| write_error(&error))
     }
 
     fn view_error(&mut self, error: &CoordinationError) -> granary_fuse::WriteError {

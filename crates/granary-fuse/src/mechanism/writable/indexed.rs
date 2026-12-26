@@ -31,6 +31,7 @@ fn wide_fixture() -> (Snapshot, Backend) {
                 size: 0,
                 exec: false,
                 stage: None,
+                modified: None,
             },
         );
     }

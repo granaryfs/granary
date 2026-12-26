@@ -95,7 +95,7 @@ impl Snapshot {
             size,
             blocks: size.div_ceil(STAT_BLOCK_UNIT),
             blksize: ATTR_BLOCK_SIZE,
-            time: self.timestamp(),
+            time: self.shown_time(),
         })
     }
 

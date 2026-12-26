@@ -11,6 +11,7 @@ fn query(f: &mut Fixture, callback: Callback, inode: u64) -> Result<(), OverlayE
     let expected = OverlayQueryEntry {
         entry: f.overlay.namespace.entries.get(&path).cloned(),
         nlink: 1,
+        modified: None,
     };
     let answer = match callback {
         Callback::Lookup => {

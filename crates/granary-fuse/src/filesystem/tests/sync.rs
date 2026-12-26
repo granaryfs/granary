@@ -240,8 +240,9 @@ fn pending_setattr_invalid_modes_never_reach_retry() {
     }
 }
 
-/// The size and link count in the reply to a truncate.
-type ShrinkReply = std::sync::mpsc::Receiver<Result<(u64, u32), fuser::Errno>>;
+/// The size, the link count and the time, in seconds after the mount's start,
+/// in the reply to a truncate.
+type ShrinkReply = std::sync::mpsc::Receiver<Result<(u64, u32, u64), fuser::Errno>>;
 
 /// Opens `retry` and asks for a truncate that has to wait, through the handle
 /// or by name. Returns the inode, the open handle and the waiting file's
@@ -265,12 +266,16 @@ fn resume_shrink(
     inode: u64,
 ) -> ShrinkReply {
     let (send, reply) = std::sync::mpsc::channel();
+    let start = fs.mount_time;
     let retry = super::super::sync::SetattrRetry {
         inode,
         observation: None,
     };
     fs.resume_setattr_with(ino, fh, None, Some(0), retry, move |result| {
-        let _ = send.send(result.map(|attr| (attr.size, attr.nlink)));
+        let _ = send.send(result.map(|attr| {
+            let time = attr.host_time().duration_since(start).unwrap();
+            (attr.size, attr.nlink, time.as_secs())
+        }));
     });
     reply
 }
@@ -283,7 +288,8 @@ fn take_completion(fs: &GranaryFs<MutableBackend>) -> crate::SyncCompletion {
     })
 }
 
-/// Defers a path shrink and models its effect or a replacement at that path.
+/// Defers a path shrink and models its effect, seven seconds after the mount's
+/// start, or a replacement at that path.
 fn pending_setattr(
     fs: &GranaryFs<MutableBackend>,
     replace: bool,
@@ -297,12 +303,15 @@ fn pending_setattr(
             node.size = 77;
         });
     }
+    let changed = view::after_start(fs, 7);
     let reply = resume_shrink(fs, ino, None, inode);
     view::with(fs, |inner| {
         let backend = &mut inner.backend;
         assert_eq!(backend.shrink_requests.last().unwrap().inode, inode);
         if !replace {
-            backend.nodes.get_mut(&path).unwrap().size = 0;
+            let node = backend.nodes.get_mut(&path).unwrap();
+            node.size = 0;
+            node.modified = Some(changed);
         }
     });
     (take_completion(fs), reply)
@@ -320,7 +329,7 @@ fn pending_setattr_keeps_identity_through_admission_and_final_attributes() {
             if replace {
                 Err(fuser::Errno::ESTALE)
             } else {
-                Ok((0, 1))
+                Ok((0, 1, 7))
             },
             "replace={replace}"
         );
@@ -382,6 +391,7 @@ fn pending_setattr_by_handle_completes_on_the_open_file() {
         if !admitted {
             detach(&fs, replaced);
         }
+        let changed = view::after_start(&fs, 7);
         let reply = resume_shrink(&fs, ino, Some(fh), object);
         if admitted {
             detach(&fs, replaced);
@@ -392,13 +402,15 @@ fn pending_setattr_by_handle_completes_on_the_open_file() {
             assert_eq!((request.object, request.size), (Some(object), 0));
             // The shrink takes effect on the open file, which has no name.
             backend.nodes.retain(|_, node| node.stage != Some(object));
-            backend.objects.get_mut(&object).unwrap().0.size = 0;
+            let node = &mut backend.objects.get_mut(&object).unwrap().0;
+            node.size = 0;
+            node.modified = Some(changed);
         });
         let completion = take_completion(&fs);
         std::thread::spawn(move || completion(Ok(())));
         assert_eq!(
             reply.recv_timeout(view::BOUND).unwrap(),
-            Ok((0, 0)),
+            Ok((0, 0, 7)),
             "replaced={replaced}, admitted={admitted}"
         );
     }
@@ -424,7 +436,7 @@ fn pending_setattr_waits_for_preparation_before_refreshing_attributes() {
     let wait = prepared.recv_timeout(view::BOUND * 2).unwrap();
     assert_eq!(
         (reply.recv_timeout(view::BOUND), wait),
-        (Ok(Ok((0, 1))), Ok(()))
+        (Ok(Ok((0, 1, 7))), Ok(()))
     );
 }
 

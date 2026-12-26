@@ -743,6 +743,7 @@ fn displaced_metadata_covers_the_retired_descendants_of_a_replaced_directory() {
     let file = OverlayKind::File {
         content: Some(GrainId::of(b"held")),
     };
+    let edited = granary_core::root::Timestamp { secs: 5, nanos: 6 };
     let change = ViewChange {
         paths: vec![PathChange {
             path: name("d"),
@@ -755,20 +756,20 @@ fn displaced_metadata_covers_the_retired_descendants_of_a_replaced_directory() {
             (9, entry("d/e/f", 9, file, 11)),
         ]
         .into(),
+        modified: [(8, edited)].into(),
+        time: None,
     };
     let displaced = displaced(&change);
     let node = |path: &str| {
-        displaced
-            .get(&path_key(&name(path)))
-            .map(|entry| super::super::overlay_node((*entry).clone()))
-            .map(|node| (node.kind, node.size))
+        displaced_node(&change, &displaced, &path_key(&name(path)))
+            .map(|node| (node.kind, node.size, node.modified))
     };
     assert_eq!(
         (node("d"), node("d/c"), node("d/e/f"), node("g")),
         (
-            Some((granary_vfs::NodeKind::Dir, 4096)),
-            Some((granary_vfs::NodeKind::File, 5)),
-            Some((granary_vfs::NodeKind::File, 11)),
+            Some((granary_vfs::NodeKind::Dir, 4096, None)),
+            Some((granary_vfs::NodeKind::File, 5, Some(edited))),
+            Some((granary_vfs::NodeKind::File, 11, None)),
             None
         )
     );

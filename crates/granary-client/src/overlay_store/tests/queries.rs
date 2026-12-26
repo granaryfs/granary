@@ -110,6 +110,7 @@ fn indexed_queries_match_primary_oracle_and_all_pages() {
         let expected = OverlayQueryEntry {
             entry: Some(entry.clone()),
             nlink: oracle_nlink(&f, path),
+            modified: None,
         };
         assert_eq!(
             f.overlay.query_path(&f.store, &f.owner, path).unwrap(),

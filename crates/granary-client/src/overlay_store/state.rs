@@ -300,6 +300,10 @@ impl Clone for Namespace {
     }
 }
 
+/// Stands for the mount's root directory, which has no entry. No entry gets it:
+/// [`Namespace::assign_inode`] refuses it.
+pub(crate) const ROOT_INODE: u64 = 0;
+
 pub(super) fn path(at: &granary_core::overlay_journal::Location) -> Vec<Name> {
     let mut path = at.parent.names().to_vec();
     path.push(at.name.clone());
@@ -311,9 +315,14 @@ impl Namespace {
         u64::MAX.saturating_sub(self.next_inode)
     }
 
+    /// Whether an entry has `inode`.
+    pub(super) fn is_named(&self, inode: u64) -> bool {
+        self.inverse.contains_key(&inode)
+    }
+
     pub(super) fn assign_inode(&mut self, p: &[Name], inode: u64) -> Result<(), OverlayError> {
         let next = inode.checked_add(1).ok_or_else(OverlayError::poisoned)?;
-        if inode == 0 || self.inverse.get(&inode).is_some_and(|old| old != p) {
+        if inode == ROOT_INODE || self.inverse.get(&inode).is_some_and(|old| old != p) {
             return Err(OverlayError::poisoned());
         }
         let entry = self.entries.get_mut(p).ok_or_else(OverlayError::poisoned)?;

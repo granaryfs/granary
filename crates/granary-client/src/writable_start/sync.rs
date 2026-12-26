@@ -1805,8 +1805,8 @@ where
 }
 
 /// What an install's result leaves under the gate: a switched view re-keys
-/// what changed, at the root's `time`, which an installed verdict converted;
-/// a closed view collects its open inodes to revoke.
+/// what changed, at the time the install gave it, or at the root's `time` if
+/// it gave none; a closed view collects its open inodes to revoke.
 fn gate_outcome(
     result: Result<crate::ViewChange, ViewInstallError>,
     adapter: &mut granary_fuse::ViewAdapter<'_>,
@@ -1814,7 +1814,8 @@ fn gate_outcome(
 ) -> GateOutcome {
     match result {
         Ok(change) => {
-            if let Some(time) = time {
+            let given = change.time.and_then(granary_fuse::kernel_time);
+            if let Some(time) = given.or(time) {
                 rekey(adapter, &change, time);
             }
             (Ok(Adopted::Installed), None)
@@ -1836,8 +1837,8 @@ pub(crate) fn send_revocation<R, P: OverlayIo>(gate: &dyn ViewGate<R, P>, inodes
     }
 }
 
-/// Give each changed path a fresh kernel identity, the new view's `time`,
-/// and the metadata its retired entry held for a resident inode under it.
+/// Give each changed path a fresh kernel identity and `time`, and the
+/// metadata its retired entry held for a resident inode under it.
 fn rekey(
     adapter: &mut granary_fuse::ViewAdapter<'_>,
     change: &crate::ViewChange,
@@ -1851,13 +1852,20 @@ fn rekey(
     let displaced = displaced(change);
     adapter.rekey(
         &paths,
-        &|path| {
-            displaced
-                .get(path)
-                .map(|entry| super::overlay_node((*entry).clone()))
-        },
+        &|path| displaced_node(change, &displaced, path),
         time,
     );
+}
+
+/// The metadata and the time the retired entry at `path` held.
+fn displaced_node(
+    change: &crate::ViewChange,
+    displaced: &BTreeMap<granary_vfs::PathKey, &crate::OverlayEntry>,
+    path: &granary_vfs::PathKey,
+) -> Option<granary_fuse::OverlayNode> {
+    let entry = *displaced.get(path)?;
+    let modified = change.modified.get(&entry.inode).copied();
+    Some(super::overlay_node(entry.clone(), modified))
 }
 
 /// Every entry the change retired, by its path: a listed path's own, and
@@ -2209,6 +2217,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
                 .or_insert_with(|| Arc::new(previous.file_material(&opened)));
             held.attached = false;
             held.replaced = Some(material.clone());
+            held.modified = change.modified.get(key).copied();
         }
         // A sync already pending on a replaced object owes nothing either.
         let view = self

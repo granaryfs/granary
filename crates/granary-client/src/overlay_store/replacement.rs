@@ -6,9 +6,9 @@
 
 use super::{
     BTreeMap, CapacityExhaustion, CapacityMeasurement, CompletionReserve, ContentSource, GrainId,
-    JournalHeader, JournalState, LandedProof, MarkState, Namespace, OverlayEntry, OverlayError,
-    OverlayIo, OverlayKind, OverlayReadiness, OverlayStore, OwnershipStatus, Record, StagingHeader,
-    Store, ViewChange, WriterRecord, codec,
+    JournalHeader, JournalState, LandedProof, MarkState, Name, Namespace, OverlayEntry,
+    OverlayError, OverlayIo, OverlayKind, OverlayReadiness, OverlayStore, OwnershipStatus, Record,
+    StagingHeader, Store, WriterRecord, codec,
     cut_operation::{self, CutOperation},
     local_content::LocalContent,
     point,
@@ -16,10 +16,40 @@ use super::{
     sync_step, write_step,
 };
 use crate::RejectionProof;
+use granary_core::sheaf::Timestamp;
 use std::collections::BTreeSet;
 
 mod recovered;
 pub(crate) use recovered::{RecoveredSuffix, RecoveryPrefix};
+
+/// The identities a replacement did not carry from the view it replaced.
+///
+/// A path keeps its overlay inode only when its identity is unchanged:
+/// the same kind discriminant, and the same stage, or a retired stage whose
+/// captured version is what landed, or the same kind and exec bit.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ViewChange {
+    /// Sorted by path: every new path given a fresh inode, and every old path
+    /// absent from the new view whose ancestors are not listed themselves.
+    pub paths: Vec<PathChange>,
+    /// Each old inode the replacement did not carry, with its old entry,
+    /// including every entry under a removed directory.
+    pub retired: BTreeMap<u64, OverlayEntry>,
+    /// When each retired inode last changed through this mount, if it did.
+    pub modified: BTreeMap<u64, Timestamp>,
+    /// The time the mount gives to every listed path, where it gives one.
+    pub time: Option<Timestamp>,
+}
+
+/// One path whose identity a replacement changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathChange {
+    pub path: Vec<Name>,
+    /// The old view's inode at this path, if it had an entry there.
+    pub old: Option<u64>,
+    /// The fresh inode, or `None` where the new view has no entry here.
+    pub new: Option<u64>,
+}
 
 #[derive(Debug)]
 pub struct ReplacementPlan {
@@ -620,7 +650,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         } else {
             BTreeMap::new()
         };
-        let view_change = match image.namespace.preserve_inodes(&current, &captured) {
+        let mut view_change = match image.namespace.preserve_inodes(&current, &captured) {
             Ok(view_change) => view_change,
             Err(error) => {
                 if matches!(error, OverlayError::Poisoned) {
@@ -779,6 +809,11 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.summary.records = journal.state.next_seq() - 1;
         let pending = !journal.completion.commits.is_empty();
         drop(journal);
+        view_change.modified = view_change
+            .retired
+            .keys()
+            .filter_map(|inode| Some((*inode, self.modified(*inode)?)))
+            .collect();
         self.settle_installed_image(
             image,
             plan.proof.entries,
@@ -820,6 +855,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.base = entries;
         self.history =
             super::provenance::History::replay(&self.base, &image.bytes, &mut self.namespace)?;
+        self.times.forget_absent(&self.namespace);
         if !self.served {
             self.repair_installed_stages(content)?;
         }

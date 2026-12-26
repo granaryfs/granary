@@ -129,7 +129,7 @@ impl<B: MountBackend> GranaryFs<B> {
         fh: Option<FileHandle>,
         inode: u64,
         mut attr: granary_vfs::Attr,
-    ) -> Result<granary_vfs::Attr, ReplyError> {
+    ) -> Result<(granary_vfs::Attr, std::time::SystemTime), ReplyError> {
         let path = Self::bound_path(inner, ino, fh, true)?;
         let (node, nlink) =
             if let Some(object) = fh.and_then(|fh| inner.object_handles.get(&u64::from(fh))) {
@@ -147,7 +147,7 @@ impl<B: MountBackend> GranaryFs<B> {
         attr.blocks = node.size.div_ceil(512);
         attr.perm = granary_vfs::permission_mode(true, node.kind, node.exec);
         attr.nlink = nlink;
-        Ok(attr)
+        Ok((attr, Self::node_time(inner, &node, u64::from(ino))))
     }
 
     /// Sends a deferred shrink's refreshed attributes or error to the kernel.
@@ -177,7 +177,7 @@ impl<B: MountBackend> GranaryFs<B> {
         deliver: impl FnOnce(Result<super::Bent, fuser::Errno>) + Send + 'static,
     ) {
         let admission = self.prepare_setattr_retry(ino, fh, mode, size, retry.inode);
-        let (job, mut attr) = match admission {
+        let (job, attr) = match admission {
             Ok(admitted) => admitted,
             Err(error) => {
                 if let Some(observation) = retry.observation.take() {
@@ -200,9 +200,7 @@ impl<B: MountBackend> GranaryFs<B> {
                 let result = result.map_err(ReplyError::from).and_then(|()| {
                     let mut guard = slot.wait_for_return(&inner)?;
                     let inner = guard.as_mut().ok_or(fuser::Errno::EIO)?;
-                    attr = Self::retry_setattr_attr(inner, ino, fh, retry.inode, attr)?;
-                    let (path, _, _) = inner.inodes.resolve(u64::from(ino)).map_err(errno)?;
-                    let time = inner.view.time(&inner.inodes, u64::from(ino), path);
+                    let (attr, time) = Self::retry_setattr_attr(inner, ino, fh, retry.inode, attr)?;
                     #[cfg(feature = "conformance-breakage")]
                     let attr = bent::bend(breakage, attr, time);
                     #[cfg(not(feature = "conformance-breakage"))]

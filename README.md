@@ -28,7 +28,9 @@ development may change.
   remount it. Use `--seq` to select a specific publication.
 - The mount handles one filesystem request at a time.
 - Files keep their type, size, executable bit and symlink target. Mode, owner
-  and timestamps are synthesised by the client.
+  and timestamps are synthesised by the client. On a writable mount a file's
+  time moves when it changes; see
+  [File times](docs/operating-a-mount.md#file-times-on-a-writable-mount).
 - The Linux artifact pilot tracks qualification of manual failover between
   endpoints serving a pinned release. [#175](https://github.com/granaryfs/granary/issues/175)
   Automated regional replication is exploratory.
