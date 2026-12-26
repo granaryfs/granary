@@ -5032,10 +5032,11 @@ pub(super) struct WalkCache {
 impl WalkCache {
     pub(super) fn new() -> Self {
         let scratch = crate::overlay_test_support::ScratchDir::new();
-        let cache = Cache::open(
+        let cache = Cache::open_with_free_space(
             &scratch.0,
             1024 * 1024 * 1024,
             &crate::overlay_test_support::origin(),
+            crate::cache::plenty(),
         )
         .unwrap_or_else(|e| panic!("{e}"));
         Self { cache, scratch }

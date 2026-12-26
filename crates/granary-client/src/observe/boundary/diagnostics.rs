@@ -122,7 +122,7 @@ const SESSION_DID_NOT_END_MESSAGE: &str =
     "gran mount: stopped waiting for the FUSE session to end after its unmount";
 const JOURNAL_BUFFER_DROPPED_MESSAGE: &str = "cache journal buffer dropped after sustained free-space refusal. The on-disk index may be incomplete. A writer can adopt unlisted objects on verified hits after reopen.";
 const OBJECT_TOO_LARGE_TO_INDEX_MESSAGE: &str =
-    "cache insert left a file on disk whose size exceeds the index format limit";
+    "cache insert refused an object whose size exceeds the index format limit";
 const OBJECT_UNLINK_FAILED_MESSAGE: &str = "an object leaf could not be unlinked. It may use disk space outside the quota until removed, replaced or adopted.";
 const WALK_ADOPTION_CAP_MESSAGE: &str = "cold rebuild reached the adoption cap. Skipped files remain on disk. Below the cap, a writer can adopt them on a verified hit or replace them on insert.";
 /// Closed `TeardownCause` labels.

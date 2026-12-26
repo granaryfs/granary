@@ -4,6 +4,7 @@
 //! Measure per-frame declarations, pooled decoded bytes and demand charges.
 
 use super::*;
+use crate::cache::tests::replace_object;
 use crate::resolve::{
     self,
     tests::{WalkCache, stamp, volume},
@@ -725,6 +726,43 @@ async fn frontier_leaves_an_unindexed_cached_node_to_demand() {
     result.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(f.tree.calls(&child), 0);
     assert_eq!((reads(), hits, p.groups), (1, 1, 0));
+}
+
+// A cached file that is empty or whose size contradicts its record is worth
+// fetching ahead.
+// The fetch still reads the cache first, so a good file that has only a wrong
+// record needs no request.
+#[tokio::test]
+async fn frontier_fetches_a_node_whose_cached_size_contradicts_its_record() {
+    let f = Fixture::siblings(COMPRESSIBLE, 1);
+    let child = f.children[0];
+    let good = &f.objects[&child];
+    for (planted, recorded, gets) in [
+        (&good[..5], Some(good.len()), 1),
+        (&[][..], Some(good.len()), 1),
+        (&[][..], None, 1),
+        (&good[..], Some(5), 0),
+    ] {
+        let mut scratch = WalkCache::new();
+        replace_object(&scratch.scratch.0, &child, Some(planted));
+        if let Some(size) = recorded {
+            scratch
+                .cache
+                .record_insert_for_test(&child, u32::try_from(size).unwrap());
+        }
+        let before = f.tree.calls(&child);
+        let (p, result, _) = walk(
+            &f,
+            true,
+            Some(&mut scratch.cache),
+            &mut MetadataBudget::default(),
+        )
+        .await;
+        result.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(p.groups, 1, "planted {} bytes", planted.len());
+        assert_eq!(f.tree.calls(&child) - before, gets);
+        assert_eq!(scratch.cache.get(&child).as_ref(), Some(good));
+    }
 }
 
 #[tokio::test]

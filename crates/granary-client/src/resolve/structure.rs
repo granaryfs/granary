@@ -796,10 +796,12 @@ async fn prefetch_structure_nodes<R: BinStore>(
             // which ignores hint_tried and reads the cache first: reading
             // it here could be repeated if it decodes wider than its
             // declaration or the pool later evicts it. The check is the
-            // object name, not the writer index, which can miss a healthy
+            // object file, because the writer index can miss a healthy
             // object (a crash before its journal record, the rebuild's
-            // adoption cap).
-            let cached = cache.as_deref().is_some_and(|c| !c.definitely_missing(&id));
+            // adoption cap). A file whose size contradicts its record is
+            // probably damaged. The fetch reads the cache first, so the
+            // mismatch alone causes no download.
+            let cached = cache.as_deref().is_some_and(|c| !c.probably_missing(&id));
             let Some(declared) = hint_declaration(entry.comp_len).filter(|_| !cached) else {
                 hint_tried.insert(id);
                 continue;

@@ -4,7 +4,7 @@
 #![cfg(test)]
 
 use super::*;
-use crate::cache::tests::{erring_free_space, fixed_free_space};
+use crate::cache::tests::{erring_free_space, fixed_free_space, replace_object};
 use crate::cache::{FreeSpace, FreeSpaceInfo, object_path};
 use crate::fetcher::tests::frame_for;
 use crate::observe::tests::capture;
@@ -611,4 +611,109 @@ fn touching_watermark_declines_a_reversed_partial_hit_without_promotion() {
     reads.read(next, b'H', 9);
     assert!(!reads.session.ram.contains(&second.id));
     reads.report(&[("ram_evictions", 1), ("ram_hits", 0), ("ram_misses", 9)]);
+}
+
+/// Missing and damaged cached objects are downloaded again when the store
+/// answers, and refused when it does not. A good file with a wrong record is
+/// read from the cache, also when touching pairs are merged.
+#[test]
+fn reads_repair_missing_and_damaged_cached_objects() {
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("damaged-objects");
+    let [left, right] = PAIR_BYTES;
+    let full = u32::try_from(left.len()).unwrap();
+    let wrong = vec![b'x'; left.len()];
+    // Whether the pair is merged depends on both names being empty or absent.
+    for (planted, recorded, merged) in [
+        (None, Some(full), true),
+        (None, None, true),
+        (Some(&b""[..]), Some(full), true),
+        (Some(&b""[..]), None, true),
+        (Some(&left[..5]), Some(full), false),
+        (Some(&left[..5]), Some(5), false),
+        (Some(&left[..5]), None, false),
+        (Some(&wrong[..]), Some(full), false),
+        (Some(&wrong[..]), None, false),
+        (Some(left), Some(5), false),
+    ] {
+        let context = format!("planted={planted:?} recorded={recorded:?}");
+        let good = planted == Some(left);
+        let mut reads = Reads::open(&tree, scratch_cache_dir(), crate::cache::plenty(), QUOTA);
+        let (packed, index, [first, second]) = pair_bin();
+        install_pair_bin(&mut reads.session, &tree.remote, &packed, &index);
+        reads.session.merge_exact_reads = true;
+        let damage = |reads: &mut Reads| {
+            replace_object(&reads.dir.0, &first.id, planted);
+            if let Some(size) = recorded {
+                let cache = reads.session.cache.as_mut().unwrap();
+                cache.record_insert_for_test(&first.id, size);
+            }
+        };
+
+        damage(&mut reads);
+        reads.state.lock().unwrap().ranges_offline = true;
+        let offline = reads.session.grain(&first.id, first.unpacked_len);
+        if good {
+            assert_eq!(offline.unwrap(), left, "{context}");
+            // Nothing in memory may answer the online reads below.
+            assert_eq!(reads.session.ram.len(), 0, "{context}");
+        } else {
+            let error = offline.unwrap_err().to_string();
+            assert!(
+                error.contains("range transport disabled"),
+                "{context}: {error}"
+            );
+            // The failed read already took the record of the unusable file.
+            assert!(matches!(
+                reads.session.bundle_cache().unwrap(),
+                BundleCache::Writer {
+                    live_objects: 0,
+                    total_bytes: 0,
+                    ..
+                }
+            ));
+        }
+
+        damage(&mut reads);
+        reads.state.lock().unwrap().ranges_offline = false;
+        reads.state.lock().unwrap().ranges.clear();
+        let pair = reads.session.grain_pair(first, second);
+        assert_eq!(pair.is_some(), merged, "{context}");
+        if let Some(bytes) = pair {
+            assert_eq!(bytes.unwrap(), PAIR_BYTES, "{context}");
+        }
+        assert_eq!(
+            reads.session.grain(&first.id, first.unpacked_len).unwrap(),
+            left,
+            "{context}"
+        );
+        reads.gets(usize::from(!good));
+        assert_eq!(
+            reads
+                .session
+                .grain(&second.id, second.unpacked_len)
+                .unwrap(),
+            right,
+            "{context}"
+        );
+
+        // Both objects are charged with their true sizes.
+        assert!(
+            matches!(
+                reads.session.bundle_cache().unwrap(),
+                BundleCache::Writer { live_objects: 2, total_bytes, .. }
+                    if total_bytes == (left.len() + right.len()) as u64
+            ),
+            "{context}"
+        );
+        reads.session.cache.take().unwrap().close().unwrap();
+        let mut reopened = crate::cache::tests::open(&reads.dir.0, QUOTA);
+        assert_eq!(reopened.get(&first.id).as_deref(), Some(left), "{context}");
+        assert_eq!(
+            std::fs::read(object_path(&reads.dir.0, &first.id)).unwrap(),
+            left,
+            "{context}"
+        );
+    }
 }
