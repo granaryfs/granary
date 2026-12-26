@@ -272,12 +272,8 @@ fn cold_rebuild_walk_capped(
                     // Self-wedge guard: adopting past the cap would
                     // write a snapshot the NEXT open's own bounded read
                     // refuses, walking again every time. The dropped
-                    // file's bytes are untouched — still on disk,
-                    // hash-verifiable by path, and a later `get()` for
-                    // it still HITS — but that read does not
-                    // re-index it (`touch_id` no-ops for an untracked
-                    // id), so it stays outside quota accounting until
-                    // the cap is raised or the directory is removed.
+                    // file stays on disk. A verified hit can adopt it or
+                    // an insert can replace it below the cap.
                     dropped = dropped.saturating_add(1);
                 }
             }

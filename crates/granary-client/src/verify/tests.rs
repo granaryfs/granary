@@ -577,6 +577,25 @@ fn verify_reports_adopted_and_dropped_without_touching_the_index() {
     );
 }
 
+/// Verify reports a healthy file left unlisted by an over-quota insert.
+#[test]
+fn verify_reports_an_unindexed_object_left_by_an_over_quota_insert() {
+    let dir = ScratchDir::new();
+    let mut cache = Cache::open(&dir.0, 1, &cache_origin()).unwrap();
+    let bytes = b"over quota";
+    let id = write_object(&dir.0, bytes);
+    cache.insert(&id, bytes);
+    cache.close().unwrap();
+
+    let (code, out, _) = run_capture(&dir.0);
+    assert_eq!(code, 1, "{out:?}");
+    assert_eq!(out.lines().count(), 1, "{out:?}");
+    assert!(
+        out.starts_with("adopted\t") && out.contains(&id.to_string()),
+        "{out:?}"
+    );
+}
+
 /// A HEALTHY indexed object that transiently fails to open for a
 /// reason other than `NotFound` (here: no read permission) must be
 /// reported exactly ONCE, as `foreign` — never ALSO as `dropped`,

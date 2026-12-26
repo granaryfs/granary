@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2756
+// @file-disposition-lines: 2737
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -22,7 +22,9 @@
 //! **The cache accepts a single-object crash window.** A crash between
 //! an object's rename landing in `objects/` and its insert record
 //! becoming durable leaves an unindexed-but-present, still
-//! hash-verifiable object. REPORTING that window by walking
+//! hash-verifiable object. A writer can adopt it on a verified hit or
+//! replace it on insert, subject to the adoption cap and quota.
+//! Reporting that window by walking
 //! `objects/` and comparing against the index is `gran verify`'s job
 //! (it repairs nothing)
 //! (`verify_reports_adopted_and_dropped_without_touching_the_index`,
@@ -145,24 +147,15 @@ const INDEX_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const SNAPSHOT_COUNT_FIELD_LEN: u64 = 8;
 const SNAPSHOT_ENTRY_LEN: u64 = DIGEST_LEN as u64 + 4;
 
-/// The walk is already best-effort/lossy (cold order, foreign-file
-/// skipping) — a bounded adoption is consistent with that, not a new
-/// compromise. Past the cap, admitted entries stop being adopted
-/// (warned with the dropped count) and their files stay on
-/// disk, hash-verifiable by path and servable to any reader that asks
-/// for one by digest.
+/// Maximum entry count a snapshot can hold within the index read bound.
 ///
-/// **They are NOT re-indexed by ordinary reads.** A `get` for an
-/// unindexed-but-HEALTHY object hits
-/// and returns the bytes, but its recency touch goes through
-/// `WriterState::touch_id`, which is a no-op for an id the index does
-/// not track, and `WriterState::insert` returns early because the
-/// destination file already exists. So the object stays outside quota
-/// and LRU accounting until a cold rebuild. (A CORRUPT or OVERSIZED
-/// one is different and does self-heal: `Cache::get` unlinks it and
-/// the next fetch inserts it fresh.) `gran verify` REPORTS such an
-/// object as `adopted` but does not index it either — it ships
-/// diagnostic-only: it reports, and repairs nothing.
+/// The cold walk warns about skipped files and leaves them on disk.
+/// At or above the cap, verified hits and inserts leave unlisted regular files
+/// alone. Writes to absent object paths, and eviction records dropped while disk
+/// space is short, can still grow the index past the cap. A snapshot written then
+/// is too large to read, so the next writer open rebuilds the index from the files.
+/// When it can compare with the index, `gran verify` reports healthy
+/// unindexed files as `adopted` without indexing them.
 pub(crate) fn walk_adoption_cap() -> usize {
     let usable = INDEX_FILE_MAX_BYTES
         .saturating_sub((cacheindex::ENVELOPE_LEN as u64).saturating_add(SNAPSHOT_COUNT_FIELD_LEN));
@@ -437,6 +430,8 @@ struct WriterState {
     /// argument.
     root: PathBuf,
     quota_bytes: u64,
+    /// Live entry limit for adopting or replacing unlisted regular files.
+    adoption_cap: usize,
     free_space: Box<dyn FreeSpace>,
     /// Every live id's recency `seq` and size. INVARIANT: bijects with
     /// `by_seq` — every key here has exactly one entry in `by_seq`
@@ -724,21 +719,9 @@ impl WriterState {
     /// sum of `live`'s sizes, and an entry removed without its refund
     /// makes that untrue.
     ///
-    /// Both callers — `get`'s hash-mismatch path and `evict_oversized`
-    /// — reach here having already proven the object unusable, and the
-    /// unlink they attempted first may have failed. When it did, the
-    /// file stays on disk as a RESIDUE that no index entry names, and
-    /// `gran verify`'s independent on-disk scan is what reports it: as
-    /// `corrupt`/`oversized` when the file's own content fails
-    /// verification — which is why it was evicted here — as `adopted`
-    /// when the content verifies and verify can enumerate the fanout
-    /// while holding the index, and not at all under a fanout verify
-    /// cannot enumerate, where it reports that FANOUT as `foreign` and
-    /// names nothing beneath it. Until a cold rebuild re-adopts the file
-    /// or an operator removes it, this cache's accounting under-counts
-    /// by its size. That is the same trade `evict_to_fit` makes, for the
-    /// same reason — nothing here can retry the unlink, and an entry
-    /// pointing at unusable bytes is worse than none.
+    /// A failed unlink leaves the unusable file on disk outside quota.
+    /// A later insert can replace a residual file below the adoption cap.
+    /// `gran verify` classifies residue from the current disk contents.
     fn evict_id(&mut self, id: &GrainId) {
         if let Some((seq, size)) = self.live.remove(id) {
             self.by_seq.remove(&seq);
@@ -751,7 +734,7 @@ impl WriterState {
     /// The trigger for mid-session compaction: a mount runs for days and
     /// never calls `Cache::close` until it exits, so a cadence counted
     /// only at `close` (or only at inserts) leaves a fully-warm, read-only
-    /// mount's journal growing without bound — every cache HIT reaches
+    /// mount's journal growing without bound — listed hits reach
     /// here through `touch_id`. Calling `maybe_compact_throttled`
     /// unconditionally on every record is cheap in the common case: it is
     /// one two-integer comparison against thresholds this function's
@@ -800,17 +783,10 @@ impl WriterState {
     /// Flush buffered journal bytes, behind the same free-space
     /// precheck every write under the cache root takes. A REFUSAL
     /// (not enough room) keeps the records buffered and only
-    /// typed debug events — the object files are the durability root;
-    /// the index diverges until a cold rebuild (`gran verify` REPORTS the
-    /// divergence and repairs nothing) — UNLESS the
-    /// buffer has grown past [`JOURNAL_BUF_MAX_BYTES`] (a SUSTAINED
-    /// refusal), in which case it is dropped outright with one
-    /// a typed warning: semantically identical to the documented
-    /// single-object crash window — the in-memory index (`live`/
-    /// `by_seq`) is untouched and stays correct, the object files remain
-    /// the durability root, and a cold rebuild recovers whatever the
-    /// dropped records would have journaled (`gran verify` REPORTS the
-    /// divergence but repairs nothing).
+    /// emits a debug event unless the buffer has grown past
+    /// [`JOURNAL_BUF_MAX_BYTES`]. Then it drops the buffer with a warning.
+    /// The live index is unchanged. After reopen, a writer can adopt
+    /// unindexed objects on verified hits or during a cold rebuild.
     /// Returns `Err`
     /// only for a genuine I/O failure writing or fsyncing.
     ///
@@ -1073,10 +1049,8 @@ impl WriterState {
     /// index, as `corrupt`/`oversized` when the file's own content
     /// fails verification, and not at all under a fanout verify cannot
     /// enumerate — there it reports that FANOUT as `foreign` and names
-    /// nothing beneath it. Until a cold rebuild re-adopts the file or an
-    /// operator removes it, this cache's accounting is an UNDER-count —
-    /// it believes it has room the disk does not have. That is a disk
-    /// cost; the alternative is a cache that stops caching.
+    /// nothing beneath it. The residue costs disk space outside quota
+    /// until removed, replaced by an insert, or adopted.
     ///
     /// The loop terminates because every iteration removes one entry
     /// from `by_seq`, or returns, and `by_seq` is finite.
@@ -1111,26 +1085,37 @@ impl WriterState {
         true
     }
 
+    /// Record a verified hit of `len` bytes. It never evicts or deletes, so the
+    /// index can exceed the quota until the next insert that needs room.
+    /// A listed id with another size gets the verified one. An unlisted object
+    /// larger than the whole quota stays unlisted, because its charge could
+    /// drain the cache at that insert. At or above the adoption cap every
+    /// unlisted object stays unlisted.
+    fn record_hit(&mut self, id: &GrainId, len: u64) {
+        let listed = self.live.get(id).map(|&(_, size)| u64::from(size));
+        if listed == Some(len) {
+            self.touch_id(id);
+        } else if listed.is_some()
+            || (self.live.len() < self.adoption_cap && len <= self.quota_bytes)
+        {
+            self.record_insert(id, len);
+        }
+    }
+
+    /// Cache the supplied bytes, replacing an eligible unlisted file at its name.
     // No `#[expect(disallowed_methods)]` on this fn. Its only bare call
     // is `fs::symlink_metadata`, the class's SAFE half (never banned —
     // see crates/granary-client/clippy.toml's header): an lstat of the
     // object leaf, run only after the fanout above it has been
     // classified non-followingly, so it describes an entry inside this
-    // cache and nothing else. The one unlink this function can reach —
-    // the LRU eviction's — goes through `unlink_object_leaf`, which is
-    // licensed at its own definition and owns the fanout classification
-    // it needs. There is no other deletion here: a foreign leaf is
-    // replaced by the staged write's own rename, not erased first. The
-    // LRU unlink is the one that matters: `lru_id` is NOT limited to an id this
-    // insert call chain put there — `by_seq` can hold ids the
-    // cold-rebuild walk ADOPTED from disk (they get the LOWEST seq, so
-    // they are evicted first) and ids seeded from a persisted index,
-    // which is loaded with no filesystem revalidation at all.
+    // cache and nothing else. LRU eviction uses `unlink_object_leaf`,
+    // which rechecks the fanout. LRU eviction can reach any
+    // indexed name, including those from a cold rebuild or a persisted
+    // index loaded without filesystem revalidation.
     //
     // WHAT THE QUOTA BOUNDS WHILE A STAGED WRITE IS OPEN. `quota_bytes`
-    // bounds the INDEX, and the index gains an object only at its
-    // rename. Between the staging below and that rename the DISK under
-    // `<root>/` therefore holds up to quota plus that one object. The
+    // bounds the INDEX at each insert. A staged object joins it after rename.
+    // Until then the staged bytes are additional disk usage. The
     // bound on the excess is the object itself — one staged file per
     // call, removed on every path that declines — and the backstop is
     // the free-space watermark, which asks whether a watermark of room
@@ -1174,20 +1159,18 @@ impl WriterState {
             .emit();
             return InsertOutcome::Failed;
         }
-        // Put-if-absent's own decision point, and the only thing it
-        // decides. It runs here, before the quota check, before
-        // eviction and before the watermark, because a call that will
-        // not write must not have spent anything on its way to writing
-        // nothing. It classifies with `fs::symlink_metadata`, never
+        // Classify the destination before spending anything on a new
+        // write. Use `fs::symlink_metadata`, never
         // `dest.exists()`: `exists()` FOLLOWS the name, so a DANGLING
         // symlink reports its target as absent and the decision would
         // silently belong to a rename instead of to this function.
         //
-        // Three answers, and no deletion primitive among them:
+        // Three answers:
         //
-        //   - a regular FILE is the ordinary present case — the object
-        //     is already cached, so return (idempotent, matching
-        //     store::put's precedent).
+        //   - a regular file stays as is if listed, or if the index holds
+        //     the adoption cap or more. Otherwise the staged rename
+        //     replaces it with the supplied bytes. An over-quota refusal
+        //     leaves the old file on disk uncharged.
         //   - a DIRECTORY is the one foreign shape this write can never
         //     replace: `rename(2)` refuses a directory `dest` and no
         //     unlink clears one either. Decline here and say so; the
@@ -1208,7 +1191,9 @@ impl WriterState {
         //     clears the name.
         match fs::symlink_metadata(&dest) {
             Ok(meta) if meta.is_file() => {
-                return InsertOutcome::Cached; // already cached — idempotent, matches store::put's precedent
+                if self.live.contains_key(id) || self.live.len() >= self.adoption_cap {
+                    return InsertOutcome::Cached;
+                }
             }
             Ok(meta) if meta.is_dir() => {
                 crate::observe::OperatorDiagnostic::cache_insert_declined_a_directory_occupies_the_object_path().emit_paths(&[crate::observe::PathSlot::Path("path", crate::LogPath::file(&dest))]);
@@ -1298,6 +1283,11 @@ impl WriterState {
             return InsertOutcome::Failed;
         }
 
+        self.record_insert(id, len)
+    }
+
+    /// Update the charge and recency together before journaling the insert.
+    fn record_insert(&mut self, id: &GrainId, len: u64) -> InsertOutcome {
         let Ok(size) = u32::try_from(len) else {
             crate::observe::OperatorDiagnostic::cache_insert_object_too_large_to_index_the_file(
                 len,
@@ -1306,10 +1296,8 @@ impl WriterState {
             return InsertOutcome::Failed;
         };
         // An id already live REPLACES: subtract its OLD size first, so
-        // a re-insert (the `symlink_metadata` guard above only catches an
-        // already-PRESENT object file — a walked/adopted id whose file
-        // was since replaced out-of-band is not excluded by it) can
-        // never double-count `total_bytes`.
+        // storing an object again and correcting a listed size cannot
+        // double-count `total_bytes`.
         if let Some(&(old_seq, old_size)) = self.live.get(id) {
             self.by_seq.remove(&old_seq);
             self.total_bytes = self.total_bytes.saturating_sub(u64::from(old_size));
@@ -1801,8 +1789,7 @@ fn build_writer_state(
 
     sweep_orphaned_txn_files(root)?;
 
-    let txn_counter = AtomicU64::new(0);
-    let walk_reads = AtomicU64::new(0);
+    let (txn_counter, walk_reads) = (AtomicU64::new(0), AtomicU64::new(0));
     let (index, journal_plan, journal_total_records) = load_index(
         root,
         &walk_reads,
@@ -1888,6 +1875,7 @@ fn build_writer_state(
         _lock: lock_file,
         root: root.to_owned(),
         quota_bytes,
+        adoption_cap: walk_adoption_cap(),
         free_space,
         live,
         by_seq,
@@ -1989,15 +1977,13 @@ impl Cache {
     /// succeeds; otherwise read-only-degraded (one typed warning).
     ///
     /// **`quota_bytes` bounds the INDEX, not every byte under `root` at
-    /// every instant.** An object enters the index at its rename, so
-    /// while `WriterState::insert` is staging one, the disk holds up to
-    /// the quota plus that one object; the free-space watermark is the
-    /// backstop on the excess, and a crash inside that window leaves the
-    /// staged file under `txn/` for the next writer open's sweep. Two
-    /// further things the quota has never counted: `roots/` and
-    /// `anchors/` (never charged, never evicted), and any object left on disk by an
-    /// unlink the writer could not perform, which the accounting
-    /// under-counts until a cold rebuild re-adopts it.
+    /// every instant.** Staged bytes under `txn/` are extra until rename.
+    /// The next writer sweeps abandoned staging files. The object quota
+    /// excludes `roots/`, `anchors/` and unindexed files left by a crash
+    /// or failed unlink. A writer can adopt eligible files on a verified
+    /// hit or during a cold rebuild, or replace them on insert. Adoption on
+    /// a hit evicts nothing, so the index can exceed the quota until the
+    /// next insert that needs room.
     ///
     /// A new cache needs a missing or empty directory. An interrupted
     /// first open may leave any subset of the empty directories `objects`,
@@ -2207,19 +2193,15 @@ impl Cache {
     /// absent object, an oversized file (checked BEFORE any content
     /// read, against [`META_MAX_BYTES`]) and a corrupt one (checked
     /// AFTER a full read) are all misses. The writer additionally
-    /// unlinks an oversized or corrupt file and (for a corrupt one)
-    /// journals its eviction; a hit in writer mode also buffers a
-    /// recency touch. Takes no lock — safe by rename atomicity, `0444`
+    /// attempts to unlink an oversized or corrupt file and records its
+    /// eviction. A writer hit promotes a listed object and corrects its
+    /// recorded size. Below the adoption cap it adopts an unlisted object
+    /// that fits the whole quota. A hit evicts nothing.
+    /// Takes no lock — safe by rename atomicity, `0444`
     /// permissions, hash-verification and POSIX unlink-while-open
     /// semantics.
-    // No `#[expect(disallowed_methods)]` on this fn: the hash-mismatch
-    // unlink goes through `unlink_object_leaf`, which is licensed at its
-    // own definition and classifies the fanout for itself immediately
-    // before the unlink — this function's own opening check is earlier
-    // and belongs to the read path, and no unlink in this module relies
-    // on a check made further up a caller. The read path itself goes
-    // through `fsguard::open_regular_read` +
-    // `refuse_symlinked_structural_dir`.
+    // `unlink_object_leaf` checks the fanout at each unlink. The read
+    // path checks it separately before `fsguard::open_regular_read`.
     pub fn get(&mut self, id: &GrainId) -> Option<Vec<u8>> {
         let path = object_path(&self.root, id);
         let fanout = path.parent()?;
@@ -2280,7 +2262,7 @@ impl Cache {
             return None;
         }
         if let Mode::Writer(w) = &mut self.mode {
-            w.touch_id(id);
+            w.record_hit(id, buf.len() as u64);
         }
         Some(buf)
     }
@@ -2335,7 +2317,9 @@ impl Cache {
     /// Cache `bytes` under `id`. A silent no-op in read-only-degraded
     /// mode, and never fails the caller: a free-space refusal, an
     /// object larger than the whole quota, or a write failure all just
-    /// skip the insert (each reported at DEBUG or WARN).
+    /// skip the insert. Below the adoption cap, a successful write atomically
+    /// replaces an unlisted regular file.
+    /// A quota refusal leaves the existing unlisted file uncharged.
     /// See the module doc for the crash windows this accepts.
     pub fn insert(&mut self, id: &GrainId, bytes: &[u8]) {
         self.insert_with_outcome(id, bytes);
@@ -2635,12 +2619,9 @@ impl Cache {
     /// remove the crash guard. A no-op in read-only-degraded mode (it
     /// never held the guard). **Still returns `Ok` if the flush itself
     /// is refused by the free-space watermark**: any still-buffered
-    /// records are silently dropped at that point — the object(s) they
-    /// would have indexed stay on disk, hash-verifiable and UNINDEXED,
-    /// the same single-object crash window this module accepts
-    /// elsewhere. `gran verify` REPORTS them as `adopted`; nothing
-    /// re-indexes them short of a cold rebuild; reporting an `adopted`
-    /// finding does not itself update the index.
+    /// records are dropped. This can leave objects unindexed on disk.
+    /// A writer can adopt them on verified hits or during a cold rebuild.
+    /// An `adopted` finding from `gran verify` does not update the index.
     ///
     /// # Errors
     /// [`CacheError::Io`] on a genuine failure flushing, compacting, or

@@ -2407,6 +2407,278 @@ fn writer_totals(cache: &Cache) -> (usize, u64) {
     (w.live.len(), w.total_bytes)
 }
 
+/// Reopen after an object reached its final name without a journal record.
+#[track_caller]
+fn open_with_unindexed_object(root: &Path, quota: u64) -> (Cache, GrainId, Vec<u8>) {
+    let cache = open(root, quota);
+    let (id, bytes) = id_of(1);
+    plant_unindexed_object(root, &id, &bytes);
+    cache.abandon();
+    let reopened = open(root, quota);
+    assert_eq!(writer_totals(&reopened), (0, 0));
+    (reopened, id, bytes)
+}
+
+/// A hit counts the object without evicting. The next insert returns to the quota.
+#[test]
+fn a_hit_charges_an_unindexed_object_and_evicts_nothing() {
+    let dir = ScratchDir::new();
+    let quota = u64::from(OBJECT_FIXTURE_BYTES);
+    let (mut cache, id, bytes) = open_with_unindexed_object(&dir.0, quota);
+    let (old, old_bytes) = id_of(2);
+    cache.insert(&old, &old_bytes);
+
+    assert_eq!(cache.get(&id), Some(bytes));
+    assert_eq!(writer_totals(&cache), (2, 2 * quota));
+    assert_eq!(cache.get(&old), Some(old_bytes));
+    let [new] = insert_fixture_objects(&mut cache, [3]);
+    assert_eq!(writer_totals(&cache), (1, quota));
+    assert_eq!(cache.get(&id), None);
+    assert_eq!(cache.get(&old), None);
+    assert!(cache.get(&new).is_some());
+}
+
+/// A verified hit corrects a stale size, and the journal keeps the correction.
+#[test]
+fn a_hit_corrects_the_recorded_size_of_a_listed_object() {
+    let dir = ScratchDir::new();
+    let size = u64::from(OBJECT_FIXTURE_BYTES);
+    let quota = 2 * size;
+    let (id, bytes) = id_of(1);
+    let [other] = close_with_inserts(&dir.0, [2]);
+    plant_unindexed_object(&dir.0, &id, b"damaged");
+    corrupt_index_snapshot(&dir.0);
+
+    // The rebuild lists the damaged file by its length on disk. The
+    // records that would correct it are lost with the process.
+    let mut cache = open(&dir.0, quota);
+    assert_eq!(writer_totals(&cache), (2, size + 7));
+    let fanout = object_path(&dir.0, &id).parent().unwrap().to_path_buf();
+    fs::set_permissions(&fanout, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(cache.get(&id), None);
+    fs::set_permissions(&fanout, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        cache.insert_with_outcome(&id, &bytes),
+        InsertOutcome::Cached
+    );
+    cache.abandon();
+
+    let mut cache = open(&dir.0, quota);
+    assert_eq!(writer_totals(&cache), (2, size + 7));
+    assert_eq!(cache.get(&id), Some(bytes));
+    assert_eq!(writer_totals(&cache), (2, quota));
+    cache.close().unwrap_or_else(|e| panic!("{e}"));
+
+    let reopened = open(&dir.0, quota);
+    let Mode::Writer(w) = &reopened.mode else {
+        panic!("expected writer mode");
+    };
+    assert_eq!(w.walk_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(writer_totals(&reopened), (2, quota));
+    assert_eq!(
+        w.entries_lru(),
+        [(other, OBJECT_FIXTURE_BYTES), (id, OBJECT_FIXTURE_BYTES)]
+    );
+}
+
+/// Inserting fetched bytes replaces a damaged unlisted file and charges the new bytes.
+#[test]
+fn insert_replaces_a_damaged_unindexed_object() {
+    let dir = ScratchDir::new();
+    let quota = u64::from(OBJECT_FIXTURE_BYTES);
+    let mut cache = open(&dir.0, quota);
+    let (id, bytes) = id_of(1);
+    plant_unindexed_object(&dir.0, &id, b"damaged");
+
+    assert_eq!(
+        cache.insert_with_outcome(&id, &bytes),
+        InsertOutcome::Cached
+    );
+    assert_eq!(fs::read(object_path(&dir.0, &id)).unwrap(), bytes);
+    assert_eq!(writer_totals(&cache), (1, quota));
+    assert_eq!(cache.get(&id), Some(bytes));
+}
+
+/// The read bound limits the supplied bytes a later hit can serve, not the file they replace.
+#[test]
+fn insert_replaces_an_oversized_unindexed_object() {
+    let dir = ScratchDir::new();
+    let quota = u64::from(OBJECT_FIXTURE_BYTES);
+    let mut cache = open(&dir.0, quota);
+    let (id, bytes) = id_of(1);
+    let oversized = vec![0u8; usize::try_from(META_MAX_BYTES).unwrap_or(usize::MAX) + 1];
+    plant_unindexed_object(&dir.0, &id, &oversized);
+
+    assert_eq!(
+        cache.insert_with_outcome(&id, &bytes),
+        InsertOutcome::Cached
+    );
+    assert_eq!(fs::read(object_path(&dir.0, &id)).unwrap(), bytes);
+    assert_eq!(writer_totals(&cache), (1, quota));
+    cache.close().unwrap_or_else(|e| panic!("{e}"));
+
+    let mut reopened = open(&dir.0, quota);
+    assert_eq!(writer_totals(&reopened), (1, quota));
+    assert_eq!(reopened.get(&id), Some(bytes));
+}
+
+/// Exercise the same access below, at and above the rebuild's entry limit.
+#[track_caller]
+fn check_adoption_cap(access: fn(&mut Cache, &GrainId, &[u8])) {
+    let size = u64::from(OBJECT_FIXTURE_BYTES);
+    for (adoption_cap, should_adopt) in [(3, true), (2, false), (1, false)] {
+        let dir = ScratchDir::new();
+        let (mut cache, id, bytes) = open_with_unindexed_object(&dir.0, 3 * size);
+        insert_fixture_objects(&mut cache, [2, 3]);
+        let Mode::Writer(w) = &mut cache.mode else {
+            panic!("expected writer mode");
+        };
+        w.adoption_cap = adoption_cap;
+        let mut expected = w.entries_lru();
+        let records = w.journal_total_records;
+
+        access(&mut cache, &id, &bytes);
+        assert_eq!(fs::read(object_path(&dir.0, &id)).unwrap(), bytes);
+        let Mode::Writer(w) = &cache.mode else {
+            panic!("expected writer mode");
+        };
+        if should_adopt {
+            expected.push((id, OBJECT_FIXTURE_BYTES));
+            assert_eq!(writer_totals(&cache), (3, 3 * size));
+        } else {
+            assert_eq!(writer_totals(&cache), (2, 2 * size));
+            assert_eq!(w.journal_total_records, records);
+        }
+        assert_eq!(w.entries_lru(), expected);
+    }
+}
+
+/// A verified hit still returns the bytes when adoption would exceed the cap.
+#[test]
+fn a_hit_respects_the_adoption_cap() {
+    check_adoption_cap(|cache, id, bytes| assert_eq!(cache.get(id).as_deref(), Some(bytes)));
+}
+
+/// An existing file still counts as cached when adoption would exceed the cap.
+#[test]
+fn insert_respects_the_adoption_cap() {
+    check_adoption_cap(|cache, id, bytes| {
+        assert_eq!(cache.insert_with_outcome(id, bytes), InsertOutcome::Cached);
+    });
+}
+
+/// Both orders of access share one charge and one insert record.
+#[test]
+fn a_hit_and_insert_charge_an_unindexed_object_once() {
+    for hit_first in [true, false] {
+        let dir = ScratchDir::new();
+        let size = u64::from(OBJECT_FIXTURE_BYTES);
+        let (mut cache, id, bytes) = open_with_unindexed_object(&dir.0, size * 2);
+        if hit_first {
+            assert_eq!(cache.get(&id).as_ref(), Some(&bytes));
+        }
+        cache.insert(&id, &bytes);
+        if !hit_first {
+            assert_eq!(cache.get(&id), Some(bytes));
+        }
+        assert_eq!(writer_totals(&cache), (1, size));
+        let Mode::Writer(w) = &cache.mode else {
+            panic!("expected writer mode");
+        };
+        let (records, tail) = cacheindex::replay_journal(&w.journal_buf);
+        assert_eq!(tail, JournalTail::CleanEof);
+        let insert = Record::Insert {
+            id,
+            size: OBJECT_FIXTURE_BYTES,
+        };
+        if hit_first {
+            assert_eq!(records, [insert]);
+        } else {
+            assert_eq!(records, [insert, Record::Touch { id }]);
+        }
+    }
+}
+
+/// Journal replay must recover the charge before another read can mask a miss.
+#[test]
+fn an_unindexed_object_is_listed_on_reopen_after_a_hit_or_insert() {
+    for hit in [true, false] {
+        let dir = ScratchDir::new();
+        let quota = u64::from(OBJECT_FIXTURE_BYTES);
+        let (mut cache, id, bytes) = open_with_unindexed_object(&dir.0, quota);
+        if hit {
+            assert_eq!(cache.get(&id), Some(bytes));
+        } else {
+            cache.insert(&id, &bytes);
+        }
+        cache.close().unwrap_or_else(|e| panic!("{e}"));
+        let reopened = open(&dir.0, quota);
+        let Mode::Writer(w) = &reopened.mode else {
+            panic!("expected writer mode");
+        };
+        assert_eq!(w.walk_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(writer_totals(&reopened), (1, quota));
+        assert_eq!(w.entries_lru(), [(id, OBJECT_FIXTURE_BYTES)]);
+    }
+}
+
+/// Listing an object larger than the quota would drain the cache at the next insert.
+#[test]
+fn a_hit_leaves_an_unindexed_object_over_quota_unlisted() {
+    let dir = ScratchDir::new();
+    let (mut cache, id, bytes) = open_with_unindexed_object(&dir.0, 1);
+    let small = GrainId::of(b"x");
+    cache.insert(&small, b"x");
+    for _ in 0..2 {
+        assert_eq!(cache.get(&id).as_ref(), Some(&bytes));
+    }
+    assert_eq!(writer_totals(&cache), (1, 1));
+    assert_eq!(cache.get(&small), Some(b"x".to_vec()));
+}
+
+/// An over-quota insert leaves the unlisted file and the LRU intact.
+#[test]
+fn insert_leaves_an_unindexed_object_over_quota() {
+    let dir = ScratchDir::new();
+    let (mut cache, id, bytes) = open_with_unindexed_object(&dir.0, 2);
+    let [first, second] = [b"x", b"y"].map(|data| {
+        let small = GrainId::of(data);
+        cache.insert(&small, data);
+        small
+    });
+    assert_eq!(writer_totals(&cache), (2, 2));
+
+    assert_eq!(cache.insert_with_outcome(&id, &bytes), InsertOutcome::Quota);
+    assert_eq!(fs::read(object_path(&dir.0, &id)).unwrap(), bytes);
+    assert_eq!(writer_totals(&cache), (2, 2));
+    let Mode::Writer(w) = &cache.mode else {
+        panic!("expected writer mode");
+    };
+    assert_eq!(w.entries_lru(), [(first, 1), (second, 1)]);
+    assert_eq!(cache.get(&first), Some(b"x".to_vec()));
+    assert_eq!(cache.get(&second), Some(b"y".to_vec()));
+}
+
+/// The degraded opener leaves the unlisted file and journal alone.
+#[test]
+fn a_degraded_opener_does_not_charge_an_unindexed_object() {
+    let dir = ScratchDir::new();
+    let quota = u64::from(OBJECT_FIXTURE_BYTES);
+    let (writer, id, bytes) = open_with_unindexed_object(&dir.0, quota);
+    let journal = read_index_fixture(&dir.0, "journal");
+    let mut reader = open(&dir.0, quota);
+    assert!(reader.is_read_only_degraded());
+    assert_eq!(reader.get(&id).as_ref(), Some(&bytes));
+    assert_eq!(
+        reader.insert_with_outcome(&id, &bytes),
+        InsertOutcome::Degraded
+    );
+    reader.close().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(read_index_fixture(&dir.0, "journal"), journal);
+    assert!(object_path(&dir.0, &id).exists());
+    assert_eq!(writer_totals(&writer), (0, 0));
+}
+
 /// **A write that cannot even be STAGED must evict nothing.**
 ///
 /// Staging BEFORE the eviction is what keeps a cache that cannot
@@ -2904,7 +3176,7 @@ fn a_root_write_refused_by_the_watermark_never_reaches_the_rename_that_replaces_
 /// did, so the pressured insert always makes progress. A failed
 /// unlink leaves a RESIDUE: a file on disk that no index entry
 /// names, which `gran verify` reports as `adopted` and which makes
-/// the accounting an under-count until it is cleared. That costs
+/// the accounting an under-count until removed, replaced or adopted. That costs
 /// disk, not the cache's ability to insert; keeping the entry
 /// instead costs every later insert, because that same object is
 /// the head every time.
@@ -2972,9 +3244,46 @@ fn eviction_drops_the_entry_for_an_object_it_cannot_unlink_and_leaves_a_residue(
         fs::read(&residue_object).unwrap_or_else(|e| panic!("{e}")),
         residue_bytes,
         "the residue: the file is still on disk and byte-identical, named by no index \
-         entry — gran verify reports it as adopted, and the accounting under-counts the \
-         cache until it is cleared"
+         entry until the writer readmits it"
     );
+}
+
+/// A damaged file in a read-only fanout stays unlisted across retries.
+#[test]
+fn insert_keeps_damage_unlisted_when_the_fanout_prevents_replacement() {
+    let dir = ScratchDir::new();
+    let [damaged, oldest, healthy] = ids_in_distinct_fanouts(&dir.0, 3).try_into().unwrap();
+    let (id, bytes, fanout) = damaged;
+    let (oldest_id, oldest_bytes, _) = oldest;
+    let (healthy_id, healthy_bytes, _) = healthy;
+    let size = u64::from(OBJECT_FIXTURE_BYTES);
+    let mut cache = open(&dir.0, 2 * size);
+    cache.insert(&id, &bytes);
+    cache.insert(&oldest_id, &oldest_bytes);
+    let path = object_path(&dir.0, &id);
+    fs::remove_file(&path).unwrap();
+    let damaged_bytes = vec![b'x'; bytes.len()];
+    plant_unindexed_object(&dir.0, &id, &damaged_bytes);
+    fs::set_permissions(&fanout, fs::Permissions::from_mode(0o555)).unwrap();
+
+    assert_eq!(cache.get(&id), None);
+    assert_eq!(fs::read(&path).unwrap(), damaged_bytes, "unlink failed");
+    assert_eq!(writer_totals(&cache), (1, size));
+    cache.insert(&healthy_id, &healthy_bytes);
+    assert_eq!(writer_totals(&cache), (2, 2 * size));
+
+    for _ in 0..3 {
+        let outcome = cache.insert_with_outcome(&id, &bytes);
+        let Mode::Writer(w) = &cache.mode else {
+            panic!("expected writer mode");
+        };
+        assert_eq!(w.entries_lru(), [(healthy_id, OBJECT_FIXTURE_BYTES)]);
+        assert_eq!(writer_totals(&cache), (1, size));
+        assert_eq!(outcome, InsertOutcome::Failed);
+        assert_eq!(cache.get(&id), None);
+    }
+    assert_eq!(fs::read(&path).unwrap(), damaged_bytes);
+    assert_eq!(cache.get(&healthy_id), Some(healthy_bytes));
 }
 
 #[test]
@@ -4115,6 +4424,7 @@ impl FreeSpace for SwitchableFreeSpace {
     }
 }
 
+/// A refused flush at close can leave an object unlisted on reopen.
 #[test]
 fn pp_close_with_buffer_and_free_space_refusal() {
     let dir = ScratchDir::new();
@@ -4159,10 +4469,8 @@ fn pp_close_with_buffer_and_free_space_refusal() {
     );
     assert!(
         !w.live.contains_key(&id),
-        "pins the documented single-object crash window: the buffered insert record, \
-         refused at close, never reached the journal — the object is on disk but stays \
-         UNINDEXED until a cold rebuild adopts it (gran verify reports it, and repairs \
-         nothing)"
+        "the insert refused at close never reached the journal, so the object is \
+         unindexed before the writer next accesses it"
     );
 }
 

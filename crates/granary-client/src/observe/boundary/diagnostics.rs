@@ -120,6 +120,11 @@ use crate::observe::{FuseConnection, MountFetchCounters, MountListing, MountRamC
 
 const SESSION_DID_NOT_END_MESSAGE: &str =
     "gran mount: stopped waiting for the FUSE session to end after its unmount";
+const JOURNAL_BUFFER_DROPPED_MESSAGE: &str = "cache journal buffer dropped after sustained free-space refusal. The on-disk index may be incomplete. A writer can adopt unlisted objects on verified hits after reopen.";
+const OBJECT_TOO_LARGE_TO_INDEX_MESSAGE: &str =
+    "cache insert left a file on disk whose size exceeds the index format limit";
+const OBJECT_UNLINK_FAILED_MESSAGE: &str = "an object leaf could not be unlinked. It may use disk space outside the quota until removed, replaced or adopted.";
+const WALK_ADOPTION_CAP_MESSAGE: &str = "cold rebuild reached the adoption cap. Skipped files remain on disk. Below the cap, a writer can adopt them on a verified hit or replace them on insert.";
 /// Closed `TeardownCause` labels.
 #[derive(Clone, Copy, Debug)]
 pub enum TeardownCause {
@@ -2054,9 +2059,7 @@ impl Diagnostic {
                     Scalar::text(
                         CACHE_JOURNAL_BUFFER_EXCEEDED_ITS_CAP_UNDER_SUSTAINED_FREE_META.name(),
                     ),
-                    Scalar::text(
-                        "cache journal buffer exceeded its cap under sustained free-space refusal; dropping buffered records. The OBJECTS on disk stay correct and hash-verifiable; the INDEX now under-counts them, and nothing repairs that automatically — ordinary reads do not adopt a healthy unindexed object, and `gran verify` reports the divergence without fixing it. A cold rebuild (or removing the cache directory) is what resolves it.",
-                    ),
+                    Scalar::text(JOURNAL_BUFFER_DROPPED_MESSAGE),
                     Scalar::Number(*dropped_records),
                     Scalar::Number(*dropped_bytes),
                 ],
@@ -2207,9 +2210,7 @@ impl Diagnostic {
                 &CACHE_INSERT_OBJECT_TOO_LARGE_TO_INDEX_THE_FILE_META,
                 vec![
                     Scalar::text(CACHE_INSERT_OBJECT_TOO_LARGE_TO_INDEX_THE_FILE_META.name()),
-                    Scalar::text(
-                        "cache insert: object too large to index; the file is cached but stays UNINDEXED (the single-object crash window's own shape; gran verify REPORTS it, and nothing re-indexes it short of a cold rebuild)",
-                    ),
+                    Scalar::text(OBJECT_TOO_LARGE_TO_INDEX_MESSAGE),
                     Scalar::text("<object>"),
                     Scalar::Number(*len),
                 ],
@@ -2795,9 +2796,7 @@ impl Diagnostic {
                 &AN_OBJECT_LEAF_COULD_NOT_BE_UNLINKED_IT_STAYS_META,
                 vec![
                     Scalar::text(AN_OBJECT_LEAF_COULD_NOT_BE_UNLINKED_IT_STAYS_META.name()),
-                    Scalar::text(
-                        "an object leaf could not be unlinked; it stays on disk as an unindexed residue, and this cache's accounting under-counts it until a cold rebuild re-adopts it or an operator removes it",
-                    ),
+                    Scalar::text(OBJECT_UNLINK_FAILED_MESSAGE),
                     Scalar::text("<file>"),
                     Scalar::text(error.as_str()),
                     Scalar::text(context.as_str()),
@@ -2901,9 +2900,7 @@ impl Diagnostic {
                 &COLD_REBUILD_WALK_THE_ADOPTION_CAP_WAS_REACHED_THE_META,
                 vec![
                     Scalar::text(COLD_REBUILD_WALK_THE_ADOPTION_CAP_WAS_REACHED_THE_META.name()),
-                    Scalar::text(
-                        "cold rebuild walk: the adoption cap was reached; the dropped entries' files stay on disk and stay hash-verifiable by path, and a get() for one still HITS — but it is not re-indexed by that read (touch_id no-ops for an untracked id and insert() returns early because the file exists), so it stays outside quota and LRU accounting. gran verify reports it as `adopted`; nothing repairs it short of raising the cap or removing the cache directory.",
-                    ),
+                    Scalar::text(WALK_ADOPTION_CAP_MESSAGE),
                     Scalar::Number(*dropped),
                     Scalar::Number(*adoption_cap),
                 ],
