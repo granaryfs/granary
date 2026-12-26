@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2741
+// @file-disposition-lines: 2756
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -2522,7 +2522,9 @@ impl Cache {
     /// Read a cached root's raw bytes (both modes). The cache stores
     /// bytes, never trust: no hash or signature check happens here —
     /// the caller re-verifies through the same `RootVerifier` path a
-    /// wire root takes. SIZE BOUND FIRST, the same [`ROOT_MAX_BYTES`] the wire read takes
+    /// wire root takes. A symlink in place of the volume directory, or
+    /// one that cannot be inspected, is reported and is a miss.
+    /// SIZE BOUND FIRST, the same [`ROOT_MAX_BYTES`] the wire read takes
     /// (`http_store`'s `GET root`) — `roots/` is attacker-writable
     /// disk, so an oversized file is a miss before any content read,
     /// never an unbounded allocation. Read-side only: roots are
@@ -2540,6 +2542,19 @@ impl Cache {
     #[must_use]
     pub fn get_root_bytes(&self, volume: &VolumeName, seq: u64) -> Option<Vec<u8>> {
         let path = root_bytes_path(&self.root, volume, seq);
+        // O_NOFOLLOW guards only the leaf. This check refuses an existing
+        // volume symlink but cannot prevent a swap before the open.
+        let volume_dir = path.parent()?;
+        if let Err(e) =
+            refuse_symlinked_structural_dir(volume_dir, "cache root read: stat volume dir")
+        {
+            crate::observe::OperatorDiagnostic::cache_root_read_refused_by_volume_directory_check(
+                seq,
+                e.failure_class(),
+            )
+            .emit();
+            return None;
+        }
         #[cfg(test)]
         run_path_read_post_stat_hook(&path).ok()?;
         let f = fsguard::open_regular_read(&path).ok()?;

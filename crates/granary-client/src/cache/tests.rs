@@ -4241,6 +4241,64 @@ fn a_symlinked_root_path_is_a_miss() {
     );
 }
 
+/// Asserts that reading root 1 of `volume` is a miss, with one warning about
+/// its volume directory if `reported` and none otherwise.
+#[track_caller]
+fn assert_root_read_misses(cache: &Cache, volume: &VolumeName, reported: bool) {
+    let warnings = crate::observe::tests::capture(crate::LogFormat::Json, "warn", || {
+        assert_eq!(cache.get_root_bytes(volume, 1), None);
+    });
+    assert_eq!(warnings.len(), usize::from(reported), "{warnings:?}");
+    for line in &warnings {
+        for field in [
+            r#""event":"client.cache.root_read_bad_volume_dir""#,
+            r#""seq":1"#,
+            r#""error":"io""#,
+        ] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
+    }
+}
+
+/// A missing volume is a quiet miss. A link to a readable copy must warn and miss.
+#[test]
+fn get_root_bytes_refuses_a_symlinked_volume_directory() {
+    let dir = ScratchDir::new();
+    let outside = ScratchDir::new();
+    let mut cache = open(&dir.0, 1_000_000);
+    let v = vol("root-read-symlink");
+    let bytes = b"root bytes";
+    cache.put_root_bytes(&v, 1, bytes);
+    assert_eq!(cache.get_root_bytes(&v, 1), Some(bytes.to_vec()));
+
+    let path = root_bytes_path(&dir.0, &v, 1);
+    let volume_dir = path
+        .parent()
+        .expect("a root path must have a volume parent");
+    let copy = outside
+        .0
+        .join(path.file_name().expect("a root path must have a leaf"));
+    fs::copy(&path, copy).unwrap_or_else(|e| panic!("{e}"));
+    fs::remove_dir_all(volume_dir).unwrap_or_else(|e| panic!("{e}"));
+
+    assert_root_read_misses(&cache, &v, false);
+    std::os::unix::fs::symlink(&outside.0, volume_dir).unwrap_or_else(|e| panic!("{e}"));
+    assert_root_read_misses(&cache, &v, true);
+}
+
+/// A file in place of roots/ makes the volume stat fail with ENOTDIR.
+#[test]
+fn get_root_bytes_warns_and_misses_on_a_volume_stat_error() {
+    let dir = ScratchDir::new();
+    let cache = open(&dir.0, 1_000_000);
+    let v = vol("root-read-stat");
+    let roots = dir.0.join("roots");
+    assert_root_read_misses(&cache, &v, false);
+    fs::remove_dir(&roots).unwrap_or_else(|e| panic!("{e}"));
+    fs::write(&roots, b"not a directory").unwrap_or_else(|e| panic!("{e}"));
+    assert_root_read_misses(&cache, &v, true);
+}
+
 #[test]
 fn get_root_bytes_refuses_a_symlink_swapped_in_after_lstat() {
     let dir = ScratchDir::new();

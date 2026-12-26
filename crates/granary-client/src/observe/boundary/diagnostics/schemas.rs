@@ -667,6 +667,22 @@ pub(super) static CACHE_OBJECT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META: Metad
         ),
         tracing::metadata::Kind::EVENT,
     );
+static CACHE_ROOT_READ_REFUSED_BY_VOLUME_DIRECTORY_CHECK_SITE: DefaultCallsite =
+    DefaultCallsite::new(&CACHE_ROOT_READ_REFUSED_BY_VOLUME_DIRECTORY_CHECK_META);
+pub(super) static CACHE_ROOT_READ_REFUSED_BY_VOLUME_DIRECTORY_CHECK_META: Metadata<'static> =
+    Metadata::new(
+        "client.cache.root_read_bad_volume_dir",
+        "granary_client::event",
+        Level::WARN,
+        Some(file!()),
+        Some(line!()),
+        Some(module_path!()),
+        FieldSet::new(
+            &["event", "message", "volume", "seq", "error"],
+            Identifier(&CACHE_ROOT_READ_REFUSED_BY_VOLUME_DIRECTORY_CHECK_SITE),
+        ),
+        tracing::metadata::Kind::EVENT,
+    );
 static CACHED_ROOT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_SITE: DefaultCallsite =
     DefaultCallsite::new(&CACHED_ROOT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META);
 pub(super) static CACHED_ROOT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META: Metadata<'static> =
@@ -1797,6 +1813,7 @@ pub(in crate::observe::boundary) static SITES: &[&Metadata<'static>] = &[
     &CACHE_READ_REFUSED_THE_OBJECT_FANOUT_IS_NOT_A_META,
     &CACHE_OBJECT_FAILED_HASH_VERIFICATION_UNLINKING_AND_EVICTING_META,
     &CACHE_OBJECT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META,
+    &CACHE_ROOT_READ_REFUSED_BY_VOLUME_DIRECTORY_CHECK_META,
     &CACHED_ROOT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META,
     &CACHE_MAINTAIN_JOURNAL_FLUSH_FAILED_SKIPPING_COMPACTION_THIS_CYCLE_META,
     &CACHE_MAINTAIN_COMPACTION_FAILED_META,
@@ -1909,6 +1926,7 @@ pub(in crate::observe::boundary) fn numeric(name: &str) -> bool {
             | "window"
     )
 }
+/// Check a diagnostic text field, returning `None` for an unknown event.
 #[expect(
     clippy::too_many_lines,
     reason = "exhaustive schema domains enumerate every admitted diagnostic scalar"
@@ -2219,6 +2237,13 @@ pub(in crate::observe::boundary) fn domain(
                 text == "cache object exceeds the size bound; treating it as a miss and unlinking"
             }
             "id" => text == "<object>",
+            _ => false,
+        },
+        "client.cache.root_read_bad_volume_dir" => match name {
+            "event" => text == meta.name(),
+            "message" => text == "cache root read refused by volume directory check",
+            "volume" => text == "<volume>",
+            "error" => FailureClass::parse(text).is_some(),
             _ => false,
         },
         "client.cache.root_oversized" => match name {

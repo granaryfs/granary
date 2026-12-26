@@ -44,6 +44,7 @@ use schemas::{
     CACHE_ROOT_EVICTION_FAILED_TO_REMOVE_THE_FILE_META,
     CACHE_ROOT_EVICTION_SKIPPED_THE_ROOT_PATH_HAS_NO_META,
     CACHE_ROOT_EVICTION_SKIPPED_THE_VOLUME_DIRECTORY_IS_NOT_META,
+    CACHE_ROOT_READ_REFUSED_BY_VOLUME_DIRECTORY_CHECK_META,
     CACHE_ROOT_WRITE_A_FOREIGN_ENTRY_SITS_AT_THE_META, CACHE_ROOT_WRITE_FAILED_META,
     CACHE_ROOT_WRITE_FAILED_TO_CREATE_ITS_VOLUME_DIRECTORY_META,
     CACHE_ROOT_WRITE_REFUSED_BY_THE_FREE_SPACE_WATERMARK_META,
@@ -543,6 +544,10 @@ pub(super) enum Diagnostic {
     CacheObjectExceedsTheSizeBoundTreatingItAs {
         len: u64,
     },
+    CacheRootReadRefusedByVolumeDirectoryCheck {
+        seq: u64,
+        error: FailureClass,
+    },
     CachedRootExceedsTheSizeBoundTreatingItAs {
         seq: u64,
         len: u64,
@@ -1035,6 +1040,16 @@ impl OperatorDiagnostic {
     pub fn cache_object_exceeds_the_size_bound_treating_it_as(len: u64) -> Self {
         Self {
             inner: Diagnostic::CacheObjectExceedsTheSizeBoundTreatingItAs { len },
+        }
+    }
+    /// The volume directory check refused a cached root read.
+    #[must_use]
+    pub fn cache_root_read_refused_by_volume_directory_check(
+        seq: u64,
+        error: FailureClass,
+    ) -> Self {
+        Self {
+            inner: Diagnostic::CacheRootReadRefusedByVolumeDirectoryCheck { seq, error },
         }
     }
     /// cached root exceeds the size bound.
@@ -1803,6 +1818,9 @@ impl Diagnostic {
             Self::CacheObjectExceedsTheSizeBoundTreatingItAs { .. } => {
                 &CACHE_OBJECT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META
             }
+            Self::CacheRootReadRefusedByVolumeDirectoryCheck { .. } => {
+                &CACHE_ROOT_READ_REFUSED_BY_VOLUME_DIRECTORY_CHECK_META
+            }
             Self::CachedRootExceedsTheSizeBoundTreatingItAs { .. } => {
                 &CACHED_ROOT_EXCEEDS_THE_SIZE_BOUND_TREATING_IT_AS_META
             }
@@ -1995,6 +2013,7 @@ impl Diagnostic {
         }
     }
 
+    /// Project the diagnostic's values in the registered field order.
     #[expect(
         clippy::too_many_lines,
         reason = "exhaustive projection audits every diagnostic field in one closed match"
@@ -2430,6 +2449,16 @@ impl Diagnostic {
                     ),
                     Scalar::text("<object>"),
                     Scalar::Number(*len),
+                ],
+            ),
+            Self::CacheRootReadRefusedByVolumeDirectoryCheck { seq, error } => (
+                &CACHE_ROOT_READ_REFUSED_BY_VOLUME_DIRECTORY_CHECK_META,
+                vec![
+                    Scalar::text(CACHE_ROOT_READ_REFUSED_BY_VOLUME_DIRECTORY_CHECK_META.name()),
+                    Scalar::text("cache root read refused by volume directory check"),
+                    Scalar::text("<volume>"),
+                    Scalar::Number(*seq),
+                    Scalar::text(error.as_str()),
                 ],
             ),
             Self::CachedRootExceedsTheSizeBoundTreatingItAs { seq, len } => (
