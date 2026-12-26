@@ -156,6 +156,7 @@ static STAGE_ROLLED_BACK_META: Metadata<'static> = Metadata::new(
             "old_size",
             "restored_size",
             "discarded_bytes",
+            "how",
             "path",
         ],
         Identifier(&STAGE_ROLLED_BACK_SITE),
@@ -179,6 +180,7 @@ static DETACHED_STAGE_ROLLED_BACK_META: Metadata<'static> = Metadata::new(
             "old_size",
             "restored_size",
             "discarded_bytes",
+            "how",
         ],
         Identifier(&DETACHED_STAGE_ROLLED_BACK_SITE),
     ),
@@ -1331,7 +1333,7 @@ enum Payload {
         OverlayOwed,
         [u64; 2],
     ),
-    StageRolledBack(u64, u64, u64, u64, u64, bool),
+    StageRolledBack(u64, u64, u64, u64, u64, super::RollbackMethod, bool),
     Refused(FailureClass, u64, u64, u64),
     DiscardRefused(crate::OverlayRefusal),
     ReconcileRefused(crate::OverlayRefusal),
@@ -1493,7 +1495,7 @@ impl ClientEvent {
             ),
         }
     }
-    /// Report a durable stage rollback. Named stages carry a redacted path slot.
+    /// Report a durable stage rollback or undo. Named stages carry a redacted path slot.
     #[must_use]
     pub fn stage_rolled_back(
         seq: u64,
@@ -1501,6 +1503,7 @@ impl ClientEvent {
         old_size: u64,
         restored_size: u64,
         discarded_bytes: u64,
+        how: super::RollbackMethod,
         named: bool,
     ) -> Self {
         Self {
@@ -1510,6 +1513,7 @@ impl ClientEvent {
                 old_size,
                 restored_size,
                 discarded_bytes,
+                how,
                 named,
             ),
         }
@@ -1810,13 +1814,14 @@ impl ClientEvent {
                     Scalar::Number(*bytes),
                 ],
             ),
-            Payload::StageRolledBack(seq, id, old, restored, discarded, named) => {
+            Payload::StageRolledBack(seq, id, old, restored, discarded, how, named) => {
                 let mut fields = vec![
                     Scalar::Number(*seq),
                     Scalar::Number(*id),
                     Scalar::Number(*old),
                     Scalar::Number(*restored),
                     Scalar::Number(*discarded),
+                    Scalar::text(how.as_str()),
                 ];
                 if *named {
                     fields.push(Scalar::text("<file>"));
@@ -2253,6 +2258,9 @@ fn domain(meta: &Metadata<'_>, name: &str, text: &str) -> bool {
         ),
         "how" if meta.name() == "recover.fence_settled" => {
             matches!(text, "landed" | "released" | "stripped")
+        }
+        "how" if meta.name() == "overlay.stage_rolled_back" => {
+            super::RollbackMethod::parse(text).is_some()
         }
         "path"
             if matches!(

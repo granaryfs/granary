@@ -515,25 +515,47 @@ A held descriptor for a detached file still blocks complete commits until it is
 closed. Capacity admission deadlock, unresolved registrations, conflicts
 and storage failures also remain blockers. Complete snapshots do not resolve them.
 
+A write or truncate can fail on a full disk, or the process can end inside it.
+If none of the bytes that it replaces have changed in the staging file, the
+next start keeps the earlier writes, unless a power loss also damaged them. When
+the journal already names the failed operation, the start removes only this one,
+and `overlay.stage_rolled_back` normally reports it with `how=undone`. A truncate
+that the journal holds completely is kept instead. The report can be missing when
+the start itself is interrupted. If a part of unpublished written bytes is already
+replaced, the rules for a power loss below apply to the file.
+
 After a power loss, reopen rolls back a file whose buffered bytes were lost
 when no fsync or commit had covered them: the file returns to its last synced
 content, its published base or empty, and `overlay.stage_rolled_back` reports
-it. Three power-loss shapes still refuse to reopen with the store untouched:
-a power cut inside an fsync of a file that also has later unsynced
-writes, a file rewritten while a commit held a capture of it, and a file synced
-before a landing, held open across it and then overwritten without a sync.
+it with `how=rolled_back`. If only the last recorded write is affected and the
+bytes that it replaced are intact, the start removes that write alone. These
+shapes can still refuse to reopen:
+
+- a power cut inside an fsync, with damaged later writes and an intact newer
+  staging mark that disagrees with the journal's checkpoint;
+- a file rewritten while a commit held a capture of it, or a synced file held
+  open across a landing and then overwritten without a sync, if undoing the
+  last operation cannot recover the required bytes and the published base
+  cannot supply them;
+- an overwrite of synced bytes that reached the staging file while the disk
+  lost its journal record. This needs a power loss, or a store that an older
+  version wrote.
+
 Recover those by the fresh-store takeover in
 [Retiring a refused overlay](operating-disk-loss-recovery.md#retiring-a-refused-overlay).
 
-A power loss, a stop during a journal write or an older version can also leave
-a journal that ends inside one overwrite or truncate: a part of an earlier
-write that the operation kept has no record. The file then returns to its last
+A journal can also end inside one overwrite or truncate: a part of an earlier
+write that the operation kept has no record. If the bytes from before the
+operation are intact, the start removes the operation, as above. In rare cases it
+cannot: after a power loss that damaged them, or in a journal of an older version,
+which does not show whether they are intact. The file then returns to its last
 synced content, its published base or empty, never to a mix, and
-`overlay.stage_rolled_back` reports it. If the staging file is missing and
-there is no synced mark, inherited content or rollback record for it, startup
-refuses with `missing unanchored staging`, unless the file must wait for an
-unfinished commit; then it refuses with `cut operation across owed commit`. All later writes to that file are lost,
-complete ones included. The start waits when an unfinished commit captured
+`overlay.stage_rolled_back` reports it. Only in these rare cases are all later
+writes to that file lost, complete ones included. If the staging file is missing
+and there is no synced mark, inherited content or rollback record for it,
+startup refuses with `missing unanchored staging`, unless the file must wait for
+an unfinished commit; then it refuses with `cut operation across owed commit`.
+The start waits when an unfinished commit captured
 earlier writes or truncates of the file and no fsync of the file followed the
 commit cursor. A whole-tree commit captures a file that had a name at its
 cursor. A projected commit uses its saved file selection. A file that lost
@@ -541,7 +563,7 @@ its name after the cursor can still be in the capture. When the start waits
 and the commit lands, the file has at least the content it published. If
 that landing conflicts, the file is listed as cut in the
 [recovery inventory](operating-disk-loss-recovery.md#b5-landed-residual-collision).
-Two new refusals leave the journal and staged bytes unchanged:
+Two refusals leave the journal and staged bytes unchanged:
 
 - `cut operation beside unmatched mark`: the staging file names a synced
   version whose content or size differs from the checkpoint reconstructed
@@ -977,6 +999,145 @@ unavailable; no live rebind occurs and cleanup leaves replacements untouched.
 timeout together with the cache close. A larger bound needs `TimeoutStopSec=`
 above the bound plus the cache close's own time; otherwise systemd's `SIGKILL`
 ends the shutdown before its bound does.
+
+### Going back to an older version
+
+This section is for writable mounts. Read-only mounts need none of this.
+
+**What happens to unpublished work.** Changes that are not published yet may
+exist only in the store directory of the mount. An older version refuses a
+volume whose journal the newer version has written, and does not change that
+journal. With a new store directory it shows only published files. So the newer
+version must publish everything first, from exactly this store.
+
+1. Stop the mount as usual. Its result does not matter yet. From now on, nothing
+   except these steps may open this store: no second mount, no script, no
+   scheduled job. In this section, `$VOLUME` is the name of the volume. If
+   systemd services use this store, do this for each volume in it: show the unit
+   and keep the output for step 3, then block the service. After the block,
+   `systemctl cat` no longer shows the command.
+
+   ```sh
+   systemctl cat "gran-mount@$VOLUME.service"
+   sudo systemctl mask --now "gran-mount@$VOLUME.service"
+   ```
+
+2. Make sure that the disk with the store is mounted. This command shows the
+   filesystem that holds the store directory:
+
+   ```sh
+   findmnt -T "$STORE"
+   ```
+
+   If it shows nothing, or if the store has its own disk or network filesystem
+   and you see `/` or another one, mount the right one first. If you are not
+   sure, stop here and stay on the newer version.
+
+3. With the **newer** version, start the same store once more in a terminal. Run
+   it as the user that always runs the mount; for the systemd service this is
+   root, so open a root shell with `sudo -s` first. Use your own command, not an
+   example:
+
+   - **Without a systemd service:** take the command that you always use, with
+     all its options and values. Do not type it again. Run it without `&` or
+     `nohup`, so that it stays in the foreground of the terminal.
+   - **With the systemd service:** the command is after `ExecStart=` in the
+     output that you kept in step 1. If there is more than one, the last one
+     counts. Replace `%i` with the name of the volume, `${CACHE_DIRECTORY}` with
+     `/var/cache/granary/<name of the volume>`, and each `GRAN_` name with its
+     value from `/etc/granary/mounts/$VOLUME.env`. Put a mountpoint that
+     contains spaces in quotes. Keep everything from `GRAN_MOUNT_EXTRA`, also
+     further `--pin` options.
+
+   Keep a copy of this command for step 5.
+
+   The start finishes interrupted work; this can take some minutes. In a second
+   terminal, as the same user, wait until `findmnt "$MOUNTPOINT"` shows the
+   mount and `ls "$MOUNTPOINT"` answers. Then press Ctrl-C once in the first
+   terminal and wait until the command ends. Directly after that, in the same
+   terminal, show its exit code:
+
+   ```sh
+   echo "exit code: $?"
+   ```
+
+4. **Go on only if all of this is true:**
+
+   - The first terminal shows `opened existing local state` with your volume and
+     store directory.
+   - It shows `gran mount: shutdown committed seq=...` or `gran mount: shutdown
+     had nothing to commit`.
+   - It shows `exit code: 0`.
+
+   Then all work for this volume in this store that could be recovered is
+   published. If the start had to return a file to an older content, it normally
+   reports that, but the report can be missing.
+
+   If it shows `created new local state`, **stop**: `gran` did not find the
+   state of this volume. Do not repeat step 3. First find out which filesystem
+   and which store directory were used: compare the directory in the line with
+   the one in your command, and run the check from step 2 again.
+
+   If neither line appears, **stop** too. This does not show that the store is
+   wrong: the line can be lost even if `gran` opened the right store. Find out
+   in the same way which filesystem and which store directory were used. If the
+   command ended with an error before the mount appeared, it may not have opened
+   a store at all: remove the cause that the message names.
+
+   In both cases, move and delete nothing while you are not certain. Only if it
+   is certain that the start used a store on the wrong disk, follow [After a
+   start on the wrong disk](#after-a-start-on-the-wrong-disk). If only the line
+   is missing and the right filesystem and directory are certain, repeat steps 2
+   to 4. Otherwise stay on the newer version.
+
+   If `opened existing local state` appears, but one of the other two points is
+   not true, remove the cause that the message names, then repeat steps 2 to 4.
+   If the message asks for `gran recover`, do step 2 again, then run it with the
+   newer version and this store; it must show `opened existing local state` too.
+
+   If `gran recover` needs `--acknowledge-takeover`, the downgrade stops here.
+   Do not add the option as part of this procedure. Finish the recovery with the
+   newer version, as described in [Operating disk-loss
+   recovery](operating-disk-loss-recovery.md). If it completes with this same
+   store, begin again at step 2.
+
+   **If this store cannot be recovered, or if the recovery continued with
+   another store, do not install the older version: keep this store directory
+   and stay on the newer version.** A takeover or a discard does not show that
+   the work in this store was published.
+
+   If the store directory holds other volumes too, do steps 2 to 4 for each of
+   them before you go on.
+
+5. Install the older version. Compare your command with the output of `gran
+   mount --help` of that version. If it does not know one of your options, do
+   not just leave the option out: it can change what the mount guarantees, for
+   example `--commit-on-sync`. Decide first whether you can work without it. An
+   older version can also require `--foreground`; then add it.
+
+   The older version needs a store directory that does not exist yet, outside
+   the first one. Give each volume its own new store directory: only one running
+   mount can use a store. Keep the first directory: the older version cannot use
+   it. Then do **one** of these:
+
+   - Without a systemd service: run the command from step 3. Change only the
+     store directory.
+   - With a systemd service: do this for each volume that you blocked. Enter its
+     new directory after `--store-dir` in `/etc/granary/mounts/$VOLUME.env`, and
+     change nothing else there. If a drop-in has `RequiresMountsFor=` with the
+     old directory, change it too and run `sudo systemctl daemon-reload`. Then
+     run the commands below, and check the mount as described under [Readiness:
+     the mount table is not the
+     answer](#readiness-the-mount-table-is-not-the-answer).
+
+   ```sh
+   sudo systemctl unmask "gran-mount@$VOLUME.service"
+   sudo systemctl start "gran-mount@$VOLUME.service"
+   ```
+
+If you stopped at step 2 or 4 and stay on the newer version, keep the settings
+as they are. When the cause is removed and the check in step 2 succeeds, run the
+same two commands to start the service again.
 
 ### After a start on the wrong disk
 

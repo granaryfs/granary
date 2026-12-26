@@ -848,6 +848,7 @@ async fn configured_release_deadline() {
     owned
         .open_overlay(
             granary_core::overlay_journal::JournalHeader {
+                version: granary_core::overlay_journal::JournalVersion::CURRENT,
                 writer: owned.writer_uuid(),
                 base_root: granary_core::hash::GrainId::of(b"base"),
                 base_seq: 1,

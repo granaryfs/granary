@@ -9,21 +9,23 @@ use super::{
     OverlayIo, OverlayReadiness, OverlayStore, OverlaySummary, OwnershipStatus, Path, Record,
     StagingHeader, Store, SweepEntry, SyncedMark, UnmergedInventory, VolumeName, WriterRecord,
     codec,
-    cut_operation::{CutOperation, OperationScan, WaitingFile},
+    cut_operation::{CutOperation, LastOperation, OperationScan, WaitingFile},
     durable_file, observe, point, stage_id,
     state::Stage,
     sync_step, usize_bound, verified, write_step,
 };
-use granary_core::{hash::GrainId, secure_random::SecureRandom};
+use granary_core::{hash::GrainId, overlay_journal::JournalVersion, secure_random::SecureRandom};
 use std::collections::BTreeSet;
 
-/// What a file lost when it returned to its checkpoint, for its report.
+/// What a file lost when it returned to earlier content, for its report.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RollbackReport {
-    /// The sequence number of the rollback's record.
+    /// The sequence number of the rollback's record, or of the undone operation.
     pub seq: u64,
     pub old_size: u64,
+    pub restored_size: u64,
     pub discarded_bytes: u64,
+    pub how: observe::RollbackMethod,
 }
 
 #[derive(Default, Clone)]
@@ -86,7 +88,9 @@ impl StageReplay {
                 self.rollback_report = Some(RollbackReport {
                     seq,
                     old_size: *old_size,
+                    restored_size: stage.size,
                     discarded_bytes: *discarded_bytes,
+                    how: observe::RollbackMethod::RolledBack,
                 });
             }
             Record::FileSynced { .. } => {
@@ -385,6 +389,8 @@ impl<P: OverlayIo> OverlayStore<P> {
 
     /// `base` is the authenticated tree named by `header`. Pending ownership
     /// returns an inert component after custody checks, without repair or sweep.
+    /// A version 1 journal can be opened, but nonempty writes and truncates
+    /// refuse until it is replaced.
     /// # Errors
     /// Refuses invalid context, pending readiness, custody or persistence failures,
     /// and admission beyond the configured bounds. Evidence is preserved.
@@ -424,7 +430,7 @@ impl<P: OverlayIo> OverlayStore<P> {
     pub(crate) fn open_shared(
         store: &Store,
         config: OverlayConfig,
-        header: JournalHeader,
+        mut header: JournalHeader,
         base: Vec<OverlayEntry>,
         ownership: &OwnershipStatus,
         source: &mut impl ContentSource,
@@ -518,6 +524,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         }
         result.classify_unmerged(unmerged_inventory)?;
         if result.io.length(&result.journal_path())?.is_none() {
+            header.version = JournalVersion::CURRENT;
             result.create_initial_journal(&header)?;
         }
         result.check(store, ownership)?;
@@ -660,11 +667,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         name: &'static str,
         admit: impl FnOnce(&mut Self) -> Result<(), OverlayError>,
     ) -> Result<(), OverlayError> {
-        let next = self.area.join("journal.next");
-        if self.io.length(&next)?.is_some() {
-            self.io.remove(&next)?;
-            self.io.sync_directory(&self.area)?;
-        }
+        remove_journal_temporary(&mut self.io, &self.area)?;
         admit(self)?;
         self.poison();
         durable_file(
@@ -712,6 +715,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             return Ok(false);
         }
         let header = JournalHeader {
+            version: JournalVersion::CURRENT,
             writer: expected.writer,
             base_root: expected.base_root,
             base_seq: expected.base_seq,
@@ -750,6 +754,8 @@ impl<P: OverlayIo> OverlayStore<P> {
         // The planned rollbacks reuse the sequence numbers of the cut records.
         let mut discarded = BTreeSet::new();
         let mut rolled_back = false;
+        // The one operation that this start removes, before any rollback.
+        let mut undone: Option<(u64, RollbackReport)> = None;
         let (
             scan,
             namespace,
@@ -856,6 +862,12 @@ impl<P: OverlayIo> OverlayStore<P> {
             })
             .map_err(|_| OverlayError::refused("journal fenced"))?;
             folded?;
+            if let Some((_, report)) = &undone
+                && !rolled_back
+                && (scan.end != codec::JournalEnd::Clean || scan.state.next_seq() != report.seq)
+            {
+                return Err(OverlayError::refused("undone journal scan"));
+            }
             if scan.header.base_root != expected.base_root
                 || scan.header.base_seq != expected.base_seq
             {
@@ -946,7 +958,52 @@ impl<P: OverlayIo> OverlayStore<P> {
                     }
                 }
             }
-            let cut = operations.open;
+            let OperationScan { open: cut, last } = operations;
+            // An undo comes before the refusals for a cut operation, and only
+            // once: a later pass judges the shorter journal by the other rules.
+            if undone.is_none()
+                && scan.header.version == JournalVersion::V2
+                && let Some(last) = last.filter(|last| {
+                    present.contains(&last.stage_id) && !unmatched_marks.contains(&last.stage_id)
+                })
+            {
+                let id = last.stage_id;
+                let stage = namespace
+                    .stages
+                    .get(&id)
+                    .ok_or_else(|| OverlayError::refused("named stage missing"))?;
+                let anchor = evidence
+                    .get(&id)
+                    .and_then(|proof| proof.extent_anchor(stage));
+                if self.is_undoable(&last, cut.is_some(), anchor, source)? {
+                    let journal_changed = || OverlayError::refused("undone journal scan");
+                    let seq = scan
+                        .state
+                        .next_seq()
+                        .checked_sub(last.record_count())
+                        .ok_or_else(journal_changed)?;
+                    let kept = scan
+                        .valid_len
+                        .checked_sub(last.encoded_length(&scan.header, seq)?)
+                        .ok_or_else(journal_changed)?;
+                    undone = Some((
+                        id,
+                        RollbackReport {
+                            seq,
+                            old_size: stage.size,
+                            restored_size: last.size_before,
+                            discarded_bytes: match last.record {
+                                Record::WriteExtent { length, .. } => length,
+                                _ => 0,
+                            },
+                            how: observe::RollbackMethod::Undone,
+                        },
+                    ));
+                    discarded.insert(id);
+                    bytes.truncate(kept);
+                    continue;
+                }
+            }
             let mut waiting = None;
             if let Some(cut) = &cut {
                 let id = cut.stage_id;
@@ -1121,15 +1178,27 @@ impl<P: OverlayIo> OverlayStore<P> {
             Ok(()) | Err(OverlayError::NoSpace) => {}
             Err(e) => return Err(e),
         }
-        // The rollbacks replace the journal only after every check of their image.
+        self.summary.rolled_back_stages = 0;
+        self.summary.rolled_back_bytes = 0;
+        // Validate the surviving journal and replay evidence before changing
+        // the journal. Make it durable before staging repair, which could
+        // change the extents that prove the undo.
         if rolled_back {
             self.install_journal(&bytes, "overlay.journal.rollback", |_| Ok(()))?;
-            if self.journal_bytes()? != bytes {
-                return Err(OverlayError::refused("repaired journal changed"));
-            }
+        } else if undone.is_some() {
+            self.cut_journal(bytes.len() as u64, scan.state.next_seq())?;
+        }
+        if (rolled_back || undone.is_some()) && self.journal_bytes()? != bytes {
+            return Err(OverlayError::refused("repaired journal changed"));
+        }
+        // Report the journal change before repairing staging. The journal
+        // keeps no trace of the undo, so a later start cannot report it.
+        if let Some((id, report)) = undone {
+            self.report_rollback(id, report, true)?;
         }
         // No repair starts before global custody/evidence/extent validation.
         let mut repaired = scan.end != codec::JournalEnd::Clean
+            || undone.is_some()
             || !sweep.is_empty()
             || !torn_headers.is_empty()
             || carried;
@@ -1169,27 +1238,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.io.sync_directory(&self.area.join("staging"))?;
         point(&self.faults, "overlay.stage.dir_sync", "after", 0)?;
         if scan.end != codec::JournalEnd::Clean {
-            point(
-                &self.faults,
-                "overlay.tail.cut",
-                "before",
-                scan.state.next_seq(),
-            )?;
-            self.io
-                .resize(&self.journal_path(), scan.valid_len as u64)?;
-            point(
-                &self.faults,
-                "overlay.tail.cut",
-                "after-cut",
-                scan.state.next_seq(),
-            )?;
-            self.io.sync(&self.journal_path())?;
-            point(
-                &self.faults,
-                "overlay.tail.cut",
-                "after-sync",
-                scan.state.next_seq(),
-            )?;
+            self.cut_journal(scan.valid_len as u64, scan.state.next_seq())?;
         }
         for entry in sweep {
             let id = entry.stage_id;
@@ -1270,11 +1319,10 @@ impl<P: OverlayIo> OverlayStore<P> {
         if self.summary.swept_files > 0 {
             observe::overlay_sweep(self.summary.swept_files, self.summary.swept_bytes);
         }
-        self.summary.rolled_back_stages = 0;
-        self.summary.rolled_back_bytes = 0;
         for id in ids {
             if let Some(report) = evidence.get(&id).and_then(|proof| proof.rollback_report) {
-                self.report_rollback(id, report)?;
+                let count_stage = undone.is_none_or(|(undone_id, _)| undone_id != id);
+                self.report_rollback(id, report, count_stage)?;
             }
         }
         observe::overlay_recovery(
@@ -1290,6 +1338,48 @@ impl<P: OverlayIo> OverlayStore<P> {
             self.summary,
         );
         Ok(())
+    }
+
+    /// Whether the last operation of a version 2 journal can be removed: it is
+    /// `incomplete` in the journal or is a write whose bytes fail their check,
+    /// and every extent that it replaced still passes. The caller has compared
+    /// the header mark of the staging file.
+    ///
+    /// # Errors
+    /// A failed read of the staging file or of the anchor.
+    fn is_undoable(
+        &mut self,
+        last: &LastOperation,
+        incomplete: bool,
+        anchor: Option<(GrainId, u64)>,
+        source: &mut impl ContentSource,
+    ) -> Result<bool, OverlayError> {
+        let id = last.stage_id;
+        let unapplied = incomplete
+            || (matches!(last.record, Record::WriteExtent { .. })
+                && self
+                    .replay_extent(id, anchor, &last.record, source)?
+                    .is_some());
+        if !unapplied {
+            return Ok(false);
+        }
+        for extent in &last.replaced {
+            if self.check_extent(id, extent)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Cut the journal file to its first `length` bytes, durably. `seq` is the
+    /// next sequence number of the kept records.
+    fn cut_journal(&mut self, length: u64, seq: u64) -> Result<(), OverlayError> {
+        let path = self.journal_path();
+        self.point("overlay.tail.cut", "before", seq)?;
+        self.io.resize(&path, length)?;
+        self.point("overlay.tail.cut", "after-cut", seq)?;
+        self.io.sync(&path)?;
+        self.point("overlay.tail.cut", "after-sync", seq)
     }
 
     /// Every staged file, for an operator to keep by hand after a conflict.
@@ -1324,12 +1414,13 @@ impl<P: OverlayIo> OverlayStore<P> {
             .collect()
     }
 
-    /// Report the installed rollback of stage `id`, given its sequence number,
-    /// the size before it and the bytes it discarded, and count it.
+    /// Reports durable journal removal of an operation or completed rollback.
+    /// Counts its discarded bytes and includes the stage if `count_stage`.
     pub(super) fn report_rollback(
         &mut self,
         id: u64,
         report: RollbackReport,
+        count_stage: bool,
     ) -> Result<(), OverlayError> {
         let stage = self
             .namespace
@@ -1347,10 +1438,11 @@ impl<P: OverlayIo> OverlayStore<P> {
             id,
             stage.path.as_deref(),
             report.old_size,
-            stage.size,
+            report.restored_size,
             report.discarded_bytes,
+            report.how,
         );
-        self.summary.rolled_back_stages += 1;
+        self.summary.rolled_back_stages += u64::from(count_stage);
         self.summary.rolled_back_bytes = self
             .summary
             .rolled_back_bytes
@@ -1901,6 +1993,41 @@ fn check_scan(
     scan.check_writer(writer)
         .map_err(|_| OverlayError::refused("writer ceiling or identity"))?;
     Ok((scan, clean))
+}
+
+/// Removes a `journal.next` that an interrupted replacement left, durably.
+/// Until its rename `journal` is the valid one, so the temporary proves nothing.
+pub(super) fn remove_journal_temporary(
+    io: &mut impl OverlayIo,
+    area: &Path,
+) -> Result<(), OverlayError> {
+    let next = area.join("journal.next");
+    if io.length(&next)?.is_some() {
+        io.remove(&next)?;
+        io.sync_directory(area)?;
+    }
+    Ok(())
+}
+
+/// Removes the temporary of an interrupted journal replacement before an
+/// overlay opens on `area`, so that its bytes do not count against the cap.
+/// A scannable prefix bound to the writer is enough, including an older
+/// version or a torn tail. The temporary stays if the journal is absent.
+/// The caller holds the store lock.
+///
+/// # Errors
+/// The refusals of [`scan_journal_condition`], or the area's I/O. A refused
+/// journal keeps its temporary.
+pub(crate) fn remove_interrupted_journal_temporary(
+    io: &mut impl OverlayIo,
+    area: &Path,
+) -> Result<(), OverlayError> {
+    if io.length(&area.join("journal.next"))?.is_none()
+        || scan_journal_condition(io, area)?.is_none()
+    {
+        return Ok(());
+    }
+    remove_journal_temporary(io, area)
 }
 
 pub(crate) struct OpenBoundary {

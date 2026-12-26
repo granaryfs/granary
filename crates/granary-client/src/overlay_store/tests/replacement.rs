@@ -364,14 +364,12 @@ fn rebound_stage_write_crash_repairs_from_base_before_serving() {
         let journal = f.io.bytes(&f.overlay.journal_path());
         let path = f.overlay.stage_path(id);
         let faults = f.overlay.fault_control();
-        let occurrence = if offset == 0 { 1 } else { 2 };
-        faults.arm(
-            "overlay.stage.write",
-            "after",
-            occurrence,
-            FaultAction::Crash,
-        );
+        faults.arm("overlay.journal.append", "before", 1, FaultAction::Crash);
         let result = f.overlay.write(&mut f.store, &f.owner, id, offset, b"new");
+        if offset == 0 {
+            // A power loss can keep these later bytes and lose the record.
+            f.io.write_at(&path, 160, b"new").unwrap();
+        }
         assert_eq!(
             (
                 matches!(result, Err(OverlayError::InjectedCrash)),
@@ -385,11 +383,11 @@ fn rebound_stage_write_crash_repairs_from_base_before_serving() {
             ),
             (
                 true,
-                vec![("overlay.stage.write", "after", occurrence)],
+                vec![("overlay.journal.append", "before", 1)],
                 journal.clone(),
                 b"new".to_vec(),
             ),
-            "body changed before its record: offset={offset}, result={result:?}"
+            "body changed without its record: offset={offset}, result={result:?}"
         );
         // The body may reach disk without a barrier; retain that crash outcome
         // while the injected stop has prevented the journal append entirely.

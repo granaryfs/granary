@@ -49,7 +49,7 @@ fn scanned(records: &[Record]) -> (Vec<Record>, CompletionReserve) {
 
 /// The fixture's journal as a clean start leaves it: one intent registration
 /// on its base.
-fn registered() -> Fixture {
+pub(super) fn registered() -> Fixture {
     let mut f = Fixture::new();
     f.overlay
         .record_intent_registered(
@@ -80,17 +80,18 @@ fn carry(f: &mut Fixture, faults: FaultControl) -> Result<(), OverlayError> {
     Ok(())
 }
 
-fn temporary(f: &Fixture) -> PathBuf {
+/// Returns the fixture's journal temporary path.
+pub(super) fn temporary(f: &Fixture) -> PathBuf {
     f.overlay.area.join("journal.next")
 }
 
 /// Whether a temporary sits beside the journal.
-fn has_temporary(f: &Fixture) -> bool {
+pub(super) fn has_temporary(f: &Fixture) -> bool {
     f.io.clone().length(&temporary(f)).unwrap().is_some()
 }
 
 /// Leave `bytes` at the temporary's name, durably.
-fn plant_temporary(f: &Fixture, bytes: &[u8]) {
+pub(super) fn plant_temporary(f: &Fixture, bytes: &[u8]) {
     let mut io = f.io.clone();
     io.create(&temporary(f)).unwrap();
     io.write_at(&temporary(f), 0, bytes).unwrap();

@@ -13,14 +13,53 @@ use super::record::{
 use super::{
     BindingError, CHECK_LEN, GENERATION_MAX, HEADER_CONTEXT, JOURNAL_HEADER_LEN, JOURNAL_MAGIC,
     JOURNAL_MAX, LEN_MAX, LEN_MIN, MarkState, PAYLOAD_MAX, RECORD_CONTEXT, Reader, STAGE_ID_MAX,
-    StagingHeader, VERSION, WRITER_ID_LEN, WriterRecord,
+    StagingHeader, WRITER_ID_LEN, WriterRecord,
 };
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 
-/// The journal's header: which writer owns the journal, which root it was
-/// built on, and the counters that carry across a replacement.
+/// The version of a journal. Both versions have the same layout and records;
+/// they differ in what the end of the journal says about the staged bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalVersion {
+    /// Staged bytes can have changed without any record of the write.
+    V1,
+    /// Bytes that a live record describes changed only after the records that
+    /// replace it were appended. So the last operation can be missing from the
+    /// staging file, or have only a part of its records.
+    V2,
+}
+
+impl JournalVersion {
+    /// The version of a new journal.
+    pub const CURRENT: Self = Self::V2;
+
+    /// The version that `number` names, if this module reads it.
+    #[must_use]
+    pub const fn from_u16(number: u16) -> Option<Self> {
+        match number {
+            1 => Some(Self::V1),
+            2 => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    /// The number that the header holds.
+    #[must_use]
+    pub const fn to_u16(self) -> u16 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+        }
+    }
+}
+
+/// The journal's header: its version, which writer owns the journal, which
+/// root it was built on, and the counters that carry across a replacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JournalHeader {
+    /// The version. The header's check covers it, and every record's check
+    /// covers the header's, so it cannot change under existing records.
+    pub version: JournalVersion,
     /// The writer identity; equals the writer file's.
     pub writer: [u8; WRITER_ID_LEN],
     /// The root this overlay was built on.
@@ -43,7 +82,7 @@ pub enum HeaderError {
     BadLength { len: usize },
     /// The check does not match the bytes before it.
     BadCheck,
-    /// A version other than 1.
+    /// A version that [`JournalVersion::from_u16`] does not know.
     UnknownVersion { version: u16 },
     /// The reserved flags are not zero.
     NonZeroFlags { flags: u16 },
@@ -88,7 +127,7 @@ impl JournalHeader {
     fn preimage(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(JOURNAL_HEADER_LEN);
         out.extend_from_slice(&JOURNAL_MAGIC);
-        out.extend_from_slice(&VERSION.to_be_bytes());
+        out.extend_from_slice(&self.version.to_u16().to_be_bytes());
         out.extend_from_slice(&0u16.to_be_bytes());
         out.extend_from_slice(&self.writer);
         out.extend_from_slice(&self.base_root.to_bytes());
@@ -180,14 +219,15 @@ impl JournalHeader {
         else {
             return Err(bad_length);
         };
-        if version != VERSION {
+        let Some(version) = JournalVersion::from_u16(version) else {
             return Err(HeaderError::UnknownVersion { version });
-        }
+        };
         if flags != 0 {
             return Err(HeaderError::NonZeroFlags { flags });
         }
         let base_root = base_root.map_err(|()| HeaderError::BadGrainId)?;
         let header = Self {
+            version,
             writer,
             base_root,
             base_seq,

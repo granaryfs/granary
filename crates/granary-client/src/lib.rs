@@ -231,9 +231,9 @@ pub use observe::{
     MountListing, OP_BEGIN, OP_CONFLICT, OP_END, OP_FAILED, OP_RETRY, OPERATION_SPAN,
     OperationKind, OperatorDiagnostic, OperatorNotice, Outcome, OverlayFaultPoint, OverlayOwed,
     PUBLISH_BOUND, ProxyVariableName, PublishOperationId, PublishOperationRefusal, RecordWriter,
-    RecoveryClass, RetryReason, SignalKind, SubsumedRelation, SyncFaultPhase, SyncFaultPoint,
-    SyncObjectKind, TeardownCause, UnmountCause, UnmountOutcome, UnmountTrigger, ViewCause,
-    ViewOutcome, WalkOutcome, WireRetryClass, closed_operation_span, closed_subscriber,
+    RecoveryClass, RetryReason, RollbackMethod, SignalKind, SubsumedRelation, SyncFaultPhase,
+    SyncFaultPoint, SyncObjectKind, TeardownCause, UnmountCause, UnmountOutcome, UnmountTrigger,
+    ViewCause, ViewOutcome, WalkOutcome, WireRetryClass, closed_operation_span, closed_subscriber,
     closed_subscriber_with_paths, log_config, log_filter_rejected, op_begin, op_end, op_failed,
     op_retry, operation_span, publish_bound, subscriber,
 };

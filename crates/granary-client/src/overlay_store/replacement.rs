@@ -12,7 +12,7 @@ use super::{
     cut_operation::{self, CutOperation},
     local_content::LocalContent,
     point,
-    recovery::RollbackReport,
+    recovery::{RollbackReport, remove_journal_temporary},
     sync_step, write_step,
 };
 use crate::RejectionProof;
@@ -101,6 +101,7 @@ impl Image {
         let discarded_bytes =
             cut.missing_bytes() + stage.extent_bytes(|offset| unsynced.contains(offset));
         let old_size = stage.size;
+        let (_, restored_size) = stage.checkpoint();
         let record = stage.rollback_record(id, discarded_bytes);
         let mut prospective = self.scan.state.clone();
         let seq = prospective.next_seq();
@@ -116,7 +117,9 @@ impl Image {
         Ok(RollbackReport {
             seq,
             old_size,
+            restored_size,
             discarded_bytes,
+            how: crate::observe::RollbackMethod::RolledBack,
         })
     }
 }
@@ -512,6 +515,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.install_replacement_with_content(store, ownership, plan, &mut LocalContent::new(store))
     }
 
+    /// Installs the replacement using `content` and cleans up a failed build before the switch.
     fn install_replacement_with_content(
         &mut self,
         store: &Store,
@@ -525,21 +529,14 @@ impl<P: OverlayIo> OverlayStore<P> {
             Err(e) => return Err(e),
         };
         self.completion_credit = 0;
-        if result.is_err() && self.readiness != OverlayReadiness::Poisoned {
-            // The canonical journal is still authoritative before the switch.
-            // A consumed build cannot prevent a later independent preparation.
-            let next = self.area.join("journal.next");
-            let cleanup = (|| {
-                if self.io.length(&next)?.is_some() {
-                    self.io.remove(&next)?;
-                    self.io.sync_directory(&self.area)?;
-                }
-                Ok::<(), OverlayError>(())
-            })();
-            if let Err(e) = cleanup {
-                self.poison();
-                return Err(e);
-            }
+        // The canonical journal is still authoritative before the switch.
+        // A consumed build cannot prevent a later independent preparation.
+        if result.is_err()
+            && self.readiness != OverlayReadiness::Poisoned
+            && let Err(e) = remove_journal_temporary(&mut self.io, &self.area)
+        {
+            self.poison();
+            return Err(e);
         }
         result
     }
@@ -795,7 +792,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             self.path_refusals = crate::local_report::RefusalWarningLimit::default();
         }
         if let Some((id, report)) = rolled_back
-            && let Err(e) = self.report_rollback(id, report)
+            && let Err(e) = self.report_rollback(id, report, true)
         {
             self.poison();
             return Err(e);
@@ -1009,8 +1006,40 @@ impl<P: OverlayIo> OverlayStore<P> {
     }
 
     /// Canonicalize a replayed, base-equivalent journal without moving its base.
-    /// Marks retire before the journal switch; stage names retire afterwards.
     pub(crate) fn normalize_same_base(&mut self, store: &Store) -> Result<(), OverlayError> {
+        self.normalize(store, |overlay, image| overlay.admit_image(0, image))
+    }
+
+    /// Replaces a clean journal of an older version by an empty one of the
+    /// current version, and leaves a current one as it is.
+    ///
+    /// It does not check the cap: the new journal is never larger than the old
+    /// one, and a check that counts both could refuse a start at the cap.
+    ///
+    /// # Errors
+    /// Work that is not finished, custody or persistence failure. Until the
+    /// rename the old journal stays valid.
+    pub(crate) fn upgrade_journal(&mut self, store: &Store) -> Result<(), OverlayError> {
+        let version = self
+            .journal
+            .lock()
+            .map_err(Self::lock_error)?
+            .header
+            .version;
+        if version == codec::JournalVersion::CURRENT {
+            return Ok(());
+        }
+        self.normalize(store, |_, _| Ok(()))
+    }
+
+    /// Replaces the journal by an empty one of the current version on the same
+    /// base, after `admit` has accepted its length. Marks retire before the
+    /// journal switch; stage names retire afterwards.
+    fn normalize(
+        &mut self,
+        store: &Store,
+        admit: impl FnOnce(&mut Self, u64) -> Result<(), OverlayError>,
+    ) -> Result<(), OverlayError> {
         if !self.initial_state_ready() {
             return Err(OverlayError::refused("WritableRecoveryRequired"));
         }
@@ -1021,6 +1050,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         scan.check_writer(&self.writer)
             .map_err(|_| OverlayError::refused("normalization writer"))?;
         let header = JournalHeader {
+            version: codec::JournalVersion::CURRENT,
             next_stage_id: scan.state.next_stage_id(),
             receipt_generation: scan.state.highest_generation(),
             ..scan.header
@@ -1030,7 +1060,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             .map_err(|_| OverlayError::refused("normalization header"))?;
         let canonical = codec::scan_journal(&bytes)
             .map_err(|_| OverlayError::refused("normalization image"))?;
-        self.admit_image(0, bytes.len() as u64)?;
+        admit(self, bytes.len() as u64)?;
         let retired: Vec<_> = self.namespace.stages.keys().copied().collect();
         for &id in &retired {
             self.clear_header_mark(id, "overlay.normalize.mark_clear")?;
@@ -1399,6 +1429,7 @@ fn build_adopted(
         return Err(OverlayError::refused("replacement torn source"));
     }
     let header = JournalHeader {
+        version: old_scan.header.version,
         writer: writer.writer,
         base_root: proof.landed_root,
         base_seq: proof.landed_seq,
@@ -1642,6 +1673,7 @@ fn build_suffix(
     };
     let receipt = first_generation.map_or(generation, |g| generation.min(g.saturating_sub(1)));
     let header = JournalHeader {
+        version: old_scan.header.version,
         writer: writer.writer,
         base_root: proof.landed_root,
         base_seq: proof.landed_seq,
@@ -1949,6 +1981,7 @@ fn projected_image(
         None => residual.receipt_generation,
     };
     let header = JournalHeader {
+        version: old_scan.header.version,
         writer: writer.writer,
         base_root: proof.landed_root,
         base_seq: proof.landed_seq,

@@ -320,8 +320,9 @@ fn emit_all() {
         4,
         0,
         4,
+        RollbackMethod::Undone,
     );
-    stage_rolled_back(3, 2, None, 2, 0, 2);
+    stage_rolled_back(3, 2, None, 2, 0, 2, RollbackMethod::RolledBack);
     overlay_refused(FailureClass::Corrupt, 2, 1, 160);
     ClientEvent::overlay_discard_refused(crate::OverlayRefusal::ForeignCustody).emit();
     ClientEvent::overlay_reconcile_refused(crate::OverlayRefusal::RemoteIntegrity).emit();

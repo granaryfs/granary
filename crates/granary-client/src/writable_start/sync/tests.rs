@@ -217,7 +217,7 @@ fn sync_mount_error_table_rows() {
     }
 }
 
-/// Rejects mapping a retry checked before its eligibility to generic I/O.
+/// Checks that engine and mediator refusals map to the expected mount errors.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -508,6 +508,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("journal missing beside unmerged", S::Backend(M::Io)),
         ("journal missing", S::Backend(M::Io)),
         ("journal value rule", S::Backend(M::Io)),
+        ("journal version", S::Backend(M::Io)),
         ("landing boundary missing", S::Backend(M::Io)),
         ("landing refers to absorbed boundary", S::Backend(M::Io)),
         ("landing scan", S::Backend(M::Io)),
@@ -655,6 +656,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("too large to rebuild", S::Backend(M::Io)),
         ("truncate fold", S::Backend(M::Io)),
         ("truncate size", S::Backend(M::Io)),
+        ("undone journal scan", S::Backend(M::Io)),
         ("unmerged capacity", S::Backend(M::Io)),
         ("unmerged current disposition evidence", S::Backend(M::Io)),
         ("unmerged custody deadline", S::Backend(M::Io)),
@@ -692,7 +694,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         ("writer volume/identity", S::Backend(M::Io)),
         ("zero bound", S::Backend(M::Io)),
     ];
-    assert_eq!(rows.len(), 447);
+    assert_eq!(rows.len(), 449);
     let mut mismatches = Vec::new();
     for (reason, expected) in rows {
         let expected_overlay = match reason {

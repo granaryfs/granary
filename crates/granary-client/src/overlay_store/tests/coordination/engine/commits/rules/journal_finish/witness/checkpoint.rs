@@ -450,9 +450,15 @@ fn recovered_suffix_absorbs_the_receipt_of_a_carried_stage() {
 /// Run recovery over `fixture` as a mount start does, crash right after the
 /// replacement installs, remount, and fsync `f` again: a write lands after
 /// that fsync's capture, its staging-header mark write tears in a crash (so
-/// the fsync is never acknowledged), and the write never reaches the staging
-/// body. Returns what the remount serves for `f` before and after.
-fn torn_mark_after_install(fixture: Fixture, f: u64) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+/// the fsync is never acknowledged). Reopens with `surviving` as the staged
+/// bytes of `f` and checks the served bytes and the last durable checkpoint.
+fn torn_mark_after_install(
+    fixture: Fixture,
+    f: u64,
+    surviving: [u8; 4],
+    expected: [u8; 4],
+    acknowledged: GrainId,
+) {
     let runtime = suffix_runtime();
     published::write(&fixture, f, 0, b"CCCC");
     persist_content(&fixture);
@@ -504,11 +510,11 @@ fn torn_mark_after_install(fixture: Fixture, f: u64) -> (Option<Vec<u8>>, Option
         assert!(waiter.wait().await.is_err());
     });
     assert_eq!(faults.fired().len() + faults.sync_fired().len(), 1);
-    // The torn half-block reached the disk; the unsynced EEEE did not.
+    // The torn half-block reached the disk, and only these body bytes survive.
     published::settle_disk(&fixture.io);
     let stage = format!("{f:016x}");
     fixture.io.mutate_recovered(&stage, |body| {
-        body[granary_core::overlay_journal::STAGING_HEADER_LEN..][..4].copy_from_slice(b"CCCC");
+        body[granary_core::overlay_journal::STAGING_HEADER_LEN..][..4].copy_from_slice(&surviving);
     });
     let header = fixture.io.recovered_bytes(&stage).unwrap();
     assert_eq!(
@@ -534,7 +540,19 @@ fn torn_mark_after_install(fixture: Fixture, f: u64) -> (Option<Vec<u8>>, Option
     let after = runtime
         .block_on(remount(scratch, io, remote, metrics, content))
         .unwrap();
-    (served, published::local_file(&after, "f"))
+    assert_eq!(
+        (
+            served,
+            published::local_file(&after, "f"),
+            checkpoint(&after.io, f)
+        ),
+        (
+            Some(b"CCCC".to_vec()),
+            Some(expected.to_vec()),
+            Some((Some(acknowledged), 4)),
+        ),
+        "surviving staged bytes: {surviving:?}"
+    );
 }
 
 /// Open a mount over the authority's last published root on this disk, as
@@ -614,27 +632,23 @@ async fn remount(
     })
 }
 
-/// With the kept C2 receipt before the matching C1 one, a torn mark write
-/// after the remount leaves replay only the journal's checkpoint to roll `f`
-/// back to: it must be the acknowledged C1, not the older C2.
+/// After a torn mark, an intact C3 survives undo. Damage to C3 restores the
+/// acknowledged C1 even when the earlier C2 receipt is still in the journal.
 #[test]
 fn torn_mark_after_recovery_rolls_back_to_the_acknowledged_fsync() {
     let runtime = suffix_runtime();
-    let (fixture, f, _, _) = detours_then_c1(&runtime, &[b"BBBB"]);
-    assert_eq!(
-        torn_mark_after_install(fixture, f),
-        (Some(b"CCCC".to_vec()), Some(b"AAAA".to_vec()))
-    );
+    for (surviving, expected) in [(*b"CCCC", *b"CCCC"), (*b"?CCC", *b"AAAA")] {
+        let (fixture, f, _, (acknowledged, _)) = detours_then_c1(&runtime, &[b"BBBB"]);
+        torn_mark_after_install(fixture, f, surviving, expected, acknowledged);
+    }
 }
 
-/// The same fault with no detour: the absorbed receipt's stage rolls back
-/// to the prelude bind, the acknowledged C1.
+/// The absorbed receipt's prelude bind still supplies C1 if C3 is damaged.
 #[test]
 fn torn_mark_after_recovery_without_a_kept_receipt() {
     let runtime = suffix_runtime();
-    let (fixture, f, _, _) = detours_then_c1(&runtime, &[]);
-    assert_eq!(
-        torn_mark_after_install(fixture, f),
-        (Some(b"CCCC".to_vec()), Some(b"AAAA".to_vec()))
-    );
+    for (surviving, expected) in [(*b"CCCC", *b"CCCC"), (*b"?CCC", *b"AAAA")] {
+        let (fixture, f, _, (acknowledged, _)) = detours_then_c1(&runtime, &[]);
+        torn_mark_after_install(fixture, f, surviving, expected, acknowledged);
+    }
 }

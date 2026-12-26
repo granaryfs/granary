@@ -1608,6 +1608,7 @@ fn assert_b5_guide_extracts_store(stopped: &Stopped, error: &crate::RecoveryComm
 }
 
 /// Stops a B5 fixture inside the overwrite of a file in its recorded landing.
+/// The staged file has the new bytes, so a start cannot undo the overwrite.
 fn b5_with_cut_file(foreign: Option<&[u8]>, written: &[u8]) -> Stopped {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     let object = overwrite(&mut fixture, written);
@@ -1653,7 +1654,9 @@ fn b5_with_cut_file(foreign: Option<&[u8]>, written: &[u8]) -> Stopped {
     );
     assert!(super::cut_write::write(&mut fixture, object, 2, b"zz").is_err());
     assert_eq!(fixture.faults.fired()[0].phase, "partial");
-    stop(fixture)
+    let stopped = stop(fixture);
+    super::cut_write::write_staged(&stopped, b"zz");
+    stopped
 }
 
 /// The real-store inventory leaves a cut stage out of extraction. A landing

@@ -1193,6 +1193,8 @@ impl<P: OverlayIo> WritableStore<P> {
         }
     }
     /// Replay under owned readiness, retaining the component for all transactions.
+    /// A version 1 journal can be opened, but nonempty writes and truncates
+    /// refuse until it is replaced.
     /// # Errors
     /// Missing ownership, invalid replay, custody or persistence failure.
     pub fn open_overlay(

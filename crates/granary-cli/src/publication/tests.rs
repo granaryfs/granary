@@ -2569,6 +2569,7 @@ async fn saved_publication_resumes_beside_unfinished_mount_state() {
         let saved = record(&a, &key, Some(Phase::Ready));
         persist(&mut store, &saved);
         let header = granary_core::overlay_journal::JournalHeader {
+            version: granary_core::overlay_journal::JournalVersion::CURRENT,
             writer: [4; 16],
             base_root: GrainId::of(b"mount base"),
             base_seq: 1,

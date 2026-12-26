@@ -59,6 +59,7 @@ fn loc(parents: &[&str], leaf: &str) -> Location {
 
 fn header() -> JournalHeader {
     JournalHeader {
+        version: JournalVersion::V1,
         writer: [0x11; 16],
         base_root: grain(0xAA),
         base_seq: 7,
@@ -107,6 +108,9 @@ fn golden_records() -> Vec<Record> {
 
 const HEADER_HEX: &str = "47524e4f564a524e000100001111111111111111111111111111111101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000000000000700000000000000010000000000000000327e7684ad78b3edac0548d81fd331fb04222a923b46446f59246ba6436b5ff3";
 const JOURNAL_HEX: &str = "47524e4f564a524e000100001111111111111111111111111111111101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000000000000700000000000000010000000000000000327e7684ad78b3edac0548d81fd331fb04222a923b46446f59246ba6436b5ff30000003701000000000000000100000164020000000000000000001dab9cdc593b42fefa88e700198d1663b5d486d4aaa2f548b3134f8f1068b28d0000003901000000000000000200010164016601000000000000000001ee4826a5ca7797372300da72c386aed4744d51c7f8bd0ee4c8613a9a909532c800000061030000000000000003000000000000000100000000000000000000000000000005801a5e6259a2a9cfa7b9bdaccf5b91c7c6f55b2fa148024efa94f61edfb7ec07b9f5a120853002412cb44db821ae326d8774f0bcf86f1528354be55fee9b703b000000830900000000000000040000000000000001000000000000000501c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1000000000000000101d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dd6a42bea904dda2a107e25f4a631b6936e6fe766fb80d01c5efc989ff4335900000003305000000000000000500010164016600000167e42992d22e5e02b3606819e303600cdeaca35bd5999477fe231759b0e7ea34bb000000620b000000000000000601e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1000000000000000522222222222222222222222222222222a4d12288fb7854261acdeb9ac4fff71ec1c71b898c337f49aed83eb89560416d";
+const HEADER_V2_HEX: &str = "47524e4f564a524e000200001111111111111111111111111111111101aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000000000000700000000000000010000000000000000a69c8bdad9edb062937cabacfb596c4a83291117a454d048c2b54f9bf8159a7f";
+/// The check of the last golden record in a version 2 journal.
+const LAST_CHECK_V2_HEX: &str = "2a6973bfa6136a075a0da81efe5b57452c0fed59f6ea12e0aa1f86be25cd6d5c";
 const WRITER_HEX: &str = "47524e4f565749440001000033333333333333333333333333333333000000000000004005766f6c2d61662b720d723bbe0fb0591bbea9e4ddb30b6ed9d7e1264a8d8b916ed2d07a97c7";
 const STAGING_ABSENT_HEX: &str = "47524e4f5653544700010000111111111111111111111111111111110000000000000001e2d7c9270953bd2770a65f52a50d71de109c81d7f6dd76e6504ff9816f841db50000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 const STAGING_MARK_HEX: &str = "47524e4f5653544700010000111111111111111111111111111111110000000000000001e2d7c9270953bd2770a65f52a50d71de109c81d7f6dd76e6504ff9816f841db5000000000000000501c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c100000000000000010100adef7e454c74fce504a9b1f23015a069d351b6f49eb56e8374f61f36bda50000000000000000000000";
@@ -187,6 +191,41 @@ fn journal_header_golden() {
     let bytes = header().encode().unwrap();
     assert_eq!(hex(&bytes), HEADER_HEX);
     assert_eq!(JournalHeader::decode(&unhex(HEADER_HEX)), Ok(header()));
+}
+
+/// Version 2 changes the version number and, through the checks, the last bytes
+/// of the header and of each record. Records of version 1 do not fit behind it.
+#[test]
+fn journal_version_2_golden_keeps_the_layout() {
+    let newer = JournalHeader {
+        version: JournalVersion::V2,
+        ..header()
+    };
+    assert_eq!(hex(&newer.encode().unwrap()), HEADER_V2_HEX);
+    assert_eq!(JournalHeader::decode(&unhex(HEADER_V2_HEX)), Ok(newer));
+    let bytes = encode_journal(&newer, &golden_records()).unwrap();
+    assert_eq!(hex(&bytes[bytes.len() - CHECK_LEN..]), LAST_CHECK_V2_HEX);
+    let scan = scan_journal(&bytes).unwrap();
+    assert_eq!(
+        (scan.header, scan.valid_len, scan.end),
+        (newer, golden_journal().len(), JournalEnd::Clean)
+    );
+    assert_eq!(scan.records, golden_records());
+    let mixed = [
+        &unhex(HEADER_V2_HEX)[..],
+        &golden_journal()[JOURNAL_HEADER_LEN..],
+    ]
+    .concat();
+    let scan = scan_journal(&mixed).unwrap();
+    assert_eq!(
+        (scan.header, scan.valid_len, scan.end, scan.records),
+        (
+            newer,
+            JOURNAL_HEADER_LEN,
+            JournalEnd::Torn(TornCause::BadCheck),
+            Vec::new()
+        )
+    );
 }
 
 #[test]
@@ -745,8 +784,13 @@ fn journal_header_reject_vectors() {
         ("check", flip(&good, 30, 3), HeaderError::BadCheck),
         (
             "version",
-            header_checked(|b| b[9] = 2),
-            HeaderError::UnknownVersion { version: 2 },
+            header_checked(|b| b[9] = 3),
+            HeaderError::UnknownVersion { version: 3 },
+        ),
+        (
+            "version 0",
+            header_checked(|b| b[9] = 0),
+            HeaderError::UnknownVersion { version: 0 },
         ),
         (
             "flags",
@@ -790,7 +834,7 @@ fn journal_header_reject_vectors() {
             },
         ),
     ];
-    assert!(cases.len() >= 12);
+    assert!(cases.len() >= 13);
     for (what, bytes, want) in cases {
         assert_eq!(JournalHeader::decode(&bytes), Err(want), "{what}");
         if bytes.len() > JOURNAL_HEADER_LEN {

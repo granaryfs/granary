@@ -102,6 +102,7 @@ impl Work {
             scope: parse_hex(scope).unwrap(),
             volume,
             header: JournalHeader {
+                version: granary_core::overlay_journal::JournalVersion::CURRENT,
                 writer: WRITER,
                 base_root: GrainId::of(b"base root"),
                 base_seq: 7,

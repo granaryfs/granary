@@ -668,6 +668,33 @@ impl<P: OverlayIo> WritableStore<P> {
         self.install_overlay(result?);
         Ok(())
     }
+    /// Removes the temporary of an interrupted journal replacement, before this
+    /// process saves a request or opens the overlay.
+    ///
+    /// # Errors
+    /// A journal that does not scan or belongs to another writer, which keeps
+    /// its temporary, or the area's I/O.
+    pub(crate) fn remove_interrupted_journal_temporary(&mut self) -> Result<(), CoordinationError> {
+        let result =
+            crate::overlay_store::remove_interrupted_journal_temporary(&mut self.io, &self.area);
+        self.retain_overlay_bundle(result.as_ref().err());
+        Ok(result?)
+    }
+
+    /// Replaces a clean journal of an older version before the store serves.
+    ///
+    /// # Errors
+    /// No open overlay, or the refusals of `OverlayStore::upgrade_journal`.
+    pub(crate) fn upgrade_journal(&mut self) -> Result<(), CoordinationError> {
+        let result = self
+            .overlay
+            .as_mut()
+            .ok_or_else(|| refused("IntentReplayPending"))?
+            .upgrade_journal(&self.store);
+        self.retain_overlay_bundle(result.as_ref().err());
+        Ok(result?)
+    }
+
     /// Dispose of exact process-local references after failure, including when
     /// service is fenced or poisoned. This memory-only operation neither grants
     /// readiness nor retires network evidence. Persist the caller disposition

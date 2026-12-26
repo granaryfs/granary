@@ -61,6 +61,7 @@ fn location(depth: u8, n: u8) -> Location {
 
 fn header() -> JournalHeader {
     JournalHeader {
+        version: granary_core::overlay_journal::JournalVersion::V1,
         writer: [0x42; 16],
         base_root: grain(0xAA),
         base_seq: 7,

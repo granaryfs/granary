@@ -15,11 +15,12 @@ use super::*;
 use crate::overlay_test_support::{bind, file_create_record, write};
 use granary_core::manifest::{FileGrains, GrainRef, node::file_payload};
 
-const MARK: &str = "overlay refused: cut operation beside unmatched mark";
+pub(super) const MARK: &str = "overlay refused: cut operation beside unmatched mark";
 const OWED: &str = "overlay refused: cut operation across owed commit";
 
+/// One action in a stopped-store recovery fixture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
+pub(super) enum Step {
     Write(u64, &'static [u8]),
     Truncate(u64),
     Sync,
@@ -30,7 +31,7 @@ enum Step {
 }
 
 /// Store `bytes` as a file payload that a repair after a landing can read.
-fn local_content(f: &mut Fixture, bytes: &[u8]) -> GrainId {
+pub(super) fn local_content(f: &mut Fixture, bytes: &[u8]) -> GrainId {
     let grain = super::incremental::inline_grain(bytes);
     let payload = encode_inline_payload(bytes, grain.as_ref());
     let content = GrainId::of(&payload);
@@ -63,20 +64,21 @@ fn put_inline_payload(
 }
 
 /// Returns the payload bytes of stage `id`, stripping the staging header.
-fn staged(f: &Fixture, id: u64) -> Vec<u8> {
+pub(super) fn staged(f: &Fixture, id: u64) -> Vec<u8> {
     f.io.bytes(&f.overlay.stage_path(id))[codec::STAGING_HEADER_LEN..].to_vec()
 }
 
-struct Script {
-    f: Fixture,
-    id: u64,
+/// A staged file and the state needed to script its writes, syncs and commits.
+pub(super) struct Script {
+    pub f: Fixture,
+    pub id: u64,
     generation: u64,
     commits: Vec<LandedProof>,
 }
 
 impl Script {
     /// A new file `f`, or a published one that holds `base`.
-    fn new(base: Option<&[u8]>) -> Self {
+    pub(super) fn new(base: Option<&[u8]>) -> Self {
         let Some(bytes) = base else {
             let mut f = Fixture::new();
             let id = f.create();
@@ -106,14 +108,15 @@ impl Script {
         }
     }
 
-    fn run(&mut self, steps: &[Step]) {
+    /// Applies the steps in order.
+    pub(super) fn run(&mut self, steps: &[Step]) {
         for step in steps {
             self.step(*step);
         }
     }
 
     /// Runs `step`, also updating `generation` on syncs, local content, and `commits` on commits.
-    fn step(&mut self, step: Step) {
+    pub(super) fn step(&mut self, step: Step) {
         let (f, id) = (&mut self.f, self.id);
         match step {
             Step::Write(offset, bytes) => Operation::Write(offset, bytes).run(f, id).unwrap(),
@@ -156,7 +159,8 @@ impl Script {
         }
     }
 
-    fn journal(&self) -> Vec<u8> {
+    /// Reads the fixture's current journal bytes.
+    pub(super) fn journal(&self) -> Vec<u8> {
         self.f.io.bytes(&self.f.overlay.journal_path())
     }
 
@@ -179,7 +183,7 @@ impl Script {
     }
 
     /// The file as a reader gets it, checked against its staged bytes.
-    fn read(&mut self) -> Vec<u8> {
+    pub(super) fn read(&mut self) -> Vec<u8> {
         let entry = self.f.overlay.entries(&mut self.f.store, &self.f.owner);
         let entry = entry
             .unwrap()
@@ -206,7 +210,7 @@ impl Script {
 
     /// Records `self.commits[commit]` as landed together with its
     /// `LandedRefresh` intent.
-    fn landed(&mut self, commit: usize) {
+    pub(super) fn landed(&mut self, commit: usize) {
         self.generation += 1;
         let (f, proof) = (&mut self.f, &self.commits[commit]);
         f.overlay
@@ -231,7 +235,7 @@ impl Script {
     }
 
     /// Start twice; neither start changes a journal or staged byte.
-    fn starts_unchanged(&mut self) -> [Result<OverlayReadiness, String>; 2] {
+    pub(super) fn starts_unchanged(&mut self) -> [Result<OverlayReadiness, String>; 2] {
         let before = self.f.journal_and_stages();
         [(); 2].map(|()| {
             let start = self.f.reopen().map(|()| self.f.overlay.readiness());
@@ -242,7 +246,7 @@ impl Script {
 }
 
 /// The end of the journal header and of each record's frame.
-fn frame_ends(journal: &[u8]) -> Vec<usize> {
+pub(super) fn frame_ends(journal: &[u8]) -> Vec<usize> {
     let mut ends = vec![codec::JOURNAL_HEADER_LEN];
     for frame in super::grouped_append::appended(&journal[..codec::JOURNAL_HEADER_LEN], journal) {
         ends.push(ends.last().unwrap() + frame);
@@ -258,7 +262,7 @@ fn waiting() -> [Result<OverlayReadiness, String>; 2] {
 
 /// Expected pair for `Script::starts_unchanged` when both starts refuse with
 /// `reason`.
-fn refused(reason: &str) -> [Result<OverlayReadiness, String>; 2] {
+pub(super) fn refused(reason: &str) -> [Result<OverlayReadiness, String>; 2] {
     [(); 2].map(|()| Err(reason.to_owned()))
 }
 
@@ -771,8 +775,8 @@ fn a_conflict_offers_no_unchecked_bytes_of_a_waiting_file() {
             4,
             false,
         ),
-        // The kept `X`.
-        (None, Step::Truncate(1), b"XYCD", 1, false),
+        // The kept `X`. The shrink reached staging and removed the captured `Y`.
+        (None, Step::Truncate(1), b"X", 1, false),
     ] {
         let mut s = Script::new(Some(b"ABCD"));
         s.run(&[Step::Write(0, b"XY"), Step::Commit]);
@@ -1305,8 +1309,18 @@ fn a_complete_overwrite_after_a_landing_is_not_cut() {
 }
 
 /// An append that failed and could not be cut back leaves a part of its group.
+/// The next start undoes it, or returns the file to its checkpoint if the
+/// staged file has the bytes of the write already.
 #[test]
-fn a_partial_append_that_stays_is_rolled_back_at_the_next_start() {
+fn a_partial_append_that_stays_is_recovered_at_the_next_start() {
+    check_partial_append(false, b"yABCDEF1");
+    check_partial_append(true, b"y-data-1");
+}
+
+/// Leaves one and a half records of a write to a file with an fsync and a later
+/// write, with its bytes in the staged file if `written`, and checks `content`
+/// after the next start.
+fn check_partial_append(written: bool, content: &[u8]) {
     let mut s = Script::new(None);
     s.run(&[
         Step::Write(0, b"y-data-1"),
@@ -1366,10 +1380,13 @@ fn a_partial_append_that_stays_is_rolled_back_at_the_next_start() {
     assert!(
         matches!(suffix.as_slice(), [Record::WriteExtent { stage_id, offset: 3, length: 2, .. }] if *stage_id == s.id)
     );
+    if written {
+        super::grouped_append::write_staged(&s.f, s.id, 3, b"zz");
+    }
     s.f.reopen_after_kill(s.id).unwrap();
     assert_eq!(
         (s.read(), s.f.overlay.summary().rolled_back_stages),
-        (b"y-data-1".to_vec(), 1)
+        (content.to_vec(), 1)
     );
 }
 

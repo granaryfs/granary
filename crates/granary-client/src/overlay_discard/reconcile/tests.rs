@@ -64,6 +64,7 @@ impl Case {
             .join(record.scope.digest().unwrap())
             .join(record.volume.as_str());
         let header = JournalHeader {
+            version: granary_core::overlay_journal::JournalVersion::CURRENT,
             writer: record.frozen.writer_identity,
             base_root: base,
             base_seq: 1,

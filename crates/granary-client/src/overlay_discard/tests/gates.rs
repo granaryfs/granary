@@ -157,6 +157,7 @@ fn matrix(state: State) {
         incarnation: [3; 32],
     };
     let header = JournalHeader {
+        version: granary_core::overlay_journal::JournalVersion::CURRENT,
         writer,
         base_root: GrainId::of(b"gate base"),
         base_seq: 1,

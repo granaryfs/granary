@@ -20,7 +20,7 @@ use granary_core::{
     clock::Clock,
     hash::GrainId,
     intent,
-    overlay_journal::JournalHeader,
+    overlay_journal::{JournalHeader, JournalVersion},
     overlay_ownership::{Operation, Phase},
     retained_submission::Scope,
     rng::Rng,
@@ -2117,6 +2117,8 @@ where
     )
     .map_err(|error| name_replaced_store::<WritableStartError>(error, &store_root))?;
     mediator.check_refusal_report_custody()?;
+    // Its bytes would count against the cap of the first saved request.
+    mediator.remove_interrupted_journal_temporary()?;
     crate::recovery::preflight_residual(&mut mediator, &remote, &keys, runtime, || {
         crate::TokioSyncRuntime
             .now()
@@ -2301,6 +2303,7 @@ where
     let base = overlay_base(&snapshot)?;
     let pin_files = pinned_files(&snapshot, &base)?;
     let header = JournalHeader {
+        version: JournalVersion::CURRENT,
         writer: mediator.writer_uuid(),
         base_root: base_id,
         base_seq,
@@ -2347,6 +2350,8 @@ where
         )?;
     }
     mediator.check_initial_state()?;
+    // The mount serves writes only on a journal of the current version.
+    mediator.upgrade_journal()?;
     prepared.seq = base_seq
         .checked_add(1)
         .filter(|seq| *seq < u64::MAX)

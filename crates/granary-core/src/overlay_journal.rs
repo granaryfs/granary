@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The writable mount's overlay area, format v1: the writer identity
-//! file, the write
-//! journal, the staging file header and unmerged path listings. Pure
+//! The writable mount's overlay area: the writer identity file, the write
+//! journal, the staging file header and unmerged path listings. The journal
+//! has a [`JournalVersion`]; the other files are at [`VERSION`]. Pure
 //! bytes-to-value and value-to-bytes: no I/O, no clock, no randomness; opening files, custody,
 //! appending and syncing are the client's.
 //!
@@ -44,8 +44,8 @@ pub use record::{
 };
 pub use scan::{
     CommitProgress, EncodeError, Fence, FenceReason, HeaderError, JournalEnd, JournalHeader,
-    JournalScan, JournalState, StageState, StagingDisposition, TornCause, ValueError,
-    WriterBindError, encode_journal, encode_record, scan_journal, scan_journal_with,
+    JournalScan, JournalState, JournalVersion, StageState, StagingDisposition, TornCause,
+    ValueError, WriterBindError, encode_journal, encode_record, scan_journal, scan_journal_with,
 };
 pub use unmerged::{UNMERGED_PATH_MAX, UnmergedPath, UnmergedPathError};
 
@@ -60,7 +60,8 @@ pub const WRITER_MAGIC: [u8; 8] = *b"GRNOVWID";
 pub const JOURNAL_MAGIC: [u8; 8] = *b"GRNOVJRN";
 /// The staging file's magic.
 pub const STAGING_MAGIC: [u8; 8] = *b"GRNOVSTG";
-/// The format version this module reads and writes, for all four files.
+/// The format version of the files here other than the journal, which has a
+/// [`JournalVersion`].
 pub const VERSION: u16 = 1;
 
 /// A writer identity's length in bytes.

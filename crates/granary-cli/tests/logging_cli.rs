@@ -184,6 +184,7 @@ fn plant_overlay(root: &Path, scope: &str, torn: bool) -> PathBuf {
         ceiling: 0,
     };
     let header = JournalHeader {
+        version: granary_core::overlay_journal::JournalVersion::CURRENT,
         writer: writer.writer,
         base_root: GrainId::of(b"test"),
         base_seq: 1,

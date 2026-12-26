@@ -50,6 +50,7 @@ fn fence() -> Record {
 )]
 fn journal_progress_goldens_rejects_and_fuzz_seeds() {
     let h = JournalHeader {
+        version: granary_core::overlay_journal::JournalVersion::V1,
         writer: [17; 16],
         base_root: GrainId::of(b"base"),
         base_seq: 1,

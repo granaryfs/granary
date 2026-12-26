@@ -5,7 +5,7 @@ use super::*;
 use crate::{OverlayDisk, OverlayIo as _, fsguard, overlay_test_support::ScratchDir};
 use granary_core::{
     hash::GrainId,
-    overlay_journal::{JournalHeader, WriterRecord},
+    overlay_journal::{JournalHeader, JournalVersion, WriterRecord},
 };
 use std::{
     collections::BTreeMap,
@@ -43,6 +43,11 @@ pub(crate) fn empty_store(scope: &str, volume: &VolumeName) -> (ScratchDir, Path
 }
 
 pub(super) fn fixture() -> (ScratchDir, PathBuf, PathBuf, VolumeName, Vec<u8>) {
+    fixture_at(JournalVersion::CURRENT)
+}
+
+/// A store whose journal has `version` and a damaged end.
+fn fixture_at(version: JournalVersion) -> (ScratchDir, PathBuf, PathBuf, VolumeName, Vec<u8>) {
     let volume = VolumeName::from_bytes(b"vol").unwrap();
     let (scratch, root, area) = empty_store(&hex(&[1; 32]), &volume);
     let writer = WriterRecord {
@@ -51,6 +56,7 @@ pub(super) fn fixture() -> (ScratchDir, PathBuf, PathBuf, VolumeName, Vec<u8>) {
         volume: volume.clone(),
     };
     let header = JournalHeader {
+        version,
         writer: writer.writer,
         base_root: GrainId::of(b"test"),
         base_seq: 1,
@@ -197,6 +203,27 @@ pub(super) fn replace_root(root: &Path, replacement: &Path) -> PathBuf {
     )
     .unwrap();
     root.with_file_name("parked")
+}
+
+/// A store that an older version wrote can still be discarded.
+#[test]
+fn discard_moves_a_journal_of_each_version() {
+    for version in [JournalVersion::V1, JournalVersion::V2] {
+        let (_scratch, root, area, volume, _) = fixture_at(version);
+        let name = selected_name(&root, &area, [1; 32], &volume);
+        let row = discard_overlay(
+            &root,
+            [1; 32],
+            &volume,
+            Some((name.writer, name.incarnation)),
+        )
+        .unwrap();
+        assert_eq!(
+            (row.name, row.outcome),
+            (name, Outcome::Moved),
+            "{version:?}"
+        );
+    }
 }
 
 #[test]
