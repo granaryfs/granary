@@ -17,17 +17,22 @@ use crate::{
     },
     publish_config::PublishConfiguration,
     recover::recover_command,
-    terminal::{command_input_remedy, one_line, write_recorded_tls_pins},
+    terminal::{
+        command_input_remedy, one_line, recorded_scope_settings, shell_quote, shell_word,
+        write_recorded_tls_pins,
+    },
     writer_identity,
 };
+use granary_client::publication_config::ConfigurationError;
 use granary_client::{
     AuthorityConfiguration, AuthorityError, AuthorityTransport, Cache, ClientTotals, FileIdentity,
-    HintUpdate, LocalWorkRefusal, MayLandAcknowledgement, Policy, PublicationHandle,
+    HintUpdate, LocalWorkRefusal, MayLandAcknowledgement, Overtaken, Policy, PublicationHandle,
     PublicationJournal, PublicationOutcome, PublicationResult, PublicationStore,
     PublicationStoreError, PublicationStoreErrorKind, PublishError, PublishFields, PublishRoute,
     RecoveryBackoff, RecoveryError, RecoveryIntent, RecoveryParts, RouteError, StatusRefusal,
-    StatusResponse, Store, WritableAuthority, begin_publication, bootstrap_publication, commit,
-    harvest_excluding_files, open_publish_route_with_client_credential, prepare_excluding_files,
+    StatusResponse, Store, VolumeVersion, WritableAuthority, begin_publication_on_parent,
+    bootstrap_publication, check_source_directory, commit, harvest_excluding_files,
+    open_publish_route_with_client_credential, prepare_excluding_files, read_head_version,
     resume_publication, write_client_snapshot,
 };
 use granary_core::{
@@ -40,8 +45,10 @@ use granary_core::{
     root::VolumeName,
     rootstore::{RootStore, RootStoreError},
 };
-use granary_net::{pin::SpkiPin, secure_random::OsSecureRandom};
+use granary_net::{endpoint::check_base, pin::SpkiPin, secure_random::OsSecureRandom};
 use granary_store::crypto::{SigningKey, TrustedKeys, check_head};
+use std::ffi::OsString;
+use std::future::{Future, ready};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublishMode {
@@ -71,6 +78,180 @@ pub(crate) enum Selection {
 pub(crate) fn parse_id(value: &str) -> Result<[u8; 16], String> {
     granary_core::encoding::parse_hex(value)
         .map_err(|_| "publication ID must contain exactly 32 lowercase hexadecimal digits".into())
+}
+/// The options that select a saved or a new publication.
+const SELECTION: &[&str] = &["--new", "--recover", "--abandon", "--acknowledge-may-land"];
+/// The options that the parser refuses beside `--abandon`.
+const OUTPUT: &[&str] = &[
+    "--cache-dir",
+    "--wire-snapshot",
+    "--wire-run-id",
+    "--wire-role",
+];
+/// The plain sentence printed after an `--abandon` command.
+const ABANDON_CONSENT_NOTE: &str =
+    "Add --acknowledge-may-land to confirm that an earlier attempt may still land.";
+/// The plain sentence printed after a publish command that follows `--abandon`.
+const NEW_AFTER_ABANDON_NOTE: &str = "Add --new if --abandon says that the publication may still land: it reads only the saved answers.";
+
+/// The arguments of one `gran publish` call in their order, each option with
+/// the value it took.
+#[derive(Default)]
+pub(crate) struct PublishWords(Vec<(OsString, Option<OsString>)>);
+impl PublishWords {
+    /// Adds a positional argument, or an option and its value.
+    pub(crate) fn push(&mut self, first: &OsString, value: Option<&OsString>) {
+        self.0.push((first.clone(), value.cloned()));
+    }
+    /// Renders this call as one shell command, without the options in
+    /// `leave_out` and with `add` at its end, or returns the first input that
+    /// cannot be shown safely on a terminal line. Only the last `--endpoint` is
+    /// kept: it replaced the earlier ones, whose form nothing has checked.
+    fn command(
+        &self,
+        logging: &crate::logging::Flags,
+        direct_s3: bool,
+        leave_out: &[&[&str]],
+        add: &str,
+    ) -> Result<String, String> {
+        let mut line = logging.command("publish")?;
+        let mut positional = ["the store path", "the source folder", "the volume"].into_iter();
+        let endpoint = self.0.iter().rposition(|(first, _)| first == "--endpoint");
+        for (index, (first, value)) in self.0.iter().enumerate() {
+            let option = first.to_str().filter(|word| word.starts_with("--"));
+            if option == Some("--endpoint") && Some(index) != endpoint {
+                continue;
+            }
+            if option.is_some_and(|option| leave_out.iter().any(|out| out.contains(&option))) {
+                continue;
+            }
+            let name = option.or_else(|| positional.next()).unwrap_or("arguments");
+            let unsafe_endpoint = option == Some("--endpoint")
+                && value
+                    .as_ref()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| {
+                        if direct_s3 {
+                            // S3 also accepts HTTP and endpoints ending in '/'.
+                            value.contains(['@', '?', '#'])
+                        } else {
+                            check_base(value).is_err()
+                        }
+                    });
+            if unsafe_endpoint {
+                return Err(name.to_owned());
+            }
+            line.push(' ');
+            match option {
+                Some(option) => line.push_str(option),
+                None => line.push_str(&shell_word(first).ok_or(name)?),
+            }
+            if let Some(value) = value {
+                line.push(' ');
+                line.push_str(&shell_word(value).ok_or(name)?);
+            }
+        }
+        if !add.is_empty() {
+            line.push(' ');
+            line.push_str(add);
+        }
+        Ok(line)
+    }
+}
+impl PublishArgs {
+    /// The next command for a message: this call without the options in
+    /// `leave_out` and with `add` at its end. If the terminal cannot show one of
+    /// its inputs, a sentence names that input instead.
+    fn next_command(&self, leave_out: &[&[&str]], add: &str) -> String {
+        self.words
+            .command(&self.logging, self.direct_s3, leave_out, add)
+            .unwrap_or_else(|input| {
+                command_input_remedy(format!("gran publish {add}").trim_end(), &input)
+            })
+    }
+    /// Continues the saved publication `id` through the authority, including
+    /// when this call selected the legacy route.
+    fn recover_command(&self, id: &str) -> String {
+        if self.mode == PublishMode::LegacyServer {
+            self.next_command(
+                &[SELECTION, &["--publish-mode"]],
+                &format!("--publish-mode authority --recover {id}"),
+            )
+        } else {
+            self.next_command(&[SELECTION], &format!("--recover {id}"))
+        }
+    }
+    /// Gives up the saved publication `id` with the options accepted for
+    /// abandonment and without its consent flag.
+    fn abandon_command(&self, id: &str) -> String {
+        let mode: &[&str] = if self.mode == PublishMode::LegacyServer {
+            &["--publish-mode"]
+        } else {
+            &[]
+        };
+        self.next_command(&[SELECTION, OUTPUT, mode], &format!("--abandon {id}"))
+    }
+
+    /// Gives the next step when a local record prevents the requested route or selection.
+    fn retained_route_step(&self, scope: &Scope, id: [u8; 16]) -> String {
+        use std::fmt::Write as _;
+
+        // The record can belong to another scope than the one this call names.
+        let Some((endpoint, pins, context)) = recorded_scope_settings(scope) else {
+            return "Supply the saved publication's --endpoint, --pin and --credential-context to continue through its authority.".into();
+        };
+        let id = hex(&id);
+        let mut recorded = format!("--endpoint {}", shell_quote(endpoint));
+        for pin in pins {
+            let pin = granary_net::config::render_tls_pin(pin);
+            let _ = write!(recorded, " --pin {}", shell_quote(&pin));
+        }
+        let _ = write!(
+            recorded,
+            " --credential-context {}",
+            shell_quote(context.as_str())
+        );
+        let route = &[
+            "--direct-s3",
+            "--bucket",
+            "--endpoint",
+            "--pin",
+            "--credential-context",
+            "--publish-mode",
+            // It can belong to another endpoint than the saved one.
+            "--cache-dir",
+        ];
+        let mut step = if self.configuration.certificate.is_none()
+            || self.configuration.key.is_none()
+        {
+            "Supply --client-cert and --client-key to recover the saved publication through its authority.".into()
+        } else {
+            self.next_command(
+                &[SELECTION, route],
+                &format!("{recorded} --publish-mode authority --recover {id}"),
+            )
+        };
+        if self.selection == Selection::New {
+            let abandon = self.next_command(
+                &[SELECTION, OUTPUT, route],
+                &format!("{recorded} --abandon {id}"),
+            );
+            let _ = write!(
+                step,
+                "\nOnly if you want to give it up, run:\n  {abandon}\n{ABANDON_CONSENT_NOTE}"
+            );
+        }
+        step
+    }
+}
+/// What to change in a printed command that reads the source, if this call gave
+/// `-` instead of a folder.
+fn source_folder_hint(args: &PublishArgs) -> &'static str {
+    if args.source.as_os_str() == "-" {
+        " with its folder instead of '-'"
+    } else {
+        ""
+    }
 }
 fn acknowledgement(selection: Selection) -> Option<MayLandAcknowledgement> {
     (selection == Selection::New).then_some(MayLandAcknowledgement::Acknowledged)
@@ -149,6 +330,13 @@ fn selected_store_error(
             report.retention = Retention::Unknown;
             report.uncertain = true;
             report.archive = Some(error.path.clone());
+        }
+        PublicationStoreErrorKind::AuthorityRecovery(handle) => {
+            report.fail(Outcome::Refused, "retained publication prevents the requested selection; it requires authority recovery");
+            report.retention = Retention::Live;
+            report.uncertain = true;
+            report.publication_id = Some(handle.publication_id);
+            report.next_step = Some(args.retained_route_step(&handle.scope, handle.publication_id));
         }
         PublicationStoreErrorKind::LocalWork(refusal) => {
             let (diagnostic, step) = local_work_text(refusal, error, args);
@@ -332,6 +520,7 @@ fn select(
                 "--new refuses an incomplete live publication",
             );
             report.remedy("resume the same publication");
+            report.next_step = Some(args.retained_route_step(&record.scope, record.publication_id));
             return Err(());
         }
         if args.direct_s3 || args.mode == PublishMode::LegacyServer {
@@ -341,6 +530,8 @@ fn select(
             );
             report.publication_id = Some(record.publication_id);
             report.retention = Retention::Live;
+            report.remedy("resume the same publication through the authority");
+            report.next_step = Some(args.retained_route_step(&record.scope, record.publication_id));
             return Err(());
         }
     }
@@ -456,7 +647,7 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
             return report;
         };
         let result = store.publications(credentials.euid).and_then(|mut j| {
-            j.abandon(
+            j.abandon_and_settle(
                 &scope,
                 &args.volume,
                 id,
@@ -472,6 +663,7 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
                 report.outcome = Outcome::Abandoned;
                 report.retention = Retention::Archive;
                 report.uncertain = done.archive.uncertain;
+                report.settled = done.archive.settled;
                 report.archive = Some(done.archive.path);
                 report.pin_difference = done.pin_difference;
             }
@@ -532,6 +724,11 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
         report.fail(Outcome::LocalError, "runtime could not be created");
         return report;
     };
+    // These checks of the paths send no request, so they come first.
+    if !resuming && let Err(error) = fresh_source_checks(args) {
+        report.fail(Outcome::LocalError, error);
+        return report;
+    }
     let status = if !resuming && let PublishRoute::Server(remote) = &route {
         match runtime.block_on(remote.status_once(args.volume.as_str())) {
             Ok(status) => {
@@ -550,10 +747,6 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
     } else {
         None
     };
-    if !resuming && let Err(error) = fresh_source_checks(args) {
-        report.fail(Outcome::LocalError, error);
-        return report;
-    }
     let signer = load_publication_key(args, credentials, retained.as_ref());
     let key = match signer {
         Ok(key) => key,
@@ -562,6 +755,7 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
             return report;
         }
     };
+    let trust = args.configuration.publishers.build(*key.key.public_key());
     let protected = PublishConfiguration::protected_files(key.seed_identity, tls_identity);
     let mut cache = CacheOnDrop(None);
     match route {
@@ -569,9 +763,15 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
             // Reading the source leaves the preflight's connection undriven,
             // so the server may close it before the client can see that. The
             // requests after it use new connections, and the old one must not
-            // keep a second server slot.
+            // keep a second server slot. The newest version is the last thing
+            // that the old connection reads. A resumed publication sends no
+            // preflight and reads no version, so `remote` never connects.
             let publishing = WritableAuthority::read_facade(remote.as_ref());
-            drop(remote);
+            let start = async move {
+                let newest = read_head_verified(remote.as_ref(), &args.volume, trust).await;
+                drop(remote);
+                newest
+            };
             runtime.block_on(server(
                 args,
                 credentials.euid,
@@ -582,6 +782,7 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
                 scope,
                 retained,
                 status,
+                start,
                 &mut cache,
                 &mut report,
             ));
@@ -599,6 +800,7 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
                 &protected,
                 &mut cache,
                 &mut report,
+                read_head_verified(remote.as_ref(), &args.volume, trust),
             ));
             if args.wire.is_some() {
                 let _ = std::io::Write::write_all(
@@ -609,6 +811,47 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
         }
     }
     report
+}
+/// The read of the newest version, which starts only when it is awaited. The tree
+/// replaces that version and lands on no other.
+trait HeadRead: Future<Output = Result<Option<VolumeVersion>, HeadReadError>> {}
+impl<F: Future<Output = Result<Option<VolumeVersion>, HeadReadError>>> HeadRead for F {}
+
+/// Why the newest version is not known.
+enum HeadReadError {
+    /// The configured keys cannot verify any version; nothing was read.
+    Keys(ConfigurationError),
+    Read(PublishError),
+}
+
+/// Reads the newest version and verifies it with the configured keys.
+async fn read_head_verified<T: RootStore>(
+    remote: &T,
+    volume: &VolumeName,
+    trust: Result<TrustedKeys, ConfigurationError>,
+) -> Result<Option<VolumeVersion>, HeadReadError> {
+    let trust = trust.map_err(HeadReadError::Keys)?;
+    read_head_version(remote, volume, &trust)
+        .await
+        .map_err(HeadReadError::Read)
+}
+/// Checks the source path, then reads the newest version. Every fresh route
+/// calls this, so a source that this machine refuses costs no read here. The
+/// caller reads the source after this.
+async fn head_before_source(
+    args: &PublishArgs,
+    start: impl HeadRead,
+    report: &mut InvocationReport,
+) -> Result<Option<VolumeVersion>, ()> {
+    fresh_source_checks(args).map_err(|error| report.fail(Outcome::LocalError, error))?;
+    let newest = match check_source_directory(&args.source) {
+        Ok(()) => start.await,
+        Err(error) => Err(HeadReadError::Read(PublishError::Harvest(error))),
+    };
+    newest.map_err(|error| match error {
+        HeadReadError::Keys(error) => report.fail(Outcome::LocalError, error.to_string()),
+        HeadReadError::Read(error) => direct_error(report, &error, false),
+    })
 }
 fn fresh_source_checks(args: &PublishArgs) -> Result<(), String> {
     refuse_store_as_source(&args.source)?;
@@ -774,7 +1017,92 @@ fn authority_error(report: &mut InvocationReport, error: &AuthorityError) {
         ),
     }
 }
-fn apply_result(report: &mut InvocationReport, result: PublicationResult) {
+/// Says that another version is now the newest one of `volume`.
+fn moved_on(volume: &VolumeName, newest: VolumeVersion) -> String {
+    format!(
+        "{} has moved on to seq={} id={}.",
+        volume.as_str(),
+        newest.seq,
+        newest.id
+    )
+}
+/// The refusal of a whole tree whose starting version is not the newest one.
+/// The retry keeps the original selection because nothing was saved.
+fn moved_before_saving(
+    args: &PublishArgs,
+    report: &mut InvocationReport,
+    newest: Option<VolumeVersion>,
+) {
+    let command = args.next_command(&[], "");
+    let (diagnostic, step) = match newest {
+        Some(newest) => (
+            format!("{} Nothing was published.", moved_on(&args.volume, newest)),
+            format!("Update your source from that version. Then run:\n  {command}"),
+        ),
+        None => (
+            format!(
+                "{} has no version any more. Nothing was published.",
+                args.volume.as_str()
+            ),
+            format!("To publish its first version, run:\n  {command}"),
+        ),
+    };
+    report.fail(Outcome::Refused, diagnostic);
+    report.next_step = Some(step);
+}
+/// Adds the diagnosis and next commands to an overtaken publication's report.
+fn report_overtaken(
+    args: &PublishArgs,
+    report: &mut InvocationReport,
+    handle: &PublicationHandle,
+    newest: Option<VolumeVersion>,
+) {
+    let id = hex(&handle.publication_id);
+    report.diagnostic = Some(match newest {
+        Some(newest) => {
+            let moved = moved_on(&handle.volume, newest);
+            if report.outcome == Outcome::Refused {
+                format!("{moved} This publication was not published.")
+            } else {
+                format!("{moved} An earlier attempt may have landed or may still land.")
+            }
+        }
+        None => RecoveryError::ParentChanged(None).to_string(),
+    });
+    if report.outcome == Outcome::Refused {
+        let publish = if newest.is_some() {
+            "Then update your source from that version and run"
+        } else {
+            report.remedy("give up the saved publication, then publish again");
+            "Then publish your source"
+        };
+        report.next_step = Some(format!(
+            "To give it up, run:\n  {}\n\
+             {ABANDON_CONSENT_NOTE}\n\
+             {publish}{}:\n  {}\n\
+             {NEW_AFTER_ABANDON_NOTE}",
+            args.abandon_command(&id),
+            source_folder_hint(args),
+            args.next_command(&[SELECTION], "")
+        ));
+    } else {
+        report.next_step = Some(saved_commands(args, &id));
+    }
+}
+
+/// The next commands for the saved publication `id`: one that checks and
+/// finishes it, and one that gives it up.
+fn saved_commands(args: &PublishArgs, id: &str) -> String {
+    format!(
+        "To check it, and finish it if that is possible, run:\n  {}\n\
+         Only if you want to give it up, run:\n  {}\n\
+         {ABANDON_CONSENT_NOTE}",
+        args.recover_command(id),
+        args.abandon_command(id)
+    )
+}
+/// Reports the saved publication's outcome and available next steps.
+fn apply_result(args: &PublishArgs, report: &mut InvocationReport, result: PublicationResult) {
     #[cfg(feature = "publish-restart-tests")]
     {
         report.restart_record.clone_from(&result.restart_record);
@@ -800,13 +1128,19 @@ fn apply_result(report: &mut InvocationReport, result: PublicationResult) {
         PublicationOutcome::Unresolved | PublicationOutcome::Exhausted => Outcome::Unresolved,
         PublicationOutcome::BackendError => Outcome::BackendError,
     };
-    if report.outcome != Outcome::Landed {
+    if let Some(Overtaken { newest }) = result.overtaken_by {
+        report_overtaken(args, report, &result.handle, newest);
+    } else if report.outcome != Outcome::Landed {
         report.remedy("continue or explicitly recover the retained publication; abandonment stops local recovery but cannot repair a wedged volume");
+        report.next_step = Some(saved_commands(args, &hex(&result.handle.publication_id)));
     }
 }
 /// Reports the coordinator's error with the retention and landing doubt it implies.
 fn recovery_error(report: &mut InvocationReport, args: &PublishArgs, error: &RecoveryError) {
     match error {
+        RecoveryError::ParentChanged(newest) => {
+            moved_before_saving(args, report, *newest);
+        }
         RecoveryError::Bootstrap(s) => stopped_status(report, s),
         RecoveryError::Authority(e) => authority_error(report, e),
         RecoveryError::Journal(e) => {
@@ -879,12 +1213,14 @@ fn remote_kind(error: &RootStoreError) -> String {
     }
 }
 
+/// Routes a server publication after admission and keeps its starting version
+/// through any fallback to direct publication.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "one authority dispatch carries the selected record, owned lock, protected identities and checked report"
 )]
-async fn server<T: AuthorityTransport>(
+async fn server<T: AuthorityTransport, S: HeadRead>(
     args: &PublishArgs,
     euid: u32,
     remote: &T,
@@ -894,6 +1230,7 @@ async fn server<T: AuthorityTransport>(
     scope: Option<Scope>,
     retained: Option<Submission>,
     status: Option<StatusResponse>,
+    start: S,
     cache: &mut CacheOnDrop,
     report: &mut InvocationReport,
 ) {
@@ -930,7 +1267,7 @@ async fn server<T: AuthorityTransport>(
                     return;
                 }
                 seam(
-                    args, euid, remote, store, signer, protected, cache, report, &status,
+                    args, euid, remote, store, signer, protected, cache, report, &status, start,
                 )
                 .await;
                 return;
@@ -944,12 +1281,37 @@ async fn server<T: AuthorityTransport>(
     }
     if scope.is_none() {
         if args.mode == PublishMode::Auto {
+            // invoke has already checked direct selection under this Store lock.
+            // Only an unserved volume reaches the seam. Either way the
+            // preflight's connection is closed before the next request.
+            let start = if preflight_unknown_volume {
+                if let Err(e) = args.configuration.publishers.require_authority() {
+                    report.fail(Outcome::LocalError, e.to_string());
+                    return;
+                }
+                let Ok(start) = head_before_source(args, start, report).await else {
+                    return;
+                };
+                start
+            } else {
+                drop(start);
+                None
+            };
             match bootstrap_publication(remote, &args.volume).await {
                 Err(RecoveryError::Bootstrap(status))
                     if bootstrap_seam(args.mode, resuming, preflight_unknown_volume, &status) =>
                 {
                     seam(
-                        args, euid, remote, store, signer, protected, cache, report, &status,
+                        args,
+                        euid,
+                        remote,
+                        store,
+                        signer,
+                        protected,
+                        cache,
+                        report,
+                        &status,
+                        ready(Ok(start)),
                     )
                     .await;
                 }
@@ -986,6 +1348,7 @@ async fn server<T: AuthorityTransport>(
     let mut delay = RecoveryBackoff {
         rng: granary_core::rng::ProcessRng::new(),
     };
+    let mut replaced = None;
     let result = if let Some(record) = retained.filter(|_| resuming) {
         let handle = PublicationHandle {
             scope: record.scope,
@@ -1018,10 +1381,10 @@ async fn server<T: AuthorityTransport>(
         )
         .await
     } else {
-        if let Err(error) = fresh_source_checks(args) {
-            report.fail(Outcome::LocalError, error);
+        let Ok(start) = head_before_source(args, start, report).await else {
             return;
-        }
+        };
+        replaced = start;
         let manifest = match harvest_excluding_files(&args.source, store, protected) {
             Ok((manifest, _)) => manifest,
             Err(error) => {
@@ -1049,7 +1412,7 @@ async fn server<T: AuthorityTransport>(
                 scope: &scope,
                 volume: &args.volume,
             };
-            begin_publication(
+            begin_publication_on_parent(
                 RecoveryParts {
                     transport: remote,
                     journal: &mut journal,
@@ -1063,10 +1426,11 @@ async fn server<T: AuthorityTransport>(
                 args.volume.clone(),
                 manifest,
                 Policy::default(),
+                start.map(|version| version.id),
             )
             .await
         } else {
-            begin_publication(
+            begin_publication_on_parent(
                 RecoveryParts {
                     transport: remote,
                     journal: &mut journal,
@@ -1080,6 +1444,7 @@ async fn server<T: AuthorityTransport>(
                 args.volume.clone(),
                 manifest,
                 Policy::default(),
+                start.map(|version| version.id),
             )
             .await
         }
@@ -1097,7 +1462,16 @@ async fn server<T: AuthorityTransport>(
                 return;
             }
             seam(
-                args, euid, remote, store, signer, protected, cache, report, &status,
+                args,
+                euid,
+                remote,
+                store,
+                signer,
+                protected,
+                cache,
+                report,
+                &status,
+                ready(Ok(replaced)),
             )
             .await;
         }
@@ -1107,7 +1481,7 @@ async fn server<T: AuthorityTransport>(
             } else {
                 None
             };
-            apply_result(report, result);
+            apply_result(args, report, result);
             if let Some(done) = completion {
                 repair(
                     remote,
@@ -1139,13 +1513,14 @@ fn bootstrap_seam(
         )
 }
 fn warn_new() {
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), b"gran publish: explicit new publication: archived publication may still land; identical content can become another committed version\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), b"gran publish: explicit new publication: an archived publication that is not settled may still land; identical content can become another committed version\n");
 }
+/// Publishes directly on a checked server route.
 #[expect(
     clippy::too_many_arguments,
     reason = "seam admission uses the same selected store and configured transport"
 )]
-async fn seam<T: RootStore + BinStore>(
+async fn seam<T: RootStore + BinStore, S: HeadRead>(
     args: &PublishArgs,
     euid: u32,
     remote: &T,
@@ -1155,6 +1530,7 @@ async fn seam<T: RootStore + BinStore>(
     cache: &mut CacheOnDrop,
     report: &mut InvocationReport,
     status: &StatusResponse,
+    start: S,
 ) {
     if let Err(e) = args.configuration.publishers.require_authority() {
         report.fail(Outcome::LocalError, e.to_string());
@@ -1173,14 +1549,17 @@ async fn seam<T: RootStore + BinStore>(
     if open_cache(args, signer, cache, report).is_err() {
         return;
     }
-    direct(args, euid, remote, store, signer, protected, cache, report).await;
+    direct(
+        args, euid, remote, store, signer, protected, cache, report, start,
+    )
+    .await;
 }
 /// Checks the volume's mount state and publishes directly under the store lock.
 #[expect(
     clippy::too_many_arguments,
     reason = "direct publication preserves exact prepared bytes under the selected Store lock"
 )]
-async fn direct<T: RootStore + BinStore>(
+async fn direct<T: RootStore + BinStore, S: HeadRead>(
     args: &PublishArgs,
     euid: u32,
     remote: &T,
@@ -1189,6 +1568,7 @@ async fn direct<T: RootStore + BinStore>(
     protected: &[FileIdentity],
     cache: &mut CacheOnDrop,
     report: &mut InvocationReport,
+    start: S,
 ) {
     let scope = match scope(args) {
         Ok(scope) => scope,
@@ -1214,12 +1594,11 @@ async fn direct<T: RootStore + BinStore>(
         selected_store_error(report, args, &error);
         return;
     }
-    if let Err(error) = fresh_source_checks(args) {
-        report.fail(Outcome::LocalError, error);
-        return;
-    }
     let Ok(identity) = writer_identity(&mut OsSecureRandom::new()) else {
         report.fail(Outcome::LocalError, "writer entropy unavailable");
+        return;
+    };
+    let Ok(start) = head_before_source(args, start, report).await else {
         return;
     };
     let prepared = match prepare_excluding_files(
@@ -1241,6 +1620,10 @@ async fn direct<T: RootStore + BinStore>(
             return;
         }
     };
+    if prepared.parent() != start {
+        moved_before_saving(args, report, prepared.parent());
+        return;
+    }
     let root = prepared.root_bytes.clone();
     match commit(remote, prepared).await {
         Ok(summary) => {
@@ -1263,18 +1646,27 @@ async fn direct<T: RootStore + BinStore>(
             };
             report.summary = Some(summary);
         }
-        Err(error) => direct_error(report, &error, true),
+        Err(error) => {
+            direct_error(report, &error, true);
+            if matches!(error, PublishError::LostRace { .. }) {
+                report.next_step = Some(format!(
+                    "After the update, run:\n  {}",
+                    args.next_command(&[], "")
+                ));
+            }
+        }
     }
     // Keep the publication borrow live until commit and its reporting finish.
     let _ = journal.content_store();
 }
+/// Classifies a direct publication error and records any landing uncertainty.
 fn direct_error(report: &mut InvocationReport, error: &PublishError, commit_started: bool) {
     // Every variant is classified here and no arm is a wildcard: a new
     // `PublishError` variant must choose its outcome and its text.
     let (outcome, text): (Outcome, String) = match error {
         PublishError::LostRace { .. } => (
             Outcome::Refused,
-            "publication lost the race: another writer holds the attempted seq; nothing was committed, re-run to resolve the verified head".into(),
+            "publication lost the race because the attempted sequence is occupied by other data. Check the newest version and update your source before you publish again.".into(),
         ),
         PublishError::Unresolved { put_error } => (
             Outcome::Unresolved,
@@ -1359,7 +1751,7 @@ fn direct_error(report: &mut InvocationReport, error: &PublishError, commit_star
             PublishError::Unresolved { .. } | PublishError::ProbeUnresolved { .. }
         );
     if report.uncertain {
-        report.remedy("read the head back or re-run the direct route to converge");
+        report.remedy("read the newest version back before you publish again");
     }
 }
 /// A remote-integrity failure: the remote state read back is not what a

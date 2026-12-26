@@ -975,6 +975,13 @@ pub(super) fn live_barrier(
     ));
     expected
 }
+/// The requests of a recovery on an empty volume whose record takes no other
+/// candidate: the barrier, then the newest version for the parent check.
+pub(super) fn full_record_reads() -> Vec<Exchange> {
+    let mut expected = live_barrier([probe(None)], None);
+    expected.extend(live_barrier([], None));
+    expected
+}
 pub(super) fn post(record: &Submission) -> Exchange {
     let c = record
         .candidates
@@ -1097,6 +1104,26 @@ fn assert_preparation_objects(fx: &Fixture, binmap_index: GrainId, sheaf_head: G
     assert!(s.roots.is_empty(), "root occupied before durable begin");
 }
 
+/// The requests of a new publication before its preparation: the starting
+/// version, `base`, is read between two status requests. When present it is
+/// the volume's only version, at sequence 1.
+pub(super) fn start_reads(base: Option<&[u8]>) -> Vec<Exchange> {
+    let status = answer::encode_status(VolumeStatus {
+        epoch: Epoch::from_bytes(EPOCH),
+        head: Some(Head::new(None)),
+        open: None,
+    })
+    .unwrap();
+    let status = request("GET", "/volume/alpha/status", Vec::new(), 200, status);
+    let mut expected = vec![status.clone()];
+    expected.extend(live_barrier([], base.map(|_| 1)));
+    if let Some(base) = base {
+        assert_eq!(granary_core::root::decode_root(base).unwrap().seq, 1);
+        expected.push(probe(Some(base.to_vec())));
+    }
+    expected.push(status);
+    expected
+}
 pub(super) fn preparation_transcript(
     s: &PeerState,
     binmap_index: GrainId,
@@ -1106,23 +1133,9 @@ pub(super) fn preparation_transcript(
     let meta = |id: GrainId| format!("/volume/alpha/meta/{id}");
     let index = granary_core::binmap::decode_binmap_index(&s.objects[&meta(binmap_index)]).unwrap();
     let bins = granary_core::binmap::decode_bin_table(&s.objects[&meta(index.bin_table)]).unwrap();
-    let status = answer::encode_status(VolumeStatus {
-        epoch: Epoch::from_bytes(EPOCH),
-        head: Some(Head::new(None)),
-        open: None,
-    })
-    .unwrap();
-    let mut expected = vec![
-        request(
-            "GET",
-            "/volume/alpha/status",
-            Vec::new(),
-            200,
-            status.clone(),
-        ),
-        request("GET", "/volume/alpha/status", Vec::new(), 200, status),
-        request("GET", "/volume/alpha/max-seq", Vec::new(), 404, Vec::new()),
-    ];
+    let mut expected = start_reads(None);
+    // The parent check reads the starting version again.
+    expected.extend(live_barrier([], None));
     for digest in bins {
         let path = format!("/bin/{}", hex(&digest));
         let bytes = s.objects[&path].clone();

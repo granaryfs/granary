@@ -38,6 +38,19 @@ use granary_core::root;
 
 use crate::head::at;
 
+const PUBLISH: &str = include_str!("../publish.rs");
+
+/// Refuses a function that encodes the root again beside the received bytes.
+fn refuse_re_encoding(name: &str, body: &str) {
+    for re_encoded in ["encode_root", "signing_prefix_of"] {
+        assert!(
+            !body.contains(re_encoded),
+            "{name}: {re_encoded:?} beside the head check verifies bytes this \
+             process produced rather than the bytes the publisher signed"
+        );
+    }
+}
+
 /// The body of the fn whose signature begins with `opens`: from its first
 /// `{` to the brace that closes it, found by counting braces outside string
 /// literals, char literals and line comments, so the slice ends at the item's
@@ -123,29 +136,25 @@ fn fn_body(source: &str, opens: &str) -> String {
 /// every behavioural row, because `encode_root` is canonical, while checking
 /// bytes this process produced rather than the bytes the publisher signed;
 /// so, as there, the source is where the difference lives and this row reads
-/// it. The reader's `RootVerifier::check_head`, publisher's `state_from_head`,
-/// and forwarding of received bytes from `remote_state` are covered.
-
+/// it. The reader's `RootVerifier::check_head` and the publisher's `read_head_root`
+/// and `state_from_head` are covered here.
+/// `the_publisher_passes_on_the_received_head_bytes` covers the way of the bytes
+/// between the publisher's functions.
 #[test]
 fn the_clients_head_check_is_handed_the_received_bytes_and_never_a_re_encoding() {
     const RESOLVE: &str = include_str!("../resolve.rs");
-    const PUBLISH: &str = include_str!("../publish.rs");
     const CALL: &str = "crypto::check_head(";
-
-    let remote = fn_body(PUBLISH, "async fn remote_state<");
-    assert!(
-        remote.contains("state_from_head(remote, volume, head, &bytes, &trusted)"),
-        "remote_state must forward the received bytes to head verification"
-    );
-    for re_encoded in ["encode_root", "signing_prefix_of"] {
-        assert!(!remote.contains(re_encoded));
-    }
 
     for (name, body, received) in [
         (
             "RootVerifier::check_head",
             fn_body(RESOLVE, "pub(crate) fn check_head("),
             "root_bytes",
+        ),
+        (
+            "read_head_root",
+            fn_body(PUBLISH, "async fn read_head_root<"),
+            "&bytes",
         ),
         (
             "state_from_head",
@@ -167,14 +176,77 @@ fn the_clients_head_check_is_handed_the_received_bytes_and_never_a_re_encoding()
                 call.lines().next().unwrap_or_default()
             );
         }
-        for re_encoded in ["encode_root", "signing_prefix_of"] {
+        refuse_re_encoding(name, &body);
+    }
+}
+
+/// The publisher's functions hand on the received head bytes, or name them by
+/// hash. The bytes are bound once, by the read or by a parameter, and the same
+/// binding is used afterwards.
+#[test]
+fn the_publisher_passes_on_the_received_head_bytes() {
+    // A required text that is missing also means that the row read nothing.
+    for (name, opens, required) in [
+        (
+            "remote_state",
+            "async fn remote_state<",
+            &[
+                "Some((bytes, doc)) = read_head_root(remote, volume, &trusted)",
+                "state_from_checked_head(remote, &bytes, &doc,",
+            ][..],
+        ),
+        (
+            "read_head_version",
+            "pub async fn read_head_version<",
+            &[
+                "head = read_head_root(remote, volume, trusted)",
+                "head.map(|(bytes, doc)|",
+                "GrainId::of(&bytes)",
+            ][..],
+        ),
+        (
+            "read_head_root",
+            "async fn read_head_root<",
+            &["let bytes = remote.get_root(", "Ok(Some((bytes, doc)))"][..],
+        ),
+        (
+            "state_from_head",
+            "pub(crate) async fn state_from_head<",
+            &["state_from_checked_head(remote, bytes, &doc,"][..],
+        ),
+        (
+            "state_from_checked_head",
+            "pub(crate) async fn state_from_checked_head<",
+            &["state_from_doc(remote, &doc.volume, bytes, doc,"][..],
+        ),
+        (
+            "state_from_doc",
+            "pub(crate) async fn state_from_doc<",
+            &["GrainId::of(bytes)"][..],
+        ),
+    ] {
+        let body = fn_body(PUBLISH, opens);
+        // Line breaks inside a call chain are the formatter's choice.
+        let joined = body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(" .", ".");
+        for text in required {
             assert!(
-                !body.contains(re_encoded),
-                "{name}: {re_encoded:?} beside the head check verifies bytes \
-                 this process produced rather than the bytes the publisher \
-                 signed"
+                joined.contains(text),
+                "{name}: the received bytes must be passed on by `{text}`"
             );
         }
+        assert_eq!(
+            joined.matches(" bytes = ").count(),
+            required
+                .iter()
+                .filter(|text| text.contains(" bytes = "))
+                .count(),
+            "{name}: the received bytes are bound again"
+        );
+        refuse_re_encoding(name, &body);
     }
 }
 

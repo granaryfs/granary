@@ -77,6 +77,7 @@ impl Volume {
             &record.scope,
             &record.volume,
             &self.keys,
+            None,
         )
         .await
         .map(|base| base.target_seq() - 1)

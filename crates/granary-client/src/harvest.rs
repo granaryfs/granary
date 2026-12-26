@@ -465,6 +465,31 @@ struct ListedEntry {
     ino: u64,
 }
 
+/// Refuses a source that is not a directory, before the harvest that would
+/// refuse it too. A symlink to a directory is not one.
+///
+/// # Errors
+/// [`HarvestError::NotADirectory`], or [`HarvestError::Io`] when the source
+/// cannot be examined.
+pub fn check_source_directory(source: &Path) -> Result<(), HarvestError> {
+    source_metadata(source).map(|_| ())
+}
+
+/// The metadata of the source itself. A plain file or a symlink there is a
+/// stable condition, not a race.
+fn source_metadata(source: &Path) -> Result<fs::Metadata, HarvestError> {
+    let path = || source.to_owned();
+    let metadata = fs::symlink_metadata(source).map_err(|source| HarvestError::Io {
+        path: path(),
+        source,
+    })?;
+    if metadata.file_type().is_dir() {
+        Ok(metadata)
+    } else {
+        Err(HarvestError::NotADirectory { path: path() })
+    }
+}
+
 /// List `dir` in raw-byte name order and add its state and its entries'
 /// names and inodes, and which ones are directories, to `seen`.
 ///
@@ -494,21 +519,16 @@ fn list_dir(
         path: dir.to_owned(),
         source,
     };
-    let pre = fs::symlink_metadata(dir).map_err(io)?;
+    let pre = if expected.is_none() {
+        source_metadata(dir)?
+    } else {
+        fs::symlink_metadata(dir).map_err(io)?
+    };
     if !pre.file_type().is_dir() {
-        // `expected.is_none()` is the ROOT call: a symlink-to-dir or
-        // plain-file source is a stable condition, not a race.
-        // `expected.is_some()` is a
-        // CHILD whose type moved between this dir's readdir listing
-        // and its own descent, which IS a race (ChangedDuringHarvest).
-        return Err(if expected.is_none() {
-            HarvestError::NotADirectory {
-                path: dir.to_owned(),
-            }
-        } else {
-            HarvestError::ChangedDuringHarvest {
-                path: dir.to_owned(),
-            }
+        // Only a CHILD gets here: its type moved between this dir's readdir
+        // listing and its own descent, which IS a race.
+        return Err(HarvestError::ChangedDuringHarvest {
+            path: dir.to_owned(),
         });
     }
     if let Some((dev, ino)) = expected {

@@ -435,6 +435,7 @@ fn publish_refuses_set_id_credentials_before_opening_store_or_creating_seed() {
         configuration: crate::publish_config::PublishConfiguration::default(),
         mode: crate::publication::PublishMode::Auto,
         selection: crate::publication::Selection::Ordinary,
+        words: crate::publication::PublishWords::default(),
         json: false,
         tls_pins: None,
         direct_s3: false,

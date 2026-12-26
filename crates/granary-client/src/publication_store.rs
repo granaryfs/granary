@@ -52,6 +52,8 @@ pub enum PublicationStoreErrorKind {
     MissingPublication,
     /// Valid state prevents the requested publication selection.
     Selection,
+    /// One incomplete live publication prevents a direct write.
+    AuthorityRecovery(Box<crate::PublicationHandle>),
     /// The volume's mount state in this store prevents a new publication.
     LocalWork(LocalWorkRefusal),
 }
@@ -394,6 +396,7 @@ impl PublicationStore<'_> {
 
     /// Guard a direct route without inventing an authority scope. Incomplete
     /// live state in any scope refuses; archives require explicit new intent.
+    /// A refusal for a single incomplete record includes its saved handle.
     /// The caller must keep this Store's lock through harvest and publication.
     /// # Errors
     /// Invalid custody, corrupt evidence, incomplete live state, unacknowledged
@@ -410,12 +413,21 @@ impl PublicationStore<'_> {
         }
         let live = self.enumerate(volume, retained_read_error)?;
         let archives = self.selection_archives(volume, None, None)?;
-        if let Some(record) = live.iter().find(|r| !r.submission.is_complete()) {
-            let mut refusal = error(
+        let mut incomplete = live.iter().filter(|r| !r.submission.is_complete());
+        if let Some(record) = incomplete.next() {
+            let mut refusal = selection_error(
                 &record.path,
                 "incomplete live publication requires authority recovery",
             );
-            refusal.kind = PublicationStoreErrorKind::Selection;
+            if incomplete.next().is_none() {
+                refusal.kind = PublicationStoreErrorKind::AuthorityRecovery(Box::new(
+                    crate::PublicationHandle {
+                        scope: record.submission.scope.clone(),
+                        volume: volume.clone(),
+                        publication_id: record.submission.publication_id,
+                    },
+                ));
+            }
             return Err(refusal);
         }
         if explicit_new.is_none()

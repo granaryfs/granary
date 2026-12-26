@@ -13,10 +13,11 @@ use crate::{
 };
 use granary_client::{
     PublicationHandle, PublicationOutcome, PublicationResult, RecoveryDelay, RecoveryIntent,
-    RecoveryParts, begin_publication, resume_publication,
+    RecoveryParts, VolumeVersion, begin_publication, resume_commit_publication, resume_publication,
 };
 use granary_core::{
     clock::Clock,
+    hash::GrainId,
     retained_submission::Scope,
     root::{Timestamp, VolumeName},
 };
@@ -33,7 +34,9 @@ use world::{Action, Journal, Transport, World};
 pub struct RecoveryRun {
     pub seed: u64,
     pub events: Vec<String>,
-    pub completion: granary_core::retained_submission::Completion,
+    /// The newest version at the end: the publication's own landing, or the
+    /// foreign version that stopped it.
+    pub winner: VolumeVersion,
 }
 impl RecoveryRun {
     #[must_use]
@@ -42,8 +45,8 @@ impl RecoveryRun {
             "recovery seed {}\n{}\nwinner {} {}\n",
             self.seed,
             self.events.join("\n"),
-            self.completion.seq,
-            self.completion.id
+            self.winner.seq,
+            self.winner.id
         )
     }
 }
@@ -89,7 +92,8 @@ impl RecoveryDelay for Delay {
 /// Repeated client incarnations, lost replies and store writes surviving restarts.
 /// Ordinary seed bits choose epoch-race winners, reply timing, probe failures,
 /// delayed processing and persistence cuts. Reserved recovery seeds select
-/// same-epoch foreign contention and exact replay. Every fair run must settle.
+/// same-epoch foreign contention and exact replay. Every fair run must settle,
+/// or stop behind the foreign version without replacing it.
 /// # Errors
 /// Any safety or progress invariant violation; includes the seed and event trace.
 pub fn recovery_run(seed: u64) -> Result<RecoveryRun, RecoveryRunError> {
@@ -98,8 +102,12 @@ pub fn recovery_run(seed: u64) -> Result<RecoveryRun, RecoveryRunError> {
         Box::pin(async move {
             match schedule(seed) {
                 Schedule::Epochs => run(seed).await,
-                Schedule::AcceptedForeign => foreign_run(seed, true, false, None).await,
-                Schedule::UndecidedForeign => foreign_run(seed, false, false, None).await,
+                Schedule::AcceptedForeign => {
+                    foreign_run(seed, true, false, None, Resumed::WholeTree).await
+                }
+                Schedule::UndecidedForeign => {
+                    foreign_run(seed, false, false, None, Resumed::WholeTree).await
+                }
             }
         }),
     )
@@ -310,20 +318,8 @@ async fn run(seed: u64) -> Result<RecoveryRun, RecoveryRunError> {
     }
     transport.release_all().await?;
     if foreign {
-        let rebased = invoke(
-            &shared,
-            &transport,
-            &keys,
-            &key,
-            &handle,
-            7,
-            RecoveryIntent::ExplicitRecovery,
-        )
-        .await?;
-        if rebased.outcome != PublicationOutcome::Pending {
-            return Err(failure(&shared, "foreign occupancy did not rebase".into()));
-        }
-        transport.release_all().await?;
+        let winner = stopped_by_foreign(&shared, &transport, &keys, &key, &handle, [7, 8]).await?;
+        return finished(&shared, winner);
     }
     let done = invoke(
         &shared,
@@ -341,7 +337,7 @@ async fn run(seed: u64) -> Result<RecoveryRun, RecoveryRunError> {
             format!("fair settling run did not complete: {done:?}"),
         ));
     };
-    if (!foreign && Some(completion.id) != expected) || (foreign && completion.seq != 2) {
+    if Some(completion.id) != expected {
         return Err(failure(&shared, "wrong winning candidate".into()));
     }
     let before = lock(&shared).send_calls;
@@ -360,21 +356,90 @@ async fn run(seed: u64) -> Result<RecoveryRun, RecoveryRunError> {
     {
         return Err(failure(&shared, "completion is not terminal".into()));
     }
-    let w = lock(&shared);
+    finished(
+        &shared,
+        VolumeVersion {
+            seq: completion.seq,
+            id: completion.id,
+        },
+    )
+}
+/// The result of a run without oracle violations.
+fn finished(shared: &Mutex<World>, winner: VolumeVersion) -> Result<RecoveryRun, RecoveryRunError> {
+    let w = lock(shared);
     if !w.violations.is_empty() {
-        return Err(RecoveryRunError {
-            seed,
-            reason: w.violations.join("; "),
-            events: w.events.clone(),
-        });
+        return Err(w.failure(&w.violations.join("; ")));
     }
     Ok(RecoveryRun {
-        seed,
+        seed: w.seed,
         events: w.events.clone(),
-        completion,
+        winner,
     })
 }
+/// A foreign version took the slot, so every later recovery stops behind it and
+/// leaves it the only version. The first one may still ask about the exact
+/// candidate that was sent before. The last one is refused: no candidate can
+/// land in a slot that holds the foreign version. Returns that version.
+async fn stopped_by_foreign(
+    shared: &Arc<Mutex<World>>,
+    transport: &Transport,
+    keys: &granary_store::crypto::TrustedKeys,
+    key: &granary_store::crypto::SigningKey,
+    handle: &PublicationHandle,
+    incarnations: [u32; 2],
+) -> Result<VolumeVersion, RecoveryRunError> {
+    let mut last = None;
+    for incarnation in incarnations {
+        let sends = lock(shared).send_calls;
+        let intent = RecoveryIntent::ExplicitRecovery;
+        let out = invoke(shared, transport, keys, key, handle, incarnation, intent).await?;
+        let mut w = lock(shared);
+        let roots = w.sim.root_snapshot();
+        let stored = roots
+            .get(&(scenario::VOLUME.to_owned(), 1))
+            .map(|root| GrainId::of(root));
+        let stopped = matches!(
+            out.outcome,
+            PublicationOutcome::Refused | PublicationOutcome::Unresolved
+        );
+        let Some(winner) = out
+            .overtaken_by
+            .and_then(|overtaken| overtaken.newest)
+            .filter(|winner| {
+                stopped && winner.seq == 1 && Some(winner.id) == stored && roots.len() == 1
+            })
+        else {
+            return Err(w.failure(&format!("not stopped behind the foreign version: {out:?}")));
+        };
+        let replaced = w.events.iter().any(|event| event.starts_with("send 2 "));
+        if replaced || (last.is_some() && w.send_calls != sends) {
+            return Err(w.failure("a stopped publication was sent again"));
+        }
+        w.event(format!(
+            "stopped behind the foreign version {:?}",
+            out.outcome
+        ));
+        last = Some((out.outcome, winner));
+    }
+    match last {
+        Some((PublicationOutcome::Refused, winner)) => Ok(winner),
+        last => Err(failure(
+            shared,
+            format!("the foreign version left the end undecided: {last:?}"),
+        )),
+    }
+}
+/// How a run resumes its publication after another version has landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resumed {
+    /// As a whole tree, which stops behind that version.
+    WholeTree,
+    /// As a commit, which is prepared again on that version under the same
+    /// operation and lands as the next one.
+    Commit,
+}
 /// Same-epoch contention with independently dropped replies and delayed processing.
+/// [`Resumed`] says what the publication does behind the foreign version.
 #[expect(
     clippy::too_many_lines,
     reason = "one contention schedule keeps the crash cuts and independent lifetime events visible"
@@ -384,6 +449,7 @@ async fn foreign_run(
     accepted: bool,
     before: bool,
     cut: Option<usize>,
+    resumed: Resumed,
 ) -> Result<RecoveryRun, RecoveryRunError> {
     let sim = Sim::new();
     let manifest = scenario::seed_tree(&sim, scenario::ONE);
@@ -439,6 +505,9 @@ async fn foreign_run(
         .first()
         .cloned()
         .ok_or_else(|| failure(&shared, "no original candidate".into()))?;
+    if resumed == Resumed::Commit {
+        lock(&shared).set_commit_writer()?;
+    }
     if before {
         transport.process_queued().await;
         transport.foreign_current()?;
@@ -521,49 +590,48 @@ async fn foreign_run(
     }
     transport.process_queued().await;
     transport.release_all().await?;
-    let done = invoke(
-        &shared,
-        &transport,
-        &keys,
-        &key,
-        &first.handle,
-        4,
-        RecoveryIntent::ExplicitRecovery,
-    )
-    .await?;
+    if resumed == Resumed::Commit {
+        let winner =
+            lands_after_foreign(&shared, &transport, &keys, &key, &first.handle, [4, 5]).await?;
+        return finished(&shared, winner);
+    }
+    let winner =
+        stopped_by_foreign(&shared, &transport, &keys, &key, &first.handle, [4, 5]).await?;
+    finished(&shared, winner)
+}
+
+/// A commit lands behind the foreign version, and its completion is terminal.
+async fn lands_after_foreign(
+    shared: &Arc<Mutex<World>>,
+    transport: &Transport,
+    keys: &granary_store::crypto::TrustedKeys,
+    key: &granary_store::crypto::SigningKey,
+    handle: &PublicationHandle,
+    [recovery, rerun]: [u32; 2],
+) -> Result<VolumeVersion, RecoveryRunError> {
+    let intent = RecoveryIntent::ExplicitRecovery;
+    let done = invoke(shared, transport, keys, key, handle, recovery, intent).await?;
     let PublicationOutcome::Landed(completion) = done.outcome else {
-        return Err(failure(&shared, "fair foreign run did not land".into()));
+        return Err(failure(shared, "fair foreign run did not land".into()));
     };
     if completion.seq != 2 {
-        return Err(failure(&shared, "foreign run landed at wrong slot".into()));
+        return Err(failure(shared, "foreign run landed at wrong slot".into()));
     }
-    let before_sends = lock(&shared).send_calls;
-    let again = invoke(
-        &shared,
-        &transport,
-        &keys,
-        &key,
-        &first.handle,
-        5,
-        RecoveryIntent::Continue,
-    )
-    .await?;
+    let sends = lock(shared).send_calls;
+    let intent = RecoveryIntent::Continue;
+    let again = invoke(shared, transport, keys, key, handle, rerun, intent).await?;
     if again.outcome != PublicationOutcome::Landed(completion.clone())
-        || lock(&shared).send_calls != before_sends
+        || lock(shared).send_calls != sends
     {
-        return Err(failure(&shared, "foreign completion not terminal".into()));
+        return Err(failure(shared, "foreign completion not terminal".into()));
     }
-    let w = lock(&shared);
-    if !w.violations.is_empty() {
-        return Err(w.failure(&w.violations.join("; ")));
-    }
-    Ok(RecoveryRun {
-        seed,
-        events: w.events.clone(),
-        completion,
+    Ok(VolumeVersion {
+        seq: completion.seq,
+        id: completion.id,
     })
 }
 
+/// Resumes the saved publication as a new incarnation of the client.
 async fn invoke(
     shared: &Arc<Mutex<World>>,
     transport: &Transport,
@@ -576,25 +644,25 @@ async fn invoke(
     let mut j = Journal::new(shared.clone());
     let mut random = SeededSecureRandom::for_incarnation(lock(shared).seed, incarnation);
     let mut delay = Delay;
-    {
+    let commit_writer = {
         let mut w = lock(shared);
         w.explicit = intent == RecoveryIntent::ExplicitRecovery;
         w.event(format!("invoke {incarnation} {intent:?}"));
+        w.commit_writer
+    };
+    let parts = RecoveryParts {
+        transport,
+        journal: &mut j,
+        publisher_keys: keys,
+        signer: key,
+        secure: &mut random,
+        clock: &ClockValue(i64::from(incarnation)),
+        delay: &mut delay,
+    };
+    match commit_writer {
+        Some(writer) => resume_commit_publication(parts, handle, intent, writer).await,
+        None => resume_publication(parts, handle, intent).await,
     }
-    resume_publication(
-        RecoveryParts {
-            transport,
-            journal: &mut j,
-            publisher_keys: keys,
-            signer: key,
-            secure: &mut random,
-            clock: &ClockValue(i64::from(incarnation)),
-            delay: &mut delay,
-        },
-        handle,
-        intent,
-    )
-    .await
     .map_err(|e| failure(shared, e.to_string()))
 }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

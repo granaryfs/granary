@@ -399,6 +399,15 @@ pub struct PublicationResult {
     /// A proven-lost candidate is released and contributes no uncertainty.
     pub uncertain: bool,
     pub diagnostic: Option<String>,
+    /// What replaced the parent of this publication, if that stopped it.
+    pub overtaken_by: Option<Overtaken>,
+}
+/// The state of a volume whose newest version is no longer a publication's
+/// parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overtaken {
+    /// The verified newest version, or `None` if the volume has no version.
+    pub newest: Option<crate::VolumeVersion>,
 }
 impl PublicationResult {
     pub(crate) fn admission_error(&self) -> Option<crate::CoordinationError> {
@@ -444,6 +453,7 @@ impl PublicationResult {
             response,
             uncertain,
             diagnostic,
+            overtaken_by: None,
         }
     }
 }
@@ -459,6 +469,9 @@ pub enum RecoveryError {
     Invalid(&'static str),
     /// Local policy refused recovery work.
     Refused(&'static str),
+    /// The volume's verified newest version, `None` for an empty volume, is
+    /// not the one this whole-tree publication was started on.
+    ParentChanged(Option<crate::VolumeVersion>),
     /// The remote history failed verification: an untrusted head, a broken
     /// ancestry, a missing or mismatched sheaf. The rule is a fixed phrase.
     /// Distinct from [`Self::Invalid`], which is a failure of local state.
@@ -476,6 +489,14 @@ impl std::fmt::Display for RecoveryError {
             Self::Entropy(e) => e.fmt(f),
             Self::Bootstrap(s) => write!(f, "bootstrap refused: {s:?}"),
             Self::Invalid(s) | Self::Refused(s) | Self::RemoteIntegrity(s) => f.write_str(s),
+            Self::ParentChanged(Some(newest)) => {
+                write!(
+                    f,
+                    "the newest version is now seq={} id={}",
+                    newest.seq, newest.id
+                )
+            }
+            Self::ParentChanged(None) => f.write_str("the volume has no version any more"),
             Self::Remote(e) => write!(f, "remote: {e}"),
         }
     }
@@ -489,9 +510,11 @@ impl std::error::Error for RecoveryError {
             Self::Preparation(e) => Some(e),
             Self::Entropy(e) => Some(e),
             Self::Remote(e) => Some(e),
-            Self::Bootstrap(_) | Self::Invalid(_) | Self::Refused(_) | Self::RemoteIntegrity(_) => {
-                None
-            }
+            Self::Bootstrap(_)
+            | Self::Invalid(_)
+            | Self::Refused(_)
+            | Self::ParentChanged(_)
+            | Self::RemoteIntegrity(_) => None,
         }
     }
 }

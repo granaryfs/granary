@@ -115,6 +115,24 @@ pub(crate) fn write_recorded_tls_pins(diagnostic: &mut String, pins: &[SpkiPin])
     }
 }
 
+/// Returns the exact recorded scope as settings that can be used in a command.
+pub(crate) fn recorded_scope_settings(
+    scope: &granary_core::retained_submission::Scope,
+) -> Option<(&str, &[SpkiPin], CredentialContext)> {
+    use granary_client::publication_config::publication_scope;
+
+    let endpoint = std::str::from_utf8(&scope.authority_base).ok()?;
+    let context =
+        CredentialContext::new(std::str::from_utf8(&scope.credential_context).ok()?).ok()?;
+    if context.as_str().starts_with('-')
+        || one_line(endpoint) != endpoint
+        || &publication_scope(endpoint, &scope.pins, &context).ok()? != scope
+    {
+        return None;
+    }
+    Some((endpoint, &scope.pins, context))
+}
+
 /// Renders a writable store refusal with safe recorded values and a retry or remedy.
 pub(crate) fn writable_store_diagnostic<'a>(
     error: &granary_client::WritableStartError,
@@ -123,7 +141,6 @@ pub(crate) fn writable_store_diagnostic<'a>(
     retry: impl FnOnce(Option<(&str, &[SpkiPin], &CredentialContext)>) -> Result<String, &'a str>,
 ) -> Option<String> {
     use granary_client::WritableStartError;
-    use granary_client::publication_config::publication_scope;
     use std::fmt::Write as _;
 
     if error.name() == "path bounds" {
@@ -146,18 +163,7 @@ pub(crate) fn writable_store_diagnostic<'a>(
 
     let mut diagnostic = one_line(&error.to_string());
     diagnostic.push('.');
-    let settings = recorded.as_deref().and_then(|scope| {
-        let endpoint = std::str::from_utf8(&scope.authority_base).ok()?;
-        let context =
-            CredentialContext::new(std::str::from_utf8(&scope.credential_context).ok()?).ok()?;
-        if context.as_str().starts_with('-')
-            || one_line(endpoint) != endpoint
-            || &publication_scope(endpoint, &scope.pins, &context).ok()? != scope
-        {
-            return None;
-        }
-        Some((endpoint, scope.pins.as_slice(), context))
-    });
+    let settings = recorded.as_deref().and_then(recorded_scope_settings);
     if let Some((endpoint, pins, context)) = &settings {
         let _ = write!(
             diagnostic,

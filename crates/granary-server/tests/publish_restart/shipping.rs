@@ -404,7 +404,7 @@ pub(super) async fn run() {
     ]);
     assert_eq!(
         oracle::request_trace(&fx.responses()),
-        Ok(((1, 10, 2, 1), order)),
+        Ok(((1, 11, 2, 1), order)),
         "shipping gateway's exact client request trace\n{}\n{diagnostic}",
         fx.responses()
     );

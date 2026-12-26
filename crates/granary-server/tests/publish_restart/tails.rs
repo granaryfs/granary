@@ -66,7 +66,7 @@ pub(super) async fn initial_trace(fx: &Composition, record: &Submission, diagnos
     ]);
     assert_eq!(
         oracle::request_trace(&fx.responses()),
-        Ok(((1, 9, 1, 0), order)),
+        Ok(((1, 10, 1, 0), order)),
         "exact initial client request classes/counts/order\n{}\n{diagnostic}",
         fx.responses()
     );

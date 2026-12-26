@@ -372,7 +372,8 @@ fn seed_scratch_dir_refuses_collisions_and_replaced_drop_paths() {
     );
 }
 
-fn mkfifo(path: &Path) {
+/// Creates a named pipe in a test fixture.
+pub(crate) fn mkfifo(path: &Path) {
     let status = std::process::Command::new("mkfifo")
         .arg(path)
         .status()

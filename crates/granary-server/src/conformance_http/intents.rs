@@ -10,6 +10,7 @@
 
 #[cfg(feature = "overlay-fault-tests")]
 mod convergence;
+mod publish_race;
 mod sync_loss;
 
 use crate::authority::intent::tests as wire_fixture;
@@ -35,7 +36,7 @@ use granary_store::crypto::SigningKey;
 use object_store::path::Path as ObjectPath;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use rcgen::PublicKeyData as _;
 #[cfg(feature = "crash-points")]
@@ -91,10 +92,13 @@ type StoreStream<T> =
     Pin<Box<dyn futures_core::Stream<Item = object_store::Result<T>> + Send + 'static>>;
 
 /// Counts requests at the backend shared by the HTTP service and authority.
+/// Can insert a competing write just before a configured put.
 #[derive(Debug, Default)]
 struct ReadCountingStore {
     inner: object_store::memory::InMemory,
     reads: AtomicU64,
+    /// One object another writer stores just before the next put of its path.
+    overtaken: std::sync::Mutex<Option<(ObjectPath, PutPayload)>>,
 }
 
 impl ReadCountingStore {
@@ -110,6 +114,7 @@ impl std::fmt::Display for ReadCountingStore {
 }
 
 impl ObjectStore for ReadCountingStore {
+    /// Inserts the configured rival with a create-only write before forwarding the put.
     fn put_opts<'a, 'b, 'f>(
         &'a self,
         location: &'b ObjectPath,
@@ -121,7 +126,19 @@ impl ObjectStore for ReadCountingStore {
         'b: 'f,
         Self: 'f,
     {
-        self.inner.put_opts(location, payload, options)
+        let rival = self
+            .overtaken
+            .lock()
+            .unwrap()
+            .take_if(|(path, _)| path == location);
+        Box::pin(async move {
+            if let Some((path, bytes)) = rival {
+                self.inner
+                    .put_opts(&path, bytes, PutMode::Create.into())
+                    .await?;
+            }
+            self.inner.put_opts(location, payload, options).await
+        })
     }
 
     fn put_multipart_opts<'a, 'b, 'f>(
@@ -187,6 +204,30 @@ impl ObjectStore for ReadCountingStore {
     {
         self.inner.copy_opts(from, to, options)
     }
+}
+
+/// The rival fault point preserves an object already occupying the slot.
+#[tokio::test]
+async fn a_rival_write_preserves_an_occupied_slot() {
+    use object_store::ObjectStoreExt as _;
+
+    let store = ReadCountingStore::default();
+    let slot = ObjectPath::from("root/vol/00000000000000000001");
+    store
+        .put_opts(&slot, "original".into(), PutMode::Create.into())
+        .await
+        .unwrap();
+    *store.overtaken.lock().unwrap() = Some((slot.clone(), "rival".into()));
+
+    let result = store
+        .put_opts(&slot, "ours".into(), PutMode::Create.into())
+        .await;
+    assert!(matches!(
+        result,
+        Err(object_store::Error::AlreadyExists { .. })
+    ));
+    let occupant = store.get(&slot).await.unwrap().bytes().await.unwrap();
+    assert_eq!(occupant.as_ref(), b"original");
 }
 
 struct Fixture {

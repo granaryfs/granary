@@ -206,6 +206,8 @@ fn deferred_record(
             evidence: retained::Evidence::default(),
             ..history.clone()
         };
+        // This client only sends a tree on the version that it was started on.
+        next.frozen.initial_root.clone_from(&candidate.root);
         next.candidates = vec![history, candidate];
     }
     let active = active(&next).clone();
@@ -381,13 +383,39 @@ async fn refuses_loaded_rebase(fx: &Fixture, record: &Submission) {
     assert_catalogue(record, &fx.record().unwrap());
 }
 
+/// The reads that verify `base`, the only version, and optionally load its binmap.
+fn base_reads(fx: &Fixture, base: &[u8], load_binmap: bool) -> Vec<Exchange> {
+    let s = fx.peer.lock().unwrap();
+    let a = root::decode_root(base).unwrap();
+    assert_eq!(a.seq, 1);
+    let meta = |id| format!("/volume/alpha/meta/{id}");
+    let get = |id| {
+        let path = meta(id);
+        request("GET", &path, Vec::new(), 200, s.objects[&path].clone())
+    };
+    let mut e = live_barrier([], Some(a.seq));
+    e.push(probe(Some(base.to_vec())));
+    e.push(get(a.sheaf_head));
+    if load_binmap {
+        let index =
+            granary_core::binmap::decode_binmap_index(&s.objects[&meta(a.binmap_index)]).unwrap();
+        e.extend(
+            [a.binmap_index, index.bin_table]
+                .into_iter()
+                .chain(index.shards)
+                .map(get),
+        );
+    }
+    e
+}
+
+/// Checks the replacement's frozen inputs and gives its preparation transcript.
 pub(super) fn preparation(
     fx: &Fixture,
     replacement: &Submission,
     previous: &BTreeSet<String>,
     base: Option<&[u8]>,
 ) -> Vec<Exchange> {
-    let s = fx.peer.lock().unwrap();
     let b = root::decode_root(&active(replacement).root).unwrap();
     let frozen = root::decode_root(&replacement.frozen.initial_root).unwrap();
     assert_eq!(
@@ -401,15 +429,6 @@ pub(super) fn preparation(
     );
     assert_eq!(active(replacement).request, replacement.current.unwrap());
     let meta = |id| format!("/volume/alpha/meta/{id}");
-    let get = |id| {
-        request(
-            "GET",
-            &meta(id),
-            Vec::new(),
-            200,
-            s.objects[&meta(id)].clone(),
-        )
-    };
     if let Some(base) = base {
         let a = root::decode_root(base).unwrap();
         assert_eq!(b.seq, a.seq + 1);
@@ -421,22 +440,8 @@ pub(super) fn preparation(
                 .manifest_root
         );
         assert_eq!(b.binmap_index, a.binmap_index);
-        let index =
-            granary_core::binmap::decode_binmap_index(&s.objects[&meta(a.binmap_index)]).unwrap();
-        let mut e = vec![
-            request(
-                "GET",
-                "/volume/alpha/max-seq",
-                Vec::new(),
-                200,
-                format!("{:020}", a.seq).into_bytes(),
-            ),
-            probe(Some(base.to_vec())),
-            get(a.sheaf_head),
-            get(a.binmap_index),
-            get(index.bin_table),
-        ];
-        e.extend(index.shards.into_iter().map(get));
+        let mut e = base_reads(fx, base, true);
+        let s = fx.peer.lock().unwrap();
         e.push(request(
             "PUT",
             &meta(b.sheaf_head),
@@ -446,67 +451,44 @@ pub(super) fn preparation(
         ));
         e
     } else {
-        let mut e = vec![request(
-            "GET",
-            "/volume/alpha/max-seq",
-            Vec::new(),
-            404,
-            Vec::new(),
-        )];
+        let mut e = live_barrier([], None);
+        let before_uploads = start_reads(None).len() + e.len();
+        let s = fx.peer.lock().unwrap();
         e.extend(
             preparation_transcript(&s, b.binmap_index, b.sheaf_head, previous)
                 .into_iter()
-                .skip(3),
+                .skip(before_uploads),
         );
         e
     }
 }
 
+/// A released publication does not follow the volume to another writer's
+/// version: recovery refuses, sends nothing and leaves the record as it was.
 async fn release_tail(fx: &Fixture, saved: &Submission, occupant: &[u8]) {
     refuses_loaded_rebase(fx, saved).await;
-    let previous = fx.peer.lock().unwrap().objects.keys().cloned().collect();
+    let objects = fx.peer.lock().unwrap().objects.clone();
     fx.reset_transcript();
-    cut_command(fx, &mut recover(fx, saved), "replacement-save", "after", 1).await;
-    let replacement = fx.record().unwrap();
-    assert_identity(saved, &replacement);
-    assert_eq!(replacement.current, saved.current);
-    assert_eq!(replacement.candidates.len(), 1);
-    let mut expected = preparation(fx, &replacement, &previous, Some(occupant));
-    // Released catalogue is empty: no recovery probe precedes base verification.
-    assert_eq!(fx.transcript(), expected);
-    fx.reset_transcript();
-    let json = run(&mut fx.command(true), 0).await;
-    assert_landed_report(&json, &replacement);
-    let head = root::decode_root(occupant).unwrap().seq;
-    expected = live_barrier(
-        [request(
-            "GET",
-            "/volume/alpha/root/00000000000000000002",
-            Vec::new(),
-            404,
-            Vec::new(),
-        )],
-        Some(head),
+    let json = run(&mut recover(fx, saved), 4).await;
+    let head = root::decode_root(occupant).unwrap();
+    assert!(
+        json.contains(&format!(
+            "alpha has moved on to seq={} id={}. This publication was not published.",
+            head.seq,
+            GrainId::of(occupant)
+        )),
+        "{json}"
     );
-    expected.extend([
-        post(&replacement),
-        request(
-            "PUT",
-            "/volume/alpha/hint",
-            b"00000000000000000002".to_vec(),
-            204,
-            Vec::new(),
-        ),
-    ]);
-    assert_eq!(fx.transcript(), expected);
+    // The released catalogue is empty, so no recovery probe comes before the reads.
+    assert_eq!(fx.transcript(), base_reads(fx, occupant, false));
+    let after = fx.record().unwrap();
+    assert_catalogue(saved, &after);
+    assert_eq!(after.phase, Phase::Rebase);
     let s = fx.peer.lock().unwrap();
-    assert_eq!(s.roots.len(), 2);
+    assert_eq!(s.objects, objects);
+    assert_eq!(s.roots.len(), 1);
     assert_eq!(s.roots[ROOT_PATH], occupant);
-    assert_eq!(
-        s.roots["/volume/alpha/root/00000000000000000002"],
-        active(&replacement).root
-    );
-    assert_eq!(s.landings, 1);
+    assert_eq!(s.landings, 0);
 }
 
 #[tokio::test]
@@ -1165,7 +1147,7 @@ async fn c7_replacement_uses_frozen_content_and_capacity_never_evicts() {
                 && json.contains("abandonment stops local recovery"),
             "{json}"
         );
-        assert_eq!(fx.transcript(), live_barrier([probe(None)], None));
+        assert_eq!(fx.transcript(), full_record_reads());
         assert_catalogue(&old, &fx.record().unwrap());
         assert!(fx.peer.lock().unwrap().roots.is_empty());
     }

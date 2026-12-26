@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    AuthorityTransport, PublicationHandle, PublicationJournal, PublicationOutcome,
+    AuthorityTransport, Overtaken, PublicationHandle, PublicationJournal, PublicationOutcome,
     PublicationResult, RecoveryError, RecoveryIntent, RecoveryParts, clear_pruned_response,
-    compare, deferred_answer_pending, preparation, probe, retire,
+    compare, deferred_answer_pending,
+    preparation::{self, RequiredParent},
+    probe, retire,
     types::{
         CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_RESEND_BACKOFF, MAX_UNAVAILABLE_EXEMPTIONS,
     },
@@ -50,18 +52,57 @@ pub async fn bootstrap_publication<T: AuthorityTransport>(
 /// Prepare an explicitly new publication, after acquiring publication access and
 /// harvesting into the borrowed journal's store. Journal admission precedes
 /// bootstrap and uploads. Resume pending state with `resume_publication`.
+/// The tree replaces the version verified during preparation. Use
+/// [`begin_publication_on_parent`] to require a specific parent.
 /// # Errors
+/// As for [`begin_publication_on_parent`], but never [`RecoveryError::ParentChanged`].
+/// # Cancellation safety
+/// As for [`begin_publication_on_parent`].
+pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
+    p: RecoveryParts<'_, T, J>,
+    scope: Scope,
+    volume: VolumeName,
+    manifest: GrainId,
+    policy: Policy,
+) -> Result<PublicationResult, RecoveryError> {
+    begin_whole_tree(p, scope, volume, manifest, policy, None).await
+}
+
+/// Prepare an explicitly new whole-tree publication on `parent`, the root id of
+/// the version that was newest before the source was read, or `None` for an
+/// empty volume. It never replaces any other version. The caller has acquired
+/// publication access and harvested into the borrowed journal's store. Existing
+/// pending state refuses before bootstrap or uploads; use its handle with
+/// [`resume_publication`].
+/// # Errors
+/// [`RecoveryError::ParentChanged`] before a publication is saved when `parent`
+/// is not the newest version any more.
 /// Journal refusal, bootstrap failure, unavailable entropy or invalid content/trust,
 /// and a version whose metadata check exceeds the budget of a reader.
 /// # Cancellation safety
 /// Before the initial barrier no POST is eligible. Afterwards the retained phase
 /// is authoritative and resuming never harvests source files.
-pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
+pub async fn begin_publication_on_parent<T: AuthorityTransport, J: PublicationJournal>(
+    p: RecoveryParts<'_, T, J>,
+    scope: Scope,
+    volume: VolumeName,
+    manifest: GrainId,
+    policy: Policy,
+    parent: Option<GrainId>,
+) -> Result<PublicationResult, RecoveryError> {
+    let required = RequiredParent(parent);
+    begin_whole_tree(p, scope, volume, manifest, policy, Some(required)).await
+}
+
+/// Verifies the newest version and any required parent, then saves and drives a
+/// publication on that version.
+async fn begin_whole_tree<T: AuthorityTransport, J: PublicationJournal>(
     mut p: RecoveryParts<'_, T, J>,
     scope: Scope,
     volume: VolumeName,
     manifest: GrainId,
     policy: Policy,
+    required_parent: Option<RequiredParent>,
 ) -> Result<PublicationResult, RecoveryError> {
     scope.digest()?;
     if policy.min_prefix_bits > 12 {
@@ -88,6 +129,7 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
         &scope,
         &volume,
         p.publisher_keys,
+        required_parent,
     )
     .await?;
     let objects = preparation::closure(&mut p, &volume, manifest, None).await?;
@@ -176,6 +218,7 @@ pub async fn begin_exact_publication<T: AuthorityTransport, J: PublicationJourna
         &scope,
         &volume,
         p.publisher_keys,
+        None,
     )
     .await?
     .into_state();
@@ -392,7 +435,7 @@ pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJourn
     }
     let prepared = OwnedCandidate::new(volume.as_str(), bytes.to_vec().into())
         .map_err(|_| RecoveryError::Invalid("exact prepared candidate"))?;
-    let state = preparation::verify_base(transport, journal, scope, volume, keys)
+    let state = preparation::verify_base(transport, journal, scope, volume, keys, None)
         .await?
         .into_state();
     let head = state.seq.checked_sub(1);
@@ -488,6 +531,23 @@ pub(crate) async fn resume_store_publication<T: AuthorityTransport, J: Publicati
         accept_rebase,
     )
     .await
+}
+
+/// Resumes a retained publication as a commit of `writer`, which may be prepared
+/// again on a newer version. It exists for the simulator, whose crate cannot
+/// call `resume_store_publication`; no command uses it.
+/// # Errors
+/// As for [`resume_publication`], and a candidate that names another writer.
+/// # Cancellation safety
+/// As for [`resume_publication`].
+#[doc(hidden)]
+pub async fn resume_commit_publication<T: AuthorityTransport, J: PublicationJournal>(
+    p: RecoveryParts<'_, T, J>,
+    handle: &PublicationHandle,
+    intent: RecoveryIntent,
+    writer: [u8; 16],
+) -> Result<PublicationResult, RecoveryError> {
+    resume_store_publication(p, handle, intent, writer, None, None).await
 }
 
 /// Loads and verifies the retained publication before driving it.
@@ -677,6 +737,52 @@ pub(super) fn result(
         outcome,
         response,
         diagnostic,
+        overtaken_by: None,
+    }
+}
+/// Whether the active candidate of a whole-tree publication has another parent
+/// than the tree was started on. An older client prepared such a replacement;
+/// it would remove the files of the version it was prepared on.
+fn replaces_other_version(record: &Submission) -> Result<bool, RecoveryError> {
+    let parent = |bytes: &[u8]| root::decode_root(bytes).map(|doc| doc.parent);
+    let started_on = parent(&record.frozen.initial_root).map_err(retained::Error::from)?;
+    for candidate in &record.candidates {
+        if candidate.role == Role::Active
+            && parent(&candidate.root).map_err(retained::Error::from)? != started_on
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// Stops a whole-tree publication whose parent is not the newest version any
+/// more. `foreign` holds the slots in which a verified chain has a version that
+/// is not ours. The result is refused when every saved candidate was never
+/// decided or has its slot in `foreign`: none of them can land. Otherwise an
+/// earlier attempt may have landed or may still land.
+fn overtaken(
+    record: &Submission,
+    response: Option<PublishResponse>,
+    newest: Option<crate::VolumeVersion>,
+    foreign: &BTreeSet<u64>,
+) -> PublicationResult {
+    let may_land = record
+        .candidates
+        .iter()
+        .any(|c| !c.evidence.never_decided() && !foreign.contains(&c.seq));
+    PublicationResult {
+        overtaken_by: Some(Overtaken { newest }),
+        uncertain: may_land,
+        ..result(
+            record,
+            if may_land {
+                PublicationOutcome::Unresolved
+            } else {
+                PublicationOutcome::Refused
+            },
+            response,
+            Some(RecoveryError::ParentChanged(newest).to_string()),
+        )
     }
 }
 fn same_slot(record: &Submission, target: u64) -> bool {
@@ -700,6 +806,8 @@ pub(super) struct ExactRetry {
 struct Barrier {
     retry: Option<ExactRetry>,
     landing: Option<(u64, GrainId)>,
+    /// The slots of the verified chain, when none of them holds a candidate.
+    foreign: BTreeSet<u64>,
 }
 
 enum BarrierOutcome {
@@ -842,6 +950,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
         return Ok(BarrierOutcome::Ready(Barrier {
             retry: None,
             landing: None,
+            foreign: BTreeSet::new(),
         }));
     };
     let last = seqs.last().copied().unwrap_or(candidate_first);
@@ -1049,8 +1158,10 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
         .landing
         .as_ref()
         .map(|landing| (landing.candidate.seq, landing.stored_id));
+    let mut foreign = BTreeSet::new();
     if winner.is_none() {
         for (seq, id) in &verified.occupants {
+            foreign.insert(*seq);
             if let Some(active) = record
                 .candidates
                 .iter()
@@ -1112,7 +1223,11 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
     save(journal, record).await?;
     #[cfg(feature = "publish-restart-tests")]
     restart_point("probe-result", "after", record)?;
-    Ok(BarrierOutcome::Ready(Barrier { retry, landing }))
+    Ok(BarrierOutcome::Ready(Barrier {
+        retry,
+        landing,
+        foreign,
+    }))
 }
 
 pub(super) async fn replay_deferred_answer<T: AuthorityTransport, J: PublicationJournal>(
@@ -1481,8 +1596,8 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
             save_at(p.journal, record, Some("operation-save")).await?;
         }
         let barrier = Box::pin(barrier(p.transport, p.journal, p.publisher_keys, record)).await?;
-        let retry = match barrier {
-            BarrierOutcome::Ready(Barrier { retry, .. }) => retry,
+        let (retry, foreign) = match barrier {
+            BarrierOutcome::Ready(Barrier { retry, foreign, .. }) => (retry, foreign),
             BarrierOutcome::Unresolved => {
                 return Ok(result(
                     record,
@@ -1524,6 +1639,16 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
         if exhausted {
             return Ok(result(record, PublicationOutcome::Pending, response, None));
         }
+        // A saved replacement on another version is never sent, not even as the
+        // exact retry of an earlier send: every send below comes after this
+        // check. The probe above still finds it if it landed.
+        if writer.is_none()
+            && matches!(record.phase, Phase::Ready)
+            && replaces_other_version(record)?
+        {
+            record.phase = Phase::Rebase;
+            save(p.journal, record).await?;
+        }
         if matches!(record.phase, Phase::Rebase) {
             if exact {
                 return Ok(result(
@@ -1536,30 +1661,44 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
             // The saved count precedes each send, so a zero proves that none was
             // made. Only a candidate that may have been sent must be kept.
             let sent = |c: &Candidate| c.evidence.started != 0;
-            if record.candidates.iter().filter(|c| sent(c)).count() >= retained::MAX_CANDIDATES {
-                return Ok(result(
-                    record,
-                    PublicationOutcome::Unresolved,
-                    response,
-                    Some("candidate capacity exhausted".into()),
-                ));
-            }
+            let full =
+                record.candidates.iter().filter(|c| sent(c)).count() >= retained::MAX_CANDIDATES;
             let prepared = async {
+                // A full record takes no other candidate. A whole tree checks
+                // first whether another version overtook it.
+                if full && writer.is_some() {
+                    return Ok(None);
+                }
+                // A mount or recovery merges onto the new version. A whole
+                // tree may replace only its original parent.
+                let required_parent = if writer.is_none() {
+                    let initial = root::decode_root(&record.frozen.initial_root)
+                        .map_err(retained::Error::from)?;
+                    Some(RequiredParent(initial.parent))
+                } else {
+                    None
+                };
                 let base = preparation::verify_base(
                     p.transport,
                     &mut *p.journal,
                     &record.scope,
                     &record.volume,
                     p.publisher_keys,
+                    required_parent,
                 )
                 .await?;
+                if full {
+                    return Ok(None);
+                }
                 if !same_slot(record, base.target_seq()) {
                     return Err(RecoveryError::Invalid(
                         "unresolved retired candidate is not at target",
                     ));
                 }
                 let objects = preparation::reconstruct(p, &record.volume, &record.frozen).await?;
-                preparation::prepare(p, objects, base, &record.frozen, writer, accept_rebase).await
+                preparation::prepare(p, objects, base, &record.frozen, writer, accept_rebase)
+                    .await
+                    .map(Some)
             }
             .await;
             // A live journal also holds verified objects, but a broken
@@ -1569,7 +1708,18 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                 .recovered()
                 .is_some_and(|set| !set.verifies_frozen);
             let owned = match prepared {
-                Ok(c) => c,
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return Ok(result(
+                        record,
+                        PublicationOutcome::Unresolved,
+                        response,
+                        Some("candidate capacity exhausted".into()),
+                    ));
+                }
+                Err(RecoveryError::ParentChanged(newest)) => {
+                    return Ok(overtaken(record, response, newest, &foreign));
+                }
                 Err(error @ RecoveryError::Preparation(crate::PublishError::Coordination(_))) => {
                     return Err(error);
                 }

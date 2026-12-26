@@ -218,12 +218,14 @@ pub(crate) struct InvocationReport {
     pub(crate) previous_completion_id: Option<[u8; 16]>,
     pub(crate) outcome: Outcome,
     pub(crate) uncertain: bool,
+    /// The abandoned publication is proven not to have landed, and cannot land.
+    pub(crate) settled: bool,
     pub(crate) retention: Retention,
     pub(crate) routing_evidence: Option<Identification>,
     pub(crate) response: Option<Identification>,
     pub(crate) diagnostic: Option<String>,
     pub(crate) next_action: Option<Remedy>,
-    /// The next command for a terminal, or the input to supply when it cannot be shown.
+    /// The next commands for a terminal, or the input to supply when they cannot be shown.
     /// JSON leaves it out.
     pub(crate) next_step: Option<String>,
     pub(crate) completion: Option<Winner>,
@@ -246,6 +248,7 @@ impl InvocationReport {
             previous_completion_id: None,
             outcome: Outcome::LocalError,
             uncertain: false,
+            settled: false,
             retention: Retention::None,
             routing_evidence: None,
             response: None,
@@ -271,12 +274,10 @@ impl InvocationReport {
         self.outcome = outcome;
         let mut diagnostic = diagnostic.into();
         if let Some(id) = self.previous_completion_id {
-            use std::fmt::Write as _;
-            let _ = write!(
-                diagnostic,
-                "; previously completed publication={}",
-                hex(&id)
-            );
+            let note = format!("; previously completed publication={}", hex(&id));
+            // Keep the completion note on the opening line of the diagnostic.
+            let end = diagnostic.find('\n').unwrap_or(diagnostic.len());
+            diagnostic.insert_str(end, &note);
         }
         self.diagnostic = Some(diagnostic);
     }
@@ -454,13 +455,18 @@ impl InvocationReport {
         } else if self.outcome == Outcome::Abandoned {
             writeln!(
                 out,
-                "abandoned publication={} archive={} pin-difference={}; recovery stopped; all candidates retained; publication may still land; abandonment does not unblock the volume; a wedged volume remains unavailable to every publisher until out-of-band repair",
+                "abandoned publication={} archive={} pin-difference={}; recovery stopped; all candidates retained; {}; abandonment does not unblock the volume; a wedged volume remains unavailable to every publisher until out-of-band repair",
                 self.publication_id
                     .map_or_else(|| "unavailable".into(), |id| hex(&id)),
                 self.archive
                     .as_ref()
                     .map_or_else(|| "unavailable".into(), |p| p.display().to_string()),
-                self.pin_difference.is_some()
+                self.pin_difference.is_some(),
+                if self.settled {
+                    "publication did not land and cannot land any more"
+                } else {
+                    "publication may still land"
+                }
             )?;
         } else {
             let _ = writeln!(
@@ -507,20 +513,12 @@ impl InvocationReport {
                     if self.publication_id.is_some() {
                         "resume this publication"
                     } else {
-                        "read the head back or re-run the direct route to converge"
+                        "read the newest version back before you publish again"
                     }
                 );
             }
             if let Some(remedy) = &self.next_action {
                 let _ = writeln!(err, "next action: {}", remedy.action);
-                if let Some(id) = remedy.publication_id {
-                    let _ = writeln!(
-                        err,
-                        "use the original store and scope: --recover {}; or --abandon {} --acknowledge-may-land",
-                        hex(&id),
-                        hex(&id)
-                    );
-                }
             }
         }
         for (name, advisory, warned) in [

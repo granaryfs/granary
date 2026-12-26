@@ -4,7 +4,7 @@
 use super::{continuation, support::*};
 use granary_core::{
     authlog::Epoch,
-    authority_answer::{self as answer, Head, VolumeStatus},
+    authority_answer as answer,
     retained_archive::ArchiveName,
     retained_submission::{self as retained, Phase, Role, Submission},
 };
@@ -92,7 +92,7 @@ async fn fixture(fx: &Fixture, capacity: bool) -> Submission {
                 && json.contains("\"outcome\":\"unresolved\""),
             "{json}"
         );
-        assert_eq!(fx.transcript(), live_barrier([probe(None)], None));
+        assert_eq!(fx.transcript(), full_record_reads());
         fx.record().unwrap()
     } else {
         let old = continuation::uncertain(fx).await;
@@ -363,22 +363,7 @@ async fn c9_no_replace_and_explicit_new_controls() {
                 .iter()
                 .all(|c| c.request.operation != new.current.unwrap().operation)
         );
-        let status = answer::encode_status(VolumeStatus {
-            epoch: Epoch::from_bytes(EPOCH),
-            head: Some(Head::new(None)),
-            open: None,
-        })
-        .unwrap();
-        let mut expected = vec![
-            request(
-                "GET",
-                "/volume/alpha/status",
-                Vec::new(),
-                200,
-                status.clone(),
-            ),
-            request("GET", "/volume/alpha/status", Vec::new(), 200, status),
-        ];
+        let mut expected = start_reads(base.as_deref());
         expected.extend(continuation::preparation(
             &fx,
             &new,

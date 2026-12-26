@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use granary_core::hash::GrainId;
 
 #[test]
 #[expect(
@@ -185,6 +184,8 @@ fn lost_answer_variant_finishes_without_rebase() {
             {
                 let mut world = lock(&shared);
                 world.set_record(&record);
+                // Only a commit prepares candidates on other versions.
+                world.set_commit_writer().unwrap();
                 world.answer_roots = chain;
                 world.actions.push_back(Action::StoreChainAndLose);
             }
@@ -231,7 +232,7 @@ fn lost_answer_variant_finishes_without_rebase() {
 fn two_reinitialisations_keep_a_and_b_when_a_lands_late() {
     let seed = 19307;
     let run = recovery_run(seed).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(run.completion.seq, 1, "seed {seed}");
+    assert_eq!(run.winner.seq, 1, "seed {seed}");
     assert!(
         run.events
             .iter()
@@ -291,15 +292,18 @@ fn recovery_artifacts_replay_exactly() {
     }
 }
 
+/// Whether a foreign version stopped the publication of this run.
+fn stopped(run: &RecoveryRun) -> bool {
+    run.events
+        .iter()
+        .any(|e| e.starts_with("stopped behind the foreign version "))
+}
 #[test]
 fn b_first_and_foreign_winner_controls() {
     for seed in [0, 2] {
         let run = recovery_run(seed).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(
-            run.completion.seq,
-            if seed == 2 { 2 } else { 1 },
-            "seed {seed}"
-        );
+        assert_eq!(run.winner.seq, 1, "seed {seed}");
+        assert_eq!(stopped(&run), seed == 2, "seed {seed}");
         let mut incarnations = std::collections::BTreeSet::new();
         for event in run.events.iter().filter(|e| e.starts_with("invoke ")) {
             let incarnation = event.split_whitespace().nth(1).unwrap();
@@ -323,7 +327,7 @@ fn lost_contention_releases_with_checked_answers_without_prior_occupancy() {
             let rounds = granary_core::retained_submission::MAX_CANDIDATES / 8 + 1;
             lock(&shared)
                 .actions
-                .extend((0..rounds * 8).map(|_| Action::LoseContest));
+                .extend((0..=rounds * 8).map(|_| Action::LoseContest));
             let transport = Transport {
                 world: shared.clone(),
                 store: lock(&shared).sim.node(1, Faults::none()),
@@ -355,7 +359,14 @@ fn lost_contention_releases_with_checked_answers_without_prior_occupancy() {
             .await
             .unwrap();
             let current = lock(&shared).record().unwrap().current;
-            for round in 0..rounds {
+            for round in 0..2 + rounds {
+                // A whole tree stops after the first loss. A commit is prepared
+                // again after every loss, eight times in a run.
+                let commit = round >= 2;
+                if round == 2 {
+                    assert_eq!(lock(&shared).send_calls, 1);
+                    lock(&shared).set_commit_writer().unwrap();
+                }
                 if round != 0 {
                     out = invoke(
                         &shared,
@@ -371,7 +382,11 @@ fn lost_contention_releases_with_checked_answers_without_prior_occupancy() {
                 }
                 assert_eq!(
                     out.outcome,
-                    PublicationOutcome::Pending,
+                    if commit {
+                        PublicationOutcome::Pending
+                    } else {
+                        PublicationOutcome::Refused
+                    },
                     "seed {seed}, round {round}: {out:?}"
                 );
                 assert!(!out.uncertain, "seed {seed}, round {round}");
@@ -385,21 +400,22 @@ fn lost_contention_releases_with_checked_answers_without_prior_occupancy() {
                     w.violations
                 );
             }
+            let losses = 1 + rounds * 8;
             let w = lock(&shared);
-            assert_eq!(w.send_calls, u64::try_from(rounds * 8).unwrap());
+            assert_eq!(w.send_calls, u64::try_from(losses).unwrap());
             assert_eq!(
                 w.events
                     .iter()
                     .filter(|e| e.starts_with("foreign contender after empty probe "))
                     .count(),
-                rounds * 8
+                losses
             );
             assert_eq!(
                 w.events
                     .iter()
                     .filter(|e| e.starts_with("checked-reply Lost "))
                     .count(),
-                rounds * 8
+                losses
             );
         }),
     );
@@ -414,7 +430,7 @@ fn foreign_reply_loss_schedules_reach_both_remedies_and_replay_identically() {
                 "accepted foreign durable outcome Lost",
                 "exact outcome replay before admission",
                 "accepted foreign exact replay lost released",
-                "older exact lost replay after newer binding",
+                "exact lost replay after the release",
             ],
         ),
         (
@@ -422,14 +438,15 @@ fn foreign_reply_loss_schedules_reach_both_remedies_and_replay_identically() {
             vec![
                 "queued undecided request with foreign root",
                 "undecided foreign exact retry forward-stale released",
-                "delayed duplicate processed OperationBound",
+                "delayed duplicate processed StaleBase",
             ],
         ),
     ] {
         let a = recovery_run(seed).unwrap_or_else(|e| panic!("{e}"));
         let b = recovery_run(seed).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(a.render(), b.render());
-        assert_eq!(a.completion.seq, 2);
+        assert!(stopped(&a), "seed {seed}");
+        assert_eq!(a.winner.seq, 1, "seed {seed}");
         for row in rows {
             let count = a.events.iter().filter(|e| e.starts_with(row)).count();
             assert!(count > 0, "seed {seed}: missing trace row {row}");
@@ -441,6 +458,30 @@ fn foreign_reply_loss_schedules_reach_both_remedies_and_replay_identically() {
     assert!(matches!(schedule(26802), Schedule::UndecidedForeign));
 }
 
+/// The same schedules for a commit, which is sent again under the same operation.
+/// The older decision and the delayed duplicate then meet the newer binding.
+#[test]
+fn a_commit_rebinds_its_operation_behind_the_foreign_version() {
+    for (accepted, row) in [
+        (true, "older exact lost replay after newer binding"),
+        (false, "delayed duplicate processed OperationBound"),
+    ] {
+        let seed = if accepted { 26801 } else { 26802 };
+        let commit = || {
+            let run = Box::pin(foreign_run(seed, accepted, false, None, Resumed::Commit));
+            scenario::run(seed, run).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let run = commit();
+        assert_eq!(run.render(), commit().render(), "seed {seed}");
+        assert_eq!(run.winner.seq, 2, "seed {seed}");
+        assert!(!stopped(&run), "seed {seed}");
+        assert!(
+            run.events.iter().any(|e| e.starts_with(row)),
+            "seed {seed}: missing trace row {row}"
+        );
+    }
+}
+
 #[test]
 fn foreign_replay_release_survives_every_persistence_stage() {
     for accepted in [false, true] {
@@ -448,10 +489,17 @@ fn foreign_replay_release_survives_every_persistence_stage() {
             let seed = if accepted { 26801 } else { 26802 };
             let run = scenario::run(
                 seed,
-                Box::pin(foreign_run(seed, accepted, false, Some(stage))),
+                Box::pin(foreign_run(
+                    seed,
+                    accepted,
+                    false,
+                    Some(stage),
+                    Resumed::WholeTree,
+                )),
             )
             .unwrap_or_else(|e| panic!("{e}"));
-            assert_eq!(run.completion.seq, 2);
+            assert!(stopped(&run), "accepted={accepted}, stage {stage}");
+            assert_eq!(run.winner.seq, 1, "accepted={accepted}, stage {stage}");
             assert!(run.events.iter().any(|e| e.starts_with("sync-failure")));
         }
     }
@@ -496,8 +544,11 @@ fn foreign_faults_leave_queued_requests_unprocessed_and_classify_accepted_once()
 #[test]
 fn duplicate_processed_before_retry_returns_rule_three_open_and_keeps_candidate() {
     let seed = 26802;
-    let run = scenario::run(seed, Box::pin(foreign_run(seed, false, true, None)))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let run = scenario::run(
+        seed,
+        Box::pin(foreign_run(seed, false, true, None, Resumed::WholeTree)),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     assert!(
         run.events
             .iter()

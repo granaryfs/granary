@@ -149,6 +149,7 @@ mod frozen;
 mod history_point;
 mod lost;
 mod mount_owned;
+mod overtaken;
 mod probe;
 mod selected_history;
 pub(crate) mod support;
@@ -1733,7 +1734,7 @@ async fn stale_base_contested_history_stays_below_capacity() {
         .lock()
         .unwrap()
         .plans
-        .extend((0..rounds * 8).map(|_| Plan::StaleContest));
+        .extend((0..=rounds * 8).map(|_| Plan::StaleContest));
     let mut out = begin_publication(
         parts(
             &transport,
@@ -1751,8 +1752,8 @@ async fn stale_base_contested_history_stays_below_capacity() {
     )
     .await
     .unwrap();
-    for round in 1..rounds {
-        out = resume_publication(
+    for round in 1..=rounds {
+        out = resume_as_commit(
             parts(
                 &transport,
                 &mut journal,
@@ -1765,8 +1766,7 @@ async fn stale_base_contested_history_stays_below_capacity() {
             &out.handle,
             RecoveryIntent::ExplicitRecovery,
         )
-        .await
-        .unwrap();
+        .await;
         let durable = transport.durable.lock().unwrap();
         assert!(
             durable.as_ref().unwrap().candidates.len()
@@ -1780,7 +1780,7 @@ async fn stale_base_contested_history_stays_below_capacity() {
             "round {round}: {out:?}"
         );
     }
-    assert_eq!(transport.remote.lock().unwrap().sends.len(), rounds * 8);
+    assert_eq!(transport.remote.lock().unwrap().sends.len(), rounds * 8 + 1);
     assert!(
         transport
             .durable
@@ -2883,74 +2883,4 @@ fn binding_prefers_submitted_history_among_duplicate_owned_ids() {
         r.candidates.get_mut(1).unwrap().evidence.start().unwrap(),
         4
     );
-}
-
-#[tokio::test]
-async fn generic_recovery_keeps_the_frozen_manifest_before_send() {
-    let mut cases = 0;
-    for changed in [false, true] {
-        let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
-        let mut retained = record();
-        let initial = retained.frozen.initial_root.clone();
-        let mut doc = root::decode_root(&initial).unwrap();
-        doc.seq = 2;
-        doc.parent = Some(GrainId::of(&initial));
-        if changed {
-            doc.manifest_root = GrainId::of(b"different retained target");
-        }
-        let candidate = retained.candidates.first_mut().unwrap();
-        candidate.number = 2;
-        resign_candidate(candidate, doc, &key);
-        granary_store::crypto::check_head(&candidate.root, retained.volume.as_str(), 2, &keys)
-            .unwrap();
-        candidate.evidence = Evidence::default();
-        granary_core::retained_submission::validate(&retained).unwrap();
-        *journal.durable.lock().unwrap() = Some(retained.clone());
-        transport.remote.lock().unwrap().roots.insert(1, initial);
-        transport.remote.lock().unwrap().plans.push_back(Plan::Land);
-        let result = resume_publication(
-            parts(
-                &transport,
-                &mut journal,
-                &key,
-                &keys,
-                &mut entropy,
-                &FixedClock(1),
-                &mut delay,
-            ),
-            &handle(&retained),
-            RecoveryIntent::Continue,
-        )
-        .await;
-        let sends = transport.remote.lock().unwrap().sends.len();
-        if changed {
-            assert_eq!(
-                (result.as_ref().err().map(ToString::to_string), sends),
-                (
-                    Some(
-                        "retained publication: invalid retained submission: frozen manifest".into()
-                    ),
-                    0
-                ),
-                "a structurally valid changed manifest needs the store-commit guard: {result:?}"
-            );
-        } else {
-            assert_eq!(
-                (
-                    matches!(
-                        &result,
-                        Ok(PublicationResult {
-                            outcome: PublicationOutcome::Landed(_),
-                            ..
-                        })
-                    ),
-                    sends
-                ),
-                (true, 1),
-                "an unchanged frozen manifest remains publishable: {result:?}"
-            );
-        }
-        cases += 1;
-    }
-    assert_eq!(cases, 2);
 }

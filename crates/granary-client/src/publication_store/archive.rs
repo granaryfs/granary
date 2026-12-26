@@ -486,6 +486,46 @@ impl PublicationStore<'_> {
         self.establish_archives(&archives)?;
         Ok(archives.into_iter().map(ArchiveRecord::evidence).collect())
     }
+    /// Abandon a publication with the operator's consent that it may still land.
+    /// The archive is settled when the saved record proves that no attempt landed
+    /// or can land, and the mount's journal, if there is one, holds no open commit
+    /// of this publication, which could count more attempts. A journal that cannot
+    /// be read proves nothing, and the archive stays unsettled.
+    /// # Errors
+    /// As for [`Self::abandon`].
+    pub fn abandon_and_settle(
+        &mut self,
+        scope: &Scope,
+        volume: &VolumeName,
+        id: [u8; 16],
+        acknowledgement: MayLandAcknowledgement,
+    ) -> Result<Abandonment, PublicationStoreError> {
+        self.acknowledge(acknowledgement)?;
+        self.guard_discard(volume)?;
+        let live = self.path(scope, volume)?;
+        // After a crash the live record can share its file with the archive, and
+        // is then not readable alone. `abandon` repairs or reports that.
+        let proof = self
+            .read_exact(&live)
+            .ok()
+            .flatten()
+            .filter(|(record, _)| record.publication_id == id)
+            .filter(|(record, _)| self.check_generic_resume(record).is_ok())
+            .and_then(|(record, _)| crate::NoWriteProof::from_submission(&record, 0));
+        match proof {
+            Some(proof) => {
+                let proof = crate::RejectionProof::NoWrite(proof);
+                let faults = crate::FaultControl::default();
+                self.abandon(
+                    scope,
+                    volume,
+                    id,
+                    AbandonAcknowledgement::Proven(&proof, &faults),
+                )
+            }
+            None => self.abandon(scope, volume, id, acknowledgement),
+        }
+    }
     /// Stop local continuation while preserving evidence; report but do not retain pin changes.
     /// # Errors
     /// Missing consent/target, completion, conflict, custody, generation or durability failure.

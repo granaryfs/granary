@@ -53,20 +53,29 @@ impl VerifiedBase {
     }
 }
 
+/// The only version a publication may start from, or `None` for an empty volume.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RequiredParent(pub(super) Option<GrainId>);
+
 /// Verifies the current publish base and its history. The head's signature
 /// and sheaf are always checked. To resume from an older saved version, the
 /// check matches its root against the saved hash, skips its sheaf and all
-/// earlier versions, and checks the links to the head.
+/// earlier versions, and checks the links to the head. If a parent is required,
+/// check it before loading the binmap.
 pub(super) async fn verify_base<T: AuthorityTransport, J: PublicationJournal>(
     remote: &T,
     journal: &mut J,
     scope: &Scope,
     volume: &VolumeName,
     keys: &TrustedKeys,
+    required_parent: Option<RequiredParent>,
 ) -> Result<VerifiedBase, RecoveryError> {
     let Some(seq) = remote.max_seq(volume.as_str()).await? else {
         if root::is_reserved_volume_name(volume) {
             return Err(RecoveryError::Invalid("reserved volume name"));
+        }
+        if let Some(RequiredParent(Some(_))) = required_parent {
+            return Err(RecoveryError::ParentChanged(None));
         }
         return Ok(VerifiedBase {
             volume: volume.clone(),
@@ -93,6 +102,14 @@ pub(super) async fn verify_base<T: AuthorityTransport, J: PublicationJournal>(
         commit,
     };
     verify_history(remote, journal, binding, volume, &version).await?;
+    if let Some(RequiredParent(parent)) = required_parent
+        && parent != Some(version.point.root)
+    {
+        return Err(RecoveryError::ParentChanged(Some(crate::VolumeVersion {
+            seq,
+            id: version.point.root,
+        })));
+    }
     let state = publish::state_from_checked_head(remote, &head, &version.doc, || Ok(())).await?;
     if state.seq != target {
         return Err(RecoveryError::RemoteIntegrity(

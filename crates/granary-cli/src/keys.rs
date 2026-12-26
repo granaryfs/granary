@@ -64,6 +64,8 @@ use crate::admission::ProcessCredentials;
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::SeedScratchDir;
+#[cfg(test)]
+pub(super) use tests::mkfifo;
 // The ACL classifiers are `granary_client`'s; the custody tests drive them
 // under this name.
 #[cfg(all(test, target_vendor = "apple"))]
