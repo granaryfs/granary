@@ -92,9 +92,9 @@ PRODUCTION = {
     "command/explore/picker.rs", "command/explore/picker/presentation.rs",
     "command/explore/verify.rs",
 "main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs", "signals.rs"}
-# Offline overlay and profile commands dispatch before logging setup, outside the mount path.
+# Offline overlay, card and profile commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
-               "command/profile.rs",
+               "command/card.rs", "command/profile.rs",
                "publication.rs", "publication_report.rs", "recover.rs", "recover/cut_files.rs",
                "support_bundle.rs"}
 CLIENT_SRC = pathlib.Path("crates/granary-client/src")
@@ -134,7 +134,7 @@ TESTS = {
     "command/explore/tty/tests.rs",
     "command/explore/picker/tests.rs", "command/explore/picker/presentation/tests.rs",
     "command/explore/verify/tests.rs",
-    "command/addon/tests.rs", "command/profile/tests.rs",
+    "command/addon/tests.rs", "command/card/tests.rs", "command/profile/tests.rs",
 }
 # These are item identities, never spans. Their bodies belong to other verbs.
 OUTSIDE = {

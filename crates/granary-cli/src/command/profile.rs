@@ -53,6 +53,7 @@ struct Args {
     replace: bool,
 }
 
+/// Whether `word` can be the separate value of an option.
 pub(super) fn is_name_value(word: &OsString) -> bool {
     !word.as_encoded_bytes().starts_with(b"--")
 }
@@ -311,9 +312,13 @@ fn same_settings(old: &ConnectionCard, new: &ConnectionCard) -> bool {
         && old.publisher_key == new.publisher_key
 }
 
-fn review_settings(card: &ConnectionCard, report: &mut dyn FnMut(&str)) {
+/// Report the settings of a card that a person compares before trusting it.
+pub(super) fn review_settings(card: &ConnectionCard, report: &mut dyn FnMut(&str)) {
     report(&format!("Instance ID: {}", grouped_hex(&card.instance_id)));
     report(&format!("Endpoint: {}", card.endpoint));
+    if let Some(organization) = &card.organization {
+        report(&format!("Organization: {organization}"));
+    }
     report(&format!("Volume: {}", card.volume.as_str()));
     let pins = card
         .pins
@@ -400,6 +405,7 @@ fn confirmed(stdin: &mut dyn Read) -> bool {
         && matches!(answer.as_slice(), b"yes\n" | b"yes\r\n")
 }
 
+/// Read one bounded card source, prompting only for a terminal paste.
 fn read_source(
     source: &Source,
     stdin: &mut dyn Read,
@@ -409,15 +415,40 @@ fn read_source(
     if *source == Source::Paste && stdin_terminal {
         report("Paste one connection card, then press Enter and Ctrl-D.");
     }
-    let mut file;
-    let reader: &mut dyn Read = match source {
-        Source::File(path) => {
-            file =
-                open_regular_read(path).map_err(|_| "cannot open card source as a regular file")?;
-            &mut file
+    match source {
+        Source::File(path) => read_card_file(path).map_err(CardFileError::message),
+        Source::Paste | Source::Stdin => read_card_bytes(stdin),
+    }
+}
+
+/// Why reading a card file failed, without including its path or contents.
+pub(super) enum CardFileError {
+    Missing,
+    Open,
+    Read(&'static str),
+}
+
+impl CardFileError {
+    /// Return the redacted diagnostic for this failure.
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Missing | Self::Open => "cannot open card source as a regular file",
+            Self::Read(reason) => reason,
         }
-        Source::Paste | Source::Stdin => stdin,
-    };
+    }
+}
+
+/// Read bounded card bytes from a guarded regular file.
+pub(super) fn read_card_file(path: &Path) -> Result<Vec<u8>, CardFileError> {
+    let mut file = open_regular_read(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => CardFileError::Missing,
+        _ => CardFileError::Open,
+    })?;
+    read_card_bytes(&mut file).map_err(CardFileError::Read)
+}
+
+/// Read up to one byte more than the decoder allows so it can detect overflow.
+fn read_card_bytes(reader: &mut dyn Read) -> Result<Vec<u8>, &'static str> {
     let mut raw = Vec::new();
     reader
         .take(CARD_RAW_MAX as u64 + 1)
@@ -438,7 +469,8 @@ pub(crate) fn import_command(replace: bool, name: Option<&ProfileName>) -> Strin
     command
 }
 
-fn report(line: &str) {
+/// Write one line to stderr, unless an earlier write to it stalled.
+pub(super) fn report(line: &str) {
     if !terminal::stderr_stalled() {
         terminal::write_line(format_args!("{}", terminal::one_line(line)));
     }

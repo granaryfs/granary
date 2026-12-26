@@ -66,7 +66,7 @@ impl SecureRandom for KnownStream {
 
 /// A source that writes `written` bytes of 0xEE and then fails: a
 /// partial fill.
-struct FailsAfter(usize);
+pub(super) struct FailsAfter(pub(super) usize);
 
 impl SecureRandom for FailsAfter {
     fn fill(&mut self, dest: &mut [u8]) -> Result<(), EntropyUnavailable> {
@@ -273,6 +273,29 @@ pub(crate) fn test_command() -> std::process::Command {
 pub(crate) fn pause(duration: std::time::Duration) {
     let (_never, wait) = std::sync::mpsc::channel::<()>();
     let _ = wait.recv_timeout(duration);
+}
+
+/// Installs a real encoded card in the test machine's card tree.
+pub(crate) fn install_mount_card(
+    base: &Path,
+    pair: &str,
+    change: impl FnOnce(&mut granary_net::connection_card::ConnectionCard),
+) -> (granary_client::VolumeCards, String) {
+    use granary_net::connection_card::{decode, encode, fixtures::fixture};
+
+    let name = granary_client::ConfiguredVolume::parse(pair.as_bytes()).unwrap();
+    let mut card = decode(&fixture("demo-v1")).unwrap().card().clone();
+    card.organization = Some(name.organization().clone());
+    card.volume = name.volume().clone();
+    change(&mut card);
+    let encoded = encode(&card).unwrap();
+    let path = base.join("granary/volumes").join(format!("{pair}.card"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("\n {encoded}\n\n")).unwrap();
+    (
+        granary_client::VolumeCards::new(base.to_owned(), process_credentials().euid),
+        encoded,
+    )
 }
 
 /// Returns the `test-scratch` directory inside the running test binary's build directory.
@@ -2695,7 +2718,7 @@ fn mismatched_uid() -> ProcessCredentials {
 /// a suite that drove only one would let a refusal rewritten as
 /// `ruid != euid` keep it green while admitting the entry
 /// with equal IDs but set-ID taint.
-fn tainted_only() -> ProcessCredentials {
+pub(super) fn tainted_only() -> ProcessCredentials {
     ProcessCredentials {
         ruid: 1_000,
         euid: 1_000,
@@ -3876,16 +3899,20 @@ fn either_reading_of_stripped_logging_refuses_the_request_after_it() {
 }
 
 #[test]
-fn profile_import_refuses_logging_options_after_stripping() {
-    for malformed in [
-        &["--log-file=one", "--log-file=two"][..],
-        &["--log-unknown"],
-        &["--log-unknown=value"],
+fn offline_commands_refuse_logging_options_after_stripping() {
+    for (malformed, command) in [
+        (
+            &["--log-file=one", "--log-file=two"][..],
+            ["profile", "import"],
+        ),
+        (&["--log-unknown"], ["profile", "import"]),
+        (&["--log-unknown=value"], ["profile", "import"]),
+        (&["--log-unknown"], ["card", "new"]),
     ] {
         let args: Vec<_> = malformed
             .iter()
             .copied()
-            .chain(["profile", "import"])
+            .chain(command)
             .map(OsString::from)
             .collect();
         let refusal = logging::Flags::split(args.iter().cloned()).err();

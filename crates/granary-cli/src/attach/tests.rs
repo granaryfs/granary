@@ -19,7 +19,7 @@
 
 use super::*;
 
-use crate::tests::{a_pin, osstr, pause, root_key_str, vol};
+use crate::tests::{a_pin, install_mount_card, osstr, pause, root_key_str, vol};
 use crate::usage;
 use granary_client::{FloorKind, LocalReport, LocalReporter as _};
 use granary_net::http_fixture;
@@ -7870,29 +7870,6 @@ fn writable_store_refusals_omit_commands_with_control_characters() {
     assert!(diagnostic.contains(&format!("\n  TLS pin {}\n", render_tls_pin(&[0x31; 32]))));
     assert!(diagnostic.contains("\n  Credential context recorded\n"));
     assert!(!diagnostic.contains("Recorded values are unavailable."));
-}
-
-/// Installs a real encoded card in the test machine's card tree.
-fn install_mount_card(
-    base: &Path,
-    pair: &str,
-    change: impl FnOnce(&mut granary_net::connection_card::ConnectionCard),
-) -> (granary_client::VolumeCards, String) {
-    use granary_net::connection_card::{decode, encode, fixtures::fixture};
-
-    let name = granary_client::ConfiguredVolume::parse(pair.as_bytes()).unwrap();
-    let mut card = decode(&fixture("demo-v1")).unwrap().card().clone();
-    card.organization = Some(name.organization().clone());
-    card.volume = name.volume().clone();
-    change(&mut card);
-    let encoded = encode(&card).unwrap();
-    let path = base.join("granary/volumes").join(format!("{pair}.card"));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("\n {encoded}\n\n")).unwrap();
-    (
-        granary_client::VolumeCards::new(base.to_owned(), process_credentials().euid),
-        encoded,
-    )
 }
 
 #[test]

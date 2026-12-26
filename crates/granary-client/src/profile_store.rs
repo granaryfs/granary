@@ -8,6 +8,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use granary_core::organization::OrganizationName;
 use granary_net::connection_card::{CARD_TEXT_MAX, CardError, DecodedCard, ProfileName, decode};
 use granary_net::pin::SpkiPin;
 
@@ -170,6 +171,49 @@ impl ProfileStore {
             return Ok(None);
         };
         load_record(&directory, &format!("{name}.card"))
+    }
+
+    /// List saved profiles usable for this organization, sorted by name.
+    ///
+    /// Check up to `entry_limit` directory entries. The boolean reports
+    /// whether there were further entries. Unreadable records are skipped.
+    ///
+    /// # Errors
+    /// The profile directory could not be opened safely or listed.
+    pub fn list(
+        &self,
+        organization: &OrganizationName,
+        entry_limit: usize,
+    ) -> Result<(Vec<ProfileName>, bool), ProfileStoreError> {
+        let Some(directory) = ProfileDirectory::open(&self.location, self.euid, false)? else {
+            return Ok((Vec::new(), false));
+        };
+        let entries = directory.names_bounded(entry_limit)?;
+        let capped = entries.len() > entry_limit;
+        let mut names = Vec::new();
+        for filename in entries
+            .iter()
+            .take(entry_limit)
+            .filter_map(|leaf| leaf.to_str())
+        {
+            let Some(name) = filename.strip_suffix(".card") else {
+                continue;
+            };
+            let Ok(name) = ProfileName::parse(name.as_bytes()) else {
+                continue;
+            };
+            if let Ok(Some(loaded)) = load_record(&directory, filename)
+                && loaded
+                    .card()
+                    .organization
+                    .as_ref()
+                    .is_none_or(|org| org == organization)
+            {
+                names.push(name);
+            }
+        }
+        names.sort_unstable();
+        Ok((names, capped))
     }
 
     /// Publish a complete card after comparing the checked record under the

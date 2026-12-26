@@ -108,9 +108,13 @@ fn decode_fields(fields: &[(u8, &[u8])]) -> Result<super::DecodedCard, CardError
     decode(card_with_body(HRP, &body(fields)).as_bytes())
 }
 
+/// Match decoder errors to the fixture's broader result classes.
 fn error_class(error: CardError) -> &'static str {
     match error {
-        CardError::Malformed(_) => "malformed",
+        CardError::Malformed(_)
+        | CardError::InvalidPinCount
+        | CardError::ZeroPin
+        | CardError::UnorderedPins => "malformed",
         CardError::Bech32mChecksum => "bech32m-checksum",
         CardError::Sha256Checksum => "sha256-checksum",
         CardError::UnsupportedVersion(_) => "unsupported-version",
@@ -236,6 +240,7 @@ fn connection_card_bech32m_vectors() {
     assert_eq!(frame_bech32m("a", &[]).unwrap(), "a1lqfn3a");
 }
 
+/// Refuse malformed field values, including each invalid pin set.
 #[test]
 fn connection_card_refuses_invalid_field_values() {
     let key = parse_signing_key(KEY_TEXT).unwrap();
@@ -293,26 +298,25 @@ fn connection_card_refuses_invalid_field_values() {
         decode_value(2, long_endpoint.as_bytes()),
         Err(CardError::Malformed("invalid card endpoint length"))
     );
-    for bad in [
-        b"".as_slice(),
-        &[0],
-        &[1; 32],
-        &[1; 34],
-        &[2; 33],
-        &[&[1], &[0; 32][..]].concat(),
-        &[&[2], &[0x22; 32][..], &[0x11; 32][..]].concat(),
-        &[&[2], &[0x11; 64][..]].concat(),
-    ] {
+    for bad in [b"".as_slice(), &[1; 32], &[1; 34], &[2; 33]] {
         check_value(3, bad);
+    }
+    for (value, error) in [
+        (vec![0], CardError::InvalidPinCount),
+        ([&[1], &[0; 32][..]].concat(), CardError::ZeroPin),
+        (
+            [&[2], &[0x22; 32][..], &[0x11; 32][..]].concat(),
+            CardError::UnorderedPins,
+        ),
+        ([&[2], &[0x11; 64][..]].concat(), CardError::UnorderedPins),
+    ] {
+        assert_eq!(decode_value(3, &value), Err(error));
     }
     let mut nine_pins = vec![9];
     for byte in 1..=9 {
         nine_pins.extend([byte; 32]);
     }
-    assert_eq!(
-        decode_value(3, &nine_pins),
-        Err(CardError::Malformed("invalid server pin count"))
-    );
+    assert_eq!(decode_value(3, &nine_pins), Err(CardError::InvalidPinCount));
     check_value(5, &[0; 32]);
     check_value(5, &[0x22; 31]);
     check_value(5, &[0x22; 33]);

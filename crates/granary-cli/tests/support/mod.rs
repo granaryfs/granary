@@ -5,7 +5,7 @@ pub(super) mod publication;
 
 use std::fs;
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use granary_core::{overlay_discard::hex, secure_random::SecureRandom as _};
@@ -54,6 +54,21 @@ pub(super) fn run(args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap_or_else(|error| panic!("run gran {args:?}: {error}"))
+}
+
+/// `gran <args>` with stdout a socket whose reader is closed, so every
+/// write fails with `EPIPE` (the runtime ignores `SIGPIPE`).
+pub(super) fn gran_to_closed_stdout(dir: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let (closed, writer) =
+        UnixStream::pair().unwrap_or_else(|error| panic!("socket pair: {error}"));
+    drop(closed);
+    gran_command()
+        .current_dir(dir)
+        .args(args)
+        .stdout(std::process::Stdio::from(OwnedFd::from(writer)))
+        .output()
+        .unwrap_or_else(|error| panic!("spawn gran {args:?}: {error}"))
 }
 
 pub(super) fn stdout(output: Output) -> String {

@@ -29,10 +29,10 @@ use granary_core::manifest::{DirEntry, EntryKind, decode_dir_leaf, validate_dir_
 
 #[expect(
     dead_code,
-    reason = "the harvest suite only uses gran_command from shared test support"
+    reason = "the harvest suite uses the command runners in shared test support"
 )]
 mod support;
-use support::gran_command;
+use support::{gran_command, gran_to_closed_stdout};
 
 // ------------------------------------------------------------- scratch dir
 
@@ -937,21 +937,6 @@ fn a_leading_double_dash_marks_operands() {
             "{args:?}: {output:?}"
         );
     }
-}
-
-/// `gran <args>` with stdout a socket whose reader is closed, so every
-/// write fails with `EPIPE` (the runtime ignores `SIGPIPE`).
-fn gran_to_closed_stdout(dir: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
-    use std::os::{fd::OwnedFd, unix::net::UnixStream};
-    let (closed, writer) =
-        UnixStream::pair().unwrap_or_else(|error| panic!("socket pair: {error}"));
-    drop(closed);
-    gran_command()
-        .current_dir(dir)
-        .args(args)
-        .stdout(std::process::Stdio::from(OwnedFd::from(writer)))
-        .output()
-        .unwrap_or_else(|error| panic!("spawn gran {args:?}: {error}"))
 }
 
 fn corrupt_and_check_findings(store: &Path) {

@@ -77,6 +77,11 @@ impl CardDirectory {
         Ok(names)
     }
 
+    /// Read at most `limit + 1` names from this checked directory.
+    pub(crate) fn names_bounded(&self, limit: usize) -> Result<Vec<OsString>, VolumeCardError> {
+        at::names_bounded(&self.directory, limit).map_err(|error| unreadable(&self.path, error))
+    }
+
     /// The kind of the entry `name`, without following a symbolic link.
     pub(crate) fn kind(&self, name: &OsStr) -> Result<EntryKind, VolumeCardError> {
         at::kind(&self.directory, name).map_err(|error| open_error(&self.path_of(name), error))

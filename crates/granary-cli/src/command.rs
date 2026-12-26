@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod addon;
+pub(crate) mod card;
 mod completion;
 mod explore;
 pub(crate) mod profile;
@@ -134,7 +135,7 @@ pub(super) fn mount_has_option(name: &str) -> bool {
         .is_some_and(|mount| mount.options.iter().any(|&(option, _)| option == name))
 }
 
-pub(super) const REFUSES_LOGGING: &[&str] = &["addon", "overlay", "profile"];
+pub(super) const REFUSES_LOGGING: &[&str] = &["addon", "card", "overlay", "profile"];
 
 const COMMANDS: &[Command] = &[
     Command::new(
@@ -232,6 +233,20 @@ const COMMANDS: &[Command] = &[
             "addon",
             "gran addon <name> [arguments]\n\n  artifact  Manage artifact distribution releases (optional install)",
             "Run a separately installed GranaryFS add-on",
+            &[],
+            &[],
+        )
+    },
+    Command {
+        children: Some(CARD_COMMANDS),
+        ..Command::new(
+            "card",
+            "gran card <command>\n\
+             \n\
+             \x20  new    Print a connection card for an existing server\n\
+             \n\
+             Run 'gran card new --help'.",
+            "Write connection cards",
             &[],
             &[],
         )
@@ -358,6 +373,21 @@ const ADDON_COMMANDS: &[Command] = &[Command::new(
 pub(super) fn invoke_addon(operands: &[OsString]) -> ExitCode {
     addon::invoke(operands)
 }
+
+const CARD_COMMANDS: &[Command] = &[Command::new(
+    "new",
+    card::HELP,
+    "Print a connection card for an existing server",
+    &[
+        ("--from", Word),
+        ("--endpoint", Word),
+        ("--pin", Word),
+        ("--root-key", Word),
+        ("--instance-id", Word),
+        ("--name", Word),
+    ],
+    &[Word],
+)];
 
 const PROFILE_COMMANDS: &[Command] = &[Command {
     help_footer: Some(STORE_HELP),

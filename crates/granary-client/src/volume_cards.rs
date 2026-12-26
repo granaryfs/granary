@@ -4,7 +4,8 @@
 //! Volumes configured by the administrator, one connection card per volume in
 //! `/etc/granary/volumes/<organization>/<volume>.card`.
 
-use std::ffi::OsStr;
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -353,11 +354,11 @@ impl VolumeCards {
             if entry.as_os_str() == organization {
                 continue;
             }
-            match load_organization(&volumes, &entry) {
+            match load_organization(&volumes, &entry, CardDirectory::names) {
                 Ok(cards) => {
                     for result in cards {
                         match result {
-                            Ok((path, other)) => {
+                            Ok((path, _, other)) => {
                                 if other.card().publisher_key == card.card().publisher_key {
                                     others.push(path);
                                 }
@@ -383,9 +384,61 @@ impl VolumeCards {
             })
         }
     }
+
+    /// List usable configured volumes of this organization, sorted by name.
+    ///
+    /// Skip refused entries. If more than `entry_limit` entries must be
+    /// examined, return an empty list and a true boolean because the
+    /// cross-organization publisher key comparison is incomplete.
+    ///
+    /// # Errors
+    /// The volumes directory could not be opened safely or listed.
+    pub fn list(
+        &self,
+        organization: &OrganizationName,
+        entry_limit: usize,
+    ) -> Result<(Vec<ConfiguredVolume>, bool), VolumeCardError> {
+        let volumes = CardDirectory::open_volumes(&self.base, self.owner)?;
+        let entries = volumes.names_bounded(entry_limit)?;
+        let Some(mut remaining) = entry_limit.checked_sub(entries.len()) else {
+            return Ok((Vec::new(), true));
+        };
+        let mut others = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for entry in entries {
+            let mut capped = false;
+            let cards = load_organization(&volumes, &entry, |directory| {
+                let mut entries = directory.names_bounded(remaining)?;
+                if let Some(left) = remaining.checked_sub(entries.len()) {
+                    remaining = left;
+                } else {
+                    capped = true;
+                    entries.clear();
+                }
+                Ok(entries)
+            });
+            if capped {
+                return Ok((Vec::new(), true));
+            }
+            for (path, name, card) in cards.unwrap_or_default().into_iter().flatten() {
+                let key = card.card().publisher_key;
+                if name.organization() != organization {
+                    others.insert(key);
+                } else if path.extension() == Some(OsStr::new("card")) {
+                    candidates.push((name, key));
+                }
+            }
+        }
+        let mut names: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|(name, key)| (!others.contains(&key)).then_some(name))
+            .collect();
+        names.sort_unstable();
+        Ok((names, false))
+    }
 }
 
-type CardResult = Result<(PathBuf, DecodedCard), VolumeCardError>;
+type CardResult = Result<(PathBuf, ConfiguredVolume, DecodedCard), VolumeCardError>;
 
 /// Load every `.card` entry of the organization directory `entry`, each with
 /// its path or its refusal. An entry of `volumes` that is neither a directory
@@ -399,6 +452,7 @@ type CardResult = Result<(PathBuf, DecodedCard), VolumeCardError>;
 fn load_organization(
     volumes: &CardDirectory,
     entry: &OsStr,
+    names: impl FnOnce(&CardDirectory) -> Result<Vec<OsString>, VolumeCardError>,
 ) -> Result<Vec<CardResult>, VolumeCardError> {
     if matches!(volumes.kind(entry)?, EntryKind::Regular | EntryKind::Other) {
         return Ok(Vec::new());
@@ -411,7 +465,7 @@ fn load_organization(
     })?;
     let directory = volumes.open_listed(entry)?;
     let mut cards = Vec::new();
-    for leaf in directory.names()? {
+    for leaf in names(&directory)? {
         let Some((stem, suffix)) = leaf.as_encoded_bytes().split_last_chunk::<5>() else {
             continue;
         };
@@ -426,8 +480,8 @@ fn load_organization(
                 path: path.clone(),
                 source,
             })
-            .and_then(|name| load_card(&directory, &leaf, &name));
-        cards.push(result.map(|card| (path, card)));
+            .and_then(|name| load_card(&directory, &leaf, &name).map(|card| (path, name, card)));
+        cards.push(result);
     }
     Ok(cards)
 }

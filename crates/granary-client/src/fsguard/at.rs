@@ -509,6 +509,11 @@ pub(crate) fn names(parent: &File) -> io::Result<Vec<OsString>> {
     entry_names(parent)?.collect()
 }
 
+/// Collect at most `limit + 1` names, with an extra name indicating truncation.
+pub(crate) fn names_bounded(parent: &File, limit: usize) -> io::Result<Vec<OsString>> {
+    entry_names(parent)?.take(limit.saturating_add(1)).collect()
+}
+
 /// List the pinned directory from the beginning, excluding `.` and `..`.
 /// Each entry's kind is taken from the stream or determined by a
 /// non-following [`kind`] relative to the same pinned directory.

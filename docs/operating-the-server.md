@@ -259,6 +259,93 @@ queue acceptance, not destination delivery. With no entries the producer checks
 one atomic flag and constructs no diagnostic fields or output buffer. Baseline
 events retain their callbacks and incur one fixed metadata-routing branch.
 
+## Connection cards for readers
+
+A connection card gives a reader the server address, its TLS pins, the
+publisher key and the volume name in one line. `gran card new` prints one for
+an existing server:
+
+```sh
+gran card new example.com/tools --endpoint https://granary.example.com:8443 \
+  --pin "$PIN" --pin "$SPARE_PIN" --root-key "$PUBLISHER_KEY" > tools.card
+```
+
+The command makes no network connection. For the first card, use these sources.
+
+- **Name.** The organization is a domain that your organization controls. The
+  volume is the name used with `gran publish`. The guide for mounts lists the
+  [rules for both](operating-a-mount.md#mount-by-name).
+- **Endpoint.** The `https://` address that readers use. Behind a balancer,
+  this is the address of the balancer.
+- **Pins.** If you have a trusted card, `gran profile import tools.card`
+  saves a profile and prints the pins in its mount command. Use `--from` to
+  reuse the card's settings directly.
+  For the first card of a deployment, take the pin from the server's local
+  certificate. A pin taken from a network connection would trust whoever
+  answers.
+
+  ```sh
+  printf 'sha256/%s\n' "$(openssl x509 -in /etc/granary/tls/chain.pem -noout -pubkey |
+    openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
+  ```
+
+  Give the pin of every server behind the address, up to 8 pins. Their order
+  does not matter.
+- **Spare pin.** Prepare a spare key and certificate from the start, keep the
+  key offline and put the pin from its certificate in the card too.
+
+  ```sh
+  printf 'sha256/%s\n' "$(openssl x509 -in spare-cert.pem -noout -pubkey |
+    openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64)"
+  ```
+
+  A reader's cache is bound to the set of pins. After a pin is added or
+  removed, `gran` refuses the old cache, and a new cache does not know the
+  lowest publication that the old one accepted. With the spare pin already in
+  the card, you can change the server key and leave the card as it is.
+- **Publisher key.** When the first publication generates the signing key,
+  `gran publish` prints the public half on the `generated publishing key`
+  line. Use that hex value with the `ed25519:` prefix for `--root-key`.
+
+  ```sh
+  gran publish ./publisher-store ./tree tools --endpoint https://granary.example.com:8443 \
+    --pin "$PIN" --key-seed ./publisher.seed
+  ```
+
+  Keep `publisher.seed` private. If you already have a trusted card, use
+  `--from` to reuse its publisher key.
+
+`gran` prints the instance ID, endpoint, organization, volume, and fingerprints
+of the pins and the key to standard error, as `gran profile import` does when
+a reader imports the card. The first card gets a random instance ID unless you
+give one with `--instance-id`. To make another card for the same deployment,
+reuse the first card's settings.
+
+```sh
+gran card new example.com/docs --from tools.card > docs.card
+```
+
+`--from` also takes an imported profile name such as `tools` or a configured
+volume name such as `example.com/tools`. Explicit options replace settings
+from the source. If you change the endpoint, give its full set of pins. The
+card gets a random instance ID for the different endpoint unless you give one
+with `--instance-id`. Changing only the publisher key keeps the source instance
+ID. Volumes in the same deployment can use different publisher keys.
+The source card cannot name another organization. `--name` changes the
+profile name suggested by the new card. It defaults to the new volume name.
+
+A card holds no secret, but it is not signed. Whoever can replace it chooses
+the server and the publisher key that a reader trusts. Hand it out over a
+channel that readers already trust, such as your configuration management, or
+let readers compare the fingerprints with a second source. To mount by name,
+install it on each machine:
+
+```sh
+sudo install -d -m 0755 /etc/granary/volumes/example.com
+sudo install -m 0644 tools.card /etc/granary/volumes/example.com/tools.card
+sudo gran mount example.com/tools
+```
+
 ## Read failover behind a balancer
 
 Several read servers can serve the same publications when each reads a store
