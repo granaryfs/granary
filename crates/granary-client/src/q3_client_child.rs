@@ -423,6 +423,7 @@ fn install_subscriber(
     ))
 }
 
+/// Reads handoff fields and assembles the child's writable startup operands.
 #[cfg(target_os = "linux")]
 fn writable_input<'a>(
     config: &'a ChildHandoff,
@@ -443,7 +444,6 @@ fn writable_input<'a>(
             egid: gid,
             set_id_tainted: false,
         },
-        foreground: true,
         force: false,
         mountpoint: &paths.mountpoint,
         root_key: Some(config.root_key),

@@ -152,7 +152,6 @@ impl WriterInputs {
                 egid: gid,
                 set_id_tainted: false,
             },
-            foreground: true,
             force: false,
             mountpoint: &mountpoint,
             root_key: Some(public),

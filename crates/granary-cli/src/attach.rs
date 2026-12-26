@@ -22,7 +22,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4921
+// @file-disposition-lines: 4892
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -141,7 +141,7 @@ pub(crate) use tests::{MountScratchDir, mount_argv};
 pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint <url> --pin \
      sha256/... \
      (--root-key ed25519:<64 hex> | --manifest-root <algo>:<hex> | --trust-server) \
-     --cache-dir <path> --foreground \
+     --cache-dir <path> [--foreground] \
      [--seq N] [--uid N] [--gid N] [--allow-other] [--support-bundle] \
      [--reset-floor] [--force] [--no-manifest-prefetch]\n\
      \x20        Read-only mounts prefetch manifest nodes at startup. Temporary opt-out (#246):\n\
@@ -174,13 +174,7 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint
      directory\n\
      \x20        convention (no XDG or systemd location is \
      defined).\n\
-     \x20        --foreground is REQUIRED — backgrounding (detaching from the \
-     terminal)\n\
-     \x20        is not implemented: no pidfile or \
-     log-redirection\n\
-     \x20        contract exists yet. The systemd unit and the CI lane both \
-     already\n\
-     \x20        pass it.\n\
+     \x20        gran mount runs in the foreground by default. --foreground is optional.\n\
      \x20        mount.gran requires -o foreground. mount -t gran blocks until unmount,\n\
      \x20        including when it reads an fstab entry.\n\
      \x20        --reset-floor is DISCOURAGED. It clears the mount-private \
@@ -261,7 +255,6 @@ pub(crate) struct MountArgs {
     uid: Option<u32>,
     gid: Option<u32>,
     allow_other: bool,
-    foreground: bool,
     reset_floor: bool,
     #[cfg_attr(
         not(any(test, target_os = "linux")),
@@ -279,6 +272,8 @@ pub(crate) struct MountArgs {
     no_manifest_prefetch: bool,
     /// Whether the mount helper received bare `rw` and should report its read-only mode.
     pub(super) mount_gran_rw: bool,
+    /// Whether the helper omitted its required bare `foreground` option.
+    mount_gran_missing_foreground: bool,
     writable: bool,
     /// Each sync answers on its own publication rather than on its
     /// durable registration. Valueless, and only with `--writable`.
@@ -321,7 +316,8 @@ pub(crate) struct MountArgs {
     /// reaches the daemon at all.
     wire: Option<WireSnapshotArgs>,
     metrics: metrics_export::Options,
-    // Explicit mount flags eligible for a retry. Safety overrides are omitted.
+    // Explicit mount flags eligible for a retry. Safety overrides are omitted,
+    // and so is `--foreground`, which changes nothing.
     // The endpoint and positionals come from their effective parsed values.
     retry_flags: Vec<(String, Option<OsString>)>,
 }
@@ -342,7 +338,6 @@ struct MountSwitches {
     commit_on_sync: bool,
     trust_server: bool,
     allow_other: bool,
-    foreground: bool,
     reset_floor: bool,
     support_bundle: bool,
     force: bool,
@@ -350,13 +345,14 @@ struct MountSwitches {
 }
 
 impl MountSwitches {
+    /// Consumes a valueless mount flag, recording it if startup needs it.
     fn consume(&mut self, flag: &str) -> bool {
         let toggle = match flag {
             "--writable" => &mut self.writable,
             "--commit-on-sync" => &mut self.commit_on_sync,
             "--trust-server" => &mut self.trust_server,
             "--allow-other" => &mut self.allow_other,
-            "--foreground" => &mut self.foreground,
+            "--foreground" => return true,
             "--reset-floor" => &mut self.reset_floor,
             "--support-bundle" => &mut self.support_bundle,
             "--force" => &mut self.force,
@@ -609,7 +605,10 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         // UTF-8 operands enter the flag parser.
         let text = arg.to_str().unwrap_or_default();
         let keep_retry_flag = text.starts_with("--")
-            && !matches!(text, "--endpoint" | "--reset-floor" | "--force")
+            && !matches!(
+                text,
+                "--endpoint" | "--foreground" | "--reset-floor" | "--force"
+            )
             && (switches.writable || text != "--seq");
         // A valueless flag never consumes the next operand.
         if switches.consume(text) {
@@ -757,7 +756,6 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         commit_on_sync,
         trust_server,
         allow_other,
-        foreground,
         reset_floor,
         support_bundle,
         force,
@@ -847,13 +845,13 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         uid,
         gid,
         allow_other,
-        foreground,
         reset_floor,
         support_bundle,
         support_context: None,
         force,
         no_manifest_prefetch,
         mount_gran_rw: false,
+        mount_gran_missing_foreground: false,
         writable,
         commit_on_sync,
         shutdown_bound: shutdown_bound.unwrap_or(DEFAULT_SHUTDOWN_BOUND_SECS),
@@ -894,7 +892,7 @@ impl MountArgs {
             uid_override: self.uid.is_some(),
             gid_override: self.gid.is_some(),
             allow_other: self.allow_other,
-            foreground: self.foreground,
+            foreground: true,
             reset_floor: self.reset_floor,
             force: self.force,
             key_seed_configured: self.key_seed.is_some(),
@@ -1149,7 +1147,9 @@ fn parse_mount_gran_argv(args: &[OsString]) -> Result<MountGranInvocation, Strin
 /// arrived as `mount.gran` rather than a native `gran mount`
 /// invocation; `parse_mount` itself has no argv\[0\] to consult.
 ///
-/// The helper mounts read-only and records whether `rw` was supplied.
+/// Records whether `rw` was supplied and whether the required `foreground`
+/// option is missing. Startup checks the latter after set-ID admission, since
+/// `mount(8)` waits for the helper to exit.
 ///
 /// # Errors
 /// Whatever [`parse_mount_gran_argv`] or [`parse_mount`] reports, an
@@ -1164,6 +1164,7 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
     let invocation = parse_mount_gran_argv(args)?;
     let mut native: Vec<OsString> = vec![invocation.device, invocation.dir];
     let mut mount_gran_rw = false;
+    let mut mount_gran_missing_foreground = true;
     for (key, value) in invocation.options {
         match (key.as_str(), value) {
             // mount(8) can supply rw by default. Record it for the notice.
@@ -1173,7 +1174,7 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
             ("ro" | "defaults" | "_netdev" | "nofail" | "nosuid" | "nodev", None) => {}
             ("trust_server", None) => native.push(OsString::from("--trust-server")),
             ("allow_other", None) => native.push(OsString::from("--allow-other")),
-            ("foreground", None) => native.push(OsString::from("--foreground")),
+            ("foreground", None) => mount_gran_missing_foreground = false,
             ("reset_floor", None) => native.push(OsString::from("--reset-floor")),
             ("force", None) => native.push(OsString::from("--force")),
             // Temporary read-only helper opt-out, tracked for removal in #246.
@@ -1247,6 +1248,7 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
         );
     }
     parsed.mount_gran_rw = mount_gran_rw;
+    parsed.mount_gran_missing_foreground = mount_gran_missing_foreground;
     Ok(parsed)
 }
 
@@ -2907,36 +2909,6 @@ fn await_signal_readiness(ready_rx: &std::sync::mpsc::Receiver<()>) {
 
 // ---------------------------------------------------------- `gran mount`
 
-/// The daemonize-vs-foreground decision, pulled out of
-/// `cmd_mount` into its own named function taking a plain `bool` so a
-/// test can observe it directly — `cmd_mount` itself has several OTHER
-/// early returns that map to the identical `RuntimeFailure` exit code,
-/// so a test asserting only on that code cannot tell "refused for
-/// backgrounding" from "refused for an unrelated reason": a test on
-/// the exit code alone would be vacuous.
-///
-/// **Both `--foreground` and the default put the session on its own
-/// `std::thread` and run the coordinator on the main thread — the ONLY
-/// difference is whether the process detaches from the terminal
-/// first**. Detaching (the default) needs a
-/// double-fork/setsid/fd-close daemonization, but no pidfile convention
-/// or log-redirection contract is specified. The default is refused here
-/// rather than inventing those contracts, following this crate's rule to
-/// stop on a contradiction rather than improvise. The systemd unit and CI
-/// lane both pass `--foreground`, so this is the path that matters most in
-/// production
-/// regardless.
-fn mount_requires_foreground(foreground: bool) -> Option<&'static str> {
-    if foreground {
-        None
-    } else {
-        Some(
-            "gran mount: backgrounding (the default) is not implemented — \
-             pass --foreground. The systemd unit and the CI lane both already do.",
-        )
-    }
-}
-
 /// Why [`mount_attempt_with_credentials`] refused before reaching the
 /// platform-gated daemon tail. Writable startup failures can share a
 /// variant even when their diagnostics differ. `cmd_mount` maps
@@ -2962,11 +2934,12 @@ pub(crate) enum MountRefusal {
     /// A set-ID `gran mount` invocation, which mounts a filesystem.
     /// Every credential-using command calls `set_id_refusal`. In
     /// `mount_attempt_with_credentials` it runs before any mount work
-    /// (the foreground gate, the pre-flight, `MountSession::open`);
+    /// (the helper's foreground check, preflight and `MountSession::open`);
     /// only a conformance-breakage build's `--breakage` refusal and
     /// `GRANARY_STDERR_PANIC` trigger run before it.
     SetIdExecution,
-    Foreground,
+    /// `mount.gran` was invoked without its required `-o foreground`.
+    MountGranForegroundRequired,
     Preflight(
         #[cfg_attr(
             not(test),
@@ -3057,7 +3030,7 @@ pub(crate) fn mount_attempt_with_credentials(
     }
 
     // The first REMAINING action —
-    // before the foreground gate, before any pre-flight, before any
+    // before the helper's foreground check, before any pre-flight, before any
     // side effect: a set-ID `gran mount` invocation, which mounts a
     // filesystem, is refused here. Every credential-using command
     // calls `set_id_refusal` at its own entry, and this is the
@@ -3073,12 +3046,11 @@ pub(crate) fn mount_attempt_with_credentials(
         return Err(MountRefusal::SetIdExecution);
     }
 
-    // Extracted (see mount_requires_foreground's own doc) so a test can
-    // observe this refusal in isolation from every OTHER early return
-    // below it, all of which map to the SAME RuntimeFailure exit code.
-    if let Some(message) = mount_requires_foreground(margs.foreground) {
-        report(format_args!("{message}"));
-        return Err(MountRefusal::Foreground);
+    if margs.mount_gran_missing_foreground {
+        report(format_args!(
+            "mount.gran: the foreground option is missing. Add foreground to the -o options because mount waits until unmount."
+        ));
+        return Err(MountRefusal::MountGranForegroundRequired);
     }
 
     if margs.writable && manifest_prefetch_env_opt_out(std::env::var_os) {
@@ -3517,7 +3489,6 @@ fn writable_mount_attempt(
             egid: credentials.egid,
             set_id_tainted: credentials.set_id_tainted,
         },
-        foreground: args.foreground,
         force: args.force,
         mountpoint: &args.mountpoint,
         root_key: args.root_key,

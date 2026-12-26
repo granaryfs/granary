@@ -282,6 +282,7 @@ fn import_with_credentials(
     Ok(())
 }
 
+/// Writes shell commands to prepare the mountpoint and mount the card's volume.
 fn write_mount_instructions(out: &mut impl io::Write, card: &ConnectionCard) -> io::Result<()> {
     let volume = shell_quote(card.volume.as_str());
     let mount_dir = shell_quote("./mnt");
@@ -298,7 +299,7 @@ fn write_mount_instructions(out: &mut impl io::Write, card: &ConnectionCard) -> 
     let cache_dir = shell_quote("./granary-mount-cache");
     writeln!(
         out,
-        "mkdir -p {mount_dir}\ngran mount {volume} {mount_dir} --endpoint {endpoint} --pin {pins} --root-key {publisher} --cache-dir {cache_dir} --foreground"
+        "mkdir -p {mount_dir}\ngran mount {volume} {mount_dir} --endpoint {endpoint} --pin {pins} --root-key {publisher} --cache-dir {cache_dir}"
     )
 }
 

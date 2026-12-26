@@ -78,7 +78,7 @@ pub const MOUNT_VOLUME: &str = "vol";
 // splice one file into both. This fixture is already the one module both
 // test targets import.
 
-/// Build foreground native mount operands for the fixture volume.
+/// Build native mount operands for the fixture volume.
 #[must_use]
 pub fn native_mount_argv<'a>(
     mountpoint: &Path,
@@ -98,7 +98,6 @@ pub fn native_mount_argv<'a>(
         pin.into(),
         "--root-key".into(),
         root_key.into(),
-        "--foreground".into(),
         "--cache-dir".into(),
         cache.into(),
     ];

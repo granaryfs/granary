@@ -741,6 +741,7 @@ pub(crate) fn write_operation_source(source: &Path, file: &[u8]) {
     std::os::unix::fs::symlink("f.txt", source.join("original-link")).unwrap();
 }
 
+/// Assembles writable startup operands from the published tree and fixture paths.
 pub(crate) fn input<'a>(tree: &PublishedTree, paths: &'a Paths) -> WritableStart<'a> {
     WritableStart {
         construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
@@ -753,7 +754,6 @@ pub(crate) fn input<'a>(tree: &PublishedTree, paths: &'a Paths) -> WritableStart
             egid: paths.gid,
             set_id_tainted: false,
         },
-        foreground: true,
         force: false,
         mountpoint: &paths.mountpoint,
         root_key: Some(*tree.key.public_key()),

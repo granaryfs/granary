@@ -1149,7 +1149,6 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
         ("uid", "SetIdExecution"),
         ("gid", "SetIdExecution"),
         ("taint", "SetIdExecution"),
-        ("background", "ForegroundRefused"),
         ("missing", "MountpointNotFound"),
         ("empty_text", "MountpointComponentRefused"),
         ("no_last_name", "MountpointComponentRefused"),
@@ -1166,7 +1165,6 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
             "uid" => input.process.ruid = input.euid.wrapping_add(1),
             "gid" => input.process.rgid = 1,
             "taint" => input.process.set_id_tainted = true,
-            "background" => input.foreground = false,
             "empty_text" => input.mountpoint = std::path::Path::new(""),
             "no_last_name" => input.mountpoint = std::path::Path::new("/mnt/.."),
             "missing" => std::fs::remove_dir(&paths.mountpoint).unwrap(),
@@ -1239,7 +1237,7 @@ fn writable_start_library_rails_refuse_before_any_key_or_authority_call() {
         }
         cases += 1;
     }
-    assert_eq!(cases, 12);
+    assert_eq!(cases, 11);
 }
 
 /// A store that another opener holds is reported as in use, not only by name.

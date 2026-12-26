@@ -161,7 +161,7 @@ REQUIRED = {
                 "write_wire_snapshot_if_requested"},
     "attach.rs": {"mount_attempt_with_credentials", "run_fuse_daemon", "cmd_mount",
                   "emit_breakage_banner", "parse_mount", "parse_mount_gran",
-                  "mount_preflight", "mount_requires_foreground", "run_coordinator"},
+                  "mount_preflight", "run_coordinator"},
     # The preflight entry has separate platform definitions. Anchor its
     # unique bounded-reader helper instead; every definition is still scanned.
     "attach/mount_table.rs": {"read_bounded", "still_mounted_via_findmnt"},

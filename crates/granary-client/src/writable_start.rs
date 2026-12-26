@@ -73,14 +73,9 @@ pub enum SyncProfile {
 
 /// Raw admission operands. The local loader runs only after posture validation.
 #[derive(Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent raw trust, foreground, force and floor-reset operands"
-)]
 pub struct WritableStart<'a> {
     pub volume: VolumeName,
     pub process: WritableProcess,
-    pub foreground: bool,
     pub force: bool,
     pub mountpoint: &'a Path,
     pub root_key: Option<[u8; 32]>,
@@ -335,7 +330,6 @@ fn refusal_sentence(name: &str) -> Option<&'static str> {
             "gran does not run with set-user-ID or set-group-ID privileges; run it directly as the \
              user who owns the store"
         }
-        "ForegroundRefused" => "a writable mount requires --foreground; add it to the command",
         "WritablePlatformUnsupported" => "writable mounts are supported only on Linux",
         "MountTableTooLarge" => "/proc/self/mountinfo is larger than 4 MiB",
         "MountTableInvalid" => "/proc/self/mountinfo has a malformed or incomplete row",
@@ -553,15 +547,13 @@ fn unavailable(name: &'static str) -> WritableStartError {
     WritableStartError::Refused(name, FailureClass::Unavailable)
 }
 
+/// Checks process identity, platform support and mountpoint suitability.
 fn check_rails(input: &WritableStart<'_>, linux: bool) -> Result<(), WritableStartError> {
     if input.process.set_id_tainted
         || input.process.ruid != input.euid
         || input.process.rgid != input.process.egid
     {
         return Err(refusal("SetIdExecution"));
-    }
-    if !input.foreground {
-        return Err(refusal("ForegroundRefused"));
     }
     if !linux {
         return Err(refusal("WritablePlatformUnsupported"));

@@ -1363,7 +1363,6 @@ fn parse_mount_happy_path_with_root_key() {
     assert_eq!(parsed.uid, Some(1000));
     assert_eq!(parsed.gid, Some(1000));
     assert!(!parsed.allow_other);
-    assert!(!parsed.foreground);
     assert!(!parsed.reset_floor);
     assert!(!parsed.force);
 }
@@ -1405,20 +1404,9 @@ fn parse_mount_trust_server_is_valueless() {
 #[test]
 fn parse_mount_support_bundle_is_a_valueless_opt_in() {
     let default = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
-    let parsed = parse_mount(&mount_argv(&[
-        "--trust-server",
-        "--support-bundle",
-        "--foreground",
-    ]))
-    .unwrap();
-    assert_eq!(
-        (
-            default.support_bundle,
-            parsed.support_bundle,
-            parsed.foreground
-        ),
-        (false, true, true)
-    );
+    let parsed = parse_mount(&mount_argv(&["--trust-server", "--support-bundle"])).unwrap();
+    assert!(!default.support_bundle);
+    assert!(parsed.support_bundle);
     assert!(
         MOUNT_HELP.contains("[--support-bundle]"),
         "the opt-in must be advertised in gran mount help"
@@ -1461,7 +1449,6 @@ fn parse_mount_valueless_flags_do_not_eat_the_next_argument() {
     let parsed = parse_mount(&args).unwrap_or_else(|e| panic!("{e}"));
     assert!(parsed.trust_server);
     assert!(parsed.allow_other);
-    assert!(parsed.foreground);
     assert!(parsed.reset_floor);
     assert!(parsed.force);
     assert!(parsed.support_bundle);
@@ -1799,7 +1786,7 @@ fn parse_mount_gran_translates_the_o_list_to_native_flags() {
         "/mnt",
         "-o",
         &format!(
-            "endpoint=https://h,pin={},root_key={key},seq=9,uid=7",
+            "endpoint=https://h,pin={},root_key={key},seq=9,uid=7,foreground",
             a_pin()
         ),
     ]
@@ -1846,7 +1833,7 @@ fn parse_mount_gran_valueless_o_options_translate() {
     .collect();
     let parsed = parse_mount_gran(&args).unwrap_or_else(|e| panic!("{e}"));
     assert!(parsed.allow_other);
-    assert!(parsed.foreground);
+    assert!(!parsed.mount_gran_missing_foreground);
     assert!(parsed.reset_floor);
     assert!(parsed.force);
 }
@@ -3618,58 +3605,28 @@ fn await_signal_readiness_reads_no_more_than_two_reports() {
     await_signal_readiness(&rx);
 }
 
-/// `cmd_mount` refuses backgrounding (the default, no `--foreground`)
-/// BEFORE anything else runs — no pre-flight, no store, no network —
-/// so this is real, cross-platform coverage of `cmd_mount` itself,
-/// unlike the daemon body proper (Linux-only, the podman/CI harness).
+/// Native mounts reach preflight with or without an explicit foreground switch.
 #[test]
-fn cmd_mount_refuses_backgrounding_before_touching_anything_else() {
-    // `cmd_mount`'s own exit code alone cannot distinguish this
-    // refusal from several OTHER early returns that share
-    // RuntimeFailure — see mount_requires_foreground's own doc — so
-    // the DECISIVE assertion is on the pure function directly,
-    // below. This one still proves `cmd_mount` actually WIRES it in
-    // (a real MountArgs, a real call, the real exit code), on a
-    // mountpoint that does not exist: if the foreground gate did
-    // NOT fire first, the next step (pre-flight) would ALSO refuse
-    // with RuntimeFailure, so this alone would not catch the gate
-    // being skipped — mount_requires_foreground_* below is what
-    // does that.
+fn native_mount_reaches_preflight_with_or_without_foreground() {
+    let scratch = MountScratchDir::new();
+    let mountpoint = scratch.0.join("missing-mountpoint");
     let key = root_key_str();
-    // This test's subject is the foreground
-    // gate, which sits AFTER the
-    // breakage-required gate — arm it explicitly so the foreground
-    // gate is what actually fires on a feature-on build, the same
-    // way `mount_attempt_with_credentials_refuses_missing_
-    // breakage_...` proves the breakage gate itself, ahead of this
-    // one.
-    #[cfg(not(feature = "conformance-breakage"))]
-    let args = mount_argv(&["--root-key", &key, "--support-bundle"]);
-    #[cfg(feature = "conformance-breakage")]
-    let args = mount_argv(&[
-        "--root-key",
-        &key,
-        "--support-bundle",
-        "--breakage",
-        granary_fuse::Breakage::TruncateRead.name(),
-    ]);
-    let margs = parse_mount(&args).unwrap_or_else(|e| panic!("{e}"));
-    assert!(!margs.foreground, "fixture precondition: no --foreground");
-    assert!(
-        margs.support_bundle,
-        "fixture precondition: support opted in"
-    );
-    assert_eq!(
-        cmd_mount(&margs, &mut Vec::new()),
-        mount_exit_code(MountOutcome::RuntimeFailure)
-    );
-}
-
-#[test]
-fn mount_requires_foreground_refuses_the_default_and_accepts_foreground() {
-    assert!(mount_requires_foreground(true).is_none());
-    let message = mount_requires_foreground(false).unwrap_or_else(|| panic!("must refuse"));
-    assert!(message.contains("--foreground") && message.contains("not implemented"));
+    for switches in [&[][..], &["--foreground"]] {
+        let mut extra = vec![
+            "--root-key",
+            &key,
+            #[cfg(feature = "conformance-breakage")]
+            "--breakage",
+            #[cfg(feature = "conformance-breakage")]
+            granary_fuse::Breakage::TruncateRead.name(),
+        ];
+        extra.extend_from_slice(switches);
+        let (outcome, diagnostic) = native_mount_attempt(&mount_argv_at(&mountpoint, &extra));
+        assert!(
+            matches!(outcome, Err(MountRefusal::Preflight(MountPreflightError::NotFound(ref path))) if *path == mountpoint),
+            "{switches:?}: {outcome:?}: {diagnostic}"
+        );
+    }
 }
 
 /// `gran mount <existing-nonempty-dir>` on real args, one field at a
@@ -3736,7 +3693,10 @@ fn mount_attempt_with_credentials_refuses_missing_breakage_before_set_id_and_reg
         "vol",
         "/mnt",
         "-o",
-        &format!("endpoint=https://h,pin={},root_key={key}", a_pin()),
+        &format!(
+            "endpoint=https://h,pin={},root_key={key},foreground",
+            a_pin()
+        ),
     ]
     .iter()
     .map(|s| osstr(s))
@@ -3759,36 +3719,26 @@ fn mount_attempt_with_credentials_refuses_missing_breakage_before_set_id_and_reg
 
 // ------------------------------------------------ Set-ID refusal
 
-/// A set-ID (`ruid != euid`) invocation must be
-/// refused as [`MountRefusal::SetIdExecution`] — and this must be
-/// the FIRST thing `mount_attempt_with_credentials` checks, before
-/// even the foreground gate: `margs` here has no `--foreground`, so
-/// if the set-ID check were not first, `mount_requires_foreground`
-/// would refuse first instead, with the WRONG variant. Matching,
-/// untainted credentials on the identical `margs` must NOT be
-/// refused as set-ID execution — it still fails, for the unrelated
-/// (foreground) reason, which is asserted by variant, not by
-/// `is_err()` alone.
+/// Set-ID admission precedes the helper's missing-foreground refusal.
 #[test]
 fn mount_attempt_with_credentials_refuses_set_id_execution_first() {
     let key = root_key_str();
-    #[cfg(not(feature = "conformance-breakage"))]
-    let args = mount_argv(&["--root-key", &key]);
-    // This test's own subject is the set-ID gate, which sits AFTER
-    // the breakage-required gate — arm it
-    // explicitly so the set-ID gate is what actually fires, the
-    // same way the SEPARATE `mount_attempt_with_credentials_
-    // refuses_missing_breakage_...` test proves the breakage gate
-    // itself, ahead of this one.
+    let args = [
+        osstr("vol"),
+        osstr("/mnt"),
+        osstr("-o"),
+        osstr(&format!(
+            "endpoint=https://h,pin={},root_key={key}",
+            a_pin()
+        )),
+    ];
+    let margs = parse_mount_gran(&args).unwrap();
     #[cfg(feature = "conformance-breakage")]
-    let args = mount_argv(&[
-        "--root-key",
-        &key,
-        "--breakage",
-        granary_fuse::Breakage::TruncateRead.name(),
-    ]);
-    let margs = parse_mount(&args).unwrap_or_else(|e| panic!("{e}"));
-    assert!(!margs.foreground, "fixture precondition: no --foreground");
+    let margs = MountArgs {
+        // Exercise admission after the feature build's arming check.
+        breakage: Some(granary_fuse::Breakage::TruncateRead),
+        ..margs
+    };
 
     let tainted = ProcessCredentials {
         ruid: 1_000,
@@ -3807,8 +3757,7 @@ fn mount_attempt_with_credentials_refuses_set_id_execution_first() {
             ),
             Err(MountRefusal::SetIdExecution)
         ),
-        "a set-ID (ruid != euid) invocation must be refused before any other gate, \
-         including the foreground gate this margs would otherwise hit first"
+        "a set-ID (ruid != euid) invocation must be refused before the helper's foreground check"
     );
 
     let matching = ProcessCredentials {
@@ -3818,21 +3767,18 @@ fn mount_attempt_with_credentials_refuses_set_id_execution_first() {
         egid: 2_000,
         set_id_tainted: false,
     };
-    match mount_attempt_with_credentials(
-        &margs,
-        &matching,
-        &mut Vec::new(),
-        &crate::terminal::write_line,
-    ) {
-        Err(MountRefusal::SetIdExecution) => {
-            panic!("matching, untainted credentials must not be refused as set-ID execution")
-        }
-        Err(MountRefusal::Foreground) => {}
-        other => panic!(
-            "expected Err(MountRefusal::Foreground) (no --foreground was given), got \
-             {other:?}"
-        ),
-    }
+    let diagnostic = RefCell::new(String::new());
+    let result = mount_attempt_with_credentials(&margs, &matching, &mut Vec::new(), &|message| {
+        *diagnostic.borrow_mut() = message.to_string();
+    });
+    assert!(matches!(
+        result,
+        Err(MountRefusal::MountGranForegroundRequired)
+    ));
+    assert_eq!(
+        diagnostic.into_inner(),
+        "mount.gran: the foreground option is missing. Add foreground to the -o options because mount waits until unmount."
+    );
 }
 
 /// The platform taint probe alone — matching visible
@@ -3876,21 +3822,11 @@ fn mount_attempt_with_credentials_refuses_set_id_taint_alone() {
     );
 }
 
-/// The pre-flight call must be proved directly. Before this
-/// test, `mount_preflight` was thoroughly unit-tested but NOTHING
-/// proved `cmd_mount` ever CALLED it: a mutation
-/// replaced the call with `let _ = (...)` and the whole suite,
-/// including `cmd_mount_refuses_backgrounding_before_touching_
-/// anything_else` above, stayed green — that test's own exit code
-/// cannot tell "pre-flight refused" from any of the other nine
-/// early returns sharing `RuntimeFailure`. The typed
-/// [`MountRefusal`] is what makes this decisive: matching the
-/// SPECIFIC `Preflight` variant proves the call happened, not just
-/// that SOMETHING refused before the daemon.
+/// Checks that mount startup calls preflight and propagates its typed refusal.
 ///
 /// **No `--cache-dir` is given.** Preflight fires strictly before
 /// the cache-dir gate (`mount_attempt_with_credentials`'s own
-/// order); if the mutation above were reintroduced, this would
+/// order); if startup skipped preflight, this would
 /// observe `Err(MountRefusal::CacheDirRequired)` instead — a
 /// DIFFERENT variant — never `Preflight`, which is exactly the
 /// discriminating power this test exists for.
@@ -3909,7 +3845,7 @@ fn mount_attempt_calls_preflight_and_reports_which_refusal_fired() {
     // it explicitly on every `mount_argv_at` call in this test so
     // pre-flight is what actually fires.
     #[cfg(not(feature = "conformance-breakage"))]
-    let argv = mount_argv_at(&dir.0, &["--root-key", &key, "--foreground"]);
+    let argv = mount_argv_at(&dir.0, &["--root-key", &key]);
     #[cfg(feature = "conformance-breakage")]
     let argv = mount_argv_at(
         &dir.0,
@@ -4000,14 +3936,7 @@ fn mount_attempt_calls_preflight_and_reports_which_refusal_fired() {
     }
 }
 
-/// The WIRING half of the pre-flight proof, on `cmd_mount_refuses_backgrounding_
-/// before_touching_anything_else`'s own precedent: proves `cmd_mount`
-/// itself (not just `mount_attempt_with_credentials`) reaches
-/// pre-flight and maps its refusal to the pinned exit code. The
-/// DECISIVE assertion — which refusal specifically — is
-/// `mount_attempt_calls_preflight_and_reports_which_refusal_fired`
-/// above; this one alone could not tell a skipped pre-flight from
-/// any other early `RuntimeFailure`.
+/// Checks `cmd_mount`'s exit code for a preflight refusal.
 #[test]
 fn cmd_mount_refuses_a_nonempty_existing_mountpoint_via_preflight() {
     let dir = MountScratchDir::new();
@@ -4017,7 +3946,7 @@ fn cmd_mount_refuses_a_nonempty_existing_mountpoint_via_preflight() {
     // gate, which sits AFTER the breakage-required gate — arm it
     // explicitly, same reasoning as its sibling above.
     #[cfg(not(feature = "conformance-breakage"))]
-    let argv = mount_argv_at(&dir.0, &["--root-key", &key, "--foreground"]);
+    let argv = mount_argv_at(&dir.0, &["--root-key", &key]);
     #[cfg(feature = "conformance-breakage")]
     let argv = mount_argv_at(
         &dir.0,
@@ -5206,13 +5135,11 @@ fn mount_help_states_cache_dir_is_required_and_why() {
     assert!(MOUNT_HELP.contains("whole read path"));
 }
 
-/// The help must require `--foreground` and explain that
-/// backgrounding is not implemented.
+/// The help advertises the foreground default and the compatibility switch.
 #[test]
-fn mount_help_states_foreground_is_required_and_why() {
-    assert!(MOUNT_HELP.contains("--foreground is REQUIRED"));
-    assert!(!MOUNT_HELP.contains("[--foreground]"));
-    assert!(MOUNT_HELP.contains("backgrounding") && MOUNT_HELP.contains("is not implemented"));
+fn mount_help_states_foreground_is_the_default() {
+    assert!(MOUNT_HELP.contains("gran mount runs in the foreground by default."));
+    assert!(MOUNT_HELP.contains("[--foreground]"));
 }
 
 #[test]
@@ -6676,7 +6603,6 @@ fn bundle_configuration_projects_presence_counts_and_closed_settings() {
     args.uid = Some(19);
     args.gid = Some(23);
     args.allow_other = true;
-    args.foreground = true;
     args.reset_floor = true;
     args.force = true;
     args.key_seed = Some(PathBuf::from("synthetic-seed"));
@@ -7102,7 +7028,7 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
         let command = format!(
             "gran mount 'vol' '/mnt/release'\\''s tree' --endpoint 'https://h' \
              --pin '{pin}' {trust_command} --pin '{backup_pin}' --cache-dir '/tmp/cache; literal $HOME' \
-             --foreground --no-manifest-prefetch --uid '42' --gid '43' --support-bundle --metrics-listen '[::1]:8443' \
+             --no-manifest-prefetch --uid '42' --gid '43' --support-bundle --metrics-listen '[::1]:8443' \
              --metrics-token-file '/tmp/metrics token' --metrics-tls-cert '/tmp/metrics cert' \
              --metrics-tls-key '/tmp/metrics key'"
         );
@@ -7159,6 +7085,7 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
     }
 }
 
+/// Retry carries the prefetch opt-out and needs no foreground switch.
 #[test]
 fn mount_stale_head_retry_preserves_the_environment_prefetch_opt_out() {
     if !crate::tests::in_test_child(
@@ -7170,7 +7097,7 @@ fn mount_stale_head_retry_preserves_the_environment_prefetch_opt_out() {
         return;
     }
 
-    let args = parse_mount(&mount_argv(&["--trust-server", "--foreground"])).unwrap();
+    let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
     let error = MountError::StaleHead {
         candidate: 1,
         mount_floor: 2,
@@ -7179,6 +7106,7 @@ fn mount_stale_head_retry_preserves_the_environment_prefetch_opt_out() {
         mode: "--trust-server",
     };
     let diagnostic = mount_open_diagnostic(&error, &args, std::env::var_os);
+    assert!(!diagnostic.contains("--foreground"), "{diagnostic}");
     assert!(
         diagnostic.contains(" --no-manifest-prefetch --seq '<selected-seq>'`")
             && diagnostic.contains(" --no-manifest-prefetch`."),
@@ -7250,7 +7178,6 @@ fn cut_operation_start_refusals_explain_the_checkpoint_and_the_owed_commit() {
 
     let operands = mount_argv(&[
         "--writable",
-        "--foreground",
         "--root-key",
         &root_key_str(),
         "--store-dir",
@@ -7508,7 +7435,7 @@ fn writable_store_diagnostics_round_trip_mount() {
         flags.command("mount").unwrap(),
         "gran --quiet --log-paths 'redacted' mount"
     );
-    original.retain(|word| word != "--force" && word != "--reset-floor");
+    original.retain(|word| word != "--force" && word != "--reset-floor" && word != "--foreground");
     let mut expected = original.clone();
     for (flag, value) in [
         ("--endpoint", "https://[::1]:8443".to_owned()),
