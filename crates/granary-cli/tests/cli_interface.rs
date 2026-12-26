@@ -100,6 +100,22 @@ fn mount_help_explains_the_helper_foreground_requirement() {
     );
 }
 
+/// A wrong volume name is a usage error, found after the options are parsed.
+#[test]
+fn mount_by_a_wrong_name_exits_with_status_2() {
+    let mut args = vec!["mount", "EXAMPLE.com/tools", "mountpoint"];
+    if cfg!(feature = "conformance-breakage") {
+        args.extend(["--breakage", "truncate-read"]);
+    }
+    let output = run(&args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("gran mount: organization name "),
+        "{stderr}"
+    );
+}
+
 /// Writable startup reaches its signing-key check with or without the compatibility switch.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "mount preflight requires Linux")]

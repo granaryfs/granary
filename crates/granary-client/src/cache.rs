@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2734
+// @file-disposition-lines: 2741
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -319,17 +319,24 @@ impl std::fmt::Display for CacheError {
 impl std::error::Error for CacheError {}
 
 impl CacheError {
+    /// Whether the cache belongs to another endpoint, pin set, root key or build.
+    #[must_use]
+    pub fn is_marker_mismatch(&self) -> bool {
+        matches!(self, Self::Incompatible { detail }
+            if detail.starts_with(crate::store::MARKER_MISMATCH))
+    }
+
     /// The error's text without the marker content a mismatch quotes, which
     /// includes the endpoint.
-    pub(crate) fn unquoted(&self) -> String {
-        match self {
-            Self::Incompatible { detail } if detail.starts_with(crate::store::MARKER_MISMATCH) => {
-                "incompatible cache: its marker is for another endpoint, pin set, root key or \
-                 build. Use a matching cache or an empty folder, and keep the old cache for its \
-                 saved minimum versions"
-                    .to_owned()
-            }
-            _ => self.to_string(),
+    #[must_use]
+    pub fn unquoted(&self) -> String {
+        if self.is_marker_mismatch() {
+            "incompatible cache: its marker is for another endpoint, pin set, root key or build. \
+             Use a matching cache or an empty folder, and keep the old cache for its saved \
+             minimum versions"
+                .to_owned()
+        } else {
+            self.to_string()
         }
     }
 

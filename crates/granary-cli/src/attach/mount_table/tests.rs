@@ -924,6 +924,7 @@ fn control_mount_observation_preserves_raw_identity() {
             rows,
             vec![ControlMount {
                 owner,
+                configured: false,
                 key: granary_core::mount_control::MountKey {
                     namespace_dev: 1,
                     namespace_ino: 2,
@@ -947,4 +948,66 @@ fn control_mount_observation_preserves_raw_identity() {
         cases += 1;
     }
     assert_eq!(cases, 2);
+}
+
+#[test]
+fn a_configured_source_is_observed_but_never_detached_without_a_reply() {
+    let target = Path::new("/mnt");
+    for (source, configured) in [("gran", false), ("eng.example.com/tools", true)] {
+        let table = format!("8 1 0:42 / /mnt rw - fuse.gran {source} rw,user_id=1000\n");
+        let mounts = control_mounts_in(table.as_bytes(), target, (1, 2)).unwrap();
+        let [mount] = mounts.as_slice() else {
+            panic!("expected one owner row");
+        };
+        assert_eq!(mount.configured, configured);
+        assert_eq!(
+            super::super::umount_control_target(&mounts, 1000),
+            Ok(Some(*mount))
+        );
+        assert_eq!(
+            super::super::umount_control_target(&mounts, 0).is_err(),
+            configured
+        );
+        assert!(super::super::umount_control_target(&[*mount, *mount], 1000).is_err());
+        let output = format!("/mnt fuse.gran {source}\n");
+        let rows = findmnt_rows_at_target(output.as_bytes(), target).unwrap();
+        assert_eq!(
+            rows,
+            if configured {
+                TargetRows::ConfiguredGran
+            } else {
+                TargetRows::AllGran
+            }
+        );
+        assert_eq!(
+            super::super::umount_preflight_verdict(Ok(rows)).is_err(),
+            configured
+        );
+        assert!(super::super::umount_postcheck_verdict(rows).is_err());
+    }
+    let stacked = "/mnt fuse.gran example.com/tools\n/mnt fuse.gran gran\n";
+    assert_eq!(
+        findmnt_rows_at_target(stacked.as_bytes(), target),
+        Some(TargetRows::ConfiguredGran)
+    );
+    let mixed = "/mnt fuse.gran example.com/tools\n/mnt tmpfs tmpfs\n";
+    assert_eq!(
+        findmnt_rows_at_target(mixed.as_bytes(), target),
+        Some(TargetRows::Mixed { any_gran: true })
+    );
+    let table = "8 1 0:42 / /mnt rw - fuse.gran gran rw,user_id=1000\n\
+                 9 8 0:43 / /mnt rw - fuse.gran example.com/tools rw,user_id=1000\n";
+    let mounts = control_mounts_in(table.as_bytes(), target, (1, 2)).unwrap();
+    assert_eq!(mounts.len(), 2);
+    assert!(super::super::umount_control_target(&mounts, 0).is_err());
+    for row in [
+        "/mnt tmpfs example.com/tools",
+        "/mnt fuse.gran example.com/tools/extra",
+        "/mnt fuse.gran Example.com/tools",
+    ] {
+        assert_eq!(
+            findmnt_rows_at_target(row.as_bytes(), target),
+            Some(TargetRows::Mixed { any_gran: false })
+        );
+    }
 }

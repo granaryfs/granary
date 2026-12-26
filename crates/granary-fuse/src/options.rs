@@ -15,6 +15,15 @@ use fuser::{Config, MountOption, SessionACL};
 /// modes is that caller's job, not this one's.
 #[must_use]
 pub fn session_config(allow_other: bool) -> Config {
+    session_config_with_source(allow_other, "gran")
+}
+
+/// Builds the FUSE session configuration with the supplied mount-table source.
+///
+/// `source` must be a valid mount option value: no comma and no NUL. This
+/// function does not check it. The names of configured volumes contain neither.
+#[must_use]
+pub fn session_config_with_source(allow_other: bool, source: &str) -> Config {
     // `Config` is `#[non_exhaustive]`, so it is built with
     // `Config::default()` and field assignment — a struct literal does
     // not compile from another crate.
@@ -50,7 +59,7 @@ pub fn session_config(allow_other: bool) -> Config {
         // daemon enforces it instead" — there is no daemon-side
         // equivalent that gets the group set right.
         MountOption::DefaultPermissions,
-        MountOption::FSName("gran".to_owned()),
+        MountOption::FSName(source.to_owned()),
         MountOption::Subtype("gran".to_owned()),
     ];
     config.acl = if allow_other {

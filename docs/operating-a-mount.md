@@ -85,6 +85,8 @@ head.
 ## The command
 
 ```
+gran mount <organization>/<volume> [mountpoint] [--cache-dir <path>] [--allow-other] [--seq N]
+
 gran mount <volume> <mountpoint>
   --endpoint <url> --pin sha256/...
   (--root-key ed25519:<64 hex> | --manifest-root <algo>:<hex> | --trust-server)
@@ -117,7 +119,7 @@ exemption is load-bearing: it is the documented escape hatch from a floor a
 stranger poisoned. See the `StaleHead` note near the end for when to reach for it
 and what it costs.
 
-`--cache-dir` is required and has no default. Choose a missing or empty
+A plain volume name requires `--cache-dir`. Choose a missing or empty
 directory, or an existing cache for this origin. A symlink to the directory
 or a mount point of another filesystem is fine. If a new ext4 filesystem
 contains `lost+found`, use an empty folder inside it.
@@ -169,6 +171,77 @@ permissions.
 
 `gran mount` runs in the foreground until the mount stops. `--foreground` is
 optional for both read-only and writable mounts.
+
+## Mount by name
+
+Install one card from a trusted source in
+`/etc/granary/volumes/<organization>/<volume>.card`. A card is unsigned.
+Use a domain your organization controls and put that organization and
+volume in the card. GranaryFS compares publisher keys across the cards
+on this machine. Whoever hands out keys must keep each key to one
+organization.
+
+Use at least two lowercase domain labels, separated by dots, with no
+final dot. Each label has 1–63 ASCII letters, digits or hyphens and starts
+and ends with a letter or digit. The last label starts with a letter.
+Use the `xn--` spelling for international names. The domain has at most
+253 bytes. The volume is a single lowercase label of up to 63 bytes
+using letters, digits or hyphens, with no hyphen at either end. The pair
+may use at most 226 bytes after systemd escaping. The slash counts as
+one byte and each hyphen inside a name counts as four.
+
+Each directory from `/etc/granary` and the card itself must belong to
+root and give group and others no write access. Use real directories
+and a regular card file. The card holds one unbroken card line, with
+optional surrounding whitespace.
+
+As root, create the mountpoint and start the read-only mount.
+
+```sh
+mkdir -p -- /gran/example.com/tools
+gran mount example.com/tools
+```
+
+The default root cache is `/var/cache/granary/example.com/tools`. Any user
+who can list `/etc/granary/volumes` and read the card can use
+`gran mount example.com/tools ./tools` with their own mountpoint. Their
+cache defaults to `granary/example.com/tools` under absolute
+`$XDG_CACHE_HOME`, or under `$HOME/.cache`. Before creating the default
+cache, GranaryFS checks that it neither overlaps nor contains the mountpoint.
+GranaryFS creates the default cache directory with mode `0700`. It refuses
+a symbolic link, another owner, or a cache
+directory that gives group or others access. The directories above it
+may belong to root. They must give group and others no write access, unless
+they have the sticky bit. The refusal names the directory that is
+wrong. Use `--cache-dir` to choose another directory. Use `--allow-other` to let other local users read.
+
+Several mounts can show the same source. Compare the mountpoint and the
+`user_id=` in the mount options. A root mount has `user_id=0`.
+
+```sh
+findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS --mountpoint /gran/example.com/tools
+```
+
+A read-only mount keeps the publication it selects at startup. Use
+`--seq N` with N from a trusted release record to serve the same
+publication on several machines. It selects publication N and skips
+comparison with the saved minimum. If the address, pins or publisher
+key in a card change, the old cache is refused. Check with the publisher
+that the change is right. A new or emptied cache has no saved minimum. On
+the first start with a new cache, use `--cache-dir` and `--seq N` with N
+from a trusted release record. Keep `--cache-dir` on later starts, which
+otherwise use the default cache again.
+
+Use `gran umount /gran/example.com/tools` while the serving process is
+running. After a crash the administrator removes the mount by hand.
+Check that the process has ended and that the only row at the mountpoint
+belongs to the mount you intend to remove.
+
+```sh
+findmnt -rn -o SOURCE,FSTYPE,OPTIONS --mountpoint /gran/example.com/tools
+umount -- /gran/example.com/tools
+findmnt -rn -o SOURCE,FSTYPE,OPTIONS --mountpoint /gran/example.com/tools
+```
 
 ## Writable admission
 
@@ -1806,6 +1879,8 @@ names.
     color setting is `auto`. Under the unit, standard error is the journal.
   - `HOME`, on a writable mount, to decide where the `--key-seed` ancestor
     check stops.
+  - `XDG_CACHE_HOME` and `HOME`, on a [mount by name](#mount-by-name) without
+    `--cache-dir` by a user other than root, to choose the default cache.
 
   Test-harness builds also read `GRANARY_STDERR_PANIC`, `GRANARY_STDERR_PROBE`
   and the `GRANARY_RESTART_*` names. The features that add them do not compile
@@ -1844,7 +1919,9 @@ the path: a table read never blocks, and it is also the only probe that can tell
    the table in "Stopping a writable mount").
 2. Verify: `findmnt -rn -o SOURCE,FSTYPE --mountpoint <mountpoint>`. Empty output
    means it is gone.
-3. If a row survives, verify that it belongs to the original mount before using
+3. For a mount by name, use the [manual recovery above](#mount-by-name) after
+   the serving process has ended. For a mount with source `gran`, verify that
+   any surviving row belongs to the original mount before using
    `sudo gran umount <mountpoint>`. This is a *different*
    process from the one serving the mount: for the owner it requests and waits
    for the daemon’s full result. Cross-uid root detaches only. An absent/dead/legacy
@@ -1956,9 +2033,15 @@ signature and complete structure can be checked before it serves requests.
   `noexec`, `noatime`, and `user`, are refused.
   **`trust_server` and `manifest_root` are REFUSED on this entry point**
   (it is machine-wide, so publisher authentication with `--root-key`
-  is required). The helper refuses startup without `-o foreground`. With
+  or a configured volume card is required). The helper refuses startup without `-o foreground`. With
   `foreground`, `mount -t gran` blocks until unmount, including when it
   reads an fstab entry. A startup handoff for fstab is follow-up work.
+  A card also works with
+  `mount -t gran example.com/tools /mnt/tools -o foreground`. Add
+  `cache_dir=` only to replace the default cache.
+  If `mount` turns the source into an absolute path because that name exists
+  in the current directory, run the command from another directory or use
+  `gran mount`.
 - **No passthrough.** Registering a backing file descriptor needs `CAP_SYS_ADMIN`,
   which is exactly what an unprivileged mount does not have, so `gran mount`
   implements none: every read is served through the ordinary userspace path.

@@ -341,7 +341,13 @@ fn daemon_linux_support_bundle_verb_publishes_live_archive() {
     let cache = scratch.0.join("cache");
     let forced = parse_mount(&mount_argv_at(&mountpoint, &["--trust-server", "--force"])).unwrap();
     assert!(forced.force);
-    mount_preflight(&mountpoint, forced.force, Some(&cache), None).unwrap();
+    mount_preflight(
+        &mountpoint,
+        forced.force,
+        || Some(Cow::Borrowed(cache.as_path())),
+        None,
+    )
+    .unwrap();
     let output_parent = scratch.0.join("output");
     let linked_parent = scratch.0.join("linked-parent");
     std::fs::DirBuilder::new()
@@ -584,8 +590,9 @@ fn wait_owner_ready(child: &mut OwnedChild, marker: &Path) {
             return;
         }
         let status = child.0.try_wait().unwrap();
+        // A short-lived child can write its marker after the first look.
         assert!(
-            status.is_none(),
+            status.is_none() || marker.try_exists().unwrap(),
             "owned daemon exited before readiness: {status:?}"
         );
         pause(std::time::Duration::from_millis(10));
@@ -1422,8 +1429,12 @@ impl Daemon {
                 let (read_only, unbound) = real_signals.unwrap_or_default();
                 let snapshot = empty_mount_snapshot(true, 12345).unwrap();
                 let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
-                let store =
-                    HttpStore::new(&args.endpoint, args.tls_pins.clone(), &AmbientNetwork).unwrap();
+                let store = HttpStore::new(
+                    &args.explicit().endpoint,
+                    args.explicit().tls_pins.clone(),
+                    &AmbientNetwork,
+                )
+                .unwrap();
                 DaemonSetup {
                     backend: LiveBackend {
                         close_delay,
@@ -1436,7 +1447,7 @@ impl Daemon {
                     wire: MountWireSnapshot {
                         config: None,
                         handle: store.wire_bytes(),
-                        endpoint: args.endpoint,
+                        endpoint: args.explicit().endpoint.clone(),
                         pinned_seq: None,
                     },
                     bind: Some(Box::new(move |_| {
@@ -1491,8 +1502,12 @@ impl Daemon {
                     shutdown,
                 } = parts;
                 let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
-                let wire_store =
-                    HttpStore::new(&args.endpoint, args.tls_pins.clone(), &AmbientNetwork).unwrap();
+                let wire_store = HttpStore::new(
+                    &args.explicit().endpoint,
+                    args.explicit().tls_pins.clone(),
+                    &AmbientNetwork,
+                )
+                .unwrap();
                 let bind = attachment.backend.take_view_binding().map(|binding| {
                     Box::new(move |view| {
                         let _ = serving.send(());
@@ -1507,7 +1522,7 @@ impl Daemon {
                     wire: MountWireSnapshot {
                         config: None,
                         handle: wire_store.wire_bytes(),
-                        endpoint: args.endpoint,
+                        endpoint: args.explicit().endpoint.clone(),
                         pinned_seq: None,
                     },
                     bind,
@@ -2602,4 +2617,533 @@ fn daemon_linux_closing_handles_before_a_signal_never_exits_one() {
         outcomes.push(daemon.exited());
     }
     assert_eq!(outcomes, vec![MountOutcome::Clean; 20]);
+}
+
+/// Runs the regular mount startup with the card tree owned by the test.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+#[ignore = "child of the two tests that mount by name"]
+fn daemon_linux_mount_by_name_child() {
+    stop_signals::watch().unwrap();
+    let base = PathBuf::from(std::env::var_os("GRANARY_TEST_CONFIGURED_ROOT").unwrap());
+    let args = if let Some(path) = std::env::var_os("GRANARY_TEST_CONFIGURED_ARGV") {
+        let raw = std::fs::read(path).unwrap();
+        let operands = raw
+            .strip_suffix(&[0])
+            .unwrap()
+            .split(|byte| *byte == 0)
+            .map(|word| OsString::from_vec(word.to_vec()))
+            .collect::<Vec<_>>();
+        parse_mount_gran(&operands).unwrap_or_else(|error| panic!("{error}"))
+    } else {
+        let pair = std::env::var_os("GRANARY_TEST_CONFIGURED_NAME").unwrap();
+        let mountpoint = std::env::var_os("GRANARY_TEST_CONFIGURED_TARGET").unwrap();
+        let cache = base.join("cache").join(&pair);
+        parse_mount(&[
+            pair,
+            mountpoint,
+            osstr("--cache-dir"),
+            cache.into(),
+            osstr("--allow-other"),
+            osstr("--seq"),
+            std::env::var_os("GRANARY_TEST_CONFIGURED_SEQ").unwrap(),
+        ])
+        .unwrap()
+    };
+    assert_eq!(
+        mount_attempt(
+            &args,
+            &process_credentials(),
+            &granary_client::VolumeCards::new(base, 0),
+            |_| None,
+            &mut std::io::sink(),
+            &crate::terminal::write_line,
+        )
+        .unwrap(),
+        MountOutcome::Clean
+    );
+}
+
+/// Starts a card mount and waits for its live control socket.
+#[cfg(not(feature = "conformance-breakage"))]
+fn start_configured_mount(base: &Path, volume: &str, seq: u64) -> MountedChild {
+    let target = base.join(volume);
+    std::fs::create_dir(&target).unwrap();
+    let child = OwnedChild(
+        test_command()
+            .args([
+                "--ignored",
+                "--exact",
+                "attach::tests::daemon_linux::daemon_linux_mount_by_name_child",
+                "--nocapture",
+            ])
+            .env("GRANARY_TEST_CONFIGURED_ROOT", base)
+            .env(
+                "GRANARY_TEST_CONFIGURED_NAME",
+                format!("example.com/{volume}"),
+            )
+            .env("GRANARY_TEST_CONFIGURED_TARGET", &target)
+            .env("GRANARY_TEST_CONFIGURED_SEQ", seq.to_string())
+            .spawn()
+            .unwrap(),
+    );
+    let mut mounted = MountedChild {
+        child: Some(child),
+        target,
+    };
+    wait_configured_mount_ready(&mut mounted);
+    mounted
+}
+
+/// Waits for the control socket of a real mount by name.
+#[cfg(not(feature = "conformance-breakage"))]
+fn wait_configured_mount_ready(mounted: &mut MountedChild) {
+    for _ in 0..3000 {
+        let rows = mount_table::control_mounts(&mounted.target).unwrap();
+        if let [row] = rows.as_slice() {
+            assert!(row.configured);
+            assert_eq!(row.owner, 0);
+            let socket = control_fixture_path(&mounted.target, *row, "sock");
+            if socket.exists() {
+                return;
+            }
+        }
+        let status = mounted.child.as_mut().unwrap().0.try_wait().unwrap();
+        assert!(
+            status.is_none(),
+            "mount child exited before readiness: {status:?}"
+        );
+        pause(std::time::Duration::from_millis(10));
+    }
+    panic!("mount by name did not publish its control socket within 30 s");
+}
+
+/// Publishes a small tree and serves both volumes on a single loopback peer.
+#[cfg(not(feature = "conformance-breakage"))]
+fn configured_mount_peer(
+    runtime: &tokio::runtime::Runtime,
+    base: &Path,
+    replay: Arc<std::sync::atomic::AtomicBool>,
+) -> http_fixture::LoopbackTls {
+    use granary_client::mount_test_fixture::{ReadRoutes, serve_read};
+    use granary_store::{backend::GranaryStore, crypto::SigningKey};
+    use object_store::memory::InMemory;
+
+    let live = Arc::new(InMemory::new());
+    let store = granary_client::Store::open(&base.join("store")).unwrap();
+    let source = base.join("source");
+    std::fs::create_dir(&source).unwrap();
+    let key = SigningKey::from_seed(&[7; 32]).unwrap();
+    let remote = GranaryStore::new(Arc::clone(&live));
+    let publish = |volume: &str, content: &[u8], secs| {
+        std::fs::write(source.join("release"), content).unwrap();
+        runtime
+            .block_on(granary_client::publish(
+                &remote,
+                &store,
+                &source,
+                &vol(volume),
+                &key,
+                &granary_core::identity::WriterIdentity::from_bytes(*b"configured-mount"),
+                granary_core::root::Timestamp { secs, nanos: 0 },
+                granary_client::Policy::default(),
+            ))
+            .unwrap()
+            .seq
+    };
+    assert_eq!(publish("docs", b"manual", 1_765_000_000), 1);
+    assert_eq!(publish("tools", b"old tools", 1_765_000_000), 1);
+    let old = Arc::new(GranaryStore::new(live.fork()));
+    assert_eq!(publish("tools", b"new tools", 1_765_000_060), 2);
+    let current = Arc::new(GranaryStore::new(live.fork()));
+    let server = http_fixture::LoopbackTls::start(runtime, move || {
+        let old = Arc::clone(&old);
+        let current = Arc::clone(&current);
+        let replay = Arc::clone(&replay);
+        move |request: hyper::Request<_>| {
+            let docs = request.uri().path().starts_with("/volume/docs/");
+            let server = if replay.load(Ordering::SeqCst) {
+                Arc::clone(&old)
+            } else {
+                Arc::clone(&current)
+            };
+            async move {
+                serve_read(
+                    &server,
+                    if docs { "docs" } else { "tools" },
+                    ReadRoutes::Mount,
+                    &request,
+                )
+                .await
+            }
+        }
+    });
+    for volume in ["docs", "tools"] {
+        install_mount_card(base, &format!("example.com/{volume}"), |card| {
+            card.endpoint.clone_from(&server.endpoint);
+            card.pins = vec![server.pin];
+            card.publisher_key = *key.public_key();
+        });
+    }
+    server
+}
+
+/// Runs `gran umount` in a process whose standard error the parent reads.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+#[ignore = "child of the test that mounts by name"]
+fn daemon_linux_umount_by_name_child() {
+    let target = PathBuf::from(std::env::var_os("GRANARY_TEST_CONFIGURED_TARGET").unwrap());
+    assert_eq!(
+        cmd_umount(&target, &mut std::io::sink()),
+        mount_exit_code(MountOutcome::RuntimeFailure)
+    );
+}
+
+/// Checks that a refused `gran umount` ends with the commands to check and remove the mount.
+#[cfg(not(feature = "conformance-breakage"))]
+#[track_caller]
+fn assert_unmount_guidance(target: &Path) {
+    let output = test_command()
+        .args([
+            "--ignored",
+            "--exact",
+            "attach::tests::daemon_linux::daemon_linux_umount_by_name_child",
+            "--nocapture",
+        ])
+        .env("GRANARY_TEST_CONFIGURED_TARGET", target)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&configured_unmount_guidance(target)),
+        "{stderr}"
+    );
+}
+
+/// Exercises real FUSE mounts against two signed volumes on a private test machine.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+#[ignore = "requires root, /dev/fuse, mount and an isolated Linux test mount namespace"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one mount lifecycle exercises admission, serving, stacked mounts, cache reuse and a crash"
+)]
+fn daemon_linux_mount_by_name() {
+    assert!(require_root("daemon_linux_mount_by_name"));
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let replay = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = configured_mount_peer(&runtime, &scratch.0, Arc::clone(&replay));
+    let other = scratch.0.join("other-type");
+    std::fs::create_dir(&other).unwrap();
+    let _cleanup_other = MountedChild {
+        child: None,
+        target: other.clone(),
+    };
+    assert!(
+        std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "example.com/tools"])
+            .arg(&other)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(cmd_umount_linux(&other, 0), MountOutcome::RuntimeFailure);
+    assert!(mount_table::control_mounts(&other).is_err());
+    assert!(
+        std::process::Command::new("umount")
+            .arg(&other)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut tools = start_configured_mount(&scratch.0, "tools", 2);
+    let mut docs = start_configured_mount(&scratch.0, "docs", 1);
+    let rows = |path: &Path| {
+        let table = std::fs::read("/proc/self/mountinfo").unwrap();
+        granary_fuse::mountinfo_rows_at(&table, path)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.mount_id, row.fuse, row.source.to_vec()))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        matches!(rows(&tools.target).as_slice(), [(_, true, source)] if source == b"example.com/tools")
+    );
+    assert!(
+        matches!(rows(&docs.target).as_slice(), [(_, true, source)] if source == b"example.com/docs")
+    );
+    assert_eq!(
+        std::fs::read(docs.target.join("release")).unwrap(),
+        b"manual"
+    );
+    let reader = std::process::Command::new("timeout")
+        .args(["10", "/bin/cat"])
+        .arg(tools.target.join("release"))
+        .uid(65534)
+        .gid(65534)
+        .output()
+        .unwrap();
+    assert!(reader.status.success(), "{reader:?}");
+    assert_eq!(reader.stdout, b"new tools");
+
+    let foreign_stays = |target: &Path| {
+        let foreign = granary_fuse::spawn_session(
+            empty_mount_snapshot(true, 0).unwrap(),
+            LiveBackend::default(),
+            1,
+            granary_fuse::MountWritability::ReadOnly,
+            target,
+            &granary_fuse::session_config_with_source(false, "example.com/docs"),
+        )
+        .unwrap();
+        let before = rows(target);
+        assert!(matches!(before.as_slice(), [(_, true, source)] if source == b"example.com/docs"));
+        assert_eq!(cmd_umount_linux(target, 0), MountOutcome::RuntimeFailure);
+        assert_eq!(rows(target), before);
+        drop(foreign);
+    };
+    let attempt_target = scratch.0.join("retry");
+    std::fs::create_dir(&attempt_target).unwrap();
+    let attempt = |target: &Path| {
+        let args = parse_mount(&[
+            osstr("example.com/tools"),
+            target.into(),
+            osstr("--cache-dir"),
+            scratch.0.join("cache/example.com/tools").into(),
+        ])
+        .unwrap();
+        let messages = RefCell::new(Vec::new());
+        let result = mount_attempt(
+            &args,
+            &process_credentials(),
+            &granary_client::VolumeCards::new(scratch.0.clone(), 0),
+            |_| None,
+            &mut std::io::sink(),
+            &|line| messages.borrow_mut().push(line.to_string()),
+        );
+        assert!(
+            matches!(result, Err(MountRefusal::SessionOpen)),
+            "{result:?}"
+        );
+        messages.into_inner().join("\n")
+    };
+    foreign_stays(&attempt_target);
+    assert!(rows(&attempt_target).is_empty());
+    let busy = attempt(&attempt_target);
+    assert!(busy.contains("after that process has ended") && busy.contains("--seq, followed by"));
+
+    for (options, expected_fuse) in [
+        (&["-t", "tmpfs", "example.com/tools"][..], false),
+        (&["--bind"][..], true),
+    ] {
+        let mut command = std::process::Command::new("mount");
+        command.args(options);
+        if expected_fuse {
+            command.arg(&tools.target);
+        }
+        assert!(command.arg(&tools.target).status().unwrap().success());
+        let before = rows(&tools.target);
+        assert_eq!(before.len(), 2);
+        assert_eq!(
+            cmd_umount_linux(&tools.target, 0),
+            MountOutcome::RuntimeFailure
+        );
+        if expected_fuse {
+            assert_unmount_guidance(&tools.target);
+        }
+        assert_eq!(rows(&tools.target), before);
+        assert!(
+            std::process::Command::new("umount")
+                .arg(&tools.target)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert_eq!(
+        cmd_umount(&tools.target, &mut std::io::sink()),
+        ExitCode::SUCCESS
+    );
+    assert!(tools.child.as_mut().unwrap().wait().success());
+    assert!(rows(&tools.target).is_empty());
+    replay.store(true, Ordering::SeqCst);
+    let stale = attempt(&tools.target);
+    assert!(stale.contains("Mount refused sequence 1"));
+    assert!(stale.contains("--seq, followed by") && stale.contains("trusted release record"));
+    assert!(rows(&tools.target).is_empty());
+    assert!(server.accepts() > 0);
+
+    let child = docs.child.as_mut().unwrap();
+    child.0.kill().unwrap();
+    assert!(!child.wait().success());
+    let dead = rows(&docs.target);
+    assert_eq!(dead.len(), 1);
+    assert_eq!(
+        cmd_umount_linux(&docs.target, 0),
+        MountOutcome::RuntimeFailure
+    );
+    assert_unmount_guidance(&docs.target);
+    assert_eq!(rows(&docs.target), dead);
+    granary_fuse::detach_unmount(&docs.target).unwrap();
+    assert!(rows(&docs.target).is_empty());
+
+    foreign_stays(&docs.target);
+}
+
+/// Exercises util-linux argument translation with a helper only this test sees in /sbin.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+#[ignore = "requires root, /dev/fuse, util-linux mount and unshare"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the same private mount helper must serve both working-directory cases"
+)]
+fn daemon_linux_mount_gran_by_name() {
+    assert!(require_root("daemon_linux_mount_gran_by_name"));
+    let test = "attach::tests::daemon_linux::daemon_linux_mount_gran_by_name";
+    let helpers = std::env::var_os("GRANARY_TEST_MOUNT_GRAN_PRIVATE");
+    let Some(helpers) = helpers else {
+        let scratch = MountScratchDir::new();
+        let helpers = scratch.0.join("sbin");
+        std::fs::create_dir(&helpers).unwrap();
+        let helper = helpers.join("mount.gran");
+        std::fs::write(
+            &helper,
+            r#"#!/bin/sh
+set -eu
+printf '%s\0' "$@" > "$GRANARY_TEST_CONFIGURED_ARGV.tmp"
+mv -- "$GRANARY_TEST_CONFIGURED_ARGV.tmp" "$GRANARY_TEST_CONFIGURED_ARGV"
+exec "$GRANARY_TEST_BINARY" --ignored --exact attach::tests::daemon_linux::daemon_linux_mount_by_name_child --nocapture
+"#,
+        ).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let binary = std::env::current_exe().unwrap();
+        let status = std::process::Command::new("timeout")
+            .args([
+                "-k",
+                "5",
+                "90",
+                "unshare",
+                "--mount",
+                "--propagation",
+                "private",
+                "/bin/sh",
+                "-ec",
+                // The helper joins the utilities of /sbin, which can be /usr/bin itself.
+                "mount -t overlay -o \"lowerdir=$1:/sbin\" overlay /sbin; shift; exec \"$@\"",
+                "mount-gran-test",
+            ])
+            .arg(&helpers)
+            .arg(&binary)
+            .args(["--ignored", "--exact", test, "--nocapture"])
+            .env("GRANARY_TEST_MOUNT_GRAN_PRIVATE", &helpers)
+            .env("GRANARY_TEST_BINARY", &binary)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "private mount helper test failed: {status}"
+        );
+        return;
+    };
+    assert_eq!(
+        std::fs::read("/sbin/mount.gran").unwrap(),
+        std::fs::read(Path::new(&helpers).join("mount.gran")).unwrap()
+    );
+
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    let target = scratch.0.join("mounted");
+    std::fs::create_dir(&target).unwrap();
+    let launch = |dir: &Path, capture: &Path| {
+        let mut command = std::process::Command::new("mount");
+        command
+            .args(["-t", "gran", "example.com/tools"])
+            .arg(&target)
+            .args([
+                "-o",
+                &format!(
+                    "foreground,cache_dir={}",
+                    scratch.0.join("helper-cache").display()
+                ),
+            ])
+            .current_dir(dir)
+            .env("GRANARY_TEST_CONFIGURED_ROOT", &scratch.0)
+            .env("GRANARY_TEST_CONFIGURED_ARGV", capture);
+        command
+    };
+    let capture = scratch.0.join("helper-argv");
+    let mut normal = MountedChild {
+        child: Some(OwnedChild(launch(&scratch.0, &capture).spawn().unwrap())),
+        target: target.clone(),
+    };
+    wait_configured_mount_ready(&mut normal);
+    assert!(
+        std::fs::read(&capture)
+            .unwrap()
+            .starts_with(b"example.com/tools\0")
+    );
+    assert_eq!(std::fs::read(target.join("release")).unwrap(), b"new tools");
+    assert!(
+        normal
+            .child
+            .as_mut()
+            .unwrap()
+            .0
+            .try_wait()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cmd_umount_linux(&target, 0), MountOutcome::Clean);
+    assert!(normal.child.as_mut().unwrap().wait().success());
+
+    let containing = scratch.0.join("containing");
+    std::fs::create_dir_all(containing.join("example.com/tools")).unwrap();
+    let capture = scratch.0.join("containing-argv");
+    let mut from_containing = MountedChild {
+        child: Some(OwnedChild(
+            launch(&containing, &capture)
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )),
+        target: target.clone(),
+    };
+    wait_owner_ready(from_containing.child.as_mut().unwrap(), &capture);
+    // Capture argv independently: versions that preserve the source should
+    // still mount, while versions that canonicalize it must get the refusal.
+    let args = std::fs::read(&capture).unwrap();
+    if args.starts_with(b"example.com/tools\0") {
+        wait_configured_mount_ready(&mut from_containing);
+        assert_eq!(std::fs::read(target.join("release")).unwrap(), b"new tools");
+        assert_eq!(cmd_umount_linux(&target, 0), MountOutcome::Clean);
+        assert!(from_containing.child.as_mut().unwrap().wait().success());
+    } else {
+        use std::io::Read as _;
+        let expected = std::fs::canonicalize(containing.join("example.com/tools")).unwrap();
+        assert_eq!(
+            args.split(|byte| *byte == 0).next(),
+            Some(expected.as_os_str().as_encoded_bytes())
+        );
+        let child = from_containing.child.as_mut().unwrap();
+        // Read to the end first: a full pipe would keep the child from exiting.
+        let mut error = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut error)
+            .unwrap();
+        assert!(!child.wait().success());
+        assert!(
+            error.contains("changed the source to an absolute path"),
+            "{error}"
+        );
+        assert!(mount_table::control_mounts(&target).unwrap().is_empty());
+    }
 }

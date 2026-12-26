@@ -55,10 +55,7 @@ impl Machine {
     }
 
     fn cards(&self) -> VolumeCards {
-        VolumeCards {
-            base: self.0.0.clone(),
-            owner: geteuid().as_raw(),
-        }
+        VolumeCards::new(self.0.0.clone(), geteuid().as_raw())
     }
 
     fn load(&self, name: &str) -> Result<LoadedVolumeCard, VolumeCardError> {
@@ -670,6 +667,7 @@ fn reports_refused_cards_of_other_organizations_and_goes_on() {
             VolumeCardError::SharedKey {
                 path: control_path,
                 others: vec![PathBuf::from("b.example/U\x1b\n.card")],
+                skipped: Vec::new(),
             },
             "a.example/T\\x1b\\x0a.card: another organization uses the same publisher key: \
              b.example/U\\x1b\\x0a.card",

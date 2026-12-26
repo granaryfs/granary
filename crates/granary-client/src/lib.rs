@@ -117,6 +117,7 @@ pub mod publication_config;
 // licensed-site count. The five guarded primitives carry their own
 // per-site `#[expect]`s instead; see `fsguard.rs`.
 pub(crate) mod fsguard;
+pub use fsguard::{can_create_in, prepare_private_cache};
 // `pub`, not `pub(crate)` — the ONE deliberate exception to the curated
 // surface above, mirroring `granary_store::fuzz_probe`: the fuzz
 // workspace (`fuzz/`) is a SEPARATE crate and needs

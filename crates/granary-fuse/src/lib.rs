@@ -71,7 +71,9 @@ pub use listing::{
 };
 #[cfg(target_os = "linux")]
 pub use options::{BackgroundMount, spawn_session, spawn_writable_session};
-pub use options::{SessionConfig, session_config, writable_session_config};
+pub use options::{
+    SessionConfig, session_config, session_config_with_source, writable_session_config,
+};
 pub use session_end::{
     MountIdentity, MountRow, SessionEnd, SessionEndEvidence, UnmountAction, classify_session_end,
     fuzz_probe, mountinfo_rows_at,
