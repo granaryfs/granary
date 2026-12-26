@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2443
+// @file-disposition-lines: 2475
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/signals.rs holds the thread's signal mask, the wait for a blocked signal and the sending of one, for `gran explore` and a mount. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the `GranaryFS` CLI. `gran thresh <file>` prints the grain
@@ -55,7 +55,9 @@ use granary_core::root::{Timestamp, VolumeName};
 use granary_core::rootstore::RootStore;
 use granary_core::secure_random::{EntropyUnavailable, SecureRandom};
 use granary_core::thresh::{self, OwnedGrain};
-use granary_net::config::{ENV_TLS_PINS, SIGNING_KEY_LEN, parse_pin_set, parse_signing_key};
+use granary_net::config::{
+    ENV_TLS_PINS, SIGNING_KEY_LEN, parse_pin_set, parse_signing_key, render_tls_pin,
+};
 use granary_net::connection_card::ProfileName;
 use granary_net::pin::SpkiPin;
 
@@ -722,6 +724,7 @@ struct PublishArgs {
     configuration: publish_config::PublishConfiguration,
     mode: publication::PublishMode,
     selection: publication::Selection,
+    replace: publication::Replace,
     /// The words of this call, for messages that name a next command.
     words: publication::PublishWords,
     json: bool,
@@ -881,6 +884,7 @@ impl Drop for CacheOnDrop {
     }
 }
 
+/// Parses publication arguments and checks route and selection compatibility.
 #[expect(
     clippy::too_many_lines,
     reason = "the checked option table and cross-option refusals form one parser"
@@ -894,6 +898,7 @@ fn parse_publish_checked(
     let mut mode = None;
     let mut selection = publication::Selection::Ordinary;
     let mut selected = false;
+    let mut replace = publication::Replace::Unstated;
     let mut words = publication::PublishWords::default();
     let mut acknowledged = false;
     let mut first_error = None;
@@ -940,6 +945,22 @@ fn parse_publish_checked(
                     selection = next;
                     selected = true;
                 }
+                "--expect-root" | "--replace" => {
+                    let next = if text == "--replace" {
+                        publication::Replace::Newest
+                    } else {
+                        publication::Replace::parse_expected(&as_string(value()?)?)?
+                    };
+                    // A repeated option must say the same: the last of two
+                    // versions is not safely the one the source was made from.
+                    if replace != publication::Replace::Unstated && replace != next {
+                        return Err(
+                            "--expect-root and --replace name one version to replace; give one of them once"
+                                .into(),
+                        );
+                    }
+                    replace = next;
+                }
                 "--acknowledge-may-land" => acknowledged = true,
                 "--direct-s3" => direct_s3 = true,
                 "--endpoint" => endpoint = Some(as_string(value()?)?),
@@ -984,6 +1005,11 @@ fn parse_publish_checked(
     if matches!(selection, publication::Selection::Abandon(_)) && !acknowledged {
         return Err("--abandon requires --acknowledge-may-land".into());
     }
+    if matches!(selection, publication::Selection::Abandon(_))
+        && replace != publication::Replace::Unstated
+    {
+        return Err("--abandon conflicts with --expect-root and --replace".into());
+    }
     if matches!(
         selection,
         publication::Selection::Recover(_) | publication::Selection::Abandon(_)
@@ -1021,11 +1047,16 @@ fn parse_publish_checked(
     if pins.is_none()
         && let Some(raw) = env(ENV_TLS_PINS)
     {
-        pins = Some(pins_from(
+        let named = pins_from(
             ENV_TLS_PINS,
             &raw,
             NoPinsRemedy::PublishMayOptOutToTheBucket,
-        )?);
+        )?;
+        // A printed next command must also work where the variable is not set.
+        for pin in &named {
+            words.push(&"--pin".into(), Some(&render_tls_pin(pin).into()));
+        }
+        pins = Some(named);
     }
     if pins.is_none() && !direct_s3 {
         // Keep the missing-transport refusal ahead of endpoint validation.
@@ -1075,6 +1106,7 @@ fn parse_publish_checked(
         configuration: configuration.clone(),
         mode: mode.unwrap_or_default(),
         selection,
+        replace,
         words,
         json: *json,
         tls_pins: pins,

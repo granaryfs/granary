@@ -5,6 +5,7 @@ use super::{continuation, support::*};
 use granary_core::{
     authlog::Epoch,
     authority_answer as answer,
+    hash::GrainId,
     retained_archive::ArchiveName,
     retained_submission::{self as retained, Phase, Role, Submission},
 };
@@ -355,6 +356,9 @@ async fn c9_no_replace_and_explicit_new_controls() {
         let base = fx.peer.lock().unwrap().roots.get(ROOT_PATH).cloned();
         let mut new = fx.command(false);
         new.arg("--new");
+        if let Some(base) = &base {
+            new.args(["--expect-root", &GrainId::of(base).to_string()]);
+        }
         cut_command(&fx, &mut new, "begin", "after", 1).await;
         let new = fx.record().unwrap();
         assert_ne!(new.publication_id, old.publication_id);

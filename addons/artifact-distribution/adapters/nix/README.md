@@ -24,6 +24,13 @@ store, for example `/nix/store/HASH-nix-2.34.6/bin`. The tool resolves
 `nix` and `nix-store` once and refuses executables outside the store, so a
 profile switch or an in-place upgrade cannot change the client during a run.
 
+Each release replaces the whole tree of the volume. For the first release of a
+volume, no option is needed. For a later one, give
+`--expect-root ID` with the `root` in `report.json` of the release it was built
+on, or give `--replace` to replace the newest version whatever it holds. The tool
+always tells `gran publish` what to expect, and gran stops if the volume is not as
+stated. It needs a gran that has these options; an older one stops with a usage error.
+
 `granary-artifact-nix-release` checks the cache against the closure plan.
 When opening a release file, it uses `O_NOFOLLOW` on the final path component
 and `O_NONBLOCK` to avoid blocking on a FIFO. It requires the opened descriptor

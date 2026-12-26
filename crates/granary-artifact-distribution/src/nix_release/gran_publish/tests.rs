@@ -102,11 +102,30 @@ fn connection_refusals_name_granaryfs() {
     );
 }
 
+#[test]
+fn each_replace_choice_gives_gran_its_option() {
+    let root = GrainId::of(b"root");
+    let id = root.to_string();
+    for (replace, expected) in [
+        (Replace::Expected(None), vec!["--expect-root", "none"]),
+        (
+            Replace::Expected(Some(root)),
+            vec!["--expect-root", id.as_str()],
+        ),
+        (Replace::Newest, vec!["--replace"]),
+    ] {
+        let mut args = Vec::new();
+        replace.append_to(&mut args);
+        assert_eq!(args, expected);
+    }
+}
+
 pub(super) fn config(base: &Path) -> PublishConfig {
     PublishConfig {
         writer_dir: base.join("writer"),
         release_dir: base.join("release"),
         volume: VolumeName::new("test-volume".into()).unwrap(),
+        replace: Replace::parse_expected(ROOT).unwrap(),
         key_seed: matching_seed(base),
         publisher_key: PUBLISHER.into(),
         connection: connection(),
@@ -154,6 +173,8 @@ fn validated_release_publishes_with_the_expected_key_and_records_landed_coordina
         "https://localhost:8443".into(),
         "--pin".into(),
         "sha256/pin".into(),
+        "--expect-root".into(),
+        ROOT.into(),
     ]];
     assert_eq!(gran.calls, expected_calls);
 }

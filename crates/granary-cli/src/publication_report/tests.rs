@@ -90,6 +90,51 @@ fn only_an_unsettled_abandonment_says_that_the_publication_may_still_land() {
         );
     }
 }
+/// Every route names the root it published and the version that root replaced.
+#[test]
+fn a_landed_report_names_the_new_root_and_the_replaced_version() {
+    let (id, manifest) = (GrainId::of(b"root"), GrainId::of(b"manifest"));
+    let previous = GrainId::of(b"previous");
+    for (parent, replaced) in [
+        (None, "none".to_owned()),
+        (Some(previous), previous.to_string()),
+    ] {
+        for route in [Route::Authority, Route::ServerSeam, Route::DirectS3] {
+            let mut report = InvocationReport::new(Some(VolumeName::new("vol".into()).unwrap()));
+            report.outcome = Outcome::Landed;
+            report.route = Some(route);
+            report.completion = Some(Winner {
+                seq: 1,
+                id,
+                manifest_root: Some(manifest),
+                root_epoch: Some(1),
+                evidence: "direct",
+                receipt: None,
+                replaced: Some(parent.into()),
+            });
+            if route != Route::Authority {
+                report.summary = Some(crate::tests::dummy_publish_summary(true));
+            }
+            assert!(
+                report
+                    .json()
+                    .contains(&format!("\"replaced\":\"{replaced}\""))
+            );
+            let mut out = Vec::new();
+            report.render(false, &mut out, &mut Vec::new());
+            let text = String::from_utf8(out).unwrap();
+            if route == Route::Authority {
+                assert!(text.contains(&format!(" id={id} ")), "{text}");
+                assert!(text.ends_with(&format!(" replaced={replaced}\n")), "{text}");
+            } else {
+                assert!(
+                    text.ends_with(&format!("\nroot {id}\nreplaced {replaced}\n")),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
 #[test]
 fn submission_retained_requires_live_record_evidence() {
     for retention in [
@@ -132,6 +177,7 @@ fn completion_decode_failure_keeps_manifest_and_root_epoch_unavailable() {
     assert!(winner.root_epoch.is_none());
     assert!(winner.json().contains("\"manifest_root\":null"));
     assert!(winner.json().contains("\"root_epoch\":null"));
+    assert!(winner.json().contains("\"replaced\":null"));
     assert!(winner.receipt.is_none());
 }
 #[test]

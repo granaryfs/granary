@@ -311,7 +311,8 @@ An older client did not refuse. If it published in such a store:
 - The next `gran recover` could publish the recovered change again, over the newer
   version. The store does not show this. Compare the newest version before and
   after `gran recover`. If your publication was replaced, bring your source up to
-  date and publish it again with `gran publish --new`. The replaced version stays
+  date and publish it again with `gran publish --new` and `--expect-root` naming
+  the version you incorporated. The replaced version stays
   readable with `--seq`.
 - `gran recover` can refuse with `RecoveryLandedEvidenceMissing`, because the record
   of the mount's own commit was replaced. Copy the whole store before you retire
