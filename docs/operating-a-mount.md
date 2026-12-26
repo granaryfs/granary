@@ -1491,6 +1491,43 @@ results. Two warm-cache sparse-read slowdowns are tracked in [#247].
 [#246]: https://github.com/granaryfs/granary/issues/246
 [#247]: https://github.com/granaryfs/granary/issues/247
 
+## The cache after a power cut
+
+The client does not wait for the disk after each object that it stores in its
+cache. After a power cut or a kernel crash, recently cached objects can be
+missing or damaged, possibly all objects of a mount that had just finished. The
+client checks the hash of every object that it reads from the cache, so it never
+returns the damaged data.
+
+With a server, nothing needs to be done. The client downloads a missing or
+damaged object again when it needs it. A client that has the cache open for
+writing then tries to store the object again. The cache limit or low free space
+can prevent that, and the next read downloads it once more.
+
+Without a server:
+
+- A mount does not start, whatever the cache holds. This is also so without a
+  power cut.
+- A read-only mount that started with a server and then loses it can read only
+  what is still cached or in memory.
+- `gran cat` with a cache and `--root-key`, but without a profile or `--seq`,
+  can read the version in its own freshness record if every object it needs and
+  the signed roots of that version and its ancestors are cached. After a power
+  cut this read can fail until the server is reachable. It does not search for
+  another cached version.
+
+Stored roots, the freshness records and the cache index are still synced when
+they are written. The folder of a stored root is not, so a power cut can still
+lose a root that was stored shortly before. `gran verify <cache-dir>` lists
+damaged objects without changing the cache. It also lists objects that the index
+names but whose files are missing, if no other process has the cache open for
+writing and the index is usable.
+
+Because the client does not wait, some write errors of the cache disk are
+reported later or go unnoticed. An affected object is a miss at a later read and
+is downloaded again. If objects are often damaged without a power cut, check the
+disk and the kernel log.
+
 ## One request at a time
 
 The mount is **deliberately serial**: one FUSE worker under one global mutex.
