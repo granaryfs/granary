@@ -174,6 +174,7 @@ else
   # Sourced files with no shebang by design.
   EXCLUSIONS+=("scripts/gran-version.sh||bash")                                     # sourced, no shebang by design
   EXCLUSIONS+=("scripts/vfs-scratch-fixture.sh||bash")                              # sourced, no shebang by design
+  EXCLUSIONS+=("scripts/clock-ms.sh||bash")                                         # sourced, no shebang by design
   EXCLUSIONS+=("scripts/authority-venue.sh|SC1087:1,SC2016:4,SC2329:1|")
   EXCLUSIONS+=("scripts/bench/dedup-bench-crosscheck.sh|SC2034:3,SC2206:2|")
   EXCLUSIONS+=("scripts/blocked-stderr.sh|SC2174:1|")
