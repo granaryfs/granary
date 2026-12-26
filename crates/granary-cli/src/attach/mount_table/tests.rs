@@ -36,10 +36,9 @@
 )]
 
 use super::*;
-use crate::attach::MountScratchDir;
+use crate::attach::{MountScratchDir, tests::relative_from_current};
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
 
 // ------------------------------------------------- the mountinfo door
 
@@ -618,27 +617,14 @@ fn still_mounted_via_findmnt_with_refuses_a_bare_candidate_name() {
 /// the bare-name test above cannot rule out on its own, since that
 /// candidate never resolves to anything either way).
 ///
-/// No `std::env::set_current_dir` — this crate's own clippy.toml
-/// bans it. The relative spelling is built by hand from the REAL
-/// working directory (enough leading `..` to reach filesystem root,
-/// which is harmless to over-count: `..` at `/` is a no-op), so it
-/// resolves to the very file `symlink_metadata` would find directly,
-/// with no process-global state touched.
+/// The relative spelling leads through the current directory to the same
+/// executable without changing the test process's working directory.
 #[test]
 fn still_mounted_via_findmnt_with_refuses_a_relative_candidate_that_really_exists() {
     let dir = MountScratchDir::new();
     let script = dir.0.join("findmnt");
     write_fake_findmnt(&script, "", 1);
-    let cwd = std::env::current_dir().unwrap_or_else(|e| panic!("{e}"));
-    let mut relative = PathBuf::new();
-    for _ in 0..cwd.components().count() {
-        relative.push("..");
-    }
-    for comp in script.components() {
-        if let std::path::Component::Normal(c) = comp {
-            relative.push(c);
-        }
-    }
+    let relative = relative_from_current(&script);
     assert!(
         !relative.is_absolute(),
         "fixture precondition: the constructed candidate must be relative"

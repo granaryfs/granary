@@ -104,20 +104,6 @@ fn support_root_proof_refuses_unresolved_relative_and_symlinked_roots() {
     assert_eq!(cases, 2);
 }
 
-fn relative_from_current(path: &Path) -> PathBuf {
-    let depth = std::env::current_dir()
-        .unwrap()
-        .components()
-        .filter(|component| matches!(component, std::path::Component::Normal(_)))
-        .count();
-    let mut relative = PathBuf::new();
-    for _ in 0..depth {
-        relative.push("..");
-    }
-    relative.push(path.strip_prefix("/").unwrap());
-    relative
-}
-
 fn assert_support_cache_root(daemon: &Daemon, expected: &Path) {
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -343,12 +329,19 @@ fn daemon_linux_support_bundle_requester_does_not_enter_an_unserved_mount() {
     );
 }
 
+/// A forced mount must still report its cache identity and serve a live archive.
 #[test]
 fn daemon_linux_support_bundle_verb_publishes_live_archive() {
     if !require_root("daemon_linux_support_bundle_verb_publishes_live_archive") {
         return;
     }
     let scratch = crate::tests::ScratchDir::new();
+    let mountpoint = scratch.0.join("mnt");
+    std::fs::create_dir_all(mountpoint.join("occupant")).unwrap();
+    let cache = scratch.0.join("cache");
+    let forced = parse_mount(&mount_argv_at(&mountpoint, &["--trust-server", "--force"])).unwrap();
+    assert!(forced.force);
+    mount_preflight(&mountpoint, forced.force, Some(&cache), None).unwrap();
     let output_parent = scratch.0.join("output");
     let linked_parent = scratch.0.join("linked-parent");
     std::fs::DirBuilder::new()
@@ -363,6 +356,10 @@ fn daemon_linux_support_bundle_verb_publishes_live_archive() {
         Some(scratch),
         true,
     );
+    let expected = granary_client::managed_path(&cache).unwrap();
+    let started = std::time::Instant::now();
+    assert_support_cache_root(&daemon, &expected);
+    assert!(started.elapsed() <= std::time::Duration::from_millis(2_500));
     let mut trailing = daemon.mountpoint.clone().into_os_string();
     trailing.push("/");
     let targets = [
@@ -433,90 +430,6 @@ fn daemon_linux_support_bundle_verb_refuses_output_inside_live_mount() {
             vec!["output inside mounted namespace".to_owned()],
         ),
         "live verb did not refuse its mounted namespace before publication"
-    );
-    daemon.signal();
-    assert_eq!(daemon.exited(), MountOutcome::Clean);
-}
-
-#[test]
-fn daemon_linux_support_armed_forced_mount_with_cache_beneath_mount_serves_bundle() {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    if !require_root(
-        "daemon_linux_support_armed_forced_mount_with_cache_beneath_mount_serves_bundle",
-    ) {
-        return;
-    }
-    let scratch = crate::tests::ScratchDir::new();
-    let mountpoint = scratch.0.join("mnt");
-    let cache = mountpoint.join("cache");
-    let output_parent = scratch.0.join("output");
-    std::fs::create_dir_all(&cache).unwrap();
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&output_parent)
-        .unwrap();
-    let forced = parse_mount(&mount_argv_at(&mountpoint, &["--trust-server", "--force"])).unwrap();
-    assert!(
-        forced.force && mount_preflight(&mountpoint, forced.force).is_ok(),
-        "--force did not admit the non-empty mountpoint"
-    );
-    let expected = granary_client::managed_path(&cache).unwrap();
-    let (identity, _) = granary_client::prove_mountpoint(&expected).unwrap();
-    let daemon = Daemon::start_with_support_root(
-        committed(),
-        false,
-        std::time::Duration::ZERO,
-        scratch,
-        Some(cache),
-    );
-    let started = std::time::Instant::now();
-    let (header, bundle) = daemon.support_reply();
-    let granary_core::support_trigger::Header::Layout(layout) = header else {
-        panic!("support daemon did not return its source layout");
-    };
-    let [root] = layout.roots.as_slice() else {
-        panic!("support layout did not contain exactly one source root");
-    };
-    assert_eq!(
-        (
-            matches!(layout.mount, SupportMountState::Mounted { .. }),
-            root.role,
-            root.path.as_slice(),
-            (root.dev, root.ino),
-            bundle.is_some(),
-            started.elapsed() <= std::time::Duration::from_millis(2_500),
-        ),
-        (
-            true,
-            RootRole::Cache,
-            expected.as_os_str().as_bytes(),
-            identity,
-            true,
-            true,
-        ),
-        "forced mount did not answer from its pre-proved nested source"
-    );
-    let output = output_parent.join("forced-live.gsb");
-    let args = crate::support_bundle::parse(
-        &[
-            daemon.mountpoint.as_os_str(),
-            std::ffi::OsStr::new("--output"),
-            output.as_os_str(),
-        ]
-        .map(std::ffi::OsString::from),
-    )
-    .unwrap();
-    let verb_started = std::time::Instant::now();
-    let exit = crate::support_bundle::invoke(&args);
-    assert_eq!(
-        (
-            exit,
-            granary_core::support::BundleArchive::decode(&std::fs::read(output).unwrap()).is_ok(),
-            verb_started.elapsed() <= std::time::Duration::from_millis(2_500),
-        ),
-        (std::process::ExitCode::SUCCESS, true, true),
-        "forced mount requester entered the nested cache instead of publishing"
     );
     daemon.signal();
     assert_eq!(daemon.exited(), MountOutcome::Clean);

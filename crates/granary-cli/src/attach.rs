@@ -22,7 +22,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4926
+// @file-disposition-lines: 5000
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The hangup child owns SIGHUP from the start of the command and says which coordinator gets it. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -208,6 +208,8 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint
      \x20        non-directory or a path that is already mounted. It checks \
      the\n\
      \x20        mountpoint before opening /dev/fuse.\n\
+     \x20        Even with --force, gran mount refuses a --cache-dir or --store-dir\n\
+     \x20        that is the mountpoint, is inside it or contains it.\n\
      \x20        Exit codes: 0 clean / 1 runtime failure / 2 usage error (this \
      text) /\n\
      \x20        3 unmounted, but the cache could not be closed cleanly /\n\
@@ -1278,6 +1280,17 @@ pub(crate) enum MountPreflightError {
     )]
     AlreadyMounted(PathBuf),
     NotEmpty(PathBuf),
+    RootNestsWithMountpoint {
+        flag: &'static str,
+        root: PathBuf,
+        mountpoint: PathBuf,
+    },
+    RootResolutionFailed {
+        flag: &'static str,
+        root: PathBuf,
+        mountpoint: PathBuf,
+        source: std::io::Error,
+    },
     /// The already-mounted check has no implementation on this OS, so
     /// the pre-flight refuses by name here rather than silently skipping
     /// it. `os` is [`std::env::consts::OS`], not a filesystem read.
@@ -1304,6 +1317,7 @@ pub(crate) enum MountPreflightError {
 }
 
 impl std::fmt::Display for MountPreflightError {
+    /// Name the failed mount precondition for the operator.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound(p) => write!(f, "{}: no such directory", p.display()),
@@ -1319,6 +1333,45 @@ impl std::fmt::Display for MountPreflightError {
                 "{}: not empty (pass --force to mount over its contents)",
                 p.display()
             ),
+            Self::RootNestsWithMountpoint {
+                flag,
+                root,
+                mountpoint,
+            }
+            | Self::RootResolutionFailed {
+                flag,
+                root,
+                mountpoint,
+                ..
+            } => {
+                let (directory, cost) = if *flag == "--cache-dir" {
+                    (
+                        "cache directory (--cache-dir or -o cache_dir=...)",
+                        "a new cache starts without saved minimum versions",
+                    )
+                } else {
+                    (
+                        "store directory (--store-dir)",
+                        "a new store leaves unpublished changes in the old store",
+                    )
+                };
+                let message = if let Self::RootResolutionFailed { source, .. } = self {
+                    format!(
+                        "cannot resolve {directory} '{}' ({source}). Correct the path. \
+                         If you use another directory, {cost}",
+                        root.display()
+                    )
+                } else {
+                    format!(
+                        "{directory} '{}' resolves to a path that overlaps mountpoint '{}'. \
+                         Use another mountpoint to keep using this directory. \
+                         Or choose a directory that does not overlap the mountpoint ({cost})",
+                        root.display(),
+                        mountpoint.display()
+                    )
+                };
+                f.write_str(&crate::terminal::one_line(&message))
+            }
             Self::MountCheckUnsupported { os } => write!(
                 f,
                 "cannot check whether the mountpoint is already a mount point on {os} — gran \
@@ -1332,29 +1385,24 @@ impl std::fmt::Display for MountPreflightError {
 
 impl std::error::Error for MountPreflightError {}
 
-/// Step 3: refuse before anything touches `/dev/fuse`. libfuse itself
-/// refuses NOTHING about a non-empty mountpoint or a double mount, so
-/// `gran mount` implements its own: the mountpoint exists, is a
-/// directory, is not already a mount, and is empty unless `force`.
+/// Check the mountpoint, cache and store before opening `/dev/fuse`.
+/// The mountpoint must exist, be a directory and be unmounted. The check
+/// compares resolved path names for overlap with the cache and store.
+/// The mountpoint must also be empty unless `force`.
 ///
-/// **The existence/type/symlink check below uses `symlink_metadata`
-/// (lstat), not `open_directory`.** A check that uses
-/// `open_directory`'s `O_DIRECTORY | O_NOFOLLOW` open and classifies a
-/// symlink by matching `ELOOP` on the raw errno — measured WRONG on this
-/// box: macOS returns `ENOTDIR` (raw 20), not `ELOOP`, for that exact
-/// open on a symlink pointing at a real directory (confirmed with a
-/// standalone probe against the pinned toolchain, not assumed), so a
-/// symlinked mountpoint would be silently misreported as
-/// [`MountPreflightError::NotADirectory`] — a wrong condition name on the
-/// one property this check makes load-bearing. `symlink_metadata` (the
-/// clippy.toml-documented "safe half" of the fs-ban class, lstat-backed
-/// and never banned) answers `is_symlink()` directly, with no errno
-/// guessing and no platform divergence to rediscover on Linux CI.
+/// `symlink_metadata` identifies a final symlink directly. On macOS, opening
+/// a directory symlink with `O_DIRECTORY | O_NOFOLLOW` can return `ENOTDIR`,
+/// which would make the symlink look like a non-directory.
 /// `components().as_path()` removes terminal `/` and `/.` before this lstat.
 ///
 /// # Errors
 /// The first [`MountPreflightError`] to fire, in that order.
-fn mount_preflight(mountpoint: &Path, force: bool) -> Result<(), MountPreflightError> {
+fn mount_preflight(
+    mountpoint: &Path,
+    force: bool,
+    cache: Option<&Path>,
+    store: Option<&Path>,
+) -> Result<(), MountPreflightError> {
     let meta = std::fs::symlink_metadata(mountpoint.components().as_path()).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             MountPreflightError::NotFound(mountpoint.to_owned())
@@ -1374,7 +1422,29 @@ fn mount_preflight(mountpoint: &Path, force: bool) -> Result<(), MountPreflightE
     let mount_table_check = refuse_if_already_mounted(mountpoint);
     #[cfg(all(test, not(target_os = "linux")))]
     let mount_table_check = tests::fixture_mount_table(mountpoint, mount_table_check);
-    mount_table_check?;
+    let resolved = mount_table_check?;
+    // Only suggest --force once we know it could help.
+    for (flag, root) in [("--cache-dir", cache), ("--store-dir", store)] {
+        let Some(root) = root else { continue };
+        match crate::path_separation::root_nests_with_mountpoint(root, &resolved) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(MountPreflightError::RootNestsWithMountpoint {
+                    flag,
+                    root: root.to_owned(),
+                    mountpoint: resolved,
+                });
+            }
+            Err(source) => {
+                return Err(MountPreflightError::RootResolutionFailed {
+                    flag,
+                    root: root.to_owned(),
+                    mountpoint: resolved,
+                    source,
+                });
+            }
+        }
+    }
     if !force {
         refuse_if_nonempty(mountpoint)?;
     }
@@ -3075,15 +3145,20 @@ pub(crate) fn mount_attempt_with_credentials(
         return Err(MountRefusal::Writable);
     }
 
+    if let Err(e) = mount_preflight(
+        &margs.mountpoint,
+        margs.force,
+        margs.cache_dir.as_deref(),
+        margs.store_dir.as_deref(),
+    ) {
+        report(format_args!("gran mount: {e}"));
+        return Err(MountRefusal::Preflight(e));
+    }
+
     let metrics_config = margs.metrics.prepare(credentials.euid).map_err(|error| {
         report(format_args!("gran mount: {error}"));
         MountRefusal::MetricsConfiguration
     })?;
-
-    if let Err(e) = mount_preflight(&margs.mountpoint, margs.force) {
-        report(format_args!("gran mount: {e}"));
-        return Err(MountRefusal::Preflight(e));
-    }
 
     if margs.writable {
         return writable_mount_attempt(margs, credentials, metrics_config, log, report);
@@ -4679,10 +4754,9 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // pre-mount objects here. Their identities and pinned descriptors anchor
     // custody without issuing an operation to the FUSE session; the mount key
     // captured from mountinfo below identifies the mounted object at the same
-    // resolved pathname that a requester independently observes. In particular,
-    // neither a source beneath the mountpoint nor a runtime directory covered by
-    // it may be walked after Session::new hides them behind the as-yet-unserved
-    // mount.
+    // resolved pathname that a requester independently observes. A runtime
+    // directory covered by the mount must not be walked after Session::new
+    // hides it behind the as-yet-unserved mount.
     let support_proof = if let Some(support) = &support {
         let DetachTarget::Resolved(target) = &detach_target else {
             crate::terminal::write_line(format_args!("gran mount: support producer unavailable"));

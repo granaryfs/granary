@@ -42,9 +42,7 @@
 //! refusal payload.
 
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 use granary_client::open_regular_read;
@@ -183,13 +181,13 @@ fn read_bounded(r: impl std::io::Read, limit: u64) -> std::io::Result<Vec<u8>> {
 #[cfg(target_os = "linux")]
 const MOUNTINFO_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Refuses a mountpoint already listed in `/proc/self/mountinfo`.
+/// Returns the canonical mountpoint if it is absent from `/proc/self/mountinfo`.
 ///
 /// # Errors
 /// Refuses if path resolution, reading or checking the table fails, or if the
 /// resolved path has a mount.
 #[cfg(target_os = "linux")]
-pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<(), MountPreflightError> {
+pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<PathBuf, MountPreflightError> {
     // `mount_preflight` checked the final component with `symlink_metadata`.
     // `canonicalize` resolves the path for comparison with mountinfo's
     // resolved target. If a path component is replaced between resolutions,
@@ -215,7 +213,8 @@ pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<(), MountPr
         path: mountinfo_path.to_owned(),
         detail: e.to_string(),
     })?;
-    refuse_if_mounted_in(&bytes, &real, mountpoint)
+    refuse_if_mounted_in(&bytes, &real, mountpoint)?;
+    Ok(real)
 }
 
 /// Checks whether a complete mount table leaves the resolved target free.
@@ -239,7 +238,7 @@ fn refuse_if_mounted_in(
 /// A NAMED mount-preflight refusal on every platform without a
 /// `/proc/self/mountinfo` — never a silent skip.
 #[cfg(not(target_os = "linux"))]
-pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<(), MountPreflightError> {
+pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<PathBuf, MountPreflightError> {
     let _ = mountpoint;
     Err(MountPreflightError::MountCheckUnsupported {
         os: std::env::consts::OS,
