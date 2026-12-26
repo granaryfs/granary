@@ -4,8 +4,8 @@
 //! Archive-before-strip settlement under the recovering store's grant.
 
 use super::{
-    AuthorityTransport, NoWriteProof, ProbeOutcome, PublicationJournal as _, RecoveryCommandError,
-    RejectionProof, deferred_probe, probe_submission,
+    AuthorityTransport, NoWriteProof, ProbeOutcome, RecoveryCommandError, RecoveryError,
+    RejectionProof, deferred_probe, journal::journal_error, probe_submission,
 };
 use crate::observe::{RecoverEvent, recover};
 use crate::{
@@ -32,6 +32,10 @@ pub async fn settle_recovery_boundary<P: OverlayIo + Send + Sync, T: AuthorityTr
     settle_recovery_boundary_with_conflicts(store, remote, keys, acknowledge_resend, None).await
 }
 
+/// Settles a recovery boundary and reports conflicts when given an entropy source.
+///
+/// # Cancellation safety
+/// Archival precedes replacement, and resend reservations precede dispatch.
 #[expect(
     clippy::too_many_lines,
     reason = "one settlement keeps proof, completion, journal evidence and rejection ordering visible"
@@ -265,13 +269,17 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
             super::preparation::verify_base(remote, &mut journal, &record.scope, &volume, keys)
                 .await?
                 .into_state();
-        conflict = match journal
-            .rebase_manifest(&record.frozen, head.parent, head.seq)
-            .await
-        {
+        conflict = match journal.merge(&record.frozen, head.parent, head.seq).await {
             Ok(_) => false,
-            Err(error) if error.kind == crate::PublicationStoreErrorKind::Conflict => true,
-            Err(error) => return Err(super::RecoveryError::Journal(error).into()),
+            Err(RecoveryError::Journal(error))
+                if error.kind == crate::PublicationStoreErrorKind::Conflict =>
+            {
+                true
+            }
+            Err(RecoveryError::Refused(reason @ "SyncWorkspaceExhausted")) => {
+                return Err(CoordinationError::Refused(reason).into());
+            }
+            Err(error) => return Err(RecoveryError::Journal(journal_error(error)).into()),
         };
         if !archived && !conflict && !never_landed && admission.is_none() {
             return Ok(false);

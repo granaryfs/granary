@@ -258,9 +258,11 @@ async fn try_recover(
     .await
 }
 
+/// Recovery's merge stops at the workspace for the content it stages (1),
+/// then for the entries of the prepared tree (64), and lands within 4096.
 #[tokio::test]
 async fn recovery_journal_observes_configured_workspace() {
-    for bound in [1, 64] {
+    for bound in [1, 64, 4096] {
         let fx = Fixture::new().await;
         let prepared = one_file(&fx.remote, b"a", b"recovered a", WRITER).await;
         let foreign = one_file(&fx.remote, b"b", b"foreign b", [77; 16]).await;
@@ -280,7 +282,7 @@ async fn recovery_journal_observes_configured_workspace() {
                     .is_some_and(|e| e.contains("SyncWorkspaceExhausted")),
                 matches!(&result, Ok(crate::SelectedPublication::Driven(r)) if matches!(r.outcome, PublicationOutcome::Landed(_)))
             ),
-            (bound == 1, bound != 1),
+            (bound != 4096, bound == 4096),
             "bound={bound}: {result:?}"
         );
     }

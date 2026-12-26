@@ -1411,6 +1411,22 @@ fn recovery_outcome(
     acknowledge_resend: Option<[u8; 16]>,
     faults: FaultControl,
 ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
+    recovery_outcome_with(scratch, io, remote, runtime, writer, faults, |command| {
+        command.acknowledge_takeover = acknowledge_takeover;
+        command.acknowledge_resend = acknowledge_resend;
+    })
+}
+
+/// Runs the fixture's recovery command with the caller's settings.
+fn recovery_outcome_with(
+    scratch: &Scratch,
+    io: &SimIo,
+    remote: &Remote,
+    runtime: &tokio::runtime::Runtime,
+    writer: [u8; 16],
+    faults: FaultControl,
+    configure: impl FnOnce(&mut crate::RecoveryCommand<'_, Remote, SimIo>),
+) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
     with_recovery_command(
         scratch,
         io,
@@ -1419,8 +1435,7 @@ fn recovery_outcome(
         writer,
         faults,
         |mut command, key, mut entropy, rng| {
-            command.acknowledge_takeover = acknowledge_takeover;
-            command.acknowledge_resend = acknowledge_resend;
+            configure(&mut command);
             command.run(&remote.time, key, &mut entropy, rng)
         },
     )

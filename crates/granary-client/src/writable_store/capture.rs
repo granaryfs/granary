@@ -174,10 +174,8 @@ pub(crate) fn entries_visiting(
     }
 }
 
-/// The overlay base entries of the tree under `root`, read from `source`,
-/// sorted by path. `file` sees each file's size and grains as it is met,
-/// `inode` gives each entry its inode from its path and kind, and an entry
-/// of a kind an overlay cannot hold refuses with what `unknown` gives.
+/// [`overlay_base_entries_charged`] without a charge, for tests.
+#[cfg(test)]
 pub(crate) fn overlay_base_entries(
     source: &dyn GrainSource,
     root: GrainId,
@@ -188,11 +186,43 @@ pub(crate) fn overlay_base_entries(
     overlay_base_entries_charged(source, root, inode, file, &mut |_| Ok(()), unknown)
 }
 
-/// [`overlay_base_entries`], also giving `charge` each entry before it, or
-/// the directory it names, is queued or kept. A directory named at several
-/// paths is expanded at each of them, so the entries of a tree are not
-/// bounded by the size of its nodes: a caller that reads a tree another
-/// writer made stops the walk through `charge`, whose refusal ends it.
+/// [`overlay_base_entries_charged`] for a tree that is only followed: each
+/// entry has inode 0, and one copy of the entries is charged against
+/// `workspace_bytes`.
+///
+/// # Errors
+/// `SyncWorkspaceExhausted` before an entry that passes `workspace_bytes` is
+/// kept. Otherwise what `file` refuses with, what `unknown` gives for an
+/// entry of a kind an overlay cannot hold, or the walk's refusal of a node
+/// that is missing or malformed.
+pub(crate) fn overlay_base_entries_within(
+    source: &dyn GrainSource,
+    root: GrainId,
+    workspace_bytes: u64,
+    file: &mut dyn FnMut(u64, &FileGrains) -> Result<(), CoordinationError>,
+    unknown: &dyn Fn() -> CoordinationError,
+) -> Result<Vec<OverlayEntry>, CoordinationError> {
+    let budget = crate::sync::Budget::new(&(), workspace_bytes, None);
+    overlay_base_entries_charged(
+        source,
+        root,
+        &|_, _| 0,
+        file,
+        &mut |entry| budget.charge_reserved(crate::overlay_store::retained_entry_bytes(entry)),
+        unknown,
+    )
+}
+
+/// The overlay base entries of the tree under `root`, read from `source`,
+/// sorted by path. `file` sees each file's size and grains as it is met,
+/// `inode` gives each entry its inode from its path and kind, and an entry
+/// of a kind an overlay cannot hold refuses with what `unknown` gives.
+///
+/// `charge` gets each entry before it, or the directory it names, is queued
+/// or kept. A directory named at several paths is expanded at each of them,
+/// so the entries of a tree are not bounded by the size of its nodes: a
+/// caller that reads a tree another writer made stops the walk through
+/// `charge`, whose refusal ends it.
 ///
 /// `charge` limits the entries, not all the memory in use. The directory
 /// being read is decoded whole before its first entry is charged, and the
@@ -209,36 +239,60 @@ pub(crate) fn overlay_base_entries_charged(
     let mut work = vec![(root, Vec::new())];
     while let Some((id, prefix)) = work.pop() {
         for leaf in entries(source, id, 1)? {
-            let mut path = Vec::with_capacity(prefix.len() + 1);
-            path.extend_from_slice(&prefix);
-            path.push(leaf.name);
-            let child = match &leaf.kind {
-                EntryKind::Dir { child } => Some(*child),
-                _ => None,
-            };
             if let EntryKind::File { size, grains, .. } = &leaf.kind {
                 file(*size, grains)?;
             }
-            let (kind, size, exec) =
-                crate::OverlayKind::from_manifest(leaf.kind).ok_or_else(unknown)?;
-            let inode = inode(&path, &kind);
-            let entry = OverlayEntry {
-                path,
-                inode,
-                kind,
-                stage_id: None,
-                size,
-                exec,
-            };
-            charge(&entry)?;
-            if let Some(child) = child {
-                work.push((child, entry.path.clone()));
-            }
-            result.push(entry);
+            push_overlay_base_entry(
+                &prefix,
+                leaf,
+                |path, kind| Ok(inode(path, kind)),
+                &mut *charge,
+                unknown,
+                &mut work,
+                &mut result,
+            )?;
         }
     }
     result.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(result)
+}
+
+/// Builds and charges one overlay base entry before keeping it or queuing its child.
+///
+/// # Errors
+/// Returns `unknown`'s error if the manifest kind cannot become an overlay kind,
+/// or propagates a refusal from `inode` or `charge`.
+pub(crate) fn push_overlay_base_entry<E>(
+    prefix: &[Name],
+    leaf: manifest::DirEntry,
+    inode: impl FnOnce(&[Name], &crate::OverlayKind) -> Result<u64, E>,
+    charge: impl FnOnce(&OverlayEntry) -> Result<(), E>,
+    unknown: impl FnOnce() -> E,
+    work: &mut Vec<(GrainId, Vec<Name>)>,
+    result: &mut Vec<OverlayEntry>,
+) -> Result<(), E> {
+    let mut path = Vec::with_capacity(prefix.len() + 1);
+    path.extend_from_slice(prefix);
+    path.push(leaf.name);
+    let child = match &leaf.kind {
+        EntryKind::Dir { child } => Some(*child),
+        _ => None,
+    };
+    let (kind, size, exec) = crate::OverlayKind::from_manifest(leaf.kind).ok_or_else(unknown)?;
+    let entry = OverlayEntry {
+        inode: inode(&path, &kind)?,
+        path,
+        kind,
+        stage_id: None,
+        size,
+        exec,
+    };
+    charge(&entry)?;
+    if let Some(child) = child {
+        work.push((child, entry.path.clone()));
+    }
+    result.push(entry);
+    Ok(())
 }
 
 /// One decoded node of a spilled file's grain list.

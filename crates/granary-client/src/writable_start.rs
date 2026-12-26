@@ -2291,7 +2291,7 @@ where
     snapshot
         .set_shown_time(start_time)
         .map_err(|_| invalid("WritableSnapshotRefused"))?;
-    let base = overlay_base(&snapshot)?;
+    let base = overlay_base(&snapshot, input.construction_workspace_bytes)?;
     let pin_files = pinned_files(&snapshot, &base)?;
     let header = JournalHeader {
         version: JournalVersion::CURRENT,
@@ -2911,42 +2911,64 @@ fn elapsed(start: root::Timestamp, end: root::Timestamp) -> Option<std::time::Du
         .ok()
         .map(std::time::Duration::from_nanos)
 }
+/// The overlay base entries of `snapshot`, each with its own inode from 2
+/// up. A directory named at several paths is expanded at each of them, so
+/// one copy of the entries is charged against `workspace_bytes` as they are
+/// built.
+///
+/// # Errors
+/// `SyncWorkspaceExhausted` before an entry that passes `workspace_bytes`,
+/// or the directory it names, is kept. `WritableSnapshotRefused` for a tree
+/// that cannot be read or holds a kind an overlay cannot hold.
 pub(crate) fn overlay_base(
     snapshot: &granary_vfs::Snapshot,
+    workspace_bytes: u64,
 ) -> Result<Vec<OverlayEntry>, WritableStartError> {
-    use granary_core::manifest::{EntryKind, Name};
+    use crate::overlay_store::retained_entry_bytes;
+    use crate::writable_store::capture::push_overlay_base_entry;
+    use granary_core::manifest::{DirEntry, Name};
+
     let root = snapshot.manifest_root();
+    let budget = crate::sync::Budget::new(&(), workspace_bytes, None);
     let mut queue = vec![(root, Vec::new())];
     let mut result = Vec::new();
+    let invalid_snapshot = || invalid("WritableSnapshotRefused");
     while let Some((directory, path)) = queue.pop() {
-        let mut entries = Vec::new();
-        snapshot
-            .readdir(&directory, &directory, 2, |entry| {
-                entries.push(entry);
-                false
-            })
-            .map_err(|_| invalid("WritableSnapshotRefused"))?;
-        for entry in entries {
-            let mut at = path.clone();
-            at.push(Name::new(entry.name.clone()).map_err(|_| invalid("WritableSnapshotRefused"))?);
-            if let EntryKind::Dir { child } = &entry.kind {
-                queue.push((*child, at.clone()));
-            }
-            let (kind, size, exec) = OverlayKind::from_manifest(entry.kind)
-                .ok_or_else(|| invalid("WritableSnapshotRefused"))?;
-            let inode = u64::try_from(result.len())
-                .ok()
-                .and_then(|count| count.checked_add(2))
-                .ok_or_else(|| invalid("WritableSnapshotRefused"))?;
-            result.push(OverlayEntry {
-                path: at,
-                inode,
-                kind,
-                stage_id: None,
-                size,
-                exec,
-            });
+        let mut failure = None;
+        let listing = snapshot.readdir(&directory, &directory, 2, |entry| {
+            failure = Name::new(entry.name)
+                .map_err(|_| invalid_snapshot())
+                .and_then(|name| {
+                    let count = result.len();
+                    push_overlay_base_entry(
+                        &path,
+                        DirEntry {
+                            name,
+                            kind: entry.kind,
+                        },
+                        |_, _| {
+                            u64::try_from(count)
+                                .ok()
+                                .and_then(|count| count.checked_add(2))
+                                .ok_or_else(invalid_snapshot)
+                        },
+                        |entry| {
+                            budget
+                                .charge_reserved(retained_entry_bytes(entry))
+                                .map_err(WritableStartError::from)
+                        },
+                        invalid_snapshot,
+                        &mut queue,
+                        &mut result,
+                    )
+                })
+                .err();
+            failure.is_some()
+        });
+        if let Some(error) = failure {
+            return Err(error);
         }
+        listing.map_err(|_| invalid_snapshot())?;
     }
     Ok(result)
 }

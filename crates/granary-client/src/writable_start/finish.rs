@@ -174,7 +174,7 @@ where
     let snapshot = session
         .snapshot(input.policy)
         .map_err(|_| invalid("WritableSnapshotRefused"))?;
-    let entries = overlay_base(&snapshot)?;
+    let entries = overlay_base(&snapshot, input.construction_workspace_bytes)?;
     let pin_files = pinned_files(&snapshot, &entries)?;
     let header = JournalHeader {
         version: JournalVersion::CURRENT,

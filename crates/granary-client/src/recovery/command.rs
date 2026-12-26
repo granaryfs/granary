@@ -991,10 +991,7 @@ impl<
                                 return Err(error.into());
                             }
                             let PublicationOutcome::Landed(done) = result.outcome else {
-                                return Err(CoordinationError::Refused(
-                                    "RecoveryPublicationUnresolved",
-                                )
-                                .into());
+                                return Err(result.unresolved_error().into());
                             };
                             recover(RecoverEvent::Landed(done.seq));
                             landed_seq = Some(done.seq);
@@ -1033,10 +1030,7 @@ impl<
                                     if let Some(error) = result.admission_error() {
                                         return Err(error.into());
                                     }
-                                    return Err(CoordinationError::Refused(
-                                        "RecoveryPublicationUnresolved",
-                                    )
-                                    .into());
+                                    return Err(result.unresolved_error().into());
                                 }
                                 SelectedPublication::Driven(result) => {
                                     if let PublicationOutcome::Landed(done) = result.outcome {

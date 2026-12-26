@@ -290,26 +290,45 @@ impl SuffixRecovery {
         }
     }
 
-    /// Runs recovery with the fixture's writer and the requested consent.
+    /// Runs recovery with the default workspace and the requested consent.
     fn recover(
         &self,
         runtime: &tokio::runtime::Runtime,
         take_over: bool,
         faults: FaultControl,
     ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
+        self.recover_within(
+            runtime,
+            take_over,
+            faults,
+            SyncOptions::default().workspace_bytes,
+        )
+    }
+
+    /// Runs recovery with the requested consent and construction workspace.
+    fn recover_within(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        take_over: bool,
+        faults: FaultControl,
+        bytes: u64,
+    ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
         // The command also reads the scheduling clock outside its futures.
         let _context = runtime.enter();
-        recovery_outcome(
+        recovery_outcome_with(
             &self.scratch,
             &self.io,
             &self.remote,
             runtime,
             self.writer,
-            take_over.then_some(self.writer),
-            None,
             faults,
+            |command| {
+                command.acknowledge_takeover = take_over.then_some(self.writer);
+                command.construction_workspace_bytes = bytes;
+            },
         )
     }
+
     fn landed(
         &self,
         seq: u64,
@@ -329,6 +348,114 @@ impl SuffixRecovery {
         let objects = self.remote.objects.read_objects(doc.binmap_index).unwrap();
         (head, doc, objects)
     }
+}
+
+/// A published version that proves this work was published is counted against
+/// the workspace: the base has no entries, this version has one. The refusal
+/// preserves the journal bytes and sends no publication or release. Recovery
+/// with the default workspace finishes.
+#[test]
+fn dirty_witness_over_the_workspace_is_refused_and_retried() {
+    let runtime = suffix_runtime();
+    let (fixture, _) = landed_dirty(&runtime, LandedSelection::Exact, true, false);
+    let cut = SuffixRecovery::reopen(fixture);
+    let before = cut.io.recovered_bytes("journal").unwrap();
+    let refused = cut.recover_within(&runtime, false, FaultControl::default(), 64);
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "intent refused: SyncWorkspaceExhausted"
+    );
+    assert_eq!(cut.io.recovered_bytes("journal").unwrap(), before);
+    assert_no_suffix_send_or_release(&cut.remote);
+    let result = cut.recover(&runtime, false, FaultControl::default());
+    assert_eq!(
+        result.map_err(|error| error.to_string()),
+        Ok(crate::RecoveryOutcome::JournalFinished { base_seq: 2 })
+    );
+}
+
+/// A prepared version over the workspace stops recovery before its merge onto
+/// a newer head. The first run and one that resumes it both name the
+/// workspace, and recovery with the default workspace publishes the merge.
+#[test]
+fn prepared_merge_over_the_workspace_is_refused_and_retried() {
+    let runtime = suffix_runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let writer = fixture.store.lock().unwrap().writer_uuid();
+    let prepared = runtime.block_on(super::super::selected::one_file(
+        &fixture.remote,
+        b"local",
+        b"sealed",
+        writer,
+    ));
+    register_bytes(
+        &mut fixture.store.lock().unwrap(),
+        &fixture.remote,
+        &prepared,
+        fixture.remote.time.as_ref(),
+    );
+    let head = runtime.block_on(super::super::selected::one_file(
+        &fixture.remote,
+        b"remote",
+        b"later",
+        [99; 16],
+    ));
+    let head_id = GrainId::of(&head);
+    fixture.remote.published.lock().unwrap().insert(2, head);
+    let mut cut = SuffixRecovery::reopen(fixture);
+    let config = config(&cut.scratch.0);
+    let area =
+        crate::overlay_store::area_path(&cut.scratch.0, &config.scope, &config.volume).unwrap();
+    cut.io.remove(&area.join("journal")).unwrap();
+    published::settle_disk(&cut.io);
+    for run in ["first", "resumed"] {
+        let refused = cut.recover_within(&runtime, false, FaultControl::default(), 64);
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "intent refused: SyncWorkspaceExhausted",
+            "{run}"
+        );
+        assert_no_suffix_send_or_release(&cut.remote);
+    }
+    cut.recover(&runtime, false, FaultControl::default())
+        .unwrap();
+    let (root, _, objects) = cut.landed(3, head_id);
+    assert_eq!(cut_file(&objects, &root, "local"), b"sealed");
+    assert_eq!(cut_file(&objects, &root, "remote"), b"later");
+}
+
+/// Settlement can open the empty journal base with 64 bytes of workspace,
+/// but the retained one-file candidate needs more. Retrying the same store
+/// with the default workspace publishes the merge.
+#[test]
+fn retained_boundary_over_the_workspace_is_refused_and_retried() {
+    let runtime = suffix_runtime();
+    let (fixture, _) = sealed_boundary(&runtime);
+    let head = runtime.block_on(super::super::rebase::foreign_head(&fixture, "remote"));
+    let head_id = GrainId::of(&head);
+    published::settle_disk(&fixture.io);
+    let cut = SuffixRecovery::reopen(fixture);
+    let before = cut.io.recovered_bytes("journal").unwrap();
+    let result = cut.recover_within(&runtime, false, FaultControl::default(), 64);
+    assert!(
+        matches!(
+            result,
+            Err(crate::RecoveryCommandError::Coordination(
+                CoordinationError::Refused("SyncWorkspaceExhausted")
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_no_suffix_send_or_release(&cut.remote);
+    assert_eq!(cut.io.recovered_bytes("journal").unwrap(), before);
+    assert_eq!(
+        cut.recover(&runtime, false, FaultControl::default())
+            .unwrap(),
+        crate::RecoveryOutcome::JournalFinished { base_seq: 3 }
+    );
+    let (root, _, objects) = cut.landed(3, head_id);
+    assert_eq!(cut_file(&objects, &root, "local"), b"sealed");
+    assert!(cut_file(&objects, &root, "remote").is_empty());
 }
 
 #[test]

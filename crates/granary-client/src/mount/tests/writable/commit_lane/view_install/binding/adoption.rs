@@ -536,21 +536,11 @@ fn adoption_refuses_a_head_it_cannot_verify_or_serve_and_keeps_serving() {
 /// Case count 2.
 #[test]
 fn adoption_refuses_a_head_whose_entries_exceed_the_workspace() {
-    fn nest(dir: &std::path::Path, levels: u32) {
-        if levels == 0 {
-            return;
-        }
-        for name in ["l", "r"] {
-            let child = dir.join(name);
-            std::fs::create_dir(&child).unwrap();
-            nest(&child, levels - 1);
-        }
-    }
     let mut observed = Vec::new();
     for workspace in [Some(65_536), None] {
         let fixture = BoundMount::new();
         publish_head(&fixture.tree, &fixture.runtime, FILE_CONTENT, |source| {
-            nest(source, 8);
+            nest_directories(source, 8);
         });
         let head = fixture.tree.seq + 1;
         assert!(

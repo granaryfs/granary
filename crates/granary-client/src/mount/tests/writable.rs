@@ -1737,7 +1737,7 @@ fn writable_base_file_content_matches_canonical_seal_payload() {
         panic!("file fixture")
     };
     let sealed = GrainId::of(&granary_core::manifest::node::file_payload(size, &grains).unwrap());
-    let base = crate::writable_start::overlay_base(&snapshot).unwrap();
+    let base = crate::writable_start::overlay_base(&snapshot, u64::MAX).unwrap();
     assert!(
         base.iter().any(|entry| matches!(entry.kind,
         crate::OverlayKind::File { content: Some(id) } if id == sealed)),
@@ -2206,7 +2206,7 @@ fn handler_capture_control(operation: &str) {
     let input = input(&tree, &paths);
     let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
     let mut proof = result.unwrap();
-    let base = crate::writable_start::overlay_base(proof.snapshot_for_test()).unwrap();
+    let base = crate::writable_start::overlay_base(proof.snapshot_for_test(), u64::MAX).unwrap();
     let file = handler_path(b"f.txt");
     let new = handler_path(b"new");
     let (before, _) = captured_records(&paths, &input);
@@ -2727,7 +2727,7 @@ fn writable_handlers_dense_resize_append_and_cap_preserve_capture() {
     let input = input(&tree, &paths);
     let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
     let mut proof = result.unwrap();
-    let base = crate::writable_start::overlay_base(proof.snapshot_for_test()).unwrap();
+    let base = crate::writable_start::overlay_base(proof.snapshot_for_test(), u64::MAX).unwrap();
     let file = handler_path(b"f.txt");
     let header = captured_records(&paths, &input).0;
     proof.backend_for_test().prepare_overlay(&file).unwrap();
@@ -3344,7 +3344,7 @@ fn writable_objects_symlink_capture_target_and_replay() {
     let input = input(&tree, &paths);
     let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
     let mut proof = result.unwrap();
-    let base = crate::writable_start::overlay_base(proof.snapshot_for_test()).unwrap();
+    let base = crate::writable_start::overlay_base(proof.snapshot_for_test(), u64::MAX).unwrap();
     let path = handler_path(b"link");
     let target =
         granary_core::manifest::SymlinkTarget::new(b"../secret-shaped-\xff".to_vec()).unwrap();

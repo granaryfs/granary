@@ -1649,7 +1649,7 @@ fn overlay_base_content_equals_sealed_capture() {
         granary_vfs::ServeLimits::UNBOUNDED,
     )
     .unwrap();
-    let base = crate::writable_start::overlay_base(&snapshot).unwrap();
+    let base = crate::writable_start::overlay_base(&snapshot, u64::MAX).unwrap();
     assert!(
         matches!(base[0].kind, OverlayKind::File { content: Some(id) } if id == sealed.content),
         "overlay base content must equal the sealed capture content"

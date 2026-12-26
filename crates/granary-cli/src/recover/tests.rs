@@ -956,6 +956,99 @@ fn recovery_release_refusals_end_with_the_retry() {
     assert_eq!(lines.next(), None, "{stderr}");
 }
 
+/// Given and suggested workspaces in MiB, and whether the store path is unsafe to print.
+const WORKSPACE_RETRIES: [(&str, Option<u64>, bool); 4] = [
+    ("1024", Some(2048), false),
+    ("12288", Some(16384), false),
+    ("16384", None, false),
+    ("1024", Some(2048), true),
+];
+
+/// Emits typed workspace refusals and an unrelated error with the same suffix.
+#[test]
+fn recovery_workspace_output_probe() {
+    for (mib, _, unsafe_path) in WORKSPACE_RETRIES {
+        let mut argv = arguments();
+        if unsafe_path {
+            argv[0] = OsString::from("unsafe\nstore");
+        }
+        argv.extend(["--construction-workspace-mib", mib].map(OsString::from));
+        let code = invoke_result(
+            Err(RecoverRunError::Command(
+                RecoveryCommandError::Coordination(CoordinationError::Refused(
+                    "SyncWorkspaceExhausted",
+                )),
+            )),
+            None,
+            LogPaths::Redacted,
+            &mut Vec::new(),
+            Some(&parse(&argv, &|_| None).unwrap()),
+        );
+        assert_eq!(code, ExitCode::FAILURE, "{mib}");
+    }
+    let code = invoke_result(
+        Err(RecoverRunError::Command(RecoveryCommandError::Publication(
+            granary_client::RecoveryError::Invalid("unrelated error: SyncWorkspaceExhausted"),
+        ))),
+        None,
+        LogPaths::Redacted,
+        &mut Vec::new(),
+        Some(&parse(&arguments(), &|_| None).unwrap()),
+    );
+    assert_eq!(code, ExitCode::FAILURE);
+}
+
+/// A recovery that needs more construction workspace says so and ends with
+/// twice as much, up to the largest accepted value. It prints the retry
+/// command when safe and omits retry advice at the largest value.
+#[test]
+fn recovery_workspace_refusal_retries_with_a_larger_workspace() {
+    let (success, stderr) =
+        recovery_probe_stderr("recover::tests::recovery_workspace_output_probe");
+    assert!(success, "{stderr}");
+    let mut lines = stderr.lines();
+    for (mib, next, unsafe_path) in WORKSPACE_RETRIES {
+        assert_eq!(
+            lines.next(),
+            Some("gran recover: intent refused: SyncWorkspaceExhausted")
+        );
+        let largest = if next.is_none() {
+            " This is the largest value."
+        } else {
+            ""
+        };
+        assert_eq!(
+            lines.next().unwrap(),
+            format!(
+                "The work on this volume needs more than the {mib} MiB of \
+                 --construction-workspace-mib. Unpublished work stays in the store.{largest}"
+            )
+        );
+        if unsafe_path {
+            assert_eq!(
+                lines.next(),
+                Some(
+                    "Try 2048 MiB with --construction-workspace-mib. Supply the store path when running gran recover; its value cannot be included in a terminal command."
+                )
+            );
+        } else if let Some(next) = next {
+            let retry = terminal::shell_command_args(lines.next().unwrap(), "recover");
+            assert_eq!(
+                parse(&retry, &|_| None)
+                    .unwrap()
+                    .construction_workspace_bytes
+                    / 1_048_576,
+                next
+            );
+        }
+    }
+    assert_eq!(
+        lines.next(),
+        Some("gran recover: unrelated error: SyncWorkspaceExhausted")
+    );
+    assert_eq!(lines.next(), None, "{stderr}");
+}
+
 /// Work without a journal prints one completion line on stderr; a
 /// genuine no-op prints none.
 #[test]

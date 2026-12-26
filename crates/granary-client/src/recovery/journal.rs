@@ -58,7 +58,7 @@ impl<P: OverlayIo, T> std::fmt::Debug for RecoveryJournal<'_, P, T> {
 }
 
 /// A journal error unchanged; any other failed merge by its kind and text.
-fn journal_error(error: RecoveryError) -> PublicationStoreError {
+pub(super) fn journal_error(error: RecoveryError) -> PublicationStoreError {
     let kind = match error {
         RecoveryError::Journal(error) => return error,
         RecoveryError::Remote(_) | RecoveryError::Preparation(_) => {
@@ -123,7 +123,8 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
     }
 
     /// Open the authenticated journal base under this instance's grant or
-    /// its durably released receipt.
+    /// its durably released receipt. One copy of the base's entries is
+    /// charged against the store's construction workspace.
     pub(super) async fn open_boundary(
         &mut self,
         header: granary_core::overlay_journal::JournalHeader,
@@ -140,10 +141,10 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         let doc = root::decode_root(&bytes)
             .map_err(|_| RecoveryError::RemoteIntegrity("recovery root"))?;
         preparation::load_structure(self.transport, self, &state, doc.manifest_root).await?;
-        let entries = crate::writable_store::capture::overlay_base_entries(
+        let entries = crate::writable_store::capture::overlay_base_entries_within(
             self,
             doc.manifest_root,
-            &|_, _| 0,
+            self.store.construction_workspace_bytes,
             &mut |_, _| Ok(()),
             &|| CoordinationError::Refused("SyncBase"),
         )?;
@@ -297,10 +298,10 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             .await
             .map_err(CoordinationError::Recovery)?;
         let mut pin_files = BTreeMap::new();
-        let entries = crate::writable_store::capture::overlay_base_entries(
+        let entries = crate::writable_store::capture::overlay_base_entries_within(
             self,
             manifest,
-            &|_, _| 0,
+            self.store.construction_workspace_bytes,
             &mut |size, grains| {
                 let bytes = granary_core::manifest::node::file_payload(size, grains)
                     .map_err(|_| crate::OverlayError::ContentCorrupt)?;
@@ -398,7 +399,7 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         clippy::too_many_lines,
         reason = "authenticated recovery loading and its one merge stay in protocol order"
     )]
-    async fn merge(
+    pub(super) async fn merge(
         &mut self,
         frozen: &FrozenIntent,
         parent: Option<GrainId>,
@@ -480,14 +481,19 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         )
         .map_err(|_| RecoveryError::RemoteIntegrity("recovery head"))?;
         let store = self.store.recovery_store();
-        let entries = crate::writable_store::capture::overlay_base_entries(
+        let entries = crate::writable_store::capture::overlay_base_entries_within(
             store,
             prepared.manifest_root,
-            &|_, _| 0,
+            workspace,
             &mut |_, _| Ok(()),
             &|| CoordinationError::Refused("RecoveryManifest"),
         )
-        .map_err(|_| RecoveryError::Invalid("prepared manifest entries"))?;
+        .map_err(|error| match error {
+            CoordinationError::Refused("SyncWorkspaceExhausted") => {
+                RecoveryError::Refused("SyncWorkspaceExhausted")
+            }
+            _ => RecoveryError::Invalid("prepared manifest entries"),
+        })?;
         let entries = sync::rebase::preserve_recovered_deletions(
             base.manifest_root,
             &entries,
