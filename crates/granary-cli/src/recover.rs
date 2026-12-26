@@ -305,6 +305,30 @@ impl RecoverArgs {
             self.explicit_overlay_cap_default,
         )
     }
+
+    /// Reminds a caller who gave consent that a printed retry leaves it out.
+    fn consent_notice(&self) -> Option<&'static str> {
+        (self.acknowledge_takeover.is_some() || self.acknowledge_resend.is_some())
+            .then_some("If recovery asks for consent, give it again for the new call.")
+    }
+}
+
+/// Renders the retry for a refusal that this store can get past once the
+/// printed remedy is done. The retry carries no consent.
+fn retry_advice(error: &str, args: &RecoverArgs) -> Option<String> {
+    if !matches!(
+        error,
+        "intent refused: RecoveryJournalBlocked" | "intent refused: IntentFreshInstanceRequired"
+    ) {
+        return None;
+    }
+    let next = args
+        .retry_command(&args.logging, args.writer, None)
+        .unwrap_or_else(|input| terminal::command_input_remedy("gran recover", input));
+    Some(match args.consent_notice() {
+        Some(notice) => format!("{notice}\n{next}"),
+        None => next,
+    })
 }
 
 /// Renders a consent-free retry with full paths and the effective recovery values.
@@ -320,7 +344,7 @@ pub(crate) fn invoke(args: &RecoverArgs, paths: LogPaths) -> ExitCode {
     invoke_result(result, pending, paths, &mut stdout.lock(), Some(args))
 }
 
-/// Emits the recovery outcome and cut-file advice, with any store retry last.
+/// Emits the recovery outcome and cut-file advice, with any retry last.
 #[expect(
     deprecated,
     reason = "accept the retained legacy recovery enum variants"
@@ -340,6 +364,7 @@ fn invoke_result(
     };
     let mut cut_advice = Vec::new();
     let mut store_diagnostic = None;
+    let mut retry = None;
     match result {
         Ok(RecoveryOutcome::NothingOwed) => {}
         Ok(RecoveryOutcome::Released { landed_seq }) => match landed_seq {
@@ -387,6 +412,7 @@ fn invoke_result(
                 if let Some(remedy) = remedy(&error) {
                     terminal::write_line(format_args!("{remedy}"));
                 }
+                retry = args.and_then(|args| retry_advice(&error, args));
             }
         }
     }
@@ -401,8 +427,8 @@ fn invoke_result(
     for line in cut_advice {
         terminal::write_line(format_args!("gran recover: {line}"));
     }
-    // Keep the store retry as the last line even when report delivery failed.
-    if let Some(diagnostic) = store_diagnostic {
+    // Keep the retry as the last line even when report delivery failed.
+    if let Some(diagnostic) = store_diagnostic.or(retry) {
         terminal::write_line(format_args!("{diagnostic}"));
     }
     if failed {
@@ -507,12 +533,12 @@ impl RecoverRunError {
         let RecoveryCommandError::Start(error) = error else {
             return None;
         };
-        let consent = (args.acknowledge_takeover.is_some() || args.acknowledge_resend.is_some())
-            .then_some("If recovery asks for consent, give it again for the new call.");
-        let diagnostic =
-            terminal::writable_store_diagnostic(error, "gran recover", consent, |recorded| {
-                args.retry_command(&args.logging, args.writer, recorded)
-            })?;
+        let diagnostic = terminal::writable_store_diagnostic(
+            error,
+            "gran recover",
+            args.consent_notice(),
+            |recorded| args.retry_command(&args.logging, args.writer, recorded),
+        )?;
         Some(format!("gran recover: {diagnostic}"))
     }
 
@@ -555,10 +581,10 @@ fn refusal_line(error: &str) -> String {
 fn remedy(error: &str) -> Option<&'static str> {
     match error {
         "intent refused: RecoveryJournalBlocked" => Some(
-            "Preserve this store. Journal recovery is incomplete; inspect the reported reason before retrying. Restore authenticated access or service before retrying transient failures; free space outside retained recovery files for capacity failures. Missing evidence, namespace mismatch or retained debt requires inspection or restoration of matching evidence. Release uncertainty requires service restoration and exact retained replay before the Release deadline; after expiry, the next gran recover refuses IntentFreshInstanceRequired.",
+            "Preserve this store. Journal recovery is incomplete; inspect the reported reason before retrying. Restore authenticated access or service before retrying transient failures; free space outside retained recovery files for capacity failures. Missing evidence, namespace mismatch or retained debt requires inspection or restoration of matching evidence. For release uncertainty, restore service and run gran recover again with this store; it can still finish the release after its deadline.",
         ),
         "intent refused: IntentFreshInstanceRequired" => Some(
-            "Preserve this store; do not delete its overlay area. An earlier run prepared this writer's release and it is unconfirmed, so recovery cannot own the writer again. No in-place repair is available.",
+            "Preserve this store; do not delete its overlay area. This run does not hold the writer's grant. Restore service, then run gran recover again with this store; it can still finish an earlier run's release after that release's deadline.",
         ),
         "intent refused: RecoveryConflict" | "RecoveryConflict" => Some(
             "Preserve this store and inspect the reported collision. Recovery requires a supported resolution that changes the conflict or head before retrying.",
