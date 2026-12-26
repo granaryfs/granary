@@ -436,12 +436,33 @@ enum RecoverRunError {
 impl RecoverRunError {
     /// Renders a local store or writer refusal and a safe retry when available.
     fn store_diagnostic(&self, args: &RecoverArgs) -> Option<String> {
-        use granary_client::{CoordinationError, OverlayError, WritableStartError};
+        use granary_client::{
+            CoordinationError, OverlayError, PublicationStoreError, PublicationStoreErrorKind,
+            RecoveryError, WritableStartError,
+        };
 
         let Self::Command(error) = self else {
             return None;
         };
         match error {
+            RecoveryCommandError::Coordination(
+                CoordinationError::Overlay(OverlayError::PathLimit(_))
+                | CoordinationError::Recovery(RecoveryError::Journal(PublicationStoreError {
+                    kind: PublicationStoreErrorKind::PathLimit,
+                    ..
+                })),
+            )
+            | RecoveryCommandError::Publication(RecoveryError::Journal(PublicationStoreError {
+                kind: PublicationStoreErrorKind::PathLimit,
+                ..
+            })) => {
+                let diagnostic = terminal::path_limit_diagnostic(
+                    error,
+                    "gran recover",
+                    args.retry_command(&args.logging, args.writer, None),
+                );
+                return Some(format!("gran recover: {diagnostic}"));
+            }
             RecoveryCommandError::Coordination(CoordinationError::Overlay(
                 OverlayError::CutOperationAcrossOwedCommit(blocked),
             )) => {

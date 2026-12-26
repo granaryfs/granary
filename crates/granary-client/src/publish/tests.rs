@@ -13,9 +13,8 @@
 
 use super::*;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use crate::verified_grains::VerifiedGrains;
+use crate::verified_grains::fixtures::{CountingSource, build_nested_dir_tree};
 
 use granary_core::hash::GRAIN_ID_BINARY_LEN;
 use granary_core::manifest::{
@@ -660,38 +659,6 @@ fn collect_objects_emission_order_on_a_colliding_id_matches_its_pinned_digest() 
     );
 }
 
-/// A [`GrainSource`] that COUNTS reads, delegating to a
-/// [`MapSource`]. `has` is not counted: the walk never calls it,
-/// and counting it would blur the property.
-struct CountingSource {
-    inner: MapSource,
-    gets: AtomicUsize,
-}
-
-impl CountingSource {
-    fn new(inner: MapSource) -> Self {
-        Self {
-            inner,
-            gets: AtomicUsize::new(0),
-        }
-    }
-
-    fn gets(&self) -> usize {
-        self.gets.load(Ordering::Relaxed)
-    }
-}
-
-impl GrainSource for CountingSource {
-    fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
-        self.gets.fetch_add(1, Ordering::Relaxed);
-        self.inner.source().get(id)
-    }
-
-    fn has(&self, id: &GrainId) -> bool {
-        self.inner.source().has(id)
-    }
-}
-
 /// A SHARING DAG `levels` deep: each level is one directory leaf
 /// holding two entries that name the SAME child. Every level adds
 /// exactly ONE node and DOUBLES the number of paths to the level
@@ -701,38 +668,18 @@ impl GrainSource for CountingSource {
 /// Returns the store, its root, and the number of DISTINCT nodes
 /// (`levels` leaves plus the canonical empty leaf at the bottom).
 fn sharing_dag_fixture(levels: usize) -> (MapSource, GrainId, usize) {
-    let mut src = MapSource::default();
-    let empty_nodes = src.put_tree(build_dir(&[]).unwrap_or_else(|e| panic!("{e}")));
-    assert_eq!(empty_nodes.len(), 1, "the empty dir is one canonical leaf");
-    let mut child = empty_nodes[0];
-    for _ in 0..levels {
-        let nodes = src.put_tree(
-            build_dir(&[
-                DirEntry {
-                    name: nm("l"),
-                    kind: EntryKind::Dir { child },
-                },
-                DirEntry {
-                    name: nm("r"),
-                    kind: EntryKind::Dir { child },
-                },
-            ])
-            .unwrap_or_else(|e| panic!("{e}")),
-        );
-        assert_eq!(nodes.len(), 1, "two entries fit one leaf");
-        child = nodes[0];
-    }
+    let (root, objects) = build_nested_dir_tree(levels, &["l", "r"], &[]);
     // OBSERVED off the store the fixture actually built, never
     // recomputed from `levels`: a returned constant makes every
     // downstream assertion a comparison between two arithmetic
     // expressions, decidable without the fixture existing at all.
-    let distinct_nodes = src.objects.len();
+    let distinct_nodes = objects.len();
     assert_eq!(
         distinct_nodes,
         levels + 1,
         "one leaf per level, plus the empty leaf they all share"
     );
-    (src, child, distinct_nodes)
+    (MapSource { objects }, root, distinct_nodes)
 }
 
 /// Pins ONCE-ONLY EXPANSION: `expanded` is a second question from
@@ -787,7 +734,7 @@ fn collect_objects_opens_each_shared_node_exactly_once() {
         level = kids[0];
     }
 
-    let store = CountingSource::new(src);
+    let store = CountingSource::new(src.source());
     let emitted = collect_objects(&store, &root).unwrap_or_else(|e| panic!("{e}"));
 
     assert_eq!(

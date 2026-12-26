@@ -13,6 +13,7 @@ mod cut_operation;
 mod grouped_append;
 mod incremental;
 pub(crate) mod indexes;
+mod path_limits;
 mod projection;
 pub(crate) mod publish_hold;
 mod queries;

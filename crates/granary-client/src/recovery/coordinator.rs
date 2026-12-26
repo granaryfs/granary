@@ -1581,7 +1581,8 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                     error @ RecoveryError::Journal(crate::PublicationStoreError {
                         kind:
                             crate::PublicationStoreErrorKind::Conflict
-                            | crate::PublicationStoreErrorKind::Fenced,
+                            | crate::PublicationStoreErrorKind::Fenced
+                            | crate::PublicationStoreErrorKind::PathLimit,
                         ..
                     }),
                 ) => return Err(error),

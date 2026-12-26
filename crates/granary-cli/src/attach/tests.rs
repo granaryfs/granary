@@ -7250,6 +7250,37 @@ fn writable_start_diagnostic_ends_with_the_mkdir_command() {
     );
 }
 
+/// A journal path refusal ends with the same writable mount invocation.
+#[test]
+fn writable_start_path_limit_ends_with_the_mount_retry() {
+    use granary_client::{CoordinationError, JournalPathLimit, OverlayError, WritableStartError};
+
+    let words = mount_argv_at(
+        Path::new("/mnt/release's tree"),
+        &[
+            "--writable",
+            "--root-key",
+            &root_key_str(),
+            "--store-dir",
+            "/srv/work's store",
+            "--key-seed",
+            "/keys/signing seed",
+        ],
+    );
+    let args = parse_mount(&words).unwrap();
+    let error = WritableStartError::Coordination(CoordinationError::Overlay(
+        OverlayError::PathLimit(JournalPathLimit::ParentFolders(129)),
+    ));
+    let diagnostic = writable_start_diagnostic(&error, &args);
+    assert!(diagnostic.starts_with(&format!(
+        "{error}. The store keeps any saved local changes, so use another store to publish a version that fits the journal limits, then run:\n"
+    )));
+    assert_eq!(
+        crate::terminal::shell_command_args(&diagnostic, "mount"),
+        words
+    );
+}
+
 /// The writable startup diagnostic carries mount values and names unsafe inputs.
 #[test]
 fn writable_refusal_reports_pending_offers_recovery() {

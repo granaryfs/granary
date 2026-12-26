@@ -63,6 +63,15 @@ impl Parent {
     /// # Errors
     /// [`RecordError::PathTooDeep`] and [`RecordError::PathTooLong`].
     pub fn new(names: Vec<Name>) -> Result<Self, RecordError> {
+        Self::validate(&names)?;
+        Ok(Self(names))
+    }
+
+    /// Validates the number and total name bytes of a parent path.
+    ///
+    /// # Errors
+    /// [`RecordError::PathTooDeep`] and [`RecordError::PathTooLong`].
+    pub fn validate(names: &[Name]) -> Result<(), RecordError> {
         if names.len() > PATH_DEPTH_MAX {
             return Err(RecordError::PathTooDeep { depth: names.len() });
         }
@@ -72,7 +81,7 @@ impl Parent {
         if bytes > PATH_BYTES_MAX {
             return Err(RecordError::PathTooLong { bytes });
         }
-        Ok(Self(names))
+        Ok(())
     }
 
     /// The names, outermost first.

@@ -128,6 +128,9 @@ fn journal_error(error: impl std::borrow::Borrow<CoordinationError>) -> Publicat
             CoordinationError::Overlay(crate::OverlayError::Conflict) => {
                 PublicationStoreErrorKind::Conflict
             }
+            CoordinationError::Overlay(crate::OverlayError::PathLimit(_)) => {
+                PublicationStoreErrorKind::PathLimit
+            }
             CoordinationError::CommitFenced { .. } => PublicationStoreErrorKind::Fenced,
             CoordinationError::Refused("SyncCommitRebaseUnavailable") => {
                 PublicationStoreErrorKind::Unavailable
@@ -460,6 +463,7 @@ where
                 None,
                 self.deadline,
                 super::rebase::MergePurpose::Attempt(self.conflict.clone(), anchors),
+                Some(self.drive),
                 &self.maps,
             )
             .await

@@ -10,6 +10,9 @@ use granary_core::{
     hash::GrainId,
 };
 
+#[cfg(test)]
+pub(crate) mod fixtures;
+
 #[derive(Debug)]
 pub(crate) struct VerifiedGrains<'a> {
     objects: &'a BTreeMap<GrainId, Vec<u8>>,

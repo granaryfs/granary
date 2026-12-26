@@ -257,6 +257,11 @@ files if a known-good copy exists; otherwise report the identifier for repair.
 | `setattr name missing`, `setattr type refused`, `short capture extent`, `short capture read`, `shrink identity`, `short live extent beyond anchor`, `short live extent without anchor`, `short staged read`, `stage encode`, `stage header`, `stage id`, `stage identity binding`, `stage missing`, `stage name missing`, `stage selection`, `stage vanished`, `staging binding`, `staging header encode`, `staging header`, `stale replacement plan`, `sync boundary context`, `sync boundary was not flushed`, `sync directory identity`, `sync file identity`, `sync graph missing`, `sync graph underflow`, `sync projection admission`, `sync stage missing`, `synced mark beyond journal`, `through cursor mapping`, `truncate fold`, `truncate size`, `unmerged capacity`, `unmerged current disposition evidence`, `unmerged custody deadline`, `unmerged custody`, `unmerged installed binding`, `unmerged installed stage id`, `unmerged inventory binding`, `unmerged listing binding`, `unmerged listing missing` |
 | `unmerged listing`, `unmerged pair pending retirement`, `unmerged payload binding`, `unmerged payload check`, `unmerged payload header`, `unmerged payload length`, `unmerged payload missing`, `unmerged temporary mismatch`, `unmerged temporary missing final`, `unmerged unresolved disposition`, `unnamed synced staging evidence`, `unprovable short staging header`, `verified source range length`, `write bounds`, `write extent bound`, `writer ceiling or identity`, `writer ceiling rollback/exhaustion`, `writer changed`, `writer decode`, `writer encode`, `writer entropy unavailable`, `writer length changed or exceeded bound`, `writer missing beside evidence`, `writer missing`, `writer volume`, `writer volume/identity`, `zero bound` |
 
+When `path bounds` gives a count and a limit, any saved local changes stay in
+the store, so keep it. Use another store to publish a version within the
+[folder nesting limits](operating-a-mount.md#folder-nesting-limits), then run the
+retry command printed by the refused start or recovery on the kept store.
+
 ## Retiring a refused overlay
 
 Same-store `gran recover` replays the same journal and can hit the same

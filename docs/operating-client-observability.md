@@ -192,6 +192,10 @@ content or bundle input. A stderr/journal collector can still see their local
 volume names and required digests. Workspace exhaustion reports disclose the
 escaped captured namespace path, or boundary context, with needed and limit bytes
 to stderr/journal collectors, independently of `--log-paths redacted`.
+So do `path bounds` reports, with the count, the limit, the volume and the first
+path of the tree that a writable mount cannot hold. A path over 4096 bytes is cut to the
+leading folders that fit in 4096 bytes. The warning asks for a published version
+that fits the journal limits and says when the mount will retry on its own.
 Caller-owned conflict status retains its exact namespace path and `ESTALE`, with
 a 4096-byte path bound, independently of report delivery. Its separate `op.failed`
 and `op.conflict` events share the operation id; by default they disclose the
