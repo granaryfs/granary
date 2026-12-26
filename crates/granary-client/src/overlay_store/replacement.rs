@@ -1322,9 +1322,16 @@ pub(super) fn payload_reference(record: &Record) -> Option<u64> {
     }
 }
 
+/// Refuses `record` if an entry it touches differs between `prefix`, where the
+/// program acted, and `landed`. A copied-up entry names the content it was
+/// copied from, not its own. Where only the entry in `prefix` is staged, the
+/// landed content is therefore compared with `captured`, the kind of each
+/// stage's file in the captured commit. Without `captured`, and where both
+/// entries are staged, type, size and mode must be equal.
 fn check_suffix_anchor(
     prefix: &Namespace,
     landed: &Namespace,
+    captured: Option<&BTreeMap<u64, &OverlayKind>>,
     record: &Record,
 ) -> Result<(), OverlayError> {
     let before = super::provenance::touched(prefix, record);
@@ -1335,12 +1342,15 @@ fn check_suffix_anchor(
             (Some(old), Some(new)) => {
                 old.size == new.size
                     && old.exec == new.exec
-                    && (old.kind == new.kind
-                        || (old.stage_id.is_some()
-                            && matches!(
-                                (&old.kind, &new.kind),
-                                (OverlayKind::File { .. }, OverlayKind::File { .. })
-                            )))
+                    && match old.stage_id {
+                        None => old.kind == new.kind,
+                        Some(id) => {
+                            matches!(new.kind, OverlayKind::File { .. })
+                                && (new.stage_id.is_some()
+                                    || captured
+                                        .is_none_or(|kinds| kinds.get(&id) == Some(&&new.kind)))
+                        }
+                    }
             }
             _ => false,
         };
@@ -1629,6 +1639,18 @@ fn build_suffix(
         .iter()
         .map(|e| (&e.path, e))
         .collect();
+    // A recovered suffix has no captured entries: its cut was proven against
+    // the witness tree instead.
+    let captured_kinds: Option<BTreeMap<_, _>> = dirty_spans.is_none().then(|| {
+        prefix
+            .stages
+            .iter()
+            .filter_map(|(&id, stage)| {
+                let entry = captured.get(stage.path.as_ref()?)?;
+                Some((id, &entry.kind))
+            })
+            .collect()
+    });
     for (&id, stage) in &prefix.stages {
         if !required.contains(&id) {
             if let Some(path) = &stage.path {
@@ -1660,15 +1682,6 @@ fn build_suffix(
             crate::observe::namespace_conflict(p);
             return Err(OverlayError::Conflict);
         };
-        if dirty_spans.is_none()
-            && captured.get(p).map(|e| &e.kind)
-                != Some(&OverlayKind::File {
-                    content: Some(content),
-                })
-        {
-            crate::observe::namespace_conflict(p);
-            return Err(OverlayError::Conflict);
-        }
         let record = Record::StageBind {
             at: codec::Location {
                 parent: codec::Parent::new(parent.to_vec())
@@ -1680,7 +1693,7 @@ fn build_suffix(
             staged_size: stage.size,
             base_content: content,
         };
-        check_suffix_anchor(&prefix, &ns, &record)?;
+        check_suffix_anchor(&prefix, &ns, captured_kinds.as_ref(), &record)?;
         append_image(&mut bytes, &header, &mut codec_state, &mut ns, &record)?;
     }
     let prelude = codec_state.next_seq() - 1;
@@ -1702,7 +1715,7 @@ fn build_suffix(
         if !retained(seq, record) || error.is_some() {
             return;
         }
-        if let Err(e) = check_suffix_anchor(&prefix, &ns, record) {
+        if let Err(e) = check_suffix_anchor(&prefix, &ns, captured_kinds.as_ref(), record) {
             error = Some(e);
             return;
         }

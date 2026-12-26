@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use super::residual::{create_at, ns, with_files};
 use super::*;
 
 fn file(path: &str, bytes: &[u8]) -> OverlayEntry {
@@ -510,15 +511,16 @@ fn in_process_replay_leaves_a_cut_overwrite_to_the_landing() {
     reason = "one collision fixture compares the namespace, journal and every stage before and after refusal"
 )]
 fn suffix_collision(case: &str) {
-    let mut source = Source::default();
-    source.0.insert(GrainId::of(b"old"), b"old".to_vec());
-    let mut f = Fixture::with_base(vec![file("f", b"old")], source);
+    let mut f = with_files(&[("f", b"old")]);
     let stage = matches!(
         case,
         "required stage deleted"
             | "net-zero stage rewritten"
             | "net-zero stage retired"
             | "net-zero stage kind changed"
+            | "net-zero stage renamed"
+            | "net-zero stage mode changed"
+            | "net-zero stage replaced"
     )
     .then(|| {
         let stage = f
@@ -567,6 +569,28 @@ fn suffix_collision(case: &str) {
             let mut entry = file("f", b"");
             entry.kind = OverlayKind::Directory;
             proof.entries = vec![entry];
+        }
+        "net-zero stage renamed" | "net-zero stage mode changed" | "net-zero stage replaced" => {
+            // Same size and mode as the captured file: only the content differs.
+            proof.entries = vec![file("f", b"new")];
+            let record = match case {
+                "net-zero stage renamed" => codec::Record::Move {
+                    from: at("f"),
+                    to: at("moved"),
+                },
+                "net-zero stage mode changed" => codec::Record::SetattrExec {
+                    at: at("f"),
+                    exec: true,
+                },
+                _ => {
+                    create_at(&mut f, at("saved"), b"ack");
+                    codec::Record::Replace {
+                        from: at("saved"),
+                        to: at("f"),
+                    }
+                }
+            };
+            ns(&mut f, record);
         }
         "deleted name changed" => {
             proof.entries = vec![file("f", b"head")];
@@ -687,12 +711,98 @@ fn net_zero_stage_without_suffix_conflicts_with_a_head_kind_change() {
     suffix_collision("net-zero stage kind changed");
 }
 #[test]
+fn net_zero_stage_then_rename_conflicts_with_a_head_rewrite() {
+    suffix_collision("net-zero stage renamed");
+}
+#[test]
+fn net_zero_stage_then_mode_change_conflicts_with_a_head_rewrite() {
+    suffix_collision("net-zero stage mode changed");
+}
+#[test]
+fn net_zero_stage_then_replace_conflicts_with_a_head_rewrite() {
+    suffix_collision("net-zero stage replaced");
+}
+#[test]
 fn suffix_delete_conflicts_with_a_head_modified_path() {
     suffix_collision("deleted name changed");
 }
 #[test]
 fn suffix_rename_conflicts_with_a_head_modified_path() {
     suffix_collision("renamed name changed");
+}
+
+/// A staged file that replaced another one still names the content it was
+/// copied from. A landed file with that content is not the captured one.
+#[test]
+fn moved_stage_then_rename_conflicts_with_a_head_rewrite_to_its_old_base() {
+    let mut f = with_files(&[("a", b"one"), ("b", b"two")]);
+    let stage = f
+        .overlay
+        .copy_up(&mut f.store, &f.owner, at("a"), &mut f.source)
+        .unwrap();
+    f.write(stage, b"two");
+    let replace = codec::Record::Replace {
+        from: at("a"),
+        to: at("b"),
+    };
+    ns(&mut f, replace);
+    let proof = f.boundary_proof();
+    let mut proof = f.landing(proof);
+    let captured: Vec<_> = proof
+        .captured_entries
+        .iter()
+        .map(|e| (e.path.clone(), e.kind.clone()))
+        .collect();
+    assert_eq!(captured, [(path("b"), content(b"two"))]);
+    proof.entries = vec![file("b", b"one")];
+    let rename = codec::Record::Move {
+        from: at("b"),
+        to: at("c"),
+    };
+    ns(&mut f, rename);
+    let result = f.overlay.replace_landed(&mut f.store, &f.owner, proof);
+    assert!(matches!(result, Err(OverlayError::Conflict)), "{result:?}");
+}
+
+/// Later operations on an edited file replay when its captured content landed.
+#[test]
+fn staged_file_suffix_chain_replays_over_its_captured_content() {
+    let mut f = with_files(&[("f", b"old"), ("last", b"end")]);
+    let stage = f
+        .overlay
+        .copy_up(&mut f.store, &f.owner, at("f"), &mut f.source)
+        .unwrap();
+    f.write(stage, b"new");
+    let proof = f.boundary_proof();
+    let proof = f.landing(proof);
+    for record in [
+        codec::Record::Move {
+            from: at("f"),
+            to: at("moved"),
+        },
+        codec::Record::SetattrExec {
+            at: at("moved"),
+            exec: true,
+        },
+        codec::Record::Replace {
+            from: at("moved"),
+            to: at("last"),
+        },
+    ] {
+        ns(&mut f, record);
+    }
+    f.overlay
+        .replace_landed(&mut f.store, &f.owner, proof)
+        .unwrap();
+    f.reopen().unwrap();
+    let entries: Vec<_> = f
+        .overlay
+        .namespace
+        .entries
+        .values()
+        .map(|e| (e.path.clone(), e.kind.clone(), e.exec))
+        .collect();
+    assert_eq!(entries, [(path("last"), content(b"new"), true)]);
 }
 
 #[test]

@@ -19,7 +19,8 @@ fn file(path: &str, bytes: &[u8]) -> OverlayEntry {
         exec: false,
     }
 }
-fn with_files(files: &[(&str, &[u8])]) -> Fixture {
+/// A fixture over the given published files, whose content can be read.
+pub(super) fn with_files(files: &[(&str, &[u8])]) -> Fixture {
     let mut source = Source::default();
     for (_, bytes) in files {
         source.0.insert(GrainId::of(bytes), bytes.to_vec());
@@ -38,7 +39,7 @@ fn at_in(dir: &str, leaf: &str) -> codec::Location {
         name: name(leaf),
     }
 }
-/// Record one change of names, which must be accepted.
+/// Records one change of names or of the execute permission, which must be accepted.
 pub(super) fn ns(f: &mut Fixture, record: Record) {
     f.overlay
         .namespace_record(&mut f.store, &f.owner, record)
@@ -2733,7 +2734,7 @@ fn residual_inventory_and_installation_agree_across_supported_shapes() {
                 .unwrap_or(0),
             rows,
         ),
-        (84, 32, 26, 6, 4, 152),
+        (84, 32, 32, 0, 4, 152),
         "{outcomes:?}"
     );
 }
