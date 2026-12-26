@@ -42,7 +42,7 @@ The optional flags are:
 |---|---|
 | `--construction-workspace-mib N` | Local construction budget, 1024 through 16384 MiB; default 1024. Supply the same policy again on a retry. |
 | `--overlay-cap-bytes N` | Runtime overlay cap in bytes, at least 44,938,292; default 134,217,728. It is not persisted, so supply it again on a retry. |
-| `--acknowledge-takeover "$WRITER"` | Consent to take over the exact authority row selected by `--writer`. The values must match. Without consent, recovery leaves a missing directory or a directory without a store marker untouched and reports the selected epoch, generation, root and parent sequence if readback finds a proposed takeover. Inspect those public identifiers before retrying with consent. In an existing store, the separate reporting pass can durably acknowledge refusal reports without consent, even on `NothingOwed`. |
+| `--acknowledge-takeover "$WRITER"` | Consent to take over the exact authority row selected by `--writer`. The values must match. Without consent, recovery leaves a missing directory or a directory without a store marker untouched and reports the selected epoch, generation, root and parent sequence if readback finds a proposed takeover. Inspect those public identifiers before retrying with consent. In an existing store, recovery can continue a takeover whose consent was already saved. The separate reporting pass can durably acknowledge refusal reports without consent, even on `NothingOwed`. |
 | `--acknowledge-resend "$PUBLICATION_ID"` | Permit one exact resend of the named live publication after `RecoveryUnresolved` or `missing-reference`. Archived evidence is ineligible. Any existing fence still requires settlement. |
 
 `gran recover --help`, `gran recover -h` and `gran help recover` print the
@@ -261,6 +261,60 @@ When `path bounds` gives a count and a limit, any saved local changes stay in
 the store, so keep it. Use another store to publish a version within the
 [folder nesting limits](operating-a-mount.md#folder-nesting-limits), then run the
 retry command printed by the refused start or recovery on the kept store.
+
+## Publishing from a store with an unfinished recovery
+
+`gran publish` with `--credential-context` refuses to begin a publication, with
+or without `--new`, while a mount or a recovery in the same store is unfinished
+for the same volume, endpoint and credential context. A saved publication can
+still resume. Stop any mount using the store and run the `gran recover` command
+if the refusal prints one. A first mount killed before retaining its first
+Register request needs no recovery before publishing. If recovery fails,
+follow its message and this guide. When it is safe to publish, publish again with `--new`. That
+replaces the newest version, which can then hold changes that are not in your
+source, so bring your source up to date first. If publishing is still refused,
+keep this store and use a fresh one only if you can go on without the unfinished
+changes. The
+[publication guide](client-publication-configuration.md#publishing-from-a-store-that-was-mounted)
+lists the messages.
+
+### Inspecting a registration before consent
+
+Run the `gran recover` command from the publication refusal first. In the original
+store it can continue a takeover whose consent was already saved, before any
+report of a proposed takeover. Starting another takeover of a lost writer after
+an expiry or refusal requires fresh consent. Another instance of the writer can
+have registered other content.
+If recovery finds a proposed takeover that needs consent, it reports the epoch,
+generation, root and parent sequence. If recovery still needs consent and the
+original store could not report the registration, for example after
+`IntentSelectedWriterMissing`, run the same command without consent using a
+store path that does not exist. That invocation reports the registration if
+readback finds it and leaves the path untouched.
+
+If this is the registration you want to recover, add `--acknowledge-takeover`
+to the printed command for the original store, followed by the same writer ID
+that the command already contains after `--writer`. The original store holds
+the unfinished work.
+
+An expired takeover stays unfinished in the store until `gran recover` or a mount
+has run. Time alone does not let `gran publish` begin.
+If the writer was recovered elsewhere, the original store can still refuse
+publication after `gran recover` exits 0 without a completion line. Use a fresh store if
+the original store still refuses and you can go on without its unfinished changes.
+
+### After an older client
+
+An older client did not refuse. If it published in such a store:
+
+- The next `gran recover` could publish the recovered change again, over the newer
+  version. The store does not show this. Compare the newest version before and
+  after `gran recover`. If your publication was replaced, bring your source up to
+  date and publish it again with `gran publish --new`. The replaced version stays
+  readable with `--seq`.
+- `gran recover` can refuse with `RecoveryLandedEvidenceMissing`, because the record
+  of the mount's own commit was replaced. Copy the whole store before you retire
+  its overlay.
 
 ## Retiring a refused overlay
 

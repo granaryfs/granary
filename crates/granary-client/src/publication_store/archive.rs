@@ -366,7 +366,8 @@ impl PublicationStore<'_> {
     /// As with [`Self::load`], a selected record is written back with the next
     /// generation.
     /// # Errors
-    /// Missing acknowledgement, archive/custody conflicts or live-load failure.
+    /// Missing acknowledgement, archive/custody conflicts, mount-state refusal
+    /// or live-load failure.
     pub fn load_for_new(
         &mut self,
         scope: &Scope,
@@ -374,7 +375,7 @@ impl PublicationStore<'_> {
         acknowledgement: MayLandAcknowledgement,
     ) -> Result<Option<Submission>, PublicationStoreError> {
         self.acknowledge(acknowledgement)?;
-        self.load_selected(scope, volume, true)
+        self.load_selected(scope, volume, LoadSelection::ExplicitNew)
     }
     pub(super) fn acknowledge(
         &self,

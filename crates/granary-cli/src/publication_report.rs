@@ -223,6 +223,9 @@ pub(crate) struct InvocationReport {
     pub(crate) response: Option<Identification>,
     pub(crate) diagnostic: Option<String>,
     pub(crate) next_action: Option<Remedy>,
+    /// The next command for a terminal, or the input to supply when it cannot be shown.
+    /// JSON leaves it out.
+    pub(crate) next_step: Option<String>,
     pub(crate) completion: Option<Winner>,
     pub(crate) archive: Option<PathBuf>,
     pub(crate) pin_difference: Option<PinDifference>,
@@ -248,6 +251,7 @@ impl InvocationReport {
             response: None,
             diagnostic: None,
             next_action: None,
+            next_step: None,
             completion: None,
             archive: None,
             pin_difference: None,
@@ -531,6 +535,9 @@ impl InvocationReport {
                     advisory.reason.unwrap_or("repair on the next invocation")
                 );
             }
+        }
+        if let Some(step) = &self.next_step {
+            let _ = writeln!(err, "{step}");
         }
         Ok(())
     }

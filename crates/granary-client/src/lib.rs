@@ -98,8 +98,8 @@ pub(crate) mod publication_store;
 pub(crate) mod recovery;
 pub use publication_store::{
     AbandonAcknowledgement, Abandonment, ArchiveEvidence, DirectPublicationSelection,
-    MayLandAcknowledgement, PinDifference, PublicationStore, PublicationStoreError,
-    PublicationStoreErrorKind,
+    LocalWorkRefusal, MayLandAcknowledgement, PinDifference, PublicationStore,
+    PublicationStoreError, PublicationStoreErrorKind,
 };
 
 pub(crate) mod cache;

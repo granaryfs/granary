@@ -11,6 +11,7 @@ mod absence;
 mod eviction;
 mod handshake;
 mod lifecycle;
+mod local_work;
 
 fn releases(carrier: &Carrier) -> impl Iterator<Item = &Pending> {
     carrier

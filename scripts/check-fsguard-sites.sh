@@ -991,7 +991,9 @@ EXPECTED_LICENSED_SITES=243
 # Seed and sidecar staging use guarded client operations: 61 - 2.
 # Two selection tests inspect and change the lock file of their own scratch
 # stores: 59 + 2 = 61.
-EXPECTED_CLI_LICENSED_SITES=61
+# One publication test fixture writes mount state into its own scratch store,
+# and one test changes the mode of a file there: 61 + 2 = 63.
+EXPECTED_CLI_LICENSED_SITES=63
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

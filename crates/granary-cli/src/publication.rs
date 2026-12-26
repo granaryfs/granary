@@ -13,20 +13,22 @@ use crate::{
         refuse_store_as_source, refuse_tls_key_directory,
     },
     publication_report::{
-        Advisory, Identification, InvocationReport, Outcome, Retention, Route, Winner,
+        Advisory, Identification, InvocationReport, Outcome, Retention, Route, Winner, hex,
     },
     publish_config::PublishConfiguration,
+    recover::recover_command,
+    terminal::{command_input_remedy, one_line, write_recorded_tls_pins},
     writer_identity,
 };
 use granary_client::{
     AuthorityConfiguration, AuthorityError, AuthorityTransport, Cache, ClientTotals, FileIdentity,
-    HintUpdate, MayLandAcknowledgement, Policy, PublicationHandle, PublicationJournal,
-    PublicationOutcome, PublicationResult, PublicationStore, PublicationStoreError,
-    PublicationStoreErrorKind, PublishError, PublishFields, PublishRoute, RecoveryBackoff,
-    RecoveryError, RecoveryIntent, RecoveryParts, RouteError, StatusRefusal, StatusResponse, Store,
-    WritableAuthority, begin_publication, bootstrap_publication, commit, harvest_excluding_files,
-    open_publish_route_with_client_credential, prepare_excluding_files, resume_publication,
-    write_client_snapshot,
+    HintUpdate, LocalWorkRefusal, MayLandAcknowledgement, Policy, PublicationHandle,
+    PublicationJournal, PublicationOutcome, PublicationResult, PublicationStore,
+    PublicationStoreError, PublicationStoreErrorKind, PublishError, PublishFields, PublishRoute,
+    RecoveryBackoff, RecoveryError, RecoveryIntent, RecoveryParts, RouteError, StatusRefusal,
+    StatusResponse, Store, WritableAuthority, begin_publication, bootstrap_publication, commit,
+    harvest_excluding_files, open_publish_route_with_client_credential, prepare_excluding_files,
+    resume_publication, write_client_snapshot,
 };
 use granary_core::{
     binstore::BinStore,
@@ -38,7 +40,7 @@ use granary_core::{
     root::VolumeName,
     rootstore::{RootStore, RootStoreError},
 };
-use granary_net::secure_random::OsSecureRandom;
+use granary_net::{pin::SpkiPin, secure_random::OsSecureRandom};
 use granary_store::crypto::{SigningKey, TrustedKeys, check_head};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -126,8 +128,13 @@ impl PublicationJournal for NewJournal<'_, '_> {
     }
 }
 
-fn selected_store_error(report: &mut InvocationReport, error: &PublicationStoreError) {
-    match error.kind {
+/// Reports a store refusal and its available next step.
+fn selected_store_error(
+    report: &mut InvocationReport,
+    args: &PublishArgs,
+    error: &PublicationStoreError,
+) {
+    match &error.kind {
         PublicationStoreErrorKind::Abandoned | PublicationStoreErrorKind::MissingPublication => {
             report.fail(
                 Outcome::Refused,
@@ -142,6 +149,17 @@ fn selected_store_error(report: &mut InvocationReport, error: &PublicationStoreE
             report.retention = Retention::Unknown;
             report.uncertain = true;
             report.archive = Some(error.path.clone());
+        }
+        PublicationStoreErrorKind::LocalWork(refusal) => {
+            let (diagnostic, step) = local_work_text(refusal, error, args);
+            report.fail(Outcome::Refused, diagnostic);
+            report.next_step = step;
+        }
+        PublicationStoreErrorKind::MountStateIo => {
+            report.fail(
+                Outcome::LocalError,
+                format!("mount state I/O failed at {}", one_line(&error.to_string())),
+            );
         }
         PublicationStoreErrorKind::Refused
         | PublicationStoreErrorKind::PathLimit
@@ -161,6 +179,102 @@ fn selected_store_error(report: &mut InvocationReport, error: &PublicationStoreE
         }
     }
 }
+
+/// Renders the consent-free `gran recover` command for `writer` with the
+/// supplied pins and this call's other options, or the remedy for an input
+/// that cannot be included in the command.
+fn writer_recovery_command(args: &PublishArgs, writer: [u8; 16], pins: &[SpkiPin]) -> String {
+    recover_command(
+        &args.logging,
+        Some(&args.store_dir),
+        &args.volume,
+        writer,
+        &args.endpoint,
+        pins,
+        Some(&args.key_seed),
+        args.configuration.context.as_ref(),
+        args.configuration.certificate.as_deref(),
+        args.configuration.key.as_deref(),
+        args.configuration.publishers.explicit_keys(),
+        granary_client::SyncOptions::default().workspace_bytes,
+        crate::attach::DEFAULT_OVERLAY_CAP_BYTES,
+        false,
+        false,
+    )
+    .unwrap_or_else(|input| command_input_remedy("gran recover", input))
+}
+
+/// Describes the mount state that blocks a new publication and its next step.
+fn local_work_text(
+    refusal: &LocalWorkRefusal,
+    error: &PublicationStoreError,
+    args: &PublishArgs,
+) -> (String, Option<String>) {
+    use std::fmt::Write as _;
+
+    const KEEP: &str = "keep this store. Publish from a fresh one only if you can go on without the unfinished changes in this one.";
+    const REPLACES: &str = "That replaces the newest version, which can then hold changes that are not in your source, so bring your source up to date first.";
+    const RECOVERY_FAILURE: &str = "If recovery fails, follow its message and the recovery guide.";
+    let (reason, keep_when, writer) = match *refusal {
+        LocalWorkRefusal::Unfinished { writer } => (
+            "this store has unfinished work of a mount or recovery; stop any mount using it before running recovery.".into(),
+            "If publishing is still refused",
+            writer,
+        ),
+        LocalWorkRefusal::GivenUp { writer } => (
+            "a writer recovery was started in this store and not finished; run recovery to inspect the registration before any takeover.".into(),
+            "If publishing is still refused or the writer was recovered elsewhere",
+            writer,
+        ),
+        LocalWorkRefusal::OwnershipMissing { writer } => (
+            format!("{} is missing; run recovery to inspect the writer registration before any takeover. If a recovery was interrupted in this store, finish it.", one_line(&error.path.display().to_string())),
+            "If publishing is still refused or no recovery was interrupted in this store",
+            writer,
+        ),
+        LocalWorkRefusal::Damaged => return (format!(
+            "publication stopped while checking mount state at {}.\n\
+             To go on, {KEEP}",
+            one_line(&error.to_string())
+        ), None),
+        LocalWorkRefusal::OtherPins { ref recorded, writer } => {
+            let mut diagnostic = format!(
+                "the mount state in this store was written with other TLS pins. Nothing was published. Writer {}.",
+                hex(&writer)
+            );
+            if granary_client::publication_config::validate_publication_pins(&recorded.pins).is_err() {
+                let _ = write!(
+                    diagnostic,
+                    "\nNo usable TLS pins were recorded in this store, so recovery from this store cannot proceed. To go on, {KEEP} {REPLACES}"
+                );
+                return (diagnostic, None);
+            }
+            diagnostic.push_str("\nThese values were recorded in this store by an earlier use.");
+            write_recorded_tls_pins(&mut diagnostic, &recorded.pins);
+            let _ = write!(
+                diagnostic,
+                "\nIf you recognise these values, stop any mount using this store and run recovery with the recorded TLS pins. Otherwise, {KEEP}\n\
+                 {RECOVERY_FAILURE} After successful recovery, publish from this store with the recorded TLS pins and --new. \
+                 {REPLACES} If the server no longer accepts the recorded pins, publish from a fresh store when it is safe to do so."
+            );
+            return (diagnostic, Some(writer_recovery_command(args, writer, &recorded.pins)));
+        }
+    };
+    (
+        format!(
+            "{reason} Nothing was published. Writer {}.\n\
+             {RECOVERY_FAILURE} \
+             When it is safe to publish, publish again with --new. \
+             {REPLACES}\n\
+             {keep_when}, {KEEP}",
+            hex(&writer)
+        ),
+        Some(writer_recovery_command(
+            args,
+            writer,
+            args.tls_pins.as_deref().unwrap_or(&[]),
+        )),
+    )
+}
 fn scope(args: &PublishArgs) -> Result<Option<Scope>, String> {
     args.configuration
         .context
@@ -175,9 +289,10 @@ fn scope(args: &PublishArgs) -> Result<Option<Scope>, String> {
         })
         .transpose()
 }
-/// Inspect resumable records before signer admission. With a publication scope,
-/// `--new` writes a selected record back with the next generation, also when
-/// the command is then refused; no other selection advances a generation.
+/// Inspect resumable records and check mount state before signer admission.
+/// With a publication scope, `--new` writes a selected record back with the
+/// next generation when its store checks pass. Other selections do not
+/// advance a generation here.
 /// The coordinator loads the selected handle before using its retained state.
 fn select(
     args: &PublishArgs,
@@ -188,18 +303,20 @@ fn select(
 ) -> Result<Option<Submission>, ()> {
     let mut journal = store
         .publications(euid)
-        .map_err(|e| selected_store_error(report, &e))?;
+        .map_err(|e| selected_store_error(report, args, &e))?;
     let retained = if let Some(scope) = scope {
-        let result = if args.selection == Selection::New {
-            journal.load_for_new(scope, &args.volume, MayLandAcknowledgement::Acknowledged)
-        } else {
-            journal.inspect_selected(scope, &args.volume)
+        let result = match args.selection {
+            Selection::New => {
+                journal.load_for_new(scope, &args.volume, MayLandAcknowledgement::Acknowledged)
+            }
+            Selection::Ordinary => journal.inspect_for_begin(scope, &args.volume),
+            _ => journal.inspect_selected(scope, &args.volume),
         };
-        result.map_err(|e| selected_store_error(report, &e))?
+        result.map_err(|e| selected_store_error(report, args, &e))?
     } else {
         journal
             .select_direct(&args.volume, acknowledgement(args.selection))
-            .map_err(|e| selected_store_error(report, &e))?;
+            .map_err(|e| selected_store_error(report, args, &e))?;
         None
     };
     if let Some(record) = &retained {
@@ -358,7 +475,7 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
                 report.archive = Some(done.archive.path);
                 report.pin_difference = done.pin_difference;
             }
-            Err(e) => selected_store_error(&mut report, &e),
+            Err(e) => selected_store_error(&mut report, args, &e),
         }
         return report;
     }
@@ -687,14 +804,22 @@ fn apply_result(report: &mut InvocationReport, result: PublicationResult) {
         report.remedy("continue or explicitly recover the retained publication; abandonment stops local recovery but cannot repair a wedged volume");
     }
 }
-fn recovery_error(report: &mut InvocationReport, error: &RecoveryError) {
+/// Reports the coordinator's error with the retention and landing doubt it implies.
+fn recovery_error(report: &mut InvocationReport, args: &PublishArgs, error: &RecoveryError) {
     match error {
         RecoveryError::Bootstrap(s) => stopped_status(report, s),
         RecoveryError::Authority(e) => authority_error(report, e),
         RecoveryError::Journal(e) => {
-            selected_store_error(report, e);
-            report.retention = Retention::Unknown;
-            report.uncertain = true;
+            selected_store_error(report, args, e);
+            // Mount state is checked before the new record is saved, and
+            // before any upload or publication POST. Status reads may precede it.
+            if !matches!(
+                e.kind,
+                PublicationStoreErrorKind::LocalWork(_) | PublicationStoreErrorKind::MountStateIo
+            ) {
+                report.retention = Retention::Unknown;
+                report.uncertain = true;
+            }
         }
         RecoveryError::Preparation(e) => direct_error(report, e, false),
         RecoveryError::RemoteIntegrity(rule) => report.fail(
@@ -828,7 +953,7 @@ async fn server<T: AuthorityTransport>(
                     )
                     .await;
                 }
-                Err(error) => recovery_error(report, &error),
+                Err(error) => recovery_error(report, args, &error),
                 Ok(_) => report.fail(
                     Outcome::LocalError,
                     "authority publication requires --credential-context",
@@ -870,7 +995,7 @@ async fn server<T: AuthorityTransport>(
         let mut journal = match store.publications(euid) {
             Ok(j) => j,
             Err(e) => {
-                selected_store_error(report, &e);
+                selected_store_error(report, args, &e);
                 return;
             }
         };
@@ -914,7 +1039,7 @@ async fn server<T: AuthorityTransport>(
         let mut journal = match store.publications(euid) {
             Ok(j) => j,
             Err(e) => {
-                selected_store_error(report, &e);
+                selected_store_error(report, args, &e);
                 return;
             }
         };
@@ -996,7 +1121,7 @@ async fn server<T: AuthorityTransport>(
                 .await;
             }
         }
-        Err(error) => recovery_error(report, &error),
+        Err(error) => recovery_error(report, args, &error),
     }
 }
 fn bootstrap_seam(
@@ -1050,6 +1175,7 @@ async fn seam<T: RootStore + BinStore>(
     }
     direct(args, euid, remote, store, signer, protected, cache, report).await;
 }
+/// Checks the volume's mount state and publishes directly under the store lock.
 #[expect(
     clippy::too_many_arguments,
     reason = "direct publication preserves exact prepared bytes under the selected Store lock"
@@ -1064,15 +1190,28 @@ async fn direct<T: RootStore + BinStore>(
     cache: &mut CacheOnDrop,
     report: &mut InvocationReport,
 ) {
+    let scope = match scope(args) {
+        Ok(scope) => scope,
+        Err(error) => {
+            report.fail(Outcome::LocalError, error);
+            return;
+        }
+    };
     let mut journal = match store.publications(euid) {
         Ok(journal) => journal,
         Err(error) => {
-            selected_store_error(report, &error);
+            selected_store_error(report, args, &error);
             return;
         }
     };
     if let Err(e) = journal.select_direct(&args.volume, acknowledgement(args.selection)) {
-        selected_store_error(report, &e);
+        selected_store_error(report, args, &e);
+        return;
+    }
+    if let Some(scope) = scope
+        && let Err(error) = journal.check_no_local_work(&scope, &args.volume)
+    {
+        selected_store_error(report, args, &error);
         return;
     }
     if let Err(error) = fresh_source_checks(args) {

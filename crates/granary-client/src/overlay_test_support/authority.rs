@@ -739,6 +739,16 @@ impl Authority {
             intent::encode_receipt(receipt).unwrap(),
         )
     }
+    /// The server's refusal of a Register or Release whose row is gone, or is
+    /// held by another epoch or instance.
+    fn unheld(&self, row: Option<Receipt>, asked: Receipt) -> Option<IntentReply> {
+        match row {
+            Some(row) if row.writer == asked.writer => ((row.epoch, row.instance)
+                != (asked.epoch, asked.instance))
+                .then(|| self.superseded(row)),
+            _ => Some(self.reply(409, Some("intent-absent"), None, vec![])),
+        }
+    }
     /// Answer a Release as `state.release_answer` says.
     #[expect(
         clippy::unwrap_used,
@@ -759,6 +769,9 @@ impl Authority {
         };
         match state.release_answer {
             ReleaseAnswer::Released => {
+                if let Some(refused) = self.unheld(state.row, receipt) {
+                    return refused;
+                }
                 state.row = Some(receipt);
                 state.root.clear();
                 self.reply(
@@ -810,6 +823,9 @@ impl Authority {
                 prepared_root_id: decoded.root_id(),
             },
         };
+        if let Some(refused) = self.unheld(state.row, receipt) {
+            return refused;
+        }
         state.row = Some(receipt);
         state.root = decoded.root.to_vec();
         state
@@ -1009,14 +1025,25 @@ impl WritableAuthority for Authority {
                         None => {}
                     }
                 }
-                // A takeover grant cannot be replayed after its row is evicted.
+                // The server keeps a grant with its row: it cannot be replayed
+                // after the row is gone, or once the row has changed owner.
                 if state.row.is_none()
                     && matches!(decoded.mode, intent::OwnershipMode::Takeover { .. })
                 {
                     return Ok(self.reply(409, Some("intent-absent"), None, vec![]));
                 }
                 let request_id = GrainId::of(request.bytes());
-                if let Some(grant) = state.grants.get(&request_id) {
+                let replayed = state.grants.get(&request_id);
+                if let Some(grant) = replayed
+                    && state.row.is_some_and(|row| {
+                        (row.writer, row.epoch, row.instance)
+                            == (
+                                grant.receipt.writer,
+                                grant.receipt.epoch,
+                                grant.receipt.instance,
+                            )
+                    })
+                {
                     return Ok(self.reply(
                         200,
                         None,
@@ -1024,6 +1051,9 @@ impl WritableAuthority for Authority {
                         intent::encode_grant(*grant).unwrap(),
                     ));
                 }
+                let strict = replayed.is_some();
+                #[cfg(test)]
+                let strict = strict || state.ownership_strict;
                 #[cfg(test)]
                 if self.rule == "superseded_succession"
                     && let intent::OwnershipMode::Takeover { expected_epoch, .. } = decoded.mode
@@ -1032,10 +1062,7 @@ impl WritableAuthority for Authority {
                 {
                     return Ok(self.superseded(row));
                 }
-                #[cfg(test)]
-                if state.ownership_strict
-                    && let Some(row) = state.row
-                {
+                if strict && let Some(row) = state.row {
                     let conflict = match decoded.mode {
                         intent::OwnershipMode::Acquire { .. } => Some("intent-changed"),
                         intent::OwnershipMode::Takeover {
@@ -1062,8 +1089,7 @@ impl WritableAuthority for Authority {
                         ));
                     }
                 }
-                #[cfg(test)]
-                if state.ownership_strict
+                if strict
                     && let intent::OwnershipMode::Acquire { observed_cursor } = decoded.mode
                     && observed_cursor != state.cursor
                 {

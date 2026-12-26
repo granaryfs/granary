@@ -102,6 +102,19 @@ pub(crate) fn path_limit_diagnostic(
     }
 }
 
+/// Appends the recorded TLS pins using the spelling accepted by `--pin`.
+pub(crate) fn write_recorded_tls_pins(diagnostic: &mut String, pins: &[SpkiPin]) {
+    use std::fmt::Write as _;
+
+    for pin in pins {
+        let _ = write!(
+            diagnostic,
+            "\n  TLS pin {}",
+            granary_net::config::render_tls_pin(pin)
+        );
+    }
+}
+
 /// Renders a writable store refusal with safe recorded values and a retry or remedy.
 pub(crate) fn writable_store_diagnostic<'a>(
     error: &granary_client::WritableStartError,
@@ -111,7 +124,6 @@ pub(crate) fn writable_store_diagnostic<'a>(
 ) -> Option<String> {
     use granary_client::WritableStartError;
     use granary_client::publication_config::publication_scope;
-    use granary_net::config::render_tls_pin;
     use std::fmt::Write as _;
 
     if error.name() == "path bounds" {
@@ -151,9 +163,7 @@ pub(crate) fn writable_store_diagnostic<'a>(
             diagnostic,
             "\nThese values were recorded in this store by an earlier use.\n  Endpoint {endpoint}"
         );
-        for pin in *pins {
-            let _ = write!(diagnostic, "\n  TLS pin {}", render_tls_pin(pin));
-        }
+        write_recorded_tls_pins(&mut diagnostic, pins);
         let _ = write!(diagnostic, "\n  Credential context {}", context.as_str());
     }
     diagnostic.push_str("\nFor a deliberate change, use a new store directory and keep this one.");

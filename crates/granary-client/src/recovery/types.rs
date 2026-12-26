@@ -215,6 +215,17 @@ pub trait PublicationJournal: GrainSource {
         scope: &Scope,
         volume: &VolumeName,
     ) -> Result<Option<Submission>, PublicationStoreError>;
+    /// Load the selected record before starting a publication. A plain store
+    /// also checks mount state if a new publication can replace the record.
+    /// # Errors
+    /// Selection, mount-state refusal or persistence failure.
+    fn load_for_begin(
+        &mut self,
+        scope: &Scope,
+        volume: &VolumeName,
+    ) -> Result<Option<Submission>, PublicationStoreError> {
+        self.load(scope, volume)
+    }
     /// Begin without overwriting an unresolved publication in any scope.
     /// # Errors
     /// Ownership, identity, format or persistence failure.
@@ -321,6 +332,18 @@ impl PublicationJournal for PublicationStore<'_> {
         v: &VolumeName,
     ) -> Result<Option<Submission>, PublicationStoreError> {
         self.load(s, v)
+    }
+    /// Checks mount state before advancing the generation for a new publication.
+    fn load_for_begin(
+        &mut self,
+        scope: &Scope,
+        volume: &VolumeName,
+    ) -> Result<Option<Submission>, PublicationStoreError> {
+        self.load_selected(
+            scope,
+            volume,
+            crate::publication_store::LoadSelection::Begin,
+        )
     }
     fn begin(&mut self, r: &Submission) -> Result<(), PublicationStoreError> {
         self.begin(r)

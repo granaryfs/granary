@@ -11,9 +11,10 @@ use super::{
     is_unstarted_takeover, now, refused, retire_displaced_release,
 };
 use crate::observe::{RecoverEvent, recover};
+use crate::publication_store::{LocalWorkRefusal, PublicationStoreError};
 use granary_core::root::VolumeName;
 use granary_core::{hash::GrainId, retained_submission::Scope};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
 
 /// A boundary commit requires recovery even if its refresh is already registered.
 fn boundary_unrefreshed(landed: &crate::overlay_store::LandedJournal) -> Option<bool> {
@@ -604,8 +605,7 @@ impl<P: OverlayIo> WritableStore<P> {
         }
         let journal = crate::overlay_store::journal_condition(&mut self.io, &self.area)?;
         let clean = journal.as_ref().is_none_or(|(_, clean)| *clean);
-        let live = intent::decode_receipt(&self.carrier.current)
-            .is_ok_and(|receipt| matches!(receipt.state, ReceiptState::Live { .. }));
+        let live = live(&self.carrier);
         Ok(match record {
             Some(r) if !r.is_complete() => RecoveryRule::ResumeRecovery,
             Some(r)
@@ -635,7 +635,7 @@ impl<P: OverlayIo> WritableStore<P> {
                 RecoveryRule::Release
             }
             _ if !clean => RecoveryRule::DirtyJournal,
-            _ if !live && !self.has_unresolved_ordinary_registration() => RecoveryRule::Nothing,
+            _ if !registration_owed(&self.carrier) => RecoveryRule::Nothing,
             _ => RecoveryRule::Classify,
         })
     }
@@ -878,5 +878,216 @@ impl<P: OverlayIo> WritableStore<P> {
             self.persist(next)?;
         }
         Ok(())
+    }
+}
+
+/// Whether the current receipt is of a live registration. The selected receipt
+/// does not count: it stays live after a finished recovery of a lost writer.
+fn live(carrier: &Carrier) -> bool {
+    intent::decode_receipt(&carrier.current)
+        .is_ok_and(|receipt| matches!(receipt.state, ReceiptState::Live { .. }))
+}
+
+/// Whether the carrier holds a registration that recovery must still settle.
+fn registration_owed(carrier: &Carrier) -> bool {
+    live(carrier) || super::unresolved_ordinary(carrier)
+}
+
+/// Whether a takeover is not settled, of a live or a released registration. An
+/// expired one stays unsettled until a mount or a recovery has run.
+fn taking_over(carrier: &Carrier) -> bool {
+    carrier.pending.iter().any(|pending| {
+        pending.operation == Operation::Ownership
+            && !pending.terminal
+            && intent::decode_ownership(&pending.body)
+                .is_ok_and(|request| matches!(request.mode, OwnershipMode::Takeover { .. }))
+    })
+}
+
+/// Whether a consented takeover of a lost writer's live registration ended
+/// without a grant, or was displaced after its grant, and was not replaced. The server may still hold the lost
+/// change, and only another consented recovery publishes it. Fence 2 says that
+/// the server no longer has the registration.
+fn given_up(carrier: &Carrier) -> bool {
+    matches!(carrier.phase, Phase::Unowned | Phase::Fenced)
+        && carrier.fence != 2
+        && carrier.pending.iter().any(|pending| {
+            pending.operation == Operation::Ownership
+                && pending.terminal
+                && intent::decode_ownership(&pending.body).is_ok_and(|request| {
+                    matches!(
+                        request.mode,
+                        OwnershipMode::Takeover {
+                            state: ReceiptState::Live { .. },
+                            recovery_ack: true,
+                            ..
+                        }
+                    )
+                })
+        })
+}
+
+/// Refuse to begin a publication over unfinished work in the volume's mount
+/// state at `area`. A cut publication would stop the recovery of that work.
+/// Settles the area's directory entries first, and writes nothing else.
+/// # Errors
+/// [`LocalWorkRefusal`] for unfinished, damaged or foreign mount state, and an
+/// I/O failure. Each names the file or folder being checked.
+pub(crate) fn check_no_local_work(
+    io: &mut impl OverlayIo,
+    faults: &FaultControl,
+    area: &Path,
+    scope: &Scope,
+    volume: &VolumeName,
+) -> Result<(), PublicationStoreError> {
+    let [ownership, writer, journal, staging] =
+        ["ownership", "writer", "journal", "staging"].map(|name| area.join(name));
+    match io.directory(area) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(local_work_error(area, error)),
+    }
+    crate::overlay_store::settle_area_at(io, faults, area)
+        .map_err(|(path, error)| local_work_error(&path, error))?;
+    let Some(length) = file_length(io, &ownership)? else {
+        if file_length(io, &journal)?.is_some() {
+            return Err(LocalWorkRefusal::Damaged.at(&ownership, "missing"));
+        }
+        // Without a journal, no export can be settled.
+        unmerged_settled(io, area, None)?;
+        let record = match file_length(io, &writer)? {
+            Some(_) => Some(
+                crate::overlay_store::read_writer(io, &writer)
+                    .map_err(|error| local_work_error(&writer, error))?,
+            ),
+            None => None,
+        };
+        if record
+            .as_ref()
+            .is_some_and(|record| record.volume != *volume)
+        {
+            return Err(LocalWorkRefusal::Damaged.at(&writer, "written for another volume"));
+        }
+        // A first start can end here too.
+        if crate::overlay_store::is_unused_area(io, area, record.as_ref())
+            .map_err(|error| local_work_error(area, error))?
+        {
+            return Ok(());
+        }
+        let refusal = match record {
+            Some(record) if record.ceiling > 0 => LocalWorkRefusal::OwnershipMissing {
+                writer: record.writer,
+            },
+            _ => LocalWorkRefusal::Damaged,
+        };
+        return Err(refusal.at(&ownership, "missing"));
+    };
+    let record = crate::overlay_store::read_writer(io, &writer)
+        .map_err(|error| local_work_error(&writer, error))?;
+    let carrier = super::read_unbound_carrier(io, &ownership, length)
+        .map_err(|error| local_work_error(&ownership, error))?;
+    // Mount and recovery verify signatures. Check the carrier's other bindings
+    // first so that damage takes precedence over a pin change.
+    super::check_carrier(&carrier, &carrier.scope, volume, &record, |_, _| true)
+        .map_err(|error| local_work_error(&ownership, error))?;
+    let Scope {
+        authority_base,
+        credential_context,
+        pins,
+    } = scope;
+    if &carrier.scope.authority_base != authority_base
+        || &carrier.scope.credential_context != credential_context
+    {
+        return Err(LocalWorkRefusal::Damaged.at(&ownership, "written for another scope"));
+    }
+    if &carrier.scope.pins != pins {
+        return Err(LocalWorkRefusal::OtherPins {
+            recorded: Box::new(carrier.scope),
+            writer: carrier.writer,
+        }
+        .at(&ownership, "written with other TLS pins"));
+    }
+    let unstaged = io
+        .entries(&staging)
+        .map_err(|error| local_work_error(&staging, error))?
+        .is_empty();
+    let mut clean = true;
+    let mut journal_bytes = None;
+    if file_length(io, &journal)?.is_some() {
+        let bytes = crate::overlay_store::read_journal(io, &journal)
+            .map_err(|error| local_work_error(&journal, error))?;
+        clean = crate::overlay_store::scan_journal_clean(&bytes, &record)
+            .map_err(|error| local_work_error(&journal, error))?
+            .1
+            && unstaged;
+        journal_bytes = Some(bytes);
+    } else if !unstaged {
+        return Err(LocalWorkRefusal::Damaged.at(&journal, "missing beside staging files"));
+    }
+    // Exports that no recovery has settled are unfinished, not damaged.
+    clean &= unmerged_settled(io, area, journal_bytes.as_deref())?;
+    let writer = carrier.writer;
+    let taking_over = taking_over(&carrier);
+    // First, because a displaced carrier can also hold a live registration,
+    // and only consent finishes it.
+    if given_up(&carrier) && !taking_over {
+        Err(LocalWorkRefusal::GivenUp { writer }
+            .at(area, "a takeover of a lost writer was not finished"))
+    } else if !clean || registration_owed(&carrier) || taking_over {
+        Err(LocalWorkRefusal::Unfinished { writer }.at(area, "unfinished work"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether all exports in the area's `unmerged` folder are settled. Damaged
+/// exports, and exports without a journal, are refused as damage.
+fn unmerged_settled(
+    io: &mut impl OverlayIo,
+    area: &Path,
+    journal: Option<&[u8]>,
+) -> Result<bool, PublicationStoreError> {
+    let folder = area.join("unmerged");
+    match crate::overlay_store::check_unmerged(io, area, journal) {
+        Ok(()) => Ok(true),
+        Err(crate::OverlayError::Refused(
+            "unmerged current disposition evidence"
+            | "unmerged pair pending retirement"
+            | "unmerged unresolved disposition",
+        )) => Ok(false),
+        Err(crate::OverlayError::Refused("unmerged custody deadline")) => Err(local_work_error(
+            &folder,
+            crate::OverlayError::Io(std::io::ErrorKind::TimedOut.into()),
+        )),
+        Err(error) => Err(local_work_error(&folder, error)),
+    }
+}
+
+/// The length of a mount state file, or `None` if it is missing.
+fn file_length(io: &mut impl OverlayIo, path: &Path) -> Result<Option<u64>, PublicationStoreError> {
+    io.length(path)
+        .map_err(|error| local_work_error(path, error))
+}
+
+/// Reports OS errors other than missing or wrong-type paths and symlink loops
+/// as I/O failures. Overlay custody refusals have no OS code and report damage.
+fn local_work_error(path: &Path, error: impl Into<CoordinationError>) -> PublicationStoreError {
+    match error.into() {
+        CoordinationError::Overlay(crate::OverlayError::Io(error))
+            if error.kind() == std::io::ErrorKind::TimedOut
+                || error.raw_os_error().is_some_and(|code| {
+                    !matches!(
+                        code,
+                        libc::ENOENT | libc::ENOTDIR | libc::EISDIR | libc::ELOOP
+                    )
+                }) =>
+        {
+            PublicationStoreError {
+                path: path.to_owned(),
+                reason: error.to_string(),
+                kind: crate::PublicationStoreErrorKind::MountStateIo,
+            }
+        }
+        error => LocalWorkRefusal::Damaged.at(path, error),
     }
 }

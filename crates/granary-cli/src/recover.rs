@@ -732,4 +732,6 @@ fn local(args: &RecoverArgs, euid: u32) -> Result<Option<(Store, OverlayDisk)>, 
 }
 
 #[cfg(test)]
+pub(crate) use tests::assert_recovery_arguments;
+#[cfg(test)]
 mod tests;
