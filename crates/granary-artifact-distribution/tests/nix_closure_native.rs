@@ -19,7 +19,7 @@
 //!     native_release_publishes_and_reads_back -- --ignored --nocapture
 //! ```
 //!
-//! The output directory must be fresh. The test leaves the stage, checked
+//! The output directory must be fresh and the volume empty. The test leaves the stage, checked
 //! binary cache, and report.json there. The report includes the fields for
 //! the pilot receipt. One pinned mount observes the signed root and manifest
 //! root from the landed report, then compares the exact served tree with the
@@ -34,7 +34,7 @@ fn var(name: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs qualified Nix, a signed realized closure and a Linux legacy GranaryFS venue with FUSE"]
+#[ignore = "needs qualified Nix, a signed realized closure, an empty volume and a Linux legacy GranaryFS venue with FUSE"]
 fn native_release_publishes_and_reads_back() {
     use granary_artifact_distribution::nix_release::release::DESCRIPTOR_FILE;
     use granary_bench::json::Json;

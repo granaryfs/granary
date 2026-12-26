@@ -455,6 +455,14 @@ def raise_walk_error(error):
     raise error
 
 
+def previous_root(results, sequence):
+    """The root id of the version before `sequence`, as `--expect-root` takes it."""
+    if sequence == 1:
+        return "none"
+    report = json.loads((results / f"publish-{sequence - 1}.json").read_text())
+    return report["completion"]["id"]
+
+
 def prepare_release(args, private, work, label, sequence, connection, lifetime, asset_key,
                     verifier, digest_tool):
     stage = private / f"stage-{label}"
@@ -468,7 +476,8 @@ def prepare_release(args, private, work, label, sequence, connection, lifetime, 
     (stage / "nested" / "index.html").write_text("directory sentinel")
     seed = private / "publisher"
     stdout = run(args.gran, "publish", private / "writer", stage, "artifact-releases",
-                 "--publish-mode", "legacy-server", "--key-seed", seed, "--json", *connection)
+                 "--publish-mode", "legacy-server", "--key-seed", seed, "--json",
+                 "--expect-root", previous_root(args.results, sequence), *connection)
     report, = [json.loads(line) for line in stdout.splitlines() if line.startswith(b'{"schema_version"')]
     require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
             "fixture publication did not land")

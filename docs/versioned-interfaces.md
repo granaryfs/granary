@@ -190,8 +190,8 @@ two independently configured real providers has been rehearsed.
 
 `gran publish --json` emits one final report object for every route,
 carrying `schema_version` 1. When the outcome is `landed`, it carries the
-completion's sequence and signed root (`id`), and its manifest root when
-that decodes (it may be null). A successful exit alone does not establish a
+completion's sequence and signed root (`id`), and its manifest root and the
+root it replaced when they decode (they may be null). A successful exit alone does not establish a
 completion: `abandon` succeeds with outcome `abandoned` and no completion.
 Only `outcome == "landed"` proves a publication, as the Nix reader checks
 (`InvocationReport::json`, `Winner` and `Outcome` in

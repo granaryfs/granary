@@ -359,7 +359,8 @@ def apt_download(options, work, version, expected):
 def publish_view(args, work, private, stack, conn, stage, sequence, name, scope, evidence):
     seed = private / "publisher"
     output = run(args.gran, "publish", private / "writer", stage, "artifact-releases",
-                 "--publish-mode", "legacy-server", "--key-seed", seed, "--json", *conn)
+                 "--publish-mode", "legacy-server", "--key-seed", seed, "--json",
+                 "--expect-root", lab["previous_root"](args.results, sequence), *conn)
     report, = [json.loads(line) for line in output.splitlines() if line.startswith(b'{"schema_version"')]
     require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
             "native fixture did not land")

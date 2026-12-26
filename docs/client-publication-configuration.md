@@ -20,6 +20,13 @@ preflight followed by bootstrap `unknown-volume` refuses without a root PUT.
 | `--client-key FILE` | Nonempty native filesystem path; every occurrence is checked; last wins. |
 | `--credential-context NAME` | Exact UTF-8 ASCII `[A-Za-z0-9._-]{1,255}`; every occurrence is checked; last wins. |
 | `--publisher-key KEY` | Exactly `ed25519:` followed by 64 lowercase hex digits; nonzero; each occurrence adds a key to the explicit set. |
+| `--expect-root ID` | `none`, or a root id as `blake3:` followed by 64 lowercase hex digits. The version your source was made from. |
+| `--replace` | No value. Replace the newest version, whatever it holds. |
+
+`--expect-root` and `--replace` say which version a new publication may replace;
+see [Publishing to a volume that has a version](#publishing-to-a-volume-that-has-a-version).
+They work on every route. Giving both, repeating `--expect-root` with different
+values, or giving either option with `--abandon` is a usage error (exit 2).
 
 New options refuse missing and flag-shaped values. Existing options retain their
 value-consumption rules. Unknown publish options use a fixed diagnostic without
@@ -29,8 +36,8 @@ layer. Repeated `--pin` values accumulate and replace the entire `GRANARY_TLS_PI
 fallback. An absent pin option permits that fallback; an empty or blank fallback
 refuses. The transport verifier's eight-input-entry cap applies before deduplication.
 
-Certificate and key must be supplied together. Each new option is server-only and
-refuses `--direct-s3`. Context without a pair and a pair without context are valid
+Certificate and key must be supplied together. The first four options in the table
+are server-only and refuse `--direct-s3`. Context without a pair and a pair without context are valid
 configuration. Missing/invalid new values, half pairs, and static direct-S3 conflicts
 are usage refusals (exit 2). Publisher trust omitting the loaded signing public key,
 endpoint userinfo, and publisher keys on a selected direct seam are local configuration
@@ -124,7 +131,7 @@ key. See [`PublisherTrust::build`](../crates/granary-client/src/publication_conf
 the listed keys. See [`reconcile::parse`](../crates/granary-cli/src/overlay_discard/reconcile.rs)
 and [`PublisherTrust::read_keys`](../crates/granary-client/src/publication_config.rs).
 
-For an authority publication and a read of its file, use the same public key
+For a first authority publication and a read of its file, use the same public key
 as `--publisher-key` for publishing and `--root-key` for reading. Here
 `$PUBLISHER_KEY` is the public key for `$KEY_SEED`.
 
@@ -156,14 +163,13 @@ To move a volume to a new key, keep this order:
 A saved whole-tree publication lands only on the version it was started on. If a
 writable mount published meanwhile, step 2 cannot finish it, and you give it up;
 see [When another version arrives first](#when-another-version-arrives-first).
-Older clients replaced the newer version instead. If one of them finished such a
-publication, compare the newest version with the version before it, and publish
-what is missing. The older version stays readable with `--seq`.
 
-Step 3 lists both public keys, so that the client can verify the old version:
+Step 3 lists both public keys, so that the client can verify the old version.
+`$ROOT_ID` is the root ID of that version, which your source was made from:
 
 ```sh
-gran publish "$STORE" "$SOURCE" "$VOLUME" --new --publish-mode authority \
+gran publish "$STORE" "$SOURCE" "$VOLUME" --new --expect-root "$ROOT_ID" \
+  --publish-mode authority \
   --endpoint "$ENDPOINT" --pin "$TLS_PIN" --credential-context "$CONTEXT" \
   --client-cert "$CLIENT_CERT" --client-key "$CLIENT_KEY" --key-seed "$NEW_KEY_SEED" \
   --publisher-key "$PUBLISHER_KEY" --publisher-key "$NEW_PUBLISHER_KEY"
@@ -203,8 +209,11 @@ Selection happens under the original Store's exclusive lock before routing or
 source work. An ordinary invocation resumes the exact live record; a Complete
 record repeats reporting and advisory repair without another POST. Retained
 state requires the original store, exact endpoint spelling, context and pins.
-Source absence or changes do not imply a new publication. Use `-` for the unused
-source operand on resume or abandonment. Direct routes also check live state
+When the record is Complete and its root verifies, the report says that the
+source was not read: on stderr, or in `diagnostic` with `--json`. The text report
+also gives the command with `--new --expect-root` that publishes a source made from
+that version. Source absence or changes do not imply a new publication. Use `-`
+for the unused source operand on resume or abandonment. Direct routes also check live state
 across all scopes and refuse every incomplete publication.
 
 `--recover ID` must name the exact live publication; it authorizes another read
@@ -254,9 +263,9 @@ guide says to keep the volume read-only, that also applies to a fresh store.
 
 After a recovery, publish with `--new`: a recovery can leave its own finished
 publication in the store, and a rerun without `--new` does not publish your source.
-A new publication replaces the newest version, and the recovery itself can have
-published that one. Bring your source up to date first, or its changes are missing from
-the new version. That applies to a fresh store too.
+Recovery can publish a version of its own. Bring your source up to date first
+and use `--expect-root` to name the version you incorporated. That applies to a
+fresh store too.
 
 A clean unmount leaves nothing unfinished. Exported files in the overlay's
 `unmerged` folder that a recovery has settled do not stop a publication; damaged or
@@ -268,8 +277,45 @@ this check then does not notice it. It does not
 notice a missing journal either, if nothing else in the store, such as a staging file,
 shows unfinished work.
 
-An older client did not make this check. See
-[what to check after an older client](operating-disk-loss-recovery.md#after-an-older-client).
+## Publishing to a volume that has a version
+
+A publication replaces the whole tree of the volume. The new version contains
+only the files in your source. To start a publication on a volume that already
+has a version, say which version it may replace.
+
+| Option | The publication starts when |
+|---|---|
+| none, or `--expect-root none` | the volume is empty |
+| `--expect-root blake3:…` | the newest version has this root id |
+| `--replace` | any verified starting version, including an empty volume |
+
+Otherwise it stops with exit 4 before it reads the source. The message gives the
+sequence number and root id of the newest version, or says that the volume has
+no version.
+
+Use `--expect-root` when your source was made from an earlier version. Each
+successful publication prints its root id: `id=` on the authority route, the
+`root` line on the direct routes, and `completion.id` with `--json`. A build job
+should save the root id of the version it started from, and give that id when it
+publishes. It should not ask for the newest id just before it publishes, because
+that id can belong to a version the build has never seen. Use `--replace` only if
+the source is the complete new content, whatever the volume holds.
+
+```sh
+gran publish "$STORE" "$SOURCE" "$VOLUME" --new --expect-root "$ROOT_ID" \
+  --endpoint "$ENDPOINT" --pin "$TLS_PIN" --credential-context "$CONTEXT" \
+  --client-cert "$CLIENT_CERT" --client-key "$CLIENT_KEY" --key-seed "$KEY_SEED"
+```
+
+On the authority route, the store keeps the last publication, and a rerun without
+`--new` reports it again. So the second and later publications from one store need
+`--new`.
+
+A saved publication continues only on the version it was started on, also with
+`--replace`. If `--expect-root` names another version than that one, the command
+stops with exit 4 and names the saved publication and its starting version.
+
+The client enforces these options. Use a client that supports them on every publisher.
 
 ## When another version arrives first
 
@@ -280,8 +326,8 @@ place. A new log epoch without a new version does not stop a publication.
 
 | When the other version is noticed | Exit | What to do |
 |---|---|---|
-| Before anything is saved | 4 | Update the source from the new version and publish it again. |
-| After the publication is saved, and no attempt can land any more | 4 | Follow the printed command to give it up, adding `--acknowledge-may-land` yourself. Then update the source and publish it, with `--new` if `--abandon` reports that the publication may still land. |
+| Before anything is saved | 4 | Update the source from the new version and run the printed command with `--expect-root`. |
+| After the publication is saved, and no attempt can land any more | 4 | Follow the printed command to give it up, adding `--acknowledge-may-land` yourself. Then update the source and run the printed command with `--expect-root`. Add `--new` if `--abandon` reports that the publication may still land. |
 | After the publication is saved, and an attempt may have landed | 5 | Check with `--recover ID`. It reports the landing if there was one. |
 | In the answer to the last attempt of a run | 3 | Run the printed recovery command to check what landed. A plain rerun may exit with 5. The run itself exits with 5 instead if it cannot read what holds the place, and with 6 if what it reads does not match the answer. |
 
@@ -289,24 +335,27 @@ Every row gives the next commands with the values from your call. The commands
 leave out consent flags. If an argument cannot be shown safely on one line,
 the message identifies the input to supply.
 
-The message names the sequence number and root ID of the new version, except in
-these cases:
+When the message names the sequence number and root ID of the new version, use
+that ID for `--expect-root`. Some refusals need another step to identify the
+version.
 
 - The exit-3 message does not name the new version. In any of the saved
   publication cases, a plain rerun can exit with 5 before checking the newest
   version. The printed `--recover` command names it if recovery verifies that
   it overtook the saved publication.
 - When the volume has no version any more, there is none to name.
-- The direct routes save nothing, so they have only the first row. When the other
-  version arrives during their last write, they report a lost race with exit 4
-  and do not name it.
+- The direct routes save no publication record. If another writer takes the
+  sequence during the final write, the call exits 4. It reads the newest version
+  and names it if it can verify it. After updating your source, run the printed
+  command with that version's `--expect-root`. If the read cannot verify the
+  newest version, check the endpoint and signing key before trying again.
 
 `--abandon` reads only the saved answers. It can therefore report that a refused
 publication may still land, although `gran publish` saw another version in its
 place. The next publication then needs `--new`.
 
-An older client may have saved the same tree again on top of a newer version.
-This client never sends that attempt. `--recover ID` still finds it if it landed.
+Recovery can report an attempt that already landed, including from a saved
+publication with several candidates.
 
 ## Recovery and local abandonment
 
@@ -326,7 +375,7 @@ gran publish /absolute/store - vol --endpoint https://server --pin sha256/... \
 
 Abandonment requires endpoint, pins, context, volume, ID and the separate
 `--acknowledge-may-land` flag. It loads no signer or credential files and creates
-no runtime or transport. It rejects direct-S3, cache and wire-output options.
+no runtime or transport. It rejects direct-S3, cache, wire-output and replacement options.
 It accepts changed pins, reports their difference, and preserves all candidates
 in the store-provided archive. Complete cannot be abandoned. Archive retries are
 idempotent. Recovery stops locally; publication may still land. If the saved
@@ -349,14 +398,17 @@ exit 2; operators relying on exit 1 for parse failures must update their scripts
 | 1 | Local configuration, custody, preparation, persistence or output failure |
 | 2 | Usage error |
 | 3 | Pending: bounded work stopped |
-| 4 | Refused: named refusal, incompatible retained selection, or unfinished mount or recovery work in the store |
+| 4 | Refused: named refusal, incompatible retained selection, unfinished mount or recovery work in the store, or a version the call cannot replace |
 | 5 | Unresolved: explicit recovery, capacity, missing-content or direct uncertainty |
 | 6 | BackendError: unusable peer response, a failed remote store call (on either route) or remote verification evidence |
 
 Authority success prints `published <volume> seq=<seq> id=<root-id>
-publication=<publication-id> route=authority evidence=<receipt|chain>`.
+publication=<publication-id> route=authority evidence=<receipt|chain>
+replaced=<root-id|none>`.
 Direct success retains `published <volume> seq <seq> epoch <root-epoch>` and
-summary lines; server-seam success appends `route=server-seam`.
+summary lines; server-seam success appends `route=server-seam`. Then come the
+lines `root <root-id>` and `replaced <root-id|none>`. `replaced` is the version
+that this one replaced, or `none` for the first version of the volume.
 The direct and server-seam summary lines include the ID of the sheaf (the
 commit record), which links to the previous commit if there is one.
 
@@ -386,14 +438,14 @@ Schema v1 always includes these fields; unavailable values are explicit nulls:
 | `outcome`, `exit_code`, `uncertain`, `retention` | typed outcome; code above; unchanged publication uncertainty; none/live/archive/unknown |
 | `routing_evidence`, `response` | checked `{status,token,kind}` or null; registered tokens only |
 | `diagnostic`, `next_action` | sanitized diagnostic; `{action,publication_id}` remedy or null |
-| `completion` | `{seq,id,manifest_root,root_epoch,evidence,receipt}` or null; the authority receipt is a genuine `{epoch,position}` or null |
+| `completion` | `{seq,id,manifest_root,root_epoch,evidence,receipt,replaced}` or null; the authority receipt is a genuine `{epoch,position}` or null; `replaced` is the root id of the replaced version, `"none"` for a first version, or null |
 | `archive`, `pin_difference` | store-provided locator; `{retained,configured}` public pin bytes as hex or null |
 | `cache`, `hint` | `{result,reason}` with written/skipped/failed/not-configured/not-attempted results |
 | `metrics` | invocation response bytes; direct publication counters or null historical publication costs |
 
 The authority receipt's epoch and position identify the log entry.
-Root epoch and manifest are decoded from the actual winning root and remain
-null if decoding fails. Exact root/answer bytes, private material and raw
+Root epoch, manifest and the replaced version are decoded from the actual
+winning root and remain null if decoding fails. Exact root/answer bytes, private material and raw
 provider diagnostics are never output.
 
 ## Completion and advisory repair

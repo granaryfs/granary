@@ -15,8 +15,8 @@ use std::process::ExitCode;
 
 use granary_artifact_distribution::nix_release::cli::{AcceptedOptions, ReleaseOptions, into_text};
 use granary_artifact_distribution::nix_release::gran_publish::{
-    Connection, GranHost, GranProcess, GranPublisher, LandedRelease, PublishConfig, StreamOutput,
-    validate_key_seed, validate_publisher_key,
+    Connection, GranHost, GranProcess, GranPublisher, LandedRelease, PublishConfig, Replace,
+    StreamOutput, validate_key_seed, validate_publisher_key,
 };
 use granary_artifact_distribution::nix_release::narinfo::TrustedPublicKey;
 use granary_artifact_distribution::nix_release::stoppable_nix::{
@@ -38,7 +38,11 @@ const USAGE: &str = "\
 Usage: granary-artifact-nix-release --nix-bin DIR --gran PATH --writer-dir DIR --volume NAME
        --key-seed FILE --publisher-key ed25519:HEX --endpoint URL --pin sha256/PIN
        --root /nix/store/PATH --trusted-public-key NAME:BASE64 --output-dir NEW_DIR
+       [--expect-root blake3:HEX|none | --replace]
 
+The volume must be empty, or say which version this release may replace:
+--expect-root names the version it was built on, --replace replaces the newest
+version whatever it holds. gran makes the check just before it publishes.
 Repeat --root, --pin and --trusted-public-key as needed. --nix-bin is a
 directory whose nix and nix-store resolve, after following symlinks, into
 the qualified Nix in the Nix store (for example
@@ -66,9 +70,10 @@ const OPTIONS: AcceptedOptions = AcceptedOptions {
         "--publisher-key",
         "--endpoint",
         "--output-dir",
+        "--expect-root",
     ],
     repeated: &["--pin"],
-    switches: &[],
+    switches: &["--replace"],
     unknown: "unknown release option. See --help",
 };
 
@@ -78,6 +83,7 @@ struct Args {
     gran: PathBuf,
     writer_dir: PathBuf,
     volume: VolumeName,
+    replace: Replace,
     key_seed: PathBuf,
     publisher: String,
     connection: Connection,
@@ -90,6 +96,7 @@ impl Args {
     fn parse(raw: Vec<OsString>) -> Result<Self, String> {
         let mut options = ReleaseOptions::parse(raw, &OPTIONS)?;
         let pins = options.take_repeated("--pin");
+        let replace = parse_replace(&mut options)?;
         let mut need = |name| options.take_required(name);
         let endpoint = into_text("--endpoint", need("--endpoint")?)?;
         let connection = Connection::new(endpoint, pins)?;
@@ -110,6 +117,7 @@ impl Args {
             },
             writer_dir: need("--writer-dir")?.into(),
             volume,
+            replace,
             key_seed: need("--key-seed")?.into(),
             publisher,
             connection,
@@ -117,6 +125,23 @@ impl Args {
             roots: options.roots,
             trusted_public_keys: options.trusted_public_keys,
         })
+    }
+}
+
+/// Parses which version the release may replace: none, unless an option names
+/// one. It is parsed here because gran sees the option only after the whole
+/// closure was copied.
+fn parse_replace(options: &mut ReleaseOptions) -> Result<Replace, String> {
+    match (
+        options.take("--expect-root"),
+        options.has_switch("--replace"),
+    ) {
+        (Some(_), true) => Err("--expect-root conflicts with --replace".into()),
+        (Some(root), false) => {
+            Replace::parse_expected(&into_text("--expect-root", root)?).map_err(str::to_owned)
+        }
+        (None, true) => Ok(Replace::Newest),
+        (None, false) => Ok(Replace::Expected(None)),
     }
 }
 
@@ -240,6 +265,7 @@ where
         writer_dir: args.writer_dir,
         release_dir: out.join("release"),
         volume: args.volume,
+        replace: args.replace,
         key_seed: args.key_seed,
         publisher_key: args.publisher,
         connection: args.connection,

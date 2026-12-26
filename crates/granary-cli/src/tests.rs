@@ -435,6 +435,7 @@ fn publish_refuses_set_id_credentials_before_opening_store_or_creating_seed() {
         configuration: crate::publish_config::PublishConfiguration::default(),
         mode: crate::publication::PublishMode::Auto,
         selection: crate::publication::Selection::Ordinary,
+        replace: crate::publication::Replace::Unstated,
         words: crate::publication::PublishWords::default(),
         json: false,
         tls_pins: None,
@@ -1396,11 +1397,9 @@ fn production_source() -> &'static str {
     SOURCE
 }
 
-/// A [`PublishSummary`] with every field at an inert default —
-/// `report_publish`'s two conditional lines (`hint_written`,
-/// `cache_write_skipped`) are what these tests vary; nothing else
-/// about the summary matters to them.
-fn dummy_publish_summary(hint_written: bool) -> PublishSummary {
+/// Builds a [`PublishSummary`] with the given `hint_written` and fixed
+/// placeholder values in every other field.
+pub(crate) fn dummy_publish_summary(hint_written: bool) -> PublishSummary {
     PublishSummary {
         seq: 1,
         epoch: 1,

@@ -332,7 +332,7 @@ def main():
             (linked / "linked").symlink_to("target")
             raw = run(args.gran, "publish", private / "writer", linked, "artifact-releases",
                       "--publish-mode", "legacy-server", "--key-seed", private / "publisher",
-                      "--json", *conn)
+                      "--json", "--expect-root", lab["previous_root"](args.results, 3), *conn)
             report, = [json.loads(line) for line in raw.splitlines() if line.startswith(b'{"schema_version"')]
             require(report["outcome"] == "landed" and report["completion"]["seq"] == 3,
                     "fixture with symlink did not land")

@@ -5143,6 +5143,12 @@ propagation_run() {
   seq_next=$((seq_n + 1))
   echo "  seq      : n=$seq_n (from $STACK_STATE/publish.log, by pattern), workload at n+1=$seq_next"
 
+  # The delta is made from v_n, so its publish names v_n's root.
+  local root_n
+  root_n="$(sed -n 's/^root \(blake3:[0-9a-f]\{64\}\)$/\1/p' "$STACK_STATE/publish.log")"
+  [ "${#root_n}" -eq 71 ] \
+    || die "$STACK_STATE/publish.log does not name exactly one published root (got [$root_n])"
+
   # ------------------------------------------------ the MEASURED server
   start_measured_server "$STACK_STATE" "$HARNESS_STATE" "$RUN_ID" "$H/server.json"
   assert_distinct_endpoints "$STACK_ENDPOINT" "$MEASURED_ENDPOINT"
@@ -5460,7 +5466,7 @@ propagation_run() {
   run_measured "publisher" "$H/publisher.json" "$OUT/publish.out" "$OUT/publish.err" 0 \
     env "HOME=$STACK_STATE" "$RUN_GRAN" publish \
       "$STACK_STATE/store" "$SRC" "$RUN_VOLUME" \
-      --publish-mode legacy-server \
+      --publish-mode legacy-server --expect-root "$root_n" \
       --endpoint "$MEASURED_ENDPOINT" --pin "$RUN_PIN" \
       --key-seed "$STACK_STATE/publish.key" \
       --wire-snapshot "$H/publisher.json" --wire-run-id "$RUN_ID" --wire-role "publisher"

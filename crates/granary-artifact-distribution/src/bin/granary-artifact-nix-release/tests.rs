@@ -95,6 +95,35 @@ fn cli_requires_explicit_values_and_accepts_repeated_flags() {
             .collect();
         assert!(Args::parse(args).unwrap_err().contains(reason));
     }
+    assert_eq!(parsed.replace, Replace::Expected(None));
+    let root = GrainId::of(b"root");
+    let id = root.to_string();
+    for (extra, expected) in [
+        (vec!["--replace"], Ok(Replace::Newest)),
+        (vec!["--expect-root", "none"], Ok(Replace::Expected(None))),
+        (
+            vec!["--expect-root", &id],
+            Ok(Replace::Expected(Some(root))),
+        ),
+        (
+            vec!["--expect-root", "blake3:00"],
+            Err("expected none or blake3:"),
+        ),
+        (
+            vec!["--expect-root", &id, "--replace"],
+            Err("--expect-root conflicts with --replace"),
+        ),
+    ] {
+        let args = flags()
+            .into_iter()
+            .chain(extra.into_iter().map(OsString::from))
+            .collect();
+        match (Args::parse(args), expected) {
+            (Ok(args), Ok(expected)) => assert_eq!(args.replace, expected),
+            (Err(error), Err(expected)) => assert!(error.contains(expected), "{error}"),
+            (parsed, expected) => panic!("{parsed:?} instead of {expected:?}"),
+        }
+    }
     let mut missing_pin = flags();
     missing_pin.drain(14..18);
     assert!(Args::parse(missing_pin).unwrap_err().contains("TLS pin"));

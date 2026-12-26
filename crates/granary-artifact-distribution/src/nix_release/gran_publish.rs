@@ -163,6 +163,46 @@ impl Connection {
     }
 }
 
+/// Which version of the volume a release may replace. `gran` makes the check.
+///
+/// The command line program has its own type for the same options. This crate
+/// runs `gran` as a separate process and does not depend on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replace {
+    /// `--expect-root`: this root is the newest one, or the volume is empty.
+    Expected(Option<GrainId>),
+    /// `--replace`: whichever version is the newest one.
+    Newest,
+}
+
+impl Replace {
+    /// Parse the value of `--expect-root`: `none` or a root id.
+    ///
+    /// # Errors
+    /// The value is neither of them.
+    pub fn parse_expected(value: &str) -> Result<Self, &'static str> {
+        if value == "none" {
+            return Ok(Self::Expected(None));
+        }
+        value
+            .parse()
+            .map(|id| Self::Expected(Some(id)))
+            .map_err(|_| "--expect-root: expected none or blake3:<64 lowercase hex digits>")
+    }
+
+    /// Append the gran option for this choice. A gran that is too old to make
+    /// the check refuses the option instead of replacing a version silently.
+    fn append_to(self, args: &mut Vec<OsString>) {
+        match self {
+            Self::Expected(root) => {
+                let root = root.map_or_else(|| "none".into(), |id| id.to_string());
+                args.extend(["--expect-root".into(), root.into()]);
+            }
+            Self::Newest => args.push("--replace".into()),
+        }
+    }
+}
+
 /// Settings for a single publication.
 #[derive(Debug)]
 pub struct PublishConfig {
@@ -172,6 +212,8 @@ pub struct PublishConfig {
     pub release_dir: PathBuf,
     /// Destination `GranaryFS` volume.
     pub volume: VolumeName,
+    /// Which version the release may replace.
+    pub replace: Replace,
     /// Path to the seed file passed directly to gran.
     pub key_seed: PathBuf,
     /// Expected `GranaryFS` publisher key for publication and mount verification.
@@ -291,6 +333,7 @@ impl<N: NixHost, G: GranHost> ClosurePublisher for GranPublisher<'_, N, G> {
             "--json".into(),
         ];
         config.connection.append_to(&mut args);
+        config.replace.append_to(&mut args);
         // Minimize the interval between checking the sidecar and running gran.
         check_seed_public_key(&config.key_seed, &config.publisher_key)?;
         let StreamOutput { status, stderr, .. } = self

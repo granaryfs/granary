@@ -29,11 +29,11 @@ use granary_client::{
     HintUpdate, LocalWorkRefusal, MayLandAcknowledgement, Overtaken, Policy, PublicationHandle,
     PublicationJournal, PublicationOutcome, PublicationResult, PublicationStore,
     PublicationStoreError, PublicationStoreErrorKind, PublishError, PublishFields, PublishRoute,
-    RecoveryBackoff, RecoveryError, RecoveryIntent, RecoveryParts, RouteError, StatusRefusal,
-    StatusResponse, Store, VolumeVersion, WritableAuthority, begin_publication_on_parent,
-    bootstrap_publication, check_source_directory, commit, harvest_excluding_files,
-    open_publish_route_with_client_credential, prepare_excluding_files, read_head_version,
-    resume_publication, write_client_snapshot,
+    RecoveryBackoff, RecoveryError, RecoveryIntent, RecoveryParts, RouteError, SEAM_DEADLINE_BASE,
+    StatusRefusal, StatusResponse, Store, VolumeVersion, WritableAuthority,
+    begin_publication_on_parent, bootstrap_publication, check_source_directory, commit,
+    harvest_excluding_files, open_publish_route_with_client_credential, prepare_excluding_files,
+    read_head_version, resume_publication, write_client_snapshot,
 };
 use granary_core::{
     binstore::BinStore,
@@ -42,7 +42,7 @@ use granary_core::{
     hash::GrainId,
     history_point::{HistoryBinding, HistoryPoint},
     retained_submission::{Completion, Scope, Submission},
-    root::VolumeName,
+    root::{VolumeName, decode_root},
     rootstore::{RootStore, RootStoreError},
 };
 use granary_net::{endpoint::check_base, pin::SpkiPin, secure_random::OsSecureRandom};
@@ -79,8 +79,34 @@ pub(crate) fn parse_id(value: &str) -> Result<[u8; 16], String> {
     granary_core::encoding::parse_hex(value)
         .map_err(|_| "publication ID must contain exactly 32 lowercase hexadecimal digits".into())
 }
+/// What the caller said about the version this publication will replace.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replace {
+    /// A new publication requires an empty volume. A saved one may continue.
+    #[default]
+    Unstated,
+    /// `--expect-root`: with an id, this root must be the newest one;
+    /// with `none`, the volume must be empty.
+    Expected(Option<GrainId>),
+    /// `--replace`: whichever version is the newest one at the start.
+    Newest,
+}
+impl Replace {
+    /// Parse the value of `--expect-root`: `none` or a root id.
+    pub(crate) fn parse_expected(value: &str) -> Result<Self, String> {
+        if value == "none" {
+            return Ok(Self::Expected(None));
+        }
+        value
+            .parse()
+            .map(|id| Self::Expected(Some(id)))
+            .map_err(|_| "--expect-root: expected none or blake3:<64 lowercase hex digits>".into())
+    }
+}
 /// The options that select a saved or a new publication.
 const SELECTION: &[&str] = &["--new", "--recover", "--abandon", "--acknowledge-may-land"];
+/// The options that say which version may be replaced.
+const START: &[&str] = &["--expect-root", "--replace"];
 /// The options that the parser refuses beside `--abandon`.
 const OUTPUT: &[&str] = &[
     "--cache-dir",
@@ -174,11 +200,11 @@ impl PublishArgs {
     fn recover_command(&self, id: &str) -> String {
         if self.mode == PublishMode::LegacyServer {
             self.next_command(
-                &[SELECTION, &["--publish-mode"]],
+                &[SELECTION, START, &["--publish-mode"]],
                 &format!("--publish-mode authority --recover {id}"),
             )
         } else {
-            self.next_command(&[SELECTION], &format!("--recover {id}"))
+            self.next_command(&[SELECTION, START], &format!("--recover {id}"))
         }
     }
     /// Gives up the saved publication `id` with the options accepted for
@@ -189,7 +215,10 @@ impl PublishArgs {
         } else {
             &[]
         };
-        self.next_command(&[SELECTION, OUTPUT, mode], &format!("--abandon {id}"))
+        self.next_command(
+            &[SELECTION, START, OUTPUT, mode],
+            &format!("--abandon {id}"),
+        )
     }
 
     /// Gives the next step when a local record prevents the requested route or selection.
@@ -227,13 +256,13 @@ impl PublishArgs {
             "Supply --client-cert and --client-key to recover the saved publication through its authority.".into()
         } else {
             self.next_command(
-                &[SELECTION, route],
+                &[SELECTION, START, route],
                 &format!("{recorded} --publish-mode authority --recover {id}"),
             )
         };
         if self.selection == Selection::New {
             let abandon = self.next_command(
-                &[SELECTION, OUTPUT, route],
+                &[SELECTION, START, OUTPUT, route],
                 &format!("{recorded} --abandon {id}"),
             );
             let _ = write!(
@@ -251,6 +280,39 @@ fn source_folder_hint(args: &PublishArgs) -> &'static str {
         " with its folder instead of '-'"
     } else {
         ""
+    }
+}
+/// Refuses to start on `newest` unless the caller said that this version may be
+/// replaced. The report names the newest version and the next command.
+fn check_parent(
+    args: &PublishArgs,
+    report: &mut InvocationReport,
+    newest: Option<VolumeVersion>,
+) -> Result<(), ()> {
+    match (args.replace, newest) {
+        (Replace::Newest, _) | (Replace::Unstated | Replace::Expected(None), None) => Ok(()),
+        (Replace::Expected(Some(id)), Some(newest)) if id == newest.id => Ok(()),
+        (Replace::Unstated | Replace::Expected(None), Some(newest)) => {
+            report.fail(
+                Outcome::Refused,
+                format!(
+                    "{} is not empty. Its newest version is seq={} id={}. Nothing was published.",
+                    args.volume.as_str(),
+                    newest.seq,
+                    newest.id
+                ),
+            );
+            report.next_step = Some(format!(
+                "Use --replace only if your source is the complete new content, whatever the volume holds.\n\
+                 If your source was made from that version, run:\n  {}",
+                args.next_command(&[START], &format!("--expect-root {}", newest.id))
+            ));
+            Err(())
+        }
+        (Replace::Expected(Some(_)), newest) => {
+            moved_before_saving(args, report, newest);
+            Err(())
+        }
     }
 }
 fn acknowledgement(selection: Selection) -> Option<MayLandAcknowledgement> {
@@ -309,6 +371,16 @@ impl PublicationJournal for NewJournal<'_, '_> {
     }
 }
 
+/// Reports a saved publication that could not be read or written.
+fn unusable_store(report: &mut InvocationReport) {
+    report.fail(
+        Outcome::LocalError,
+        "publication storage validation or persistence failed",
+    );
+    report.retention = Retention::Unknown;
+    report.uncertain = true;
+}
+
 /// Reports a store refusal and its available next step.
 fn selected_store_error(
     report: &mut InvocationReport,
@@ -357,12 +429,7 @@ fn selected_store_error(
         | PublicationStoreErrorKind::Fenced
         | PublicationStoreErrorKind::Unavailable
         | PublicationStoreErrorKind::Io => {
-            report.fail(
-                Outcome::LocalError,
-                "publication storage validation or persistence failed",
-            );
-            report.retention = Retention::Unknown;
-            report.uncertain = true;
+            unusable_store(report);
             report.archive = Some(error.path.clone());
         }
     }
@@ -477,6 +544,59 @@ fn scope(args: &PublishArgs) -> Result<Option<Scope>, String> {
         })
         .transpose()
 }
+/// Refuses `--expect-root` when the saved publication was started on another
+/// version: it can continue only on the version it was started on.
+fn check_saved_parent(
+    args: &PublishArgs,
+    record: &Submission,
+    expected: Option<GrainId>,
+    report: &mut InvocationReport,
+) -> Result<(), ()> {
+    let id = hex(&record.publication_id);
+    let started = match decode_root(&record.frozen.initial_root) {
+        Ok(root) if root.parent == expected => return Ok(()),
+        Ok(root) => root
+            .parent
+            .map_or_else(|| "an empty volume".into(), |parent| parent.to_string()),
+        Err(_) => {
+            unusable_store(report);
+            return Err(());
+        }
+    };
+    report.publication_id = Some(record.publication_id);
+    report.retention = Retention::Live;
+    report.uncertain = !record.is_complete()
+        && record
+            .candidates
+            .iter()
+            .any(|c| !c.evidence.never_decided());
+    let folder = source_folder_hint(args);
+    let next = if record.is_complete() {
+        format!(
+            "It is finished. To publish your source, run{folder}:\n  {}",
+            args.next_command(&[SELECTION], "--new")
+        )
+    } else {
+        format!(
+            "It is not finished. {}\n\
+             Then publish your source{folder}:\n  {}\n\
+             Add --new if --recover finishes the saved publication.\n\
+             {NEW_AFTER_ABANDON_NOTE}",
+            saved_commands(args, &id),
+            args.next_command(&[SELECTION], "")
+        )
+    };
+    report.fail(
+        Outcome::Refused,
+        format!(
+            "this store holds publication {id}, which was started on {started}, not on the \
+             version in --expect-root. The source was not read."
+        ),
+    );
+    report.next_step = Some(next);
+    Err(())
+}
+
 /// Inspect resumable records and check mount state before signer admission.
 /// With a publication scope, `--new` writes a selected record back with the
 /// next generation when its store checks pass. Other selections do not
@@ -546,6 +666,11 @@ fn select(
         report.retention = Retention::Archive;
         report.remedy("--new (archived publication may still land)");
         return Err(());
+    }
+    if args.selection != Selection::New
+        && let (Some(record), Replace::Expected(expected)) = (&retained, args.replace)
+    {
+        check_saved_parent(args, record, expected, report)?;
     }
     Ok(retained)
 }
@@ -835,9 +960,10 @@ async fn read_head_verified<T: RootStore>(
         .await
         .map_err(HeadReadError::Read)
 }
-/// Checks the source path, then reads the newest version. Every fresh route
-/// calls this, so a source that this machine refuses costs no read here. The
-/// caller reads the source after this.
+/// Checks the source path, reads the newest version, and refuses a version that
+/// the caller did not say it may replace. Every fresh route calls this, so a
+/// source that this machine refuses costs no read here. The caller reads the
+/// source after this.
 async fn head_before_source(
     args: &PublishArgs,
     start: impl HeadRead,
@@ -848,10 +974,12 @@ async fn head_before_source(
         Ok(()) => start.await,
         Err(error) => Err(HeadReadError::Read(PublishError::Harvest(error))),
     };
-    newest.map_err(|error| match error {
+    let newest = newest.map_err(|error| match error {
         HeadReadError::Keys(error) => report.fail(Outcome::LocalError, error.to_string()),
         HeadReadError::Read(error) => direct_error(report, &error, false),
-    })
+    })?;
+    check_parent(args, report, newest)?;
+    Ok(newest)
 }
 fn fresh_source_checks(args: &PublishArgs) -> Result<(), String> {
     refuse_store_as_source(&args.source)?;
@@ -1033,18 +1161,23 @@ fn moved_before_saving(
     report: &mut InvocationReport,
     newest: Option<VolumeVersion>,
 ) {
-    let command = args.next_command(&[], "");
     let (diagnostic, step) = match newest {
         Some(newest) => (
             format!("{} Nothing was published.", moved_on(&args.volume, newest)),
-            format!("Update your source from that version. Then run:\n  {command}"),
+            format!(
+                "Update your source from that version. Then run:\n  {}",
+                args.next_command(&[START], &format!("--expect-root {}", newest.id))
+            ),
         ),
         None => (
             format!(
-                "{} has no version any more. Nothing was published.",
+                "{} has no version. Nothing was published.",
                 args.volume.as_str()
             ),
-            format!("To publish its first version, run:\n  {command}"),
+            format!(
+                "To publish its first version, run:\n  {}",
+                args.next_command(&[START], "")
+            ),
         ),
     };
     report.fail(Outcome::Refused, diagnostic);
@@ -1070,11 +1203,14 @@ fn report_overtaken(
         None => RecoveryError::ParentChanged(None).to_string(),
     });
     if report.outcome == Outcome::Refused {
-        let publish = if newest.is_some() {
-            "Then update your source from that version and run"
+        let (publish, expect_root) = if let Some(newest) = newest {
+            (
+                "Then update your source from that version and run",
+                format!("--expect-root {}", newest.id),
+            )
         } else {
             report.remedy("give up the saved publication, then publish again");
-            "Then publish your source"
+            ("Then publish your source", String::new())
         };
         report.next_step = Some(format!(
             "To give it up, run:\n  {}\n\
@@ -1083,7 +1219,7 @@ fn report_overtaken(
              {NEW_AFTER_ABANDON_NOTE}",
             args.abandon_command(&id),
             source_folder_hint(args),
-            args.next_command(&[SELECTION], "")
+            args.next_command(&[SELECTION, START], &expect_root)
         ));
     } else {
         report.next_step = Some(saved_commands(args, &id));
@@ -1235,6 +1371,7 @@ async fn server<T: AuthorityTransport, S: HeadRead>(
     report: &mut InvocationReport,
 ) {
     let resuming = retained.is_some() && args.selection != Selection::New;
+    let was_complete = resuming && retained.as_ref().is_some_and(Submission::is_complete);
     let mut preflight_unknown_volume = false;
     if !resuming {
         let status = match status {
@@ -1483,7 +1620,7 @@ async fn server<T: AuthorityTransport, S: HeadRead>(
             };
             apply_result(args, report, result);
             if let Some(done) = completion {
-                repair(
+                let verified = repair(
                     remote,
                     cache.0.as_mut(),
                     &args.volume,
@@ -1493,6 +1630,9 @@ async fn server<T: AuthorityTransport, S: HeadRead>(
                     report,
                 )
                 .await;
+                if verified && was_complete && report.outcome == Outcome::Landed {
+                    note_finished(args, report, done.id);
+                }
             }
         }
         Err(error) => recovery_error(report, args, &error),
@@ -1511,6 +1651,17 @@ fn bootstrap_seam(
             status,
             StatusResponse::Refused(StatusRefusal::UnknownVolume)
         )
+}
+/// Adds a note and a retry pinned to the retained and verified completion.
+fn note_finished(args: &PublishArgs, report: &mut InvocationReport, root: GrainId) {
+    let folder = source_folder_hint(args);
+    let note = "this is an earlier publication; the source was not read.";
+    report.diagnostic = Some(note.into());
+    report.next_step = Some(format!(
+        "gran publish: {note}\n\
+         If your source was made from the version of that publication, run{folder}:\n  {}",
+        args.next_command(&[SELECTION, START], &format!("--new --expect-root {root}"))
+    ));
 }
 fn warn_new() {
     let _ = std::io::Write::write_all(&mut std::io::stderr(), b"gran publish: explicit new publication: an archived publication that is not settled may still land; identical content can become another committed version\n");
@@ -1637,6 +1788,7 @@ async fn direct<T: RootStore + BinStore, S: HeadRead>(
                 root_epoch: Some(summary.epoch),
                 evidence: "direct",
                 receipt: None,
+                replaced: Some(start.map(|version| version.id).into()),
             });
             cache_winner(cache.0.as_mut(), &args.volume, summary.seq, &root, report);
             report.hint = if summary.hint_written {
@@ -1648,16 +1800,49 @@ async fn direct<T: RootStore + BinStore, S: HeadRead>(
         }
         Err(error) => {
             direct_error(report, &error, true);
-            if matches!(error, PublishError::LostRace { .. }) {
-                report.next_step = Some(format!(
-                    "After the update, run:\n  {}",
-                    args.next_command(&[], "")
-                ));
+            if let PublishError::LostRace { attempted, .. } = error {
+                report_lost_race(args, remote, signer, report, attempted).await;
             }
         }
     }
     // Keep the publication borrow live until commit and its reporting finish.
     let _ = journal.content_store();
+}
+/// Adds a verified newest version and a pinned retry to a direct lost-race report.
+async fn report_lost_race<T: RootStore>(
+    args: &PublishArgs,
+    remote: &T,
+    signer: &SigningKey,
+    report: &mut InvocationReport,
+    attempted: u64,
+) {
+    // The listing carried by LostRace is unverified. Read the root
+    // before naming a version for the user's next publication. Give the
+    // listing and root read one budget so this advice cannot take two full
+    // store calls' timeouts.
+    let trust = args.configuration.publishers.build(*signer.public_key());
+    if let Ok(Ok(Some(newest))) = tokio::time::timeout(
+        SEAM_DEADLINE_BASE,
+        read_head_verified(remote, &args.volume, trust),
+    )
+    .await
+        && newest.seq >= attempted
+    {
+        if let Some(diagnostic) = &mut report.diagnostic {
+            diagnostic.push(' ');
+            diagnostic.push_str(&moved_on(&args.volume, newest));
+        }
+        report.next_step = Some(format!(
+            "After the update, run:\n  {}",
+            args.next_command(&[START], &format!("--expect-root {}", newest.id))
+        ));
+    } else {
+        if let Some(diagnostic) = &mut report.diagnostic {
+            diagnostic.push_str(" The newest version could not be verified.");
+        }
+        report.next_step =
+            Some("Check the endpoint and signing key before publishing again.".into());
+    }
 }
 /// Classifies a direct publication error and records any landing uncertainty.
 fn direct_error(report: &mut InvocationReport, error: &PublishError, commit_started: bool) {
@@ -1798,6 +1983,7 @@ fn cache_winner(
         }
     }
 }
+/// Attempts cache and hint repair, returning whether the completion verified.
 async fn repair<T: RootStore>(
     remote: &T,
     cache: Option<&mut Cache>,
@@ -1806,7 +1992,7 @@ async fn repair<T: RootStore>(
     trust: &TrustedKeys,
     done: &Completion,
     report: &mut InvocationReport,
-) {
+) -> bool {
     // Completion's owned binding is checked independently of the cache origin.
     if GrainId::of(&done.root) != done.id
         || check_head(&done.root, volume.as_str(), done.seq, trust).is_err()
@@ -1816,7 +2002,7 @@ async fn repair<T: RootStore>(
             "not-attempted",
             Some("winner binding could not be verified"),
         );
-        return;
+        return false;
     }
     let origin = TrustedKeys::new([*signer.public_key()]);
     if origin
@@ -1843,6 +2029,7 @@ async fn repair<T: RootStore>(
             Some("readers forward-probe; repeat completion to repair"),
         )
     };
+    true
 }
 fn snapshot(args: &PublishArgs, report: &InvocationReport, response_bytes: Option<u64>) {
     let Some(wire) = &args.wire else {

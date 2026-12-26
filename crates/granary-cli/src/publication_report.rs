@@ -144,6 +144,28 @@ impl Advisory {
         ])
     }
 }
+/// What a published version replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replaced {
+    /// Nothing: it is the first version of its volume.
+    Nothing,
+    /// The version with this root id.
+    Version(GrainId),
+}
+impl From<Option<GrainId>> for Replaced {
+    /// Convert the parent of the published root.
+    fn from(parent: Option<GrainId>) -> Self {
+        parent.map_or(Self::Nothing, Self::Version)
+    }
+}
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nothing => f.write_str("none"),
+            Self::Version(id) => std::fmt::Display::fmt(id, f),
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub(crate) struct Winner {
     pub(crate) seq: u64,
@@ -152,6 +174,8 @@ pub(crate) struct Winner {
     pub(crate) root_epoch: Option<u64>,
     pub(crate) evidence: &'static str,
     pub(crate) receipt: Option<granary_core::authority_answer::Receipt>,
+    /// What this version replaced. Absent if the root does not decode.
+    pub(crate) replaced: Option<Replaced>,
 }
 impl Winner {
     pub(crate) fn authority(done: &Completion) -> Self {
@@ -160,7 +184,8 @@ impl Winner {
             seq: done.seq,
             id: done.id,
             manifest_root: root.as_ref().map(|d| d.manifest_root),
-            root_epoch: root.map(|d| d.epoch),
+            root_epoch: root.as_ref().map(|d| d.epoch),
+            replaced: root.map(|d| d.parent.into()),
             evidence: if done.receipt.is_some() {
                 "receipt"
             } else {
@@ -187,6 +212,10 @@ impl Winner {
                         ("position", r.position.entry_seq.to_string()),
                     ])
                 }),
+            ),
+            (
+                "replaced",
+                optional(self.replaced.map(|r| r.to_string()).as_deref()),
             ),
         ])
     }
@@ -439,17 +468,28 @@ impl InvocationReport {
             } else {
                 out.write_all(&bytes)?;
             }
+            if let Some(w) = &self.completion {
+                writeln!(out, "root {}", w.id)?;
+                writeln!(
+                    out,
+                    "replaced {}",
+                    w.replaced
+                        .map_or_else(|| "unavailable".into(), |r| r.to_string())
+                )?;
+            }
         } else if self.outcome == Outcome::Landed {
             if let Some(w) = &self.completion {
                 writeln!(
                     out,
-                    "published {} seq={} id={} publication={} route=authority evidence={}",
+                    "published {} seq={} id={} publication={} route=authority evidence={} replaced={}",
                     self.volume.as_ref().map_or("", VolumeName::as_str),
                     w.seq,
                     w.id,
                     self.publication_id
                         .map_or_else(|| "unavailable".into(), |id| hex(&id)),
-                    w.evidence
+                    w.evidence,
+                    w.replaced
+                        .map_or_else(|| "unavailable".into(), |r| r.to_string())
                 )?;
             }
         } else if self.outcome == Outcome::Abandoned {

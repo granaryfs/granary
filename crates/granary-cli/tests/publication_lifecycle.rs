@@ -12,10 +12,12 @@ use granary_client::Store;
 use granary_core::{
     authlog::Epoch,
     authority_answer::{self, VolumeStatus},
-    retained_submission::{self, Submission},
-    root::VolumeName,
+    hash::GrainId,
+    retained_submission::{self, Phase, Submission},
+    root::{RootDoc, Timestamp, VolumeName, decode_root},
 };
 use granary_net::http_fixture::{LoopbackTls, client_identity_pem, loopback_runtime};
+use granary_store::{crypto::SigningKey, testkit::sign_root};
 use http_body_util::Full;
 use hyper::{Response, StatusCode, body::Bytes, header::CONTENT_TYPE};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -38,11 +40,16 @@ struct Fixture {
 }
 impl Fixture {
     /// Create a retained publication and a non-directory source for fresh local failures.
+    fn new(name: &str) -> Self {
+        Self::with_record(name, |_| {})
+    }
+
+    /// Customize the retained vector before saving it in a fresh store.
     #[expect(
         clippy::disallowed_methods,
         reason = "create private fixture directories and a regular file as an invalid source, all under the fixture roots"
     )]
-    fn new(name: &str) -> Self {
+    fn with_record(name: &str, prepare: impl FnOnce(&mut Submission)) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         // The store lives under Cargo's scratch directory for this build.
         // Generated seeds live in `home` instead: the seed custody walk
@@ -80,6 +87,7 @@ impl Fixture {
         record.scope.pins = vec![[1; 32]];
         record.scope.credential_context = b"writer".to_vec();
         record.generation = 1;
+        prepare(&mut record);
         let store = path.join("store");
         let mut local = Store::open(&store).unwrap();
         local.publications(uid).unwrap().begin(&record).unwrap();
@@ -115,9 +123,21 @@ impl Fixture {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         path
     }
+    /// Rerun with a missing signing seed and request a JSON report.
     fn run(&self, extra: &[&str]) -> Output {
-        let pin = granary_net::config::render_tls_pin(&[1; 32]);
-        Command::new(env!("CARGO_BIN_EXE_gran"))
+        self.command(Path::new("/missing-test-seed"))
+            .arg("--json")
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+
+    /// Build a rerun against the retained scope, with `-` for the unused source.
+    fn command(&self, seed: &Path) -> Command {
+        let endpoint = std::str::from_utf8(&self.record.scope.authority_base).unwrap();
+        let pin = granary_net::config::render_tls_pin(self.record.scope.pins.first().unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gran"));
+        command
             .env_clear()
             .env("HOME", &self.home)
             .arg("publish")
@@ -126,18 +146,15 @@ impl Fixture {
                 "-",
                 self.record.volume.as_str(),
                 "--endpoint",
-                "https://test.invalid",
+                endpoint,
                 "--pin",
                 &pin,
                 "--credential-context",
                 "writer",
                 "--key-seed",
-                "/missing-test-seed",
-                "--json",
             ])
-            .args(extra)
-            .output()
-            .unwrap()
+            .arg(seed);
+        command
     }
 }
 impl Drop for Fixture {
@@ -163,7 +180,8 @@ fn json(output: Output, code: i32) -> String {
     assert_eq!(
         output.status.code(),
         Some(code),
-        "{}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8(output.stdout).unwrap();
@@ -483,6 +501,160 @@ fn refusals_known_from_the_first_answer_ask_for_no_version() {
     }
 }
 
+/// A source tree and generated keys for a new publication over TLS.
+struct Publisher<'a> {
+    fixture: &'a Fixture,
+    source: PathBuf,
+    certificate: PathBuf,
+    key: PathBuf,
+    seed: PathBuf,
+}
+/// The seed of [`Publisher`]'s signing key.
+const SEED: [u8; 32] = [9; 32];
+impl<'a> Publisher<'a> {
+    fn new(fixture: &'a Fixture) -> Self {
+        let (certificate, key) = client_identity_pem();
+        Self {
+            fixture,
+            source: fixture.tree(),
+            certificate: fixture.private("client.pem", certificate.as_bytes()),
+            key: fixture.private("client.key", key.as_bytes()),
+            seed: fixture.private("seed", &SEED),
+        }
+    }
+    /// Publish the source to `vol` from a fresh store and request a JSON report.
+    fn run(&self, endpoint: &str, pin: &[u8; 32], extra: &[&str]) -> Output {
+        self.command(endpoint, pin, extra)
+            .arg("--json")
+            .output()
+            .unwrap()
+    }
+
+    /// Builds the command for this source and authority connection.
+    fn command(&self, endpoint: &str, pin: &[u8; 32], extra: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gran"));
+        command
+            .env_clear()
+            .env("HOME", &self.fixture.home)
+            .arg("publish")
+            .arg(self.fixture.path.join("fresh-store"))
+            .arg(&self.source)
+            .args(["vol", "--publish-mode", "authority"])
+            .args(["--endpoint", endpoint])
+            .args(["--pin", &granary_net::config::render_tls_pin(pin)])
+            .args(["--credential-context", "writer", "--key-seed"])
+            .arg(&self.seed)
+            .arg("--client-cert")
+            .arg(&self.certificate)
+            .arg("--client-key")
+            .arg(&self.key)
+            .args(extra);
+        command
+    }
+}
+/// A root of `vol` at sequence 1, signed by [`Publisher`]'s key.
+fn first_root() -> Vec<u8> {
+    let doc = RootDoc {
+        volume: VolumeName::new("vol".into()).unwrap(),
+        seq: 1,
+        parent: None,
+        writer_uuid: [3; 16],
+        epoch: 1,
+        timestamp: Timestamp { secs: 1, nanos: 0 },
+        chunker_spec: granary_core::thresh::CHUNKER_SPEC.to_string(),
+        manifest_root: GrainId::of(b"manifest"),
+        binmap_index: GrainId::of(b"index"),
+        sheaf_head: GrainId::of(b"sheaf"),
+        sigs: Vec::new(),
+    };
+    sign_root(doc, &SigningKey::from_seed(&SEED).unwrap())
+}
+
+/// A volume that has a version is refused before the source is read, unless the
+/// command names that version or asks to replace it.
+#[test]
+fn publish_to_a_volume_with_a_version_needs_its_root_or_replace() {
+    let fixture = Fixture::new("ready");
+    let publisher = Publisher::new(&fixture);
+    let head = first_root();
+    let id = GrainId::of(&head).to_string();
+    let other = GrainId::of(b"other").to_string();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&requests);
+    let runtime = loopback_runtime();
+    let peer = LoopbackTls::start(&runtime, move || {
+        let (received, head) = (Arc::clone(&received), head.clone());
+        move |request| {
+            let path = request.uri().path().to_owned();
+            let mut log = received.lock().unwrap();
+            log.push(path.clone());
+            let response = Response::builder();
+            let response = if log.len() > 3 {
+                // Stops an admitted publication before its upload.
+                response
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("granary-error", "unavailable")
+                    .body(Full::new(Bytes::new()))
+            } else if path.ends_with("/status") {
+                Ok(empty_volume_status())
+            } else if path.ends_with("/max-seq") {
+                response
+                    .header(CONTENT_TYPE, "text/plain")
+                    .body(Full::new(Bytes::from("00000000000000000001")))
+            } else {
+                response
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .body(Full::new(Bytes::from(head.clone())))
+            };
+            async move { response }
+        }
+    });
+    let status = "/volume/vol/status";
+    let start = [
+        status,
+        "/volume/vol/max-seq",
+        "/volume/vol/root/00000000000000000001",
+    ];
+    for (extra, refusal) in [
+        (vec![], Some("vol is not empty")),
+        (vec!["--expect-root", "none"], Some("vol is not empty")),
+        (
+            vec!["--expect-root", other.as_str()],
+            Some("vol has moved on to"),
+        ),
+        (vec!["--expect-root", id.as_str()], None),
+        (vec!["--replace"], None),
+    ] {
+        requests.lock().unwrap().clear();
+        let output = publisher.run(&peer.endpoint, &peer.pin, &extra);
+        if let Some(refusal) = refusal {
+            let text = json(output, 4);
+            assert!(text.contains(refusal), "{text}");
+            assert!(text.contains(&id), "{text}");
+            assert!(!text.contains("gran publish "), "{text}");
+
+            assert_eq!(*requests.lock().unwrap(), start, "{extra:?}");
+            requests.lock().unwrap().clear();
+            let human = publisher
+                .command(&peer.endpoint, &peer.pin, &extra)
+                .output()
+                .unwrap();
+            assert_eq!(human.status.code(), Some(4));
+            let stderr = String::from_utf8_lossy(&human.stderr);
+            assert!(stderr.contains(&format!("--expect-root {id}")), "{stderr}");
+            assert_eq!(*requests.lock().unwrap(), start, "{extra:?}");
+        } else {
+            // The next request follows the harvest.
+            let text = json(output, 3);
+            assert_eq!(
+                *requests.lock().unwrap(),
+                [start.as_slice(), &[status]].concat(),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// The status request after the harvest is sent once and must not reuse the
 /// connection that reading the source left undriven. That connection must end
 /// without waiting for an answer, because a server at its connection limit
@@ -490,13 +662,7 @@ fn refusals_known_from_the_first_answer_ask_for_no_version() {
 #[test]
 fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
     let fixture = Fixture::new("ready");
-    let source = fixture.tree();
-    let (certificate, key) = client_identity_pem();
-    let (certificate, key, seed) = (
-        fixture.private("client.pem", certificate.as_bytes()),
-        fixture.private("client.key", key.as_bytes()),
-        fixture.private("seed", &[9; 32]),
-    );
+    let publisher = Publisher::new(&fixture);
 
     // Every request the peer receives, as its connection number and path.
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -543,23 +709,7 @@ fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
             }
         }
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_gran"))
-        .env_clear()
-        .env("HOME", &fixture.home)
-        .arg("publish")
-        .arg(fixture.path.join("fresh-store"))
-        .arg(&source)
-        .args(["vol", "--publish-mode", "authority", "--endpoint"])
-        .arg(&peer.endpoint)
-        .args(["--pin", &granary_net::config::render_tls_pin(&peer.pin)])
-        .args(["--credential-context", "writer", "--key-seed"])
-        .arg(&seed)
-        .arg("--client-cert")
-        .arg(&certificate)
-        .arg("--client-key")
-        .arg(&key)
-        .output()
-        .unwrap();
+    let output = publisher.run(&peer.endpoint, &peer.pin, &[]);
     let status = "/volume/vol/status".to_owned();
     assert_eq!(
         *requests.lock().unwrap(),
@@ -568,7 +718,8 @@ fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
             (0, "/volume/vol/max-seq".to_owned()),
             (1, status)
         ],
-        "{}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
@@ -576,6 +727,180 @@ fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
         "the first connection stayed open"
     );
     assert_ne!(output.status.code(), Some(0));
+}
+
+/// A store with a finished publication to `peer` on `parent`, whose root is
+/// signed by `key`.
+fn finished_publication(peer: &LoopbackTls, parent: GrainId, key: &SigningKey) -> Fixture {
+    Fixture::with_record("complete-receipt", |record| {
+        record.scope.authority_base = peer.endpoint.as_bytes().to_vec();
+        record.scope.pins = vec![peer.pin];
+        let mut doc = decode_root(&record.frozen.initial_root).unwrap();
+        doc.seq = 2;
+        doc.parent = Some(parent);
+        let seq = doc.seq;
+        let root = sign_root(doc, key);
+        let id = GrainId::of(&root);
+        record.frozen.initial_root.clone_from(&root);
+        let candidate = record.candidates.first_mut().unwrap();
+        candidate.seq = seq;
+        candidate.id = id;
+        candidate.root.clone_from(&root);
+        let Phase::Complete(done) = &mut record.phase else {
+            panic!("the fixture is not complete");
+        };
+        done.seq = seq;
+        done.id = id;
+        done.root = root;
+        let receipt = done.receipt.as_mut().unwrap();
+        receipt.root_seq = seq;
+        receipt.stored_id = id;
+    })
+}
+
+/// A successful rerun reports the saved completion and offers to publish
+/// the source on top of its verified root.
+#[test]
+fn a_finished_publication_says_how_to_publish_the_source() {
+    let runtime = loopback_runtime();
+    let peer = LoopbackTls::start(&runtime, || {
+        |_| async {
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Full::new(Bytes::new()))
+        }
+    });
+    let parent = GrainId::of(b"retained publication parent");
+    let key = SigningKey::from_seed(&SEED).unwrap();
+    let fixture = finished_publication(&peer, parent, &key);
+    let (certificate, key) = client_identity_pem();
+    let certificate = fixture.private("client.pem", certificate.as_bytes());
+    let key = fixture.private("client.key", key.as_bytes());
+    let seed = fixture.private("seed", &SEED);
+    let Phase::Complete(done) = &fixture.record.phase else {
+        panic!("the fixture is not complete");
+    };
+    let root = done.id.to_string();
+    let parent = parent.to_string();
+    let note = "this is an earlier publication; the source was not read.";
+    let command = || {
+        let mut command = fixture.command(&seed);
+        command
+            .arg("--client-cert")
+            .arg(&certificate)
+            .arg("--client-key")
+            .arg(&key);
+        command
+    };
+    let base = command();
+    let mut expected: Vec<_> = base.get_args().map(|word| word.to_str().unwrap()).collect();
+    expected.extend(["--new", "--expect-root", root.as_str()]);
+    for extra in [&[][..], &["--replace"], &["--expect-root", parent.as_str()]] {
+        let output = command().args(extra).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("seq={} id={root}", done.seq)),
+            "{stdout}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches(note).count(), 1, "{stderr}");
+        assert!(
+            stderr.contains("with its folder instead of '-':\n  gran publish "),
+            "{stderr}"
+        );
+        let pasted = stderr.lines().last().unwrap().trim();
+        assert!(pasted.starts_with("gran publish "), "{stderr}");
+        // Capture the shell's argv without running the suggested publication.
+        let script = format!("gran() {{ printf '%s\\000' \"$@\"; }}\n{pasted}");
+        let parsed = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            parsed.status.success() && parsed.stderr.is_empty(),
+            "{parsed:?}"
+        );
+        let words = std::str::from_utf8(&parsed.stdout)
+            .unwrap()
+            .strip_suffix('\0')
+            .unwrap();
+        assert_eq!(words.split('\0').collect::<Vec<_>>(), expected, "{pasted}");
+
+        let output = command().args(extra).arg("--json").output().unwrap();
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains(note),
+            "{output:?}"
+        );
+        let stdout = json(output, 0);
+        assert!(stdout.contains("\"outcome\":\"landed\""), "{stdout}");
+        assert!(stdout.contains(&format!("\"id\":\"{root}\"")), "{stdout}");
+        assert!(
+            stdout.contains(&format!("\"diagnostic\":\"{note}\"")),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("--new"), "{stdout}");
+    }
+}
+
+/// A saved completion whose root another key signed gives no pinned retry.
+#[test]
+fn a_finished_publication_that_does_not_verify_gives_no_retry_command() {
+    let runtime = loopback_runtime();
+    let peer = LoopbackTls::start(&runtime, || {
+        |_| async {
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Full::new(Bytes::new()))
+        }
+    });
+    let parent = GrainId::of(b"retained publication parent");
+    let fixture = finished_publication(&peer, parent, &SigningKey::from_seed(&[8; 32]).unwrap());
+    let (certificate, key) = client_identity_pem();
+    let seed = fixture.private("seed", &SEED);
+    let certificate = fixture.private("client.pem", certificate.as_bytes());
+    let key = fixture.private("client.key", key.as_bytes());
+    let run = |extra: &[&str]| {
+        let mut command = fixture.command(&seed);
+        command.arg("--client-cert").arg(&certificate);
+        command.arg("--client-key").arg(&key).args(extra);
+        command.output().unwrap()
+    };
+    let text = run(&[]);
+    assert!(text.status.success(), "{text:?}");
+    let report = run(&["--json"]);
+    for shown in [&text.stdout, &text.stderr, &report.stdout, &report.stderr] {
+        let shown = String::from_utf8_lossy(shown);
+        assert!(!shown.contains("earlier publication"), "{shown}");
+        assert!(!shown.contains("--new"), "{shown}");
+    }
+    let stdout = json(report, 0);
+    assert!(
+        stdout.contains("winner binding could not be verified"),
+        "{stdout}"
+    );
+}
+
+/// A local failure while rerunning a finished publication offers no pinned retry.
+#[test]
+fn a_failed_rerun_of_a_finished_publication_gives_no_retry_command() {
+    let fixture = Fixture::new("complete-receipt");
+    let output = fixture.run(&["--replace"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("earlier publication"), "{stderr}");
+    assert!(!stderr.contains("--expect-root"), "{stderr}");
+    let stdout = json(output, 1);
+    assert!(
+        stdout.contains("cannot load an existing signing seed"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("earlier publication"), "{stdout}");
+
+    // A caller asking for a new publication gets the new-publication warning.
+    let output = fixture.run(&["--new"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("explicit new publication"), "{stderr}");
+    assert!(!stderr.contains("earlier publication"), "{stderr}");
 }
 
 /// A resumed publication asks for no status and reads no newest version first.

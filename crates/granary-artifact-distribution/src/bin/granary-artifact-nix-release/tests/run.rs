@@ -299,10 +299,12 @@ fn run_verifies_and_returns_the_published_receipt() {
     fixture.out = fixture.out.with_file_name("out #?%+");
     let release_dir = fixture.out.join("release");
     let verified = std::cell::Cell::new(false);
+    let mut replacing = flags();
+    replacing.push("--replace".into());
 
     let receipt = fixture
         .run_with_verifier(
-            Args::parse(flags()).unwrap(),
+            Args::parse(replacing).unwrap(),
             &Interrupts::default(),
             |_, out, receipt, plan, release, config| {
                 verified.set(true);
@@ -325,7 +327,7 @@ fn run_verifies_and_returns_the_published_receipt() {
     assert_eq!(fixture.nix_version_runs.get(), 2, "both preflights ran");
     assert_eq!(receipt, fixture.expected_receipt());
     let actual_args = fs::read(fixture.gran.with_extension("args")).unwrap();
-    let expected_args: [&OsStr; 15] = [
+    let expected_args: [&OsStr; 16] = [
         "publish".as_ref(),
         Path::new(WRITER_DIR).as_os_str(),
         release_dir.as_os_str(),
@@ -341,6 +343,7 @@ fn run_verifies_and_returns_the_published_receipt() {
         PINS[0].as_ref(),
         "--pin".as_ref(),
         PINS[1].as_ref(),
+        "--replace".as_ref(),
     ];
     assert_eq!(
         actual_args

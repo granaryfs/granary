@@ -88,6 +88,9 @@ const PUBLISH_HELP: &str = "gran publish <store-dir> <source-dir> <volume> \
          \x20        [--client-cert FILE --client-key FILE] [--credential-context NAME]\n\
          \x20        [--publisher-key ed25519:<64 lowercase hex>] [--json]\n\
          \x20        [--new | --recover ID | --abandon ID --acknowledge-may-land]\n\
+         \x20        [--expect-root blake3:<64 lowercase hex>|none | --replace]\n\
+         \x20        When starting on a volume with a version, use one of these two: --expect-root names\n\
+         \x20        the version your source was made from, --replace replaces the newest one.\n\
          \x20        --key-seed is required except for local abandonment.\n\
          \x20        Repeat --publisher-key to trust multiple public keys.\n\
          \x20        This flag requires authority publication, which trusts only the signing\n\
@@ -175,6 +178,8 @@ const COMMANDS: &[Command] = &[
             ("--recover", Word),
             ("--abandon", Word),
             ("--acknowledge-may-land", Switch),
+            ("--expect-root", Word),
+            ("--replace", Switch),
             ("--json", Switch),
             ("--wire-snapshot", Path),
             ("--wire-run-id", Word),
