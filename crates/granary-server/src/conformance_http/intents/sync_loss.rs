@@ -24,6 +24,7 @@ use granary_core::{
 };
 use granary_store::crypto::TrustedKeys;
 use std::{collections::BTreeMap, sync::Mutex};
+use tokio::sync::oneshot;
 
 #[derive(Default)]
 struct Content {
@@ -1025,16 +1026,18 @@ async fn recover_registered_tree(
     server.stop().await;
 }
 
-/// The authority's real transport, with at most one scripted publication
-/// cut: a send held unanswered past its caller's deadline, either before it
-/// reaches the authority or after the authority has decided it.
-struct Cut {
+/// The authority's real transport with scripted cuts, a rendezvous before a
+/// publication send, and a log of checked publication answers.
+pub(super) struct Cut {
     inner: HttpStore,
     recovery_faults: FaultControl,
     publication_sends: Arc<Mutex<Vec<Vec<u8>>>>,
     deny_publications: Arc<std::sync::atomic::AtomicUsize>,
     lose_release: std::sync::atomic::AtomicBool,
     hold: Mutex<Option<Hold>>,
+    /// The next send reports its arrival, then waits for permission to proceed.
+    pub(super) rendezvous: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    pub(super) answers: Mutex<Vec<PublishResponse>>,
     recovery_race: Mutex<Option<(granary_core::overlay_ownership::Operation, Vec<u8>)>>,
     recovery_reads: AtomicU64,
     recovery_sends: Mutex<Vec<Vec<u8>>>,
@@ -1047,7 +1050,7 @@ enum Hold {
     Landed,
 }
 impl Cut {
-    fn new(inner: HttpStore) -> Self {
+    pub(super) fn new(inner: HttpStore) -> Self {
         Self {
             inner,
             recovery_faults: FaultControl::default(),
@@ -1055,6 +1058,8 @@ impl Cut {
             deny_publications: Arc::default(),
             lose_release: std::sync::atomic::AtomicBool::new(false),
             hold: Mutex::new(None),
+            rendezvous: Mutex::new(None),
+            answers: Mutex::new(Vec::new()),
             recovery_race: Mutex::new(None),
             recovery_reads: AtomicU64::new(0),
             recovery_sends: Mutex::new(Vec::new()),
@@ -1115,6 +1120,11 @@ impl AuthorityTransport for Cut {
                 &[],
             );
         }
+        let rendezvous = self.rendezvous.lock().unwrap().take();
+        if let Some((arrived, go)) = rendezvous {
+            arrived.send(()).unwrap();
+            go.await.unwrap();
+        }
         let hold = self.hold.lock().unwrap().take();
         if hold == Some(Hold::Landed) {
             let decided = self.inner.publish_once(r).await;
@@ -1126,7 +1136,9 @@ impl AuthorityTransport for Cut {
         if hold.is_some() {
             std::future::pending::<()>().await;
         }
-        self.inner.publish_once(r).await
+        let answer = self.inner.publish_once(r).await?;
+        self.answers.lock().unwrap().push(answer);
+        Ok(answer)
     }
     async fn status_once(&self, v: &str) -> Result<StatusResponse, AuthorityError> {
         self.inner.status_once(v).await
@@ -1351,7 +1363,7 @@ impl Writer {
     }
 }
 
-fn signer() -> (SigningKey, TrustedKeys) {
+pub(super) fn signer() -> (SigningKey, TrustedKeys) {
     let key = SigningKey::from_seed(&[23; 32]).unwrap();
     let keys = TrustedKeys::new([*key.public_key()]).unwrap();
     (key, keys)

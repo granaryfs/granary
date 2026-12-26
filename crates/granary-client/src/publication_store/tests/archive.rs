@@ -239,12 +239,16 @@ fn proven_abandonment_checks_the_fresh_candidate_evidence_before_archival() {
 }
 
 fn archive_path(p: &PublicationStore<'_>, s: &Submission) -> PathBuf {
+    archive_path_as(p, s, false)
+}
+/// The name of the archive of `s`, with or without the settled mark.
+fn archive_path_as(p: &PublicationStore<'_>, s: &Submission, settled: bool) -> PathBuf {
     p.root()
         .join("publications")
         .join(s.scope.digest().unwrap())
         .join(
             ArchiveName {
-                settled: false,
+                settled,
                 volume: s.volume.clone(),
                 publication_id: s.publication_id,
             }
@@ -264,9 +268,13 @@ fn put(path: &Path, bytes: &[u8]) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 fn seeded_archive(p: &mut PublicationStore<'_>, s: &Submission) -> PathBuf {
+    seeded_archive_as(p, s, false)
+}
+/// Saves `s` and gives it the name of its archive.
+fn seeded_archive_as(p: &mut PublicationStore<'_>, s: &Submission, settled: bool) -> PathBuf {
     p.begin(s).unwrap();
     let live = p.path(&s.scope, &s.volume).unwrap();
-    let archive = archive_path(p, s);
+    let archive = archive_path_as(p, s, settled);
     #[expect(
         clippy::disallowed_methods,
         reason = "test-owned private scratch directory"
@@ -644,13 +652,90 @@ fn assert_same_inode_refusal_preserves_names(terminal: bool) {
     assert!(!p.poisoned);
 }
 
+/// The record proves that no attempt was sent. An open mount commit of the same
+/// publication may have sent one, so its archive stays unsettled.
+#[test]
+fn abandonment_settles_only_what_no_open_mount_commit_holds() {
+    use crate::{OverlayDisk, OverlayIo as _};
+    use granary_core::overlay_journal::{JournalHeader, Record, encode_journal};
+    let mut record = fixture("ready");
+    record.last_response = None;
+    record.candidates[0].evidence = codec::Evidence::default();
+    let mut other = record.publication_id;
+    other[0] ^= 1;
+    for (owner, settled) in [(other, true), (record.publication_id, false)] {
+        let scratch = Scratch::new();
+        let mut store = Store::open(&scratch.0).unwrap();
+        let overlay = scratch.0.join("overlay");
+        let scope = overlay.join(record.scope.digest().unwrap());
+        let area = scope.join(record.volume.as_str());
+        let mut disk = OverlayDisk::new(&scratch.0, scratch.uid());
+        for path in [&overlay, &scope, &area, &area.join("staging")] {
+            disk.create_directory(path).unwrap();
+        }
+        let header = JournalHeader {
+            version: granary_core::overlay_journal::JournalVersion::CURRENT,
+            writer: record.frozen.writer_identity,
+            base_root: GrainId::of(b"base"),
+            base_seq: 1,
+            next_stage_id: 1,
+            receipt_generation: 0,
+        };
+        let boundary = Record::CommitBoundary {
+            through_seq: 0,
+            candidate: GrainId::of(&record.frozen.initial_root),
+            publication_id: owner,
+        };
+        let journal = area.join("journal");
+        disk.create(&journal).unwrap();
+        let bytes = encode_journal(&header, &[boundary]).unwrap();
+        disk.write_at(&journal, 0, &bytes).unwrap();
+        disk.sync(&journal).unwrap();
+        disk.sync_directory(&area).unwrap();
+
+        let mut p = store.publications(scratch.uid()).unwrap();
+        p.begin(&record).unwrap();
+        let archive = p
+            .abandon_and_settle(&record.scope, &record.volume, record.publication_id, ACK)
+            .unwrap()
+            .archive;
+        assert_eq!(
+            (archive.settled, archive.submission.publication_id),
+            (settled, record.publication_id)
+        );
+    }
+}
+
+type Abandon =
+    fn(&mut PublicationStore<'_>, &Submission) -> Result<Abandonment, PublicationStoreError>;
+
 #[test]
 fn same_inode_pair_retry_repairs_only_exact_two_link_crash_state() {
+    for settled in [false, true] {
+        assert_two_link_retry(
+            |p, s| p.abandon(&s.scope, &s.volume, s.publication_id, ACK),
+            settled,
+        );
+    }
+}
+#[test]
+fn acknowledged_abandonment_repairs_the_two_link_crash_state() {
+    for settled in [false, true] {
+        assert_two_link_retry(
+            |p, s| p.abandon_and_settle(&s.scope, &s.volume, s.publication_id, ACK),
+            settled,
+        );
+    }
+}
+/// A crash between link and unlink leaves the live and archive names on one
+/// file. `abandon` repairs that for both archive names, keeps the settled mark,
+/// and refuses a file with a third name.
+fn assert_two_link_retry(abandon: Abandon, settled: bool) {
     let scratch = Scratch::new();
     let mut store = Store::open(&scratch.0).unwrap();
     let mut p = store.publications(scratch.uid()).unwrap();
     let s = fixture("catalogue");
-    let archive = seeded_archive(&mut p, &s);
+    let archive = seeded_archive_as(&mut p, &s, settled);
     assert_eq!(p.list_archives(&s.volume).unwrap().len(), 1);
     let live = p.path(&s.scope, &s.volume).unwrap();
     #[expect(
@@ -687,10 +772,7 @@ fn same_inode_pair_retry_repairs_only_exact_two_link_crash_state() {
         reason = "test-owned private scratch directory"
     )]
     fs::hard_link(&archive, &third).unwrap();
-    assert!(
-        p.abandon(&s.scope, &s.volume, s.publication_id, ACK)
-            .is_err()
-    );
+    assert!(abandon(&mut p, &s).is_err());
     #[expect(
         clippy::disallowed_methods,
         reason = "test-owned private scratch directory"
@@ -702,10 +784,9 @@ fn same_inode_pair_retry_repairs_only_exact_two_link_crash_state() {
         reason = "test-owned private scratch directory"
     )]
     fs::remove_file(third).unwrap();
-    let result = p
-        .abandon(&s.scope, &s.volume, s.publication_id, ACK)
-        .unwrap();
+    let result = abandon(&mut p, &s).unwrap();
     assert_eq!(result.archive.submission, s);
+    assert_eq!(result.archive.settled, settled);
     #[expect(
         clippy::disallowed_methods,
         reason = "test-owned private scratch directory"

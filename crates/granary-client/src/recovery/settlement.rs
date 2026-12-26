@@ -265,10 +265,16 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
         if let Some(secure) = conflict_secure.as_mut() {
             journal = journal.report_conflicts_with(&mut **secure);
         }
-        let head =
-            super::preparation::verify_base(remote, &mut journal, &record.scope, &volume, keys)
-                .await?
-                .into_state();
+        let head = super::preparation::verify_base(
+            remote,
+            &mut journal,
+            &record.scope,
+            &volume,
+            keys,
+            None,
+        )
+        .await?
+        .into_state();
         conflict = match journal.merge(&record.frozen, head.parent, head.seq).await {
             Ok(_) => false,
             Err(RecoveryError::Journal(error))

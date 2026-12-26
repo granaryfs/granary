@@ -799,6 +799,7 @@ fn a_prepared(volume: &str, seq: u64) -> Prepared {
     Prepared {
         volume: VolumeName::new(volume.to_owned()).unwrap_or_else(|e| panic!("{e}")),
         seq,
+        parent: None,
         root_bytes: b"root bytes this attempt tried to write".to_vec(),
         summary: PublishSummary {
             seq,

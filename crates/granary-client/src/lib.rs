@@ -205,8 +205,8 @@ pub use fsguard::{
     open_regular_read, open_sole_regular_read,
 };
 pub use harvest::{
-    FileIdentity, HarvestError, HarvestStats, harvest, harvest_excluding_file,
-    harvest_excluding_files,
+    FileIdentity, HarvestError, HarvestStats, check_source_directory, harvest,
+    harvest_excluding_file, harvest_excluding_files,
 };
 pub use head::HeadContext;
 pub use http_store::{
@@ -255,9 +255,9 @@ pub use mount::{
 // way, for `gran explore`: one reader type and the plain values its
 // methods return. `resolve_root`, `Preamble` and the fetcher stay inside.
 pub use publish::{
-    BinmapWork, Policy, Prepared, PublishError, PublishSummary, commit, prepare,
+    BinmapWork, Policy, Prepared, PublishError, PublishSummary, VolumeVersion, commit, prepare,
     prepare_excluding_file, prepare_excluding_files, prepare_from_manifest, publish,
-    publish_excluding_file, publish_excluding_files,
+    publish_excluding_file, publish_excluding_files, read_head_version,
 };
 pub use published::{
     BrowseError, Listing, ListingKind, ListingPage, OpenError, PREVIEW_MAX_BYTES, Preview,
@@ -286,14 +286,17 @@ pub use wire_snapshot::{
     ClientTotals, PublishFields, SnapshotError, wire_snapshot_trio_is_valid, write_client_snapshot,
 };
 
+#[doc(hidden)]
+pub use recovery::resume_commit_publication;
 pub use recovery::{
-    AuthorityTransport, NeverLandedProof, NoWriteProof, ProbeOutcome, PublicationHandle,
+    AuthorityTransport, NeverLandedProof, NoWriteProof, Overtaken, ProbeOutcome, PublicationHandle,
     PublicationJournal, PublicationOutcome, PublicationResult, RecoveredObjects, RecoveryBackoff,
     RecoveryCommand, RecoveryCommandError, RecoveryConflictInventory, RecoveryConflictStage,
     RecoveryDelay, RecoveryError, RecoveryIntent, RecoveryJournal, RecoveryOutcome, RecoveryParts,
     RefusalReportDeliveryLock, RejectionProof, SelectedPublication, begin_exact_publication,
-    begin_publication, begin_selected_publication, bootstrap_publication, probe_submission,
-    resume_exact_publication, resume_publication, settle_recovery_boundary,
+    begin_publication, begin_publication_on_parent, begin_selected_publication,
+    bootstrap_publication, probe_submission, resume_exact_publication, resume_publication,
+    settle_recovery_boundary,
 };
 
 mod local_report;

@@ -69,14 +69,17 @@ pub(crate) use settlement::finish_landed_boundary_for_test;
 pub(crate) use settlement::reportable_refusal;
 pub use settlement::settle_recovery_boundary;
 mod types;
+#[doc(hidden)]
+pub use coordinator::resume_commit_publication;
 pub use coordinator::{
-    SelectedPublication, begin_exact_publication, begin_publication, begin_selected_publication,
-    bootstrap_publication, resume_exact_publication, resume_publication,
+    SelectedPublication, begin_exact_publication, begin_publication, begin_publication_on_parent,
+    begin_selected_publication, bootstrap_publication, resume_exact_publication,
+    resume_publication,
 };
 pub use types::{
-    AuthorityTransport, NoWriteProof, PublicationHandle, PublicationJournal, PublicationOutcome,
-    PublicationResult, RecoveredObjects, RecoveryBackoff, RecoveryDelay, RecoveryError,
-    RecoveryIntent, RecoveryParts, RejectionProof,
+    AuthorityTransport, NoWriteProof, Overtaken, PublicationHandle, PublicationJournal,
+    PublicationOutcome, PublicationResult, RecoveredObjects, RecoveryBackoff, RecoveryDelay,
+    RecoveryError, RecoveryIntent, RecoveryParts, RejectionProof,
 };
 pub(crate) use types::{
     CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS, backed_exemptions,

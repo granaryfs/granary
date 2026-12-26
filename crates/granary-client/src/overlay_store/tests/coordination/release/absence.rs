@@ -68,40 +68,18 @@ fn write_journal(io: &SimIo, carrier: &Carrier, records: &[Record]) {
     io.crash();
 }
 
-fn publication(client: &mut WritableStore<SimIo>, archive: bool) {
+/// An unsent publication of this client's own first version.
+fn submission(client: &WritableStore<SimIo>) -> retained::Submission {
     let writer = client.writer_uuid();
-    let bytes = root(writer, 1);
-    let id = GrainId::of(&bytes);
     let scope = client.snapshot().scope.clone();
-    let volume = client.snapshot().volume.clone();
-    let request = retained::RequestIdentity {
-        epoch: [1; 16],
-        operation: [2; 16],
-    };
-    let mut record = retained::Submission {
-        generation: 1,
-        publication_id: [3; 16],
-        scope: scope.clone(),
-        volume: volume.clone(),
-        frozen: retained::FrozenIntent {
-            writer_identity: writer,
-            min_prefix_bits: 0,
-            initial_root: bytes.clone(),
-        },
-        current: Some(request),
-        candidates: vec![retained::Candidate {
-            number: 1,
-            request,
-            role: retained::Role::Active,
-            seq: 1,
-            id,
-            root: bytes.clone(),
-            evidence: retained::Evidence::default(),
-        }],
-        phase: retained::Phase::Ready,
-        last_response: None,
-        unavailable_exemptions: 0,
-    };
+    crate::overlay_store::tests::submission(scope, writer, root(writer, 1))
+}
+
+fn publication(client: &mut WritableStore<SimIo>, archive: bool) {
+    let mut record = submission(client);
+    let (scope, volume) = (record.scope.clone(), record.volume.clone());
+    let bytes = record.frozen.initial_root.clone();
+    let id = GrainId::of(&bytes);
     client
         .publication_transaction(|store| {
             store.begin(&record)?;
@@ -132,6 +110,48 @@ fn publication(client: &mut WritableStore<SimIo>, archive: bool) {
             Ok(())
         })
         .unwrap();
+}
+
+/// Once the authority has dropped the released writer, a mount starts again only
+/// if every abandoned publication is proven never to have been decided.
+#[test]
+fn absent_takeover_after_an_abandoned_publication_needs_the_proof() {
+    for sent in [false, true] {
+        let (_scratch, io, mut client, mut authority) = released_then_reopened();
+        let mut record = submission(&client);
+        if sent {
+            record.candidates[0].evidence.started = 1;
+            record.phase = retained::Phase::AwaitingAnswer {
+                candidate: 1,
+                attempt: 1,
+            };
+        }
+        client
+            .publication_transaction(|store| {
+                store.begin(&record)?;
+                let abandoned = store.abandon_and_settle(
+                    &record.scope,
+                    &record.volume,
+                    record.publication_id,
+                    crate::MayLandAcknowledgement::Acknowledged,
+                )?;
+                assert_eq!(abandoned.archive.settled, !sent);
+                Ok(())
+            })
+            .unwrap();
+        let request = client.prepare_succession(&Tick(AT)).unwrap();
+        client.dispatch(&request, &Tick(AT)).unwrap();
+        if sent {
+            assert_absence_fence(&mut client, &io, &request, "undecided attempt");
+        } else {
+            authority.row = None;
+            let result = complete_absent(&mut client, &request, &Tick(AT + 1));
+            assert!(
+                matches!(result, Ok(IntentCompletion::TakeoverAbsent)),
+                "{result:?}"
+            );
+        }
+    }
 }
 
 #[test]

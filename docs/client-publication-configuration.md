@@ -153,11 +153,12 @@ To move a volume to a new key, keep this order:
    If they list keys with `--publisher-key`, the list must contain the new key. If
    they use a cache, it needs a new directory.
 
-**Warning:** A resumed whole-tree publication replaces the tree with the one it
-froze. Writable mounts publish by themselves in the meantime, so finishing it can
-remove newer mount changes from the newest version. Before step 3, compare the
-newest version with the version before that publication, and publish what is
-missing. The older version stays readable with `--seq`.
+A saved whole-tree publication lands only on the version it was started on. If a
+writable mount published meanwhile, step 2 cannot finish it, and you give it up;
+see [When another version arrives first](#when-another-version-arrives-first).
+Older clients replaced the newer version instead. If one of them finished such a
+publication, compare the newest version with the version before it, and publish
+what is missing. The older version stays readable with `--seq`.
 
 Step 3 lists both public keys, so that the client can verify the old version:
 
@@ -212,9 +213,11 @@ uses Continue and does not grant that authorization. IDs are exactly 32 lowercas
 hexadecimal digits, including the all-zero value. `--new`, `--recover` and
 `--abandon` are mutually exclusive.
 
-An ordinary archive-only invocation, or recovery of an archived/missing ID,
-refuses with exit 4 and an explicit-new remedy. `--new` acknowledges that archived
-work may still land and identical content can become another committed version.
+Recovery of an archived or missing ID refuses with exit 4 and an explicit-new
+remedy. So does an ordinary invocation when only archives are left and one of them
+is not settled. An ordinary invocation starts a new publication when every archive
+is settled. `--new` acknowledges that an archive that is not settled may still land
+and that identical content can become another committed version.
 With a publication scope, it refuses an incomplete live record of that scope, and
 one of another scope unless that record can no longer land. It can replace Complete.
 The explicit-new
@@ -268,6 +271,43 @@ shows unfinished work.
 An older client did not make this check. See
 [what to check after an older client](operating-disk-loss-recovery.md#after-an-older-client).
 
+## When another version arrives first
+
+`gran publish` replaces the whole tree of the volume. It reads the newest
+version before it reads the source, and its tree never replaces any other
+version. If another publisher lands a version meanwhile, your run leaves it in
+place. A new log epoch without a new version does not stop a publication.
+
+| When the other version is noticed | Exit | What to do |
+|---|---|---|
+| Before anything is saved | 4 | Update the source from the new version and publish it again. |
+| After the publication is saved, and no attempt can land any more | 4 | Follow the printed command to give it up, adding `--acknowledge-may-land` yourself. Then update the source and publish it, with `--new` if `--abandon` reports that the publication may still land. |
+| After the publication is saved, and an attempt may have landed | 5 | Check with `--recover ID`. It reports the landing if there was one. |
+| In the answer to the last attempt of a run | 3 | Run the printed recovery command to check what landed. A plain rerun may exit with 5. The run itself exits with 5 instead if it cannot read what holds the place, and with 6 if what it reads does not match the answer. |
+
+Every row gives the next commands with the values from your call. The commands
+leave out consent flags. If an argument cannot be shown safely on one line,
+the message identifies the input to supply.
+
+The message names the sequence number and root ID of the new version, except in
+these cases:
+
+- The exit-3 message does not name the new version. In any of the saved
+  publication cases, a plain rerun can exit with 5 before checking the newest
+  version. The printed `--recover` command names it if recovery verifies that
+  it overtook the saved publication.
+- When the volume has no version any more, there is none to name.
+- The direct routes save nothing, so they have only the first row. When the other
+  version arrives during their last write, they report a lost race with exit 4
+  and do not name it.
+
+`--abandon` reads only the saved answers. It can therefore report that a refused
+publication may still land, although `gran publish` saw another version in its
+place. The next publication then needs `--new`.
+
+An older client may have saved the same tree again on top of a newer version.
+This client never sends that attempt. `--recover ID` still finds it if it landed.
+
 ## Recovery and local abandonment
 
 Capacity-exhausted Unresolved and persistently open Pending both retain candidates.
@@ -289,9 +329,13 @@ Abandonment requires endpoint, pins, context, volume, ID and the separate
 no runtime or transport. It rejects direct-S3, cache and wire-output options.
 It accepts changed pins, reports their difference, and preserves all candidates
 in the store-provided archive. Complete cannot be abandoned. Archive retries are
-idempotent. Recovery stops locally; publication may still land. Abandonment is
-not cancellation and does not unblock the volume: a wedged volume remains
-unavailable to every publisher until out-of-band repair.
+idempotent. Recovery stops locally; publication may still land. If the saved
+answers prove that no attempt landed or can land, and no writable mount in this
+store holds the publication, the archive is marked as settled and the report
+says that the publication cannot land any more. A mount in the same store can
+then start again even after the server has dropped its released writer.
+Abandonment is not cancellation and does not unblock the volume: a wedged volume
+remains unavailable to every publisher until out-of-band repair.
 
 ## Results, JSON and exit codes
 

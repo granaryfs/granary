@@ -67,6 +67,8 @@ pub(crate) struct Remote {
     pub(super) range_corrupt: bool,
     pub(super) land_on_upload: Option<(u64, Vec<u8>)>,
     pub(super) roots_on_probe: Vec<(u64, Vec<u8>)>,
+    /// The last sent root lands just before a rebase reads the newest version.
+    pub(super) land_sent_at_rebase: bool,
     pub(super) roots_on_status: Option<BTreeMap<u64, Vec<u8>>>,
     pub(super) corrupt_meta_on_status: Option<GrainId>,
     pub(super) roots_on_send: Vec<(u64, Vec<u8>)>,
@@ -277,8 +279,16 @@ impl RootStore for Transport {
         panic!("coordinator does not write hints")
     }
     async fn max_seq(&self, _v: &str) -> Result<Option<u64>, RootStoreError> {
+        let rebasing = matches!(
+            self.durable.lock().unwrap().as_ref(),
+            Some(record) if matches!(record.phase, Phase::Rebase)
+        );
         let mut r = self.remote.lock().unwrap();
         r.max_seq_calls += 1;
+        if rebasing && std::mem::take(&mut r.land_sent_at_rebase) {
+            let (seq, .., bytes) = r.sends.last().unwrap().clone();
+            r.roots.insert(seq, bytes);
+        }
         if let Some(error) = &r.head_error {
             return Err(error.clone());
         }
@@ -634,8 +644,14 @@ pub(super) fn at_seq(number: u64, seq: u64) -> Candidate {
 pub(super) fn second_root_record() -> Submission {
     let mut r = record();
     r.candidates[0] = at_seq(1, 2);
+    freeze_first_candidate(&mut r);
     retained_submission::validate(&r).unwrap();
     r
+}
+/// Makes the first candidate the root that the publication was started with, so
+/// that a changed candidate is no replacement on another version.
+pub(super) fn freeze_first_candidate(r: &mut Submission) {
+    r.frozen.initial_root.clone_from(&r.candidates[0].root);
 }
 pub(super) fn setup() -> (
     Transport,
@@ -665,6 +681,21 @@ pub(super) fn handle(r: &Submission) -> PublicationHandle {
         publication_id: r.publication_id,
     }
 }
+/// Resumes `started` as a mount commit, which may be prepared again on a newer
+/// version. A whole-tree publication may not.
+pub(super) async fn resume_as_commit(
+    p: RecoveryParts<'_, Transport, Journal>,
+    started: &PublicationHandle,
+    intent: RecoveryIntent,
+) -> PublicationResult {
+    let retained = p.transport.durable.lock().unwrap().clone().unwrap();
+    let writer = root::decode_root(&retained.frozen.initial_root)
+        .unwrap()
+        .writer_uuid;
+    crate::recovery::coordinator::resume_commit_publication(p, started, intent, writer)
+        .await
+        .unwrap()
+}
 pub(super) fn mismatch(epoch: u8) -> Plan {
     Plan::Wire(PublishAnswer::EpochMismatch {
         epoch: Epoch::from_bytes([epoch; 16]),
@@ -679,5 +710,13 @@ pub(super) async fn verify_base(
 ) -> Result<preparation::VerifiedBase, RecoveryError> {
     let mut journal = Journal::new(Arc::default());
     let record = record();
-    preparation::verify_base(transport, &mut journal, &record.scope, &record.volume, keys).await
+    preparation::verify_base(
+        transport,
+        &mut journal,
+        &record.scope,
+        &record.volume,
+        keys,
+        None,
+    )
+    .await
 }

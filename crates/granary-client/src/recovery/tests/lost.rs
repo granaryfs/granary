@@ -272,7 +272,7 @@ async fn lost_contention_stays_below_capacity() {
         .lock()
         .unwrap()
         .plans
-        .extend((0..rounds * 8).map(|_| Plan::LostContest));
+        .extend((0..=rounds * 8).map(|_| Plan::LostContest));
     let mut out = begin_publication(
         parts(
             &transport,
@@ -291,9 +291,9 @@ async fn lost_contention_stays_below_capacity() {
     .await
     .unwrap();
     let current = transport.durable.lock().unwrap().as_ref().unwrap().current;
-    for round in 0..rounds {
+    for round in 0..=rounds {
         if round != 0 {
-            out = resume_publication(
+            out = resume_as_commit(
                 parts(
                     &transport,
                     &mut journal,
@@ -306,12 +306,15 @@ async fn lost_contention_stays_below_capacity() {
                 &out.handle,
                 RecoveryIntent::ExplicitRecovery,
             )
-            .await
-            .unwrap();
+            .await;
         }
         assert_eq!(
             out.outcome,
-            PublicationOutcome::Pending,
+            if round == 0 {
+                PublicationOutcome::Refused
+            } else {
+                PublicationOutcome::Pending
+            },
             "round {round}: {out:?}"
         );
         assert!(matches!(out.response, Some(PublishResponse::Lost(_))));
@@ -327,7 +330,7 @@ async fn lost_contention_stays_below_capacity() {
         assert_eq!(retained_submission::decode(&encoded).unwrap(), durable);
     }
     let remote = transport.remote.lock().unwrap();
-    assert_eq!(remote.sends.len(), rounds * 8);
+    assert_eq!(remote.sends.len(), rounds * 8 + 1);
     assert!(remote.sends.iter().all(|send| Some(RequestIdentity {
         epoch: send.1,
         operation: send.2.as_slice().try_into().unwrap(),
@@ -353,7 +356,7 @@ async fn lost_release_clears_uncertainty_and_the_pruned_response() {
         .lock()
         .unwrap()
         .plans
-        .extend((0..8).map(|_| Plan::LostContest));
+        .push_back(Plan::LostContest);
     let out = begin_publication(
         parts(
             &transport,
@@ -371,7 +374,7 @@ async fn lost_release_clears_uncertainty_and_the_pruned_response() {
     )
     .await
     .unwrap();
-    assert_eq!(out.outcome, PublicationOutcome::Pending);
+    assert_eq!(out.outcome, PublicationOutcome::Refused);
     assert!(!out.uncertain);
     assert!(matches!(out.response, Some(PublishResponse::Lost(_))));
     let durable = transport.durable.lock().unwrap().clone().unwrap();
@@ -513,7 +516,7 @@ async fn unsaved_lost_answers_retry_the_exact_tuple_until_release_is_durable() {
         Plan::Wire(wire),
         Plan::Reply(PublishResponse::Refused(crate::PublishRefusal::NotEnrolled)),
     ]);
-    let out = resume_publication(
+    let out = resume_as_commit(
         parts(
             &transport,
             &mut journal,
@@ -526,8 +529,7 @@ async fn unsaved_lost_answers_retry_the_exact_tuple_until_release_is_durable() {
         &begun.handle,
         RecoveryIntent::Continue,
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(out.outcome, PublicationOutcome::Refused);
     assert!(!out.uncertain);
     let durable = transport.durable.lock().unwrap().clone().unwrap();
@@ -940,6 +942,7 @@ fn deferred_stale_release_case(decision_seen: bool) -> (Submission, Vec<(u64, Ve
         doc,
         &SigningKey::from_seed(&[9; 32]).unwrap(),
     );
+    freeze_first_candidate(&mut record);
     record.candidates[0].evidence.decision_seen = decision_seen;
     retained_submission::validate(&record).unwrap();
     let mut roots = Vec::new();
@@ -1273,6 +1276,7 @@ fn low_head_stale(transport: &Transport, first_stamp: i64, second_stamp: i64) ->
         seq: 3,
         ..candidate(1, 1, root)
     };
+    freeze_first_candidate(&mut record);
     retained_submission::validate(&record).unwrap();
     *transport.durable.lock().unwrap() = Some(record.clone());
     {
@@ -2030,6 +2034,7 @@ async fn stale_release_requires_a_witness_and_forward_consistent_head() {
         let (t, mut j, _, _, _, mut delay) = setup();
         let mut r = record();
         r.candidates = vec![at_seq(1, 2)];
+        freeze_first_candidate(&mut r);
         *t.durable.lock().unwrap() = Some(r.clone());
         let id = if head_case == 4 {
             GrainId::of(b"foreign")
@@ -2316,9 +2321,20 @@ async fn non_retry_stale_rebases_with_decided_candidate_as_uncertain_history() {
         Plan::Wire(PublishAnswer::StaleBase(Head::new(None))),
         Plan::LostReply,
     ]);
-    let out = resume(&t, &mut j, &r, RecoveryIntent::Continue, &mut delay)
-        .await
-        .unwrap();
+    let out = resume_as_commit(
+        parts(
+            &t,
+            &mut j,
+            &key,
+            &keys,
+            &mut entropy,
+            &FixedClock(2),
+            &mut delay,
+        ),
+        &handle(&r),
+        RecoveryIntent::Continue,
+    )
+    .await;
     assert_eq!(out.outcome, PublicationOutcome::Pending);
     assert!(out.uncertain);
     let durable = t.durable.lock().unwrap().clone().unwrap();
@@ -2711,9 +2727,20 @@ async fn repeated_lost_and_undecided_races_release_without_catalogue_growth() {
             assert_eq!(durable.candidates.len(), 1, "round={round}");
             assert_eq!(durable.current, current);
             t.remote.lock().unwrap().plans.push_front(Plan::LostReply);
-            let interrupted = resume(&t, &mut j, &durable, RecoveryIntent::Continue, &mut delay)
-                .await
-                .unwrap();
+            let interrupted = resume_as_commit(
+                parts(
+                    &t,
+                    &mut j,
+                    &key,
+                    &keys,
+                    &mut entropy,
+                    &FixedClock(1),
+                    &mut delay,
+                ),
+                &out.handle,
+                RecoveryIntent::Continue,
+            )
+            .await;
             assert_eq!(interrupted.outcome, PublicationOutcome::Pending);
             let retried = t.durable.lock().unwrap().clone().unwrap();
             assert_eq!(retried.candidates.len(), 1);
@@ -2723,7 +2750,7 @@ async fn repeated_lost_and_undecided_races_release_without_catalogue_growth() {
             if round + 1 == rounds {
                 t.remote.lock().unwrap().plans.push_back(Plan::Land);
             }
-            out = resume_publication(
+            out = resume_as_commit(
                 parts(
                     &t,
                     &mut j,
@@ -2736,8 +2763,7 @@ async fn repeated_lost_and_undecided_races_release_without_catalogue_growth() {
                 &out.handle,
                 RecoveryIntent::Continue,
             )
-            .await
-            .unwrap();
+            .await;
         }
         assert!(matches!(out.outcome, PublicationOutcome::Landed(_)));
         assert_eq!(t.remote.lock().unwrap().sends.len(), rounds * 3 + 1);

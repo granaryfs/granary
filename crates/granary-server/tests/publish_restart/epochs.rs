@@ -768,7 +768,7 @@ async fn two_epoch_changes_keep_both_candidates_and_complete_with_a() {
         fx.preparation_requests(&candidate_b.root)
             .await
             .into_iter()
-            .skip(2)
+            .skip(3)
             .map(|path| (Preparation, path)),
     );
     order.extend(probe_post());

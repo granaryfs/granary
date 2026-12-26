@@ -244,6 +244,7 @@ pub struct Prepared {
     /// (Its sibling `root_bytes` stays public for a reason this field
     /// has none of; see below.)
     seq: u64,
+    parent: Option<VolumeVersion>,
     /// The exact root bytes [`commit`] will attempt to claim — public
     /// so a caller can pre-place them, which is how the ambiguous-retry
     /// case proves read-after-write self-identification. Being public
@@ -262,6 +263,13 @@ impl Prepared {
     #[must_use]
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// The version this publish was prepared on and replaces; `None` when the
+    /// volume was empty.
+    #[must_use]
+    pub fn parent(&self) -> Option<VolumeVersion> {
+        self.parent
     }
 }
 
@@ -706,6 +714,15 @@ impl RemoteState {
             prior_index: None,
         }
     }
+
+    /// The version that a publish on this state replaces; `None` for an empty
+    /// volume.
+    pub(crate) fn parent_version(&self) -> Option<VolumeVersion> {
+        self.parent.map(|id| VolumeVersion {
+            seq: self.seq.saturating_sub(1),
+            id,
+        })
+    }
 }
 
 /// Fetch and fully validate the head of `volume`: strict root decode,
@@ -726,33 +743,82 @@ async fn remote_state<R: RootStore + BinStore>(
     volume: &VolumeName,
     key: &SigningKey,
 ) -> Result<RemoteState, PublishError> {
-    let vol = volume.as_str();
-    let Some(head) = remote.max_seq(vol).await? else {
+    let trusted = TrustedKeys::new([*key.public_key()]).map_err(|_refused| {
+        // Refused only for the all-zero key, which no signing key holds: a
+        // pair the backend accepts is never all zero. It stays a refusal of
+        // the signer rather than a panic.
+        PublishError::UnknownSigner { seq: 0 }
+    })?;
+    let Some((bytes, doc)) = read_head_root(remote, volume, &trusted).await? else {
         // Gated on the NEW-VOLUME condition, never on the name alone: a
         // reserved name must stay mintable by GranaryFS and extendable
         // afterwards, so a refusal at the top of the flow would break
         // the very volumes the registry exists to hold.
         if root::is_reserved_volume_name(volume) {
             return Err(PublishError::ReservedVolumeName {
-                volume: vol.to_owned(),
+                volume: volume.as_str().to_owned(),
             });
         }
         return Ok(RemoteState::empty());
     };
+    state_from_checked_head(remote, &bytes, &doc, || Ok(())).await
+}
+
+/// One published version of a volume.
+///
+/// Its sequence is a `u64` so root store calls, root documents, and publication
+/// reports can share it without converting to and from
+/// [`HistoryPoint`](granary_core::history_point::HistoryPoint)'s `NonZeroU64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeVersion {
+    /// The sequence number of the version.
+    pub seq: u64,
+    /// The id of the root bytes.
+    pub id: GrainId,
+}
+
+/// Reads the newest version of `volume` and checks its signature; `None` when
+/// the volume is empty. A publisher calls this before it reads its source, and
+/// publishes only onto the version found here.
+///
+/// # Errors
+/// A failed read, a listed root that is missing, or a root that is not this
+/// volume's or not signed by a key in `trusted`.
+///
+/// # Cancellation safety
+/// Cancel-safe: it only reads from `remote` and writes nothing, so a later call
+/// starts again.
+pub async fn read_head_version<R: RootStore>(
+    remote: &R,
+    volume: &VolumeName,
+    trusted: &TrustedKeys,
+) -> Result<Option<VolumeVersion>, PublishError> {
+    let head = read_head_root(remote, volume, trusted).await?;
+    Ok(head.map(|(bytes, doc)| VolumeVersion {
+        seq: doc.seq,
+        id: GrainId::of(&bytes),
+    }))
+}
+
+/// The bytes and content of the newest root, checked by `check_head`.
+async fn read_head_root<R: RootStore>(
+    remote: &R,
+    volume: &VolumeName,
+    trusted: &TrustedKeys,
+) -> Result<Option<(Vec<u8>, RootDoc)>, PublishError> {
+    let Some(seq) = remote.max_seq(volume.as_str()).await? else {
+        return Ok(None);
+    };
     let bytes = remote
-        .get_root(vol, head)
+        .get_root(volume.as_str(), seq)
         .await?
-        .ok_or(PublishError::MissingRoot { seq: head })?;
+        .ok_or(PublishError::MissingRoot { seq })?;
     // The signature proves a writer we trust produced this root; it does
     // NOT prove which volume it was for. The check
     // verifies over the RECEIVED bytes' prefix, never a re-encoding.
-    let trusted = TrustedKeys::new([*key.public_key()]).map_err(|_refused| {
-        // Refused only for the all-zero key, which no signing key holds: a
-        // pair the backend accepts is never all zero. It stays a refusal of
-        // this root's signer rather than a panic.
-        PublishError::UnknownSigner { seq: head }
-    })?;
-    state_from_head(remote, volume, head, &bytes, &trusted).await
+    let doc = crypto::check_head(&bytes, volume.as_str(), seq, trusted)
+        .map_err(|error| head_err(seq, error))?;
+    Ok(Some((bytes, doc)))
 }
 
 /// Authenticates the head and loads its binmap with successor counters.
@@ -1315,6 +1381,7 @@ pub(crate) async fn prepare_from_state<R: BinStore, G: GrainSource + ?Sized>(
     state: RemoteState,
     readers: ReaderBudget,
 ) -> Result<Prepared, PublishError> {
+    let parent = state.parent_version();
     let accepted = accept_objects_from_state(
         remote,
         store,
@@ -1341,6 +1408,7 @@ pub(crate) async fn prepare_from_state<R: BinStore, G: GrainSource + ?Sized>(
     Ok(Prepared {
         volume: volume.clone(),
         seq: doc.seq,
+        parent,
         root_bytes: root::encode_root(&doc)?,
         summary: accepted.summary,
     })
@@ -1589,6 +1657,7 @@ pub async fn commit<R: RootStore>(
     let Prepared {
         volume,
         seq,
+        parent: _,
         root_bytes,
         mut summary,
     } = prepared;

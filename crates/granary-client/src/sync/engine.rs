@@ -139,6 +139,7 @@ pub(crate) fn failure_class(error: &CoordinationError) -> crate::observe::Failur
                 _ => Class::Corrupt,
             },
             crate::RecoveryError::Bootstrap(_) | crate::RecoveryError::Refused(_) => Class::Refused,
+            crate::RecoveryError::ParentChanged(_) => Class::Conflict,
             crate::RecoveryError::Invalid(_) => Class::Internal,
         },
     }

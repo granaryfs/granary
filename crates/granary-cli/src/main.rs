@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2437
+// @file-disposition-lines: 2443
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/signals.rs holds the thread's signal mask, the wait for a blocked signal and the sending of one, for `gran explore` and a mount. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the `GranaryFS` CLI. `gran thresh <file>` prints the grain
@@ -722,6 +722,8 @@ struct PublishArgs {
     configuration: publish_config::PublishConfiguration,
     mode: publication::PublishMode,
     selection: publication::Selection,
+    /// The words of this call, for messages that name a next command.
+    words: publication::PublishWords,
     json: bool,
     /// The TLS pin set, from `--pin` or [`ENV_TLS_PINS`]. `Some`
     /// selects the through-the-server route.
@@ -892,6 +894,7 @@ fn parse_publish_checked(
     let mut mode = None;
     let mut selection = publication::Selection::Ordinary;
     let mut selected = false;
+    let mut words = publication::PublishWords::default();
     let mut acknowledged = false;
     let mut first_error = None;
     let mut positional: Vec<&OsString> = Vec::new();
@@ -906,6 +909,7 @@ fn parse_publish_checked(
     let mut wire_role: Option<String> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        let rest = it.as_slice();
         let text = arg.to_str().unwrap_or_default();
         let mut value = || it.next().ok_or_else(|| format!("{text} needs a value"));
         let as_string = |value: &OsString| {
@@ -966,6 +970,7 @@ fn parse_publish_checked(
         if let Err(error) = result {
             first_error.get_or_insert(error);
         }
+        words.push(arg, rest.first().filter(|_| it.len() < rest.len()));
     }
     if let Some(error) = first_error {
         return Err(error);
@@ -1070,6 +1075,7 @@ fn parse_publish_checked(
         configuration: configuration.clone(),
         mode: mode.unwrap_or_default(),
         selection,
+        words,
         json: *json,
         tls_pins: pins,
         direct_s3,

@@ -120,6 +120,9 @@ async fn assert_landed_file(
         super::super::Prepared {
             volume: volume.clone(),
             seq,
+            parent: doc
+                .parent
+                .map(|id| crate::VolumeVersion { seq: seq - 1, id }),
             root_bytes: granary_store::testkit::sign_root(doc, &key),
             summary: accepted.summary,
         },

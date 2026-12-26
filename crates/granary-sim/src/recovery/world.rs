@@ -75,6 +75,8 @@ pub(super) struct World {
     pub(super) probe_calls: u64,
     pub(super) send_calls: u64,
     pub(super) explicit: bool,
+    /// Later invocations resume as commits of this writer, not as a whole tree.
+    pub(super) commit_writer: Option<[u8; 16]>,
     #[cfg(test)]
     pub(super) answer_roots: Vec<(u64, Vec<u8>)>,
     invocation: u64,
@@ -108,6 +110,7 @@ impl World {
             probe_calls: 0,
             send_calls: 0,
             explicit: false,
+            commit_writer: None,
             #[cfg(test)]
             answer_roots: Vec::new(),
             invocation: 0,
@@ -133,6 +136,15 @@ impl World {
         let bytes = retained_submission::encode(record).unwrap();
         self.durable = Some(bytes.clone());
         self.canonical = Some(bytes);
+    }
+    /// Resume the saved publication as a commit of its own writer from now on.
+    pub(super) fn set_commit_writer(&mut self) -> Result<(), RecoveryRunError> {
+        let initial = self
+            .record()
+            .and_then(|record| root::decode_root(&record.frozen.initial_root).ok())
+            .ok_or_else(|| self.failure("no saved writer"))?;
+        self.commit_writer = Some(initial.writer_uuid);
+        Ok(())
     }
     pub(super) fn event(&mut self, event: String) {
         if event.starts_with("invoke ") {
@@ -414,9 +426,17 @@ impl Transport {
         .map_err(|e| w.failure(&e.to_string()))?;
         if !matches!(engine(&mut w, &req), PublishAnswer::Lost { candidate_id, .. } if candidate_id == c.id)
         {
-            return Err(w.failure("older exact outcome was replaced by the latest binding"));
+            return Err(w.failure("the exact outcome was not kept"));
         }
-        w.event("older exact lost replay after newer binding".into());
+        let rebound = w
+            .bindings
+            .get(c.request.operation.as_slice())
+            .is_some_and(|(id, _)| *id != c.id);
+        w.event(if rebound {
+            "older exact lost replay after newer binding".into()
+        } else {
+            "exact lost replay after the release".into()
+        });
         Ok(())
     }
     pub(super) async fn process_queued(&self) {

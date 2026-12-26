@@ -526,6 +526,7 @@ impl Composition {
         .unwrap();
         let mut requests = vec![
             "GET /volume/alpha/status".into(),
+            "GET /volume/alpha/max-seq".into(),
             "GET /volume/alpha/status".into(),
             "GET /volume/alpha/max-seq".into(),
         ];
@@ -1157,7 +1158,7 @@ async fn dispatch_loss_retains_uncertainty_and_resumes_without_post() {
     }
     assert_eq!(
         super::oracle::request_trace(&responses),
-        Ok(((8, 16, 8, 0), order)),
+        Ok(((8, 17, 8, 0), order)),
         "complete Pending request classes/counts/order\n{responses}\n{diagnostics}"
     );
     assert_eq!(

@@ -4,7 +4,9 @@
 #![cfg(test)]
 
 use super::*;
-use crate::{admission::process_credentials, publication_report::hex};
+use crate::{
+    admission::process_credentials, publication_report::hex, terminal::shell_command_args,
+};
 use granary_client::{
     PublishRequest, PublishResponse, validate_publish_answer, validate_status_observation,
 };
@@ -118,6 +120,8 @@ struct Peer {
     hints: Mutex<Vec<u64>>,
     fail_hint: bool,
     lock_path: Option<PathBuf>,
+    /// Root bytes that another publisher writes just before our direct write.
+    rival_root: Option<Vec<u8>>,
 }
 impl Peer {
     /// Creates a fresh peer with queued status answers and empty request counts.
@@ -134,10 +138,12 @@ impl Peer {
             hints: Mutex::new(Vec::new()),
             fail_hint: false,
             lock_path: None,
+            rival_root: None,
         }
     }
 }
 impl RootStore for Peer {
+    /// Counts the write, checks lock custody, and lets a scripted rival write first.
     async fn put_root(&self, volume: &str, seq: u64, bytes: Vec<u8>) -> Result<(), RootStoreError> {
         self.puts.fetch_add(1, Ordering::SeqCst);
         if let Some(path) = &self.lock_path {
@@ -148,6 +154,9 @@ impl RootStore for Peer {
                     .unwrap(),
                 "the selected Store lock must remain held through direct commit"
             );
+        }
+        if let Some(rival) = &self.rival_root {
+            self.remote.put_root(volume, seq, rival.clone()).await?;
         }
         self.remote.put_root(volume, seq, bytes).await
     }
@@ -277,13 +286,26 @@ fn observed() -> StatusResponse {
     )
     .unwrap()
 }
+/// The volume every test publishes to.
+fn volume() -> VolumeName {
+    VolumeName::new("vol".into()).unwrap()
+}
+/// A saved publication to the test volume under this call's scope.
+fn handle(args: &PublishArgs) -> PublicationHandle {
+    PublicationHandle {
+        scope: scope(args).unwrap().unwrap(),
+        volume: args.volume.clone(),
+        publication_id: [7; 16],
+    }
+}
+/// Default publication arguments for a scratch store and source.
 fn args(dir: &Path) -> PublishArgs {
     let context = granary_client::publication_config::CredentialContext::new("writer").unwrap();
     PublishArgs {
         logging: crate::logging::Flags::default(),
         store_dir: dir.join("store"),
         source: dir.join("source"),
-        volume: VolumeName::new("vol".into()).unwrap(),
+        volume: volume(),
         endpoint: "https://test.invalid".into(),
         bucket: None,
         key_seed: dir.join("seed"),
@@ -294,6 +316,7 @@ fn args(dir: &Path) -> PublishArgs {
         json: false,
         mode: PublishMode::Auto,
         selection: Selection::Ordinary,
+        words: PublishWords::default(),
         configuration: PublishConfiguration {
             certificate: Some(dir.join("test-cert")),
             key: Some(dir.join("test-key")),
@@ -320,6 +343,7 @@ fn setup() -> (Scratch, PublishArgs, Store, SigningKey, Vec<FileIdentity>) {
     let key = SigningKey::from_seed(&[9; 32]).unwrap();
     (dir, args, store, key, protected)
 }
+/// Runs the server route with the head read from the fixture store.
 async fn run(
     args: &PublishArgs,
     peer: &Peer,
@@ -328,9 +352,32 @@ async fn run(
     protected: &[FileIdentity],
     retained: Option<Submission>,
 ) -> InvocationReport {
+    let start = async { Ok(stored_head(args, peer).await) };
+    run_from(args, peer, store, signer, protected, retained, start).await
+}
+/// The newest stored version, without a check of its signature.
+async fn stored_head(args: &PublishArgs, peer: &Peer) -> Option<VolumeVersion> {
+    let volume = args.volume.as_str();
+    let seq = peer.remote.max_seq(volume).await.unwrap()?;
+    let root = peer.remote.get_root(volume, seq).await.unwrap().unwrap();
+    Some(VolumeVersion {
+        seq,
+        id: GrainId::of(&root),
+    })
+}
+/// As [`run`], with `start` as the read of the newest version.
+async fn run_from(
+    args: &PublishArgs,
+    peer: &Peer,
+    store: &mut Store,
+    signer: &SigningKey,
+    protected: &[FileIdentity],
+    retained: Option<Submission>,
+    start: impl HeadRead,
+) -> InvocationReport {
     let mut report = InvocationReport::new(Some(args.volume.clone()));
     let mut cache = CacheOnDrop(None);
-    server(
+    let served = server(
         args,
         process_credentials().euid,
         peer,
@@ -340,15 +387,16 @@ async fn run(
         scope(args).unwrap(),
         retained,
         None,
+        start,
         &mut cache,
         &mut report,
-    )
-    .await;
+    );
+    Box::pin(served).await;
     report
 }
 fn signed_root(key: &SigningKey, seq: u64, stamp: i64) -> Vec<u8> {
     let doc = RootDoc {
-        volume: VolumeName::new("vol".into()).unwrap(),
+        volume: volume(),
         seq,
         parent: (seq > 1).then(|| GrainId::of(b"fixture parent")),
         writer_uuid: [3; 16],
@@ -703,6 +751,7 @@ async fn direct_and_seam_keep_exclusive_store_lock_through_commit() {
                 &protected,
                 &mut CacheOnDrop(None),
                 &mut report,
+                ready(Ok(None)),
             )
             .await;
             report
@@ -711,6 +760,34 @@ async fn direct_and_seam_keep_exclusive_store_lock_through_commit() {
         assert_eq!(peer.puts.load(Ordering::SeqCst), 1);
         assert_eq!(peer.posts.load(Ordering::SeqCst), 0);
     }
+}
+/// A lost direct write prints the original call again, `--new` included.
+#[tokio::test]
+async fn a_direct_write_that_loses_the_race_gives_the_next_command() {
+    let (_dir, mut a, mut store, key, protected) = setup();
+    a.mode = PublishMode::LegacyServer;
+    a.selection = Selection::New;
+    a.words = parse_words(&call_words(&["--publish-mode", "legacy-server", "--new"]))
+        .unwrap()
+        .words;
+    let mut peer = Peer::new(vec![StatusResponse::Refused(StatusRefusal::UnknownVolume)]);
+    peer.rival_root = Some(b"theirs".to_vec());
+    let report = run(&a, &peer, &mut store, &key, &protected, None).await;
+    assert_eq!(report.outcome, Outcome::Refused, "{:?}", report.diagnostic);
+    let mut err = Vec::new();
+    report.render(false, &mut Vec::new(), &mut err);
+    let text = String::from_utf8(err).unwrap();
+    assert!(
+        text.contains("the attempted sequence is occupied by other data"),
+        "{text}"
+    );
+    let command = text.lines().next_back().unwrap().trim();
+    let words = shell_command_args(command, "publish");
+    // Nothing was saved, so the retry keeps the selection of this call.
+    assert_eq!(
+        words,
+        call_words(&["--publish-mode", "legacy-server", "--new"])
+    );
 }
 
 #[tokio::test]
@@ -1129,6 +1206,16 @@ async fn archive_refusal_and_explicit_new_adapter_reaches_begin() {
             .action
             .contains("--new")
     );
+    // The no-context CLI checks the same archive before loading a signer or
+    // opening a transport, even though the auto fallback checks again.
+    let context = a.configuration.context.take();
+    drop(store);
+    let mut report = invoke(&a, &process_credentials());
+    assert_eq!(report.outcome, Outcome::Refused, "{:?}", report.diagnostic);
+    assert_eq!(report.retention, Retention::Archive);
+    assert!(report.routing_evidence.is_none());
+    let mut store = Store::open(&a.store_dir).unwrap();
+    a.configuration.context = context;
     a.selection = Selection::New;
     assert!(
         select(
@@ -1219,6 +1306,7 @@ async fn both_protected_identities_reach_authority_and_direct_harvest() {
                     &protected,
                     &mut cache,
                     &mut report,
+                    ready(Ok(None)),
                 )
                 .await;
                 report
@@ -1602,7 +1690,6 @@ fn explicit_selection_repairs_and_sweeps_the_store() {
 
 #[test]
 fn parser_ids_modes_acknowledgement_and_json_option_position() {
-    use std::ffi::OsString;
     assert_eq!(
         parse_id("00000000000000000000000000000000").unwrap(),
         [0; 16]
@@ -1692,6 +1779,441 @@ fn parser_ids_modes_acknowledgement_and_json_option_position() {
         assert!(crate::tests::parse_publish(&input, &|_| None).is_err());
     }
 }
+/// Parses a `gran publish` command with these arguments.
+fn parse_words(words: &[OsString]) -> Result<PublishArgs, String> {
+    crate::tests::parse_publish(words, &|_| None)
+}
+/// The arguments of a complete `gran publish` call, whose store path and key
+/// path need quotes, with these options after them.
+fn call_words(extra: &[&str]) -> Vec<OsString> {
+    let pin = granary_net::config::render_tls_pin(&[1; 32]);
+    let publisher = format!("ed25519:{}", "ab".repeat(32));
+    [
+        "it's a $(store)",
+        "source",
+        "vol",
+        "--endpoint",
+        "https://test.invalid",
+        "--pin",
+        &pin,
+        "--key-seed",
+        "a \"seed\"",
+        "--credential-context",
+        "writer",
+        "--client-cert",
+        "a certificate",
+        "--client-key",
+        "a key",
+        "--publisher-key",
+        &publisher,
+        "--publish-mode",
+        "authority",
+    ]
+    .iter()
+    .chain(extra)
+    .map(OsString::from)
+    .collect()
+}
+/// A legacy call with client files can use the scope from its saved publication.
+#[test]
+fn a_retained_publication_refused_by_legacy_mode_gives_the_recovery_command() {
+    let (_dir, a, mut store, key, _) = setup();
+    let r = record(&a, &key, Some(Phase::Ready));
+    persist(&mut store, &r);
+    for context in [false, true] {
+        let mut words = call_words(&[]);
+        *words.last_mut().unwrap() = "legacy-server".into();
+        if !context {
+            let context = words
+                .iter()
+                .position(|word| word == "--credential-context")
+                .unwrap();
+            drop(words.drain(context..context + 2));
+        }
+        let call = parse_words(&words).unwrap();
+        let mut report = InvocationReport::new(Some(call.volume.clone()));
+        assert!(
+            select(
+                &call,
+                &mut store,
+                process_credentials().euid,
+                scope(&call).unwrap().as_ref(),
+                &mut report,
+            )
+            .is_err()
+        );
+        assert_eq!(report.outcome, Outcome::Refused);
+        assert_eq!(report.retention, Retention::Live);
+        let mut err = Vec::new();
+        report.render(false, &mut Vec::new(), &mut err);
+        let text = String::from_utf8(err).unwrap();
+        let command = text.lines().next_back().unwrap().trim();
+        let words = shell_command_args(command, "publish");
+        let retry = parse_words(&words).unwrap();
+        assert_eq!(retry.mode, PublishMode::Authority);
+        assert_eq!(retry.selection, Selection::Recover(r.publication_id));
+        assert_eq!(scope(&retry).unwrap(), Some(r.scope.clone()));
+        assert_eq!(
+            retry.configuration.certificate,
+            call.configuration.certificate
+        );
+        assert_eq!(retry.configuration.key, call.configuration.key);
+
+        let mut call_without_key = call;
+        call_without_key.configuration.key = None;
+        assert_eq!(
+            call_without_key.retained_route_step(&r.scope, r.publication_id),
+            "Supply --client-cert and --client-key to recover the saved publication through its authority."
+        );
+    }
+    // The saved publication can belong to another context than the one given,
+    // and a cache folder can belong to another endpoint than the saved one.
+    let mut words = call_words(&["--cache-dir", "cache"]);
+    *words.iter_mut().find(|word| *word == "writer").unwrap() = "other".into();
+    let call = parse_words(&words).unwrap();
+    assert_ne!(scope(&call).unwrap(), Some(r.scope.clone()));
+    let command = call.retained_route_step(&r.scope, r.publication_id);
+    let retry = parse_words(&shell_command_args(&command, "publish")).unwrap();
+    assert_eq!(scope(&retry).unwrap(), Some(r.scope));
+    assert_eq!(retry.cache_dir, None);
+}
+
+/// A bucket call lacks the client files for recovery but can give up a local record.
+#[test]
+fn a_retained_publication_refused_by_direct_s3_names_the_missing_client_files() {
+    let (_dir, a, mut store, key, _) = setup();
+    let r = record(&a, &key, Some(Phase::Ready));
+    persist(&mut store, &r);
+    let mut words = [
+        "store",
+        "source",
+        "vol",
+        "--direct-s3",
+        "--endpoint",
+        "https://s3.invalid",
+        "--bucket",
+        "bucket",
+        "--key-seed",
+        "seed",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    for new in [false, true] {
+        if new {
+            words.push("--new".into());
+        }
+        let call = parse_words(&words).unwrap();
+        let mut report = InvocationReport::new(Some(call.volume.clone()));
+        assert!(
+            select(
+                &call,
+                &mut store,
+                process_credentials().euid,
+                None,
+                &mut report
+            )
+            .is_err()
+        );
+        assert_eq!(report.outcome, Outcome::Refused);
+        let step = report.next_step.unwrap();
+        assert!(step.starts_with("Supply --client-cert and --client-key to recover"));
+        assert!(!step.contains("--recover"), "{step}");
+        let command = step
+            .lines()
+            .find(|line| line.starts_with("  gran publish "));
+        if new {
+            let mut words = shell_command_args(command.unwrap().trim(), "publish");
+            assert_eq!(
+                parse_words(&words).unwrap_err(),
+                "--abandon requires --acknowledge-may-land"
+            );
+            words.push("--acknowledge-may-land".into());
+            let abandon = parse_words(&words).unwrap();
+            assert_eq!(abandon.mode, PublishMode::Auto);
+            assert_eq!(abandon.selection, Selection::Abandon(r.publication_id));
+            assert_eq!(scope(&abandon).unwrap(), Some(r.scope.clone()));
+        } else {
+            assert_eq!(step.lines().count(), 1);
+        }
+    }
+}
+/// The guide covers recovery after the last attempt of a run was refused.
+#[test]
+fn publication_guide_describes_recovery_after_exit_three() {
+    let guide = include_str!("../../../../docs/client-publication-configuration.md");
+    let section = guide
+        .split_once("## When another version arrives first")
+        .unwrap()
+        .1
+        .split_once("## Recovery and local abandonment")
+        .unwrap()
+        .0;
+    assert!(section.contains(
+        "| In the answer to the last attempt of a run | 3 | Run the printed recovery command"
+    ));
+    assert!(section.contains("Every row gives the next commands"));
+    assert!(section.contains("a plain rerun can exit with 5 before checking the newest"));
+}
+/// A next command repeats the call word for word, except for the options that
+/// must change. The parser takes it, for `--abandon` once consent is added.
+#[test]
+fn a_next_command_repeats_the_call_with_other_options() {
+    let id = "07070707070707070707070707070707";
+    let cache = ["--cache-dir", "a cache"];
+    let wire = [
+        "--wire-snapshot",
+        "a snapshot",
+        "--wire-run-id",
+        "run",
+        "--wire-role",
+        "publisher",
+    ];
+    let output = [&cache[..], &wire].concat();
+    for given in [&["--new"][..], &["--recover", id]] {
+        let mut call = parse_words(&call_words(&[output.as_slice(), given].concat())).unwrap();
+        (call.logging, _) =
+            crate::logging::Flags::split(["--log-format", "json"].map(OsString::from)).unwrap();
+        for (command, extra, selection) in [
+            (
+                call.recover_command(id),
+                [output.as_slice(), &["--recover", id]].concat(),
+                Selection::Recover([7; 16]),
+            ),
+            (
+                call.abandon_command(id),
+                vec!["--abandon", id],
+                Selection::Abandon([7; 16]),
+            ),
+            (
+                call.next_command(&[SELECTION], ""),
+                output.clone(),
+                Selection::Ordinary,
+            ),
+        ] {
+            assert_eq!(command.lines().count(), 1, "{command:?}");
+            assert!(command.starts_with("gran --log-format 'json' publish "));
+            let mut words = shell_command_args(&command, "publish");
+            assert_eq!(words, call_words(&extra), "{command}");
+            if matches!(selection, Selection::Abandon(_)) {
+                assert_eq!(
+                    parse_words(&words).unwrap_err(),
+                    "--abandon requires --acknowledge-may-land"
+                );
+                words.push("--acknowledge-may-land".into());
+            }
+            assert_eq!(parse_words(&words).unwrap().selection, selection);
+        }
+    }
+    // The options that the command for giving up leaves out are refused beside it.
+    for left_out in [
+        &["--new"][..],
+        &["--recover", id],
+        &cache,
+        &["--wire-snapshot", "file"],
+        &["--wire-run-id", "run"],
+        &["--wire-role", "role"],
+    ] {
+        let extra = [&["--abandon", id, "--acknowledge-may-land"], left_out].concat();
+        assert!(parse_words(&call_words(&extra)).is_err(), "{extra:?}");
+    }
+}
+/// An input that does not fit on a line as text is named and not shown.
+#[test]
+fn a_next_command_names_an_input_it_cannot_show() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let replace = |index: usize, value: OsString| {
+        let mut words = call_words(&[]);
+        words[index] = value;
+        words
+    };
+    for (words, input) in [
+        (
+            replace(0, OsString::from_vec(b"store \xff".to_vec())),
+            "the store path",
+        ),
+        (replace(1, "new\nline".into()), "the source folder"),
+        (replace(8, "new\nline".into()), "--key-seed"),
+    ] {
+        let call = parse_words(&words).unwrap();
+        assert_eq!(
+            call.recover_command("07"),
+            format!(
+                "Supply {input} when running gran publish --recover 07; \
+                 its value cannot be included in a terminal command."
+            )
+        );
+    }
+}
+/// The note on the earlier publication does not end up in the printed command.
+#[test]
+fn a_previous_completion_is_noted_before_the_next_command() {
+    let mut report = InvocationReport::new(None);
+    report.previous_completion_id = Some([7; 16]);
+    let newest = VolumeVersion {
+        seq: 2,
+        id: GrainId::of(b"theirs"),
+    };
+    recovery_error(
+        &mut report,
+        &parse_words(&call_words(&["--new"])).unwrap(),
+        &RecoveryError::ParentChanged(Some(newest)),
+    );
+    let first = report.diagnostic.as_deref().unwrap();
+    assert!(
+        first.ends_with("; previously completed publication=07070707070707070707070707070707"),
+        "{first}"
+    );
+    assert!(!report.json().contains("gran publish"));
+    let step = report.next_step.unwrap();
+    let words = shell_command_args(step.lines().next_back().unwrap().trim(), "publish");
+    assert_eq!(words, call_words(&["--new"]));
+    assert_eq!(parse_words(&words).unwrap().selection, Selection::New);
+}
+
+/// Pasting a refused fresh call's retry publishes the updated tree even when
+/// the store still holds a completed publication.
+#[tokio::test]
+async fn a_retry_before_saving_publishes_the_updated_source() {
+    let (_dir, a, mut store, key, protected) = setup();
+    let peer = Peer::new(vec![observed(), observed()]);
+    let first = run(&a, &peer, &mut store, &key, &protected, None).await;
+    assert_eq!(first.outcome, Outcome::Landed, "{:?}", first.diagnostic);
+
+    let pin = granary_net::config::render_tls_pin(&[1; 32]);
+    let words = [
+        a.store_dir.to_str().unwrap(),
+        a.source.to_str().unwrap(),
+        a.volume.as_str(),
+        "--endpoint",
+        &a.endpoint,
+        "--pin",
+        &pin,
+        "--key-seed",
+        a.key_seed.to_str().unwrap(),
+        "--credential-context",
+        "writer",
+        "--client-cert",
+        a.configuration
+            .certificate
+            .as_ref()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "--client-key",
+        a.configuration.key.as_ref().unwrap().to_str().unwrap(),
+        "--new",
+    ]
+    .map(OsString::from);
+    let call = parse_words(&words).unwrap();
+    let (_rival_dir, mut rival, mut rival_store, ..) = setup();
+    rival.mode = PublishMode::LegacyServer;
+    let unserved = StatusResponse::Refused(StatusRefusal::UnknownVolume);
+    *peer.status.lock().unwrap() = vec![observed(), unserved, observed()].into();
+    let start = async {
+        let newest = stored_head(&call, &peer).await;
+        let theirs = run(&rival, &peer, &mut rival_store, &key, &protected, None);
+        let landed = Box::pin(theirs).await;
+        assert_eq!(landed.outcome, Outcome::Landed, "{:?}", landed.diagnostic);
+        assert_eq!(landed.completion.unwrap().seq, 2);
+        Ok(newest)
+    };
+    let refused = run_from(&call, &peer, &mut store, &key, &protected, None, start).await;
+    assert_eq!(
+        refused.outcome,
+        Outcome::Refused,
+        "{:?}",
+        refused.diagnostic
+    );
+    let step = refused.next_step.unwrap();
+    let words = shell_command_args(step.lines().next_back().unwrap().trim(), "publish");
+    let retry = parse_words(&words).unwrap();
+    let retained = select(
+        &retry,
+        &mut store,
+        process_credentials().euid,
+        scope(&retry).unwrap().as_ref(),
+        &mut InvocationReport::new(Some(retry.volume.clone())),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(retained.is_complete());
+    assert_eq!(Some(retained.publication_id), first.publication_id);
+
+    write(&retry.source.join("file"), b"updated source");
+    *peer.status.lock().unwrap() = vec![observed(), observed()].into();
+    let again = run(&retry, &peer, &mut store, &key, &protected, Some(retained)).await;
+    assert_eq!(again.outcome, Outcome::Landed, "{:?}", again.diagnostic);
+    let winner = again.completion.unwrap();
+    assert_eq!(winner.seq, 3);
+    assert_eq!(stored_head(&retry, &peer).await.unwrap().id, winner.id);
+    let (updated, _) = harvest_excluding_files(&retry.source, &store, &protected).unwrap();
+    assert_ne!(Some(updated), first.completion.unwrap().manifest_root);
+    assert_eq!(winner.manifest_root, Some(updated));
+}
+
+/// A retry leaves out an endpoint that a later one replaced, and is withheld
+/// when the endpoint in use can hold a secret.
+#[test]
+fn a_retry_shows_only_the_endpoint_in_use() {
+    let pin = granary_net::config::render_tls_pin(&[1; 32]);
+    for (route, endpoint) in [
+        (&["--pin", pin.as_str()][..], "https://test.invalid"),
+        (
+            &["--direct-s3", "--bucket", "bucket"][..],
+            "http://s3.invalid/",
+        ),
+    ] {
+        let operands = ["store", "source", "vol", "--key-seed", "seed"];
+        let mut words: Vec<OsString> = operands
+            .into_iter()
+            .chain(route.iter().copied())
+            .chain(["--endpoint", endpoint])
+            .map(OsString::from)
+            .collect();
+        let call = parse_words(&words).unwrap();
+        let mut report = InvocationReport::new(Some(call.volume.clone()));
+        moved_before_saving(&call, &mut report, None);
+        let step = report.next_step.as_deref().unwrap();
+        assert_eq!(
+            shell_command_args(step.lines().next_back().unwrap().trim(), "publish"),
+            words
+        );
+
+        let last_endpoint = words.len() - 2;
+        for replaced in [
+            "https://test.invalid?token=TEST_SENTINEL",
+            "https:/name:TEST_SENTINEL@test.invalid",
+            "https://test.invalid/",
+        ] {
+            let mut repeated = words.clone();
+            drop(repeated.splice(
+                last_endpoint..last_endpoint,
+                ["--endpoint", replaced].map(OsString::from),
+            ));
+            let call = parse_words(&repeated).unwrap();
+            assert_eq!(call.endpoint, endpoint);
+            moved_before_saving(&call, &mut report, None);
+            let step = report.next_step.as_deref().unwrap();
+            assert_eq!(
+                shell_command_args(step.lines().next_back().unwrap().trim(), "publish"),
+                words
+            );
+        }
+
+        *words.last_mut().unwrap() = "https:/name:TEST_SENTINEL@test.invalid".into();
+        let call = parse_words(&words).unwrap();
+        moved_before_saving(&call, &mut report, None);
+        let mut err = Vec::new();
+        report.render(false, &mut Vec::new(), &mut err);
+        let text = String::from_utf8(err).unwrap();
+        assert!(
+            text.contains("Supply --endpoint when running gran publish"),
+            "{text}"
+        );
+        assert!(!text.contains("TEST_SENTINEL"), "{text}");
+        assert!(!text.lines().any(|line| line.starts_with("  gran publish ")));
+    }
+}
 #[test]
 fn capacity_and_open_pending_preserve_diagnostics_uncertainty_and_abandon_remedy() {
     for (outcome, code, diagnostic) in [
@@ -1711,17 +2233,10 @@ fn capacity_and_open_pending_preserve_diagnostics_uncertainty_and_abandon_remedy
             "open entry under foreign occupancy: possible wedge, repaired out of band",
         ),
     ] {
-        let handle = PublicationHandle {
-            scope: Scope {
-                authority_base: b"https://test.invalid".to_vec(),
-                pins: vec![[1; 32]],
-                credential_context: b"writer".to_vec(),
-            },
-            volume: VolumeName::new("vol".into()).unwrap(),
-            publication_id: [7; 16],
-        };
+        let handle = handle(&args(Path::new("")));
         let mut report = InvocationReport::new(Some(handle.volume.clone()));
         apply_result(
+            &args(Path::new("")),
             &mut report,
             PublicationResult::new(
                 handle.clone(),
@@ -1741,10 +2256,16 @@ fn capacity_and_open_pending_preserve_diagnostics_uncertainty_and_abandon_remedy
         );
         let text = String::from_utf8(err).unwrap();
         assert!(text.contains(diagnostic));
-        assert!(text.contains("--abandon 07070707070707070707070707070707 --acknowledge-may-land"));
-        assert!(text.contains("--recover 07070707070707070707070707070707"));
+        let id = "07070707070707070707070707070707";
+        let commands = format!(
+            "To check it, and finish it if that is possible, run:\n  gran publish --recover {id}\n\
+             Only if you want to give it up, run:\n  gran publish --abandon {id}\n\
+             {ABANDON_CONSENT_NOTE}\n"
+        );
+        assert!(text.contains(&commands), "{text}");
         let mut untrusted = InvocationReport::new(Some(handle.volume.clone()));
         apply_result(
+            &args(Path::new("")),
             &mut untrusted,
             PublicationResult::new(
                 handle,
@@ -1764,6 +2285,231 @@ fn capacity_and_open_pending_preserve_diagnostics_uncertainty_and_abandon_remedy
         assert!(!untrusted.json().contains("TEST_SENTINEL"));
     }
 }
+/// A rival publishes right after the read of the newest version, before the
+/// source is read. Its version stays the newest one: through the authority, on
+/// the server seam that the automatic mode falls back to, on the selected seam
+/// and with direct S3 (`None`). Nothing is saved, so there is nothing to give up.
+#[tokio::test]
+async fn a_version_that_arrives_after_the_first_read_is_never_replaced() {
+    for mode in [
+        Some(PublishMode::Authority),
+        Some(PublishMode::Auto),
+        Some(PublishMode::LegacyServer),
+        None,
+    ] {
+        let (dir, mut a, mut store, key, protected) = setup();
+        a.mode = mode.unwrap_or(PublishMode::LegacyServer);
+        let fifo = a.source.join("unreadable");
+        crate::keys::mkfifo(&fifo);
+        let (_rival_dir, mut rival, mut rival_store, ..) = setup();
+        rival.mode = PublishMode::LegacyServer;
+        let unserved = StatusResponse::Refused(StatusRefusal::UnknownVolume);
+        // The rival asks for the status between our two requests.
+        let status = if mode == Some(PublishMode::Authority) {
+            observed()
+        } else {
+            unserved
+        };
+        let peer = Peer::new(match mode {
+            Some(_) => vec![status, unserved, status],
+            None => vec![unserved],
+        });
+        let start = async {
+            let newest = stored_head(&a, &peer).await;
+            let theirs = run(&rival, &peer, &mut rival_store, &key, &protected, None);
+            let landed = Box::pin(theirs).await;
+            assert_eq!(landed.outcome, Outcome::Landed, "{:?}", landed.diagnostic);
+            // Reading the source before the rival lands would refuse this FIFO.
+            rename(&fifo, &dir.0.join("unreadable"));
+            Ok(newest)
+        };
+        let report = if mode.is_some() {
+            run_from(&a, &peer, &mut store, &key, &protected, None, start).await
+        } else {
+            let mut report = InvocationReport::new(Some(a.volume.clone()));
+            direct(
+                &a,
+                process_credentials().euid,
+                &peer,
+                &mut store,
+                &key,
+                &protected,
+                &mut CacheOnDrop(None),
+                &mut report,
+                start,
+            )
+            .await;
+            report
+        };
+        assert_eq!(
+            (report.outcome, report.retention, report.publication_id),
+            (Outcome::Refused, Retention::None, None),
+            "{mode:?}: {:?}",
+            report.diagnostic
+        );
+        let theirs = stored_head(&a, &peer).await.unwrap();
+        assert_eq!(theirs.seq, 1);
+        assert_eq!(
+            report.diagnostic,
+            Some(format!(
+                "vol has moved on to seq=1 id={}. Nothing was published.",
+                theirs.id
+            ))
+        );
+        assert_eq!(
+            report.next_step.as_deref(),
+            Some("Update your source from that version. Then run:\n  gran publish")
+        );
+        assert!(!report.json().contains("gran publish"));
+        assert_eq!(
+            store
+                .publications(process_credentials().euid)
+                .unwrap()
+                .load(&scope(&a).unwrap().unwrap(), &a.volume)
+                .unwrap(),
+            None
+        );
+
+        *peer.status.lock().unwrap() = vec![status; 2].into();
+        let again = if mode.is_some() {
+            run(&a, &peer, &mut store, &key, &protected, None).await
+        } else {
+            let mut report = InvocationReport::new(Some(a.volume.clone()));
+            direct(
+                &a,
+                process_credentials().euid,
+                &peer,
+                &mut store,
+                &key,
+                &protected,
+                &mut CacheOnDrop(None),
+                &mut report,
+                async { Ok(stored_head(&a, &peer).await) },
+            )
+            .await;
+            report
+        };
+        assert_eq!(again.outcome, Outcome::Landed, "{:?}", again.diagnostic);
+        assert_eq!(again.completion.unwrap().seq, 2);
+    }
+}
+
+/// A source operand, and what a printed command that reads the source says of it.
+const SOURCES: [(&str, &str); 2] = [("source", ""), ("-", " with its folder instead of '-'")];
+
+#[test]
+fn an_overtaken_publication_names_the_newer_version_and_the_next_commands() {
+    let id = "07070707070707070707070707070707";
+    let newest = VolumeVersion {
+        seq: 2,
+        id: GrainId::of(b"theirs"),
+    };
+    let abandon = format!("gran publish --abandon {id}");
+    for (source, folder) in SOURCES {
+        for (outcome, code, rest) in [
+            (
+                PublicationOutcome::Refused,
+                4,
+                format!(
+                    "To give it up, run:\n  {abandon}\n\
+                     Add --acknowledge-may-land to confirm that an earlier attempt may still land.\n\
+                     Then update your source from that version and run{folder}:\n  gran publish\n\
+                     Add --new if --abandon says that the publication may still land: it reads only the saved answers.\n"
+                ),
+            ),
+            (
+                PublicationOutcome::Unresolved,
+                5,
+                format!(
+                    "To check it, and finish it if that is possible, run:\n  gran publish --recover {id}\n\
+                     Only if you want to give it up, run:\n  {abandon}\n\
+                     Add --acknowledge-may-land to confirm that an earlier attempt may still land.\n"
+                ),
+            ),
+        ] {
+            let handle = handle(&args(Path::new("")));
+            let mut report = InvocationReport::new(Some(handle.volume.clone()));
+            apply_result(
+                &PublishArgs {
+                    source: source.into(),
+                    ..args(Path::new(""))
+                },
+                &mut report,
+                PublicationResult {
+                    overtaken_by: Some(Overtaken {
+                        newest: Some(newest),
+                    }),
+                    ..PublicationResult::new(handle, outcome, None, code == 5, None)
+                },
+            );
+            assert_eq!(report.outcome.code(), code);
+            assert!(report.next_action.is_none());
+            let mut err = Vec::new();
+            report.render(false, &mut Vec::new(), &mut err);
+            let text = String::from_utf8(err).unwrap();
+            let (kind, diagnostic) = if code == 4 {
+                ("refused", "This publication was not published.")
+            } else {
+                (
+                    "unresolved",
+                    "An earlier attempt may have landed or may still land.",
+                )
+            };
+            let expected = format!(
+                "gran publish: {kind}: vol has moved on to seq=2 id={}. {diagnostic}\n",
+                newest.id
+            );
+            assert!(text.starts_with(&expected), "{text}");
+            assert!(text.ends_with(&rest), "{text}");
+            if code == 5 {
+                assert!(
+                    text[..text.len() - rest.len()].contains("the publication may have landed"),
+                    "{text}"
+                );
+            }
+            assert!(!report.json().contains("--abandon"));
+            assert!(!report.json().contains("--recover"));
+        }
+    }
+}
+
+/// A volume that lost its versions cannot take the saved publication, so the
+/// message does not offer to continue it.
+#[test]
+fn a_volume_without_a_version_gives_the_commands_to_publish_again() {
+    let mut report = InvocationReport::new(None);
+    apply_result(
+        &args(Path::new("")),
+        &mut report,
+        PublicationResult {
+            overtaken_by: Some(Overtaken { newest: None }),
+            ..PublicationResult::new(
+                handle(&args(Path::new(""))),
+                PublicationOutcome::Refused,
+                None,
+                false,
+                None,
+            )
+        },
+    );
+    let mut err = Vec::new();
+    report.render(false, &mut Vec::new(), &mut err);
+    let text = String::from_utf8(err).unwrap();
+    assert!(
+        text.contains("the volume has no version any more"),
+        "{text}"
+    );
+    let commands = format!(
+        "next action: give up the saved publication, then publish again\n\
+         To give it up, run:\n  gran publish --abandon 07070707070707070707070707070707\n\
+         {ABANDON_CONSENT_NOTE}\n\
+         Then publish your source:\n  gran publish\n\
+         {NEW_AFTER_ABANDON_NOTE}\n"
+    );
+    assert!(text.contains(&commands), "{text}");
+    assert!(!text.contains("--recover"), "{text}");
+}
+
 #[test]
 fn direct_error_categories_use_typed_variants() {
     for (error, expected, uncertain) in [
@@ -2492,6 +3238,7 @@ async fn unfinished_mount_state_refuses_without_upload_post_or_save() {
                 &protected,
                 &mut CacheOnDrop(None),
                 &mut report,
+                ready(Ok(None)),
             )
             .await;
             report

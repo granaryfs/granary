@@ -116,8 +116,8 @@ The check can also refuse a version that a reader could still open, when it is
 less than one structure node below the budget, plus 32 bytes for each bin to
 upload that the volume's bin table already lists. It does not cover commits from a
 writable mount or versions that `gran recover` publishes. Through an authority,
-it does not cover a version that `gran publish` prepares again on a newer head,
-after another writer published first or when it resumes an earlier publication.
+it does not cover a version that `gran publish` prepares again, when it resumes
+an earlier publication or after a new log epoch.
 
 The charge grows with the number of files, folders, grains and bins and with
 the length of names, symlink targets and other variable-length metadata. File

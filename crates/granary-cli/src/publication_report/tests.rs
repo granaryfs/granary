@@ -72,6 +72,25 @@ fn output_failure_exits_one_and_reports_known_landing_or_archival_on_stderr() {
     }
 }
 #[test]
+fn only_an_unsettled_abandonment_says_that_the_publication_may_still_land() {
+    for settled in [false, true] {
+        let mut report = InvocationReport::new(None);
+        report.outcome = Outcome::Abandoned;
+        report.settled = settled;
+        let mut out = Vec::new();
+        report.render(false, &mut out, &mut Vec::new());
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            (
+                text.contains("may still land"),
+                text.contains("cannot land any more")
+            ),
+            (!settled, settled),
+            "{text}"
+        );
+    }
+}
+#[test]
 fn submission_retained_requires_live_record_evidence() {
     for retention in [
         Retention::None,

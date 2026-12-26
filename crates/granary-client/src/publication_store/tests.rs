@@ -1940,7 +1940,14 @@ fn direct_selection_checks_all_scopes_and_preserves_archive_acknowledgement() {
         let error = publications
             .select_direct(&record.volume, acknowledgement)
             .unwrap_err();
-        assert_eq!(error.kind, PublicationStoreErrorKind::Selection);
+        assert_eq!(
+            error.kind,
+            PublicationStoreErrorKind::AuthorityRecovery(Box::new(crate::PublicationHandle {
+                scope: record.scope.clone(),
+                volume: record.volume.clone(),
+                publication_id: record.publication_id,
+            }))
+        );
     }
     let archive = publications
         .abandon(
@@ -1975,6 +1982,29 @@ fn direct_selection_checks_all_scopes_and_preserves_archive_acknowledgement() {
         selected.completed.first().unwrap().1.publication_id,
         record.publication_id
     );
+}
+
+/// Direct selection leaves the choice of scope open when two records are incomplete.
+#[test]
+fn direct_selection_refuses_to_choose_between_incomplete_scopes() {
+    let scratch = Scratch::new();
+    let mut store = Store::open(&scratch.0).unwrap();
+    let mut publications = store.publications(scratch.uid()).unwrap();
+    let mut record = fixture("ready");
+    publications.begin(&record).unwrap();
+
+    // Install a second existing record without normal begin admission.
+    record.scope.credential_context.push(b'2');
+    record.publication_id = [99; 16];
+    let path = publications.path(&record.scope, &record.volume).unwrap();
+    publications.persist(&path, &record).unwrap();
+
+    for acknowledgement in [None, Some(MayLandAcknowledgement::Acknowledged)] {
+        let error = publications
+            .select_direct(&record.volume, acknowledgement)
+            .unwrap_err();
+        assert_eq!(error.kind, PublicationStoreErrorKind::Selection);
+    }
 }
 
 #[test]

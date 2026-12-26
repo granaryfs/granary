@@ -92,6 +92,29 @@ impl Fixture {
             home,
         }
     }
+    /// Create a source folder with one file.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "write a source file under the fixture root"
+    )]
+    fn tree(&self) -> PathBuf {
+        let source = self.path.join("tree");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("file"), b"content").unwrap();
+        source
+    }
+    /// Write a file that only its owner can read, below the private HOME.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "write a generated key under the private fixture HOME"
+    )]
+    fn private(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = self.home.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
     fn run(&self, extra: &[&str]) -> Output {
         let pin = granary_net::config::render_tls_pin(&[1; 32]);
         Command::new(env!("CARGO_BIN_EXE_gran"))
@@ -151,7 +174,8 @@ fn json(output: Output, code: i32) -> String {
     text
 }
 
-/// A fresh direct publication creates its seed before local harvest refuses the source.
+/// A fresh direct publication creates its seed before it refuses the source,
+/// and it refuses this source without a request to the endpoint.
 #[test]
 fn binary_first_run_key_generation_keeps_json_stdout_clean() {
     let fixture = Fixture::new("ready");
@@ -179,6 +203,7 @@ fn binary_first_run_key_generation_keeps_json_stdout_clean() {
     assert!(stderr.contains("generated publishing key:"), "{stderr}");
     let stdout = json(output, 1);
     assert!(stdout.contains("source is not a directory"), "{stdout}");
+    assert!(stdout.contains("\"route\":\"direct-s3\""), "{stdout}");
     assert!(std::fs::symlink_metadata(&seed).is_ok());
     assert!(
         std::fs::symlink_metadata(fixture.home.join("generated-seed.pub"))
@@ -289,32 +314,188 @@ fn binary_new_and_direct_selections_cannot_bypass_incomplete_state_or_read_sourc
     );
 }
 
+/// The answer to a status request for a volume without a version.
+fn empty_volume_status() -> Response<Full<Bytes>> {
+    let status = authority_answer::encode_status(VolumeStatus {
+        epoch: Epoch::from_bytes([1; 16]),
+        head: None,
+        open: None,
+    });
+    Response::builder()
+        .header(CONTENT_TYPE, "application/vnd.granary.volume-status.v1")
+        .body(Full::new(Bytes::from(status.unwrap())))
+        .unwrap()
+}
+
+/// A server that answers only status requests: with an empty volume if
+/// `observed`, otherwise as an endpoint without an authority. Returns the paths
+/// it was asked for.
+fn status_peer(
+    runtime: &tokio::runtime::Runtime,
+    observed: bool,
+) -> (LoopbackTls, Arc<Mutex<Vec<String>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&requests);
+    let peer = LoopbackTls::start(runtime, move || {
+        let received = Arc::clone(&received);
+        move |request| {
+            let path = request.uri().path().to_owned();
+            let response = if !path.ends_with("/status") {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Full::new(Bytes::new()))
+            } else if observed {
+                Ok(empty_volume_status())
+            } else {
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .header("granary-error", "unknown-target")
+                    .body(Full::new(Bytes::new()))
+            };
+            received.lock().unwrap().push(path);
+            async move { response }
+        }
+    });
+    (peer, requests)
+}
+
+/// An incomplete saved publication, and a source path that is missing, is a store
+/// or nests with the store, are refused before any request. The saved publication
+/// comes first, and nesting is checked with and without a credential context.
+#[test]
+fn local_refusals_send_no_request() {
+    let fixture = Fixture::new("unresolved");
+    let tree = fixture.tree();
+    let seed = fixture.private("seed", &[9; 32]);
+    let runtime = loopback_runtime();
+    let (peer, requests) = status_peer(&runtime, true);
+    let saved = fixture.record.volume.as_str();
+    let missing = fixture.path.join("missing");
+    let unused_source = PathBuf::from("-");
+    let context = ["--credential-context", "writer"];
+    let incomplete = "retained publication prevents";
+    for (source, volume, flags, code, refusal) in [
+        (&unused_source, saved, &[][..], 4, incomplete),
+        (&missing, saved, &[][..], 4, incomplete),
+        (&tree, saved, &[][..], 4, incomplete),
+        (&fixture.store, saved, &[][..], 4, incomplete),
+        (&missing, "other", &[][..], 1, "No such file"),
+        (&fixture.store, "other", &[][..], 1, "is a GranaryFS STORE"),
+        (&fixture.path, "other", &[][..], 1, "must not nest"),
+        (&fixture.path, "other", &context[..], 1, "must not nest"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+            .env_clear()
+            .env("HOME", &fixture.home)
+            .arg("publish")
+            .arg(&fixture.store)
+            .arg(source)
+            .args([volume, "--json", "--endpoint", &peer.endpoint])
+            .args(["--pin", &granary_net::config::render_tls_pin(&peer.pin)])
+            .arg("--key-seed")
+            .arg(&seed)
+            .args(flags)
+            .output()
+            .unwrap();
+        let text = json(output, code);
+        assert!(text.contains(refusal), "{text}");
+        assert!(requests.lock().unwrap().is_empty(), "{refusal}");
+    }
+}
+
+/// A refusal that follows from the first answer and the flags comes before the
+/// read of the newest version, whose failure would hide it.
+#[test]
+fn refusals_known_from_the_first_answer_ask_for_no_version() {
+    let fixture = Fixture::new("ready");
+    let source = fixture.tree();
+    let seed = fixture.private("seed", &[9; 32]);
+    let (certificate, key) = client_identity_pem();
+    let certificate = fixture.private("client.pem", certificate.as_bytes());
+    let key = fixture.private("client.key", key.as_bytes());
+    let (certificate, key) = (certificate.to_str().unwrap(), key.to_str().unwrap());
+    let publisher = format!("ed25519:{}", hex(&[7; 32]));
+    for (number, (observed, flags, refusal)) in [
+        (
+            true,
+            vec!["--credential-context", "writer"],
+            "authority-configured writes require --client-cert and --client-key",
+        ),
+        (
+            true,
+            vec![
+                "--publish-mode",
+                "authority",
+                "--client-cert",
+                certificate,
+                "--client-key",
+                key,
+            ],
+            "authority publication requires --credential-context",
+        ),
+        (
+            false,
+            vec![
+                "--publish-mode",
+                "legacy-server",
+                "--publisher-key",
+                &publisher,
+            ],
+            "--publisher-key requires authority publication",
+        ),
+        (
+            true,
+            vec![
+                "--credential-context",
+                "writer",
+                "--client-cert",
+                certificate,
+                "--client-key",
+                key,
+                "--publisher-key",
+                &publisher,
+            ],
+            "publisher trust must include the current signing key",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let runtime = loopback_runtime();
+        let (peer, requests) = status_peer(&runtime, observed);
+        let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+            .env_clear()
+            .env("HOME", &fixture.home)
+            .arg("publish")
+            .arg(fixture.path.join(format!("fresh-store-{number}")))
+            .arg(&source)
+            .args(["vol", "--json", "--endpoint"])
+            .arg(&peer.endpoint)
+            .args(["--pin", &granary_net::config::render_tls_pin(&peer.pin)])
+            .arg("--key-seed")
+            .arg(&seed)
+            .args(flags)
+            .output()
+            .unwrap();
+        let stdout = json(output, 1);
+        assert!(stdout.contains(refusal), "{stdout}");
+        assert_eq!(*requests.lock().unwrap(), ["/volume/vol/status"]);
+    }
+}
+
 /// The status request after the harvest is sent once and must not reuse the
 /// connection that reading the source left undriven. That connection must end
 /// without waiting for an answer, because a server at its connection limit
 /// admits the new one only then.
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "write generated keys and a source file under the fixture roots"
-)]
 fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
-    use std::os::unix::fs::PermissionsExt as _;
     let fixture = Fixture::new("ready");
-    let source = fixture.path.join("tree");
-    std::fs::create_dir(&source).unwrap();
-    std::fs::write(source.join("file"), b"content").unwrap();
+    let source = fixture.tree();
     let (certificate, key) = client_identity_pem();
-    let private = |name: &str, bytes: &[u8]| {
-        let path = fixture.home.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        path
-    };
     let (certificate, key, seed) = (
-        private("client.pem", certificate.as_bytes()),
-        private("client.key", key.as_bytes()),
-        private("seed", &[9; 32]),
+        fixture.private("client.pem", certificate.as_bytes()),
+        fixture.private("client.key", key.as_bytes()),
+        fixture.private("seed", &[9; 32]),
     );
 
     // Every request the peer receives, as its connection number and path.
@@ -333,16 +514,15 @@ fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
         move |request| {
             let mut log = received.lock().unwrap();
             log.push((connection, request.uri().path().to_owned()));
-            let first = log.len() == 1;
-            let response = if first {
-                let status = authority_answer::encode_status(VolumeStatus {
-                    epoch: Epoch::from_bytes([1; 16]),
-                    head: None,
-                    open: None,
-                });
+            let before_harvest = log.len() <= 2;
+            let response = if log.len() == 2 {
+                // The volume has no version yet.
                 Response::builder()
-                    .header(CONTENT_TYPE, "application/vnd.granary.volume-status.v1")
-                    .body(Full::new(Bytes::from(status.unwrap())))
+                    .status(StatusCode::NOT_FOUND)
+                    .header("granary-error", "not-found")
+                    .body(Full::new(Bytes::new()))
+            } else if before_harvest {
+                Ok(empty_volume_status())
             } else {
                 // Stops the publication before its upload.
                 Response::builder()
@@ -352,7 +532,7 @@ fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
             };
             let (slot, ended, free) = (Arc::clone(&slot), Arc::clone(&ended), held.is_some());
             async move {
-                if !first {
+                if !before_harvest {
                     let released = free
                         || tokio::time::timeout(Duration::from_secs(10), slot.acquire())
                             .await
@@ -383,7 +563,11 @@ fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
     let status = "/volume/vol/status".to_owned();
     assert_eq!(
         *requests.lock().unwrap(),
-        [(0, status.clone()), (1, status)],
+        [
+            (0, status.clone()),
+            (0, "/volume/vol/max-seq".to_owned()),
+            (1, status)
+        ],
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -392,4 +576,77 @@ fn publish_asks_for_status_on_a_new_connection_after_the_harvest() {
         "the first connection stayed open"
     );
     assert_ne!(output.status.code(), Some(0));
+}
+
+/// A resumed publication asks for no status and reads no newest version first.
+/// It opens one connection, so a server with one free slot can answer it.
+#[test]
+fn a_resumed_publication_opens_one_connection() {
+    let fixture = Fixture::new("ready");
+    let (certificate, key) = client_identity_pem();
+    let (certificate, key, seed) = (
+        fixture.private("client.pem", certificate.as_bytes()),
+        fixture.private("client.key", key.as_bytes()),
+        fixture.private("seed", &[9; 32]),
+    );
+    let (requests, connections) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (received, opened) = (Arc::clone(&requests), Arc::clone(&connections));
+    let runtime = loopback_runtime();
+    let peer = LoopbackTls::start(&runtime, move || {
+        opened.fetch_add(1, Ordering::SeqCst);
+        let received = Arc::clone(&received);
+        move |request| {
+            received
+                .lock()
+                .unwrap()
+                .push(request.uri().path().to_owned());
+            // The probe of the saved candidate's slot stops here.
+            async {
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("granary-error", "unavailable")
+                    .body(Full::new(Bytes::new()))
+            }
+        }
+    });
+    let mut record = fixture.record.clone();
+    record.scope.authority_base = peer.endpoint.clone().into_bytes();
+    record.scope.pins = vec![peer.pin];
+    let store = fixture.path.join("resumed-store");
+    let mut local = Store::open(&store).unwrap();
+    local
+        .publications(fixture.uid)
+        .unwrap()
+        .begin(&record)
+        .unwrap();
+    drop(local);
+    let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+        .env_clear()
+        .env("HOME", &fixture.home)
+        .arg("publish")
+        .arg(&store)
+        .args(["-", record.volume.as_str(), "--json", "--endpoint"])
+        .arg(&peer.endpoint)
+        .args(["--pin", &granary_net::config::render_tls_pin(&peer.pin)])
+        .args(["--credential-context", "writer", "--key-seed"])
+        .arg(&seed)
+        .arg("--client-cert")
+        .arg(&certificate)
+        .arg("--client-key")
+        .arg(&key)
+        .output()
+        .unwrap();
+    let stdout = json(output, 5);
+    let requests = requests.lock().unwrap();
+    assert!(
+        !requests.is_empty()
+            && !requests
+                .iter()
+                .any(|path| path.ends_with("/status") || path.ends_with("/max-seq")),
+        "{requests:?} {stdout}"
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "{requests:?}");
 }
