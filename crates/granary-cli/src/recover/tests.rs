@@ -201,7 +201,7 @@ fn recovery_cli_and_event_contract_match_observed_completion() {
     assert_eq!(
         remedy(fresh_instance),
         Some(
-            "Preserve this store; do not delete its overlay area. An earlier run prepared this writer's release and it is unconfirmed, so recovery cannot own the writer again. No in-place repair is available."
+            "Preserve this store; do not delete its overlay area. This run does not hold the writer's grant. Restore service, then run gran recover again with this store; it can still finish an earlier run's release after that release's deadline."
         )
     );
     cases += 1;
@@ -216,7 +216,7 @@ fn recovery_cli_and_event_contract_match_observed_completion() {
             Some("gran recover: intent refused: RecoveryJournalBlocked"), true,
             Some("gran recover: intent refused: RecoveryConflict"), true,
             Some("gran recover: intent refused: IntentFreshInstanceRequired"),
-            Some("Preserve this store; do not delete its overlay area. An earlier run prepared this writer's release and it is unconfirmed, so recovery cannot own the writer again. No in-place repair is available.")), "{stderr}");
+            Some("Preserve this store; do not delete its overlay area. This run does not hold the writer's grant. Restore service, then run gran recover again with this store; it can still finish an earlier run's release after that release's deadline.")), "{stderr}");
     cases += 4;
     assert_eq!(cases, 11);
 }
@@ -867,6 +867,93 @@ fn recovery_outcome_output_probe() {
     ] {
         assert_eq!(invoke_for_test(Err(error.to_owned())), ExitCode::FAILURE);
     }
+}
+
+/// Refuses for a blocked journal, then for a grant this run does not hold:
+/// after a call without consent, one that consented to a takeover and one that
+/// consented to a resend.
+#[test]
+fn recovery_retry_output_probe() {
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    for (takeover, resend) in [
+        (None, None),
+        (Some(args.writer), None),
+        (None, Some([5; 16])),
+    ] {
+        args.acknowledge_takeover = takeover;
+        args.acknowledge_resend = resend;
+        for error in [
+            "intent refused: RecoveryJournalBlocked",
+            "intent refused: IntentFreshInstanceRequired",
+        ] {
+            let code = invoke_result(
+                Err(RecoverRunError::Message(error.to_owned())),
+                None,
+                LogPaths::Redacted,
+                &mut Vec::new(),
+                Some(&args),
+            );
+            assert_eq!(code, ExitCode::FAILURE, "{error}");
+        }
+    }
+}
+
+/// A blocked journal and a grant this run does not hold each name the cause,
+/// say that the release can still finish, and end with the command that tries
+/// again. The command keeps this call's values and leaves its consent out; only
+/// a call that gave consent is reminded of it.
+#[test]
+fn recovery_release_refusals_end_with_the_retry() {
+    let (success, stderr) = recovery_probe_stderr("recover::tests::recovery_retry_output_probe");
+    assert!(success, "{stderr}");
+    let mut lines = stderr.lines();
+    let args = parse(&arguments(), &|_| None).unwrap();
+    for consent in [false, true, true] {
+        for (refusal, cause) in [
+            (
+                "gran recover: intent refused: RecoveryJournalBlocked",
+                "Journal recovery is incomplete",
+            ),
+            (
+                "gran recover: intent refused: IntentFreshInstanceRequired",
+                "This run does not hold the writer's grant.",
+            ),
+        ] {
+            assert_eq!(lines.next(), Some(refusal), "{stderr}");
+            let remedy = lines.next().unwrap();
+            assert!(remedy.contains(cause), "{stderr}");
+            assert!(
+                remedy.to_lowercase().contains("restore service"),
+                "{stderr}"
+            );
+            assert!(remedy.contains("can still finish"), "{stderr}");
+            assert!(!remedy.contains("No in-place repair"), "{stderr}");
+            if consent {
+                assert_eq!(
+                    lines.next(),
+                    Some("If recovery asks for consent, give it again for the new call.")
+                );
+            }
+            let retry = parse(
+                &terminal::shell_command_args(lines.next().unwrap(), "recover"),
+                &|_| None,
+            )
+            .unwrap();
+            assert_eq!(
+                (&retry.store_dir, &retry.volume, retry.writer),
+                (&args.store_dir, &args.volume, args.writer)
+            );
+            assert_eq!(
+                (&retry.endpoint, &retry.pins, &retry.key_seed),
+                (&args.endpoint, &args.pins, &args.key_seed)
+            );
+            assert_eq!(
+                (retry.acknowledge_takeover, retry.acknowledge_resend),
+                (None, None)
+            );
+        }
+    }
+    assert_eq!(lines.next(), None, "{stderr}");
 }
 
 /// Work without a journal prints one completion line on stderr; a
