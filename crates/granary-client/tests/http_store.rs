@@ -4624,7 +4624,7 @@ async fn the_retry_diagnostic_classifies_a_pin_rejection_apart_from_an_unreachab
         .unwrap_or_else(|e| panic!("{e}"));
     let classes: Vec<&str> = text
         .lines()
-        .filter(|line| line.contains("client.seam.attempt.failed.retrying.once"))
+        .filter(|line| line.contains("client.seam.attempt_retry"))
         .map(|line| {
             if line.contains("\"error\":\"refused\"") {
                 "refused"

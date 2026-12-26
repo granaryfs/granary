@@ -622,6 +622,110 @@ fn registry_keys_have_distinct_file_line_pairs_and_refuse_missing_locations() {
     assert!(!same_schema(&meta, &BEGIN_META), "extra fields must refuse");
 }
 
+/// Words that turn an event name into a sentence. An event name identifies
+/// what happened; the message says it in prose.
+const MESSAGE_WORDS: &[&str] = &[
+    "a", "after", "an", "and", "are", "as", "at", "be", "been", "before", "between", "but", "by",
+    "cannot", "could", "did", "does", "for", "from", "had", "has", "have", "if", "in", "into",
+    "is", "it", "its", "may", "no", "not", "of", "on", "once", "or", "rather", "so", "still",
+    "than", "that", "the", "then", "these", "this", "those", "through", "to", "under", "was",
+    "were", "which", "while", "whose", "will", "with", "without",
+];
+
+/// Why `name` reads as a message instead of an identifier, or `None` when it
+/// is a short identifier: `client.<area>.<what>` when `client` (a client
+/// diagnostic) and otherwise at most two segments, the first not `client`; each
+/// segment a lowercase snake-case word group, at most
+/// seven words in all, and none of them a [`MESSAGE_WORDS`] entry.
+fn message_like(name: &str, client: bool) -> Option<String> {
+    let segments: Vec<&str> = name.split('.').collect();
+    let counts = if client { 3..=3 } else { 1..=2 };
+    if !counts.contains(&segments.len()) {
+        return Some(format!("{} segments", segments.len()));
+    }
+    if (segments[0] == "client") != client {
+        return Some(format!("first segment {:?}", segments[0]));
+    }
+    let snake = |segment: &&str| {
+        segment.starts_with(|c: char| c.is_ascii_lowercase())
+            && segment.split('_').all(|word| {
+                !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+    };
+    if let Some(segment) = segments.iter().find(|segment| !snake(segment)) {
+        return Some(format!("segment {segment:?}"));
+    }
+    let words: Vec<&str> = segments
+        .iter()
+        .flat_map(|segment| segment.split('_'))
+        .collect();
+    if words.len() > 7 {
+        return Some(format!("{} words", words.len()));
+    }
+    words
+        .iter()
+        .find(|word| MESSAGE_WORDS.contains(word))
+        .map(|word| format!("message word {word:?}"))
+}
+
+/// Every registered event and span name is a short identifier. Membership in
+/// the diagnostic site list, not the name, picks the rule: each client
+/// diagnostic is `client.<area>.<what>`, and no other site uses the `client`
+/// prefix. The fixed names after them are refused, each for the reason beside it.
+#[test]
+fn registered_names_are_identifiers_without_message_words() {
+    assert_eq!(
+        registry().len(),
+        SITES.len() + diagnostics::SITES.len(),
+        "the registry is exactly the two site lists"
+    );
+    for meta in SITES {
+        assert_eq!(message_like(meta.name(), false), None, "{}", meta.name());
+    }
+    for meta in diagnostics::SITES {
+        assert_eq!(message_like(meta.name(), true), None, "{}", meta.name());
+    }
+    assert!(
+        diagnostics::SITES
+            .iter()
+            .any(|meta| meta.name() == "client.mount.lazy_detach")
+    );
+    for (name, client, reason) in [
+        (
+            "client.mount.was_lazily_detached",
+            true,
+            "message word \"was\"",
+        ),
+        (
+            "client.cache.journal_flush_failed_records_stay_buffered",
+            true,
+            "8 words",
+        ),
+        ("client.detach", true, "2 segments"),
+        ("client.cache.root.write.failed", true, "5 segments"),
+        ("client.Mount.detach", true, "segment \"Mount\""),
+        (
+            "client.mount.lazy__detach",
+            true,
+            "segment \"lazy__detach\"",
+        ),
+        ("mount.lazy_detach", true, "2 segments"),
+        ("cache.mount.lazy_detach", true, "first segment \"cache\""),
+        ("overlay.sweep.done", false, "3 segments"),
+        ("client.sweep", false, "first segment \"client\""),
+        ("client.mount.lazy_detach", false, "3 segments"),
+    ] {
+        assert_eq!(
+            message_like(name, client).as_deref(),
+            Some(reason),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn span_creation_updates_and_filtering_preserve_only_approved_context() {
     let id = CorrelationId::draw(&mut Fixed(&[11; 8])).unwrap();

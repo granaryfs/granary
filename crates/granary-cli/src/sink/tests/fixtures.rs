@@ -194,251 +194,245 @@ pub(super) fn diagnostics() -> Vec<OperatorDiagnostic> {
 
 pub(super) const INVENTORY: &[(&str, &[&str])] = &[
     (
-        "client.cache.journal.is.broken.after.a.failed.reopen.mid",
+        "client.cache.journal_appends_stopped",
         &["event", "message"],
     ),
     (
-        "client.cache.journal.flush.failed.records.stay.buffered",
+        "client.cache.journal_flush_failed",
         &["event", "message", "error"],
     ),
     (
-        "client.cache.compaction.failed.journal.left.uncompacted",
+        "client.cache.compaction_failed",
         &["event", "message", "error"],
     ),
     (
-        "client.cache.journal.buffer.exceeded.its.cap.under.sustained.free",
+        "client.cache.journal_buffer_overflow",
         &["event", "message", "dropped_records", "dropped_bytes"],
     ),
     (
-        "client.cache.journal.flush.refused.by.the.free.space.watermark",
+        "client.cache.journal_flush_low_space",
+        &["event", "message"],
+    ),
+    ("client.cache.compaction_low_space", &["event", "message"]),
+    (
+        "client.cache.journal_truncate_low_space",
         &["event", "message"],
     ),
     (
-        "client.cache.compaction.refused.by.the.free.space.watermark.snapshot",
-        &["event", "message"],
-    ),
-    (
-        "client.cache.compaction.refused.by.the.free.space.watermark.before",
-        &["event", "message"],
-    ),
-    (
-        "client.cache.eviction.found.nothing.left.to.evict.the.insert",
+        "client.cache.eviction_exhausted",
         &["event", "message", "total_bytes", "quota"],
     ),
     (
-        "client.cache.insert.the.object.path.has.no.fanout.parent",
+        "client.cache.insert_parentless",
         &["event", "message", "id"],
     ),
     (
-        "client.cache.insert.refused.the.object.fanout.is.not.a",
+        "client.cache.insert_bad_fanout",
         &["event", "message", "id", "error"],
     ),
     (
-        "client.cache.insert.declined.a.directory.occupies.the.object.path",
+        "client.cache.insert_directory_collision",
         &["event", "message", "id", "path"],
     ),
     (
-        "client.cache.insert.a.foreign.entry.sits.at.the.object",
+        "client.cache.insert_foreign_entry",
         &["event", "message", "id", "path"],
     ),
     (
-        "client.cache.insert.failed.to.inspect.the.object.path",
+        "client.cache.insert_inspect_failed",
         &["event", "message", "id", "error"],
     ),
     (
-        "client.cache.insert.refused.object.is.larger.than.the.whole",
+        "client.cache.insert_over_quota",
         &["event", "message", "id", "len", "quota"],
     ),
     (
-        "client.cache.insert.failed.to.stage.the.object.nothing.was",
+        "client.cache.insert_stage_failed",
         &["event", "message", "id", "error"],
     ),
     (
-        "client.cache.insert.refused.by.the.free.space.watermark",
+        "client.cache.insert_low_space",
         &["event", "message", "id", "len"],
     ),
     (
-        "client.cache.insert.failed.to.create.its.fanout.directory",
+        "client.cache.insert_fanout_create_failed",
         &["event", "message", "id", "error"],
     ),
     (
-        "client.cache.insert.failed.to.write.the.object",
+        "client.cache.insert_write_failed",
         &["event", "message", "id", "error"],
     ),
     (
-        "client.cache.insert.object.too.large.to.index.the.file",
+        "client.cache.insert_unindexable_size",
         &["event", "message", "id", "len"],
     ),
     (
-        "client.cache.root.write.skipped.the.root.path.has.no",
+        "client.cache.root_write_parentless",
         &["event", "message", "volume", "seq"],
     ),
     (
-        "client.cache.root.write.skipped.the.volume.directory.is.not",
+        "client.cache.root_write_bad_volume_dir",
         &["event", "message", "volume", "seq", "error"],
     ),
     (
-        "client.cache.root.write.skipped.a.directory.occupies.the.destination",
+        "client.cache.root_write_directory_collision",
         &["event", "message", "volume", "seq", "path"],
     ),
     (
-        "client.cache.root.write.a.foreign.entry.sits.at.the",
+        "client.cache.root_write_foreign_entry",
         &["event", "message", "volume", "seq", "path"],
     ),
     (
-        "client.cache.root.write.skipped.the.destination.could.not.be",
+        "client.cache.root_write_unclassified",
         &["event", "message", "volume", "seq", "error"],
     ),
     (
-        "client.cache.root.write.refused.by.the.free.space.watermark",
+        "client.cache.root_write_low_space",
         &["event", "message", "volume", "seq", "len"],
     ),
     (
-        "client.cache.root.write.failed.to.create.its.volume.directory",
+        "client.cache.root_write_volume_create_failed",
         &["event", "message", "volume", "error"],
     ),
     (
-        "client.cache.root.write.failed",
+        "client.cache.root_write_failed",
         &["event", "message", "volume", "seq", "error"],
     ),
     (
-        "client.anchor.floor.candidate.is.an.absent.class.seq.refusing",
+        "client.cache.anchor_floor_absent_class",
         &["event", "message", "volume", "candidate"],
     ),
     (
-        "client.hint.token.is.empty.an.etag.less.backend.retaining",
+        "client.cache.anchor_hint_token_empty",
         &["event", "message", "volume"],
     ),
     (
-        "client.hint.is.unpersistable.token.bytes.length.stamp.sign.or",
+        "client.cache.anchor_hint_unpersistable",
         &["event", "message", "volume"],
     ),
     (
-        "client.cache.anchor.write.failed.to.create.its.directory",
+        "client.cache.anchor_dir_create_failed",
         &["event", "message", "volume", "error"],
     ),
     (
-        "client.cache.anchor.write.failed",
+        "client.cache.anchor_write_failed",
         &["event", "message", "volume", "error"],
     ),
     (
-        "client.mount.anchor.floor.candidate.is.an.absent.class.seq",
+        "client.cache.mount_anchor_floor_absent_class",
         &["event", "message", "volume", "candidate"],
     ),
     (
-        "client.cache.root.eviction.skipped.the.root.path.has.no",
+        "client.cache.root_evict_parentless",
         &["event", "message", "volume", "seq"],
     ),
     (
-        "client.cache.root.eviction.skipped.the.volume.directory.is.not",
+        "client.cache.root_evict_bad_volume_dir",
         &["event", "message", "volume", "seq", "error"],
     ),
     (
-        "client.cache.root.eviction.failed.to.remove.the.file",
+        "client.cache.root_evict_failed",
         &["event", "message", "volume", "seq", "error"],
     ),
+    ("client.cache.unclean_close", &["event", "message", "root"]),
     (
-        "client.cache.guard.present.at.open.the.previous.writer.did",
+        "client.cache.locked_read_only",
         &["event", "message", "root"],
     ),
     (
-        "client.cache.lock.held.by.another.process.opening.read.only",
-        &["event", "message", "root"],
-    ),
-    (
-        "client.cache.read.refused.the.object.fanout.is.not.a",
+        "client.cache.read_bad_fanout",
         &["event", "message", "id", "error"],
     ),
     (
-        "client.cache.object.failed.hash.verification.unlinking.and.evicting",
+        "client.cache.object_hash_mismatch",
         &["event", "message", "id"],
     ),
     (
-        "client.cache.object.exceeds.the.size.bound.treating.it.as",
+        "client.cache.object_oversized",
         &["event", "message", "id", "len"],
     ),
     (
-        "client.cached.root.exceeds.the.size.bound.treating.it.as",
+        "client.cache.root_oversized",
         &["event", "message", "volume", "seq", "len"],
     ),
     (
-        "client.cache.maintain.journal.flush.failed.skipping.compaction.this.cycle",
+        "client.cache.maintain_flush_failed",
         &["event", "message", "error"],
     ),
     (
-        "client.cache.maintain.compaction.failed",
+        "client.cache.maintain_compaction_failed",
         &["event", "message", "error"],
     ),
     (
-        "client.set.in.the.environment.and.ignored.the.direct.s3",
+        "client.transport.proxy_variable_ignored",
         &["event", "message", "variable"],
     ),
     (
-        "client.wire.snapshot.publish.the.temp.file.could.not.be",
+        "client.snapshot.temp_file_left",
         &["event", "message", "from", "to", "error"],
     ),
     (
-        "client.a.cache.dir.is.present.but.a.transport.down",
+        "client.transport.degraded_serve_keyless",
         &["event", "message", "volume"],
     ),
     (
-        "client.the.transport.gave.no.answer.falling.back.to.the",
+        "client.transport.cached_head_fallback",
         &["event", "message", "volume", "seq", "age"],
     ),
     (
-        "client.store.an.object.path.has.no.fanout.parent.reporting",
+        "client.store.object_parentless",
         &["event", "message", "path"],
     ),
     (
-        "client.store.an.object.fanout.is.not.a.real.directory",
+        "client.store.object_bad_fanout",
         &["event", "message", "fanout", "error"],
     ),
     (
-        "client.store.an.object.leaf.is.not.a.regular.file",
+        "client.store.object_irregular_leaf",
         &["event", "message", "path"],
     ),
     (
-        "client.store.an.object.leaf.could.not.be.classified.reporting",
+        "client.store.object_leaf_unclassified",
         &["event", "message", "path", "error"],
     ),
     (
-        "client.store.put.the.object.fanout.is.not.a.real",
+        "client.store.put_bad_fanout",
         &["event", "message", "fanout", "error"],
     ),
     (
-        "client.store.put.an.object.leaf.is.not.a.regular",
+        "client.store.put_irregular_leaf",
         &["event", "message", "path"],
     ),
     (
-        "client.store.get.the.object.fanout.is.not.a.real",
+        "client.store.get_bad_fanout",
         &["event", "message", "fanout", "error"],
     ),
     (
-        "client.store.established.open.txn.is.not.a.real.directory",
+        "client.store.open_bad_txn_dir",
         &["event", "message", "path"],
     ),
     (
-        "client.store.established.open.an.orphaned.txn.entry.could.not",
+        "client.store.open_txn_orphan_stuck",
         &["event", "message", "path", "error"],
     ),
     (
-        "client.store.established.open.swept.orphaned.txn.staging.files",
+        "client.store.open_txn_swept",
         &["event", "message", "swept", "skipped"],
     ),
     (
-        "client.seam.attempt.failed.retrying.once",
+        "client.seam.attempt_retry",
         &["event", "message", "seam", "class", "error"],
     ),
     (
-        "client.writable.shutdown.coordination.failed",
+        "client.writable.shutdown_coordination_failed",
         &["event", "message", "coordination", "cache_closed"],
     ),
     (
-        "client.mount.session.shutdown.closing.the.cache.failed.the.crash",
+        "client.mount.shutdown_cache_close_failed",
         &["event", "message", "root", "error"],
     ),
     (
-        "client.mount.startup.preamble.counters.before.the.read.phase",
+        "client.mount.startup_counters",
         &[
             "event",
             "message",
@@ -459,7 +453,7 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "client.mount.teardown.read.path.counters.for.the.read.phase",
+        "client.mount.read_counters",
         &[
             "event",
             "message",
@@ -487,99 +481,96 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "client.mount.session.drop.closing.the.cache.failed.the.crash",
+        "client.mount.drop_cache_close_failed",
         &["event", "message", "root", "error"],
     ),
     (
-        "client.cache.anchor.file.exceeds.the.size.bound.treating.it",
+        "client.cache.anchor_oversized",
         &["event", "message", "volume", "len"],
     ),
     (
-        "client.cache.anchor.file.failed.strict.parse.treating.it.as",
+        "client.cache.anchor_unparsable",
         &["event", "message", "volume"],
     ),
     (
-        "client.mount.anchor.file.carries.a.hint.line.which.its",
+        "client.cache.mount_anchor_hint_line",
         &["event", "message", "volume"],
     ),
     (
-        "client.refusing.to.unlink.an.object.path.that.has.no",
+        "client.object.unlink_parentless",
         &["event", "message", "path", "context"],
     ),
     (
-        "client.refusing.to.unlink.an.object.through.a.foreign.fanout",
+        "client.object.unlink_foreign_fanout",
         &["event", "message", "fanout", "context"],
     ),
     (
-        "client.refusing.to.unlink.an.object.under.a.fanout.that",
+        "client.object.unlink_unclassified_fanout",
         &["event", "message", "fanout", "error", "context"],
     ),
     (
-        "client.an.object.leaf.could.not.be.unlinked.it.stays",
+        "client.object.unlink_failed",
         &["event", "message", "path", "error", "context"],
     ),
     (
-        "client.cold.rebuild.walk.skipping.a.non.digest.file.name",
+        "client.rebuild.skip_non_digest_name",
         &["event", "message", "name"],
     ),
     (
-        "client.cold.rebuild.walk.skipping.a.file.whose.name.does",
+        "client.rebuild.skip_misplaced_name",
         &["event", "message", "name", "dir"],
     ),
     (
-        "client.cold.rebuild.walk.skipping.an.entry.whose.metadata.could",
+        "client.rebuild.skip_unreadable_metadata",
         &["event", "message", "path", "error"],
     ),
     (
-        "client.cold.rebuild.walk.skipping.a.non.regular.file.entry",
+        "client.rebuild.skip_irregular_file",
         &["event", "message", "path"],
     ),
     (
-        "client.cold.rebuild.walk.skipping.an.oversized.foreign.file",
+        "client.rebuild.skip_oversized_file",
         &["event", "message", "path", "len"],
     ),
     (
-        "client.cold.rebuild.walk.skipping.a.size.that.cannot.fit",
+        "client.rebuild.skip_unindexable_size",
         &["event", "message", "path", "len"],
     ),
     (
-        "client.cold.rebuild.walk.skipping.a.non.fanout.entry.under",
+        "client.rebuild.skip_non_fanout_name",
         &["event", "message", "name"],
     ),
     (
-        "client.cold.rebuild.walk.skipping.a.fanout.entry.whose.type",
+        "client.rebuild.skip_unreadable_fanout",
         &["event", "message", "path", "error"],
     ),
     (
-        "client.cold.rebuild.walk.skipping.a.non.directory.entry.under",
+        "client.rebuild.skip_non_directory",
         &["event", "message", "path"],
     ),
     (
-        "client.cold.rebuild.walk.the.adoption.cap.was.reached.the",
+        "client.rebuild.adoption_cap_reached",
         &["event", "message", "dropped", "adoption_cap"],
     ),
+    ("client.rebuild.rewrite_low_space", &["event", "message"]),
     (
-        "client.cold.rebuild.walk.snapshot.rewrite.and.journal.reset.refused",
-        &["event", "message"],
-    ),
-    (
-        "client.cache.index.file.exceeds.the.size.bound.treating.it",
+        "client.cache.index_oversized",
         &["event", "message", "path", "len", "what"],
     ),
     (
-        "client.cache.index.file.grew.past.the.size.bound.between",
+        "client.cache.index_grew_during_read",
         &["event", "message", "path", "len", "what"],
     ),
     (
-        "client.cache.snapshot.present.with.no.journal.a.creation.crash",
+        "client.cache.journal_missing",
         &["event", "message", "root"],
     ),
     (
-        "client.cache.writer.open.an.orphaned.txn.entry.could.not",
+        "client.cache.open_txn_orphan_stuck",
         &["event", "message", "path", "error"],
     ),
     (
-        "client.cache.writer.open.swept.orphaned.txn.staging.files",
+        "client.cache.open_txn_swept",
         &["event", "message", "swept", "skipped"],
     ),
     (
@@ -597,73 +588,49 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "client.gran.mount.unmount.failed.falling.back.to.a.lazy",
+        "client.mount.unmount_failed",
         &["event", "message", "error"],
     ),
+    ("client.mount.lazy_detach", &["event", "message"]),
     (
-        "client.gran.mount.the.mount.was.lazily.detached.mnt.detach",
-        &["event", "message"],
-    ),
-    (
-        "client.gran.mount.both.the.plain.unmount.and.the.mnt",
+        "client.mount.detach_failed",
         &["event", "message", "unmount_error", "detach_error"],
     ),
     (
-        "client.gran.mount.a.signal.readiness.report.never.arrived.before",
+        "client.mount.signal_readiness_missing",
         &["event", "message"],
     ),
     (
-        "client.gran.mount.a.cached.root.and.the.wire.root",
+        "client.mount.root_mismatch",
         &["event", "message", "volume", "finding"],
     ),
+    ("client.mount.sigint_runtime_failed", &["event", "message"]),
     (
-        "client.gran.mount.could.not.build.a.runtime.for.sigint",
-        &["event", "message"],
+        "client.mount.sigint_handler_failed",
+        &["event", "message", "error"],
     ),
+    ("client.mount.sigint_stream_ended", &["event", "message"]),
+    ("client.mount.sigterm_runtime_failed", &["event", "message"]),
+    ("client.mount.sigterm_handler_failed", &["event", "message"]),
     (
-        "client.gran.mount.could.not.register.a.sigint.handler.this",
+        "client.mount.detach_target_unavailable",
         &["event", "message", "error"],
     ),
     (
-        "client.gran.mount.the.sigint.stream.ended.without.delivering.a",
-        &["event", "message"],
-    ),
-    (
-        "client.gran.mount.could.not.build.a.runtime.for.sigterm",
-        &["event", "message"],
-    ),
-    (
-        "client.gran.mount.could.not.register.a.sigterm.handler.this",
-        &["event", "message"],
-    ),
-    (
-        "client.gran.mount.detach.target.unavailable.lazy.detach.cannot.be",
-        &["event", "message", "error"],
-    ),
-    (
-        "client.gran.mount.received.signal.unmounting",
+        "client.mount.signal_unmount",
         &["event", "message", "signal"],
     ),
+    ("client.mount.session_error", &["event", "message", "error"]),
     (
-        "client.gran.mount.the.fuse.session.ended.with.an.error",
-        &["event", "message", "error"],
-    ),
-    (
-        "client.gran.mount.the.fuse.session.did.not.end.after.its.unmount",
+        "client.mount.session_outlived_unmount",
         &["event", "message", "listed", "connection"],
     ),
+    ("client.mount.session_panic", &["event", "message"]),
     (
-        "client.gran.mount.the.fuse.session.thread.panicked",
-        &["event", "message"],
-    ),
-    (
-        "client.gran.mount.could.not.capture.the.mount.identity",
+        "client.mount.identity_unavailable",
         &["event", "message", "error"],
     ),
-    (
-        "client.gran.mount.the.fuse.session.ended.econnaborted.racing.its.unmount",
-        &["event", "message"],
-    ),
+    ("client.mount.session_aborted", &["event", "message"]),
 ];
 
 pub(super) fn events() -> Vec<ClientEvent> {
