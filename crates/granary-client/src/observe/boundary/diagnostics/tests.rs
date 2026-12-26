@@ -87,7 +87,7 @@ fn the_shutdown_diagnostic_names_each_signal() {
 #[test]
 fn every_diagnostic_names_the_callsite_its_values_are_built_for() {
     let diagnostics = fixtures::diagnostics();
-    assert_eq!(diagnostics.len(), 108, "nonempty exhaustive inventory");
+    assert_eq!(diagnostics.len(), 109, "nonempty exhaustive inventory");
     for diagnostic in diagnostics {
         let event = ClientEvent {
             payload: Payload::Diagnostic(diagnostic.inner),
@@ -110,7 +110,7 @@ fn every_diagnostic_schema_admits_its_typed_constructor_in_both_formats() {
             let events = fixtures::diagnostics();
             assert_eq!(
                 events.len(),
-                108,
+                109,
                 "nonempty exhaustive constructor inventory"
             );
             for event in events {
@@ -118,7 +118,7 @@ fn every_diagnostic_schema_admits_its_typed_constructor_in_both_formats() {
             }
         });
         let lines = output.lines();
-        assert_eq!(lines.len(), 108, "no event lost or refused");
+        assert_eq!(lines.len(), 109, "no event lost or refused");
         assert!(
             lines
                 .iter()
@@ -161,7 +161,7 @@ fn only_structure_walk_steps_are_routine_progress() {
         fixtures::structure_walk(WalkOutcome::Done).emit();
         fixtures::structure_walk(WalkOutcome::Error).emit();
     });
-    assert_eq!(routine.len(), 110, "every diagnostic reached the writer");
+    assert_eq!(routine.len(), 111, "every diagnostic reached the writer");
     let teardown = routine
         .iter()
         .filter(|(line, _)| line.contains("client.mount.read_counters"))

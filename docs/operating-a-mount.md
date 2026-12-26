@@ -1082,7 +1082,7 @@ row that applies wins:
 | --- | --- |
 | **5** | fenced: the authority refused this mount's ownership or its commit; the overlay is kept and recovery is explicit |
 | **4** | stopped at the shutdown bound or by a signal after the first stop request; everything is kept |
-| **1** | a runtime failure: a failed shutdown step, a lost sequence, or a session that did not end cleanly |
+| **1** | a runtime failure: a failed shutdown step, a lost sequence, a crash while serving a request, or a session that did not end cleanly |
 | **3** | unmounted, but the cache could not be closed cleanly, or the daemon exited with the mount already gone and before the session ended, so the cache close never ran |
 | **0** | clean: released (or read-only), the session ended cleanly and the cache closed |
 | **2** | a usage error; nothing was mounted |
@@ -1528,23 +1528,39 @@ reported later or go unnoticed. An affected object is a miss at a later read and
 is downloaded again. If objects are often damaged without a power cut, check the
 disk and the kernel log.
 
-## One request at a time
+## What blocks a mount
 
-The mount is **deliberately serial**: one FUSE worker under one global mutex.
-`n_threads` is pinned to 1 and is not a tuning lever — under a single mutex it
-would buy nothing. Real concurrency is a successor design, not a configuration.
+The Linux mount daemon runs four workers for a read-only mount and one for a
+writable mount. Two things on a read-only mount are used by one request at a
+time:
 
-Two consequences worth planning around: a slow read stalls every other reader of
-that mount, and so does a cache compaction (compaction is triggered from a journal
-append, and a disk cache hit appends a touch record, so it runs on the serving path).
+- **The adapter state.** Lookups, attributes, listings and opens use this state.
+  A read releases it before fetching. A worker that is free can answer `ls` or
+  `stat` while a read waits for the server.
+- **The data path**, which is the cache and the connection to the server. Reads
+  take turns on it, one fetch at a time, even when the data is already cached.
+  One slow fetch therefore delays every other read on the mount.
+
+One slow fetch and three reads waiting behind it fill all four places, and then
+lookups and listings wait too. A cached read can also trigger a compaction
+of the cache's journal; other reads wait for it, and the file tree stays free.
+A support bundle does not wait: taken while a read is in progress, it can report
+the cache as `timed-out`. Take it again when the mount is quiet.
+
+When a stop signal or `gran umount` reaches the daemon, it signals pending
+read-only fetches to stop before trying to unmount. A synchronous cache operation
+can finish before its fetch observes the stop. If a FUSE request callback panics,
+it signals read-only fetches to stop while the worker unwinds. The daemon tries
+to unmount and leaves the cache's unclean-close marker, if this mount wrote one.
+The daemon logs the warning `client.mount.worker_panic`, which a log filter for
+errors only leaves out. A read-only mount exits 1; a writable mount that is
+already stopping can report its own exit code.
 
 **How big is that compaction stall?** Measured on a 100,001-entry volume, reading
 every file once: the one read that carried the compaction took **3.63 ms against a
 1.00 ms median for the pass — an excess of 2.6 ms**, with the journal collapsing
-2,685,585 → 7 bytes. So it is a millisecond-scale hiccup once per ~65k cache
-touches, not a pause anyone will notice, and it is the *serial mount* that makes
-it everyone's hiccup
-rather than one reader's.
+2,685,585 → 7 bytes. That is the observed delay on the read that triggered
+compaction; other reads can wait for their turn while it runs.
 
 If you want a second mount, **give it its own `--cache-dir`** — this is not a
 performance preference, it is a refusal under `--root-key` and `--trust-server`.
@@ -1761,7 +1777,7 @@ The mount-time figures above are from the 2026-09-08 measurement of the
 resumable cursor. That run repeated the compaction stall above — same read,
 same 2,685,585 → 7 byte collapse — at 3.3 ms against a 1.0 ms median, where
 the figure above is 3.63 ms: the same millisecond-scale hiccup, run to run.
-The lazy validator and real read concurrency are not implemented.
+The lazy validator and parallel content fetching within one session are not implemented.
 
 **For a consumer unit**: `After=gran-mount@<volume>.service` orders you after the
 daemon's `execve`, **not after its mount**. There is no ordering primitive that

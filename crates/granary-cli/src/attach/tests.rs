@@ -3175,6 +3175,7 @@ fn emitted_events<R>(run: impl FnOnce() -> R) -> (R, Vec<String>) {
 const RACE_EVENT: &str = "client.mount.session_aborted";
 const ERROR_EVENT: &str = "client.mount.session_error";
 const PANIC_EVENT: &str = "client.mount.session_panic";
+const WORKER_PANIC_EVENT: &str = "client.mount.worker_panic";
 const NOT_JOINED_EVENT: &str = "client.mount.session_outlived_unmount";
 
 fn not_joined_record(listed: &str, connection: &str) -> String {
@@ -3302,6 +3303,7 @@ fn session_verdict_classifies_every_join_with_its_diagnostic() {
         let (verdict, events) = emitted_events(|| {
             session_verdict(
                 false,
+                false,
                 unmount,
                 joined,
                 || {
@@ -3387,7 +3389,7 @@ fn session_verdict_reports_session_errors_even_on_refusal() {
         ),
     ] {
         let (actual, events) =
-            emitted_events(|| session_verdict(true, Ok(()), joined, || Ok(false), || None));
+            emitted_events(|| session_verdict(true, false, Ok(()), joined, || Ok(false), || None));
         assert_eq!(verdict_name(&actual), "refused");
         assert_eq!(events, expected);
     }
@@ -3429,6 +3431,7 @@ fn session_verdict_warns_once_when_the_session_did_not_join() {
         let mut connection_reads = 0;
         let (actual_verdict, records) = emitted_records(|| {
             session_verdict(
+                false,
                 false,
                 unmount,
                 None,
@@ -4590,6 +4593,104 @@ fn coordinator_expires_a_destroy_path_sequence() {
     );
 }
 
+/// A worker's panic unmounts at once, with no engine started, and stays a
+/// runtime failure whether or not the session is joined. Without the notice
+/// an unjoined session whose mount is gone would exit 3.
+#[test]
+fn coordinator_unmounts_on_a_worker_panic_and_exits_one() {
+    let mut rows = Vec::new();
+    for (sent, then, recorded) in [
+        (vec![Exit::WorkerPanicked], vec![Exit::SessionEnded], false),
+        (vec![Exit::WorkerPanicked], vec![], false),
+        (
+            vec![Exit::Signal("SIGTERM")],
+            vec![Exit::WorkerPanicked],
+            false,
+        ),
+        (vec![Exit::SessionEnded], vec![Exit::WorkerPanicked], true),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for exit in sent {
+            tx.send(exit).unwrap();
+        }
+        let calls = Calls::default();
+        let coordinated = run_coordinator(
+            &rx,
+            || Ok(UnmountAction::Proceed),
+            None,
+            None::<NoEngine>,
+            unmounting(&calls, &tx, then),
+            || unreachable!("the plain unmount succeeded"),
+            || {
+                calls.push("join");
+                Ok(Err(std::io::Error::other("event loop thread panicked")))
+            },
+            std::time::Duration::from_millis(50),
+            || granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime),
+        );
+        let joined = coordinated.joined.is_some();
+        let received = coordinated.worker_panicked;
+        let worker_panicked =
+            coordinated.worker_panicked(&std::sync::atomic::AtomicBool::new(recorded));
+        let (session, events) = emitted_events(|| {
+            session_verdict(
+                coordinated.refused,
+                worker_panicked,
+                unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
+                coordinated.joined,
+                || Ok(false),
+                || None,
+            )
+        });
+        rows.push((
+            calls.count("unmount"),
+            joined,
+            received,
+            verdict_name(&session),
+            mount_shutdown_outcome(None, false, &session, None),
+            events,
+        ));
+    }
+    assert_eq!(
+        rows,
+        vec![
+            (
+                1,
+                true,
+                true,
+                "panicked",
+                MountOutcome::RuntimeFailure,
+                vec![WORKER_PANIC_EVENT.to_owned()]
+            ),
+            (
+                1,
+                false,
+                true,
+                "panicked",
+                MountOutcome::RuntimeFailure,
+                vec![WORKER_PANIC_EVENT.to_owned(), NOT_JOINED_EVENT.to_owned()]
+            ),
+            (
+                1,
+                false,
+                true,
+                "panicked",
+                MountOutcome::RuntimeFailure,
+                vec![WORKER_PANIC_EVENT.to_owned(), NOT_JOINED_EVENT.to_owned()]
+            ),
+            (
+                1,
+                true,
+                false,
+                "panicked",
+                MountOutcome::RuntimeFailure,
+                vec![WORKER_PANIC_EVENT.to_owned()]
+            ),
+        ],
+        "(unmounts, joined, received panic message, verdict, exit, events)"
+    );
+}
+
 /// A gone mount needs no further operation. A refusal still fails when a
 /// later listing would let an ordinary unmount error pass.
 #[test]
@@ -4657,6 +4758,7 @@ fn coordinator_checks_the_top_mount_before_each_unmount() {
                 }
                 let session = session_verdict(
                     coordinated.refused,
+                    coordinated.worker_panicked,
                     unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
                     coordinated.joined,
                     || {
@@ -4725,6 +4827,7 @@ fn coordinator_ebusy_keeps_the_outcome() {
             coordinated.joined.map(|()| Ok(Ok(())));
         let session = session_verdict(
             coordinated.refused,
+            coordinated.worker_panicked,
             unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
             joined,
             || Ok(!detached),
@@ -5126,6 +5229,7 @@ fn coordinator_distinguishes_target_checks_from_detach_failures() {
         }
         let session = session_verdict(
             coordinated.refused,
+            coordinated.worker_panicked,
             unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
             coordinated.joined,
             || Ok(false),
@@ -5188,6 +5292,7 @@ fn a_timed_out_detach_helper_leaves_the_exit_to_the_final_listing() {
         let guidance = unmount_guidance(Path::new("/mnt/gran"), &listing(), None);
         let session = session_verdict(
             coordinated.refused,
+            coordinated.worker_panicked,
             unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
             coordinated.joined,
             listing,
@@ -5714,7 +5819,12 @@ struct LiveBackend {
     /// Hold the cache close until the fixture writes `close.go` here.
     #[cfg(target_os = "linux")]
     close_gate: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    read_probe: Option<Arc<daemon_linux::ReadProbe>>,
+    /// Each `shutdown` and `abandon`, in order.
+    endings: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
+
 impl SupportBackend for LiveBackend {
     fn bundle_cache(&self) -> Result<BundleCache, BundleRefusal> {
         Ok(BundleCache::ReadOnlyDegraded)
@@ -5752,8 +5862,15 @@ fn live_metadata(
     })
 }
 impl granary_vfs::GrainFetch for LiveBackend {
+    /// Runs the configured read probe when the Linux fixture supplies one.
     fn grain(&mut self, _: &GrainId, _: u32) -> Result<Vec<u8>, granary_vfs::GrainUnavailable> {
-        unreachable!()
+        #[cfg(target_os = "linux")]
+        if let Some(probe) = &self.read_probe {
+            return probe.fetch();
+        }
+        Err(granary_vfs::GrainUnavailable::new(
+            "fixture has no read probe",
+        ))
     }
 
     fn grain_pair(
@@ -6051,11 +6168,19 @@ impl granary_fuse::MountBackend for LiveBackend {
         }
         Ok(())
     }
+    #[cfg(target_os = "linux")]
+    fn callback_observer(&self) -> Option<Arc<dyn granary_fuse::CallbackObserver>> {
+        self.read_probe
+            .clone()
+            .map(|probe| probe as Arc<dyn granary_fuse::CallbackObserver>)
+    }
+
     fn view_boundary(&self) -> Option<std::sync::Arc<dyn granary_fuse::ViewBoundary>> {
         self.boundary.clone()
     }
     /// Simulates a cache close that takes time or waits for the fixture.
     fn shutdown(&mut self) -> Result<(), String> {
+        self.endings.lock().unwrap().push("shutdown");
         #[cfg(target_os = "linux")]
         if let Some(directory) = &self.close_gate {
             std::fs::write(directory.join("closing"), b"").unwrap();
@@ -6071,7 +6196,9 @@ impl granary_fuse::MountBackend for LiveBackend {
         pause(self.close_delay);
         Ok(())
     }
-    fn abandon(&mut self) {}
+    fn abandon(&mut self) {
+        self.endings.lock().unwrap().push("abandon");
+    }
 }
 #[test]
 fn daemon_backend_forwards_create_write_and_live_lookup() {
@@ -6110,7 +6237,16 @@ fn daemon_backend_forwards_create_write_and_live_lookup() {
 }
 
 fn empty_mount_snapshot(include_root: bool, uid: u32) -> Result<Snapshot, SnapshotError> {
-    let built = granary_core::manifest::build_dir(&[]).unwrap();
+    mount_snapshot(&[], include_root, uid)
+}
+
+/// Builds a daemon fixture and optionally omits its root to exercise refusal.
+fn mount_snapshot(
+    entries: &[granary_core::manifest::DirEntry],
+    include_root: bool,
+    uid: u32,
+) -> Result<Snapshot, SnapshotError> {
+    let built = granary_core::manifest::build_dir(entries).unwrap();
     let nodes = if include_root {
         built.nodes.into_iter().collect()
     } else {
@@ -6798,13 +6934,54 @@ fn support_cache_observation_maps_only_a_held_gate_to_timed_out() {
     );
 }
 
+/// A read-only daemon's session sits behind `SharedBackend`, so the
+/// daemon must pass its content handle through, or every read stays under
+/// the adapter's lock and the extra workers serve nothing.
+#[test]
+fn daemon_backend_passes_a_shared_sessions_content_handle_through() {
+    use granary_fuse::MountBackend as _;
+    let mut shared = DaemonBackend {
+        session: granary_fuse::SharedBackend::new(LiveBackend::default()),
+        cache_close: std::sync::Arc::default(),
+        exit: std::sync::mpsc::channel().0,
+    };
+    assert!(
+        shared.content().is_some(),
+        "shared session's handle dropped"
+    );
+    let mut plain = DaemonBackend {
+        session: LiveBackend::default(),
+        cache_close: std::sync::Arc::default(),
+        exit: std::sync::mpsc::channel().0,
+    };
+    assert!(
+        plain.content().is_none(),
+        "plain session reads under the lock"
+    );
+}
+
+/// The support bundle reads a shared session's cache without
+/// waiting behind a read that holds it, the same refusal a held adapter
+/// gate gives.
+#[test]
+fn support_reads_a_shared_session_only_when_no_read_holds_it() {
+    let shared = granary_fuse::SharedBackend::new(LiveBackend::default());
+    assert_eq!(shared.bundle_cache(), Ok(BundleCache::ReadOnlyDegraded));
+    assert_eq!(
+        shared.try_observe(|_| shared.bundle_cache()),
+        Ok(Err(BundleRefusal::TimedOut)),
+        "a held session refuses at once"
+    );
+}
+
+/// Collects a cache entry with the adapter held, healthy, and backend poisoned.
 #[test]
 fn support_collection_observes_the_backend_without_waiting_for_its_gate() {
     let snapshot = empty_mount_snapshot(true, 0).unwrap();
     let fs = granary_fuse::GranaryFs::new(
         snapshot,
         DaemonBackend {
-            session: LiveBackend::default(),
+            session: granary_fuse::SharedBackend::new(LiveBackend::default()),
             cache_close: std::sync::Arc::default(),
             exit: std::sync::mpsc::channel().0,
         },
@@ -6829,7 +7006,9 @@ fn support_collection_observes_the_backend_without_waiting_for_its_gate() {
                 holder
                     .try_install(|_, _| {
                         entered.send(()).unwrap();
-                        released.recv().unwrap();
+                        released
+                            .recv_timeout(std::time::Duration::from_secs(1))
+                            .unwrap();
                     })
                     .is_ok()
             );
@@ -6840,6 +7019,16 @@ fn support_collection_observes_the_backend_without_waiting_for_its_gate() {
         release.send(()).unwrap();
         holding.join().unwrap();
         let healthy = collect_support(&observer, &owners, at).unwrap();
+        assert!(matches!(
+            observer.try_observe(|daemon| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _: Result<(), _> = daemon.session.try_observe(|_| panic!("backend panic"));
+                }))
+                .is_err()
+            }),
+            Ok(true)
+        ));
+        let poisoned = collect_support(&observer, &owners, at).unwrap();
         let status = |archive: &granary_core::support::BundleArchive| {
             archive
                 .manifest
@@ -6850,13 +7039,14 @@ fn support_collection_observes_the_backend_without_waiting_for_its_gate() {
                 .status
         };
         assert_eq!(
-            (status(&contended), status(&healthy)),
+            (status(&contended), status(&healthy), status(&poisoned)),
             (
                 granary_core::support::BundleEntryStatus::Refused(BundleRefusal::TimedOut),
                 granary_core::support::BundleEntryStatus::Exported {
                     length: 1,
                     digest: *GrainId::of(&[2]).digest(),
                 },
+                granary_core::support::BundleEntryStatus::Refused(BundleRefusal::Unavailable),
             ),
             "production collection blocked, misclassified the gate, or lost its healthy path"
         );

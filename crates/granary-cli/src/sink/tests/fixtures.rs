@@ -189,6 +189,7 @@ pub(super) fn diagnostics() -> Vec<OperatorDiagnostic> {
             granary_client::FuseConnection::Alive,
         ),
         OperatorDiagnostic::gran_mount_the_fuse_session_thread_panicked(),
+        OperatorDiagnostic::mount_worker_panic(),
         OperatorDiagnostic::gran_mount_could_not_capture_the_mount_identity(FailureClass::Corrupt),
         OperatorDiagnostic::gran_mount_the_fuse_session_ended_econnaborted_racing_its_unmount(),
     ]
@@ -632,6 +633,7 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
         &["event", "message", "listed", "connection"],
     ),
     ("client.mount.session_panic", &["event", "message"]),
+    ("client.mount.worker_panic", &["event", "message"]),
     (
         "client.mount.identity_unavailable",
         &["event", "message", "error"],

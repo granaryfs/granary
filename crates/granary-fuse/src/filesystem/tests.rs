@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod concurrency;
 mod sync;
 mod terminal;
 mod view;
@@ -53,14 +54,54 @@ struct TestBackend {
     /// finds nothing to close. There is no real resource to take
     /// here, so this is a plain bool doing the same job.
     disarmed: bool,
+    /// When set, `grain` is a fetch that has started and waits on the
+    /// network: see [`Stall`].
+    stall: Option<Arc<Stall>>,
+    /// When set, `grain` panics.
+    panics: bool,
+    /// When set, `grain_pair` answers both slices from `grains`.
+    pairs: bool,
+}
+
+/// A releasable fetch gate without a time limit of its own. `grain` sends on `entered` (buffered,
+/// so it never blocks), then waits until the driver sends on `release` or
+/// drops its sole sender, so a driver that fails or panics still frees it.
+#[derive(Debug)]
+struct Stall {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl GrainFetch for TestBackend {
     fn grain(&mut self, id: &GrainId, _unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
+        if let Some(stall) = &self.stall {
+            let _ = stall.entered.send(());
+            let _ = stall
+                .release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+        }
+        assert!(!self.panics, "simulated panic inside a fetch");
+        // Model a backend whose terminal operations only disarm its drop.
+        // The shared backend must independently refuse retained handles.
         self.grains
             .get(id)
             .cloned()
             .ok_or_else(|| GrainUnavailable::new(format!("missing test grain {id}")))
+    }
+
+    fn grain_pair(
+        &mut self,
+        first: granary_vfs::GrainSlice,
+        second: granary_vfs::GrainSlice,
+    ) -> Option<Result<[Vec<u8>; 2], GrainUnavailable>> {
+        self.pairs.then(|| {
+            Ok([
+                self.grain(&first.id, first.unpacked_len)?,
+                self.grain(&second.id, second.unpacked_len)?,
+            ])
+        })
     }
 }
 
@@ -566,6 +607,9 @@ fn fixture_fs() -> (GranaryFs<TestBackend>, Arc<AtomicUsize>) {
         readiness_calls: Arc::default(),
         drop_closes: Arc::new(AtomicUsize::new(0)),
         disarmed: false,
+        stall: None,
+        panics: false,
+        pairs: false,
     };
     (
         GranaryFs::new(snapshot, backend, 1, crate::MountWritability::ReadOnly)
@@ -1310,6 +1354,9 @@ fn destroy_fixture() -> (GranaryFs<TestBackend>, Arc<AtomicUsize>, Arc<AtomicUsi
         readiness_calls: Arc::default(),
         drop_closes: drop_closes.clone(),
         disarmed: false,
+        stall: None,
+        panics: false,
+        pairs: false,
     };
     (
         GranaryFs::new(snapshot, backend, 1, crate::MountWritability::ReadOnly)
@@ -1403,29 +1450,27 @@ fn node_kind_of_maps_every_representable_entry_kind() {
 
 // ---- read_bytes: real-content read coverage ---------------------------------------
 //
-// `read_bytes` had zero tests anywhere in the repo before this fixture.
 // A real single-grain inline file, built the same way `granary-vfs`'s
 // `read.rs`'s own `inline_fixture` does, so the fetched bytes are genuine content (not
 // zeros) and a truncation or an offset slip is observable against
 // actual source bytes rather than coincidentally-equal padding.
 
-fn read_fixture() -> (GranaryFs<TestBackend>, INodeNo, Vec<u8>) {
-    let content: Vec<u8> = (0_u8..40).collect();
-    let grain_id = GrainId::of(&content);
+/// Builds the single-grain `leaf` shared by the read tests.
+fn read_snapshot(content: &[u8]) -> Snapshot {
     let grain_ref = GrainRef {
-        id: grain_id,
+        id: GrainId::of(content),
         unpacked_len: u32::try_from(content.len()).expect("fixture length fits"),
     };
     let entries = [DirEntry {
         name: Name::new(b"leaf".to_vec()).expect("fixture name is valid"),
         kind: EntryKind::File {
             exec: false,
-            size: u64::try_from(content.len()).expect("fixture length fits"),
+            size: u64::from(grain_ref.unpacked_len),
             grains: FileGrains::Inline(vec![grain_ref]),
         },
     }];
     let built = build_dir(&entries).expect("fixture directory builds");
-    let snapshot = Snapshot::new(
+    Snapshot::new(
         built.nodes.into_iter().collect(),
         built.root,
         Timestamp { secs: 1, nanos: 2 },
@@ -1433,16 +1478,15 @@ fn read_fixture() -> (GranaryFs<TestBackend>, INodeNo, Vec<u8>) {
         AttrPolicy { uid: 3, gid: 4 },
         FUSE_SERVE_LIMITS,
     )
-    .expect("fixture snapshot indexes");
-    let mut grains = BTreeMap::new();
-    grains.insert(grain_id, content.clone());
-    let backend = TestBackend {
-        grains,
-        shutdown_calls: Arc::new(AtomicUsize::new(0)),
-        readiness_calls: Arc::default(),
-        drop_closes: Arc::new(AtomicUsize::new(0)),
-        disarmed: false,
-    };
+    .expect("fixture snapshot indexes")
+}
+
+/// Opens the single-grain fixture and returns its allocated inode and bytes.
+fn read_fixture() -> (GranaryFs<TestBackend>, INodeNo, Vec<u8>) {
+    let content: Vec<u8> = (0_u8..40).collect();
+    let snapshot = read_snapshot(&content);
+    let mut backend = TestBackend::default();
+    backend.grains = BTreeMap::from([(GrainId::of(&content), content.clone())]);
     let fs = GranaryFs::new(snapshot, backend, 1, crate::MountWritability::ReadOnly)
         .expect("fixture snapshot admits the adapter's limits");
     let leaf = fs
@@ -1979,7 +2023,7 @@ fn writable_terminal_completions_count_once_and_preserve_release_failures() {
     let observer = Arc::new(Replies::default());
     fs.observer = Some(observer.clone());
     for callback in crate::Callback::ALL {
-        assert_eq!(fs.unimplemented(*callback), Err(fuser::Errno::ENOSYS));
+        fs.unimplemented(*callback, |error| assert_eq!(error, fuser::Errno::ENOSYS));
     }
     assert_eq!(observer.0.lock().unwrap().len(), 40);
     assert!(

@@ -80,8 +80,8 @@ pub fn session_config_with_source(allow_other: bool, source: &str) -> Config {
     // before this crate's caller may ever pass `allow_other: true` in, and why
     // `MOUNT_HELP` states that consequence in an operator's own words rather
     // than only in a comment here.
-    // Explicit, not the fuser default: the mount serves one request
-    // at a time, and real read concurrency is not implemented.
+    // Library sessions use one worker. The Linux CLI selects four for
+    // a read-only session it supervises for callback panics.
     config.n_threads = Some(1);
     config.clone_fd = false;
     config

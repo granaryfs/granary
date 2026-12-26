@@ -30,10 +30,10 @@ holds the mappings for one hash prefix (`crates/granary-core/src/binmap.rs:6-18`
 
 | Bound | Value | Where |
 | --- | --- | --- |
-| FUSE request workers | 1 per mount | `crates/granary-fuse/src/options.rs:74-77` |
+| FUSE request workers | 4 per read-only Linux CLI mount, 1 per writable mount | `run_fuse_daemon` in `crates/granary-cli/src/attach.rs`, `writable_session_config` in `crates/granary-fuse/src/options.rs` |
 | Grain fetch interface | Synchronous, takes `&mut self` | `crates/granary-vfs/src/source.rs:39-44`, `crates/granary-vfs/src/source.rs:55` |
-| FUSE adapter lock | One mutex protects the backend, inodes and handles | `crates/granary-fuse/src/filesystem.rs:103`, `crates/granary-fuse/src/filesystem.rs:117-124` |
-| Lock duration | `with_inner` holds the mutex through `read_at` | `crates/granary-fuse/src/filesystem.rs:803-809`, `crates/granary-fuse/src/filesystem.rs:1053-1074` |
+| FUSE adapter lock | One gate protects the adapter's inodes, handles and backend slot. The read-only CLI backend has its own mutex. | `GranaryFs::with_inner`, `SharedBackend::new` |
+| Lock duration | With a read-only content handle, the adapter drops its gate before `read_at` and the backend holds its own mutex for each grain or pair. Writable reads and reads without a content handle keep the adapter gate through `read_at`. | `GranaryFs::read_bytes`, `SharedFetch::grain`, `SharedFetch::grain_pair` |
 | Fetch order | One grain at a time by default. The touching-range experiment can fetch two grains in one request if their compressed ranges meet in the same bin. | `crates/granary-vfs/src/read.rs:507-520`, `crates/granary-client/src/fetcher/touching.rs:34-54`, `crates/granary-client/src/fetcher/touching.rs:140-155` |
 | Session runtime | One current-thread Tokio runtime per session | `crates/granary-client/src/mount.rs:1263` |
 | Largest read | 16 MiB. Larger requests fail. | `crates/granary-vfs/src/read.rs:56`, `crates/granary-vfs/src/read.rs:489-493` |
@@ -62,15 +62,11 @@ holds the mappings for one hash prefix (`crates/granary-core/src/binmap.rs:6-18`
 | HTTP/2 streams per connection | 100 | `crates/granary-net/src/accept.rs:208` |
 | Per-principal controls | Reads bypass them | `crates/granary-server/src/controls.rs:23-30` |
 
-On main, one worker limits the mount to one set of active read buffers.
-A network wait holds the adapter mutex and can block even a lookup.
-
-Draft PR #294 (`6eec2b7b`) gives read-only mounts four workers. The CLI
-puts the mount session behind a separate lock (`SharedBackend`). This
-lets the adapter release its mutex before `read_at`, so a free worker
-can answer lookups during a network wait. The session lock still allows
-only one grain or pair fetch at a time, even on cache hits.
-One stalled fetch and three waiting reads can occupy all four workers.
+The read-only CLI mount uses four worker buffers. The adapter releases its
+mutex before `read_at`, so a free worker can answer lookups during a network
+wait. The session lock allows one grain or pair fetch at a time, including
+cache hits. One stalled fetch and three waiting reads can occupy all four
+workers.
 
 ## Inputs
 
@@ -249,15 +245,15 @@ Consider a 1 MiB read spanning five cold grains of that size.
   A second call that times out ends at most 0.5 + 49 = 49.5 s after the first
   `503`, and a third one at most 2 + 49 = 51 s after the second `503`.
 
-The adapter mutex on main covers the whole read. The HTTP deadline ends
-when `get_bin_range` returns (`crates/granary-client/src/http_store.rs:1733-1781`).
+The HTTP deadline ends when `get_bin_range` returns
+(`crates/granary-client/src/http_store.rs:1733-1781`).
 The fetcher then decodes and verifies the grain and tries to cache it
 (`crates/granary-client/src/fetcher.rs:574-594`). The cache can stage
 data, evict entries and still refuse the insert
 (`crates/granary-client/src/cache.rs:1220-1269`). The mount rechecks the
 hash and requires an exact length match (`crates/granary-client/src/mount.rs:493-515`).
-All that work adds to the wait for other callbacks. The 747.5 s example
-therefore gives no ceiling on lock time.
+All that work holds the session lock and adds to the wait for other reads.
+The 747.5 s example therefore gives no ceiling on total read time.
 
 Writers can check the state they registered with the authority (intent
 readback). Read-only mounts skip this check but share permits and the

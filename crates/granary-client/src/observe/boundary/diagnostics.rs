@@ -91,7 +91,7 @@ use schemas::{
     MOUNT_SESSION_DROP_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,
     MOUNT_SESSION_SHUTDOWN_CLOSING_THE_CACHE_FAILED_THE_CRASH_META,
     MOUNT_STARTUP_PREAMBLE_COUNTERS_BEFORE_THE_READ_PHASE_META,
-    MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META,
+    MOUNT_TEARDOWN_READ_PATH_COUNTERS_FOR_THE_READ_PHASE_META, MOUNT_WORKER_PANIC_META,
     REFUSING_TO_UNLINK_AN_OBJECT_PATH_THAT_HAS_NO_META,
     REFUSING_TO_UNLINK_AN_OBJECT_THROUGH_A_FOREIGN_FANOUT_META,
     REFUSING_TO_UNLINK_AN_OBJECT_UNDER_A_FANOUT_THAT_META, SEAM_ATTEMPT_FAILED_RETRYING_ONCE_META,
@@ -110,6 +110,7 @@ use schemas::{
     WIRE_SNAPSHOT_PUBLISH_THE_TEMP_FILE_COULD_NOT_BE_META,
     WRITABLE_SHUTDOWN_COORDINATION_FAILED_META,
 };
+
 pub(super) use schemas::{SITES, domain, numeric, path_class};
 
 use super::{
@@ -120,6 +121,7 @@ use crate::observe::{FuseConnection, MountFetchCounters, MountListing, MountRamC
 
 const SESSION_DID_NOT_END_MESSAGE: &str =
     "gran mount: stopped waiting for the FUSE session to end after its unmount";
+const WORKER_PANIC_MESSAGE: &str = "gran mount: a FUSE worker panicked";
 const JOURNAL_BUFFER_DROPPED_MESSAGE: &str = "cache journal buffer dropped after sustained free-space refusal. The on-disk index may be incomplete. A writer can adopt unlisted objects on verified hits after reopen.";
 const OBJECT_TOO_LARGE_TO_INDEX_MESSAGE: &str =
     "cache insert refused an object whose size exceeds the index format limit";
@@ -721,6 +723,7 @@ pub(super) enum Diagnostic {
         connection: FuseConnection,
     },
     GranMountTheFuseSessionThreadPanicked,
+    MountWorkerPanic,
     GranMountCouldNotCaptureTheMountIdentity {
         error: FailureClass,
     },
@@ -1672,6 +1675,13 @@ impl OperatorDiagnostic {
             inner: Diagnostic::GranMountTheFuseSessionThreadPanicked,
         }
     }
+    /// Reports an unwinding FUSE request callback.
+    #[must_use]
+    pub fn mount_worker_panic() -> Self {
+        Self {
+            inner: Diagnostic::MountWorkerPanic,
+        }
+    }
     /// gran mount: the mount's identity could not be captured, so a session
     /// end that races its unmount cannot be told from a failure.
     #[must_use]
@@ -2006,6 +2016,7 @@ impl Diagnostic {
             Self::GranMountTheFuseSessionThreadPanicked => {
                 &GRAN_MOUNT_THE_FUSE_SESSION_THREAD_PANICKED_META
             }
+            Self::MountWorkerPanic => &MOUNT_WORKER_PANIC_META,
             Self::GranMountCouldNotCaptureTheMountIdentity { .. } => {
                 &GRAN_MOUNT_COULD_NOT_CAPTURE_THE_MOUNT_IDENTITY_META
             }
@@ -3141,6 +3152,13 @@ impl Diagnostic {
                 vec![
                     Scalar::text(GRAN_MOUNT_THE_FUSE_SESSION_THREAD_PANICKED_META.name()),
                     Scalar::text("gran mount: the FUSE session thread panicked"),
+                ],
+            ),
+            Self::MountWorkerPanic => (
+                &MOUNT_WORKER_PANIC_META,
+                vec![
+                    Scalar::text(MOUNT_WORKER_PANIC_META.name()),
+                    Scalar::text(WORKER_PANIC_MESSAGE),
                 ],
             ),
             Self::GranMountCouldNotCaptureTheMountIdentity { error } => (

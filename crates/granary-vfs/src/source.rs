@@ -36,11 +36,11 @@ impl core::fmt::Display for GrainUnavailable {
 
 impl core::error::Error for GrainUnavailable {}
 
-/// Where a mount gets a content grain. Synchronous on purpose: the
-/// adapter holds one mutex across a FUSE callback and the implementor —
-/// granary-client — does its own `block_on` inside. Keeping the async
-/// out of this crate is what lets the whole reader be tested on a
-/// machine that cannot mount anything.
+/// Supplies verified content grains to the reader.
+///
+/// The seam is synchronous so an implementation can drive its own runtime.
+/// The caller controls synchronization around the read. The reader can be
+/// tested without an async runtime or a mounted filesystem.
 pub trait GrainFetch: Send {
     /// Fetch one grain, already decompressed and already verified
     /// against `id` by the implementor. `unpacked_len` is what the

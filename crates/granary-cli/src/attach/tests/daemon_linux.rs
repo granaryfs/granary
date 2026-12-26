@@ -1293,10 +1293,115 @@ struct DaemonSetup<B, K> {
     config: fuser::Config,
     wire: MountWireSnapshot,
     bind: Option<BindView<B>>,
+    /// `None` for a read-only daemon, which has no engine.
     stop: Option<std::sync::Arc<dyn DaemonStop>>,
+    read_stop: Option<tokio::sync::watch::Sender<bool>>,
     store: PathBuf,
     mode: granary_core::mount_control::Mode,
     keepalive: K,
+}
+
+/// A FUSE worker, by its place in the order `run` joins them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanicsOn {
+    First,
+    Later,
+}
+
+impl PanicsOn {
+    /// Classifies a worker by the name fuser assigns before running requests.
+    fn from_worker_name(name: &str) -> Option<Self> {
+        match name {
+            "fuser-0" => Some(Self::First),
+            "fuser-1" | "fuser-2" | "fuser-3" => Some(Self::Later),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadNotice {
+    Panicking(String),
+    Waiting,
+    Stopped,
+    StopMissing,
+}
+
+/// Drives a deliberate worker panic or waits for the daemon's read stop.
+#[derive(Debug)]
+pub(super) struct ReadProbe {
+    panics_on: Option<PanicsOn>,
+    notices: std::sync::mpsc::Sender<ReadNotice>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl ReadProbe {
+    /// Reports whether a daemon stop arrived within the fixture deadline.
+    fn wait_for_stop(&self) -> bool {
+        let mut stop = self.stop.clone();
+        let stopped = self.runtime.block_on(async {
+            tokio::time::timeout(HANG, stop.wait_for(|stopped| *stopped))
+                .await
+                .is_ok_and(|result| result.is_ok())
+        });
+        if !stopped {
+            let _ = self.notices.send(ReadNotice::StopMissing);
+        }
+        stopped
+    }
+
+    /// Records the chosen worker immediately before its intentional panic.
+    pub(super) fn fetch(&self) -> Result<Vec<u8>, granary_vfs::GrainUnavailable> {
+        if let Some(target) = self.panics_on {
+            let worker = std::thread::current();
+            if let Some(name) = worker.name()
+                && PanicsOn::from_worker_name(name) == Some(target)
+                && self
+                    .notices
+                    .send(ReadNotice::Panicking(name.to_owned()))
+                    .is_ok()
+            {
+                panic!("simulated panic inside a fetch");
+            }
+        } else {
+            let _ = self.notices.send(ReadNotice::Waiting);
+            if self.wait_for_stop() {
+                let _ = self.notices.send(ReadNotice::Stopped);
+            }
+        }
+        Err(granary_vfs::GrainUnavailable::new("fixture read refused"))
+    }
+}
+
+impl granary_fuse::CallbackObserver for ReadProbe {
+    /// Parks non-target read workers outside both locks until the daemon stops.
+    fn begin(
+        &self,
+        callback: granary_fuse::Callback,
+    ) -> Option<Box<dyn granary_fuse::CallbackScope>> {
+        if callback == granary_fuse::Callback::Read
+            && let Some(target) = self.panics_on
+            && let Some(here) = std::thread::current()
+                .name()
+                .and_then(PanicsOn::from_worker_name)
+            && here != target
+        {
+            self.wait_for_stop();
+        }
+        None
+    }
+
+    // This probe observes entry to a read and the stop signal only.
+    fn completed(&self, _: granary_fuse::Callback, _: granary_fuse::CallbackOutcome) {}
+}
+
+/// The running read fixture and its read and backend lifecycle observations.
+struct ReadDaemon {
+    daemon: Daemon,
+    identity: granary_fuse::MountIdentity,
+    notices: std::sync::mpsc::Receiver<ReadNotice>,
+    endings: Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
 /// A running daemon: its exit, its channel, and its mount point.
@@ -1458,6 +1563,7 @@ impl Daemon {
                         Ok(())
                     })),
                     stop: (!read_only).then_some(engine as std::sync::Arc<dyn DaemonStop>),
+                    read_stop: None,
                     store: PathBuf::from("store"),
                     mode: if read_only {
                         granary_core::mount_control::Mode::ReadOnly
@@ -1471,6 +1577,73 @@ impl Daemon {
                 }
             },
         )
+    }
+
+    /// Starts a read-only daemon with independent files for concurrent reads.
+    fn start_read_only(panics_on: Option<PanicsOn>) -> ReadDaemon {
+        let scratch = crate::tests::ScratchDir::new();
+        let mountpoint = scratch.0.join("mnt");
+        std::fs::create_dir_all(&mountpoint).unwrap();
+        let endings = std::sync::Arc::default();
+        let (read_stop, stopped) = tokio::sync::watch::channel(false);
+        let (notice, notices) = std::sync::mpsc::channel();
+        let backend = LiveBackend {
+            read_probe: Some(Arc::new(ReadProbe {
+                panics_on,
+                notices: notice,
+                stop: stopped,
+                runtime: http_fixture::loopback_runtime(),
+            })),
+            endings: std::sync::Arc::clone(&endings),
+            ..LiveBackend::default()
+        };
+        let daemon = Self::start_body(
+            mountpoint,
+            Some(scratch),
+            None,
+            #[cfg(feature = "overlay-fault-tests")]
+            None,
+            None,
+            false,
+            move |serving| {
+                let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
+                let explicit = args.explicit();
+                let store = HttpStore::new(
+                    &explicit.endpoint,
+                    explicit.tls_pins.clone(),
+                    &AmbientNetwork,
+                )
+                .unwrap();
+                DaemonSetup {
+                    backend: granary_fuse::SharedBackend::new(backend),
+                    snapshot: read_mount_snapshot(),
+                    writability: granary_fuse::MountWritability::ReadOnly,
+                    config: granary_fuse::session_config(false),
+                    wire: MountWireSnapshot {
+                        config: None,
+                        handle: store.wire_bytes(),
+                        endpoint: explicit.endpoint.clone(),
+                        pinned_seq: None,
+                    },
+                    bind: Some(Box::new(move |_| {
+                        let _ = serving.send(());
+                        Ok(())
+                    })),
+                    stop: None,
+                    read_stop: Some(read_stop),
+                    store: PathBuf::new(),
+                    mode: granary_core::mount_control::Mode::ReadOnly,
+                    keepalive: (),
+                }
+            },
+        );
+        let identity = granary_fuse::MountIdentity::capture(&daemon.mountpoint).unwrap();
+        ReadDaemon {
+            daemon,
+            identity,
+            notices,
+            endings,
+        }
     }
 
     /// Mount the real writable engine through the shared serving body.
@@ -1527,6 +1700,7 @@ impl Daemon {
                     },
                     bind,
                     stop: Some(std::sync::Arc::new(shutdown) as std::sync::Arc<dyn DaemonStop>),
+                    read_stop: None,
                     store: store.clone(),
                     mode: granary_core::mount_control::Mode::Writable {
                         bound_seconds: u32::try_from(bound.as_secs()).unwrap(),
@@ -1538,6 +1712,7 @@ impl Daemon {
         )
     }
 
+    /// Runs the shared serving body and waits for the fixture's readiness.
     fn start_body<B, K>(
         mountpoint: PathBuf,
         scratch: Option<crate::tests::ScratchDir>,
@@ -1567,34 +1742,24 @@ impl Daemon {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
             let _dispatch = tracing::dispatcher::set_default(&dispatch);
-            let DaemonSetup {
-                backend,
-                snapshot,
-                writability,
-                config,
-                wire,
-                bind,
-                stop,
-                store,
-                mode,
-                keepalive,
-            } = setup(serving);
+            let setup = setup(serving);
             let outcome = run_fuse_daemon(
-                backend,
-                snapshot,
+                setup.backend,
+                setup.snapshot,
                 1,
-                writability,
+                setup.writability,
                 &target,
-                &config,
+                &setup.config,
                 #[cfg(feature = "conformance-breakage")]
                 None,
-                &wire,
-                bind,
-                stop.map(|stop| (stop, store.as_path())),
+                &setup.wire,
+                setup.bind,
+                setup.stop.map(|stop| (stop, setup.store.as_path())),
+                setup.read_stop,
                 support,
                 None,
                 owner,
-                mode,
+                setup.mode,
                 move |tx| {
                     let _ = give.send(tx.clone());
                     if !real_signals {
@@ -1624,7 +1789,7 @@ impl Daemon {
                     );
                 let _ = outlived_give.send(outlived);
             }
-            drop(keepalive);
+            drop(setup.keepalive);
             let _ = exited.send(outcome);
         });
         let signals = take.recv_timeout(HANG).unwrap();
@@ -3146,4 +3311,143 @@ exec "$GRANARY_TEST_BINARY" --ignored --exact attach::tests::daemon_linux::daemo
         );
         assert!(mount_table::control_mounts(&target).unwrap().is_empty());
     }
+}
+
+/// Gives each reader a separate inode so the kernel cannot share its page read.
+fn read_mount_snapshot() -> granary_vfs::Snapshot {
+    use granary_core::manifest::{DirEntry, EntryKind, FileGrains, GrainRef, Name};
+    let bytes = b"data";
+    let unpacked_len = u32::try_from(bytes.len()).unwrap();
+    let entries: Vec<_> = (0..READ_ONLY_WORKERS)
+        .map(|reader| DirEntry {
+            name: Name::new(format!("data-{reader}").into_bytes()).unwrap(),
+            kind: EntryKind::File {
+                exec: false,
+                size: u64::from(unpacked_len),
+                grains: FileGrains::Inline(vec![GrainRef {
+                    id: GrainId::of(bytes),
+                    unpacked_len,
+                }]),
+            },
+        })
+        .collect();
+    mount_snapshot(&entries, true, 0).unwrap()
+}
+
+/// Starts independent kernel reads and returns their completion channel.
+fn start_readers(
+    mountpoint: &Path,
+    count: usize,
+) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (done, reads) = std::sync::mpsc::channel();
+    for reader in 0..count {
+        let path = mountpoint.join(format!("data-{reader}"));
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(std::fs::read(path));
+        });
+    }
+    reads
+}
+
+/// A panic on any of a read-only mount's four workers ends the mount, and
+/// the daemon exits with a runtime failure and never shuts its cache down
+/// cleanly. `run` joins its workers in order, so a panic on the first makes it
+/// return while the others still serve, and one on a later worker it does not
+/// notice by itself. A descriptor held open keeps the connection, and so the
+/// other workers, alive past the unmount; the exit is the same.
+#[test]
+fn daemon_linux_a_panic_on_any_worker_ends_the_mount() {
+    if !require_root("daemon_linux_a_panic_on_any_worker_ends_the_mount") {
+        return;
+    }
+    for (worker, held) in [
+        (PanicsOn::Later, false),
+        (PanicsOn::First, false),
+        (PanicsOn::Later, true),
+    ] {
+        let ReadDaemon {
+            daemon,
+            identity,
+            notices,
+            endings,
+        } = Daemon::start_read_only(Some(worker));
+        let descriptor = held.then(|| {
+            let (opened, root) = std::sync::mpsc::channel();
+            let target = daemon.mountpoint.clone();
+            std::thread::spawn(move || {
+                let _ = opened.send(std::fs::File::open(target));
+            });
+            root.recv_timeout(HANG)
+                .expect("root open timed out")
+                .unwrap()
+        });
+        let reads = start_readers(&daemon.mountpoint, READ_ONLY_WORKERS);
+        let ReadNotice::Panicking(name) = notices.recv_timeout(HANG).expect("no intentional panic")
+        else {
+            panic!("expected an intentional worker panic");
+        };
+        match worker {
+            PanicsOn::First => assert_eq!(name, "fuser-0"),
+            PanicsOn::Later => assert!(
+                matches!(name.as_str(), "fuser-1" | "fuser-2" | "fuser-3"),
+                "{name}"
+            ),
+        }
+        let outcome = daemon.exited();
+        let listed = identity.listed().unwrap();
+        drop(descriptor);
+        for _ in 0..READ_ONLY_WORKERS {
+            let read = reads.recv_timeout(HANG).expect("reader did not exit");
+            assert!(
+                matches!(
+                    read.as_ref().err().and_then(std::io::Error::raw_os_error),
+                    Some(libc::EIO | libc::ENOENT | libc::ENOTCONN | libc::ECONNABORTED)
+                ),
+                "{read:?}"
+            );
+        }
+        // `destroy` runs when the last worker leaves, which can be after
+        // `run` has returned.
+        let started = std::time::Instant::now();
+        while endings.lock().unwrap().is_empty() && started.elapsed() < HANG {
+            pause(std::time::Duration::from_millis(5));
+        }
+        let endings = endings.lock().unwrap().clone();
+        assert_eq!(
+            (outcome, listed, endings.as_slice()),
+            (MountOutcome::RuntimeFailure, false, &["abandon"][..]),
+            "{worker:?}, held={held}"
+        );
+        let extra_notice = notices.try_recv();
+        assert!(extra_notice.is_err(), "{extra_notice:?}");
+    }
+}
+
+/// The daemon's stop signal wakes a fetch waiting inside a real FUSE read.
+#[test]
+fn daemon_linux_stop_reaches_a_waiting_fetch() {
+    if !require_root("daemon_linux_stop_reaches_a_waiting_fetch") {
+        return;
+    }
+    let ReadDaemon {
+        daemon,
+        identity,
+        notices,
+        ..
+    } = Daemon::start_read_only(None);
+    let reads = start_readers(&daemon.mountpoint, 1);
+    assert_eq!(notices.recv_timeout(HANG), Ok(ReadNotice::Waiting));
+    daemon.signal();
+    assert_eq!(notices.recv_timeout(HANG), Ok(ReadNotice::Stopped));
+    let read = reads.recv_timeout(HANG).expect("reader did not exit");
+    assert!(
+        matches!(
+            read.as_ref().err().and_then(std::io::Error::raw_os_error),
+            Some(libc::EIO | libc::ENOTCONN | libc::ECONNABORTED)
+        ),
+        "{read:?}"
+    );
+    assert_eq!(daemon.exited(), MountOutcome::Clean);
+    assert!(!identity.listed().unwrap());
 }

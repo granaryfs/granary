@@ -476,6 +476,12 @@ pub(crate) fn fetch_checked_grain<R: BinStore>(
     ))
 }
 
+/// Fetches and checks the requested grain.
+///
+/// # Cancellation safety
+///
+/// Dropping the future drops the pending fetch and its request slots.
+/// Completed cache inserts and observations remain recorded.
 async fn fetch_checked_grain_async<R: BinStore>(
     fetcher: &mut Fetcher<'_, R>,
     cache: Option<&mut Cache>,
@@ -542,6 +548,7 @@ pub struct MountSession<R> {
     verifier: RootVerifier,
     fetch_state: FetchState,
     merge_exact_reads: bool,
+    read_stop: Option<tokio::sync::watch::Receiver<bool>>,
     runtime: tokio::runtime::Runtime,
     pub(crate) pre: Preamble,
     /// The retained equivocation record. The `writeln!`
@@ -552,6 +559,45 @@ pub struct MountSession<R> {
     /// it on whatever long-lived surface they own, so the record
     /// remains available after the one-shot diagnostic is lost.
     equivocation: Option<crate::EquivocationNotice>,
+}
+
+const READ_STOPPED: &str = "mount is stopping";
+
+/// Checks whether the daemon signalled stop or dropped the stop sender.
+fn read_stopped(stop: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
+}
+
+/// Drops a pending read when the mount stops or its stop sender closes.
+///
+/// # Cancellation safety
+///
+/// Dropping this future drops the read future. Its caller must supply work
+/// that is safe to drop at an await point.
+async fn read_until_stopped<T>(
+    stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    read: impl std::future::Future<Output = Result<T, GrainUnavailable>>,
+) -> Result<T, GrainUnavailable> {
+    let Some(stop) = stop else { return read.await };
+    let result = {
+        let mut read = std::pin::pin!(read);
+        let mut stopped = std::pin::pin!(stop.wait_for(|stopped| *stopped));
+        // The stop is polled first, so a stopped mount does not finish a read
+        // that became ready at the same time.
+        std::future::poll_fn(|cx| {
+            if stopped.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(Err(GrainUnavailable::new(READ_STOPPED)));
+            }
+            read.as_mut().poll(cx)
+        })
+        .await
+    };
+    // A synchronous cache operation in the read's last poll may have
+    // completed after the stop arrived.
+    if read_stopped(stop) {
+        return Err(GrainUnavailable::new(READ_STOPPED));
+    }
+    result
 }
 
 /// The session implements the `granary_vfs::GrainFetch` read seam.
@@ -605,7 +651,7 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
         {
             return None;
         }
-        Some(self.runtime.block_on(async {
+        let read = async {
             let budget = pair.deadline_budget();
             let started = TokioSyncRuntime.now();
             let deadline = started + budget;
@@ -670,7 +716,11 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
                 return Err(elapsed());
             }
             Ok(grains)
-        }))
+        };
+        Some(
+            self.runtime
+                .block_on(read_until_stopped(self.read_stop.as_mut(), read)),
+        )
     }
 }
 
@@ -974,12 +1024,15 @@ impl<R> MountSession<R> {
     /// record is what forced the cold metadata-acquisition benchmark's
     /// counted and timed repetitions apart; the content read is ~100,000 grains.
     ///
-    /// **What it is FOR.** It tests whether this path is serial during a
-    /// cold whole-tree read. Each callback fetches one grain or an opt-in
-    /// pair at a time behind `granary-fuse`'s single-threaded loop. Armed
-    /// at the phase boundary in `open`, its `inflight_high_water` should
-    /// therefore print `1`. **If a real mount ever prints more, that hypothesis is wrong**
-    /// and the counter set built on it is aimed at the wrong layer.
+    /// The read-phase `inflight_high_water` measures peak admitted fetch slots,
+    /// not concurrent FUSE callbacks. The read-only daemon runs four workers,
+    /// but `SharedBackend` serializes calls into one session per grain or
+    /// opt-in grain pair. Single wants and merged probes each use at most one
+    /// slot, and exact recovery fetches the two grains in order. After the
+    /// reset at open, expect `1` when a content fetch slot is admitted and `0`
+    /// if none is admitted. A value above `1` warrants checking admission and
+    /// counter accounting; it does not by itself identify a wrong
+    /// instrumentation layer.
     ///
     /// `window` is the LIVE window, not [`crate::fetcher::FETCH_WINDOW`]:
     /// AIMD drives it toward the floor under shed, and a saturated pass
@@ -987,9 +1040,10 @@ impl<R> MountSession<R> {
     ///
     /// Called from BOTH teardown paths — `shutdown` and `Drop` — each
     /// inside its own `cache.take()` branch, so exactly one of them
-    /// reports and neither double-reports. A session torn down by `Drop`
-    /// alone (a worker-thread panic never reaches `destroy`) would
-    /// otherwise measure and report nothing.
+    /// reports and neither double-reports. A session that ends in `Drop`
+    /// alone, because its mount never started, would otherwise measure and
+    /// report nothing. After a worker panic neither reports: `destroy`
+    /// calls `abandon`.
     fn report_read_path_instrument(&self, via: crate::observe::TeardownCause) {
         crate::observe::OperatorDiagnostic::mount_teardown(
             via,
@@ -1015,8 +1069,7 @@ impl<R> MountSession<R> {
 /// the guard file's own error paths and `shutdown` do not cover
 /// between them — any exit between `open()` returning `Ok` and
 /// `Filesystem::destroy` calling `shutdown` (a daemon's `mount(2)` or
-/// mountpoint validation failing, `Session::run` returning `Err`, a
-/// panic unwinding a FUSE callback) drops the session without ever
+/// mountpoint validation failing) drops the session without ever
 /// reaching `shutdown`, and a merely-dropped `Cache` has no `Drop` of
 /// its own to remove the guard it created at open.
 ///
@@ -1076,25 +1129,24 @@ impl<R> MountSession<R> {
 /// a session's lifetime.
 ///
 /// **AND THE FUSE CALLBACK PANIC IS ONE OF THE PATHS IT DOES NOT
-/// COVER** — this was observed in
-/// `fuser` 0.18.0's `session.rs`:
-/// on a worker-thread panic `run()`
-/// does NOT reach its own `filesystem.destroy()` call: `thread::join`
-/// returns `Err` and `run()` returns `io::Error::other("event loop
-/// thread panicked")` early. The teardown instead happens through
-/// `FilesystemHolder`'s own `Drop`, **on the `Session::run` thread,
-/// which is not panicking** — so `panicking()` is FALSE there, and the
-/// adapter's `destroy` calls one of `MountBackend::shutdown` or (on a
-/// poisoned lock — see below) `abandon` deliberately, rather than
-/// reaching this backstop at all. This guard therefore
+/// COVER**. `fuser` 0.18.0's `run()` joins its workers in order. With one
+/// worker a panic makes it return at once. With more, it first waits for
+/// every worker before the one that panicked, so on its own it can keep
+/// serving; the daemon therefore unmounts when
+/// `GranaryFs::on_worker_panic` tells it to. At the panicked worker's join
+/// `run()` returns `io::Error::other("event loop thread panicked")` and
+/// does NOT reach its own `filesystem.destroy()` call. The teardown
+/// happens through `FilesystemHolder`'s own `Drop`, on the thread that
+/// drops the last reference: the `run` thread, or a worker that was still
+/// serving. That thread need not be panicking. The adapter's `destroy`
+/// calls `abandon` when it sees the recorded callback panic. This guard therefore
 /// covers DIRECT drops (tests, and any composition that owns a session
 /// without a `fuser` session around it); it does not cover the FUSE
 /// crash lifecycle on its own. **That lifecycle is closed by
 /// [`granary_fuse::MountBackend::abandon`], not by this backstop** —
 /// discharging the adapter's crash-lifecycle obligation.
-/// `GranaryFs::destroy` detects mutex poisoning and selects
-/// `abandon` INSTEAD of `shutdown`
-/// on a poisoned lock, and `abandon`'s own impl above `take()`s
+/// `GranaryFs::destroy` selects `abandon` INSTEAD of `shutdown` when a
+/// callback panicked or its lock is poisoned, and `abandon`'s own impl above `take()`s
 /// `self.cache` exactly the way `shutdown` does — so by the time this
 /// `Drop` runs (immediately afterward, since `destroy` already
 /// released `MountInner`), `cache` is already `None` and there is
@@ -1759,6 +1811,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
             fetch_state,
             runtime,
             merge_exact_reads: false,
+            read_stop: None,
             pre,
             equivocation: equivocation_finding,
         })
@@ -1900,6 +1953,13 @@ impl<R: RootStore + BinStore> MountSession<R> {
         self.fetch_content(ContentView::ReadOnly, id, unpacked_len)
     }
 
+    /// Receives the daemon's stop signal for this session's read-only fetches.
+    /// The daemon sets the signal to `true` before trying to unmount.
+    /// Closing the channel also stops fetches.
+    pub fn set_read_stop(&mut self, stop: tokio::sync::watch::Receiver<bool>) {
+        self.read_stop = Some(stop);
+    }
+
     /// Writable reads use the opening binmap or the view a landing installed.
     /// Neither participates in read-only retention.
     pub(crate) fn fetch_mapped_grain(
@@ -1911,6 +1971,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
         self.fetch_content(ContentView::Writable(mapping), id, unpacked_len)
     }
 
+    /// Fetches a checked grain using the selected view and its read policy.
     fn fetch_content(
         &mut self,
         view: ContentView<'_>,
@@ -1918,10 +1979,13 @@ impl<R: RootStore + BinStore> MountSession<R> {
         unpacked_len: u32,
     ) -> Result<Vec<u8>, GrainUnavailable> {
         let opening = (&self.pre.entries, self.pre.bins.as_slice());
-        let (mapping, mut ram) = match view {
-            ContentView::ReadOnly => (opening, Some(&mut self.ram)),
-            ContentView::Writable(mapping) => (mapping.unwrap_or(opening), None),
+        let (mapping, mut ram, stop) = match view {
+            ContentView::ReadOnly => (opening, Some(&mut self.ram), self.read_stop.as_mut()),
+            ContentView::Writable(mapping) => (mapping.unwrap_or(opening), None, None),
         };
+        if stop.as_deref().is_some_and(read_stopped) {
+            return Err(GrainUnavailable::new(READ_STOPPED));
+        }
         let want = binmap_want(mapping, id, unpacked_len)?;
 
         // `shutdown` takes the cache (`Cache::close` consumes it), so a
@@ -1939,14 +2003,9 @@ impl<R: RootStore + BinStore> MountSession<R> {
         {
             return Ok(bytes);
         }
-        let (bytes, insert) = fetch_checked_grain(
-            &self.runtime,
-            Fetcher::new(self.remote.as_ref(), &mut self.fetch_state),
-            Some(cache),
-            want,
-            id,
-            unpacked_len,
-        )?;
+        let mut fetcher = Fetcher::new(self.remote.as_ref(), &mut self.fetch_state);
+        let read = fetch_checked_grain_async(&mut fetcher, Some(cache), want, id, unpacked_len);
+        let (bytes, insert) = self.runtime.block_on(read_until_stopped(stop, read))?;
         if let Some(retained) = ram {
             retained.retain_if_refused(*id, &bytes, insert);
         }
