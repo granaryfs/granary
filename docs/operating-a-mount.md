@@ -1471,11 +1471,13 @@ walk round from manifest nodes it already holds. With prefetch enabled, each
 speculative request reserves 64 KiB, or the node's compressed size if that is
 larger, against the manifest walk's 64 MiB speculation limit. A verified node
 whose decoded size exceeds its reservation can still be stored in the disk
-cache for the walk. Nodes already in the cache are left to the walk, and
-frontier prefetch stays off when the cache is opened read-only because another
-process holds it. If the cache cannot keep a node, for example when it is full,
-the reader may fetch it again when needed. A walk that fails validation can also
-fetch nodes it never uses.
+cache for the walk. Nodes already in the cache are left to the walk, unless the
+file is empty or its size differs from the cache index. In that case the
+prefetch reads the cache first, and the difference alone causes no download. An
+unreadable or damaged file does. Frontier prefetch stays off when the cache is
+opened read-only because another process holds it. If the cache cannot keep a
+node, for example when it is full, the reader may fetch it again when needed. A
+walk that fails validation can also fetch nodes it never uses.
 
 A cold-start benchmark used a mixed GCC 14.3 and zlib 1.3.2 fixture on one VM
 with an injected round-trip time of about 20.8 ms. Four interleaved trials per

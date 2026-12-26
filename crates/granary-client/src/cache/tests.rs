@@ -29,6 +29,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+mod damaged_objects;
+
 // ---------------------------------------------------------- fixtures
 
 #[derive(Clone, Default)]
@@ -728,6 +730,18 @@ fn create_object_fanout(root: &Path, id: &GrainId) -> PathBuf {
 pub(crate) fn plant_unindexed_object(root: &Path, id: &GrainId, bytes: &[u8]) {
     let path = create_object_fanout(root, id);
     fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Make `bytes` the file at the object's name, or leave no file there.
+pub(crate) fn replace_object(root: &Path, id: &GrainId, bytes: Option<&[u8]>) {
+    let path = object_path(root, id);
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => panic!("{e}"),
+        _ => {}
+    }
+    if let Some(bytes) = bytes {
+        plant_unindexed_object(root, id, bytes);
+    }
 }
 
 pub(super) fn symlink_object_leaf(
@@ -2214,9 +2228,9 @@ fn ql_a_reinserted_id_is_counted_once() {
         panic!("expected writer mode");
     };
 
-    // The object file already exists, so a second `insert` of the
-    // SAME id is the ordinary idempotent no-op — total_bytes must
-    // not move at all, let alone double-count.
+    // The second `insert` of the SAME id replaces the file with the
+    // same bytes, so total_bytes must not move at all, let alone
+    // double-count.
     cache.insert(&id, &bytes);
     if let Mode::Writer(w) = &cache.mode {
         assert_eq!(
@@ -2278,11 +2292,14 @@ fn get_refuses_an_object_fifo_swapped_in_after_lstat_without_blocking() {
     drop(hooks);
 
     let cache_root = dir.0.clone();
-    let result = crate::fsguard::testutil::within_deadline(
+    let (result, before, after) = crate::fsguard::testutil::within_deadline(
         "Cache::get after an object leaf is swapped to a FIFO",
         move || {
             let mut cache = open(&cache_root, 1_000_000);
-            cache.get(&id)
+            let before = (writer_totals(&cache), journal_record_counts(&cache));
+            let result = cache.get(&id);
+            let after = (writer_totals(&cache), journal_record_counts(&cache));
+            (result, before, after)
         },
     );
 
@@ -2291,6 +2308,8 @@ fn get_refuses_an_object_fifo_swapped_in_after_lstat_without_blocking() {
         "control: the regular object must have been replaced immediately before its open"
     );
     assert_eq!(result, None, "a FIFO object must remain a cache miss");
+    assert_eq!(before.0, (1, u64::from(OBJECT_FIXTURE_BYTES)), "control");
+    assert_eq!(after, before, "only a missing file drops its record");
 }
 
 /// A foreign entry at an object leaf is replaced by the write
@@ -2405,6 +2424,15 @@ fn writer_totals(cache: &Cache) -> (usize, u64) {
         panic!("expected writer mode");
     };
     (w.live.len(), w.total_bytes)
+}
+
+/// How many journal records there are, and how many of them are still in
+/// the buffer.
+fn journal_record_counts(cache: &Cache) -> (u64, u64) {
+    let Mode::Writer(w) = &cache.mode else {
+        panic!("expected writer mode");
+    };
+    (w.journal_total_records, w.journal_buf_records)
 }
 
 /// Reopen after an object reached its final name without a journal record.
@@ -2567,7 +2595,8 @@ fn insert_respects_the_adoption_cap() {
     });
 }
 
-/// Both orders of access share one charge and one insert record.
+/// Both orders of access share one charge. An insert replaces the file and
+/// journals its record even after a hit listed the object.
 #[test]
 fn a_hit_and_insert_charge_an_unindexed_object_once() {
     for hit_first in [true, false] {
@@ -2592,7 +2621,7 @@ fn a_hit_and_insert_charge_an_unindexed_object_once() {
             size: OBJECT_FIXTURE_BYTES,
         };
         if hit_first {
-            assert_eq!(records, [insert]);
+            assert_eq!(records, [insert, insert]);
         } else {
             assert_eq!(records, [insert, Record::Touch { id }]);
         }
@@ -3261,9 +3290,8 @@ fn insert_keeps_damage_unlisted_when_the_fanout_prevents_replacement() {
     cache.insert(&id, &bytes);
     cache.insert(&oldest_id, &oldest_bytes);
     let path = object_path(&dir.0, &id);
-    fs::remove_file(&path).unwrap();
     let damaged_bytes = vec![b'x'; bytes.len()];
-    plant_unindexed_object(&dir.0, &id, &damaged_bytes);
+    replace_object(&dir.0, &id, Some(&damaged_bytes));
     fs::set_permissions(&fanout, fs::Permissions::from_mode(0o555)).unwrap();
 
     assert_eq!(cache.get(&id), None);

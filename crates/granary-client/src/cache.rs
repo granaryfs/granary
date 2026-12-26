@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2737
+// @file-disposition-lines: 2843
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -151,9 +151,10 @@ const SNAPSHOT_ENTRY_LEN: u64 = DIGEST_LEN as u64 + 4;
 ///
 /// The cold walk warns about skipped files and leaves them on disk.
 /// At or above the cap, verified hits and inserts leave unlisted regular files
-/// alone. Writes to absent object paths, and eviction records dropped while disk
-/// space is short, can still grow the index past the cap. A snapshot written then
-/// is too large to read, so the next writer open rebuilds the index from the files.
+/// alone, except that an insert replaces an empty one. Writes to absent or empty
+/// object paths, and eviction records dropped while disk space is short, can
+/// still grow the index past the cap. A snapshot written then is too large to
+/// read, so the next writer open rebuilds the index from the files.
 /// When it can compare with the index, `gran verify` reports healthy
 /// unindexed files as `adopted` without indexing them.
 pub(crate) fn walk_adoption_cap() -> usize {
@@ -1028,10 +1029,11 @@ impl WriterState {
         Ok(CompactOutcome::Compacted)
     }
 
-    /// Drop least-recently-used entries until `len` more bytes fit under
-    /// the quota. `false` means the caller must DECLINE its insert:
-    /// there is nothing left to evict and writing anyway would put the
-    /// cache over quota.
+    /// Drop least-recently-used entries until `len` bytes stored under
+    /// `id` fit under the quota. The bytes `id` is already charged for
+    /// count as free, because the write replaces them. `false` means the
+    /// caller must DECLINE its insert: there is nothing left to evict and
+    /// writing anyway would put the cache over quota.
     ///
     /// **Every iteration makes progress.** `by_seq`'s head is taken,
     /// its leaf unlink attempted, and then the entry is dropped from
@@ -1054,8 +1056,14 @@ impl WriterState {
     ///
     /// The loop terminates because every iteration removes one entry
     /// from `by_seq`, or returns, and `by_seq` is finite.
-    fn evict_to_fit(&mut self, root: &Path, len: u64) -> bool {
-        while self.total_bytes.saturating_add(len) > self.quota_bytes {
+    fn evict_to_fit(&mut self, root: &Path, id: &GrainId, len: u64) -> bool {
+        loop {
+            // Read again on every pass: the loop can evict `id` itself.
+            let replaced = self.live.get(id).map_or(0, |&(_, size)| u64::from(size));
+            let kept_bytes = self.total_bytes.saturating_sub(replaced);
+            if kept_bytes.saturating_add(len) <= self.quota_bytes {
+                return true;
+            }
             let Some((lru_seq, lru_id)) = self.by_seq.first_key_value().map(|(&s, &i)| (s, i))
             else {
                 crate::observe::OperatorDiagnostic::cache_eviction_found_nothing_left_to_evict_the_insert(self.total_bytes, self.quota_bytes).emit();
@@ -1082,7 +1090,14 @@ impl WriterState {
             // already treats as a clean miss.
             self.append_journal_record(&Record::Evict { id: lru_id });
         }
-        true
+    }
+
+    /// Drop the record and charge of an object whose file is gone. An
+    /// unlisted id has neither, so an ordinary cold miss journals nothing.
+    fn record_missing(&mut self, id: &GrainId) {
+        if self.live.contains_key(id) {
+            self.evict_id(id);
+        }
     }
 
     /// Record a verified hit of `len` bytes. It never evicts or deletes, so the
@@ -1095,14 +1110,23 @@ impl WriterState {
         let listed = self.live.get(id).map(|&(_, size)| u64::from(size));
         if listed == Some(len) {
             self.touch_id(id);
-        } else if listed.is_some()
-            || (self.live.len() < self.adoption_cap && len <= self.quota_bytes)
+        } else if (listed.is_some()
+            || (self.live.len() < self.adoption_cap && len <= self.quota_bytes))
+            // Always fits: `get` reads no object above `META_MAX_BYTES`.
+            && let Ok(size) = u32::try_from(len)
         {
-            self.record_insert(id, len);
+            self.record_insert(id, size);
         }
     }
 
-    /// Cache the supplied bytes, replacing an eligible unlisted file at its name.
+    /// Cache the supplied bytes, replacing a file already at the name.
+    /// At the adoption cap, an unlisted file that is not empty stays instead.
+    fn insert(&mut self, root: &Path, id: &GrainId, bytes: &[u8]) -> InsertOutcome {
+        self.insert_with_index_limit(root, id, bytes, u32::MAX)
+    }
+
+    /// Cache `bytes`, refusing objects larger than `max_index_bytes`
+    /// before inspecting the destination, staging, or evicting.
     // No `#[expect(disallowed_methods)]` on this fn. Its only bare call
     // is `fs::symlink_metadata`, the class's SAFE half (never banned —
     // see crates/granary-client/clippy.toml's header): an lstat of the
@@ -1135,7 +1159,13 @@ impl WriterState {
     // and never accumulates on disk. That is the price of learning
     // whether this cache can write at all before spending what it
     // already holds.
-    fn insert(&mut self, root: &Path, id: &GrainId, bytes: &[u8]) -> InsertOutcome {
+    fn insert_with_index_limit(
+        &mut self,
+        root: &Path,
+        id: &GrainId,
+        bytes: &[u8],
+        max_index_bytes: u32,
+    ) -> InsertOutcome {
         let len = bytes.len() as u64; // usize -> u64: always widening on real targets
         let dest = object_path(root, id);
         // The fanout guard runs FIRST — before the leaf is classified or
@@ -1159,6 +1189,19 @@ impl WriterState {
             .emit();
             return InsertOutcome::Failed;
         }
+        // Before the destination is looked at: the index cannot hold a
+        // larger size, so the file could not be charged, whatever is there
+        // now.
+        let Some(size) = u32::try_from(len)
+            .ok()
+            .filter(|&size| size <= max_index_bytes)
+        else {
+            crate::observe::OperatorDiagnostic::cache_insert_object_too_large_to_index_the_file(
+                len,
+            )
+            .emit();
+            return InsertOutcome::Failed;
+        };
         // Classify the destination before spending anything on a new
         // write. Use `fs::symlink_metadata`, never
         // `dest.exists()`: `exists()` FOLLOWS the name, so a DANGLING
@@ -1167,10 +1210,20 @@ impl WriterState {
         //
         // Three answers:
         //
-        //   - a regular file stays as is if listed, or if the index holds
-        //     the adoption cap or more. Otherwise the staged rename
-        //     replaces it with the supplied bytes. An over-quota refusal
-        //     leaves the old file on disk uncharged.
+        //   - a REGULAR FILE is replaced by the staged rename, without
+        //     reading it first. The only production callers are `fetcher`
+        //     and its `touching` module. They insert bytes they have just
+        //     downloaded, after a cache read missed or
+        //     `definitely_missing` answered yes, so a file still here is
+        //     most likely damaged or unreadable. If it is good, this
+        //     costs one extra write. A publish inserts no objects: it
+        //     writes the root and the anchor. A refusal below leaves the
+        //     old file, and its record if it has one, unless eviction
+        //     reached them first. At the adoption cap an unlisted file
+        //     stays, so that the index does not grow. An empty one is
+        //     replaced even then: it is never a hit for an object that
+        //     has content, and `definitely_missing` lets a caller skip
+        //     the read that would remove it.
         //   - a DIRECTORY is the one foreign shape this write can never
         //     replace: `rename(2)` refuses a directory `dest` and no
         //     unlink clears one either. Decline here and say so; the
@@ -1191,7 +1244,10 @@ impl WriterState {
         //     clears the name.
         match fs::symlink_metadata(&dest) {
             Ok(meta) if meta.is_file() => {
-                if self.live.contains_key(id) || self.live.len() >= self.adoption_cap {
+                if meta.len() != 0
+                    && !self.live.contains_key(id)
+                    && self.live.len() >= self.adoption_cap
+                {
                     return InsertOutcome::Cached;
                 }
             }
@@ -1241,7 +1297,7 @@ impl WriterState {
                 return InsertOutcome::Failed;
             }
         };
-        if !self.evict_to_fit(root, len) {
+        if !self.evict_to_fit(root, id, len) {
             return InsertOutcome::Quota;
         }
 
@@ -1283,18 +1339,12 @@ impl WriterState {
             return InsertOutcome::Failed;
         }
 
-        self.record_insert(id, len)
+        self.record_insert(id, size);
+        InsertOutcome::Cached
     }
 
     /// Update the charge and recency together before journaling the insert.
-    fn record_insert(&mut self, id: &GrainId, len: u64) -> InsertOutcome {
-        let Ok(size) = u32::try_from(len) else {
-            crate::observe::OperatorDiagnostic::cache_insert_object_too_large_to_index_the_file(
-                len,
-            )
-            .emit();
-            return InsertOutcome::Failed;
-        };
+    fn record_insert(&mut self, id: &GrainId, size: u32) {
         // An id already live REPLACES: subtract its OLD size first, so
         // storing an object again and correcting a listed size cannot
         // double-count `total_bytes`.
@@ -1309,7 +1359,6 @@ impl WriterState {
         self.total_bytes = self.total_bytes.saturating_add(u64::from(size));
         self.debug_assert_index_invariant();
         self.append_journal_record(&Record::Insert { id: *id, size });
-        InsertOutcome::Cached
     }
 
     // Put-if-absent classifies with `fs::symlink_metadata`, never
@@ -2194,7 +2243,8 @@ impl Cache {
     /// read, against [`META_MAX_BYTES`]) and a corrupt one (checked
     /// AFTER a full read) are all misses. The writer additionally
     /// attempts to unlink an oversized or corrupt file and records its
-    /// eviction. A writer hit promotes a listed object and corrects its
+    /// eviction. It also drops the record of an object whose file is
+    /// absent. A writer hit promotes a listed object and corrects its
     /// recorded size. Below the adoption cap it adopts an unlisted object
     /// that fits the whole quota. A hit evicts nothing.
     /// Takes no lock — safe by rename atomicity, `0444`
@@ -2223,7 +2273,19 @@ impl Cache {
         // that this OPEN itself refuses the replacement.
         #[cfg(test)]
         run_path_read_post_stat_hook(&path).ok()?;
-        let f = fsguard::open_regular_read(&path).ok()?;
+        let f = match fsguard::open_regular_read(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                // Only an absent name proves that the object is gone. Any
+                // other error leaves the file and its record alone.
+                if e.kind() == io::ErrorKind::NotFound
+                    && let Mode::Writer(w) = &mut self.mode
+                {
+                    w.record_missing(id);
+                }
+                return None;
+            }
+        };
         // Size comes from the opened descriptor, never a path stat that
         // could describe a different entry from the one subsequently read.
         let meta = f.metadata().ok()?;
@@ -2317,9 +2379,11 @@ impl Cache {
     /// Cache `bytes` under `id`. A silent no-op in read-only-degraded
     /// mode, and never fails the caller: a free-space refusal, an
     /// object larger than the whole quota, or a write failure all just
-    /// skip the insert. Below the adoption cap, a successful write atomically
-    /// replaces an unlisted regular file.
-    /// A quota refusal leaves the existing unlisted file uncharged.
+    /// skip the insert. A successful write replaces a regular file already
+    /// at the name. Its last step is an atomic rename, but making room can
+    /// evict the old file first. The name is then absent for a moment, and
+    /// stays absent if the insert fails after that. An unlisted, nonempty
+    /// file stays when the index is at the adoption cap.
     /// See the module doc for the crash windows this accepts.
     pub fn insert(&mut self, id: &GrainId, bytes: &[u8]) {
         self.insert_with_outcome(id, bytes);
@@ -2392,6 +2456,16 @@ impl Cache {
             Mode::Writer(w) => w.anchor_directory_fsyncs.load(Ordering::Relaxed),
             Mode::ReadOnlyDegraded => 0,
         }
+    }
+
+    /// Test-only: lists `id` in the index with `size` bytes and journals the
+    /// record, whatever its file holds.
+    #[cfg(test)]
+    pub(crate) fn record_insert_for_test(&mut self, id: &GrainId, size: u32) {
+        let Mode::Writer(w) = &mut self.mode else {
+            panic!("an index record requires a cache writer");
+        };
+        w.record_insert(id, size);
     }
 
     /// Injects an anchor sync error at the named directory until cleared.
@@ -2707,14 +2781,46 @@ impl Cache {
         matches!(self.mode, Mode::ReadOnlyDegraded)
     }
 
-    /// Only skip the guarded cache read when the object name is absent.
+    /// Whether a caller may skip the cache read of `id`: the object's name is
+    /// absent, or its file is empty, as a crash can leave it. Nothing here
+    /// keeps a caller from storing an empty object, which would count as
+    /// missing too. `false` when only a read can tell, and always for a
+    /// read-only cache.
     pub(crate) fn definitely_missing(&self, id: &GrainId) -> bool {
+        matches!(self.mode, Mode::Writer(_)) && self.object_file_missing(id, None)
+    }
+
+    /// Whether `id` is [`Self::definitely_missing`], or its file's size differs
+    /// from the index record. Always `false` for a read-only cache. A wrong
+    /// record can name a good file, so a caller must still read the cache
+    /// before it downloads. A short file without a record, or whose record has
+    /// the same short size, is not noticed here.
+    pub(crate) fn probably_missing(&self, id: &GrainId) -> bool {
+        let Mode::Writer(w) = &self.mode else {
+            return false;
+        };
+        let recorded = w.live.get(id).map(|&(_, size)| size);
+        self.object_file_missing(id, recorded)
+    }
+
+    /// Whether `id`'s object file is absent, empty, or has a size different
+    /// from `recorded_size`. Returns `false` for a foreign entry at the name
+    /// or its fanout, and on a failed inspection.
+    fn object_file_missing(&self, id: &GrainId, recorded_size: Option<u32>) -> bool {
         let path = object_path(&self.root, id);
-        matches!(self.mode, Mode::Writer(_))
-            && path.parent().is_some_and(|fanout| {
-                refuse_foreign_object_fanout(fanout, "cache pairing: stat object fanout").is_ok()
-            })
-            && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        let Some(fanout) = path.parent() else {
+            return false;
+        };
+        if refuse_foreign_object_fanout(fanout, "cache presence: stat object fanout").is_err() {
+            return false;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                meta.len() == 0 || recorded_size.is_some_and(|size| u64::from(size) != meta.len())
+            }
+            Ok(_) => false,
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        }
     }
 
     /// The cache's root directory — DIAGNOSTIC-only. [`Self::close`]
