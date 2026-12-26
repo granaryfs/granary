@@ -1040,7 +1040,11 @@ def self_test(shard=0, shards=1):
         expect("mount helper failure-to-read", 2, blind + ": synthetic mount helper read denial")
         gate.write_text(gate_contents)
         expect("source reader restored", 0, "mount write path: ok")
-        origin = "let origin = cache_origin(&margs.endpoint, &margs.tls_pins, margs.root_key.as_ref());"
+        origin = '''let origin = cache_origin(
+        &connection.endpoint,
+        &connection.tls_pins,
+        connection.root_key.as_ref(),
+    );'''
         replace("attach.rs", origin, origin + '\n    eprintln!("PLANTED");')
         expect("non-terminal origin write", 1, refusal)
         restore("attach.rs")

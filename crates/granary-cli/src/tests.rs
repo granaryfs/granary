@@ -3389,6 +3389,15 @@ fn writable_refusal_stays_redacted_after_support_bundle() {
     );
 }
 
+/// The reason that a mount by name cannot be writable reaches the operator.
+#[test]
+fn writable_refusal_of_a_mount_by_name_keeps_its_reason() {
+    let args = ["example.com/tools", "mountpoint", "--writable"].map(OsString::from);
+    let (error, output) = mount_argument_refusal(&args);
+    assert!(error.contains("leave out --writable"), "{error}");
+    assert_eq!(output, format!("gran mount: {error}"));
+}
+
 /// Each refused option is named with its rule, and its value stays private.
 #[test]
 fn writable_argument_refusal_names_the_option_and_its_rule() {

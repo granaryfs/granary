@@ -34,6 +34,26 @@ use granary_client::mount_test_fixture::{
     native_mount_argv, serve_mount_publication,
 };
 
+impl MountArgs {
+    /// Returns the connection given by explicit options.
+    #[track_caller]
+    fn explicit(&self) -> &MountConnection {
+        let MountTarget::Explicit(connection) = &self.target else {
+            panic!("expected explicit mount arguments");
+        };
+        connection
+    }
+
+    /// Lets fixtures alter a parsed explicit connection.
+    #[track_caller]
+    fn explicit_mut(&mut self) -> &mut MountConnection {
+        let MountTarget::Explicit(connection) = &mut self.target else {
+            panic!("expected explicit mount arguments");
+        };
+        connection
+    }
+}
+
 #[test]
 fn writable_mount_refuses_exact_manifest_prefetch_env_opt_out() {
     run_mount_cases(
@@ -432,7 +452,7 @@ fn mount_gran_translates_manifest_prefetch_opt_out_and_refuses_a_value() {
         let prefetch = read_only_mount_options(&parsed, |_| None).manifest_prefetch;
         assert!(!prefetch);
         assert!(
-            discovery_command(&parsed, prefetch, None)
+            discovery_command(&parsed, parsed.explicit(), prefetch, None, false)
                 .unwrap()
                 .ends_with(" --no-manifest-prefetch")
         );
@@ -645,7 +665,11 @@ fn support_reply_mount_state_must_match_the_requesters_mountinfo() {
         fuse_major: 4,
         fuse_minor: 5,
     };
-    let row = mount_table::ControlMount { key, owner: 6 };
+    let row = mount_table::ControlMount {
+        key,
+        owner: 6,
+        configured: false,
+    };
     let mounted = granary_core::support_trigger::MountState::Mounted {
         mountpoint: (7, 8),
         key,
@@ -768,6 +792,7 @@ fn control_mount_capture_keeps_refusal_detail() {
             fuse_minor: 4,
         },
         owner: 5,
+        configured: false,
     };
     let mut cases = 0;
     for reason in [
@@ -841,6 +866,7 @@ fn control_mount_capture_refuses_ambiguous_rows() {
             fuse_minor: 4,
         },
         owner: 5,
+        configured: false,
     };
     let mut cases = 0;
     for (mounts, reason) in [
@@ -1219,8 +1245,8 @@ fn mount_helper_keeps_writable_operands_unknown() {
         let accepted = parse_mount_gran(&argv(&[])).unwrap();
         assert_eq!(
             (
-                accepted.trust_server,
-                accepted.manifest_root,
+                accepted.explicit().trust_server,
+                accepted.explicit().manifest_root,
                 accepted.allow_other,
                 accepted.seq
             ),
@@ -1438,13 +1464,16 @@ fn parse_mount_happy_path_with_root_key() {
         "1000",
     ]);
     let parsed = parse_mount(&args).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(parsed.volume, vol("vol"));
-    assert_eq!(parsed.mountpoint, PathBuf::from("/mnt"));
-    assert_eq!(parsed.endpoint, "https://h");
-    assert_eq!(parsed.tls_pins.len(), 1);
-    assert!(parsed.root_key.is_some(), "root_key must be populated");
-    assert!(parsed.manifest_root.is_none());
-    assert!(!parsed.trust_server);
+    assert_eq!(parsed.explicit().volume, vol("vol"));
+    assert_eq!(parsed.explicit().mountpoint, PathBuf::from("/mnt"));
+    assert_eq!(parsed.explicit().endpoint, "https://h");
+    assert_eq!(parsed.explicit().tls_pins.len(), 1);
+    assert!(
+        parsed.explicit().root_key.is_some(),
+        "root_key must be populated"
+    );
+    assert!(parsed.explicit().manifest_root.is_none());
+    assert!(!parsed.explicit().trust_server);
     assert_eq!(parsed.cache_dir, Some(PathBuf::from("/c")));
     assert_eq!(parsed.seq, Some(5));
     assert_eq!(parsed.uid, Some(1000));
@@ -1466,7 +1495,7 @@ fn parse_mount_preserves_non_utf8_relative_mountpoints_with_equals() {
         let mountpoint = Path::new(OsStr::from_bytes(bytes));
         let args = mount_argv_at(mountpoint, &["--trust-server"]);
         let parsed = parse_mount(&args).unwrap();
-        assert_eq!(parsed.mountpoint, mountpoint);
+        assert_eq!(parsed.explicit().mountpoint, mountpoint);
         assert!(!parsed.no_manifest_prefetch);
     }
 }
@@ -1476,16 +1505,16 @@ fn parse_mount_manifest_root_parses_a_grain_id() {
     let id = GrainId::of(b"parse-mount-manifest-root-test");
     let args = mount_argv(&["--manifest-root", &id.to_string()]);
     let parsed = parse_mount(&args).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(parsed.manifest_root, Some(id));
-    assert!(parsed.root_key.is_none());
-    assert!(!parsed.trust_server);
+    assert_eq!(parsed.explicit().manifest_root, Some(id));
+    assert!(parsed.explicit().root_key.is_none());
+    assert!(!parsed.explicit().trust_server);
 }
 
 #[test]
 fn parse_mount_trust_server_is_valueless() {
     let args = mount_argv(&["--trust-server"]);
     let parsed = parse_mount(&args).unwrap_or_else(|e| panic!("{e}"));
-    assert!(parsed.trust_server);
+    assert!(parsed.explicit().trust_server);
 }
 
 #[test]
@@ -1534,17 +1563,18 @@ fn parse_mount_valueless_flags_do_not_eat_the_next_argument() {
     .collect();
     let _ = key; // trust-server is the mode; root-key unused here
     let parsed = parse_mount(&args).unwrap_or_else(|e| panic!("{e}"));
-    assert!(parsed.trust_server);
+    assert!(parsed.explicit().trust_server);
     assert!(parsed.allow_other);
     assert!(parsed.reset_floor);
     assert!(parsed.force);
     assert!(parsed.support_bundle);
     assert_eq!(
-        parsed.endpoint, "https://h",
+        parsed.explicit().endpoint,
+        "https://h",
         "a swallowed --endpoint is the exact failure mode the ordering guards against"
     );
     assert_eq!(
-        parsed.tls_pins.len(),
+        parsed.explicit().tls_pins.len(),
         1,
         "--pin's value must not have been eaten either"
     );
@@ -1882,11 +1912,14 @@ fn parse_mount_gran_translates_the_o_list_to_native_flags() {
     .collect();
     let translated = parse_mount_gran(&mount_gran_args).unwrap_or_else(|e| panic!("{e}"));
 
-    assert_eq!(translated.volume, native.volume);
-    assert_eq!(translated.mountpoint, native.mountpoint);
-    assert_eq!(translated.endpoint, native.endpoint);
-    assert_eq!(translated.tls_pins, native.tls_pins);
-    assert_eq!(translated.root_key, native.root_key);
+    assert_eq!(translated.explicit().volume, native.explicit().volume);
+    assert_eq!(
+        translated.explicit().mountpoint,
+        native.explicit().mountpoint
+    );
+    assert_eq!(translated.explicit().endpoint, native.explicit().endpoint);
+    assert_eq!(translated.explicit().tls_pins, native.explicit().tls_pins);
+    assert_eq!(translated.explicit().root_key, native.explicit().root_key);
     assert_eq!(translated.seq, native.seq);
     assert_eq!(translated.uid, native.uid);
     assert_eq!(translated.no_manifest_prefetch, native.no_manifest_prefetch);
@@ -1979,7 +2012,7 @@ fn parse_mount_gran_accepts_root_key() {
     .map(|s| osstr(s))
     .collect();
     let parsed = parse_mount_gran(&args).unwrap_or_else(|e| panic!("{e}"));
-    assert!(parsed.root_key.is_some());
+    assert!(parsed.explicit().root_key.is_some());
 }
 
 #[test]
@@ -2064,18 +2097,18 @@ fn parse_mount_gran_ro_with_value_reports_that_ro_takes_no_value() {
 #[test]
 fn parse_mount_gran_generic_defaults_keep_mount_read_only() {
     let control = parse_mount_gran(&fixed_mount_gran_argv(&["ro"])).unwrap();
-    assert!(!control.writable);
+    assert!(!control.explicit().writable);
 
     assert_eq!(
         [&["rw"][..], &["defaults"], &["rw", "defaults"]].map(|options| {
-            parse_mount_gran(&fixed_mount_gran_argv(options)).map(|args| args.writable)
+            parse_mount_gran(&fixed_mount_gran_argv(options)).map(|args| args.explicit().writable)
         }),
         [Ok(false), Ok(false), Ok(false)]
     );
     assert_eq!(
         ["_netdev", "nofail", "nosuid", "nodev"].map(|option| {
             parse_mount_gran(&fixed_mount_gran_argv(&[option]))
-                .map(|args| (args.writable, args.mount_gran_rw))
+                .map(|args| (args.explicit().writable, args.mount_gran_rw))
         }),
         [const { Ok((false, false)) }; 4]
     );
@@ -2257,8 +2290,8 @@ fn mount_preflight_error_display_names_every_condition() {
 fn mount_preflight_refuses_a_missing_mountpoint() {
     let dir = MountScratchDir::new();
     let missing = dir.0.join("nope");
-    let err =
-        mount_preflight(&missing, false, None, None).expect_err("a missing path must be refused");
+    let err = mount_preflight(&missing, false, || None, None)
+        .expect_err("a missing path must be refused");
     assert!(matches!(err, MountPreflightError::NotFound(p) if p == missing));
 }
 
@@ -2268,7 +2301,7 @@ fn mount_preflight_refuses_a_plain_file() {
     let file = dir.0.join("plain");
     std::fs::write(&file, b"x").unwrap_or_else(|e| panic!("{e}"));
     let err =
-        mount_preflight(&file, false, None, None).expect_err("a non-directory must be refused");
+        mount_preflight(&file, false, || None, None).expect_err("a non-directory must be refused");
     assert!(matches!(err, MountPreflightError::NotADirectory(p) if p == file));
 }
 
@@ -2282,7 +2315,7 @@ fn mount_preflight_refuses_a_symlinked_mountpoint() {
     for suffix in ["", "/", "/."] {
         let spelled = PathBuf::from(format!("{}{suffix}", link.display()));
         let err =
-            mount_preflight(&spelled, false, None, None).expect_err("a symlink must be refused");
+            mount_preflight(&spelled, false, || None, None).expect_err("a symlink must be refused");
         assert!(
             matches!(err, MountPreflightError::Symlink(p) if p == spelled),
             "symlink spelling {spelled:?} must have its own refusal"
@@ -2294,7 +2327,7 @@ fn mount_preflight_refuses_a_symlinked_mountpoint() {
 fn mount_preflight_names_the_platform_when_the_mount_check_is_unsupported() {
     // An existing directory lets preflight reach the platform-specific mount check.
     let dir = MountScratchDir::new();
-    let err = mount_preflight(&dir.0, false, None, None);
+    let err = mount_preflight(&dir.0, false, || None, None);
     if cfg!(target_os = "linux") {
         // Linux implements the mount check, so it cannot report this refusal.
         return;
@@ -5220,15 +5253,18 @@ fn mount_help_states_reset_floor_is_discouraged_and_why() {
     assert!(MOUNT_HELP.contains("re-poison"));
 }
 
-/// The signature line and the prose must agree that
-/// `--cache-dir` is required, not bracketed as optional the way
-/// `cmd_mount`'s own real refusal (`mount_argv`'s sibling tests
-/// exercise it) already treats it.
+/// The help requires `--cache-dir` for an explicit connection and makes it
+/// optional for a configured volume.
 #[test]
 fn mount_help_states_cache_dir_is_required_and_why() {
     assert!(MOUNT_HELP.contains("--cache-dir <path> is REQUIRED"));
-    assert!(!MOUNT_HELP.contains("[--cache-dir"));
-    assert!(MOUNT_HELP.contains("whole read path"));
+    // Only the form that names a configured volume makes it optional.
+    let (by_name, plain) = MOUNT_HELP
+        .split_once("gran mount <volume> <mountpoint>")
+        .unwrap();
+    assert!(by_name.contains("[--cache-dir <path>]"));
+    assert!(!plain.contains("[--cache-dir"));
+    assert!(plain.contains("read path serves through it"));
 }
 
 /// The help advertises the foreground default and the compatibility switch.
@@ -5406,7 +5442,7 @@ fn native_writable_opt_in_and_read_only_argument_matrix() {
         let accepted = parse_mount(&mount_argv(&native)).unwrap();
         assert_eq!(
             (
-                accepted.writable,
+                accepted.explicit().writable,
                 accepted.key_seed.is_none(),
                 accepted.seq,
                 accepted.reset_floor,
@@ -5468,7 +5504,7 @@ fn native_writable_opt_in_and_read_only_argument_matrix() {
     ]))
     .unwrap();
     assert!(
-        writable.writable
+        writable.explicit().writable
             && writable.reset_floor
             && writable.key_seed.is_some()
             && writable.credential.context.is_some()
@@ -5488,7 +5524,7 @@ fn writable_opt_in_is_a_flag_and_reserved_selectors_reach_common_refusal() {
     ]))
     .unwrap();
     assert!(
-        !read_only.writable,
+        !read_only.explicit().writable,
         "a path operand cannot opt into writable admission"
     );
     let mut cases = 0;
@@ -5501,7 +5537,7 @@ fn writable_opt_in_is_a_flag_and_reserved_selectors_reach_common_refusal() {
             "--writable",
         ]))
         .unwrap();
-        assert!(writable.writable && writable.seq.is_some());
+        assert!(writable.explicit().writable && writable.seq.is_some());
         assert!(parse_mount(&mount_argv(&["--root-key", &key, "--seq", seq])).is_err());
         cases += 1;
     }
@@ -5626,15 +5662,16 @@ fn writable_scope_rejects_invalid_endpoint_and_pin_capacity() {
             &a_pin(),
         ]))
         .unwrap();
-        args.endpoint = endpoint.to_owned();
+        args.explicit_mut().endpoint = endpoint.to_owned();
         if endpoint == "https://fixture.invalid" {
-            args.tls_pins = vec![[1; 32]; 1025];
+            args.explicit_mut().tls_pins = vec![[1; 32]; 1025];
         }
         let output = RefCell::new(String::new());
         let report =
             |message: std::fmt::Arguments<'_>| output.borrow_mut().push_str(&message.to_string());
         let result = writable_mount_attempt(
             &args,
+            args.explicit(),
             &process_credentials(),
             None,
             &mut Vec::new(),
@@ -6690,7 +6727,7 @@ fn bundle_configuration_projects_presence_counts_and_closed_settings() {
     args.force = true;
     args.key_seed = Some(PathBuf::from("synthetic-seed"));
     args.store_dir = Some(PathBuf::from("synthetic-store"));
-    args.writable = true;
+    args.explicit_mut().writable = true;
     args.contention_threshold = granary_client::ContentionThreshold::parse("0.375").unwrap();
     args.credential.certificate = Some(PathBuf::from("synthetic-certificate"));
     args.credential.key = Some(PathBuf::from("synthetic-key"));
@@ -6855,7 +6892,7 @@ fn bundle_configuration_tracks_manifest_wire_and_default_settings() {
         ) == (true, false, false, true),
         "support identity/presence selection drifted"
     );
-    manifest.tls_pins.clear();
+    manifest.explicit_mut().tls_pins.clear();
     assert_eq!(
         manifest
             .bundle_configuration(&settings)
@@ -6896,9 +6933,9 @@ fn bundle_configuration_refuses_each_unencodable_count_without_saturation() {
     )
     .unwrap();
     let mut refused = 0;
-    let pin = *args.tls_pins.first().unwrap();
+    let pin = *args.explicit().tls_pins.first().unwrap();
     for count in [65535, 65536] {
-        args.tls_pins = vec![pin; count];
+        args.explicit_mut().tls_pins = vec![pin; count];
         let result = args.bundle_configuration(&settings);
         if count == 65535 {
             assert!(
@@ -6914,7 +6951,7 @@ fn bundle_configuration_refuses_each_unencodable_count_without_saturation() {
             );
         }
     }
-    args.tls_pins.clear();
+    args.explicit_mut().tls_pins.clear();
     for _ in 0..65535 {
         args.credential.publishers.push(&key).unwrap();
     }
@@ -6966,7 +7003,7 @@ fn mount_receipt_emits_exact_read_only_guidance_after_snapshot_preparation() {
         let root = GrainId::of(b"publication");
         let mut output = Vec::new();
         output.report(&LocalReport::pinned(
-            args.volume.clone(),
+            args.explicit().volume.clone(),
             seq,
             root,
             manifest,
@@ -6976,6 +7013,7 @@ fn mount_receipt_emits_exact_read_only_guidance_after_snapshot_preparation() {
             prepared_read_only_snapshot(
                 empty_mount_snapshot(true, 0),
                 &args,
+                args.explicit(),
                 seq,
                 &mut output,
                 &|message| panic!("snapshot unexpectedly refused: {message}"),
@@ -7004,9 +7042,16 @@ fn mount_receipt_snapshot_failure_emits_only_the_refusal() {
     let messages = std::cell::RefCell::new(Vec::new());
     let mut output = Vec::new();
     assert!(matches!(
-        prepared_read_only_snapshot(Err(failure), &args, 37, &mut output, &|message| {
-            messages.borrow_mut().push(message.to_string());
-        }),
+        prepared_read_only_snapshot(
+            Err(failure),
+            &args,
+            args.explicit(),
+            37,
+            &mut output,
+            &|message| {
+                messages.borrow_mut().push(message.to_string());
+            }
+        ),
         Err(MountRefusal::Snapshot)
     ));
     assert_eq!(messages.into_inner(), [expected]);
@@ -7039,6 +7084,7 @@ fn mount_receipt_gives_unmount_guidance_when_mountpoint_cannot_be_safely_rendere
                 prepared_read_only_snapshot(
                     empty_mount_snapshot(true, 0),
                     &args,
+                    args.explicit(),
                     37,
                     &mut output,
                     &|message| panic!("snapshot unexpectedly refused: {message}"),
@@ -7057,9 +7103,16 @@ fn mount_open_diagnostic(
 ) -> String {
     let messages = std::cell::RefCell::new(Vec::new());
     let options = read_only_mount_options(args, lookup);
-    report_read_only_mount_open_error(error, args, options.manifest_prefetch, &|message| {
-        messages.borrow_mut().push(message.to_string());
-    });
+    report_read_only_mount_open_error(
+        error,
+        args,
+        args.explicit(),
+        Path::new("/cache"),
+        options.manifest_prefetch,
+        &|message| {
+            messages.borrow_mut().push(message.to_string());
+        },
+    );
     let [message] = messages.into_inner().try_into().unwrap();
     message
 }
@@ -7158,7 +7211,7 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
                 mount_open_diagnostic(&error, &args, |_| None),
                 format!(
                     "gran mount: Mount refused sequence 17 in {mode} mode. {reason} \
-                     To mount the sequence you selected, replace `<selected-seq>` with that number and run `{command} --seq '<selected-seq>'`. \
+                     To mount a sequence you selected, add {TRUSTED_SEQ}. \
                      For a confirmed poisoned floor, have the store operator remove the offending root before clearing any saved minimum. \
                      `--reset-floor` affects only the mount-private minimum. See ‘If a mount refuses to start with StaleHead’ in Operating a mount. \
                      To retry discovery after the store and any affected floor are repaired, run `{command}`. {trust_sentence}"
@@ -7191,8 +7244,7 @@ fn mount_stale_head_retry_preserves_the_environment_prefetch_opt_out() {
     let diagnostic = mount_open_diagnostic(&error, &args, std::env::var_os);
     assert!(!diagnostic.contains("--foreground"), "{diagnostic}");
     assert!(
-        diagnostic.contains(" --no-manifest-prefetch --seq '<selected-seq>'`")
-            && diagnostic.contains(" --no-manifest-prefetch`."),
+        diagnostic.contains(TRUSTED_SEQ) && diagnostic.contains(" --no-manifest-prefetch`."),
         "{diagnostic}"
     );
 }
@@ -7235,6 +7287,7 @@ fn writable_start_diagnostic_quotes_store_path() {
                 mode,
             },
             &args,
+            args.explicit(),
         )
     };
     for (mode, name) in [
@@ -7279,7 +7332,7 @@ fn cut_operation_start_refusals_explain_the_checkpoint_and_the_owed_commit() {
     let args = parse_mount(&operands).unwrap();
     let diagnostic = |error| {
         let error = WritableStartError::Coordination(CoordinationError::Overlay(error));
-        writable_start_diagnostic(&error, &args)
+        writable_start_diagnostic(&error, &args, args.explicit())
     };
     let unmatched = diagnostic(OverlayError::Refused("cut operation beside unmatched mark"));
     assert!(unmatched.contains("disagrees with the checkpoint reconstructed from the journal"));
@@ -7321,6 +7374,7 @@ fn writable_start_diagnostic_ends_with_the_mkdir_command() {
         super::writable_start_diagnostic(
             &granary_client::WritableStartError::MountpointMissing { path: path.into() },
             &args,
+            args.explicit(),
         )
     };
     assert_eq!(
@@ -7354,7 +7408,7 @@ fn writable_start_path_limit_ends_with_the_mount_retry() {
     let error = WritableStartError::Coordination(CoordinationError::Overlay(
         OverlayError::PathLimit(JournalPathLimit::ParentFolders(129)),
     ));
-    let diagnostic = writable_start_diagnostic(&error, &args);
+    let diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
     assert!(diagnostic.starts_with(&format!(
         "{error}. The store keeps any saved local changes, so use another store to publish a version that fits the journal limits, then run:\n"
     )));
@@ -7389,7 +7443,7 @@ fn writable_refusal_reports_pending_offers_recovery() {
         writer: [1; 16],
     });
     assert_eq!(
-        writable_start_diagnostic(&error, &args),
+        writable_start_diagnostic(&error, &args, args.explicit()),
         format!(
             "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
              gran recover '/srv/writer'\\''s store' 'vol' --writer '01010101010101010101010101010101' \
@@ -7404,7 +7458,7 @@ fn writable_refusal_reports_pending_offers_recovery() {
     let workspace = args.construction_workspace_bytes;
     args.construction_workspace_bytes = 2_147_483_649;
     assert_eq!(
-        writable_start_diagnostic(&error, &args),
+        writable_start_diagnostic(&error, &args, args.explicit()),
         "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
          Supply --construction-workspace-mib when running gran recover; its value cannot be included in a terminal command."
     );
@@ -7412,15 +7466,15 @@ fn writable_refusal_reports_pending_offers_recovery() {
 
     args.key_seed = Some("/srv/private\nseed".into());
     assert_eq!(
-        writable_start_diagnostic(&error, &args),
+        writable_start_diagnostic(&error, &args, args.explicit()),
         "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
          Supply --key-seed when running gran recover; its value cannot be included in a terminal command."
     );
 
     args.key_seed = Some("/srv/publisher seed".into());
-    args.endpoint = "https://operator:secret@h".into();
+    args.explicit_mut().endpoint = "https://operator:secret@h".into();
     assert_eq!(
-        writable_start_diagnostic(&error, &args),
+        writable_start_diagnostic(&error, &args, args.explicit()),
         "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
          Supply --endpoint when running gran recover; its value cannot be included in a terminal command."
     );
@@ -7442,7 +7496,8 @@ fn workspace_refusal_names_the_mount_with_a_larger_workspace() {
                 .flat_map(|mib| ["--construction-workspace-mib", mib].map(osstr)),
         );
         expected.extend(["--construction-workspace-mib", next].map(osstr));
-        let diagnostic = writable_start_diagnostic(&error, &parse_mount(&words).unwrap());
+        let args = parse_mount(&words).unwrap();
+        let diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
         assert_eq!(
             diagnostic.lines().next().unwrap(),
             format!(
@@ -7458,8 +7513,9 @@ fn workspace_refusal_names_the_mount_with_a_larger_workspace() {
     }
     let mut words = mount_argv_at(Path::new("/mnt/tree"), &flags);
     words.extend(["--construction-workspace-mib", "16384"].map(osstr));
+    let args = parse_mount(&words).unwrap();
     assert_eq!(
-        writable_start_diagnostic(&error, &parse_mount(&words).unwrap()),
+        writable_start_diagnostic(&error, &args, args.explicit()),
         "SyncWorkspaceExhausted. The work on this volume needs more than the 16384 MiB of \
          --construction-workspace-mib. Unpublished work stays in the store. This is the largest \
          value. A read-only mount does not have this limit."
@@ -7469,7 +7525,8 @@ fn workspace_refusal_names_the_mount_with_a_larger_workspace() {
         Path::new("/mnt/tree"),
         &["--writable", "--store-dir", "/srv/work\nstore"],
     );
-    let diagnostic = writable_start_diagnostic(&error, &parse_mount(&words).unwrap());
+    let args = parse_mount(&words).unwrap();
+    let diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
     assert_eq!(
         diagnostic.lines().nth(1),
         Some(
@@ -7493,10 +7550,10 @@ fn workspace_retry_reports_a_nonempty_forced_mountpoint() {
     words.push(osstr("--force"));
     let args = parse_mount(&words).unwrap();
     let notice = " The retry needs an empty mountpoint.";
-    assert!(!writable_start_diagnostic(&error, &args).contains(notice));
+    assert!(!writable_start_diagnostic(&error, &args, args.explicit()).contains(notice));
 
     std::fs::write(dir.0.join("leftover"), b"x").unwrap();
-    let diagnostic = writable_start_diagnostic(&error, &args);
+    let diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
     assert!(diagnostic.lines().next().unwrap().ends_with(notice));
     assert_eq!(
         crate::terminal::shell_command_args(&diagnostic, "mount"),
@@ -7577,14 +7634,14 @@ fn writable_store_diagnostics_round_trip_mount() {
         crate::logging::Flags::split(["--log-paths", "redacted", "--quiet"].map(OsString::from))
             .unwrap();
     let requested = publication_scope(
-        &args.endpoint,
-        &args.tls_pins,
+        &args.explicit().endpoint,
+        &args.explicit().tls_pins,
         args.credential.context.as_ref().unwrap(),
     )
     .unwrap();
     let reported = |recorded: Option<Scope>| WritableStartError::WritableStoreScopeDiffers {
         path: args.store_dir.clone().unwrap(),
-        volume: args.volume.clone(),
+        volume: args.explicit().volume.clone(),
         requested: Box::new(requested.clone()),
         recorded: recorded.map(Box::new),
     };
@@ -7593,7 +7650,8 @@ fn writable_store_diagnostics_round_trip_mount() {
         pins: vec![[0x31; 32], [0xab; 32]],
         credential_context: b"recorded".to_vec(),
     };
-    let diagnostic = writable_start_diagnostic(&reported(Some(recorded.clone())), &args);
+    let diagnostic =
+        writable_start_diagnostic(&reported(Some(recorded.clone())), &args, args.explicit());
     assert_eq!(
         diagnostic.lines().next(),
         Some(
@@ -7646,8 +7704,8 @@ fn writable_store_diagnostics_round_trip_mount() {
     let retry = parse_mount(&pasted).unwrap();
     assert_eq!(
         publication_scope(
-            &retry.endpoint,
-            &retry.tls_pins,
+            &retry.explicit().endpoint,
+            &retry.explicit().tls_pins,
             retry.credential.context.as_ref().unwrap()
         )
         .unwrap(),
@@ -7677,7 +7735,7 @@ fn writable_store_diagnostics_round_trip_mount() {
             ..recorded.clone()
         }),
     ] {
-        let diagnostic = writable_start_diagnostic(&reported(record), &args);
+        let diagnostic = writable_start_diagnostic(&reported(record), &args, args.explicit());
         assert!(diagnostic.contains("\nRecorded values are unavailable.\n"));
         assert!(diagnostic.ends_with("Check --endpoint and --credential-context before retrying."));
         assert!(!diagnostic.contains("\ngran "));
@@ -7694,7 +7752,7 @@ fn writable_store_diagnostics_round_trip_mount() {
         class: FailureClass::Refused,
         reason: "the store directory is no longer the one that this command opened".to_owned(),
     };
-    let diagnostic = writable_start_diagnostic(&replaced, &args);
+    let diagnostic = writable_start_diagnostic(&replaced, &args, args.explicit());
     assert_eq!(
         diagnostic.lines().rev().nth(1),
         Some("Mount the disk with the store first.")
@@ -7718,7 +7776,7 @@ fn writable_store_diagnostics_round_trip_mount() {
     reordered.insert(2, writable);
     let reordered = parse_mount(&reordered).unwrap();
     for error in [&reported(Some(recorded.clone())), &replaced] {
-        let diagnostic = writable_start_diagnostic(error, &reordered);
+        let diagnostic = writable_start_diagnostic(error, &reordered, reordered.explicit());
         let pasted = crate::terminal::shell_command_args(&diagnostic, "mount");
         let retry = parse_mount(&pasted).unwrap();
         assert_eq!(retry.seq, Some(3));
@@ -7747,15 +7805,18 @@ fn writable_store_retry_supplies_missing_scope_flags() {
     };
     let error = WritableStartError::WritableStoreScopeDiffers {
         path: args.store_dir.clone().unwrap(),
-        volume: args.volume.clone(),
+        volume: args.explicit().volume.clone(),
         requested: Box::new(recorded.clone()),
         recorded: Some(Box::new(recorded.clone())),
     };
-    let diagnostic = writable_start_diagnostic(&error, &args);
+    let diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
     let pasted = crate::terminal::shell_command_args(&diagnostic, "mount");
     let retry = parse_mount(&pasted).unwrap();
-    assert_eq!(retry.endpoint.as_bytes(), recorded.authority_base);
-    assert_eq!(retry.tls_pins, recorded.pins);
+    assert_eq!(
+        retry.explicit().endpoint.as_bytes(),
+        recorded.authority_base
+    );
+    assert_eq!(retry.explicit().tls_pins, recorded.pins);
     assert_eq!(retry.credential.context.unwrap().as_str(), "recorded");
 }
 
@@ -7778,7 +7839,7 @@ fn writable_store_refusals_omit_commands_with_control_characters() {
     };
     let scope = WritableStartError::WritableStoreScopeDiffers {
         path: args.store_dir.clone().unwrap(),
-        volume: args.volume.clone(),
+        volume: args.explicit().volume.clone(),
         requested: Box::new(recorded.clone()),
         recorded: Some(Box::new(recorded)),
     };
@@ -7793,7 +7854,7 @@ fn writable_store_refusals_omit_commands_with_control_characters() {
         (&scope, "/srv/st\\x0aore\\x0d"),
         (&replaced, "/srv/st\\u{1b}[2Jore"),
     ] {
-        let diagnostic = writable_start_diagnostic(error, &args);
+        let diagnostic = writable_start_diagnostic(error, &args, args.explicit());
         assert!(
             diagnostic.lines().next().unwrap().contains(path),
             "{diagnostic}"
@@ -7804,9 +7865,757 @@ fn writable_store_refusals_omit_commands_with_control_characters() {
             "Supply --store-dir when running gran mount; its value cannot be included in a terminal command."
         ));
     }
-    let diagnostic = writable_start_diagnostic(&scope, &args);
+    let diagnostic = writable_start_diagnostic(&scope, &args, args.explicit());
     assert!(diagnostic.contains("\n  Endpoint https://recorded.invalid\n"));
     assert!(diagnostic.contains(&format!("\n  TLS pin {}\n", render_tls_pin(&[0x31; 32]))));
     assert!(diagnostic.contains("\n  Credential context recorded\n"));
     assert!(!diagnostic.contains("Recorded values are unavailable."));
+}
+
+/// Installs a real encoded card in the test machine's card tree.
+fn install_mount_card(
+    base: &Path,
+    pair: &str,
+    change: impl FnOnce(&mut granary_net::connection_card::ConnectionCard),
+) -> (granary_client::VolumeCards, String) {
+    use granary_net::connection_card::{decode, encode, fixtures::fixture};
+
+    let name = granary_client::ConfiguredVolume::parse(pair.as_bytes()).unwrap();
+    let mut card = decode(&fixture("demo-v1")).unwrap().card().clone();
+    card.organization = Some(name.organization().clone());
+    card.volume = name.volume().clone();
+    change(&mut card);
+    let encoded = encode(&card).unwrap();
+    let path = base.join("granary/volumes").join(format!("{pair}.card"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("\n {encoded}\n\n")).unwrap();
+    (
+        granary_client::VolumeCards::new(base.to_owned(), process_credentials().euid),
+        encoded,
+    )
+}
+
+#[test]
+fn mount_by_name_refuses_explicit_connection_and_writable_options() {
+    let pin = a_pin();
+    let key = root_key_str();
+    let digest = GrainId::of(b"tree").to_string();
+    let name_refusal = |flag: &str| {
+        format!(
+            "a mount by name takes its connection from the card and is read-only: leave out \
+             {flag}, or use the plain volume name with --endpoint, --pin and --root-key"
+        )
+    };
+    for (flag, value) in [
+        ("--endpoint", Some("https://h")),
+        ("--pin", Some(pin.as_str())),
+        ("--root-key", Some(key.as_str())),
+        ("--manifest-root", Some(digest.as_str())),
+        ("--trust-server", None),
+        ("--writable", None),
+        ("--key-seed", Some("seed")),
+        ("--store-dir", Some("store")),
+        ("--client-cert", Some("cert")),
+        ("--client-key", Some("key")),
+        ("--credential-context", Some("test")),
+        ("--shutdown-bound", Some("10")),
+        ("--commit-on-sync", None),
+        ("--view", Some("strict")),
+        ("--construction-workspace-mib", Some("1024")),
+        ("--overlay-cap-bytes", Some("1073741824")),
+        ("--contention-rate", Some("0.5")),
+    ] {
+        let mut argv = vec![osstr("example.com/tools"), osstr(flag)];
+        argv.extend(value.map(OsString::from));
+        let refusal = name_refusal(flag);
+        assert_eq!(parse_mount(&argv).unwrap_err(), refusal);
+        // The flag is refused wherever it stands.
+        let mut after = argv.clone();
+        after.insert(1, osstr("/mnt"));
+        assert_eq!(parse_mount(&after).unwrap_err(), refusal);
+        let mut before = argv[1..].to_vec();
+        before.extend(["example.com/tools", "/mnt"].map(osstr));
+        assert_eq!(parse_mount(&before).unwrap_err(), refusal);
+        if let Some(value) = value {
+            let attached = osstr(&format!("{flag}={value}"));
+            assert_eq!(
+                parse_mount(&[osstr("example.com/tools"), attached]).unwrap_err(),
+                MOUNT_ATTACHED_VALUE_REFUSED
+            );
+        }
+        let key = flag.trim_start_matches("--").replace('-', "_");
+        let option = value.map_or_else(|| key.clone(), |value| format!("{key}={value}"));
+        assert!(
+            parse_mount_gran(&[
+                osstr("example.com/tools"),
+                osstr("/mnt"),
+                osstr("-o"),
+                osstr(&format!("foreground,{option}")),
+            ])
+            .is_err(),
+            "{option}"
+        );
+    }
+    // A complete connection that a plain volume name accepts.
+    let options =
+        format!("foreground,cache_dir=/cache,endpoint=https://h,pin={pin},root_key={key}");
+    for (source, refusal) in [
+        ("tools", None),
+        ("example.com/tools", Some(name_refusal("--endpoint"))),
+    ] {
+        let argv = [source, "/mnt", "-o", &options].map(osstr);
+        assert_eq!(parse_mount_gran(&argv).err(), refusal);
+    }
+}
+
+/// A plain volume name reports a missing mountpoint or endpoint separately.
+#[test]
+fn a_plain_volume_name_still_needs_its_mountpoint_and_endpoint() {
+    let argv = mount_argv(&["--cache-dir", "/cache", "--root-key", &root_key_str()]);
+    assert!(parse_mount(&argv).is_ok());
+
+    let mut without_mountpoint = argv.clone();
+    without_mountpoint.remove(1);
+    assert_eq!(
+        parse_mount(&without_mountpoint).unwrap_err(),
+        "expected 2 positional arguments (volume, mountpoint), got 1"
+    );
+
+    let mut without_endpoint = argv;
+    let endpoint = without_endpoint
+        .iter()
+        .position(|arg| arg == "--endpoint")
+        .unwrap();
+    without_endpoint.drain(endpoint..endpoint + 2);
+    assert_eq!(
+        parse_mount(&without_endpoint).unwrap_err(),
+        "--endpoint is required"
+    );
+}
+
+/// Accepts a configured source and explains why `mount` may pass an absolute path.
+#[test]
+fn mount_gran_accepts_configured_source_and_explains_an_absolute_source() {
+    let mut words = [
+        osstr("example.com/tools"),
+        osstr("/mnt"),
+        osstr("-o"),
+        osstr("foreground,cache_dir=/cache"),
+    ];
+    let args = parse_mount_gran(&words).unwrap();
+    assert!(!args.mount_gran_missing_foreground);
+    assert!(
+        matches!(args.target, MountTarget::Configured { name, mountpoint }
+        if name == "example.com/tools" && mountpoint.as_deref() == Some(Path::new("/mnt")))
+    );
+    assert_eq!(args.cache_dir.as_deref(), Some(Path::new("/cache")));
+    let no_foreground = ["example.com/tools", "/mnt", "-o", "cache_dir=/cache"].map(osstr);
+    assert!(
+        parse_mount_gran(&no_foreground)
+            .unwrap()
+            .mount_gran_missing_foreground
+    );
+    words[0] = osstr("/work/example.com/tools");
+    let error = parse_mount_gran(&words).unwrap_err();
+    assert_eq!(
+        error,
+        "mount.gran: mount may have changed the source to an absolute path because a \
+         file or directory with that name exists in the current directory. Run mount from \
+         another directory or use gran mount"
+    );
+}
+
+#[test]
+fn mount_by_name_checks_credentials_name_and_cards_before_local_files_or_server() {
+    let scratch = MountScratchDir::new();
+    let mountpoint = scratch.0.join("missing-mount");
+    let runtime = http_fixture::loopback_runtime();
+    let (server, key, _) = serve_mount_publication(&runtime, |_| {});
+    let (cards, encoded) = install_mount_card(&scratch.0, "example.com/tools", |card| {
+        card.endpoint.clone_from(&server.endpoint);
+        card.pins = vec![server.pin];
+        card.publisher_key = parse_signing_key(&key).unwrap();
+    });
+    let other = scratch.0.join("granary/volumes/eng.example.com");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("bad.card"), b"unprintable card content").unwrap();
+    let attempt = |name: &str, euid, ruid| {
+        let mut words = vec![osstr(name), mountpoint.clone().into()];
+        if cfg!(feature = "conformance-breakage") {
+            words.extend(["--breakage", "truncate-read"].map(osstr));
+        }
+        let args = parse_mount(&words).unwrap();
+        let messages = RefCell::new(Vec::new());
+        let outcome = mount_attempt(
+            &args,
+            &ProcessCredentials {
+                euid,
+                ruid,
+                set_id_tainted: false,
+                ..process_credentials()
+            },
+            &cards,
+            |_| panic!("looked up environment before card or mountpoint refusal"),
+            &mut std::io::sink(),
+            &|message| messages.borrow_mut().push(message.to_string()),
+        );
+        (outcome, messages.into_inner().join("\n"))
+    };
+
+    let (result, _) = attempt("EXAMPLE.com/tools", 0, 1);
+    assert!(matches!(result, Err(MountRefusal::SetIdExecution)));
+    let (result, _) = attempt("EXAMPLE.com/tools", 0, 0);
+    assert!(matches!(result, Err(MountRefusal::ConfiguredName)));
+    let (result, message) = attempt("example.com/missing", 0, 0);
+    assert!(matches!(result, Err(MountRefusal::ConfiguredVolume)));
+    assert!(message.contains("missing.card"));
+    // Only a user other than root has a default cache that depends on the environment.
+    for uid in [0, 1234] {
+        let (result, message) = attempt("example.com/tools", uid, uid);
+        assert!(matches!(
+            result,
+            Err(MountRefusal::Preflight(MountPreflightError::NotFound(_)))
+        ));
+        assert!(message.contains("warning:"));
+        assert!(message.contains("eng.example.com/bad.card"));
+        for hidden in [
+            "unprintable card content",
+            &encoded,
+            &key,
+            &render_tls_pin(&server.pin),
+        ] {
+            assert!(!message.contains(hidden), "{message}");
+        }
+    }
+
+    install_mount_card(&scratch.0, "eng.example.com/other", |card| {
+        card.publisher_key = parse_signing_key(&key).unwrap();
+    });
+    let (result, message) = attempt("example.com/tools", 0, 0);
+    assert!(matches!(result, Err(MountRefusal::ConfiguredVolume)));
+    assert!(message.contains("other.card") && message.contains("tools.card"));
+    assert!(message.contains("warning:") && message.contains("bad.card"));
+    assert_eq!(server.accepts(), 0);
+    assert!(!mountpoint.exists());
+}
+
+/// Configured mountpoint guidance and retries use the paths known to the command.
+#[test]
+fn mount_by_name_selects_mountpoint_and_keeps_connection_details_out_of_retry() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let args = parse_mount(&["example.com/tools", "--allow-other"].map(osstr)).unwrap();
+    let report = RefCell::new(Vec::new());
+    let report = &report;
+    let emit = |message: std::fmt::Arguments<'_>| report.borrow_mut().push(message.to_string());
+    let (_, root) =
+        configured_mount(OsStr::new("example.com/tools"), None, 0, &cards, &emit).unwrap();
+    assert_eq!(root.mountpoint, Path::new("/gran/example.com/tools"));
+    assert!(
+        mount_preflight_diagnostic(
+            &MountPreflightError::NotFound(root.mountpoint.clone()),
+            &args
+        )
+        .ends_with("Run `mkdir -p -- '/gran/example.com/tools'`")
+    );
+    assert!(matches!(
+        configured_mount(OsStr::new("example.com/tools"), None, 1234, &cards, &emit),
+        Err(MountRefusal::ConfiguredName)
+    ));
+    assert!(
+        report
+            .borrow()
+            .join("\n")
+            .contains("with an empty directory of your own after example.com/tools")
+    );
+
+    let user_path = scratch.0.join("user's mount");
+    let (_, user) = configured_mount(
+        OsStr::new("example.com/tools"),
+        Some(&user_path),
+        1234,
+        &cards,
+        &emit,
+    )
+    .unwrap();
+    assert_eq!(user.mountpoint, user_path);
+    let user_args = parse_mount(&[osstr("example.com/tools"), user_path.clone().into()]).unwrap();
+    assert_eq!(
+        mount_preflight_diagnostic(
+            &MountPreflightError::NotFound(user_path.clone()),
+            &user_args
+        ),
+        format!(
+            "{}: no such directory. Run `mkdir -p -- {}`",
+            user_path.display(),
+            shell_word(user_path.as_os_str()).unwrap()
+        )
+    );
+
+    let cache = scratch.0.join("missing/used");
+    for (error, expected) in [
+        (
+            MountError::DegradedCacheRefused,
+            "with another --cache-dir and --seq, followed by",
+        ),
+        (
+            MountError::StaleHead {
+                candidate: 17,
+                mount_floor: 22,
+                shared_floor: Some(0),
+                kind: FloorKind::MountPrivate,
+                mode: "publisher-key",
+            },
+            "with --seq, followed by",
+        ),
+    ] {
+        report.borrow_mut().clear();
+        report_read_only_mount_open_error(&error, &args, &root, &cache, true, &emit);
+        let messages = report.borrow().join("\n");
+        assert!(messages.contains(&format!("repeat your command {expected}")));
+        assert!(messages.contains("trusted release record"));
+        for hidden in [
+            "--endpoint",
+            "--pin",
+            "--root-key",
+            "--seq 17",
+            root.endpoint.as_str(),
+            &render_tls_pin(&root.tls_pins[0]),
+            &granary_core::encoding::hex(&root.root_key.unwrap()),
+        ] {
+            assert!(!messages.contains(hidden), "{messages}");
+        }
+        if matches!(error, MountError::DegradedCacheRefused) {
+            assert!(messages.starts_with(&format!(
+                "gran mount: {}: another process is using",
+                cache.display()
+            )));
+            assert!(messages.contains("no saved minimum"));
+        }
+    }
+}
+
+/// Preflight refuses overlapping and unresolvable default caches before creation.
+#[test]
+fn mount_by_name_refuses_default_cache_overlap_before_creation() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let mountpoint = scratch.0.join("mounted");
+    std::fs::create_dir(&mountpoint).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let _unmounted = UnmountedFixture::new(&mountpoint);
+    let resolved = std::fs::canonicalize(&mountpoint).unwrap();
+    let cache = mountpoint.join(".cache/granary/example.com/tools");
+    let mut words = vec![
+        osstr("example.com/tools"),
+        mountpoint.clone().into(),
+        osstr("--force"),
+    ];
+    if cfg!(feature = "conformance-breakage") {
+        words.extend(["--breakage", "truncate-read"].map(osstr));
+    }
+    let args = parse_mount(&words).unwrap();
+    let attempt = || {
+        let messages = RefCell::new(Vec::new());
+        let result = mount_attempt(
+            &args,
+            &ProcessCredentials {
+                ruid: 1234,
+                euid: 1234,
+                set_id_tainted: false,
+                ..process_credentials()
+            },
+            &cards,
+            |key| (key == "HOME").then(|| mountpoint.clone().into()),
+            &mut std::io::sink(),
+            &|message| messages.borrow_mut().push(message.to_string()),
+        );
+        (result, messages.into_inner().join("\n"))
+    };
+    let (result, messages) = attempt();
+    assert!(
+        matches!(
+            &result,
+            Err(MountRefusal::Preflight(MountPreflightError::RootNestsWithMountpoint {
+                flag: "--cache-dir", root, mountpoint
+            })) if root == &cache && mountpoint == &resolved
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        messages,
+        format!(
+            "gran mount: the default cache '{}' resolves to a path that overlaps mountpoint '{}'. \
+             Use another mountpoint or choose another folder with --cache-dir \
+             (a new cache starts without saved minimum versions)",
+            cache.display(),
+            resolved.display()
+        )
+    );
+    let cache_parent = mountpoint.join(".cache");
+    assert!(!cache_parent.exists());
+
+    let missing = scratch.0.join("missing");
+    std::os::unix::fs::symlink(&missing, &cache_parent).unwrap();
+    let (result, messages) = attempt();
+    let Err(MountRefusal::Preflight(MountPreflightError::RootResolutionFailed {
+        flag: "--cache-dir",
+        root,
+        source,
+        ..
+    })) = result
+    else {
+        panic!("{result:?}: {messages}");
+    };
+    assert_eq!(root, cache);
+    assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        messages,
+        format!(
+            "gran mount: cannot resolve the default cache '{}' ({source}). Choose another folder \
+             with --cache-dir (a new cache starts without saved minimum versions)",
+            cache.display()
+        )
+    );
+    assert!(!missing.exists());
+}
+
+#[test]
+fn mount_by_name_describes_its_card_in_the_support_bundle() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let mut args = parse_mount(&["example.com/tools"].map(osstr)).unwrap();
+    let (_, connection) = configured_mount(
+        OsStr::new("example.com/tools"),
+        None,
+        0,
+        &cards,
+        &|message| panic!("{message}"),
+    )
+    .unwrap();
+    let settings = crate::logging::resolve(
+        &crate::logging::Flags::default(),
+        &|_| None,
+        &|_| unreachable!(),
+    )
+    .unwrap();
+    args.arm_support(&settings, granary_client::BundleHistory::default());
+    let context = args.read_only_support(&connection).unwrap();
+    let configuration = context.configuration.unwrap();
+    assert!(configuration.root_key_configured && configuration.cache_configured);
+    assert_eq!(
+        usize::from(configuration.tls_pin_count),
+        connection.tls_pins.len()
+    );
+}
+
+/// Busy-cache retries keep the chosen sequence and account for local directories.
+#[test]
+fn mount_by_name_keeps_the_chosen_sequence_when_its_cache_is_busy() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let mountpoint = scratch.0.join("second");
+    let parent = scratch.0.join("caches");
+    let cache = parent.join("used");
+    std::fs::create_dir(&mountpoint).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    let mut words = vec![osstr("example.com/tools"), mountpoint.clone().into()];
+    words.extend([osstr("--cache-dir"), cache.clone().into()]);
+    words.extend(["--seq", "42", "--reset-floor", "--force"].map(osstr));
+    let args = parse_mount(&words).unwrap();
+    let (_, connection) = configured_mount(
+        OsStr::new("example.com/tools"),
+        Some(&mountpoint),
+        1234,
+        &cards,
+        &|message| panic!("{message}"),
+    )
+    .unwrap();
+    let advice = |cache: &Path| {
+        let report = RefCell::new(Vec::new());
+        report_read_only_mount_open_error(
+            &MountError::DegradedCacheRefused,
+            &args,
+            &connection,
+            cache,
+            true,
+            &|message| report.borrow_mut().push(message.to_string()),
+        );
+        let messages = report.into_inner();
+        let [_, next] = messages.as_slice() else {
+            panic!("{messages:?}");
+        };
+        next.clone()
+    };
+    let command = format!(
+        "run `gran mount 'example.com/tools' {} --cache-dir {} --seq 42`. \
+         It leaves out --force and --reset-floor. Add them again if you still want them.",
+        shell_word(mountpoint.as_os_str()).unwrap(),
+        shell_word(parent.join("used.2").as_os_str()).unwrap()
+    );
+    assert_eq!(
+        advice(&cache),
+        format!("gran mount: to start now, {command}")
+    );
+    std::fs::write(mountpoint.join("leftover"), b"x").unwrap();
+    assert_eq!(
+        advice(&cache),
+        format!("gran mount: the retry needs an empty mountpoint. Once it is empty, {command}")
+    );
+
+    let fallback = "gran mount: to start now, repeat your command with another --cache-dir and the same --seq.";
+    assert_eq!(advice(&scratch.0.join("missing/used")), fallback);
+    // Root can create a sibling despite the mode bits.
+    if process_credentials().euid != 0 {
+        let permissions = std::fs::metadata(&parent).unwrap().permissions();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let denied = advice(&cache);
+        std::fs::set_permissions(&parent, permissions).unwrap();
+        assert_eq!(denied, fallback);
+    }
+}
+
+#[test]
+fn mount_by_name_selects_the_default_cache_of_root_or_the_user() {
+    assert_eq!(
+        configured_cache_location(0, |_| panic!("root default consulted the environment")),
+        Some((PathBuf::from("/var"), PathBuf::from("cache/granary")))
+    );
+    for (home, xdg, expected) in [
+        (Some("/home/a"), None, Some(("/home/a", ".cache/granary"))),
+        (
+            Some("/home/a"),
+            Some("relative"),
+            Some(("/home/a", ".cache/granary")),
+        ),
+        (
+            Some("/home/a"),
+            Some("/home/a/xdg/cache"),
+            Some(("/home/a", "xdg/cache/granary")),
+        ),
+        (
+            Some("/home/a"),
+            Some("/home/a/./.cache"),
+            Some(("/home/a", ".cache/granary")),
+        ),
+        (
+            Some("/home/a"),
+            Some("/./tmp/cache"),
+            Some(("/", "tmp/cache/granary")),
+        ),
+        (
+            Some("/home/a"),
+            Some("/home/ab"),
+            Some(("/", "home/ab/granary")),
+        ),
+        (None, Some("/tmp/cache"), Some(("/", "tmp/cache/granary"))),
+        (None, None, None),
+        (Some("home"), None, None),
+        (Some("home"), Some("relative"), None),
+    ] {
+        let lookup = |key| match key {
+            "HOME" => home.map(osstr),
+            "XDG_CACHE_HOME" => xdg.map(osstr),
+            _ => None,
+        };
+        assert_eq!(
+            configured_cache_location(1234, lookup),
+            expected.map(|(base, suffix)| (PathBuf::from(base), PathBuf::from(suffix))),
+            "HOME={home:?} XDG_CACHE_HOME={xdg:?}"
+        );
+    }
+}
+
+/// Prepares a private default cache and names any unsafe parent in the refusal.
+#[test]
+fn mount_by_name_prepares_its_default_cache_or_names_the_next_command() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = MountScratchDir::new();
+    let name = granary_client::ConfiguredVolume::parse(b"example.com/tools").unwrap();
+    let report = RefCell::new(String::new());
+    let refused = configured_cache(None, 1234, &|message| {
+        *report.borrow_mut() = message.to_string();
+    });
+    assert!(matches!(refused, Err(MountRefusal::ConfiguredCache)));
+    let report = report.into_inner();
+    assert_eq!(
+        report,
+        "gran mount: HOME does not name an absolute directory. Repeat your command with --cache-dir and a missing or empty directory of your own"
+    );
+
+    let euid = process_credentials().euid;
+    let location = (
+        scratch.0.clone(),
+        PathBuf::from(".cache/granary").join(name.to_string()),
+    );
+    let cache = configured_cache(Some(&location), euid, &|message| panic!("{message}")).unwrap();
+    assert_eq!(cache, scratch.0.join(".cache/granary/example.com/tools"));
+    assert!(cache.is_dir());
+
+    // The refusal names the directory above the cache that is wrong.
+    let parent = scratch.0.join(".cache");
+    let refusal = || {
+        let report = RefCell::new(String::new());
+        let refused = configured_cache(Some(&location), euid, &|message| {
+            *report.borrow_mut() = message.to_string();
+        });
+        assert!(matches!(refused, Err(MountRefusal::ConfiguredCache)));
+        report.into_inner()
+    };
+    let expected = |cause: &str| {
+        format!(
+            "gran mount: the default cache {} cannot be used: {}: {cause}. Repeat your \
+             command with --cache-dir and a missing or empty directory of your own",
+            cache.display(),
+            parent.display()
+        )
+    };
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(
+        refusal(),
+        expected("permissions 775 grant unsafe access to group or other")
+    );
+    std::fs::rename(&parent, scratch.0.join("larger-disk")).unwrap();
+    std::os::unix::fs::symlink("larger-disk", &parent).unwrap();
+    assert_eq!(refusal(), expected("a symbolic link is not accepted"));
+}
+
+/// A cache that is in use or belongs to another card is named with the next
+/// command, also when `--reset-floor` opens it first.
+#[test]
+fn mount_by_name_names_the_cache_it_cannot_open() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let name = granary_client::ConfiguredVolume::parse(b"example.com/tools").unwrap();
+    let loaded = cards.load(&name).unwrap();
+    let card = loaded.card.card();
+    let mountpoint = scratch.0.join("mounted");
+    std::fs::create_dir(&mountpoint).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let _unmounted = UnmountedFixture::new(&mountpoint);
+    let open = |leaf: &str, endpoint: &str| {
+        let origin = cache_origin(endpoint, &card.pins, Some(&card.publisher_key));
+        Cache::open(&scratch.0.join(leaf), DEFAULT_CACHE_QUOTA_BYTES, &origin).unwrap()
+    };
+    let held = open("busy", &card.endpoint);
+    Cache::close(open("foreign", "https://old.example.com")).unwrap();
+    for (leaf, cause, next) in [
+        (
+            "busy",
+            "another process is using this cache. You can use it again after that process has ended. A new cache has no saved minimum.".to_owned(),
+            "to start now, repeat your command".to_owned(),
+        ),
+        (
+            "foreign",
+            "incompatible cache: its marker is for another endpoint, pin set, root key or build. Use a matching cache or an empty folder, and keep the old cache for its saved minimum versions".to_owned(),
+            format!(
+                "run `cat -- {}` and compare the result with the card its publisher gives out. If it is right, repeat your command",
+                shell_word(loaded.path.as_os_str()).unwrap()
+            ),
+        ),
+    ] {
+        for reset_floor in [false, true] {
+            let cache = scratch.0.join(leaf);
+            let mut words = vec![osstr("example.com/tools"), mountpoint.clone().into()];
+            words.extend([osstr("--cache-dir"), cache.clone().into()]);
+            if cfg!(feature = "conformance-breakage") {
+                words.extend(["--breakage", "truncate-read"].map(osstr));
+            }
+            words.extend(reset_floor.then(|| osstr("--reset-floor")));
+            let args = parse_mount(&words).unwrap();
+            let messages = RefCell::new(Vec::new());
+            let outcome = mount_attempt(
+                &args,
+                &process_credentials(),
+                &cards,
+                |_| None,
+                &mut std::io::sink(),
+                &|message| messages.borrow_mut().push(message.to_string()),
+            );
+            assert!(
+                matches!(
+                    (&outcome, reset_floor),
+                    (Err(MountRefusal::SessionOpen), false)
+                        | (Err(MountRefusal::ResetFloorOpen), true)
+                ),
+                "{leaf} {reset_floor}: {outcome:?}"
+            );
+            // A build with test faults reports the chosen one first.
+            let messages = messages.into_inner();
+            let [.., first, second] = messages.as_slice() else {
+                panic!("{leaf} {reset_floor}: {messages:?}");
+            };
+            assert_eq!(*first, format!("gran mount: {}: {cause}", cache.display()));
+            assert_eq!(
+                *second,
+                format!(
+                    "gran mount: {next} with --cache-dir {} and --seq, followed by the sequence from a trusted release record.",
+                    shell_word(scratch.0.join(format!("{leaf}.2")).as_os_str()).unwrap()
+                )
+            );
+        }
+    }
+    Cache::close(held).unwrap();
+}
+
+/// Only a cache of another card asks for a comparison and a new cache.
+#[test]
+fn mount_by_name_asks_to_try_again_while_another_start_creates_the_cache() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let args = parse_mount(&["example.com/tools", "/mnt", "--cache-dir", "/used"].map(osstr));
+    let args = args.unwrap();
+    let (_, connection) = configured_mount(
+        OsStr::new("example.com/tools"),
+        Some(Path::new("/mnt")),
+        1234,
+        &cards,
+        &|message| panic!("{message}"),
+    )
+    .unwrap();
+    // A second opener finds the lock taken and no marker yet.
+    let cache = scratch.0.join("cache");
+    let origin = cache_origin(
+        &connection.endpoint,
+        &connection.tls_pins,
+        connection.root_key.as_ref(),
+    );
+    let held = Cache::open(&cache, DEFAULT_CACHE_QUOTA_BYTES, &origin).unwrap();
+    std::fs::remove_file(cache.join("granary-cache")).unwrap();
+    let error = Cache::open(&cache, DEFAULT_CACHE_QUOTA_BYTES, &origin)
+        .err()
+        .unwrap();
+    let report = RefCell::new(Vec::new());
+    report_read_only_mount_open_error(
+        &MountError::Cache(error),
+        &args,
+        &connection,
+        &cache,
+        true,
+        &|message| report.borrow_mut().push(message.to_string()),
+    );
+    let messages = report.into_inner();
+    let [message] = messages.as_slice() else {
+        panic!("{messages:?}");
+    };
+    assert!(
+        message.contains("is starting here, try again."),
+        "{message}"
+    );
+    drop(held);
+}
+
+#[test]
+fn unmount_guidance_quotes_the_mountpoint_in_both_commands() {
+    let guidance = configured_unmount_guidance(Path::new("/mnt/a b"));
+    for command in [
+        "`findmnt -rn -o SOURCE,FSTYPE,OPTIONS --mountpoint '/mnt/a b'`",
+        "`umount -- '/mnt/a b'`",
+    ] {
+        assert!(guidance.contains(command), "{guidance}");
+    }
+    assert!(guidance.contains("After confirming the serving process has ended"));
 }

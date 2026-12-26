@@ -58,8 +58,15 @@ mod tests;
 pub(super) struct ControlMount {
     pub key: granary_core::mount_control::MountKey,
     pub owner: u32,
+    pub configured: bool,
 }
 
+/// Recognizes `GranaryFS` source labels. A label cannot establish mount identity.
+fn is_gran_source(source: &[u8]) -> bool {
+    source == b"gran" || granary_client::ConfiguredVolume::parse(source).is_ok()
+}
+
+/// Reads the owners and sources of the mounts at `path`. A foreign mount there is an error.
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn control_mounts_in(
     bytes: &[u8],
@@ -67,7 +74,10 @@ pub(super) fn control_mounts_in(
     namespace: (u64, u64),
 ) -> std::io::Result<Vec<ControlMount>> {
     let rows = granary_fuse::mountinfo_rows_at(bytes, path)?;
-    if rows.iter().any(|row| !row.fuse || row.source != b"gran") {
+    if rows
+        .iter()
+        .any(|row| !row.fuse || !is_gran_source(row.source))
+    {
         return Err(std::io::Error::other(
             "refusing: the target carries a mount that is not GranaryFS's",
         ));
@@ -95,6 +105,7 @@ pub(super) fn control_mounts_in(
         }
         mounts.push(ControlMount {
             owner,
+            configured: row.source != b"gran",
             key: granary_core::mount_control::MountKey {
                 namespace_dev: namespace.0,
                 namespace_ino: namespace.1,
@@ -341,37 +352,23 @@ fn is_fuse_family_fstype(fstype: &[u8]) -> bool {
 pub(super) enum TargetRows {
     /// No row names this target.
     Absent,
-    /// Every row naming this target is a `GranaryFS` mount.
+    /// Every row naming this target is FUSE and has source `gran`.
     AllGran,
+    /// Every row is FUSE with a `GranaryFS` source, and at least one names a configured volume.
+    ConfiguredGran,
     /// At least one row naming this target is NOT a `GranaryFS` mount, so
     /// the target is over-mounted (or shares its name with something
     /// else). `any_gran` says whether a `GranaryFS` mount is among them.
     Mixed { any_gran: bool },
 }
 
-/// What every row in `findmnt -rno TARGET,FSTYPE,SOURCE`'s raw output
-/// (`stdout`) says about `target`: `gran umount`'s verification rule is to
-/// inspect EVERY matching row, not the first. A lower `GranaryFS` row
-/// cannot establish the type of an over-mounted target. The pre-flight
-/// and post-check ask DIFFERENT questions of the same data (see
-/// [`TargetRows`]'s own doc): the pre-flight must know that the thing
-/// `umount2` will detach really is a `GranaryFS` mount, and only "every row
-/// here is `GranaryFS`'s" answers that; the post-check must know whether
-/// ANY `GranaryFS` mount is still there.
+/// Classifies every matching row in `findmnt -rno TARGET,FSTYPE,SOURCE`.
+/// A lower `GranaryFS` row cannot establish the type of an over-mounted
+/// target. See [`TargetRows`] for the pre-flight and post-check rules.
 ///
-/// **SOURCE alone is not proof.** `FSName("gran")`
-/// (`granary-fuse`'s `session_config`) sets the mount SOURCE to the
-/// literal string `gran` on both the root and the fusermount-group
-/// path, which is why this matches on it at all — but SOURCE is a
-/// string `mount -t tmpfs gran /mnt/other` can set on an entirely
-/// unrelated filesystem, at the operator's own choosing. **Why not
-/// FSTYPE alone either**: a root `mount(2)` registers as plain `fuse`,
-/// never `fuse.gran` (`Subtype` is a fusermount-group-only option), so
-/// a check keyed on the EXACT string `fuse.gran` would read a real,
-/// still-mounted `gran` filesystem as already gone. The row test closes
-/// both: SOURCE must be `gran` AND FSTYPE must be in the FUSE family
-/// ([`is_fuse_family_fstype`] checks the second half) — the tmpfs
-/// impostor fails that half, and both real shapes still pass it.
+/// A `GranaryFS` row has source `gran` or a configured volume name and a
+/// FUSE-family type. The type check accepts plain `fuse` for root mounts
+/// and rules out other filesystems that use the same source label.
 ///
 /// **Why not `fuser`'s own `is_mounted`.** It is a private function
 /// this crate has no access to, and it answers
@@ -401,7 +398,7 @@ pub(super) enum TargetRows {
 /// for, not a row to fold the extra bytes into SOURCE — folding it
 /// would be fail-closed for the PRE-FLIGHT (an unauthorized row is
 /// refused either way) but fail-OPEN for the POST-CHECK, where the
-/// folded, non-`gran` source would make a genuinely still-mounted row
+/// folded, unrecognized source would make a genuinely still-mounted row
 /// read as `Mixed { any_gran: false }`, which maps to "the mount is
 /// gone."
 /// The same bytes cannot mean two different things depending on which
@@ -467,6 +464,7 @@ pub(super) enum TargetRows {
 fn findmnt_rows_at_target(stdout: &[u8], target: &Path) -> Option<TargetRows> {
     let target_bytes = target.as_os_str().as_bytes();
     let mut any_gran = false;
+    let mut any_configured = false;
     let mut any_non_gran = false;
     for line in stdout.split(|&b| b == b'\n') {
         if line.is_empty() {
@@ -509,7 +507,8 @@ fn findmnt_rows_at_target(stdout: &[u8], target: &Path) -> Option<TargetRows> {
         };
         let fstype = findmnt_unescape(fstype)?;
         let source = findmnt_unescape(source)?;
-        if source == b"gran" && is_fuse_family_fstype(&fstype) {
+        if is_gran_source(&source) && is_fuse_family_fstype(&fstype) {
+            any_configured |= source != b"gran";
             any_gran = true;
         } else {
             any_non_gran = true;
@@ -518,6 +517,7 @@ fn findmnt_rows_at_target(stdout: &[u8], target: &Path) -> Option<TargetRows> {
     Some(match (any_gran, any_non_gran) {
         (false, false) => TargetRows::Absent,
         (any_gran, true) => TargetRows::Mixed { any_gran },
+        (true, false) if any_configured => TargetRows::ConfiguredGran,
         (true, false) => TargetRows::AllGran,
     })
 }

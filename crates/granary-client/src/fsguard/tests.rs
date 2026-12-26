@@ -71,6 +71,130 @@ fn check_owner_mode_reports_forbidden_owner_bit_without_blaming_group_or_other()
     assert_eq!(error.to_string(), "permissions 700 grant forbidden access");
 }
 
+/// The three components a default cache has below its base.
+const CACHE_SUFFIX: &str = "granary/example.com/tools";
+
+#[test]
+fn a_private_cache_is_created_and_reused() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = ScratchDir::new();
+    set_mode(&scratch.0, 0o1777);
+    let euid = nix::unistd::geteuid().as_raw();
+    let cache = scratch.0.join(CACHE_SUFFIX);
+    prepare_private_cache(&scratch.0, Path::new(CACHE_SUFFIX), euid).unwrap();
+    for directory in cache.ancestors().take(3) {
+        let mode = directory.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o700, "{}", directory.display());
+    }
+    std::fs::write(cache.join("keep"), b"saved data").unwrap();
+    // An intermediate directory may be readable by others, or sticky and shared.
+    for mode in [0o755, 0o1777] {
+        set_mode(&scratch.0.join("granary"), mode);
+        prepare_private_cache(&scratch.0, Path::new(CACHE_SUFFIX), euid).unwrap();
+    }
+    assert_eq!(std::fs::read(cache.join("keep")).unwrap(), b"saved data");
+}
+
+/// Only a directory that the effective user can write to and search counts.
+#[test]
+fn a_new_entry_needs_a_writable_directory() {
+    let scratch = ScratchDir::new();
+    let file = scratch.0.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(can_create_in(&scratch.0));
+    assert!(!can_create_in(&scratch.0.join("missing")));
+    set_mode(&file, 0o700);
+    assert!(!can_create_in(&file));
+    // Root can create an entry despite the mode bits.
+    if !nix::unistd::geteuid().is_root() {
+        set_mode(&scratch.0, 0o500);
+        let denied = !can_create_in(&scratch.0);
+        set_mode(&scratch.0, 0o700);
+        assert!(denied);
+    }
+}
+
+#[test]
+fn a_private_cache_refuses_open_directories_and_another_owner() {
+    let scratch = ScratchDir::new();
+    let euid = nix::unistd::geteuid().as_raw();
+    let prepare = |euid| prepare_private_cache(&scratch.0, Path::new(CACHE_SUFFIX), euid);
+    prepare(euid).unwrap();
+    for (path, modes) in [
+        (
+            scratch.0.join(CACHE_SUFFIX),
+            [0o750, 0o701, 0o1777].as_slice(),
+        ),
+        (scratch.0.join("granary/example.com"), &[0o720, 0o702]),
+        (scratch.0.join("granary"), &[0o770, 0o777]),
+        (scratch.0.clone(), &[0o777, 0o775]),
+    ] {
+        for &mode in modes {
+            set_mode(&path, mode);
+            let error = prepare(euid)
+                .expect_err("unsafe directory mode")
+                .to_string();
+            assert!(
+                error.starts_with(&format!("{}: permissions", path.display())),
+                "{} {mode:o}: {error}",
+                path.display()
+            );
+        }
+        set_mode(&path, 0o700);
+        prepare(euid).unwrap();
+    }
+    // The first directory of this user is refused: the base, or the leaf for root.
+    let error = prepare(euid.wrapping_add(1)).unwrap_err().to_string();
+    assert!(error.contains(&format!("owned by uid {euid}")), "{error}");
+    if euid == 0 {
+        for directory in [CACHE_SUFFIX, "granary/example.com"] {
+            let path = scratch.0.join(directory);
+            std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+            let error = prepare(euid).unwrap_err().to_string();
+            assert!(error.contains("owned by uid 65534"), "{directory}: {error}");
+            std::os::unix::fs::chown(&path, Some(0), None).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_private_cache_follows_no_link_and_replaces_no_file() {
+    let scratch = ScratchDir::new();
+    let euid = nix::unistd::geteuid().as_raw();
+    let other = scratch.0.join("elsewhere");
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, scratch.0.join("link")).unwrap();
+    std::fs::write(scratch.0.join("file"), b"kept").unwrap();
+    for suffix in [
+        "link",
+        "link/child",
+        "file",
+        "file/child",
+        "",
+        "/absolute",
+        "../up",
+        "a/../b",
+        "./a",
+    ] {
+        assert!(
+            prepare_private_cache(&scratch.0, Path::new(suffix), euid).is_err(),
+            "{suffix}"
+        );
+    }
+    let link = scratch.0.join("link");
+    for suffix in ["link", "link/child"] {
+        let error = prepare_private_cache(&scratch.0, Path::new(suffix), euid).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{}: a symbolic link is not accepted", link.display())
+        );
+    }
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+    assert_eq!(std::fs::read(scratch.0.join("file")).unwrap(), b"kept");
+    assert!(!scratch.0.join("a").exists());
+}
+
 #[test]
 fn a_regular_file_opens_and_reads_normally() {
     let dir = ScratchDir::new();

@@ -94,6 +94,97 @@ fn check_owner_mode(meta: &Metadata, owner: u32, forbidden_mode: u32) -> io::Res
     Ok(())
 }
 
+/// Whether the effective user may create an entry in `directory`; an empty
+/// path is the current directory. The answer can change afterwards, so it
+/// serves advice and protects nothing.
+#[must_use]
+pub fn can_create_in(directory: &Path) -> bool {
+    use nix::fcntl::{AT_FDCWD, AtFlags};
+    use nix::unistd::{AccessFlags, faccessat};
+
+    let access = AccessFlags::W_OK | AccessFlags::X_OK;
+    // The dot refuses a path that is not a directory.
+    faccessat(AT_FDCWD, &directory.join("."), access, AtFlags::AT_EACCESS).is_ok()
+}
+
+/// Checks the base and its descendants and creates missing cache directories.
+///
+/// The caller trusts the base's path resolution. Below it, each component is
+/// opened through its parent without following symlinks. The base and
+/// intermediate directories must be owned by root or the effective user and
+/// need the sticky bit if group or others can write. The leaf must be owned
+/// by the effective user and give group and others no access.
+///
+/// # Errors
+/// The suffix is empty or contains a non-normal component, or a directory
+/// cannot be created, opened or checked for ownership, mode and ACLs. An
+/// error about a directory names that directory.
+#[doc(hidden)]
+pub fn prepare_private_cache(base: &Path, suffix: &Path, euid: u32) -> io::Result<()> {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Component;
+
+    let mut components = suffix.components().peekable();
+    if components.peek().is_none()
+        || !components
+            .clone()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(io::Error::other("invalid cache directory suffix"));
+    }
+    let named = |path: &Path, error: io::Error| {
+        io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    };
+    // Check the held directory's owner, mode and granting ACLs.
+    let check_directory = |directory: &File, path: &Path, leaf: bool, what: &str| {
+        let meta = directory.metadata().map_err(|error| named(path, error))?;
+        let owner = if !leaf && meta.uid() == 0 { 0 } else { euid };
+        // A trusted sticky directory protects the names owned by root or this user.
+        let mask = if leaf {
+            0o077
+        } else if meta.mode() & 0o1000 != 0 {
+            0
+        } else {
+            0o022
+        };
+        check_owner_mode(&meta, owner, mask).map_err(|error| named(path, error))?;
+        crate::custody::refuse_granting_directory_acl_on_fd(directory.as_fd(), path, what)
+            .map_err(io::Error::other)
+    };
+    let mut directory = at::anchor(base, true)
+        .and_then(|anchor| at::directory(&anchor, std::ffi::OsStr::new(".")))
+        .map_err(|error| named(base, error))?;
+    check_directory(&directory, base, false, "a cache base")?;
+    let mut path = base.to_owned();
+    while let Some(Component::Normal(name)) = components.next() {
+        path.push(name);
+        let leaf = components.peek().is_none();
+        directory = match at::directory(&directory, name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match at::create_private_directory(&directory, name) {
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        at::directory(&directory, name)
+                    }
+                    result => result,
+                }
+            }
+            result => result,
+        }
+        .map_err(|error| {
+            // Inspect the entry because the open error can differ by platform.
+            let error = if matches!(at::is_symlink(&directory, name), Ok(true)) {
+                io::Error::other("a symbolic link is not accepted")
+            } else {
+                error
+            };
+            named(&path, error)
+        })?;
+        check_directory(&directory, &path, leaf, "a default cache directory")?;
+    }
+    Ok(())
+}
+
 /// The failed step of a no-replace file installation.
 #[doc(hidden)]
 #[derive(Debug)]

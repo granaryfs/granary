@@ -210,6 +210,8 @@ pub enum VolumeCardError {
         path: PathBuf,
         /// The cards of other organizations with that key, sorted.
         others: Vec<PathBuf>,
+        /// Unusable directories and cards encountered during the comparison.
+        skipped: Vec<Self>,
     },
 }
 
@@ -244,7 +246,7 @@ impl fmt::Display for VolumeCardError {
                 "{}: the card is for another organization than its directory",
                 escape(path)
             ),
-            Self::SharedKey { path, others } => {
+            Self::SharedKey { path, others, .. } => {
                 write!(
                     f,
                     "{}: another organization uses the same publisher key:",
@@ -277,6 +279,8 @@ impl std::error::Error for VolumeCardError {
 pub struct LoadedVolumeCard {
     /// The card of the configured volume.
     pub card: DecodedCard,
+    /// The file that holds the card.
+    pub path: PathBuf,
     /// Directories and cards of other organizations that were refused, sorted
     /// by path. Their publisher keys were not compared.
     pub skipped: Vec<VolumeCardError>,
@@ -300,10 +304,14 @@ impl VolumeCards {
     /// The cards in `/etc/granary/volumes`, which belong to root.
     #[must_use]
     pub fn system() -> Self {
-        Self {
-            base: PathBuf::from("/etc"),
-            owner: 0,
-        }
+        Self::new(PathBuf::from("/etc"), 0)
+    }
+
+    /// Selects the parent of `granary/volumes` and its required owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(base: PathBuf, owner: u32) -> Self {
+        Self { base, owner }
     }
 
     /// Load the card of `name` and compare its publisher key with the valid
@@ -362,11 +370,16 @@ impl VolumeCards {
             }
         }
         if others.is_empty() {
-            Ok(LoadedVolumeCard { card, skipped })
+            Ok(LoadedVolumeCard {
+                card,
+                path: directory.path_of(leaf),
+                skipped,
+            })
         } else {
             Err(VolumeCardError::SharedKey {
                 path: directory.path_of(leaf),
                 others,
+                skipped,
             })
         }
     }
