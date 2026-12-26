@@ -28,9 +28,9 @@ Three subcommands, standard library only:
   even one local resource error (sender_errors), or exceeds the configured
   p99 or error share threshold.
 - `fetchers` starts N emulated clients at once, each with a window of 32.
-  A want's first 429 or 503 halves the window to a floor of 4 and triggers
-  one re-poll after 500 ms. A second refusal ends the want as a failed
-  read (fetcher.rs).
+  A want's first 429 or 503 halves the window to a floor of 4. A refused
+  want is re-polled at most twice, after a random 0.25 to 0.5 s and then
+  1 to 2 s. A third refusal ends it as a failed read (fetcher.rs).
   The shed_503 field counts only 503. A 429 counts in other_errors.
   Fetchers speak HTTP/1.1 with one connection per in-flight want. The real
   client offers HTTP/2 and HTTP/1.1 via ALPN and multiplexes streams when
@@ -74,11 +74,12 @@ dialing again. Fetchers close the probe before starting worker connections.
 The achieved sweep rate includes the whole offer window and any drain.
 One run permits up to 8,192 connections and 500,000 records. The sweep
 checks both expected and realized arrivals and permits up to 1,024 steps
-and 500,000 worker tasks across steps. Fetchers reserve two attempts
+and 500,000 worker tasks across steps. Fetchers reserve three attempts
 per want. Local sender errors are separate from completed and pending
 wants. Once all wants terminate, a client with any such error counts
 as completed and failed. Only successful clients supply completion_s.
-A separate random stream keeps arrival times independent of I/O.
+Separate random streams keep arrival times and retry waits independent
+of the chosen ranges.
 Only loopback endpoints are accepted, and nothing is written outside the
 paths the caller names.
 """
@@ -106,7 +107,8 @@ FETCH_INFLIGHT_BYTES = 64 * 1024**2  # granary-client/src/fetcher.rs FETCH_INFLI
 GRAIN_UNPACKED_MAX = 8 * 1024**2  # granary-core/src/manifest/mod.rs GRAIN_UNPACKED_MAX
 FRAME_COMP_MAX = 8_421_385  # granary-core/src/binfmt.rs FRAME_COMP_MAX
 WINDOW_FLOOR = 4  # granary-client/src/fetcher.rs WINDOW_FLOOR
-UNAVAILABLE_RETRY_DELAY_S = 0.5  # granary-client/src/fetcher.rs UNAVAILABLE_RETRY_DELAY
+# The bounds of the random wait before each re-poll: granary-client/src/fetcher.rs retry_delay
+UNAVAILABLE_RETRY_WAITS_S = ((0.25, 0.5), (1.0, 2.0))
 DECLARED_MAX_EXTENT = 78_479_383  # granary-server/src/admission.rs DECLARED_MAX_EXTENT
 MAX_CONNECTIONS = 8192  # granary-net/src/accept.rs MAX_CONNECTIONS
 
@@ -595,6 +597,7 @@ async def fetchers(args, batch=None):
     records = []
     origin = clock() + 0.2
     deadline = origin + args.max_run_s
+    retry_waits = random.Random(f"retries:{args.seed}")
     states = [{"completed_wants": 0, "failed_reads": 0, "sender_errors": 0, "completion_s": None}
               for _ in range(args.clients)]
 
@@ -607,7 +610,7 @@ async def fetchers(args, batch=None):
             nonlocal window
             conn = free.pop()
             try:
-                for attempt in range(2):
+                for attempt, wait in enumerate((*UNAVAILABLE_RETRY_WAITS_S, None)):
                     now = clock()
                     if now >= deadline:
                         return
@@ -617,10 +620,11 @@ async def fetchers(args, batch=None):
                                          deadline)
                     if rec["outcome"] == "timed_out":
                         return
-                    if rec["status"] not in UNAVAILABLE or attempt == 1:
+                    if rec["status"] not in UNAVAILABLE or wait is None:
                         break
-                    window = decrease_fetch_window(window)
-                    await asyncio.sleep(UNAVAILABLE_RETRY_DELAY_S)
+                    if attempt == 0:
+                        window = decrease_fetch_window(window)
+                    await asyncio.sleep(retry_waits.uniform(*wait))
                 if rec["outcome"] == "sender_error":
                     state["sender_errors"] += 1
                 else:
@@ -941,7 +945,7 @@ def main(argv=None):
             parser.error(f"argument --range-bytes: fetcher maximum {FRAME_COMP_MAX}")
         if args.clients > MAX_CONNECTIONS:
             parser.error(f"argument --clients: exceeds {MAX_CONNECTIONS} connections")
-        if args.clients * args.wants * 2 > MAX_RECORDS:
+        if args.clients * args.wants * (len(UNAVAILABLE_RETRY_WAITS_S) + 1) > MAX_RECORDS:
             parser.error(f"argument --wants: retries could exceed {MAX_RECORDS} records")
         plan, slots = fetcher_plan(args)
         if args.clients * slots > MAX_CONNECTIONS:

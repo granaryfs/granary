@@ -54,7 +54,7 @@ holds the mappings for one hash prefix (`crates/granary-core/src/binmap.rs:6-18`
 | Connect timeout | 10 s | `crates/granary-client/src/http_store.rs:200` |
 | Bin read deadline | 45 s plus one second per whole 64 KiB of compressed data requested | `crates/granary-client/src/http_store.rs:266`, `crates/granary-client/src/http_store.rs:289-291`, `crates/granary-client/src/http_store.rs:328`, `crates/granary-client/src/http_store.rs:1733-1744` |
 | Transport retry | At most one within the same deadline | `crates/granary-client/src/http_store.rs:956-967` |
-| Single-grain re-poll after HTTP `429` or `503` | One new call after a 500 ms delay, with its own deadline | `crates/granary-client/src/http_store.rs:1402-1414`, `crates/granary-client/src/fetcher.rs:147-149`, `crates/granary-client/src/fetcher.rs:436-450` |
+| Single-grain re-poll after HTTP `429` or `503` | At most two new calls, after a random 0.25 to 0.5 s and then 1 to 2 s, each with its own deadline | `unmapped` in `crates/granary-client/src/http_store.rs`; `UNAVAILABLE_RETRIES`, `retry_delay` and `observe_response` in `crates/granary-client/src/fetcher.rs` |
 | Client connection pool | One idle connection per host, HTTP/2 or HTTP/1.1 | `crates/granary-client/src/http_store.rs:785-790`, `crates/granary-client/src/http_store.rs:858-866` |
 | Server read permits | 8 shared by bin range reads, metadata reads and the enrollment lookup of writers checking their registered intent | `READ_PERMITS` in `crates/granary-server/src/adapter.rs` |
 | Server read body budget | 1 GiB, of which bin ranges, metadata and intent readbacks may use 15/16 | `READ_BODY_BUDGET_BYTES` and `ReadBudget` in `crates/granary-server/src/adapter.rs` |
@@ -232,22 +232,22 @@ counts whole 64 KiB units (`crates/granary-client/src/http_store.rs:289-291`).
 - At 256 KiB it is 45 + 4 = 49 s.
 - At 2 MiB it is 45 + 32 = 77 s.
 
-On the single-grain path, the first HTTP `429` or `503` triggers one
-re-poll after a nominal 500 ms delay. The new call gets a fresh deadline
-(`crates/granary-client/src/http_store.rs:1402-1414`,
-`crates/granary-client/src/fetcher.rs:436-450`,
-`crates/granary-client/src/fetcher.rs:479-486`,
-`crates/granary-client/src/fetcher.rs:1387-1402`). For a 256 KiB extent,
-the two call budgets and the delay total 49 + 0.5 + 49 = 98.5 s.
+On the single-grain path, an HTTP `429` or `503` triggers at most two
+re-polls: one after a random 0.25 to 0.5 s, and one after a random 1 to 2 s.
+Each new call gets a fresh deadline
+(`unmapped` in `crates/granary-client/src/http_store.rs`; `retry_delay` and
+`observe_response` in `crates/granary-client/src/fetcher.rs`). For a 256 KiB
+extent, the three call budgets and the longest delays total 49 + 0.5 + 49 + 2 + 49 = 149.5 s.
 
 Consider a 1 MiB read spanning five cold grains of that size.
 
 - Five first-call successes near their deadlines use nearly 5 × 49 = 245 s.
-- If each first call returns `503` near its deadline and each second call
-  succeeds near its deadline, the budgets sum to 5 × 98.5 = 492.5 s.
+- If the first two calls of each grain return `503` near their deadlines and
+  the third succeeds near its deadline, the budgets sum to 5 × 149.5 = 747.5 s.
 - If an HTTP call times out, the grain fails and the read stops
   (`crates/granary-vfs/src/read.rs:516-519`). That call has 49 s.
-  After a first `503` the remaining nominal wait is 0.5 + 49 = 49.5 s.
+  A second call that times out ends at most 0.5 + 49 = 49.5 s after the first
+  `503`, and a third one at most 2 + 49 = 51 s after the second `503`.
 
 The adapter mutex on main covers the whole read. The HTTP deadline ends
 when `get_bin_range` returns (`crates/granary-client/src/http_store.rs:1733-1781`).
@@ -256,7 +256,7 @@ The fetcher then decodes and verifies the grain and tries to cache it
 data, evict entries and still refuse the insert
 (`crates/granary-client/src/cache.rs:1220-1269`). The mount rechecks the
 hash and requires an exact length match (`crates/granary-client/src/mount.rs:493-515`).
-All that work adds to the wait for other callbacks. The 492.5 s example
+All that work adds to the wait for other callbacks. The 747.5 s example
 therefore gives no ceiling on lock time.
 
 Writers can check the state they registered with the authority (intent

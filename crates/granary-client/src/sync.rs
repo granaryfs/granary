@@ -306,6 +306,7 @@ pub(crate) use objects::entries_tree;
 pub use objects::{
     AcceptedSyncProjection, SyncObjectSelection, SyncProjectionQueue, accept_sync_projection,
 };
+pub(crate) use runtime::RuntimeRng;
 pub use runtime::{OperationContext, SyncRuntime, SyncRuntimeError, TokioSyncRuntime};
 pub(crate) use shutdown::{
     Cause, Cut, DEFAULT_SHUTDOWN_BOUND, MountShutdown, Outcome, Shutdown, Trigger, report_outcome,

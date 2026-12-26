@@ -368,8 +368,8 @@ pub(super) struct FakeSeam {
     /// raw call ordinal, since a want's own bounded re-poll
     /// is itself another call at the SAME extent, and an ordinal
     /// count cannot tell that retry apart from a different want's
-    /// first attempt. The fetcher's own retry bound then re-polls the
-    /// shed want once, after `UNAVAILABLE_RETRY_DELAY`, which is
+    /// first attempt. The fetcher then re-polls the shed want after a
+    /// random wait of up to `UNAVAILABLE_RETRY_DELAY`, which is
     /// what buys the OTHER admitted wants time to complete first
     /// (mirrors `fetcher.rs`'s `CountingSeam::shed`, extent-scoped).
     shed_extent: Mutex<Option<([u8; DIGEST_LEN], u64)>>,
@@ -2961,8 +2961,8 @@ fn a_grain_declared_smaller_than_its_real_content_is_refused_not_held() {
 /// it is `scripts/fsguard-scan.py`'s `--banned-rows` check, which
 /// refuses a non-filesystem row under a whole-module licence unless
 /// the site carries its own `#[expect]`); a
-/// second SHED extent lands on the SAME retry cycle as the first,
-/// giving no separation at all. Driving the future by hand
+/// second SHED extent waits its own random time, so the two retries
+/// come in no fixed order or distance. Driving the future by hand
 /// (`Waker::noop()`, polling until `bundler`'s own id has been
 /// sunk) reads the seam's call count for the probe at exactly that
 /// boundary, deterministically, with no timer involved.

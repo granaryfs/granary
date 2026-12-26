@@ -57,43 +57,34 @@
 //! is a READ RESPONSE, not a transport failure — the transport retry never
 //! sees it (that machinery is scoped to `REFUSED_STREAM` and the closed
 //! CLASS B transport-failure list). On the FIRST `Unavailable` a want's
-//! seam call returns, the window HALVES (floor [`WINDOW_FLOOR`]) and
-//! that one want alone is re-polled ONCE, after
-//! [`UNAVAILABLE_RETRY_DELAY`]; a SECOND `Unavailable` surfaces to the
-//! caller rather than retrying again. Every other result of a seam call,
+//! seam call returns, the window HALVES (floor [`WINDOW_FLOOR`]). That
+//! one want alone is re-polled after a random wait ([`retry_delay`]), at
+//! most [`UNAVAILABLE_RETRIES`] times; the next `Unavailable` surfaces to
+//! the caller. Every other result of a seam call,
 //! except `Elapsed`, grows the window by one slot, back up to
 //! [`FETCH_WINDOW`] (additive increase, multiplicative decrease). That
 //! includes errors such as `NotFound`, and `Backend` even when no server
 //! answered. `observe_response` decides all of this. Each want's FIRST
 //! shed halves the window independently, so a batch shed in its entirety
-//! compounds down toward the floor, not to one halving. A second `Unavailable`
-//! frees its slot and bytes but earns no growth: otherwise the surfacing
-//! completions would quietly climb the window back toward full, erasing
-//! the caution the persisted window exists to carry.
+//! compounds down toward the floor, not to one halving. A later `Unavailable`
+//! earns no growth, and the last one frees its slot and bytes: otherwise the
+//! surfacing completions would quietly climb the window back toward full,
+//! erasing the caution the persisted window exists to carry.
 //!
-//! A scalar want makes at most two seam calls, each with at most one
-//! transport retry in `HttpStore::send`, for four wire attempts. An opt-in
+//! A scalar want makes at most three seam calls, each with at most one
+//! transport retry in `HttpStore::send`, for six wire attempts. An opt-in
 //! touching pair can add one merged probe before the two exact fetches.
-//! The probe never repeats at this layer. That gives at most five seam
-//! calls or ten wire attempts per pair, six involving either grain.
+//! The probe never repeats at this layer. That gives at most seven seam
+//! calls or 14 wire attempts per pair, eight involving either grain.
 //! A refused probe backs off before exact recovery under the shared
 //! pair deadline, even when the shorter probe timeout would cut the wait.
 //!
-//! **Why `tokio::time::timeout(delay, pending())` and not a sleep.**
-//! `tokio::time::sleep`/`sleep_until` are clippy-banned in this crate
-//! (use the `Clock` seam); `timeout` is the one deliberately unbanned
-//! clock (a bound on how long an await may take reads no
-//! clock the caller can observe). Racing `pending::<()>()` against it
-//! turns that bound into a plain delay: `pending()` never completes on
-//! its own, so the ONLY way the pair resolves is the timer firing, and
-//! the `Elapsed` handed back is discarded — there is nothing else it
-//! could mean. The idiom needs a tokio TIMER DRIVER on the running
-//! runtime (`gran`'s runtime enables everything); a runtime built
-//! without one panics inside tokio the first time a shed
-//! engages the delay. The sim does not drive this path today —
-//! it ships no simulated 503 — so a sim-replayable timer seam
-//! here is deliberately not opened; if the sim ever exercises
-//! this code, that question reopens THERE, not here.
+//! The waits need a tokio TIMER DRIVER on the running runtime (`gran`'s
+//! runtime enables everything); a runtime built without one panics inside
+//! tokio the first time a shed engages a delay. The sim does not drive
+//! this path today — it ships no simulated 503 — so the fetcher uses
+//! [`TokioSyncRuntime`] directly instead of a runtime the sim could
+//! replace.
 //!
 //! **Cache writes happen INLINE on the completion path** — a verified
 //! object is written (and fsynced) by the same thread that polls the
@@ -114,12 +105,13 @@ use granary_core::binfmt::FRAME_COMP_MAX;
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
 use granary_core::manifest::{GRAIN_UNPACKED_MAX, MANIFEST_NODE_MAX_BYTES};
+use granary_core::rng::Rng as _;
 use granary_core::rootstore::RootStoreError;
 use granary_store::bounds::META_MAX_BYTES;
 use granary_store::codec::{CodecError, GrainCodec};
 
 use crate::cache::{Cache, InsertOutcome};
-use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
+use crate::sync::{RuntimeRng, SyncRuntime as _, TokioSyncRuntime};
 use tokio::time::Instant;
 
 mod touching;
@@ -142,9 +134,13 @@ pub(crate) const FETCH_WINDOW: usize = 32;
 /// rather than either one alone.
 pub(crate) const FETCH_INFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// How long a want that was shed with `Unavailable` waits before its one
-/// bounded re-poll.
+/// How long a refused probe waits before its exact recovery, and the longest
+/// wait before a want's first re-poll ([`retry_delay`]).
 pub(crate) const UNAVAILABLE_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// How often one want is re-polled after `Unavailable`. No more, because a
+/// server can refuse after it has read its store, and every try repeats that.
+const UNAVAILABLE_RETRIES: u32 = 2;
 
 /// The floor the window's multiplicative decrease may never cross.
 ///
@@ -339,9 +335,9 @@ pub(crate) enum FetchError {
         /// The actual decompressed length.
         got: usize,
     },
-    /// The seam call itself failed — including a SECOND consecutive
-    /// `Unavailable`, which this layer's bounded re-poll does not retry
-    /// a third time (the module doc's four-attempt bound).
+    /// The seam call itself failed — including the
+    /// `Unavailable` that ends the bounded re-polls (the module doc's bound
+    /// of three seam calls).
     Remote(RootStoreError),
 }
 
@@ -382,7 +378,7 @@ impl std::error::Error for FetchError {}
 enum Step {
     /// A seam call answered.
     Wire(Result<Vec<u8>, RootStoreError>),
-    /// [`UNAVAILABLE_RETRY_DELAY`] elapsed; re-issue the wire call.
+    /// The wait after a refusal elapsed; re-issue the wire call.
     DelayElapsed,
 }
 
@@ -393,11 +389,11 @@ struct Slot<'r> {
     /// Bytes reserved against [`FETCH_INFLIGHT_BYTES`], released on
     /// completion.
     charge: u64,
-    /// Kept to reissue the wire call on the one bounded re-poll.
+    /// Kept to reissue the wire call on a bounded re-poll.
     want: Want,
-    /// Whether this want has already been re-polled once — the retry
-    /// bound: a second `Unavailable` surfaces rather than retrying.
-    retried: bool,
+    /// How often this want was refused and re-polled, up to
+    /// [`UNAVAILABLE_RETRIES`].
+    refusals: u32,
     // None until the first poll of an initial call or retry. Constructing
     // a new slot or finishing a delay alone issues no request.
     step: Option<StepFuture<'r>>,
@@ -423,27 +419,27 @@ impl<'r> Slot<'r> {
         if cutoff.is_some_and(|end| TokioSyncRuntime.now() >= end) {
             return Poll::Pending;
         }
-        counters.dispatch(self.retried);
+        counters.dispatch(self.refusals > 0);
         self.step.insert(call).as_mut().poll(cx)
     }
 }
 
-/// Apply AIMD once per answer. A terminal shed is observable too, but
-/// only the first shed halves the window and asks for a delay. A timed
-/// out call supplied no answer and earns no growth.
+/// Apply AIMD once per answer, and report whether the want is re-polled.
+/// `refusals` counts the earlier sheds of the same want: only the first one
+/// halves the window. A timed out call supplied no answer and earns no growth.
 fn observe_response(
     result: &Result<Vec<u8>, RootStoreError>,
-    retried: bool,
+    refusals: u32,
     window: &mut usize,
     counters: &mut ReadPathCounters,
 ) -> bool {
     match result {
         Err(RootStoreError::Unavailable { .. }) => {
             counters.origin_sheds += 1;
-            if !retried {
+            if refusals == 0 {
                 *window = (*window / 2).max(WINDOW_FLOOR);
             }
-            !retried
+            refusals < UNAVAILABLE_RETRIES
         }
         Err(RootStoreError::Elapsed { .. }) => false,
         _ => {
@@ -471,16 +467,29 @@ fn wire_step<'r, R: BinStore>(remote: &'r R, want: &Want) -> StepFuture<'r> {
     }
 }
 
-/// The bounded re-poll's wait — see the module doc's timeout-idiom
-/// paragraph for why this is `timeout(delay, pending())` and not a
-/// sleep.
+/// Waits [`UNAVAILABLE_RETRY_DELAY`], before the exact recovery of a refused
+/// probe.
 pub(crate) async fn backoff() {
-    drop(tokio::time::timeout(UNAVAILABLE_RETRY_DELAY, std::future::pending::<()>()).await);
+    TokioSyncRuntime.sleep(UNAVAILABLE_RETRY_DELAY).await;
 }
 
-fn delay_step() -> StepFuture<'static> {
-    Box::pin(async {
-        backoff().await;
+/// The delay before a want's re-poll number `retry`, counted from 1: 250 to
+/// 500 ms, then 1 to 2 s. Random, so that clients which were refused together
+/// do not come back together.
+fn retry_delay(retry: u32) -> Duration {
+    let ceiling =
+        UNAVAILABLE_RETRY_DELAY.saturating_mul(4_u32.saturating_pow(retry.saturating_sub(1)));
+    let half = ceiling / 2;
+    let spread = u64::try_from(half.as_millis()).unwrap_or(u64::MAX);
+    let drawn = RuntimeRng(&TokioSyncRuntime).below(spread.saturating_add(1));
+    half.saturating_add(Duration::from_millis(drawn))
+}
+
+/// The step of a refused want: it ends after [`retry_delay`] for its re-poll
+/// number `retry`, counted from 1.
+fn delay_step(retry: u32) -> StepFuture<'static> {
+    Box::pin(async move {
+        TokioSyncRuntime.sleep(retry_delay(retry)).await;
         Step::DelayElapsed
     })
 }
@@ -1371,7 +1380,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                         charge,
                         step: None,
                         want,
-                        retried: false,
+                        refusals: 0,
                     });
                 }
 
@@ -1393,9 +1402,9 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                         }
                         Poll::Ready(Step::Wire(result)) => {
                             progressed = true;
-                            if observe_response(&result, slot.retried, window, counters) {
-                                slot.retried = true;
-                                slot.step = Some(delay_step());
+                            if observe_response(&result, slot.refusals, window, counters) {
+                                slot.refusals += 1;
+                                slot.step = Some(delay_step(slot.refusals));
                                 return true;
                             }
                             let disk = cache.as_deref_mut();

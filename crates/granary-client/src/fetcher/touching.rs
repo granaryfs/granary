@@ -158,7 +158,7 @@ impl<R: BinStore> Fetcher<'_, R> {
         };
         if observe_response(
             &response,
-            false,
+            0,
             &mut self.state.window,
             &mut self.state.counters,
         ) {

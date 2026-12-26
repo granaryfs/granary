@@ -20,8 +20,9 @@ Server limits it carries, from the pinned source:
 - 8,192 connections per process and 100 HTTP/2 streams per connection
   (crates/granary-net/src/accept.rs).
 - Client fetch window 32, halving to a floor of 4 on a want's first shed
-  and one re-poll 500 ms later. Non-shed metadata and range completions
-  grow the window by one, up to 32 (crates/granary-client/src/fetcher.rs).
+  and at most two re-polls, after a random 0.25 to 0.5 s and then 1 to
+  2 s. Non-shed metadata and range completions grow the window by one, up
+  to 32 (crates/granary-client/src/fetcher.rs).
 
 Assumptions and approximations
 
@@ -232,7 +233,8 @@ FETCH_INFLIGHT_BYTES = 64 * 1024**2  # granary-client/src/fetcher.rs FETCH_INFLI
 GRAIN_UNPACKED_MAX = 8 * 1024**2  # granary-core/src/manifest/mod.rs GRAIN_UNPACKED_MAX
 FRAME_COMP_MAX = 8_421_385  # granary-core/src/binfmt.rs FRAME_COMP_MAX
 WINDOW_FLOOR = 4  # granary-client/src/fetcher.rs WINDOW_FLOOR
-UNAVAILABLE_RETRY_DELAY_S = 0.5  # granary-client/src/fetcher.rs UNAVAILABLE_RETRY_DELAY
+# The bounds of the random wait before each re-poll: granary-client/src/fetcher.rs retry_delay
+UNAVAILABLE_RETRY_WAITS_S = ((0.25, 0.5), (1.0, 2.0))
 DECLARED_MAX_EXTENT = 78_479_383  # granary-server/src/admission.rs DECLARED_MAX_EXTENT
 MAX_CONNECTIONS = 8192  # granary-net/src/accept.rs MAX_CONNECTIONS
 
@@ -258,7 +260,6 @@ META_MAX_BYTES = 16 * 1024**2  # granary-store/src/bounds.rs META_MAX_BYTES
 SEQ_KEY_DIGITS = 20  # granary-core/src/rootstore.rs SEQ_KEY_DIGITS
 SEAM_TRANSFER_BYTES = {"meta": META_MAX_BYTES, "root": ROOT_MAX_BYTES,
                        "max_seq": 0, "hint": SEQ_KEY_DIGITS}
-UNAVAILABLE_RETRY_DELAY_NS = int(UNAVAILABLE_RETRY_DELAY_S * NS_PER_S)
 # granary-server/src/adapter.rs READ_TRANSIENT_PEAK_BYTES
 READ_TRANSIENT_PEAK_BYTES = 3 * DECLARED_MAX_EXTENT
 STORE_DISPATCH_DEADLINE_S = 30  # granary-server/src/config.rs STORE_DISPATCH_DEADLINE
@@ -553,6 +554,7 @@ class Fleet:
         self.failed_reads = set()
         self.refused_ranges = set()
         self.rng = random.Random(self.p["seed"])
+        self.retry_rng = random.Random(f"retries:{self.p['seed']}")
         self.events = []
         self.seq = 0
         self.now = 0
@@ -825,7 +827,7 @@ class Fleet:
             self.at(self.now + self.wan_half_rtt_ns, self.granary_arrive, op)
 
     def count_kind(self, table, op):
-        table["retries"] += op.attempt
+        table["retries"] += op.attempt > 0
         if op.kind == "hint":
             table["head_checks"] += 1
         elif op.kind == "max_seq":
@@ -876,15 +878,16 @@ class Fleet:
                 c["failed"] += 1
         else:
             c["shed_503"] += 1
-            if op.attempt:
-                c["failed"] += 1
-        if not ok and op.attempt == 0:
-            # A want's FIRST shed halves the window; its second surfaces
+            # A want's FIRST shed halves the window; its last surfaces
             # with neither a halving nor growth (fetcher.rs module doc).
-            client.window = decrease_fetch_window(client.window)
-            op.attempt = 1
-            self.at(self.now + UNAVAILABLE_RETRY_DELAY_NS, self.client_send, op)
-            return
+            if op.attempt == 0:
+                client.window = decrease_fetch_window(client.window)
+            if op.attempt < len(UNAVAILABLE_RETRY_WAITS_S):
+                wait = self.retry_rng.uniform(*UNAVAILABLE_RETRY_WAITS_S[op.attempt])
+                op.attempt += 1
+                self.at(self.now + nanoseconds(wait), self.client_send, op)
+                return
+            c["failed"] += 1
         client.inflight -= 1
         client.inflight_bytes -= self.admission_bytes(op)
         if ok and op.permit:

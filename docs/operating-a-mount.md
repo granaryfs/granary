@@ -728,6 +728,15 @@ request ends without its answer and requests have waited 40 seconds on that HTTP
 anything, the mount stops using it for new requests, so later reads use a new connection. The failed read is not
 repeated.
 
+**A busy server.** A server that has no free place for a read of file data or directories lets it wait for 5 seconds
+and then refuses it. The mount tries a refused read at most twice more: after a random time of 0.25 to 0.5 seconds, and
+then of 1 to 2 seconds. A third refusal fails the read with `EIO`. When each refusal takes 5 seconds, a read survives a
+server that is full for 16 seconds, and fails at most 17.5 seconds after its first try. A server that refuses at once
+uses up the three tries within 2.5 seconds. A server whose store does not answer can take up to 35 seconds for each
+refusal, so the read can then take almost two minutes to fail. One file read can need several such reads one after the
+other. The mount serves one request at a time, so every other request on it, not only a read, can wait behind it for as
+long.
+
 **Checking the view.** Reading the `user.granary.view` attribute of the mount's root directory, for example
 `getfattr -n user.granary.view /mnt/vol`, answers `fresh:<seq>` or `stale:<seq>:<since>`. `<seq>` is the
 sequence number of the view the mount serves, and `<since>` is the Unix time, in seconds, when the unreachable

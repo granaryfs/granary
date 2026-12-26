@@ -4886,9 +4886,10 @@ impl AdmittedProbe {
         if len == self.merged_length {
             let permit = Arc::clone(&self.permit).try_acquire_owned().unwrap();
             // The server owns the permit past the client's probe timeout.
-            // Release it between the first exact request and its retry.
+            // Release it between the first exact request, at 15,000 ms, and
+            // its earliest retry, at 15,250 ms.
             drop(TokioSyncRuntime.spawn(async move {
-                TokioSyncRuntime.sleep(Duration::from_millis(15_250)).await;
+                TokioSyncRuntime.sleep(Duration::from_millis(15_125)).await;
                 drop(permit);
             }));
             return std::future::pending().await;
@@ -4950,7 +4951,7 @@ fn admitted_stalled_probe_holding_a_permit_can_shed_the_exact_fallback() {
             assert!((PAIR_BUDGET..PAIR_BUDGET + Duration::from_millis(10)).contains(&elapsed));
         } else {
             assert_eq!(result.unwrap(), PAIR_BYTES.map(<[u8]>::to_vec));
-            assert!((Duration::from_millis(15_500)..PAIR_BUDGET).contains(&elapsed));
+            assert!((Duration::from_millis(15_250)..PAIR_BUDGET).contains(&elapsed));
         }
     }
 }
@@ -4988,10 +4989,11 @@ fn assert_read_misses<R>(session: &MountSession<R>, misses: u64) {
 
 #[test]
 fn touching_retry_runs_before_but_never_at_the_pair_deadline() {
-    // Allow for the timer wheel rounding up. Exercise admission 10 ms before D and
-    // the tie where Tokio polls the inner future before its timeout.
+    // Allow for the timer wheel rounding up. The longest random wait ends 10 ms
+    // before D, and the shortest ends at D or later. The exact tie has a test
+    // of its own: `a_retry_due_exactly_at_the_pair_deadline_sends_nothing`.
     check_pair_shed(false, 44_490, 4);
-    check_pair_shed(false, 44_500, 2);
+    check_pair_shed(false, 44_750, 2);
 }
 
 #[test]
@@ -5006,7 +5008,7 @@ fn touching_refused_probe_counts_a_shed_and_only_real_calls() {
 
 #[test]
 fn touching_cancellation_during_exact_backoff_counts_no_retry() {
-    check_pair_shed(false, 44_750, 2);
+    check_pair_shed(false, 44_900, 2);
 }
 
 #[track_caller]
@@ -5044,9 +5046,11 @@ fn check_pair_shed(probe: bool, shed_after_ms: u64, expected_calls: u64) {
         "shed at {shed_after_ms}ms, elapsed {elapsed:?}"
     );
     if expected_calls > 2 {
-        let ready = Duration::from_millis(shed_after_ms + 500);
+        // A probe's wait is fixed, a want's is drawn from the upper half.
+        let earliest = shed_after_ms + if probe { 500 } else { 250 };
         assert!(
-            (ready..ready + Duration::from_millis(10)).contains(&elapsed),
+            (Duration::from_millis(earliest)..Duration::from_millis(shed_after_ms + 510))
+                .contains(&elapsed),
             "recovered after {elapsed:?}"
         );
         assert_eq!(result.as_ref().unwrap(), &PAIR_BYTES.map(<[u8]>::to_vec));

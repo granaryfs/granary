@@ -75,6 +75,14 @@ pub trait SyncRuntime: Send + Sync {
     ) -> impl Future<Output = Result<T, SyncRuntimeError>> + Send;
 }
 
+/// A random generator that draws from a [`SyncRuntime`], for its jitter.
+pub(crate) struct RuntimeRng<'a, E>(pub(crate) &'a E);
+impl<E: SyncRuntime> granary_core::rng::Rng for RuntimeRng<'_, E> {
+    fn next_u64(&mut self) -> u64 {
+        self.0.random_u64()
+    }
+}
+
 /// Runtime adapter used by production supervisors. No scheduler primitives are
 /// hidden in engine logic, so a deterministic scheduler can replace this seam.
 #[derive(Debug, Default)]

@@ -1980,8 +1980,8 @@ async fn hints_never_move_the_budget() {
 /// at that extent: one speculative, one need.
 ///
 /// The `Unavailable` half is MEASURED rather than assumed:
-/// a shed answer is re-polled once by the
-/// fetcher's own retry bound, and the re-poll succeeds, so the hint
+/// the fetcher re-polls a shed answer itself, and the first
+/// re-poll succeeds, so the hint
 /// LANDS and there is no need call at all — the count is 2, and the
 /// id is NOT in `hint_tried`.
 #[tokio::test]
