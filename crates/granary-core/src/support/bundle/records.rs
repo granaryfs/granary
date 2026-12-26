@@ -56,6 +56,7 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
             "old_size",
             "restored_size",
             "discarded_bytes",
+            "how",
             "path",
         ],
     ),

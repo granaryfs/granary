@@ -459,6 +459,39 @@ impl FilterRejection {
     }
 }
 
+/// How recovery discarded file changes, including during the replacement that
+/// settles an owed commit. This is the `how` of `overlay.stage_rolled_back`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackMethod {
+    /// Its last write or truncate was removed from the journal, ahead of staging repair.
+    Undone,
+    /// The staging file was restored to its checkpoint.
+    RolledBack,
+}
+
+impl RollbackMethod {
+    /// Every member, in the order the operator document lists them.
+    pub const ALL: &'static [Self] = &[Self::Undone, Self::RolledBack];
+
+    /// The stable spelling that appears in the logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Undone => "undone",
+            Self::RolledBack => "rolled_back",
+        }
+    }
+
+    /// The member spelled `text`, or `None` for any other text.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|member| member.as_str() == text)
+    }
+}
+
 /// What moved a writable mount's view, the `cause` of `mount.view`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewCause {
@@ -972,6 +1005,7 @@ pub const EVENTS: &[EventSpec] = &[
             "old_size",
             "restored_size",
             "discarded_bytes",
+            "how",
             "path",
         ],
     },
@@ -984,6 +1018,7 @@ pub const EVENTS: &[EventSpec] = &[
             "old_size",
             "restored_size",
             "discarded_bytes",
+            "how",
         ],
     },
     EventSpec {
@@ -1415,6 +1450,7 @@ pub(crate) fn overlay_recovery(
     )
     .emit();
 }
+/// Reports an undo after the journal change is durable, or a completed stage rollback.
 pub(crate) fn stage_rolled_back(
     seq: u64,
     id: u64,
@@ -1422,6 +1458,7 @@ pub(crate) fn stage_rolled_back(
     old_size: u64,
     restored_size: u64,
     discarded_bytes: u64,
+    how: RollbackMethod,
 ) {
     let event = ClientEvent::stage_rolled_back(
         seq,
@@ -1429,6 +1466,7 @@ pub(crate) fn stage_rolled_back(
         old_size,
         restored_size,
         discarded_bytes,
+        how,
         path.is_some(),
     );
     if let Some(names) = path {

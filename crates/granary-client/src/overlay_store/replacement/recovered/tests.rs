@@ -7,6 +7,7 @@ use std::time::Duration;
 
 fn journal(witness: GrainId) -> Vec<u8> {
     let header = codec::JournalHeader {
+        version: codec::JournalVersion::CURRENT,
         writer: [1; 16],
         base_root: GrainId::of(b"base"),
         base_seq: 1,
@@ -60,6 +61,7 @@ fn recovered_checkpoint_requires_a_verified_cursor() {
     let witness = GrainId::of(b"witness");
     let content = GrainId::of(b"empty file");
     let header = codec::JournalHeader {
+        version: codec::JournalVersion::CURRENT,
         writer: [1; 16],
         base_root: GrainId::of(b"base"),
         base_seq: 1,

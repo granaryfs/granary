@@ -5321,6 +5321,7 @@ async fn user_operations_send_their_logged_correlation_id_on_every_http_request(
         writable
             .open_overlay_local(
                 granary_core::overlay_journal::JournalHeader {
+                    version: granary_core::overlay_journal::JournalVersion::CURRENT,
                     writer: writable.writer_uuid(),
                     base_root: commit_base_id,
                     base_seq: 1,

@@ -5,6 +5,9 @@
 //! or truncate retires every older extent it overlaps, and the records of the
 //! parts that these extents keep follow it. A journal that ends before the
 //! last of them no longer describes those parts.
+//!
+//! In a journal of version 2 the last operation can also be complete there and
+//! missing from the staging file, because its bytes are written last.
 
 use super::{
     GrainId, LandedProof, Name, OverlayEntry, OverlayError, OverlayKind, codec,
@@ -87,11 +90,53 @@ impl CutOperation {
     }
 }
 
+/// The write or truncate whose records are the last ones of a journal.
+#[derive(Debug)]
+pub(super) struct LastOperation {
+    pub stage_id: u64,
+    /// The write or truncate itself.
+    pub record: Record,
+    /// The records of the parts it kept, which follow `record`.
+    kept: Vec<Record>,
+    /// The live extents that it replaced, as they were before it.
+    pub replaced: Vec<Record>,
+    /// The size of the file before it.
+    pub size_before: u64,
+}
+
+impl LastOperation {
+    /// The number of its records in the journal.
+    pub(super) fn record_count(&self) -> u64 {
+        1 + self.kept.len() as u64
+    }
+
+    /// The bytes that its records take in a journal with `header`, given the
+    /// sequence number of the first one.
+    ///
+    /// # Errors
+    /// `record encode` for a record that the journal cannot hold.
+    pub(super) fn encoded_length(
+        &self,
+        header: &codec::JournalHeader,
+        first_seq: u64,
+    ) -> Result<usize, OverlayError> {
+        let mut length = 0;
+        for (seq, record) in (first_seq..).zip(std::iter::once(&self.record).chain(&self.kept)) {
+            length += codec::encode_record(header, seq, record)
+                .map_err(|_| OverlayError::refused("record encode"))?
+                .len();
+        }
+        Ok(length)
+    }
+}
+
 /// Follows a journal record by record. At its end, the operation that is still
 /// open is the one the journal was cut inside of.
 #[derive(Debug, Default)]
 pub(super) struct OperationScan {
     pub open: Option<CutOperation>,
+    /// Unlike `open`, any other record ends it, bookkeeping included.
+    pub last: Option<LastOperation>,
 }
 
 impl OperationScan {
@@ -106,25 +151,38 @@ impl OperationScan {
         stage: impl FnOnce(u64) -> Option<&'a Stage>,
     ) -> Result<bool, OverlayError> {
         let replaced = replaced_range(record)?;
+        let last = self.last.take();
         match record {
             Record::WriteExtent { stage_id, .. }
                 if self.open.as_ref().is_some_and(|open| {
                     open.stage_id == *stage_id && open.missing.front().copied() == replaced
                 }) =>
             {
+                self.last = last.map(|mut last| {
+                    last.kept.push(record.clone());
+                    last
+                });
                 self.open = self.open.take().and_then(|mut open| {
                     open.missing.pop_front();
                     (!open.missing.is_empty()).then_some(open)
                 });
             }
             Record::WriteExtent { stage_id, .. } | Record::Truncate { stage_id, .. } => {
-                let missing: VecDeque<_> = stage(*stage_id)
-                    .map(|stage| stage.surviving(record))
-                    .transpose()?
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|(_, kept)| kept)
-                    .collect();
+                let mut missing = VecDeque::new();
+                if let Some(stage) = stage(*stage_id) {
+                    let mut replaced = Vec::new();
+                    for (extent, kept) in stage.surviving(record)? {
+                        replaced.push(extent);
+                        missing.extend(kept);
+                    }
+                    self.last = Some(LastOperation {
+                        stage_id: *stage_id,
+                        record: record.clone(),
+                        kept: Vec::new(),
+                        replaced,
+                        size_before: stage.size,
+                    });
+                }
                 self.open = (!missing.is_empty()).then_some(CutOperation {
                     stage_id: *stage_id,
                     missing,

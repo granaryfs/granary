@@ -51,6 +51,7 @@ impl Selected {
         };
         put(&area.join("writer"), &writer.encode().unwrap());
         let header = JournalHeader {
+            version: granary_core::overlay_journal::JournalVersion::CURRENT,
             writer: WRITER,
             base_root: GrainId::of(b"test"),
             base_seq: 1,

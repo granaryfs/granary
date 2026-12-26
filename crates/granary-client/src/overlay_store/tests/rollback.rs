@@ -5,7 +5,7 @@ use super::*;
 
 const ACKNOWLEDGED: &[u8] = b"original";
 const LOST: &[u8] = b"scramble";
-const MISMATCH: &str = "overlay refused: live extent mismatch";
+pub(super) const MISMATCH: &str = "overlay refused: live extent mismatch";
 
 fn synced_stage() -> (Fixture, u64) {
     let mut f = Fixture::new();
@@ -28,7 +28,8 @@ fn before_first_write(f: &Fixture) -> u64 {
     first.unwrap() - 1
 }
 
-fn corrupt_extent(f: &mut Fixture, id: u64) {
+/// Corrupts the stage's first payload bytes and crashes with the damage durable.
+pub(super) fn corrupt_extent(f: &mut Fixture, id: u64) {
     let path = f.overlay.stage_path(id);
     f.io.write_at(&path, 160, LOST).unwrap();
     f.io.sync(&path).unwrap();
@@ -496,17 +497,43 @@ fn rollback_refuses_captured_truncate_with_no_captured_live_extent() {
     assert_replay_refusal_preserves_tree(&mut f);
 }
 
+/// A trailing write can be undone over a captured rollback; a later journal
+/// record still makes the damaged write a refusal.
 #[test]
 fn rollback_refuses_captured_earlier_rollback() {
-    let (mut f, id) = synced_stage();
-    f.write(id, b"buffered");
-    corrupt_extent(&mut f, id);
-    f.reopen().unwrap();
-    let through = f.overlay.summary().records;
-    boundary(&mut f, true, through);
-    f.write(id, b"buffered");
-    corrupt_extent(&mut f, id);
-    assert_replay_refusal_preserves_tree(&mut f);
+    for followed in [false, true] {
+        let (mut f, id) = synced_stage();
+        f.write(id, b"buffered");
+        corrupt_extent(&mut f, id);
+        f.reopen().unwrap();
+        let through = f.overlay.summary().records;
+        boundary(&mut f, true, through);
+        let journal = f.overlay.journal_path();
+        let prefix = f.io.bytes(&journal);
+        assert_eq!(rollback_count(&prefix), 1, "premise: captured rollback");
+        f.write(id, b"buffered");
+        if followed {
+            f.overlay
+                .namespace_record(
+                    &mut f.store,
+                    &f.owner,
+                    Record::Create {
+                        at: at("dir"),
+                        kind: codec::CreateKind::Dir,
+                    },
+                )
+                .unwrap();
+        }
+        corrupt_extent(&mut f, id);
+        if followed {
+            assert_replay_refusal_preserves_tree(&mut f);
+        } else {
+            f.reopen().unwrap();
+            assert_eq!(f.io.bytes(&journal), prefix);
+            assert_eq!(&f.io.bytes(&f.overlay.stage_path(id))[160..], ACKNOWLEDGED);
+            assert_eq!(f.overlay.readiness(), OverlayReadiness::PendingRecovery);
+        }
+    }
 }
 
 #[test]
@@ -620,7 +647,8 @@ fn a_failed_capacity_check_leaves_the_journal_before_its_rollback() {
     assert_eq!(&f.io.bytes(&staged)[160..], ACKNOWLEDGED);
 }
 
-fn log_reopen(
+/// Reopens the fixture under the given fault and log controls, capturing its JSON log.
+pub(super) fn log_reopen(
     f: &mut Fixture,
     faults: FaultControl,
     paths: observe::LogPaths,
@@ -638,7 +666,8 @@ fn log_reopen(
     (outcome, String::from_utf8(bytes).unwrap())
 }
 
-fn stage_reports(log: &str) -> Vec<&str> {
+/// Selects the stage rollback event lines from a JSON log.
+pub(super) fn stage_reports(log: &str) -> Vec<&str> {
     log.lines()
         .filter(|line| line.contains("\"event\":\"overlay.stage_rolled_back\""))
         .collect()
@@ -797,6 +826,7 @@ fn rollback_cut_after_staging_durability_before_report() {
     rollback_cut("overlay.stage.rollback_report", "before", true, true);
 }
 
+/// Rolls back two damaged stages in stage order and preserves the admitted prefix.
 #[test]
 fn rollback_keeps_the_admitted_prefix_and_records_each_stage_in_order() {
     let mut f = Fixture::new();
@@ -822,6 +852,8 @@ fn rollback_keeps_the_admitted_prefix_and_records_each_stage_in_order() {
         .create_file(&mut f.store, &f.owner, at("second"), false)
         .unwrap();
     f.write(second, b"buffered");
+    // Damage the replacement and the extent it replaced to require a rollback.
+    f.write(second, b"modified");
     corrupt_extent(&mut f, first);
     corrupt_extent(&mut f, second);
     let journal = f.overlay.journal_path();

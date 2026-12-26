@@ -15,7 +15,10 @@ use crate::{
     SyncRuntime, TokioSyncRuntime, WritableStore,
 };
 use granary_core::{
-    clock::Clock, hash::GrainId, overlay_journal::JournalHeader, rng::Rng,
+    clock::Clock,
+    hash::GrainId,
+    overlay_journal::{JournalHeader, JournalVersion},
+    rng::Rng,
     secure_random::SecureRandom,
 };
 use granary_store::crypto::SigningKey;
@@ -174,6 +177,7 @@ where
     let entries = overlay_base(&snapshot)?;
     let pin_files = pinned_files(&snapshot, &entries)?;
     let header = JournalHeader {
+        version: JournalVersion::CURRENT,
         writer: mediator.writer_uuid(),
         base_root: base.0,
         base_seq: base.1,

@@ -61,7 +61,8 @@ pub use query::{
 pub(crate) use recovery::{
     CutLoss, LandedJournal, RecoveryStageRow, check_unmerged, find_volume_areas, is_unused_area,
     journal_condition, landed_commits, read_journal, read_writer, refusal_report_journal,
-    scan_journal_clean, scan_journal_condition, settle_area, settle_area_at,
+    remove_interrupted_journal_temporary, scan_journal_clean, scan_journal_condition, settle_area,
+    settle_area_at,
 };
 pub use replacement::ReplacementPlan;
 pub(crate) use replacement::scan_clean;
@@ -416,9 +417,9 @@ pub struct OverlaySummary {
     pub records: u64,
     pub swept_files: u64,
     pub swept_bytes: u64,
-    /// Stages whose last payload action on this replay was a rollback.
+    /// Distinct stages reported as undone or rolled back during recovery.
     pub rolled_back_stages: u64,
-    /// Live extent bytes discarded by those rollbacks.
+    /// Bytes discarded by every reported undo and rollback.
     pub rolled_back_bytes: u64,
     pub commit_requested: bool,
     /// What the measured total owes above the cap, with its reserve terms.
@@ -2100,7 +2101,27 @@ impl<P: OverlayIo> OverlayStore<P> {
         )
     }
 
+    /// Checks that writes and truncates can use the journal's record-first order.
+    fn check_journal_version(&self) -> Result<(), OverlayError> {
+        let version = self
+            .journal
+            .lock()
+            .map_err(Self::lock_error)?
+            .header
+            .version;
+        if version == codec::JournalVersion::V2 {
+            Ok(())
+        } else {
+            Err(OverlayError::refused("journal version"))
+        }
+    }
+
     /// Writes staged bytes after preserving the blocks held by earlier captures.
+    ///
+    /// Bytes past the end of the file go first, because no live record or
+    /// capture describes them. Then come the records, and last the bytes that
+    /// they replace. So the next start can undo a write that stopped before its
+    /// last step.
     /// # Errors
     /// Refuses invalid context, pending readiness, custody or persistence failures,
     /// exhausted block epochs and admission beyond the configured bounds.
@@ -2124,6 +2145,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         if bytes.len() as u64 > codec::EXTENT_LEN_MAX {
             return Err(OverlayError::refused("write extent bound"));
         }
+        self.check_journal_version()?;
         let size = self.accessible_stage(id)?.size;
         let record = Record::WriteExtent {
             stage_id: id,
@@ -2137,20 +2159,37 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.header(id)?;
         self.preserve_versions(id, offset, end)?;
         self.versions.invalidate_versions(id, offset, end)?;
+        let inside = usize_bound(size.saturating_sub(offset).min(bytes.len() as u64))?;
+        let (overwrite, extension) = bytes
+            .split_at_checked(inside)
+            .ok_or_else(|| OverlayError::refused("write bounds"))?;
         let result = (|| {
             if offset > size {
                 dense_zero(&mut self.io, &self.faults, &path, size, offset)?;
             }
-            write_step(
-                &mut self.io,
-                &self.faults,
-                "overlay.stage.write",
-                &path,
-                160 + offset,
-                bytes,
-                0,
-            )?;
+            if !extension.is_empty() {
+                write_step(
+                    &mut self.io,
+                    &self.faults,
+                    "overlay.stage.write",
+                    &path,
+                    160 + offset.max(size),
+                    extension,
+                    0,
+                )?;
+            }
             let seq = self.append_effect(&record, &fragments, true)?;
+            if !overwrite.is_empty() {
+                write_step(
+                    &mut self.io,
+                    &self.faults,
+                    "overlay.stage.write",
+                    &path,
+                    160 + offset,
+                    overwrite,
+                    0,
+                )?;
+            }
             self.update_summary()?;
             self.note_dirty_mutation(seq);
             Ok::<(), OverlayError>(())
@@ -2201,6 +2240,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         if size > codec::SIZE_MAX {
             return Err(OverlayError::refused("truncate size"));
         }
+        self.check_journal_version()?;
         let stage = self.accessible_stage(id)?;
         if stage.captures.values().any(|floor| size < *floor) {
             return Err(OverlayError::PendingShrink);

@@ -221,6 +221,7 @@ fn journal_not_carried_when_disabled() -> NotCarried {
     )
     .unwrap();
     let header = journal::JournalHeader {
+        version: journal::JournalVersion::CURRENT,
         writer: store.writer_uuid(),
         base_root: head,
         base_seq: tree.seq + 1,

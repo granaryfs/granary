@@ -72,6 +72,7 @@ fn payload(location: &[u8], exec: u8, stage: u64, tag: u8, content: &[u8], size:
 fn journal_recreate_goldens_rejects_and_fuzz_seeds() {
     // Ids 1 to 4 were issued before this journal began.
     let h = JournalHeader {
+        version: granary_core::overlay_journal::JournalVersion::V1,
         writer: [17; 16],
         base_root: GrainId::of(b"base"),
         base_seq: 1,

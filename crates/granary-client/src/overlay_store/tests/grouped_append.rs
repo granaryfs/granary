@@ -24,9 +24,13 @@ impl Operation {
         }
     }
 
-    /// Whether it changes staged bytes of `abcdef` before its journal append.
-    fn overwrites(self) -> bool {
-        matches!(self, Self::Write(0..6, _))
+    /// The offset and bytes of a write starting inside `abcdef`.
+    /// Bytes within the file go after the append, while any extension goes before it.
+    fn overwrite(self) -> Option<(usize, &'static [u8])> {
+        match self {
+            Self::Write(offset @ 0..6, bytes) => Some((usize::try_from(offset).unwrap(), bytes)),
+            Self::Write(..) | Self::Truncate(_) => None,
+        }
     }
 }
 
@@ -70,6 +74,13 @@ pub(super) fn appended(before: &[u8], after: &[u8]) -> Vec<usize> {
     frames
 }
 
+/// Puts `bytes` into the staged file without a record.
+pub(super) fn write_staged(f: &Fixture, id: u64, offset: usize, bytes: &[u8]) {
+    f.io.mutate(&f.overlay.stage_path(id), |body| {
+        body[codec::STAGING_HEADER_LEN + offset..][..bytes.len()].copy_from_slice(bytes);
+    });
+}
+
 /// The file as a reader gets it, which is all that its staged file holds.
 pub(super) fn read(f: &mut Fixture, id: u64) -> Vec<u8> {
     let bytes = f
@@ -81,10 +92,11 @@ pub(super) fn read(f: &mut Fixture, id: u64) -> Vec<u8> {
     bytes
 }
 
-/// The whole group reaches the journal file in one write. The next start also
-/// gives the staged file the length that a stopped truncate had not set yet.
+/// The whole group reaches the journal file in one write. The next start gives
+/// the staged file the length that a stopped truncate had not set yet. It undoes
+/// an overwrite, whose bytes come after the append.
 #[test]
-fn a_kill_after_the_append_keeps_the_whole_operation() {
+fn a_kill_after_the_append_keeps_or_undoes_the_whole_operation() {
     let mut longest = 0;
     for synced in [false, true] {
         for (operation, count, content) in OPERATIONS {
@@ -105,6 +117,10 @@ fn a_kill_after_the_append_keeps_the_whole_operation() {
                 Operation::Write(..) => content.len(),
                 Operation::Truncate(_) => b"abcdef".len(),
             };
+            let (content, undone, bytes) = match operation.overwrite() {
+                Some((_, bytes)) => (&b"abcdef"[..], 1, bytes.len() as u64),
+                None => (content, 0, 0),
+            };
             assert_eq!(
                 (steps.iter().filter(|step| **step == write).count(), staged),
                 (1, length),
@@ -119,7 +135,7 @@ fn a_kill_after_the_append_keeps_the_whole_operation() {
                     summary.rolled_back_stages,
                     summary.rolled_back_bytes,
                 ),
-                (count, content, 0, 0),
+                (count, content, undone, bytes),
                 "{operation:?} synced={synced}"
             );
         }
@@ -182,9 +198,10 @@ fn a_grouped_append_is_accepted_as_a_replay_folds_it() {
 }
 
 /// A refused append, or one cut at the start, the middle and the end of each
-/// record, leaves the journal as it was. An overwrite has changed the staged
-/// bytes by then: the next start returns the file to its last durable content
-/// and reports it, or refuses if the bytes were acknowledged.
+/// record, leaves the journal and the file as they were. With `written` the
+/// staged bytes have changed without a record, as a power loss or an older
+/// version can leave them: the next start returns the file to its last durable
+/// content and reports it, or refuses if the bytes were acknowledged.
 #[test]
 fn a_refused_append_leaves_no_record_of_the_operation() {
     for synced in [false, true] {
@@ -201,8 +218,15 @@ fn a_refused_append_leaves_no_record_of_the_operation() {
             let partial = cuts
                 .into_iter()
                 .map(|cut| ("partial", FaultAction::Short(cut)));
-            for (phase, action) in [("before", FaultAction::Fail)].into_iter().chain(partial) {
-                let row = format!("{operation:?} synced={synced} {phase} {action:?}");
+            for ((phase, action), written) in [("before", FaultAction::Fail)]
+                .into_iter()
+                .chain(partial)
+                .flat_map(|stop| {
+                    let written = operation.overwrite().map(|bytes| (stop, Some(bytes)));
+                    std::iter::once((stop, None)).chain(written)
+                })
+            {
+                let row = format!("{operation:?} synced={synced} {phase} {action:?} {written:?}");
                 let (mut f, id, before) = started(synced);
                 let faults = f.overlay.fault_control();
                 faults.arm("overlay.journal.append", phase, 1, action);
@@ -215,14 +239,17 @@ fn a_refused_append_leaves_no_record_of_the_operation() {
                     (true, OverlayReadiness::Poisoned),
                     "{row}"
                 );
+                if let Some((offset, bytes)) = written {
+                    write_staged(&f, id, offset, bytes);
+                }
                 let start = f.reopen_after_kill(id).map_err(|error| error.to_string());
-                if synced && operation.overwrites() {
+                if synced && written.is_some() {
                     let refusal = "overlay refused: live extent mismatch";
                     assert_eq!(start, Err(refusal.to_owned()), "{row}");
                     continue;
                 }
                 start.unwrap();
-                let (content, stages, bytes): (&[u8], _, _) = if operation.overwrites() {
+                let (content, stages, bytes): (&[u8], _, _) = if written.is_some() {
                     (b"", 1, 6)
                 } else {
                     (b"abcdef", 0, 0)
@@ -243,15 +270,26 @@ fn a_refused_append_leaves_no_record_of_the_operation() {
 }
 
 /// A write gives the parts it keeps of a fsynced extent records of its own,
-/// newer than the fsync. If a refused overwrite changes such a part, the next
-/// start returns the file to the fsynced content, without the write between.
+/// newer than the fsync. A refused overwrite keeps them. If such a part changed
+/// without a record, the next start returns the file to the fsynced content,
+/// without the write between.
 #[test]
-fn a_refused_overwrite_of_a_kept_part_also_drops_the_write_before_it() {
+fn a_changed_kept_part_also_drops_the_write_before_it() {
+    check_kept_part(false, (b"abzzef", 0, 0));
+    check_kept_part(true, (b"abcdef", 1, 6));
+}
+
+/// Checks the content and the discarded stages and bytes after a refused
+/// overwrite of a kept part, which changed the staged file if `written`.
+fn check_kept_part(written: bool, expected: (&[u8], u64, u64)) {
     let (mut f, id, _) = started(true);
     Operation::Write(2, b"zz").run(&mut f, id).unwrap();
     let faults = f.overlay.fault_control();
     faults.arm("overlay.journal.append", "before", 1, FaultAction::Fail);
     assert!(Operation::Write(0, b"X").run(&mut f, id).is_err());
+    if written {
+        write_staged(&f, id, 0, b"X");
+    }
     f.reopen_after_kill(id).unwrap();
     let summary = f.overlay.summary();
     assert_eq!(
@@ -260,6 +298,6 @@ fn a_refused_overwrite_of_a_kept_part_also_drops_the_write_before_it() {
             summary.rolled_back_stages,
             summary.rolled_back_bytes,
         ),
-        (&b"abcdef"[..], 1, 6)
+        expected
     );
 }

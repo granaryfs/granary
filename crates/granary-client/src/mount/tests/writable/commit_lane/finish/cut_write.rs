@@ -5,6 +5,7 @@
 //! write calls a kernel request reaches, on a real disk, then the next start
 //! or `gran recover`.
 
+use super::interrupted_overwrite::rollbacks;
 use super::*;
 use granary_fuse::OverlayMutation as M;
 
@@ -28,6 +29,27 @@ pub(super) fn write(
         .map_err(|error| format!("{error:?}"))
 }
 
+/// Puts `bytes`, those of the write whose record is the last one in the journal,
+/// into its staged file. A mount writes bytes that replace others only after
+/// appending all the operation's records.
+pub(super) fn write_staged(stopped: &Stopped, bytes: &[u8]) {
+    let input = input(&stopped.tree, &stopped.paths);
+    let (_, records) = captured_records(&stopped.paths, &input);
+    let Some(Record::WriteExtent {
+        stage_id, offset, ..
+    }) = records.last()
+    else {
+        panic!("premise: {records:?}");
+    };
+    let path = overlay_area(&stopped.paths, &input)
+        .join("staging")
+        .join(format!("{stage_id:016x}"));
+    let mut body = std::fs::read(&path).unwrap();
+    let start = journal::STAGING_HEADER_LEN + usize::try_from(*offset).unwrap();
+    body[start..][..bytes.len()].copy_from_slice(bytes);
+    std::fs::write(&path, body).unwrap();
+}
+
 /// The published `f.txt` with `edits` written over it.
 fn edited(edits: &[(usize, &[u8])]) -> Vec<u8> {
     let mut bytes = FILE_CONTENT.to_vec();
@@ -37,12 +59,24 @@ fn edited(edits: &[(usize, &[u8])]) -> Vec<u8> {
     bytes
 }
 
+/// How far the second write gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// It completes.
+    Whole,
+    /// The journal has half of its records.
+    Cut,
+    /// The staged file also has its bytes already, as a power loss or an older
+    /// version can leave it.
+    CutAfterBytes,
+}
+
 /// `ABCDEF` is written into the published `f.txt` at 1, and with `owed` a
 /// commit lands it but does not replace the journal. Then `zz` is written at 3.
-/// With `cut` the process ends when the journal has half of that write's
-/// records. Returns what the next mount reads, after `gran recover` if asked,
-/// and the rollbacks that `gran recover` and the mount report.
-fn overwrite(cut: bool, owed: bool, recover: bool) -> (Vec<u8>, usize, usize) {
+/// The process ends there, or inside that write as `stop_at` says. Returns
+/// what the next mount reads, after `gran recover` if asked, and the rollback
+/// methods that `gran recover` and the mount report.
+fn overwrite(stop_at: Stop, owed: bool, recover: bool) -> (Vec<u8>, Vec<String>, Vec<String>) {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     let backend = fixture.ready.backend_for_test();
     let object = backend
@@ -58,7 +92,7 @@ fn overwrite(cut: bool, owed: bool, recover: bool) -> (Vec<u8>, usize, usize) {
             .arm("sync.commit", "before_replace", 1, crate::FaultAction::Fail);
         assert!(drive_commit(&fixture.engine, &fixture.runtime, &lane, 100).is_err());
     }
-    if cut {
+    if stop_at != Stop::Whole {
         fixture.faults.arm(
             "overlay.journal.append",
             "partial",
@@ -67,9 +101,15 @@ fn overwrite(cut: bool, owed: bool, recover: bool) -> (Vec<u8>, usize, usize) {
         );
     }
     let answer = write(&mut fixture, object, 3, b"zz");
-    assert_eq!(answer.is_err(), cut, "premise: {answer:?}");
+    assert_eq!(
+        answer.is_err(),
+        stop_at != Stop::Whole,
+        "premise: {answer:?}"
+    );
     let stopped = stop(fixture);
-    let rollbacks = |events: &Events| events.lines_of("overlay.stage_rolled_back").len();
+    if stop_at == Stop::CutAfterBytes {
+        write_staged(&stopped, b"zz");
+    }
     let recovery = Events::default();
     if recover {
         tracing::subscriber::with_default(recovery.subscriber(), || {
@@ -83,15 +123,38 @@ fn overwrite(cut: bool, owed: bool, recover: bool) -> (Vec<u8>, usize, usize) {
     (read, rollbacks(&recovery), rollbacks(&start))
 }
 
-/// A whole overwrite keeps both edits. A cut one returns the file to its
-/// published content, and the first process after it reports that.
+/// A whole overwrite keeps both edits. A cut one is undone, or returns the file
+/// to its published content if the bytes that it replaced are gone. The first
+/// process after it reports that.
+#[track_caller]
 fn check(owed: bool, recover: bool) {
     let whole = edited(&[(1, b"ABCDEF"), (3, b"zz")]);
-    assert_eq!(overwrite(false, owed, recover), (whole, 0, 0), "whole");
-    let published = edited(if owed { &[(1, b"ABCDEF")] } else { &[] });
-    let (read, recovery, start) = overwrite(true, owed, recover);
-    let reported = if recover { recovery } else { start };
-    assert_eq!((read, reported), (published, 1), "cut");
+    assert_eq!(
+        overwrite(Stop::Whole, owed, recover),
+        (whole, Vec::<String>::new(), Vec::<String>::new()),
+        "whole"
+    );
+    for stop_at in [Stop::Cut, Stop::CutAfterBytes] {
+        let kept: &[(usize, &[u8])] = if stop_at == Stop::CutAfterBytes && !owed {
+            &[]
+        } else {
+            &[(1, b"ABCDEF")]
+        };
+        let (read, recovery, start) = overwrite(stop_at, owed, recover);
+        let how = if stop_at == Stop::Cut {
+            "undone"
+        } else {
+            "rolled_back"
+        };
+        let (first, second) = if recover {
+            (recovery, start)
+        } else {
+            (start, recovery)
+        };
+        assert_eq!(read, edited(kept), "{stop_at:?}");
+        assert_eq!(first, [how], "{stop_at:?}");
+        assert!(second.is_empty(), "{stop_at:?}: {second:?}");
+    }
 }
 
 #[test]

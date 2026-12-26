@@ -680,6 +680,7 @@ impl<
                 RecoveryOutcome::NothingOwed
             }
         };
+        store.remove_interrupted_journal_temporary()?;
         super::preflight_residual(
             &mut store,
             self.transport,

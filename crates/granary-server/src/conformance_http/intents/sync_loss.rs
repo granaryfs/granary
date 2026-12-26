@@ -566,6 +566,7 @@ async fn recover_registered_tree(
     local
         .open_overlay(
             JournalHeader {
+                version: granary_core::overlay_journal::JournalVersion::CURRENT,
                 writer,
                 base_root: GrainId::of(&base_bytes),
                 base_seq: 1,
@@ -955,6 +956,7 @@ async fn recover_registered_tree(
         local
             .open_overlay(
                 JournalHeader {
+                    version: granary_core::overlay_journal::JournalVersion::CURRENT,
                     writer,
                     base_root: done.id,
                     base_seq: done.seq,
@@ -1478,6 +1480,7 @@ async fn start_writer(
     local
         .open_overlay(
             JournalHeader {
+                version: granary_core::overlay_journal::JournalVersion::CURRENT,
                 writer,
                 base_root: GrainId::of(base),
                 base_seq: doc.seq,

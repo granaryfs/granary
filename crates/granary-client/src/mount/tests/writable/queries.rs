@@ -2784,6 +2784,7 @@ fn writable_warm_replay_invalidates_mount_tokens_and_mediator_ranges_together() 
             entries.len()
         );
         let header = granary_core::overlay_journal::JournalHeader {
+            version: granary_core::overlay_journal::JournalVersion::CURRENT,
             writer: mediator.writer_uuid(),
             base_root: GrainId::of(&base),
             base_seq: tree.seq,

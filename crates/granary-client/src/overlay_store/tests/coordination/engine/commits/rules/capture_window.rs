@@ -21,6 +21,16 @@ enum Reopen {
     Refused(String),
 }
 
+/// The staging bytes that survive the last write, which replaces two bytes.
+#[derive(Clone, Copy, Debug)]
+enum Body {
+    Durable,
+    /// The bytes from before the write.
+    Lost,
+    /// One of the replaced bytes is neither the old nor the new one.
+    Damaged,
+}
+
 /// Join the captured extent to the numbered root and file read from the
 /// modeled publication peer. The identities are the journal's retained
 /// publication id and the submission's modeled request operation.
@@ -266,7 +276,7 @@ async fn reopen_after_cut(
     offset: u64,
     boundary: Boundary,
     held: bool,
-    lose_body: bool,
+    survives: Body,
 ) -> Reopen {
     let f = Fixture::new().await;
     let y = if start_published {
@@ -292,8 +302,12 @@ async fn reopen_after_cut(
     try_persist_content(&f)
         .unwrap_or_else(|error| panic!("{row}: persisting content failed: {error}"));
     published::settle_disk(&io);
-    if lose_body {
-        io.mutate_recovered(&stage, |durable| durable.clone_from(&body));
+    match survives {
+        Body::Durable => {}
+        Body::Lost => io.mutate_recovered(&stage, |durable| durable.clone_from(&body)),
+        Body::Damaged => io.mutate_recovered(&stage, |durable| {
+            durable[granary_core::overlay_journal::STAGING_HEADER_LEN] = b'?';
+        }),
     }
     let journal = io.recovered_bytes("journal").unwrap();
     let staging = io.recovered_bytes(&stage).unwrap();
@@ -349,19 +363,31 @@ async fn check_held_write(offset: u64) {
     let mut expected = Vec::new();
     for start_published in [false, true] {
         for boundary in [Boundary::LandedOwed, Boundary::Constructed] {
-            let row = format!("write at {offset}, published base {start_published}, {boundary:?}");
-            let got = reopen_after_cut(&row, start_published, offset, boundary, true, true).await;
-            outcomes.push((row.clone(), got));
-            expected.push((
-                row,
-                Reopen::Refused("overlay refused: live extent mismatch".to_owned()),
-            ));
+            for survives in [Body::Damaged, Body::Lost] {
+                let row = format!(
+                    "write at {offset}, published base {start_published}, {boundary:?}, {survives:?}"
+                );
+                let got =
+                    reopen_after_cut(&row, start_published, offset, boundary, true, survives).await;
+                outcomes.push((row.clone(), got));
+                let reopen = if matches!(survives, Body::Damaged) {
+                    Reopen::Refused("overlay refused: live extent mismatch".to_owned())
+                } else {
+                    let captured = if offset == 8 {
+                        "y-data-1WWWW"
+                    } else {
+                        "y-daWWWW"
+                    };
+                    Reopen::Opened(Some(captured.to_owned()), 0)
+                };
+                expected.push((row, reopen));
+            }
         }
     }
     assert_eq!(
         (outcomes.len(), outcomes),
-        (4, expected),
-        "write at {offset} during fsync must refuse after a boundary"
+        (8, expected),
+        "after a boundary, a lost last write is undone and a damaged captured byte refuses"
     );
 }
 
@@ -376,30 +402,38 @@ async fn overwrite_between_capture_and_record() {
 }
 
 #[tokio::test]
-async fn no_boundary_rolls_back() {
-    let row = "no boundary, lost write";
-    assert_eq!(
-        reopen_after_cut(row, false, 8, Boundary::None, true, true).await,
-        Reopen::Opened(Some("y-data-1".to_owned()), 1),
-        "{row}",
-    );
+async fn no_boundary_recovers() {
+    for (survives, content, rollbacks) in [
+        (Body::Damaged, "y-data-1", 1),
+        (Body::Lost, "y-data-1WWWW", 0),
+    ] {
+        let row = format!("no boundary, {survives:?}");
+        assert_eq!(
+            reopen_after_cut(&row, false, 8, Boundary::None, true, survives).await,
+            Reopen::Opened(Some(content.to_owned()), rollbacks),
+            "{row}",
+        );
+    }
 }
 
+/// Keeps the installed landing's bytes when the later write is undone.
 #[tokio::test]
 async fn installed_boundary_recovers_its_bytes() {
-    let row = "installed boundary, lost write";
-    assert_eq!(
-        reopen_after_cut(row, false, 8, Boundary::Installed, true, true).await,
-        Reopen::Opened(Some("y-data-1WWWW".to_owned()), 1),
-        "{row}",
-    );
+    for survives in [Body::Damaged, Body::Lost] {
+        let row = format!("installed boundary, {survives:?}");
+        assert_eq!(
+            reopen_after_cut(&row, false, 8, Boundary::Installed, true, survives).await,
+            Reopen::Opened(Some("y-data-1WWWW".to_owned()), 0),
+            "{row}",
+        );
+    }
 }
 
 #[tokio::test]
 async fn durable_body_reopens_without_rollback() {
     let row = "landed boundary, durable write";
     assert_eq!(
-        reopen_after_cut(row, false, 8, Boundary::LandedOwed, true, false).await,
+        reopen_after_cut(row, false, 8, Boundary::LandedOwed, true, Body::Durable).await,
         Reopen::Opened(Some("ZZdata-1WWWW".to_owned()), 0),
         "{row}",
     );
@@ -407,9 +441,9 @@ async fn durable_body_reopens_without_rollback() {
 
 #[tokio::test]
 async fn append_after_fsync_also_refuses() {
-    let row = "append after fsync, landed boundary, lost write";
+    let row = "append after fsync, landed boundary, damaged write";
     assert_eq!(
-        reopen_after_cut(row, false, 8, Boundary::LandedOwed, false, true).await,
+        reopen_after_cut(row, false, 8, Boundary::LandedOwed, false, Body::Damaged).await,
         Reopen::Refused("overlay refused: live extent mismatch".to_owned()),
         "{row}",
     );

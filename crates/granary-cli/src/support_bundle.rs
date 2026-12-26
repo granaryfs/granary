@@ -31,7 +31,7 @@ const _: () = assert!(
         && BUNDLE_METRICS_SCHEMA == 2
         && granary_client::CACHE_MARKER_VERSION == 1
         && cacheindex::VERSION == 1
-        && overlay_journal::VERSION == 1
+        && overlay_journal::JournalVersion::CURRENT.to_u16() == 2
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,7 +494,7 @@ pub(crate) fn writer_version() -> Result<BundleVersion, &'static str> {
         metrics_schema: BUNDLE_METRICS_SCHEMA,
         cache_marker_version: granary_client::CACHE_MARKER_VERSION,
         cache_index_version: cacheindex::VERSION,
-        overlay_journal_version: overlay_journal::VERSION,
+        overlay_journal_version: overlay_journal::JournalVersion::CURRENT.to_u16(),
     })
 }
 

@@ -24,7 +24,9 @@ mod residual_disposition;
 mod rollback;
 mod snapshot;
 mod sync_objects;
+mod undo;
 mod unmerged;
+mod upgrade;
 use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -601,6 +603,7 @@ pub(crate) fn capacity_warning(
 /// Builds an empty journal header for the overlay fixtures.
 pub(super) fn header() -> JournalHeader {
     JournalHeader {
+        version: granary_core::overlay_journal::JournalVersion::CURRENT,
         writer: [17; 16],
         base_root: grain(1),
         base_seq: 1,

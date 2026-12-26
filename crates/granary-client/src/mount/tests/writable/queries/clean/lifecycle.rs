@@ -78,6 +78,7 @@ fn spill_admission(route: Admission) {
                     .unwrap()
                     .unwrap();
                 let header = granary_core::overlay_journal::JournalHeader {
+                    version: granary_core::overlay_journal::JournalVersion::CURRENT,
                     writer: mediator.writer_uuid(),
                     base_root: GrainId::of(&base),
                     base_seq: fixture.tree.seq,

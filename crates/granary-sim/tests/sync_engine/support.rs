@@ -796,6 +796,7 @@ impl Fixture {
         local
             .open_overlay(
                 JournalHeader {
+                    version: granary_core::overlay_journal::JournalVersion::CURRENT,
                     writer: local.writer_uuid(),
                     base_root: GrainId::of(&base),
                     base_seq: 1,
@@ -893,6 +894,7 @@ impl Fixture {
         let doc = granary_core::root::decode_root(root).unwrap();
         let mut store = self.store.lock().unwrap();
         let header = JournalHeader {
+            version: granary_core::overlay_journal::JournalVersion::CURRENT,
             writer: store.writer_uuid(),
             base_root: GrainId::of(root),
             base_seq: doc.seq,
@@ -1255,6 +1257,7 @@ impl Fixture {
         local
             .open_overlay(
                 JournalHeader {
+                    version: granary_core::overlay_journal::JournalVersion::CURRENT,
                     writer: local.writer_uuid(),
                     base_root: GrainId::of(&base),
                     base_seq: 1,
@@ -1458,6 +1461,7 @@ impl Fixture {
         local
             .open_overlay(
                 JournalHeader {
+                    version: granary_core::overlay_journal::JournalVersion::CURRENT,
                     writer: local.writer_uuid(),
                     base_root: GrainId::of(&base),
                     base_seq: 1,

@@ -345,9 +345,8 @@ impl Walk<'_, '_> {
             Err(_) => return Err(FOREIGN.into()),
         }
         if journal.starts_with(&j::JOURNAL_MAGIC)
-            && journal
-                .get(8..10)
-                .is_some_and(|n| n != j::VERSION.to_be_bytes())
+            && let Some(version) = journal.get(8..10).and_then(|n| n.try_into().ok())
+            && j::JournalVersion::from_u16(u16::from_be_bytes(version)).is_none()
         {
             return Err(FOREIGN.into());
         }

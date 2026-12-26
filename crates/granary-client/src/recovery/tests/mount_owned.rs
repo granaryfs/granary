@@ -138,6 +138,7 @@ async fn generic_resume_refuses_an_open_mount_boundary_before_send() {
                 disk.create_directory(&path).unwrap();
             } else {
                 let header = JournalHeader {
+                    version: granary_core::overlay_journal::JournalVersion::CURRENT,
                     writer: retained.frozen.writer_identity,
                     base_root: GrainId::of(b"base"),
                     base_seq: 1,

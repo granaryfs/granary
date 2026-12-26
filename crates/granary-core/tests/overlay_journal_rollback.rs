@@ -29,6 +29,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn header() -> JournalHeader {
     JournalHeader {
+        version: granary_core::overlay_journal::JournalVersion::V1,
         writer: [17; 16],
         base_root: GrainId::of(b"base"),
         base_seq: 1,

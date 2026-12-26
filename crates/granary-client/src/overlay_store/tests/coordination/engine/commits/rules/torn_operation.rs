@@ -523,6 +523,7 @@ fn unjournaled_write_over_base_bytes_after_fsync() {
     });
 }
 
+/// A landing retires a newer header-only mark hidden by an earlier rollback.
 #[test]
 fn replacement_drops_a_mirrored_mark_hidden_by_rollback() {
     use granary_core::overlay_journal::{MarkState, STAGING_HEADER_LEN, StagingHeader};
@@ -536,6 +537,9 @@ fn replacement_drops_a_mirrored_mark_hidden_by_rollback() {
     let stage = format!("{y:016x}");
 
     published::write(&f, y, 4, b"+");
+    // The lost tail holds neither the final overwrite nor the byte it replaced.
+    // Only a rollback can restore the published checkpoint.
+    published::write(&f, y, 4, b"-");
     published::settle_disk(&f.io);
     f.io.mutate_recovered(&stage, |body| body.truncate(STAGING_HEADER_LEN + 4));
     let f = restart(&rt, f).unwrap();
