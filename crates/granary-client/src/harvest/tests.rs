@@ -19,6 +19,7 @@
 )]
 
 use super::*;
+use crate::fsguard::testutil::{remove_file, set_mode, symlink};
 
 struct ScratchDir(PathBuf);
 impl ScratchDir {
@@ -82,4 +83,155 @@ fn harvest_file_on_a_fifo_refuses_promptly_rather_than_hanging() {
         result.is_err(),
         "a FIFO must be refused, never opened as file content"
     );
+}
+
+/// A file moved from a folder not yet read into one already read is in
+/// neither listing. The walk refuses instead of returning a tree without it.
+#[test]
+fn a_file_moved_between_folders_during_the_walk_is_refused() {
+    /// Every file below the store's folder counts, also an unfinished one.
+    fn store_file_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    if entry.path().is_dir() {
+                        store_file_count(&entry.path())
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
+    }
+    // The first walk stores what it reads. If it stored `b/lib.so`, or saw the
+    // move while it looked at one folder or at that file, the move did not come
+    // between the two listings: that run shows nothing.
+    let result = (0..20).find_map(|_| {
+        let (source, store_dir) = (ScratchDir::new(), ScratchDir::new());
+        let store = Store::open(&store_dir.0).unwrap();
+        for dir in ["a", "b"] {
+            std::fs::create_dir(source.0.join(dir)).unwrap();
+        }
+        for i in 0..400 {
+            std::fs::write(source.0.join(format!("a/f{i:03}")), format!("content {i}")).unwrap();
+        }
+        std::fs::write(source.0.join("b/lib.so"), b"library").unwrap();
+        let before = store_file_count(&store_dir.0);
+        std::thread::scope(|scope| {
+            let walk = scope.spawn(|| harvest(&source.0, &store));
+            // The first stored file shows that `a` is listed.
+            while store_file_count(&store_dir.0) == before && !walk.is_finished() {}
+            std::fs::rename(source.0.join("b/lib.so"), source.0.join("a/lib.so")).unwrap();
+            match walk.join().unwrap() {
+                _ if store.has(&GrainId::of(b"library")) => None,
+                Err(HarvestError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(HarvestError::ChangedDuringHarvest { path }) if path != source.0 => None,
+                result => Some(result),
+            }
+        })
+    });
+    let result = result.expect("premise: a move during the walk");
+    assert!(
+        matches!(result, Err(HarvestError::ChangedDuringHarvest { .. })),
+        "{result:?}"
+    );
+}
+
+/// Waits until the file system gives a later time than it gave the files made
+/// so far, and panics if 5,000 looks do not show one. `probe` is a file outside
+/// their tree.
+#[track_caller]
+fn wait_for_clock_tick(probe: &Path) {
+    let touch = || {
+        std::fs::write(probe, b"probe").unwrap();
+        let metadata = std::fs::symlink_metadata(probe).unwrap();
+        (metadata.ctime(), metadata.ctime_nsec())
+    };
+    let first = touch();
+    let later = (0..5_000).any(|_| {
+        crate::overlay_test_support::block_for_test(std::time::Duration::from_millis(1));
+        touch() > first
+    });
+    assert!(later, "premise: the clock of the file system moves");
+}
+
+/// The metadata walk sees each single change, and an unchanged tree harvests
+/// to the same root twice.
+#[test]
+fn each_change_of_a_tree_changes_its_fingerprint() {
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 10] = [
+        ("move into another folder", |root| {
+            std::fs::rename(root.join("b/file"), root.join("a/moved")).unwrap();
+        }),
+        ("new file", |root| {
+            std::fs::write(root.join("b/new"), b"new").unwrap();
+        }),
+        ("deleted file", |root| remove_file(&root.join("b/file"))),
+        // The names and the files are the same again; only the folder's times differ.
+        ("new file deleted again", |root| {
+            std::fs::write(root.join("b/new"), b"new").unwrap();
+            remove_file(&root.join("b/new"));
+        }),
+        ("new empty folder", |root| {
+            std::fs::create_dir(root.join("a/empty")).unwrap();
+        }),
+        ("same length, old modification time", |root| {
+            let path = root.join("b/file");
+            let old = std::fs::symlink_metadata(&path).unwrap();
+            std::fs::write(&path, b"other").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(old.modified().unwrap()).unwrap();
+            let new = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(
+                (new.ino(), new.len(), new.modified().unwrap()),
+                (old.ino(), old.len(), old.modified().unwrap()),
+                "premise: only the status-change time can differ"
+            );
+        }),
+        ("execute bit", |root| {
+            let path = root.join("b/file");
+            set_mode(&path, 0o755);
+            let new = std::fs::symlink_metadata(&path).unwrap();
+            // The change also moves the status-change time, so look at the mode itself.
+            assert_eq!(entry_state(&new)[3], i128::from(new.mode()));
+        }),
+        ("other link target", |root| {
+            symlink(Path::new("b"), &root.join("new"));
+            std::fs::rename(root.join("new"), root.join("link")).unwrap();
+        }),
+        ("file replaced by a folder", |root| {
+            remove_file(&root.join("b/file"));
+            std::fs::create_dir(root.join("b/file")).unwrap();
+        }),
+        ("folder replaced", |root| {
+            std::fs::rename(root.join("a/sub"), root.join("old")).unwrap();
+            std::fs::create_dir(root.join("a/sub")).unwrap();
+            std::fs::rename(root.join("old/deep"), root.join("a/sub/deep")).unwrap();
+            std::fs::remove_dir(root.join("old")).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        let (source, store_dir) = (ScratchDir::new(), ScratchDir::new());
+        let store = Store::open(&store_dir.0).unwrap();
+        std::fs::create_dir_all(source.0.join("a/sub")).unwrap();
+        std::fs::create_dir(source.0.join("b")).unwrap();
+        std::fs::write(source.0.join("a/sub/deep"), b"deep").unwrap();
+        std::fs::write(source.0.join("b/file"), b"bytes").unwrap();
+        set_mode(&source.0.join("b/file"), 0o644);
+        symlink(Path::new("a"), &source.0.join("link"));
+
+        let (root, _) = harvest(&source.0, &store).unwrap();
+        assert_eq!(harvest(&source.0, &store).unwrap().0, root, "{what}");
+        let before = fingerprint_tree(&source.0).unwrap();
+        assert_eq!(fingerprint_tree(&source.0).unwrap(), before, "{what}");
+        wait_for_clock_tick(&store_dir.0.join("probe"));
+        change(&source.0);
+        assert_ne!(fingerprint_tree(&source.0).unwrap(), before, "{what}");
+    }
 }
