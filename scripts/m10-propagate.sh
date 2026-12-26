@@ -2854,20 +2854,10 @@ require_run_tools() {
 # excluded from the three-times-novel upload/download bounds; its one use (E7's cross-crate bound) bounds in the
 # direction the clocks move it, which is why that row states its direction.
 
-# The harness's own millisecond clock, validated the way `timeline_mark`
-# validates its stamp. A clock that reports a duration derived from an
-# unparsed string is a number with no units.
-now_ms() {
-  local out
-  out="$(date -u +%s%3N)" \
-    || die "the harness clock could not produce a millisecond stamp"
-  case "$out" in
-    ''|*[!0-9]*) die "the harness clock produced a non-numeric millisecond stamp: [$out]" ;;
-  esac
-  [ "${#out}" -le 16 ] \
-    || die "the harness clock produced a ${#out}-digit millisecond stamp; the harness will not do arithmetic on it"
-  printf '%s' "$out"
-}
+# `now_ms`, the harness's own millisecond clock, validated the way
+# `timeline_mark` validates its stamp. A clock that reports a duration derived
+# from an unparsed string is a number with no units.
+source "$REPO_ROOT/scripts/clock-ms.sh"
 
 # `sha256sum` over ONE file, with every way it could not be a digest refused.
 # The two clocks compare this against a value computed by a different process
