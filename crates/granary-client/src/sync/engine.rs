@@ -5,8 +5,8 @@
 //! Mount-less capture, acceptance, registration and ordered acknowledgement.
 
 use super::{
-    MonotonicClock, SyncObjectSelection, SyncProjectionQueue, SyncRuntime, TokioSyncRuntime,
-    VerifiedBase, accept_sync_projection, rechunk_captured,
+    MonotonicClock, RuntimeRng, SyncObjectSelection, SyncProjectionQueue, SyncRuntime,
+    TokioSyncRuntime, VerifiedBase, accept_sync_projection, rechunk_captured,
 };
 use crate::{
     CaptureCoverageInput, ClientMetrics, ContentSource, CoordinationError, DurableFile, HttpStore,
@@ -50,13 +50,6 @@ pub(crate) fn workspace_error(volume: &VolumeName, needed: u64, limit: u64) -> C
     .emit();
     crate::ClientEvent::workspace_exhausted(needed, limit).emit();
     refused("SyncWorkspaceExhausted")
-}
-
-struct RuntimeRng<'a, E>(&'a E);
-impl<E: SyncRuntime> granary_core::rng::Rng for RuntimeRng<'_, E> {
-    fn next_u64(&mut self) -> u64 {
-        self.0.random_u64()
-    }
 }
 
 fn payload_failure(error: CoordinationError) -> CoordinationError {

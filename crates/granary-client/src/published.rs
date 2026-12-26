@@ -132,7 +132,7 @@ pub struct PreviewPlan {
     pub shown_bytes: u64,
     /// The grains the preview would fetch, one range request each. Like
     /// every fetch in this crate, a request that fails transiently is
-    /// retried (at most four attempts in all), so this is the count of
+    /// retried (at most six attempts in all), so this is the count of
     /// grains, not a bound on attempts.
     pub grains: usize,
     /// The bytes those requests would transfer: the sum of each planned

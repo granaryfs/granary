@@ -150,7 +150,7 @@ class Determinism(unittest.TestCase):
 
     def test_shared_limits_and_helpers_match_the_load_generator(self):
         for name in ("FETCH_WINDOW", "FETCH_INFLIGHT_BYTES", "GRAIN_UNPACKED_MAX",
-                     "FRAME_COMP_MAX", "WINDOW_FLOOR", "UNAVAILABLE_RETRY_DELAY_S",
+                     "FRAME_COMP_MAX", "WINDOW_FLOOR", "UNAVAILABLE_RETRY_WAITS_S",
                      "DECLARED_MAX_EXTENT", "MAX_CONNECTIONS"):
             with self.subTest(limit=name):
                 self.assertEqual(getattr(model, name), getattr(loadgen, name))
@@ -613,7 +613,7 @@ class PermitPool(unittest.TestCase):
         self.assertEqual(g["permit_reads_shed"], 0)
         self.assertEqual(g["peak_completed_permit_reads_per_s"], 0)
 
-    def test_overload_sheds_and_each_want_is_polled_at_most_twice(self):
+    def test_overload_sheds_and_each_want_is_polled_at_most_three_times(self):
         attempts = Counter()
 
         class ObservedFleet(model.Fleet):
@@ -624,7 +624,7 @@ class PermitPool(unittest.TestCase):
 
         result = ObservedFleet(dict(SMALL, installed_clients=200, release="sync")).run()
         self.assertGreater(result["layers"]["granary"]["shed_503"], 0)
-        self.assertEqual(max(attempts.values()), 2)
+        self.assertEqual(max(attempts.values()), 3)
         self.assertLessEqual(result["granary"]["permit_wait_s"]["p99"],
                              model.PERMIT_WAIT_S)
 
@@ -872,15 +872,15 @@ class Fleet(unittest.TestCase):
 
     def test_client_outcomes_and_latency_samples_are_disjoint(self):
         result = run(installed_clients=24, mount=False, data_reads_per_client=4,
-                     release_window_s=0.0, horizon_s=11.0, backend_latency_s=2.0)
+                     release_window_s=0.0, horizon_s=18.0, backend_latency_s=2.0)
         c = result["clients"]
-        self.assertEqual(c["successful"], 10)
-        self.assertEqual(c["terminal_failed"], 12)
-        self.assertEqual(c["pending_at_horizon"], 2)
+        self.assertEqual(c["successful"], 6)
+        self.assertEqual(c["terminal_failed"], 11)
+        self.assertEqual(c["pending_at_horizon"], 7)
         self.assertEqual(c["active"], c["successful"] + c["terminal_failed"]
                          + c["pending_at_horizon"])
-        self.assertEqual(c["completion_s"]["p99"], 10.02631)
-        self.assertEqual(c["first_data_s"]["p99"], 10.02631)
+        self.assertEqual(c["completion_s"]["p99"], 6.02473)
+        self.assertEqual(c["first_data_s"]["p99"], 6.02473)
         g = result["granary"]
         self.assertGreater(g["permit_reads_shed"], 0)
         self.assertEqual(g["permit_reads_offered"], g["permit_reads_admitted"]
@@ -890,13 +890,13 @@ class Fleet(unittest.TestCase):
 
     def test_first_data_percentiles_exclude_unfinished_and_failed_clients(self):
         # Each horizon has a client with a range response later than every
-        # successful client's first response. It is pending at 11 s and a
-        # different client is terminally failed at 15 s.
-        for horizon, expected in ((11.0, 8.02552), (15.0, 10.02631)):
+        # successful client's first response. It is pending at 17 s, and one
+        # is terminally failed at 19 s.
+        for horizon in (17.0, 19.0):
             with self.subTest(horizon=horizon):
                 result = run(installed_clients=24, mount=False, data_reads_per_client=7,
                              release_window_s=0.0, horizon_s=horizon, backend_latency_s=2.0)
-                self.assertEqual(result["clients"]["first_data_s"]["p99"], expected)
+                self.assertEqual(result["clients"]["first_data_s"]["p99"], 4.02394)
 
     def test_warm_clients_with_no_change_fetch_no_data(self):
         result = run(client_warm_fraction=1.0, change_fraction=0.0, mount=False)
@@ -1254,7 +1254,7 @@ class TraceReplay(unittest.TestCase):
         client = result["layers"]["client"]
         self.assertEqual(result["clients"]["terminal_failed"], 9)
         self.assertEqual(result["clients"]["pending_at_horizon"], 0)
-        self.assertEqual((client["data_gets"], client["retries"]), (34, 9))
+        self.assertEqual((client["data_gets"], client["retries"]), (43, 18))
         self.assertEqual(client["head_checks"], 8)
 
     def test_failed_mount_skips_dependent_metadata(self):
@@ -1476,7 +1476,7 @@ class TraceReplay(unittest.TestCase):
         self.TRACE = self.trace_data(self.TRACE["origin_requests"]["first_run"],
                                      mount_preamble=[{"op": "get_meta", "bytes": 100}])
         result = self.run_trace(installed_clients=17, release_window_s=0.0,
-                                backend_latency_s=20.0, horizon_s=11.0)
+                                backend_latency_s=20.0, horizon_s=18.0)
         self.assertEqual(result["layers"]["client"]["data_gets"], 0)
         self.assertEqual(result["clients"]["terminal_failed"], 9)
         self.assertEqual(result["clients"]["pending_at_horizon"], 8)

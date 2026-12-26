@@ -3,7 +3,7 @@
 
 //! Unit tests for `crate::fetcher` — the windowed, budgeted,
 //! deduplicating grain fetcher: admission bounded by count and bytes,
-//! with AIMD backpressure and one delayed re-poll on `Unavailable`.
+//! with AIMD backpressure and delayed re-polls on `Unavailable`.
 //!
 //! Out-of-line: `granary-client`'s non-test artifact has other
 //! workspace crates depending on it (`granary-sim`,
@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::http_store::SEAM_DEADLINE_BASE;
 use crate::overlay_test_support::origin;
+
+mod busy;
 
 // ---------------------------------------------------------- fixtures
 
@@ -673,17 +675,17 @@ async fn a_structure_hint_does_not_cache_a_frame_one_byte_over_the_node_limit() 
     .await;
 }
 
-/// The second `Unavailable` IS the congestion signal, so the
+/// The last `Unavailable` IS the congestion signal, so the
 /// completion that surfaces it earns no +1 — the window stays at
-/// the halved value it forced.
-#[tokio::test]
-async fn a_second_unavailable_leaves_the_window_halved() {
+/// the value that the first one halved it to.
+#[tokio::test(start_paused = true)]
+async fn a_third_unavailable_leaves_the_window_halved() {
     let scratch = ScratchDir::new();
     let mut cache = fresh_cache(&scratch);
     let seam = CountingSeam::default();
     let digest = [0xA1; DIGEST_LEN];
-    let id = GrainId::of(b"shed twice, stay cautious");
-    seam.shed(2);
+    let id = GrainId::of(b"shed three times, stay cautious");
+    seam.shed(3);
 
     let mut fetch_state = FetchState::new().unwrap_or_else(|e| panic!("{e}"));
     let mut fetcher = Fetcher::new(&seam, &mut fetch_state);
@@ -706,9 +708,9 @@ async fn a_second_unavailable_leaves_the_window_halved() {
             results.get(&id),
             Some(Err(FetchError::Remote(RootStoreError::Unavailable { .. })))
         ),
-        "the second Unavailable surfaces"
+        "the third Unavailable surfaces"
     );
-    assert_eq!(fetcher.state.counters().origin_sheds, 2);
+    assert_eq!(fetcher.state.counters().origin_sheds, 3);
     assert_eq!(
         fetcher.state.window,
         FETCH_WINDOW / 2,
@@ -716,9 +718,9 @@ async fn a_second_unavailable_leaves_the_window_halved() {
     );
 }
 
-/// [`observe_response`] backs off and requests a bounded re-poll only
-/// on the first `Unavailable`. It counts a second shed without backing
-/// off again. `Elapsed` leaves the window unchanged and surfaces immediately.
+/// [`observe_response`] halves the window on a want's first `Unavailable`
+/// only, and requests a bounded re-poll until the last. `Elapsed` leaves the
+/// window unchanged and surfaces immediately.
 /// Other responses grow the window up to its cap.
 #[tokio::test]
 async fn an_elapsed_want_neither_repolls_nor_touches_the_window() {
@@ -832,7 +834,7 @@ async fn a_shed_at_the_floor_recovers_by_one() {
 /// `FetchState` lives on in the daemon across all of them. Prove
 /// that survival directly: shed through fetcher A over a shared
 /// `FetchState` so the window halves (reusing
-/// `a_second_unavailable_leaves_the_window_halved`'s two-shed-token
+/// `a_third_unavailable_leaves_the_window_halved`'s three-shed-token
 /// fixture, so the halved value is not itself regrown by the
 /// completion that produced it), drop fetcher A, build fetcher B
 /// over the SAME `FetchState`, and check the halved value is still
@@ -842,14 +844,14 @@ async fn a_shed_at_the_floor_recovers_by_one() {
 /// this module — both would still pass every single-`Fetcher` shed
 /// test above, because none of them ever builds a second `Fetcher`
 /// over one `FetchState`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_window_survives_a_fresh_fetcher_over_the_same_state() {
     let scratch = ScratchDir::new();
     let mut cache = fresh_cache(&scratch);
     let seam = CountingSeam::default();
     let digest = [0xB4; DIGEST_LEN];
     let id = GrainId::of(b"the window outlives the fetcher that halved it");
-    seam.shed(2);
+    seam.shed(3);
 
     let mut fetch_state = FetchState::new().unwrap_or_else(|e| panic!("{e}"));
 
@@ -874,7 +876,7 @@ async fn the_window_survives_a_fresh_fetcher_over_the_same_state() {
                 results.get(&id),
                 Some(Err(FetchError::Remote(RootStoreError::Unavailable { .. })))
             ),
-            "two shed tokens must surface as the second Unavailable, got {:?}",
+            "three shed tokens must surface as the third Unavailable, got {:?}",
             results.get(&id)
         );
         assert_eq!(
@@ -1792,15 +1794,15 @@ async fn a_meta_want_rides_the_same_backpressure() {
     );
 }
 
-#[tokio::test]
-async fn a_second_unavailable_surfaces() {
+#[tokio::test(start_paused = true)]
+async fn a_third_unavailable_surfaces() {
     let scratch = ScratchDir::new();
     let mut cache = fresh_cache(&scratch);
     let seam = CountingSeam::default();
     let digest = [0x99; DIGEST_LEN];
     let id = GrainId::of(b"never completes");
-    // Both the first attempt AND the one re-poll are shed.
-    seam.shed(2);
+    // The first attempt AND both re-polls are shed.
+    seam.shed(3);
 
     let mut fetch_state = FetchState::new().unwrap_or_else(|e| panic!("{e}"));
     let mut fetcher = Fetcher::new(&seam, &mut fetch_state);
@@ -1822,12 +1824,12 @@ async fn a_second_unavailable_surfaces() {
         Some(Err(FetchError::Remote(RootStoreError::Unavailable { operation, .. }))) => {
             assert_eq!(*operation, "GET bin");
         }
-        other => panic!("expected a second Unavailable to surface, got {other:?}"),
+        other => panic!("expected a third Unavailable to surface, got {other:?}"),
     }
     assert_eq!(
         seam.bin_call_count(&digest),
-        2,
-        "no third attempt after a second Unavailable"
+        3,
+        "no fourth attempt after a third Unavailable"
     );
 }
 

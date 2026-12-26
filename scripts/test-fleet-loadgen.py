@@ -396,7 +396,7 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
             closed = asyncio.Event()
             writer.close = closed.set
             with (self.subTest(status=status, size=size), patch.object(loadgen, "tls_context"),
-                  patch.object(loadgen, "UNAVAILABLE_RETRY_DELAY_S", 0.01),
+                  patch.object(loadgen, "UNAVAILABLE_RETRY_WAITS_S", ((0.01, 0.01),) * 2),
                   patch.object(asyncio, "open_connection",
                                side_effect=[streams(FULL_AT_ZERO), (reader, writer),
                                             streams(FULL_AT_ZERO)]),
@@ -865,22 +865,22 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
             calls += 1
             if calls == 1:
                 return 206, length
-            if calls in (2, 34):
+            if calls in (2, 34, 35):
                 return 429, 0
             if calls <= 9:
                 return 206, length
             await asyncio.Future()
 
         with (patch.object(loadgen, "tls_context"),
-              patch.object(loadgen, "UNAVAILABLE_RETRY_DELAY_S", 0.02),
+              patch.object(loadgen, "UNAVAILABLE_RETRY_WAITS_S", ((0.02, 0.02),) * 2),
               patch.object(loadgen.Conn, "get_range", respond), redirect_stdout(io.StringIO())):
             (row,), records = await loadgen.fetchers(load_args(wants=33))
         self.assertEqual([(r["want"], r["attempt"]) for r in records if r["status"] == 429],
-                         [(0, 0), (0, 1)])
+                         [(0, 0), (0, 1), (0, 2)])
         self.assertNotIn(32, [r["want"] for r in records])
         self.assertEqual(row["failed_reads"], 1)
         self.assertEqual(row["shed_503"], 0)
-        self.assertEqual(row["other_errors"], 2)
+        self.assertEqual(row["other_errors"], 3)
 
     async def test_transport_failure_grows_reduced_window(self):
         await self.check_window_growth(transport=True)
@@ -960,7 +960,10 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(closed), set(calls))
 
     async def test_fetcher_timeout_keeps_attempts_and_awaits_child_cleanup(self):
-        with self.stalled_requests((206, 206, 503), yield_on_cancel=True) as (calls, canceled, closed):
+        # The refused want waits past the end of the run.
+        with (self.stalled_requests((206, 206, 503), yield_on_cancel=True)
+              as (calls, canceled, closed),
+              patch.object(loadgen, "UNAVAILABLE_RETRY_WAITS_S", ((1, 1),) * 2)):
             try:
                 (summary,), records = await loadgen.fetchers(load_args())
             except asyncio.TimeoutError:
@@ -983,7 +986,7 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(set(calls), set(closed))
         self.assertEqual(len(set(closed)), 33)
 
-    async def test_fetcher_counts_a_second_unavailable_as_one_failed_want(self):
+    async def test_fetcher_counts_a_third_unavailable_as_one_failed_want(self):
         calls = []
 
         async def get_range(conn, path, first, length):
@@ -991,13 +994,15 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
             return (206, length) if len(calls) == 1 else (503, 0)
 
         with (patch.object(loadgen, "tls_context"),
-              patch.object(loadgen, "UNAVAILABLE_RETRY_DELAY_S", 0.02),
+              patch.object(loadgen, "UNAVAILABLE_RETRY_WAITS_S", ((0.02, 0.02), (0.05, 0.05))),
               patch.object(loadgen.Conn, "get_range", get_range),
               redirect_stdout(io.StringIO())):
             (summary,), records = await loadgen.fetchers(load_args(wants=1, max_run_s=1))
 
-        self.assertEqual([(r["attempt"], r["status"]) for r in records], [(0, 503), (1, 503)])
+        self.assertEqual([(r["attempt"], r["status"]) for r in records],
+                         [(0, 503), (1, 503), (2, 503)])
         self.assertGreaterEqual(calls[2] - calls[1], 0.02)
+        self.assertGreaterEqual(calls[3] - calls[2], 0.05)
         self.assertEqual(summary["failed_reads"], 1)
         self.assertEqual(summary.get("completed_wants"), 1)
         self.assertEqual(summary.get("pending_wants"), 0)
