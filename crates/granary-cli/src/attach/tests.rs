@@ -3590,152 +3590,6 @@ fn write_cache_close_slot_recovers_a_poisoned_mutex() {
     );
 }
 
-// -------------------------- Signal readiness: two reports or disconnection
-
-/// The ordinary case: both signal threads report readiness, and
-/// `await_signal_readiness` returns having consumed exactly the two
-/// reports — nothing left buffered in the channel.
-#[test]
-fn await_signal_readiness_returns_after_two_reports() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    tx.send(()).unwrap_or_else(|e| panic!("{e}"));
-    tx.send(()).unwrap_or_else(|e| panic!("{e}"));
-    await_signal_readiness(&rx);
-    // `tx` is kept alive past the call (not dropped) so `try_recv`'s
-    // `Empty` means what it says: nothing left buffered, senders
-    // still live — an all-senders-dropped empty channel answers
-    // `Disconnected` instead, which would conflate "drained cleanly"
-    // with "the other end went away".
-    assert_eq!(
-        rx.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Empty),
-        "exactly two reports must be consumed, no more"
-    );
-    drop(tx);
-}
-
-/// >>> THE REPORTING THREAD MUST RELEASE ITS SENDER BEFORE IT PARKS. <<<
-///
-/// `await_signal_readiness` reads exactly twice and treats `Err` as "a report
-/// will never come". `Err` arrives only when EVERY `Sender` is gone — so if
-/// the thread that DID report is still holding its clone while parked in
-/// `block_on`, a sibling that dies before reporting leaves one live sender
-/// behind one buffered report, and the second `recv()` blocks.
-///
-/// REPRODUCED before this test was written, with the shipped function copied
-/// verbatim into a standalone program and a watchdog: "winner reports and
-/// PARKS; loser dies before sending" never returns, while "every sender
-/// dropped" does. The older test below models the second and cannot reach the
-/// first.
-///
-/// This asserts the OWNERSHIP property synchronously, from inside the wait
-/// itself, so there is no race and no timeout-shaped kill: the wait future is
-/// polled only after `report_then_wait` has sent AND dropped, so a second
-/// `try_recv` must see `Disconnected`. Without the drop it sees `Empty`.
-#[test]
-fn report_then_wait_releases_its_sender_before_it_starts_waiting() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    // No `enable_all()`: this future does one send, one drop and a body that is ready
-    // on its first poll. No IO, no timer, no signal — matching the drivers to what is
-    // exercised is the same claim the doc above makes about having no timeout.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"));
-    rt.block_on(super::report_then_wait(tx, async {
-        assert_eq!(
-            rx.try_recv(),
-            Ok(()),
-            "the report must be buffered and readable"
-        );
-        assert_eq!(
-            rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected),
-            "the reporting thread must have RELEASED its sender before waiting; while it holds \
-             one, a sibling that dies before reporting cannot disconnect the channel and \
-             await_signal_readiness blocks on its second read"
-        );
-    }));
-}
-
-/// >>> THE PROPERTY `report_then_wait` CLAIMS, COMPOSED END TO END. <<<
-///
-/// The row above asserts one instant of ownership from inside the wait, which
-/// is a PROXY. This puts the three real pieces together: a thread that reports
-/// through [`super::report_then_wait`] and then waits on a future that never
-/// completes, a sibling clone dropped without ever sending, and
-/// `await_signal_readiness` — which must RETURN.
-///
-/// Without the release this blocks forever. A refactor that re-parks a
-/// reporting thread while it still holds its sender fails the proxy above
-/// at once (its second `try_recv` sees `Empty`, not `Disconnected`) and
-/// hangs this row until nextest's timeout kills it.
-///
-/// It is deterministic: the reporting thread's send happens before
-/// `report_then_wait` returns its future at all, so by the time `sibling` is
-/// dropped the only question is whether the reporter released its clone.
-#[test]
-fn await_signal_readiness_returns_when_a_reporter_waits_and_its_sibling_dies() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let sibling = tx.clone();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"));
-    let parked = std::thread::spawn(move || {
-        // `pending()` never completes: this thread is the one that reports and then
-        // waits for a signal that never comes, exactly like the losing signal thread.
-        rt.block_on(super::report_then_wait(tx, std::future::pending::<()>()));
-    });
-    drop(sibling); // the thread that died before it could report
-    await_signal_readiness(&rx); // must RETURN; an unreleased sender blocks it here
-    drop(parked); // it is still parked, and the process would end it — as in production
-}
-
-/// A producer thread that ends
-/// WITHOUT ever reporting — the shape a panic before the first send
-/// would take — must not hang the wait. `recv()` on an
-/// all-senders-dropped channel returns `Err` immediately (no timing
-/// dependency), which is the deterministic mechanism this test
-/// exercises directly: one real report arrives, the second sender is
-/// dropped without ever sending, and `await_signal_readiness` must
-/// still return.
-#[test]
-fn await_signal_readiness_does_not_hang_when_a_report_never_arrives() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let never_reports = tx.clone();
-    tx.send(()).unwrap_or_else(|e| panic!("{e}"));
-    drop(tx);
-    drop(never_reports); // the thread that died pre-send
-    // The `drop(tx)` above is a FAITHFUL model now and was not always: until
-    // `report_then_wait` landed, the thread that DID report kept its sender while
-    // parked, so one sender stayed alive and this row could not be reached in
-    // production. It is reachable because the reporter releases its clone; the row
-    // that holds that open is
-    // `await_signal_readiness_returns_when_a_reporter_waits_and_its_sibling_dies`.
-    await_signal_readiness(&rx); // must return, not hang
-}
-
-/// The loop bound is exactly two, not "keep reading until the
-/// channel closes" — proven by keeping a THIRD sender alive past the
-/// two real reports. The third sender is synthetic: it never sends
-/// and stays alive to make a third receive block. If
-/// `await_signal_readiness` read a third time here, this call would
-/// block forever, since `_still_parked` never sends and is never
-/// dropped until the test function returns. **This is a
-/// timeout-shaped kill, not an assertion**: returning at all is the
-/// proof, and nextest's own per-test timeout is what would end this
-/// test on a regression that reads too many times — flagged per this
-/// round's own rule, since a hang-shaped property has no
-/// non-blocking proof available without extra tooling this crate
-/// does not depend on.
-#[test]
-fn await_signal_readiness_reads_no_more_than_two_reports() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _still_parked = tx.clone();
-    tx.send(()).unwrap_or_else(|e| panic!("{e}"));
-    tx.send(()).unwrap_or_else(|e| panic!("{e}"));
-    await_signal_readiness(&rx);
-}
-
 /// Native mounts reach preflight with or without an explicit foreground switch.
 #[test]
 fn native_mount_reaches_preflight_with_or_without_foreground() {
@@ -4983,52 +4837,6 @@ fn outcome_guard_sends_exactly_one_outcome() {
     );
 }
 
-/// A scripted signal stream of three deliveries, then its end: each is
-/// sent, in order, and the count says so. A coordinator that is gone stops
-/// the forwarding at the first delivery. Forwarding only the first sends
-/// one.
-/// A signal stream that delivers `deliveries` times, then ends, counting
-/// its polls in `polls`.
-fn scripted(
-    deliveries: usize,
-    polls: &std::sync::atomic::AtomicUsize,
-) -> impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<Option<()>> + '_ {
-    move |_| {
-        let polled = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        std::task::Poll::Ready((polled < deliveries).then_some(()))
-    }
-}
-
-#[test]
-fn forward_signals_sends_every_delivery() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let polls = std::sync::atomic::AtomicUsize::new(0);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let sent = runtime.block_on(forward_signals(scripted(3, &polls), tx, "SIGTERM"));
-    let received: Vec<Exit> = rx.try_iter().collect();
-    let gone_polls = std::sync::atomic::AtomicUsize::new(0);
-    let (tx, rx) = std::sync::mpsc::channel();
-    drop(rx);
-    let gone = runtime.block_on(forward_signals(
-        scripted(usize::MAX, &gone_polls),
-        tx,
-        "SIGINT",
-    ));
-    assert_eq!(
-        (
-            sent,
-            received,
-            polls.into_inner(),
-            gone,
-            gone_polls.into_inner()
-        ),
-        (3, vec![Exit::Signal("SIGTERM"); 3], 4, 0, 1),
-        "(sent, received, polls, sent with the coordinator gone, its polls)"
-    );
-}
-
 /// With no engine and only a signal, the unmount runs before the join, and
 /// the join follows the session end the unmount brings, never the unmount
 /// itself. `detach` does not run: the plain unmount succeeded.
@@ -5572,73 +5380,6 @@ fn shutdown_status_lines() {
     assert_eq!(cases, 9);
 }
 
-/// A handled-failure arm must RELEASE its readiness sender before it
-/// runs its diagnostic, and the three candidate orderings are distinguished
-/// from inside the diagnostic itself.
-///
-/// **This is the decisive portable regression, and it needs no watchdog, no
-/// timeout and no scheduling assumption.** The production arms are Linux-only
-/// and this host cannot run them; what it CAN run is the one function all four
-/// arms funnel through, with the diagnostic injected. A sibling sender is
-/// dropped without reporting first, so at the moment the diagnostic begins:
-///
-/// | ordering | what fails |
-/// |---|---|
-/// | diagnostic BEFORE send (the shipped bug) | the report is not buffered yet |
-/// | send, keep the sender, then diagnostic | the channel is not disconnected |
-/// | send, DROP, then diagnostic | neither — both hold |
-///
-/// The middle row is the one that matters: reporting first is the obvious fix
-/// and it is not sufficient, because a thread that has reported and still
-/// holds its clone keeps the channel connected, so a sibling dying pre-report
-/// disconnects nothing and `await_signal_readiness`'s second read blocks —
-/// which is the very hang `report_then_wait` exists to close.
-#[test]
-fn report_failure_then_releases_its_sender_before_the_diagnostic_runs() {
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
-    let sibling = tx.clone();
-    // The sibling DIES before reporting, which is the condition
-    // `await_signal_readiness` has to detect.
-    drop(sibling);
-
-    let mut ran = false;
-    report_failure_then(tx, || {
-        ran = true;
-        assert_eq!(
-            rx.try_recv(),
-            Ok(()),
-            "the decided outcome must already be buffered when the diagnostic starts — a \
-             diagnostic that blocks before the send is the shipped hang"
-        );
-        assert_eq!(
-            rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected),
-            "and this arm's own sender must already be RELEASED, or a blocked diagnostic keeps \
-             the channel connected and a sibling's pre-report death stays invisible"
-        );
-    });
-    assert!(
-        ran,
-        "the diagnostic must run — a fix that swallows it is not a fix"
-    );
-}
-
-/// The other half, and without it the row above is satisfied by a
-/// `report_failure_then` that reports and never returns: the caller's own
-/// `return` must still be reached, and nothing may be left in the channel
-/// beyond the single decided outcome.
-#[test]
-fn report_failure_then_sends_exactly_one_report() {
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
-    report_failure_then(tx, || {});
-    assert_eq!(rx.try_recv(), Ok(()));
-    assert_eq!(
-        rx.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Disconnected),
-        "exactly one report, and the sender gone with it"
-    );
-}
-
 #[test]
 fn native_writable_opt_in_and_read_only_argument_matrix() {
     let key = root_key_str();
@@ -5933,6 +5674,9 @@ struct LiveBackend {
     boundary: Option<std::sync::Arc<dyn granary_fuse::ViewBoundary>>,
     /// How long its shutdown takes, as a cache close that compacts would.
     close_delay: std::time::Duration,
+    /// Hold the cache close until the fixture writes `close.go` here.
+    #[cfg(target_os = "linux")]
+    close_gate: Option<PathBuf>,
 }
 impl SupportBackend for LiveBackend {
     fn bundle_cache(&self) -> Result<BundleCache, BundleRefusal> {
@@ -6273,7 +6017,20 @@ impl granary_fuse::MountBackend for LiveBackend {
     fn view_boundary(&self) -> Option<std::sync::Arc<dyn granary_fuse::ViewBoundary>> {
         self.boundary.clone()
     }
+    /// Simulates a cache close that takes time or waits for the fixture.
     fn shutdown(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if let Some(directory) = &self.close_gate {
+            std::fs::write(directory.join("closing"), b"").unwrap();
+            let go = directory.join("close.go");
+            for _ in 0..3000 {
+                if go.try_exists().unwrap() {
+                    return Ok(());
+                }
+                pause(std::time::Duration::from_millis(10));
+            }
+            panic!("the fixture did not release the cache close");
+        }
         pause(self.close_delay);
         Ok(())
     }
@@ -6883,10 +6640,10 @@ fn contention_rate_help_belongs_to_writable_opt_in() {
 #[cfg(target_os = "linux")]
 mod daemon_linux;
 
-/// Builds a command that runs this test binary with the SIGHUP state that the
-/// three words of `signal_state.py` name.
+/// Builds a command that runs this test binary with the signal state that the
+/// four words of `signal_state.py` name.
 #[cfg(target_os = "linux")]
-pub(super) fn signal_state_command(state: [&str; 3]) -> std::process::Command {
+pub(super) fn signal_state_command(state: [&str; 4]) -> std::process::Command {
     // Its program is the descriptor that it opens as its standard input, so
     // that a binary that is replaced meanwhile still runs. The script passes
     // the descriptor on.

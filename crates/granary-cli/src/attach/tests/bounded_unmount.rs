@@ -174,7 +174,7 @@ fn bounded_unmount_child() {
     };
     // `main` does this for a real mount, which refuses to start without it.
     #[cfg(target_os = "linux")]
-    hangup::watch().unwrap();
+    stop_signals::watch().unwrap();
     let values = config(&root);
     let captured = Captured::default();
     let subscriber = granary_client::closed_subscriber_with_paths(

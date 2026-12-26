@@ -53,7 +53,7 @@ UNSAFE_LICENSED_CRATES=(
   "granary-artifact-distribution:1" # publisher sigaction
   "granary-client:15"       # cache x3, Apple extended ACL x1, descriptor-relative archive no-replace rename x2 (Linux syscall/macOS renameatx_np), rewound DirStream adapter x1, listing functions x2, verifier listing calls x3, fixture listing calls x2, unmerged DirStream adapter x1
   "granary-dir-stream:7"    # reader x1 (lib.rs); fixture stream opener x1, fd identity probe x1, raw d_type oracle x1, refill/refusal/offset tests x3 (tests.rs)
-  "granary-cli:15"          # the process-credential/set-ID-taint snapshot, ten terminal sites in command/explore/tty.rs, and four in signals.rs, which tty.rs and attach/hangup.rs share: signal set, thread mask, wait, send
+  "granary-cli:15"          # the process-credential/set-ID-taint snapshot, ten terminal sites in command/explore/tty.rs, and four in signals.rs, which tty.rs and attach/stop_signals.rs share: signal set, thread mask, wait, send
 )
 
 # An EMPTY table is a refusal, not a run. Under `set -u` on bash 3.2 — the

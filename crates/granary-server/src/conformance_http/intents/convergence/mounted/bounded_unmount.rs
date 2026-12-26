@@ -5,6 +5,7 @@
 
 use super::*;
 use granary_core::retained_submission::Scope;
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, ExitStatus};
 
@@ -220,10 +221,12 @@ impl Client {
         }
     }
 
+    /// Starts the fixture with SIGTERM blocked in the child.
     fn start(inputs: &Inputs) -> Self {
         let binary = std::env::var_os(CHILD_BINARY)
             .unwrap_or_else(|| panic!("{CHILD_BINARY} must name the staged CLI libtest"));
-        let child = Command::new(binary)
+        let mut command = Command::new(binary);
+        command
             .args([
                 "--exact",
                 CHILD_TEST,
@@ -233,10 +236,15 @@ impl Client {
             ])
             .env(CHILD_ENV, &inputs.root)
             .stdout(std::fs::File::create(inputs.root.join("stdout")).unwrap())
-            .stderr(std::fs::File::create(inputs.root.join("stderr")).unwrap())
-            .spawn()
+            .stderr(std::fs::File::create(inputs.root.join("stderr")).unwrap());
+        // The real command blocks SIGTERM before its first thread. The libtest
+        // has one before the child row runs, so it inherits SIGTERM blocked.
+        let previous = SigSet::from(Signal::SIGTERM)
+            .thread_swap_mask(SigmaskHow::SIG_BLOCK)
             .unwrap();
-        Self::own(child, &inputs.root)
+        let child = command.spawn();
+        previous.thread_set_mask().unwrap();
+        Self::own(child.unwrap(), &inputs.root)
     }
 
     fn diagnostics(&self) -> String {
@@ -321,7 +329,7 @@ fn trigger(ending: Ending, inputs: &Inputs, pid: u32) -> Option<Client> {
         Ending::Signal => {
             nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap()),
-                nix::sys::signal::Signal::SIGTERM,
+                Signal::SIGTERM,
             )
             .unwrap();
             None

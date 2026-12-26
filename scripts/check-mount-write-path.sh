@@ -12,8 +12,8 @@
 #   command/addon.rs: the add-on dispatch, which execs only an installed sibling;
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
-#   attach/hangup.rs: what SIGHUP does before and during a mount;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
+#   attach/stop_signals.rs: what a stop signal does before and during a mount;
 #   signals.rs: signal mask, taking and sending, shared with the explore console;
 #   admission.rs: process credentials and set-ID refusal;
 #   sink.rs: the protected writer and its destination worker;
@@ -84,8 +84,7 @@ PRODUCTION = {
     "attach/control/service.rs",
     "attach/control/support.rs",
     "attach/control/transport.rs",
-    "attach/hangup.rs",
-    "attach/metrics_export.rs",
+    "attach/metrics_export.rs", "attach/stop_signals.rs",
     "command.rs", "command/addon.rs", "command/completion.rs", "command/explore.rs",
     "command/explore/details.rs", "command/explore/revision.rs",
     "command/explore/revision/preview.rs", "command/explore/revision/reader.rs",
@@ -118,10 +117,10 @@ TESTS = {
     "attach/control/service/tests.rs",
     "attach/control/support/tests.rs",
     "attach/control/transport/tests.rs",
-    "attach/hangup/tests.rs", "attach/hangup/tests/process.rs",
     "attach/metrics_export/tests.rs",
+    "attach/stop_signals/tests.rs", "attach/stop_signals/tests/process.rs",
 
-    "tests.rs", "tests/tokio_signal_feature.rs", "attach/tests.rs", "support_bundle/tests.rs",
+    "tests.rs", "attach/tests.rs", "support_bundle/tests.rs",
     "attach/tests/daemon_linux.rs", "attach/tests/bounded_unmount.rs", "attach/mount_table/tests.rs", "admission/tests.rs", "sink/tests.rs",
     "keys/tests.rs", "path_separation/tests.rs", "publish_config/tests.rs",
     "terminal/tests.rs", "signals/tests.rs", "publication/tests.rs", "publication_report/tests.rs", "recover/tests.rs", "recover/cut_files/tests.rs",
@@ -155,7 +154,7 @@ REQUIRED = {
     "attach/control/service.rs": {"serve", "Control::start", "Control::finish"},
     "attach/control/support.rs": {"answer", "request", "serve", "Support::start"},
     "attach/control/transport.rs": {"allocate_body"},
-    "attach/hangup.rs": {"watch", "arm", "follow", "act", "end", "lock_route", "read_status", "holds_hangup"},
+    "attach/stop_signals.rs": {"watch", "arm", "arm_with_helper_timeout", "set_helper_wait", "now", "HelperWait::start", "follow", "act", "end", "lock_route", "read_status", "mask_of", "holds"},
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
     "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information"},
     "command/addon.rs": {"executable", "invoke"},
@@ -166,7 +165,7 @@ REQUIRED = {
                 "write_wire_snapshot_if_requested"},
     "attach.rs": {"mount_attempt_with_credentials", "run_fuse_daemon", "cmd_mount",
                   "emit_breakage_banner", "parse_mount", "parse_mount_gran",
-                  "mount_preflight", "run_coordinator"},
+                  "mount_preflight", "run_coordinator", "into_inner"},
     # The preflight entry has separate platform definitions. Anchor its
     # unique bounded-reader helper instead; every definition is still scanned.
     "attach/mount_table.rs": {"read_bounded", "still_mounted_via_findmnt"},

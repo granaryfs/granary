@@ -236,13 +236,13 @@ fn main() -> ExitCode {
         return exit;
     }
     // Before the sink's worker, the first thread a mount starts: every thread
-    // and helper of the mount must inherit the blocked SIGHUP.
+    // and helper of the mount must inherit the blocked stop signals.
     #[cfg(target_os = "linux")]
     if (mount_gran || args.first().is_some_and(|verb| verb == "mount"))
-        && let Err(error) = attach::hangup::watch()
+        && let Err(error) = attach::stop_signals::watch()
     {
         terminal::write_line(format_args!(
-            "gran mount: nothing was mounted, because SIGHUP cannot be handled: {error}"
+            "gran mount: nothing was mounted, because SIGHUP, SIGINT and SIGTERM cannot be handled: {error}"
         ));
         return ExitCode::FAILURE;
     }
