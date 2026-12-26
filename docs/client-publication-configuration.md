@@ -97,6 +97,13 @@ refuses. Resolution errors refuse. This check repeats at the harvest boundary;
 it protects a replacement key renamed to the configured pathname. Resume and
 abandonment do not inspect the source.
 
+The source must not change while `gran publish` reads it. After the read, a second
+walk compares the names and metadata of the whole tree with what was read. A
+difference stops the publication before anything is uploaded; run the same command
+again when no program writes there. If other programs always write to the folder,
+publish a snapshot of it. A change that leaves the same metadata is not noticed,
+such as a write of the same length within one clock tick of the file system.
+
 ## Signing seed for publication
 
 The publisher needs read and search permission on the directory containing

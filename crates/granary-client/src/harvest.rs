@@ -7,11 +7,11 @@
 //! into the local store. Deterministic: same tree bytes → same root.
 
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirEntryExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use granary_core::hash::GrainId;
+use granary_core::hash::{GrainId, GrainIdHasher, HashAlgorithm};
 use granary_core::manifest::{
     self, DirEntry, EntryKind, FileGrains, GrainRef, Name, SymlinkTarget, tree,
 };
@@ -83,8 +83,9 @@ pub enum HarvestError {
     SpecialFile {
         path: PathBuf,
     },
-    /// TOCTOU tripwire: identity (dev/ino), type, size, or mtime of
-    /// the opened file disagrees with the pre-read lstat.
+    /// The source changed while it was read. `path` is an entry that differs
+    /// between two looks at it or is gone, or the source itself if the walk
+    /// that checks the whole tree saw another tree than the one that read it.
     ChangedDuringHarvest {
         path: PathBuf,
     },
@@ -102,10 +103,9 @@ pub enum HarvestError {
     },
     Build(manifest::EncodeNodeError),
     /// The root `source` argument itself is not a directory — a stable
-    /// condition (a symlink-to-dir or a plain-file path), NOT a race:
-    /// `ChangedDuringHarvest` stays reserved for a CHILD whose type
-    /// moved between readdir and descent (macOS `/tmp` and many user
-    /// paths are themselves symlinks).
+    /// condition (a symlink-to-dir or a plain-file path; macOS `/tmp` and
+    /// many user paths are themselves symlinks), not a race, which is
+    /// `ChangedDuringHarvest`.
     NotADirectory {
         path: PathBuf,
     },
@@ -136,10 +136,11 @@ impl std::fmt::Display for HarvestError {
                 )
             }
             Self::ChangedDuringHarvest { path } => {
+                let mut shown = String::new();
+                crate::local_report::escaped_path(&mut shown, path);
                 write!(
                     f,
-                    "{}: changed during harvest (identity/type/size/mtime moved between stat and read)",
-                    path.display()
+                    "{shown}: changed while it was read; run the same command again when no program writes there, or use a snapshot of the source"
                 )
             }
             Self::TooManyGrains { path } => {
@@ -200,8 +201,8 @@ impl From<manifest::EncodeNodeError> for HarvestError {
 /// 4096 bytes, or contain NUL; [`HarvestError::SpecialFile`] for a
 /// fifo/socket/device,
 /// [`HarvestError::MountBoundary`] for a child on another filesystem, and
-/// [`HarvestError::ChangedDuringHarvest`] when the TOCTOU tripwires catch
-/// the tree moving underneath the walk. [`HarvestError::Store`] and
+/// [`HarvestError::ChangedDuringHarvest`] when a check finds that the tree
+/// changed underneath the walk. [`HarvestError::Store`] and
 /// [`HarvestError::Io`] carry the local store's and the filesystem's own
 /// failures. Objects already written when one of these fires STAY in the
 /// store: it is content-addressed, so a partial harvest is a prefix of a
@@ -308,18 +309,27 @@ impl DirFrame {
 ///
 /// `frame` is always a live directory and `stack` holds only its
 /// ancestors, so no arm of the loop can observe an empty worklist.
+///
+/// This walk lists a folder once, so an entry that moves from a folder not
+/// yet listed into one already listed is in neither. A second walk of the
+/// metadata therefore compares the whole tree with what this walk saw. The
+/// times of each folder are part of it, so a move that changes them is seen
+/// even if it is undone and repeated during the second walk. A change that
+/// leaves the same metadata stays unseen, such as a write of the same length
+/// within one clock tick of the file system.
 fn harvest_tree(
     source: &Path,
     store: &Store,
     stats: &mut HarvestStats,
     refused: &[FileIdentity],
 ) -> Result<GrainId, HarvestError> {
-    let mut frame = open_dir(source, None, store, stats, refused)?;
+    let mut seen = GrainIdHasher::new(HashAlgorithm::Blake3);
+    let mut frame = open_dir(source, None, store, stats, refused, &mut seen)?;
     let mut stack: Vec<DirFrame> = Vec::new();
-    loop {
+    let root = loop {
         if let Some((path, dev, ino)) = frame.next_sub() {
             stack.push(frame);
-            frame = open_dir(&path, Some((dev, ino)), store, stats, refused)?;
+            frame = open_dir(&path, Some((dev, ino)), store, stats, refused, &mut seen)?;
             continue;
         }
         let id = close_dir(frame, store, stats)?;
@@ -328,9 +338,81 @@ fn harvest_tree(
                 parent.fill(id);
                 frame = parent;
             }
-            None => return Ok(id),
+            None => break id,
         }
+    };
+    let seen = seen.finalize();
+    let changed = match fingerprint_tree(source) {
+        Ok(now) if now == seen => return Ok(root),
+        Ok(_) => source.to_owned(),
+        // What the first walk read is gone.
+        Err(HarvestError::Io { path, source })
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            path
+        }
+        Err(HarvestError::NotADirectory { path }) => path,
+        Err(error) => return Err(error),
+    };
+    Err(HarvestError::ChangedDuringHarvest { path: changed })
+}
+
+/// The fingerprint of the tree under `source` from its metadata alone, in
+/// the order of [`harvest_tree`]: the entries of a directory, then its
+/// subdirectories depth first. `pending` holds only directories beside the
+/// current path.
+fn fingerprint_tree(source: &Path) -> Result<GrainId, HarvestError> {
+    let mut seen = GrainIdHasher::new(HashAlgorithm::Blake3);
+    let mut pending: Vec<(PathBuf, Option<(u64, u64)>)> = vec![(source.to_owned(), None)];
+    while let Some((dir, expected)) = pending.pop() {
+        let listing = list_dir(&dir, expected, &mut seen)?;
+        let mut subs = Vec::new();
+        for ListedEntry {
+            path,
+            file_type,
+            ino,
+            ..
+        } in listing.entries
+        {
+            if file_type.is_dir() {
+                subs.push((path, Some((listing.dev, ino))));
+                continue;
+            }
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|source| HarvestError::Io { path, source })?;
+            add_entry(&mut seen, &metadata);
+        }
+        pending.extend(subs.into_iter().rev());
     }
+    Ok(seen.finalize())
+}
+
+/// Add the state of one entry to a tree fingerprint.
+fn add_entry(seen: &mut GrainIdHasher, metadata: &fs::Metadata) {
+    for value in entry_state(metadata) {
+        seen.update(&value.to_le_bytes());
+    }
+}
+
+/// What must stay equal between two looks at an entry: its identity, length,
+/// mode (which holds the type and the execute bits), modification time and
+/// status-change time. The last one also moves when a program puts an old
+/// modification time back. Both times of a folder move when an entry is
+/// added, removed or renamed in it.
+fn entry_state(metadata: &fs::Metadata) -> [i128; 8] {
+    [
+        metadata.dev().into(),
+        metadata.ino().into(),
+        metadata.len().into(),
+        metadata.mode().into(),
+        metadata.mtime().into(),
+        metadata.mtime_nsec().into(),
+        metadata.ctime().into(),
+        metadata.ctime_nsec().into(),
+    ]
 }
 
 /// Build and store one directory's manifest nodes, once every slot is
@@ -368,46 +450,46 @@ fn close_dir(
     Ok(built.root)
 }
 
-/// `expected`: the `(dev, ino)` this directory had in its PARENT's
-/// readdir — identity is re-checked before reading so a dir swapped
-/// for a symlink between classification and descent is caught
+/// One directory as a walk lists it.
+struct Listing {
+    /// The directory's own device.
+    dev: u64,
+    /// In raw-byte name order.
+    entries: Vec<ListedEntry>,
+}
+
+struct ListedEntry {
+    name: Vec<u8>,
+    path: PathBuf,
+    file_type: fs::FileType,
+    ino: u64,
+}
+
+/// List `dir` in raw-byte name order and add its state and its entries'
+/// names and inodes, and which ones are directories, to `seen`.
+///
+/// `expected`: the parent's device and the inode this directory had in the
+/// parent's readdir — identity is re-checked before reading so a dir
+/// swapped for a symlink between classification and descent is caught
 /// (`ChangedDuringHarvest`), not followed. The root call passes None
-/// (the user-given path is trusted as given). Residual, documented: an
-/// ABA swap-and-restore AROUND the `read_dir` window can still feed an
-/// impostor listing — closing it needs fd-based openat traversal (a
-/// rustix dependency; recorded as hardening, not yet landed). Harvest
+/// (the user-given path is trusted as given). Residual: another directory
+/// swapped in only around the `read_dir` call can feed its listing if the
+/// times of `dir` stay equal. Only the comparison of the two walks looks at
+/// the times of its parent. Closing that needs a listing through the open
+/// directory. Harvest
 /// assumes a quiescent tree; there is no privilege boundary here
 /// (reads run as the user, into the user's own store) — the contract
-/// is loud detection where cheap, never silent wrongness.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the root-vs-child NotADirectory split pushed this over \
-              the pedantic line count; the TOCTOU walk reads clearer flat than split further"
-)]
+/// is loud detection where cheap.
 #[expect(
     clippy::disallowed_methods,
     reason = "read_dir enumerates the harvested source tree itself (the walk's own subject, not \
-              the cache/store) — file_type() and ino come straight off the readdir entry, no \
-              extra stat, and this function reads nothing through what it names. read_link is \
-              reached ONLY inside the symlink arm below, bracketed by pre/post \
-              fs::symlink_metadata lstats (lpre/lpost) — a BEST-EFFORT ABA tripwire, not a \
-              proof: matching (dev, ino) before and after the read_link catches the entry \
-              having ended up DIFFERENT, but not an attacker who renames the original aside, \
-              plants a replacement at this name, lets read_link consume the replacement's \
-              target, then renames the original BACK before lpost runs — same (dev, ino) both \
-              times, replacement content in between. That residual is accepted by this crate's \
-              quiescent-source contract (the same trust boundary every other TOCTOU narrowing \
-              in this module states, never fully closed). The regular-file arm gets a \
-              DIFFERENT, fresh, UNBANNED (not licensed — fs::symlink_metadata is not on this \
-              ban list) lstat inside harvest_file itself, not here"
+              the cache/store) — this function reads no content through what it names"
 )]
-fn open_dir(
+fn list_dir(
     dir: &Path,
     expected: Option<(u64, u64)>,
-    store: &Store,
-    stats: &mut HarvestStats,
-    refused: &[FileIdentity],
-) -> Result<DirFrame, HarvestError> {
+    seen: &mut GrainIdHasher,
+) -> Result<Listing, HarvestError> {
     let io = |source| HarvestError::Io {
         path: dir.to_owned(),
         source,
@@ -441,51 +523,95 @@ fn open_dir(
             });
         }
     }
-    let mut names: Vec<(Vec<u8>, PathBuf, fs::FileType, u64)> = Vec::new();
+    let mut entries: Vec<ListedEntry> = Vec::new();
     for entry in fs::read_dir(dir).map_err(io)? {
         let entry = entry.map_err(io)?;
-        // file_type() is free on unix; NEVER follows symlinks.
-        let ft = entry.file_type().map_err(io)?;
-        names.push((
-            entry.file_name().as_bytes().to_vec(),
-            entry.path(),
-            ft,
-            entry.ino(),
-        ));
+        // NEVER follows symlinks.
+        let file_type = entry.file_type().map_err(io)?;
+        entries.push(ListedEntry {
+            name: entry.file_name().into_vec(),
+            path: entry.path(),
+            file_type,
+            ino: entry.ino(),
+        });
     }
     let post = fs::symlink_metadata(dir).map_err(io)?;
-    if !post.file_type().is_dir() || post.dev() != pre.dev() || post.ino() != pre.ino() {
+    if entry_state(&post) != entry_state(&pre) {
         return Err(HarvestError::ChangedDuringHarvest {
             path: dir.to_owned(),
         });
     }
     // Raw memcmp; unstable is fine — names in one dir are unique.
-    names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut slots: Vec<Slot> = Vec::with_capacity(names.len());
-    for (name_bytes, path, ft, ino) in names {
-        let name = Name::new(name_bytes).map_err(|e| HarvestError::BadName {
+    entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    add_entry(seen, &pre);
+    seen.update(&(entries.len() as u64).to_le_bytes());
+    for entry in &entries {
+        seen.update(&(entry.name.len() as u64).to_le_bytes());
+        seen.update(&entry.name);
+        seen.update(&[u8::from(entry.file_type.is_dir())]);
+        seen.update(&entry.ino.to_le_bytes());
+    }
+    Ok(Listing {
+        dev: pre.dev(),
+        entries,
+    })
+}
+
+/// Open one directory of the harvest: list it, read its files and symlinks
+/// into the store, and leave its subdirectories to the caller's worklist.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "read_link is \
+              reached ONLY inside the symlink arm below, bracketed by pre/post \
+              fs::symlink_metadata lstats (lpre/lpost) — a BEST-EFFORT ABA tripwire, not a \
+              proof: matching (dev, ino) before and after the read_link catches the entry \
+              having ended up DIFFERENT, but not an attacker who renames the original aside, \
+              plants a replacement at this name, lets read_link consume the replacement's \
+              target, then renames the original BACK before lpost runs — same (dev, ino) both \
+              times, replacement content in between. That residual is accepted by this crate's \
+              quiescent-source contract (the same trust boundary every other TOCTOU narrowing \
+              in this module states, never fully closed). The regular-file arm gets a \
+              DIFFERENT, fresh, UNBANNED (not licensed — fs::symlink_metadata is not on this \
+              ban list) lstat inside harvest_file itself, not here"
+)]
+fn open_dir(
+    dir: &Path,
+    expected: Option<(u64, u64)>,
+    store: &Store,
+    stats: &mut HarvestStats,
+    refused: &[FileIdentity],
+    seen: &mut GrainIdHasher,
+) -> Result<DirFrame, HarvestError> {
+    let listing = list_dir(dir, expected, seen)?;
+    let mut slots: Vec<Slot> = Vec::with_capacity(listing.entries.len());
+    for ListedEntry {
+        name,
+        path,
+        file_type,
+        ino,
+    } in listing.entries
+    {
+        let name = Name::new(name).map_err(|e| HarvestError::BadName {
             path: path.clone(),
             why: e.to_string(),
         })?;
-        if ft.is_dir() {
+        if file_type.is_dir() {
             stats.dirs += 1;
             // The descent is the caller's WORKLIST, not this stack:
             // nesting is the one dimension of a source tree with no
             // bound of its own, and recursing here put it on the
             // native stack. Everything else about this entry is
-            // classified now, in readdir-sorted order, exactly as
-            // before.
+            // classified now, in name order.
             slots.push(Slot {
                 name,
                 kind: SlotKind::Sub { path, ino },
             });
             continue;
         }
-        let kind = if ft.is_symlink() {
+        let kind = if file_type.is_symlink() {
             stats.symlinks += 1;
-            // Identity around read_link: a symlink cannot be retargeted
-            // in place (unlink+recreate changes the ino), so pre/post
-            // lstat + ino-vs-readdir closes the swap race here.
+            // A symlink cannot be retargeted in place, so one that stays
+            // replaced shows as another inode or another state.
             let lpre = fs::symlink_metadata(&path).map_err(|source| HarvestError::Io {
                 path: path.clone(),
                 source,
@@ -501,10 +627,7 @@ fn open_dir(
                 path: path.clone(),
                 source,
             })?;
-            if !lpost.file_type().is_symlink()
-                || lpost.ino() != lpre.ino()
-                || lpost.dev() != lpre.dev()
-            {
+            if entry_state(&lpost) != entry_state(&lpre) {
                 return Err(HarvestError::ChangedDuringHarvest { path });
             }
             let target =
@@ -514,10 +637,13 @@ fn open_dir(
                         why: e.to_string(),
                     }
                 })?;
+            add_entry(seen, &lpost);
             EntryKind::Symlink { target }
-        } else if ft.is_file() {
+        } else if file_type.is_file() {
             stats.files += 1;
-            harvest_file(&path, ino, store, stats, refused)?
+            let (kind, metadata) = harvest_file(&path, ino, store, stats, refused)?;
+            add_entry(seen, &metadata);
+            kind
         } else {
             return Err(HarvestError::SpecialFile { path });
         };
@@ -527,12 +653,15 @@ fn open_dir(
         });
     }
     Ok(DirFrame {
-        dev: pre.dev(),
+        dev: listing.dev,
         slots,
         cursor: 0,
     })
 }
 
+/// Read one file into the store. Returns its manifest entry and the metadata
+/// of the open handle after the read.
+///
 /// `ino`: this entry's inode in the parent's readdir listing — the same
 /// identity tripwire the dir and symlink arms run: an entry
 /// unlink+replaced between readdir and this lstat has a different ino.
@@ -556,7 +685,7 @@ fn harvest_file(
     store: &Store,
     stats: &mut HarvestStats,
     refused: &[FileIdentity],
-) -> Result<EntryKind, HarvestError> {
+) -> Result<(EntryKind, fs::Metadata), HarvestError> {
     let io = |source| HarvestError::Io {
         path: path.to_owned(),
         source,
@@ -609,11 +738,11 @@ fn harvest_file(
         });
     }
     // Post-read coherence on the SAME handle (fstat, not a path stat).
-    // Residual, documented: a same-length in-place write landing within
-    // one mtime tick of a coarse-granularity filesystem passes both
-    // checks (quiescent-tree contract — loud detection where cheap).
+    // Residual, documented: a same-length in-place write that leaves both
+    // times equal, within one clock tick of the filesystem, can pass
+    // (quiescent-tree contract — loud detection where cheap).
     let post = file.metadata().map_err(io)?;
-    if post.len() != pre.len() || post.modified().ok() != pre.modified().ok() {
+    if entry_state(&post) != entry_state(&pre) {
         return Err(HarvestError::ChangedDuringHarvest {
             path: path.to_owned(),
         });
@@ -636,7 +765,7 @@ fn harvest_file(
             root: built.root,
         }
     };
-    Ok(EntryKind::File { exec, size, grains })
+    Ok((EntryKind::File { exec, size, grains }, post))
 }
 
 #[cfg(test)]

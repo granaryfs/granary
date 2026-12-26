@@ -553,7 +553,7 @@ fn non_directory_source_reports_not_a_directory_not_a_race() {
             out.stderr
         );
         assert!(
-            !out.stderr.contains("changed during harvest"),
+            !out.stderr.contains("changed while it was read"),
             "a stable non-directory source must NOT be reported as a race: {}",
             out.stderr
         );
