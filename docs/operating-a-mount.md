@@ -417,8 +417,8 @@ recovery files for capacity failures. Missing evidence, namespace mismatch or
 retained debt without a supported repair requires inspection or restoration of
 matching evidence. For release uncertainty, restore service and run `gran recover`
 again with this store; it can still finish the release after the Release deadline.
-Preserve this store. Except for release uncertainty, a writable mount is not a
-repair for these conditions.
+Preserve this store. Starting a writable mount does not repair transient or
+capacity failures, missing evidence, a namespace mismatch or retained debt.
 The archived-store refusals below retain their separate remedies.
 
 For an archived-store refusal, stop every process using the volume and leave
@@ -1610,7 +1610,7 @@ below names the code that enforces it.
   The keyless modes print the `EQUIVOCATION` line and continue
   (`accept_into_cache`). A cache that holds no root at that sequence has nothing
   to compare. `gran mount` does not store roots itself; `gran cat` and
-  `gran publish` with this `--cache-dir` do, so two mounts that share a cache
+  `gran publish` with this `--cache-dir` do, so two mounts that use the same cache
   directory are not compared with each other.
 
 Detecting a replay at the floor needs a second source of truth. For builds and

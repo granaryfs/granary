@@ -1215,7 +1215,8 @@ fn pieces(start: u64, end: u64, step: usize) -> impl Iterator<Item = (u64, usize
 fn read(staged: Option<Staged<'_>>, at: u64, n: usize) -> Chunk {
     let (file, _) = staged.ok_or_else(missing_stage)?;
     let mut bytes = vec![0; n];
-    file.read_exact_at(&mut bytes, HEADER + at)?;
+    file.read_exact_at(&mut bytes, HEADER + at)
+        .map_err(OverlayError::Io)?;
     Ok(bytes)
 }
 
@@ -1410,7 +1411,7 @@ impl LocalJournal {
             return Ok(None);
         }
         let mut raw = [0; codec::STAGING_HEADER_LEN];
-        file.read_exact_at(&mut raw, 0)?;
+        file.read_exact_at(&mut raw, 0).map_err(OverlayError::Io)?;
         let Ok(header) = StagingHeader::decode(&raw) else {
             findings.insert(Finding::BadHeader);
             return Ok(None);

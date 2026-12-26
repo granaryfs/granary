@@ -617,9 +617,10 @@ impl<B: MountBackend> GranaryFs<B> {
     ) -> Result<Bent, ReplyError> {
         let mut planning = self.take_slot()?;
         let inner = planning.inner.as_mut().ok_or(fuser::Errno::EIO)?;
-        // This change goes by path, and another file now has the path of a
-        // replaced inode. A handle with a held object never comes here:
-        // `setattr_overlay` changes that object instead.
+        // This change goes by path, which no longer leads to a replaced inode.
+        // Such an inode is stale before `bound_path` checks the handle. A
+        // handle with a held object never comes here: `setattr_overlay` changes
+        // that object instead.
         Self::refuse_replaced(inner, ino)?;
         let path = Self::bound_path(inner, ino, fh, size.is_some())?;
         let metadata = match inner.backend.overlay_setattr(&path, size, exec) {

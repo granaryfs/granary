@@ -518,6 +518,8 @@ impl AuthorityHandle {
         ReadbackPlace(self.readback_permit(volume).await)
     }
 
+    /// Takes the permit for [`Self::acquire_readback_place`], or `None` where
+    /// that call holds no place.
     async fn readback_permit(&self, volume: &VolumeName) -> Option<OwnedSemaphorePermit> {
         let places = Arc::clone(self.inner.readback_places.get(volume)?);
         let inbox = self.inner.inboxes.get(volume)?;

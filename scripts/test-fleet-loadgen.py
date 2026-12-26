@@ -11,6 +11,7 @@ import importlib.util
 import io
 import ipaddress
 import json
+import os
 from pathlib import Path
 import random
 import runpy
@@ -1115,7 +1116,7 @@ class ArgumentTests(unittest.TestCase):
             link.symlink_to(target)
             hard_link = Path(scratch) / "hard-link"
             for exists in (False, True):
-                others = [target, Path(scratch) / "." / "result", link]
+                others = [target, os.path.join(scratch, ".", "result"), link]
                 if exists:
                     target.write_text("keep", encoding="utf-8")
                     hard_link.hardlink_to(target)

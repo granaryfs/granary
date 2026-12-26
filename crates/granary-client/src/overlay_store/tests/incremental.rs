@@ -12,6 +12,7 @@
 use super::residual::ns;
 use super::sync_objects::{Objects, Remote, now, verified};
 use super::*;
+use crate::overlay_test_support::{get_bin_table, put_bin_table};
 use crate::sync::accept_sync_projection_full;
 use crate::{
     DurableFile, Policy, PublishError, SyncProjectionQueue, VerifiedBase, accept_sync_projection,
@@ -41,6 +42,8 @@ impl World {
         self.payloads.insert(content, (size, grains));
         (content, size)
     }
+    /// A file of at most one grain, listed inline in its payload. Returns the
+    /// payload's ID and the file size.
     pub(super) fn inline(&mut self, bytes: &[u8]) -> (GrainId, u64) {
         let grain = inline_grain(bytes);
         if let Some(grain) = &grain {
@@ -1332,23 +1335,8 @@ async fn seed_extra_mappings(published: &mut Published, count: u32) {
     use granary_core::binstore::BinStore;
     use granary_core::{binfmt, binmap};
     let mut doc = granary_core::root::decode_root(&published.bytes).unwrap();
-    let index = binmap::decode_binmap_index(
-        &published
-            .remote
-            .get_meta("v", &doc.binmap_index)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let (mut index, mut bins) = get_bin_table(&published.remote, "v", &doc.binmap_index).await;
     assert_eq!(index.prefix_bits, 0);
-    let mut bins = binmap::decode_bin_table(
-        &published
-            .remote
-            .get_meta("v", &index.bin_table)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
     let mut entries = binmap::decode_shard(
         &published
             .remote
@@ -1386,16 +1374,8 @@ async fn seed_extra_mappings(published: &mut Published, count: u32) {
     let bytes = binmap::encode_shard(&entries).unwrap();
     let shard = GrainId::of(&bytes);
     published.remote.put_meta("v", &shard, bytes).await.unwrap();
-    let bytes = binmap::encode_bin_table(&bins).unwrap();
-    let table = GrainId::of(&bytes);
-    published.remote.put_meta("v", &table, bytes).await.unwrap();
-    let bytes = binmap::encode_binmap_index(0, table, &[shard]).unwrap();
-    doc.binmap_index = GrainId::of(&bytes);
-    published
-        .remote
-        .put_meta("v", &doc.binmap_index, bytes)
-        .await
-        .unwrap();
+    index.shards = vec![shard];
+    doc.binmap_index = put_bin_table(&published.remote, "v", &index, &bins).await;
     let key = granary_store::crypto::SigningKey::from_seed(&[39; 32]).unwrap();
     doc.sigs.clear();
     doc.sigs.push(granary_core::root::RootSig {

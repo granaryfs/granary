@@ -642,6 +642,17 @@ fn remove_mount_state(stopped: &Stopped) -> ([u8; 16], std::path::PathBuf) {
     (writer, area)
 }
 
+/// Renames the published `f.txt` to the unused name `e`.
+fn rename_published_file(backend: &mut crate::WritableMount<Authority, OverlayDisk>) {
+    backend
+        .overlay_mutate(granary_fuse::OverlayMutation::Rename {
+            from: &handler_path(b"f.txt"),
+            to: &handler_path(b"e"),
+            no_replace: true,
+        })
+        .unwrap();
+}
+
 /// Lands a file with an open stage, then stops during the merge of a refused rename.
 fn stopped_after_refused_rename() -> Stopped {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
@@ -668,15 +679,7 @@ fn stopped_after_refused_rename() -> Stopped {
             Ok(())
         })
         .unwrap();
-    fixture
-        .ready
-        .backend_for_test()
-        .overlay_mutate(granary_fuse::OverlayMutation::Rename {
-            from: &handler_path(b"f.txt"),
-            to: &handler_path(b"e"),
-            no_replace: true,
-        })
-        .unwrap();
+    rename_published_file(fixture.ready.backend_for_test());
     cut_merge_after_head_advances(&fixture, || {
         publish_source(&fixture.tree, &fixture.runtime, |source| {
             write_operation_source(source, FILE_CONTENT);
@@ -740,6 +743,18 @@ fn a_refused_rename_beside_a_rebind_only_journal_is_named_and_kept() {
                 }
             );
             assert_eq!(publications(&stopped), sends + 1);
+            let mut ready = restart(&stopped, &Events::default()).unwrap();
+            assert_eq!(
+                [b"e".as_slice(), b"f.txt", b"a", b"remote.txt"]
+                    .map(|path| read_back(&mut ready, path)),
+                [
+                    Ok(FILE_CONTENT.to_vec()),
+                    Err(granary_fuse::WriteError::Missing),
+                    Ok(DIRTY.to_vec()),
+                    Ok(FOREIGN_CONTENT.to_vec()),
+                ],
+                "the published version holds the rename"
+            );
         } else {
             let refusal = result.unwrap_err();
             assert!(
@@ -870,14 +885,7 @@ fn a_refused_commit_without_its_mount_state_is_named_and_kept() {
             let mut fixture = fixture_with(profile);
             let backend = fixture.ready.backend_for_test();
             if rename {
-                use granary_fuse::{MountBackend as _, OverlayMutation as M};
-                backend
-                    .overlay_mutate(M::Rename {
-                        from: &handler_path(b"f.txt"),
-                        to: &handler_path(b"e"),
-                        no_replace: true,
-                    })
-                    .unwrap();
+                rename_published_file(backend);
             } else {
                 create(backend, "a", DIRTY);
             }

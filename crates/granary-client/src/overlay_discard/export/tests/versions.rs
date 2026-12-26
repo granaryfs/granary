@@ -310,7 +310,7 @@ fn a_truncate_only_rebuild_over_the_limit_is_reported_before_streaming() {
             Some(Err(OverlayError::Refused("too large to rebuild")))
         ));
     }
-    let copied = copied_without_write_failure(&work);
+    let copied = without_write_failure(|| work.copied(true));
     assert_stage(&copied, 1, "missing,too-large-to-rebuild", &[]);
     assert_stage(&copied, 2, "ok", &[("", b"ab")]);
     assert_eq!(copied.rows[1][6], SIZE.to_string());
@@ -393,6 +393,7 @@ fn content_io_errors_during_examination_give_no_manifest() {
     }
 }
 
+/// A read that ends early is an I/O error of the export, not a failed write.
 #[test]
 fn a_short_positional_staging_read_returns_io_from_examination() {
     let mut work = Work::new();
@@ -400,14 +401,17 @@ fn a_short_positional_staging_read_returns_io_from_examination() {
     work.records = vec![bind(b"f", 1, content, 1)];
     work.staged(1, MarkState::Absent, b"");
     work.staged(2, marked(content, 1, 1), b"");
+    // The header itself ends early here.
+    put(&work.staging(3), &[0; 4]);
     let journal = work.journal();
     let store = Store::open(&work.root).unwrap();
     let mut source = LocalContent::new(&store);
-    for id in 1..=2 {
+    for id in 1..=3 {
         let file = fsguard::open_regular_read(&work.staging(id)).unwrap();
         // Model truncation after taking the file length, before the payload read.
         let length = j::STAGING_HEADER_LEN as u64 + 1;
-        let result = journal.examine(id, Some((&file, length)), &mut source);
+        let result =
+            without_write_failure(|| journal.examine(id, Some((&file, length)), &mut source));
         assert!(
             matches!(result, Err(OverlayError::Io(error))
             if error.kind() == io::ErrorKind::UnexpectedEof),
@@ -593,25 +597,6 @@ fn an_older_and_larger_mark_beside_a_newer_receipt_is_no_conflict() {
     assert_stage(&copied, 2, "ok", &[("", b"ABCD")]);
 }
 
-/// Checks that inspection emitted no writer failure through a working subscriber.
-#[track_caller]
-fn copied_without_write_failure(work: &Work) -> Copied {
-    let mut copied = None;
-    let events = crate::observe::tests::capture(crate::observe::LogFormat::Json, "trace", || {
-        copied = Some(work.copied(true));
-        let _control = OverlayError::refused("stage missing");
-    });
-    let failures: Vec<_> = events
-        .iter()
-        .filter(|line| {
-            line.contains(r#""event":"op.failed""#) && line.contains(r#""kind":"overlay_write""#)
-        })
-        .collect();
-    assert_eq!(failures.len(), 1, "{events:?}");
-    assert!(failures[0].contains(r#""class":"refused""#), "{events:?}");
-    copied.unwrap()
-}
-
 #[test]
 fn a_mark_that_contradicts_the_journal_is_not_used_but_kept() {
     let mut work = Work::new();
@@ -634,7 +619,7 @@ fn a_mark_that_contradicts_the_journal_is_not_used_but_kept() {
     work.staged(1, marked(other, 3, CEILING + 1), b"ABC");
     work.staged(2, marked(other, 3, 5), b"");
     work.staged(3, marked(conflict, 2, 7), b"ZY");
-    let copied = copied_without_write_failure(&work);
+    let copied = without_write_failure(|| work.copied(true));
     let kept = |bytes| [("", bytes), ("mark header-mark", &b"XYZ"[..])];
     assert_stage(&copied, 1, "mark-conflict", &kept(b"ABC"));
     assert_stage(&copied, 2, "mark-conflict", &kept(b""));

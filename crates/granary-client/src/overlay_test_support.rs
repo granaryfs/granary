@@ -7,7 +7,9 @@ mod authority;
 
 pub use authority::Authority;
 #[cfg(test)]
-pub(crate) use authority::{AcquireRace, BinPutFault, BinPuts, RangeFault, RangeReadPause};
+pub(crate) use authority::{
+    AcquireRace, BinPutFault, BinPuts, RangeFault, RangeReadPause, bin_put_attempt_count,
+};
 pub(crate) use authority::{AuthorityState, Entropy, ReleaseAnswer, Time};
 
 #[cfg(feature = "overlay-fault-tests")]
@@ -31,6 +33,9 @@ use granary_core::retained_submission::Scope;
 use granary_core::root::{Timestamp, VolumeName};
 #[cfg(test)]
 use granary_core::{
+    binmap,
+    binstore::BinStore,
+    hash::DIGEST_LEN,
     manifest::Name,
     overlay_journal::{BindCause, CreateKind, Location, Record, RecreateAnchor},
 };
@@ -602,6 +607,36 @@ fn protected_key_scratch(euid: u32) -> PathBuf {
         return directory;
     }
     panic!("no writable directory satisfying signing-key custody for uid {euid}");
+}
+
+/// Gets the binmap index `id` and the bin table it names.
+#[cfg(test)]
+pub(crate) async fn get_bin_table(
+    remote: &impl BinStore,
+    volume: &str,
+    id: &GrainId,
+) -> (binmap::BinmapIndexDoc, Vec<[u8; DIGEST_LEN]>) {
+    let index = binmap::decode_binmap_index(&remote.get_meta(volume, id).await.unwrap()).unwrap();
+    let table = remote.get_meta(volume, &index.bin_table).await.unwrap();
+    (index, binmap::decode_bin_table(&table).unwrap())
+}
+
+/// Stores `bins` as a bin table, then `index` with that table in place of its
+/// own. Returns the ID of the new index.
+#[cfg(test)]
+pub(crate) async fn put_bin_table(
+    remote: &impl BinStore,
+    volume: &str,
+    index: &binmap::BinmapIndexDoc,
+    bins: &[[u8; DIGEST_LEN]],
+) -> GrainId {
+    let table = binmap::encode_bin_table(bins).unwrap();
+    let table_id = GrainId::of(&table);
+    remote.put_meta(volume, &table_id, table).await.unwrap();
+    let bytes = binmap::encode_binmap_index(index.prefix_bits, table_id, &index.shards).unwrap();
+    let id = GrainId::of(&bytes);
+    remote.put_meta(volume, &id, bytes).await.unwrap();
+    id
 }
 
 /// One small publication used by mount and writable-engine fixtures.
