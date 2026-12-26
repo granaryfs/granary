@@ -35,17 +35,27 @@ impl ViewNotifier for fuser::Notifier {
     }
 }
 
-/// Why [`ViewHandle::try_install`] did not run its action.
+/// Why the adapter gate or the shared backend could not run an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotBusy {
     /// The adapter state is gone: a preparation unwound, the mount was
     /// destroyed, or the filesystem was dropped. No later attempt can run.
     Abandoned,
-    /// A preparation holds the adapter state. Later preparations now wait
-    /// for the install, and the slot's return wakes the registered waker.
+    /// The adapter state is in use or a read holds the shared backend lock.
     Taken,
-    /// A callback panicked while holding the adapter gate.
+    /// A panic poisoned the adapter gate or the shared backend lock.
     Poisoned,
+}
+
+impl SlotBusy {
+    /// Why a `try_lock` gave no guard: a held lock is [`Self::Taken`], and one
+    /// that a panic poisoned is [`Self::Poisoned`].
+    pub(crate) fn from_try_lock<G>(error: &std::sync::TryLockError<G>) -> Self {
+        match error {
+            std::sync::TryLockError::WouldBlock => Self::Taken,
+            std::sync::TryLockError::Poisoned(_) => Self::Poisoned,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -211,10 +221,7 @@ impl<B: MountBackend> ViewHandle<B> {
         };
         let guard = match gate.try_lock() {
             Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => return Err((SlotBusy::Taken, action)),
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                return Err((SlotBusy::Poisoned, action));
-            }
+            Err(error) => return Err((SlotBusy::from_try_lock(&error), action)),
         };
         let Some(MountInner { backend, .. }) = guard.as_ref() else {
             let busy = if self.slot.state().abandoned {

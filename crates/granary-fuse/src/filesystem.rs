@@ -49,8 +49,8 @@ use crate::{
     list_dir_plus, negotiate,
 };
 use granary_vfs::{
-    Attr, Entry, HandleKind, HandleTable, InodeTable, NodeKind, PathKey, ReaderError, Snapshot,
-    dir_and_parent,
+    Attr, Entry, GrainFetch, HandleKind, HandleTable, InodeTable, NodeKind, PathKey, ReaderError,
+    Snapshot, dir_and_parent,
 };
 
 /// The snapshot is immutable for the whole life of the mount,
@@ -67,9 +67,11 @@ const ENTRY_TTL: Duration = Duration::from_mins(1);
 /// The `fuser::Filesystem` adapter over an already-validated, immutable
 /// [`Snapshot`], generic over the mutable backend `B`.
 ///
-/// The immutable snapshot stays outside the adapter gate. One fuser worker
-/// dispatches callbacks; owned deferred completions can reacquire the gate from
-/// the client runtime.
+/// The immutable snapshot stays outside the adapter gate. The CLI uses four
+/// fuser workers for read-only mounts and one for writable mounts. Workers
+/// serialize access to `inner`, not whole callbacks: read-only content handles
+/// fetch after releasing the gate, and owned deferred completions can reacquire
+/// the gate from the client runtime.
 ///
 /// The generic backend keeps storage, fetch state and runtime ownership in the
 /// client without a dependency from this adapter to the client crate.
@@ -101,6 +103,7 @@ pub struct GranaryFs<B: MountBackend> {
     /// view reports this time for every path no install has moved.
     mount_time: SystemTime,
     inner: Arc<Mutex<Option<MountInner<B>>>>,
+    worker_panic: WorkerPanic,
     /// The slot protocol between preparations and a view install.
     view_slot: Arc<view::ViewSlot>,
     /// The armed fault, if any. `None` on every
@@ -111,6 +114,12 @@ pub struct GranaryFs<B: MountBackend> {
     /// without `--breakage`, before it ever reaches this field).
     #[cfg(feature = "conformance-breakage")]
     breakage: Option<crate::Breakage>,
+}
+
+/// A read either done under the adapter's lock or planned to run after it.
+enum PlannedRead {
+    Done(Vec<u8>),
+    Released(Box<dyn GrainFetch>, granary_core::manifest::FileGrains),
 }
 
 #[derive(Debug)]
@@ -308,10 +317,23 @@ impl<B: MountBackend> GranaryFs<B> {
                 view: view::WritableView::new(mount_time),
                 directory_cursors: std::collections::BTreeMap::new(),
             }))),
+            worker_panic: WorkerPanic::default(),
             view_slot: Arc::default(),
             #[cfg(feature = "conformance-breakage")]
             breakage: None,
         })
+    }
+
+    /// Calls `notify` the first time a callback panics, on the worker that is
+    /// unwinding, so `notify` must not panic, wait for a request or take
+    /// a lock that a request can hold while it fetches. Set it before
+    /// `fuser::Session::new` takes this filesystem.
+    ///
+    /// With several workers `fuser::Session::run` can keep serving after one
+    /// of them panicked, so whoever runs such a session must end it from here.
+    /// A panic in `fuser` itself, outside a callback, is not reported.
+    pub fn on_worker_panic(&mut self, notify: Box<dyn Fn() + Send + Sync>) {
+        self.worker_panic.set_notify(notify);
     }
 
     /// Arms one [`crate::Breakage`] variant for this mount's remaining
@@ -377,10 +399,15 @@ impl<B: MountBackend> GranaryFs<B> {
         }
     }
 
-    fn begin(&self, callback: crate::Callback) -> Option<Box<dyn crate::CallbackScope>> {
-        self.observer
-            .as_ref()
-            .and_then(|observer| observer.begin(callback))
+    /// Opens the callback's observation scope and watches it for a panic.
+    fn begin(&self, callback: crate::Callback) -> CallbackGuard<'_> {
+        CallbackGuard {
+            _watch: self.worker_panic.watch(),
+            _scope: self
+                .observer
+                .as_ref()
+                .and_then(|observer| observer.begin(callback)),
+        }
     }
 
     fn completed<T>(
@@ -401,9 +428,14 @@ impl<B: MountBackend> GranaryFs<B> {
         result.map_err(ReplyError::errno)
     }
 
-    fn unimplemented(&self, callback: crate::Callback) -> Result<(), fuser::Errno> {
+    /// Replies ENOSYS and keeps the callback guard alive through the reply.
+    fn unimplemented(&self, callback: crate::Callback, reply: impl FnOnce(fuser::Errno)) {
         let _scope = self.begin(callback);
-        self.completed(callback, Err(fuser::Errno::ENOSYS.into()))
+        let error = self
+            .completed::<()>(callback, Err(fuser::Errno::ENOSYS.into()))
+            .err()
+            .unwrap_or(fuser::Errno::EIO);
+        reply(error);
     }
 
     fn mutation_gate(&self) -> Result<(), ReplyError> {
@@ -792,19 +824,17 @@ impl<B: MountBackend> GranaryFs<B> {
     /// work, drop the guard, THEN reply" (R7) structural rather than a
     /// discipline callers have to remember.
     ///
-    /// A poisoned lock and an already-shut-down `None` both fold into
-    /// `ReaderError::Inconsistent` — the same answer `errno` already
-    /// gives every other reader disagreement. Neither happens on a live
-    /// mount: a panic that poisons this lock ends the callback thread
-    /// under fuser's single-threaded event loop, so no further callback
-    /// reaches here afterward, and `destroy` (which handles poison
-    /// itself, see its own doc) runs exactly once, last. This fallback
-    /// exists for exhaustiveness, not because production reaches it.
+    /// A poisoned adapter lock, recorded callback panic or empty `inner`
+    /// slot returns `ReaderError::Inconsistent` (`EIO` at the reply boundary).
+    /// `destroy` abandons the backend after a panic or poison.
     fn with_inner<T>(
         &self,
         f: impl FnOnce(&mut MountInner<B>) -> Result<T, ReaderError>,
     ) -> Result<T, ReaderError> {
         let mut guard = self.inner.lock().map_err(|_| ReaderError::Inconsistent)?;
+        if self.worker_panic.seen() {
+            return Err(ReaderError::Inconsistent);
+        }
         let inner = guard.as_mut().ok_or(ReaderError::Inconsistent)?;
         f(inner)
     }
@@ -821,7 +851,7 @@ impl<B: MountBackend> GranaryFs<B> {
     /// mechanism tests' `Observed` wrapper publishes it after each
     /// table-mutating callback); absent from every non-test build, so
     /// the daemon never carries it. Returns 0 on a poisoned/shut-down
-    /// `inner`, which no live mount reaches. Gated to `target_os =
+    /// `inner`. Gated to `target_os =
     /// "linux"` as well as `test`, because its only caller is
     /// `mechanism.rs`'s `Observed` wrapper, which is `#[cfg(all(test,
     /// target_os = "linux"))]` — on the macOS dev machine the
@@ -1041,6 +1071,11 @@ impl<B: MountBackend> GranaryFs<B> {
     /// sends whatever comes back unchanged, so there is no truncation
     /// left for this layer to get wrong. An empty `Ok` is EOF, which is
     /// not a short read.
+    /// On a read-only mount, a backend that offers a content handle is read
+    /// after this adapter's lock is released, so lookups, attributes and
+    /// listings can answer while the read waits on the network. One
+    /// without a handle, and every writable mount (including writable
+    /// snapshot fixtures), takes the locked fallback.
     fn read_bytes(&self, ino: INodeNo, offset: u64, size: u32) -> Result<Vec<u8>, ReplyError> {
         self.with_inner(|inner| {
             let entry = self.resolve_own_entry(&inner.inodes, u64::from(ino))?;
@@ -1048,14 +1083,44 @@ impl<B: MountBackend> GranaryFs<B> {
                 size: declared_size,
                 grains,
                 ..
-            } = &entry.kind
+            } = entry.kind
             else {
                 return Err(ReaderError::Inconsistent);
             };
-            let declared_size = *declared_size;
-            let bytes =
-                self.snapshot
-                    .read_at(&mut inner.backend, grains, declared_size, offset, size)?;
+            let content = if self.writability == crate::MountWritability::ReadOnly {
+                inner.backend.content()
+            } else {
+                None
+            };
+            let read = match content {
+                Some(content) => PlannedRead::Released(content, grains),
+                None => PlannedRead::Done(self.snapshot.read_at(
+                    &mut inner.backend,
+                    &grains,
+                    declared_size,
+                    offset,
+                    size,
+                )?),
+            };
+            Ok((read, declared_size))
+        })
+        .and_then(|(read, declared_size)| {
+            let bytes = match read {
+                PlannedRead::Done(bytes) => bytes,
+                PlannedRead::Released(mut content, grains) => {
+                    let bytes = self.snapshot.read_at(
+                        &mut *content,
+                        &grains,
+                        declared_size,
+                        offset,
+                        size,
+                    )?;
+                    if self.worker_panic.seen() {
+                        return Err(ReaderError::Inconsistent);
+                    }
+                    bytes
+                }
+            };
             // `TruncateRead`: final-byte coverage is computed from the REQUESTED range,
             // not `bytes.len()` — see `truncate_read_if_armed`'s doc.
             let covers_final_byte = offset.saturating_add(u64::from(size)) >= declared_size;
@@ -1239,8 +1304,10 @@ use bent::Bent;
 mod live;
 mod sync;
 mod view;
+mod worker_panic;
 mod write;
 pub use view::{SlotBusy, ViewAdapter, ViewHandle, ViewNotifier};
+use worker_panic::{CallbackGuard, WorkerPanic};
 
 /// The checked `Timestamp` -> `SystemTime` conversion this adapter performs
 /// exactly once per view — at [`GranaryFs::new`] for the start view, and by
@@ -1381,8 +1448,12 @@ fn statfs_reply(stats: TreeStats) -> (u64, u64, u64, u64, u64, u32, u32, u32) {
 type StatfsTuple = (u64, u64, u64, u64, u64, u32, u32, u32);
 
 impl<B: MountBackend> GranaryFs<B> {
+    /// Reports snapshot or overlay capacity while the adapter is serving.
     fn statfs_dispatch(&self) -> Result<StatfsTuple, ReplyError> {
         if self.writability == crate::MountWritability::ReadOnly {
+            if self.worker_panic.seen() {
+                return Err(fuser::Errno::EIO.into());
+            }
             return Ok(statfs_reply(self.snapshot.stats()));
         }
         self.write_inner(|inner| {
@@ -1467,7 +1538,9 @@ impl<B: MountBackend> DirPlusSink for RealDirPlusSink<'_, B> {
 }
 
 impl<B: MountBackend> Filesystem for GranaryFs<B> {
+    /// Negotiates the kernel capabilities required by this filesystem.
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        let _watch = self.worker_panic.watch();
         // A failure to negotiate FAILS INITIALISATION — the
         // fail-open this check exists to close. Without
         // `FUSE_DO_READDIRPLUS` the kernel never sends a READDIRPLUS,
@@ -1489,38 +1562,37 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         })
     }
 
+    /// Relinquishes the adapter state and ends the backend.
     fn destroy(&mut self) {
-        // Obligation 1. On a worker-thread panic,
-        // `fuser::Session::run` never reaches this method at all:
-        // `thread::join` returns `Err` and `run()` bails out early, so
-        // teardown instead happens through `FilesystemHolder`'s own
-        // `Drop`, on the `Session::run` thread — which is NOT
-        // panicking (`granary-client`'s `mount.rs` has the full
-        // account). `std::thread::panicking()` is therefore always
-        // false right here and cannot distinguish a crash from a clean
-        // exit. The mutex CAN: a panic that unwound while `inner` was
-        // locked poisons it, and every callback that mutates the tables
-        // or the backend holds this same lock. On poison, decline the
-        // clean shutdown and leave the cache's crash guard on disk —
-        // that is the one signal a crash happened. NOT TOTAL: a panic
-        // that never took this lock, or one caught upstream via
-        // `catch_unwind`, is invisible to this check — and it is
-        // CONSERVATIVE rather than total in one more sense: `init`,
-        // RO `statfs`, `getxattr` and `listxattr` never take this lock at
-        // all, and a panic in a callback's post-lock reply path (the
-        // `match` after `with_inner` returns, in every callback but the
-        // two below) does not poison it either, because the lock is
-        // already released by then. `readdir` and `readdirplus` are the
-        // exceptions: their replies run INSIDE the sink callbacks that
-        // `with_inner` invokes, so a panic there does poison this lock.
+        let _watch = self.worker_panic.watch();
+        // Obligation 1. After a worker panics, `fuser::Session::run`
+        // returns an error at that worker's join without calling this
+        // method. `FilesystemHolder`'s own `Drop` calls it instead, on
+        // whichever thread drops the last reference: the `run` thread, or
+        // a later worker that was still serving when `run` returned. In
+        // that second case `run`'s caller can go on, and the process can
+        // exit, before this runs. That loses nothing: only a clean
+        // shutdown removes the cache's crash guard, and a crash never
+        // gets one here.
+        //
+        // `std::thread::panicking()` only describes the dropping thread.
+        // Two records also cover a panic on a different thread.
+        // `worker_panic` is set by a panic in any callback that opens a
+        // guard, with or without a lock held: a read-only read fetches
+        // after it releases `inner`, and replies are mostly sent after it
+        // too. A poisoned `inner` covers a panic under the lock on any
+        // other thread, such as a deferred completion. On either, decline
+        // the clean shutdown and leave the crash guard on disk. A panic
+        // in fuser outside a callback, or one caught inside the backend,
+        // sets neither record.
         //
         // The `MutexGuard` is dropped BEFORE any backend method is
         // called: backend code must never run under a lock recovered
         // from a poisoned mutex. `destroy` ALWAYS relinquishes
-        // `MountInner`; poison chooses the terminal operation.
+        // `MountInner`; a crash chooses the terminal operation.
         // `abandon` disarms the backend before its ordinary `Drop`.
         let (inner, crashed) = match self.inner.lock() {
-            Ok(mut guard) => (guard.take(), false),
+            Ok(mut guard) => (guard.take(), self.worker_panic.seen()),
             Err(poisoned) => (poisoned.into_inner().take(), true),
         };
         // An install waiting for the slot refuses now, not at its deadline.
@@ -1559,6 +1631,7 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
     }
 
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        let _watch = self.worker_panic.watch();
         self.forget_inode(ino, nlookup);
         // Not `batch_forget`: `ForgetOne` is not re-exported from `fuser`,
         // so the type cannot be named from this crate. The default fans out
@@ -1769,6 +1842,8 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        // The scope ends early on a pending shrink, and the watch must not.
+        let _watch = self.worker_panic.watch();
         let scope = self.begin(crate::Callback::Setattr);
         let result = self.setattr_result(
             ino,
@@ -1955,6 +2030,7 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let _watch = self.worker_panic.watch();
         self.finish_sync_write(ino, fh, offset, data, flags, reply);
     }
 
@@ -1966,11 +2042,7 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        let error = self
-            .unimplemented(crate::Callback::Flush)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Flush, |error| reply.error(error));
     }
 
     fn fsync(
@@ -2067,11 +2139,7 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _pid: u32,
         reply: ReplyLock,
     ) {
-        let error = self
-            .unimplemented(crate::Callback::Getlk)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Getlk, |error| reply.error(error));
     }
 
     fn setlk(
@@ -2087,19 +2155,11 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _sleep: bool,
         reply: ReplyEmpty,
     ) {
-        let error = self
-            .unimplemented(crate::Callback::Setlk)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Setlk, |error| reply.error(error));
     }
 
     fn bmap(&self, _req: &Request, _ino: INodeNo, _blocksize: u32, _idx: u64, reply: ReplyBmap) {
-        let error = self
-            .unimplemented(crate::Callback::Bmap)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Bmap, |error| reply.error(error));
     }
 
     fn ioctl(
@@ -2113,11 +2173,7 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _out_size: u32,
         reply: ReplyIoctl,
     ) {
-        let error = self
-            .unimplemented(crate::Callback::Ioctl)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Ioctl, |error| reply.error(error));
     }
 
     fn poll(
@@ -2130,11 +2186,7 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _flags: PollFlags,
         reply: ReplyPoll,
     ) {
-        let error = self
-            .unimplemented(crate::Callback::Poll)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Poll, |error| reply.error(error));
     }
 
     fn fallocate(
@@ -2167,11 +2219,7 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _whence: i32,
         reply: ReplyLseek,
     ) {
-        let error = self
-            .unimplemented(crate::Callback::Lseek)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Lseek, |error| reply.error(error));
     }
 
     fn copy_file_range(
@@ -2187,20 +2235,12 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _flags: CopyFileRangeFlags,
         reply: ReplyWrite,
     ) {
-        let error = self
-            .unimplemented(crate::Callback::CopyFileRange)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::CopyFileRange, |error| reply.error(error));
     }
 
     #[cfg(target_os = "macos")]
     fn setvolname(&self, _req: &Request, _name: &OsStr, reply: ReplyEmpty) {
-        let error = self
-            .unimplemented(crate::Callback::Setvolname)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Setvolname, |error| reply.error(error));
     }
 
     #[cfg(target_os = "macos")]
@@ -2214,20 +2254,12 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _options: u64,
         reply: ReplyEmpty,
     ) {
-        let error = self
-            .unimplemented(crate::Callback::Exchange)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Exchange, |error| reply.error(error));
     }
 
     #[cfg(target_os = "macos")]
     fn getxtimes(&self, _req: &Request, _ino: INodeNo, reply: ReplyXTimes) {
-        let error = self
-            .unimplemented(crate::Callback::Getxtimes)
-            .err()
-            .unwrap_or(fuser::Errno::EIO);
-        reply.error(error);
+        self.unimplemented(crate::Callback::Getxtimes, |error| reply.error(error));
     }
 }
 

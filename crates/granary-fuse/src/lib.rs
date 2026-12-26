@@ -36,6 +36,7 @@ mod filesystem;
 mod listing;
 mod options;
 mod session_end;
+mod shared;
 mod source;
 #[cfg(test)]
 pub(crate) mod test_cleanup_wait;
@@ -78,6 +79,7 @@ pub use session_end::{
     MountIdentity, MountRow, SessionEnd, SessionEndEvidence, UnmountAction, classify_session_end,
     fuzz_probe, mountinfo_rows_at,
 };
+pub use shared::SharedBackend;
 pub use source::{
     BoundaryKind, BoundaryOutcome, CallbackObserver, CallbackScope, DeferredCallbackScope,
     MountBackend, MountError, MountShrinkRequest, MountSyncError, MountSyncJob, MountSyncRequest,

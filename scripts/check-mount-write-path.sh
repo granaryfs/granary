@@ -1104,7 +1104,7 @@ def self_test(shard=0, shards=1):
         replace("main.rs", "terminal::install_panic_hook();", "")
         expect("missing panic hook", 2, blind + ": missing or ambiguous anchor: panic hook installation")
         restore("main.rs")
-        adapter_refusal = 'let fs = match granary_fuse::GranaryFs::new(snapshot, backend, generation, writability) {\n        Ok(fs) => fs,\n        Err(e) => {'
+        adapter_refusal = 'let mut fs = match granary_fuse::GranaryFs::new(snapshot, backend, generation, writability) {\n        Ok(fs) => fs,\n        Err(e) => {'
         replace("attach.rs", adapter_refusal, adapter_refusal + '\n            eprintln!("PLANTED");')
         expect("bare adapter refusal", 1, refusal)
         restore("attach.rs")

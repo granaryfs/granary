@@ -23,7 +23,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5297
+// @file-disposition-lines: 5410
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -1094,6 +1094,16 @@ impl<R> SupportBackend for MountSession<R> {
     }
 }
 
+/// A read-only session behind its own lock: the bundle reads its
+/// cache only when no read holds the session, as it does the adapter.
+#[cfg(any(test, target_os = "linux"))]
+impl<B: SupportBackend> SupportBackend for granary_fuse::SharedBackend<B> {
+    fn bundle_cache(&self) -> Result<BundleCache, BundleRefusal> {
+        self.try_observe(B::bundle_cache)
+            .unwrap_or_else(|busy| Err(support_cache_refusal(busy)))
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl<R, P: granary_client::OverlayIo> SupportBackend for granary_client::WritableMount<R, P> {
     fn bundle_cache(&self) -> Result<BundleCache, BundleRefusal> {
@@ -1767,6 +1777,9 @@ pub(crate) fn mount_exit_code(outcome: MountOutcome) -> ExitCode {
 )]
 enum Exit {
     SessionEnded,
+    /// A callback panicked. The other workers may still be serving, so the
+    /// coordinator unmounts instead of waiting for `run` to notice.
+    WorkerPanicked,
     Signal(&'static str),
     /// SIGHUP: a stop request that never cuts a running shutdown.
     Hangup,
@@ -1796,6 +1809,10 @@ enum Exit {
 )]
 const SESSION_END_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Bounds the number of callbacks on a supervised read-only session.
+#[cfg(target_os = "linux")]
+const READ_ONLY_WORKERS: usize = 4;
+
 /// How the session thread ended, as far as the daemon could see it.
 #[derive(Debug)]
 #[cfg_attr(
@@ -1811,7 +1828,7 @@ enum SessionVerdict {
     Refused,
     /// The session thread was joined, and its end classified.
     Joined(granary_fuse::SessionEnd),
-    /// The session thread panicked.
+    /// The session thread or a FUSE request callback panicked.
     Panicked,
     /// The daemon stopped waiting without joining it, with whether the mount
     /// was still in the table then.
@@ -1830,9 +1847,8 @@ enum SessionVerdict {
 ///    one — so they outrank the session, whose diagnostics are emitted
 ///    either way.
 /// 2. **The session and the unflushed store.** A refused target check,
-///    a join that did not classify
-///    clean, a panic, a daemon that stopped waiting with the mount still
-///    listed or unverifiable, or an engine-less writable backend's
+///    a join that did not classify clean, a session or worker panic, a daemon
+///    that stopped waiting with the mount still listed or unverifiable, or an engine-less writable backend's
 ///    `WritableShutdownCoordinationFailed:` close string, is a runtime
 ///    failure.
 /// 3. **The cache.** A close error, or a daemon that stopped waiting with
@@ -1994,7 +2010,8 @@ fn report_control_error(kind: std::io::ErrorKind, fatal: bool) {
 /// the clean end the classifier names, recorded at debug level; a clean
 /// event-loop end with the mount gone emits nothing; every other verdict is
 /// warned about. A daemon that did not join reports both the mount table
-/// and fusectl observations.
+/// and fusectl observations. A recorded callback panic is reported even
+/// if the session could not be joined.
 #[cfg_attr(
     not(any(test, target_os = "linux")),
     expect(
@@ -2006,11 +2023,15 @@ fn report_control_error(kind: std::io::ErrorKind, fatal: bool) {
 )]
 fn session_verdict(
     refused: bool,
+    worker_panicked: bool,
     unmount: std::io::Result<()>,
     joined: Option<std::thread::Result<std::io::Result<()>>>,
     listed: impl FnOnce() -> std::io::Result<bool>,
     connection_alive: impl FnOnce() -> Option<bool>,
 ) -> SessionVerdict {
+    if worker_panicked {
+        granary_client::OperatorDiagnostic::mount_worker_panic().emit();
+    }
     let joined = match joined {
         None => {
             use granary_client::{FuseConnection, MountListing};
@@ -2033,6 +2054,8 @@ fn session_verdict(
             .emit();
             return if refused {
                 SessionVerdict::Refused
+            } else if worker_panicked {
+                SessionVerdict::Panicked
             } else {
                 SessionVerdict::NotJoined { listed }
             };
@@ -2044,6 +2067,13 @@ fn session_verdict(
         }
         Some(Ok(joined)) => joined,
     };
+    if worker_panicked {
+        return if refused {
+            SessionVerdict::Refused
+        } else {
+            SessionVerdict::Panicked
+        };
+    }
     let report_error = || {
         granary_client::OperatorDiagnostic::gran_mount_the_fuse_session_ended_with_an_error(
             granary_client::FailureClass::Io,
@@ -2193,6 +2223,8 @@ struct Coordinated<T> {
     arm: Exit,
     /// A refused operation cannot be excused by a later clean join.
     refused: bool,
+    /// Whether the coordinator received the worker panic notification.
+    worker_panicked: bool,
     unmount: std::io::Result<()>,
     /// `None` when the plain operation succeeded or a check stopped us.
     detach: Option<Result<(), granary_client::FailureClass>>,
@@ -2222,6 +2254,14 @@ struct Coordinated<T> {
         )
     )]
     teardown_seen: bool,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl<T> Coordinated<T> {
+    /// Checks the worker's record even if its message was still queued at join.
+    fn worker_panicked(&self, recorded: &std::sync::atomic::AtomicBool) -> bool {
+        self.worker_panicked || recorded.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// How the coordinator stops a writable mount's engine before its unmount.
@@ -2254,6 +2294,8 @@ struct EngineStop<S, X> {
 /// unmount; `destroy` then runs the sequence on the session-end path, and
 /// its outcome is read from the handle after the join. A `SessionEnded`
 /// goes through the same path checks, even after an external unmount.
+/// A `WorkerPanicked` starts no engine either and unmounts, which is what
+/// makes the remaining workers leave and `run` return its error.
 ///
 /// **Stopping.** Every later `Signal` calls `expire` to request a cut.
 /// Controls only subscribe, a `Hangup` is ignored, and `Teardown` and `SessionEnded` are noted.
@@ -2334,6 +2376,7 @@ where
     };
     let mut teardown = false;
     let mut ended = false;
+    let mut worker_panicked = false;
     let mut signals = 0_usize;
     let mut report = None;
     // Serving: no shutdown thread runs yet, so no outcome can arrive.
@@ -2342,9 +2385,11 @@ where
             Exit::Teardown => teardown = true,
             Exit::Outcome(_) => (),
             Exit::ControlError { kind, fatal } => report_control_error(kind, fatal),
-            arm @ (Exit::Signal(_) | Exit::Hangup | Exit::ControlUmount | Exit::SessionEnded) => {
-                break arm;
-            }
+            arm @ (Exit::Signal(_)
+            | Exit::Hangup
+            | Exit::ControlUmount
+            | Exit::SessionEnded
+            | Exit::WorkerPanicked) => break arm,
         }
     };
     drop(metrics);
@@ -2363,6 +2408,10 @@ where
         }
         Exit::ControlUmount => {
             start.is_some_and(|start| start(granary_client::ShutdownTrigger::Umount).is_ok())
+        }
+        Exit::WorkerPanicked => {
+            worker_panicked = true;
+            false
         }
         _ => {
             ended = true;
@@ -2383,6 +2432,7 @@ where
                 Ok(Exit::ControlUmount | Exit::Hangup) => (),
                 Ok(Exit::ControlError { kind, fatal }) => report_control_error(kind, fatal),
                 Ok(Exit::SessionEnded) => ended = true,
+                Ok(Exit::WorkerPanicked) => worker_panicked = true,
                 Ok(Exit::Outcome(answer)) => {
                     report = Some(answer);
                     break;
@@ -2420,6 +2470,7 @@ where
                 ended = true;
             }
             Ok(Exit::Teardown) => teardown = true,
+            Ok(Exit::WorkerPanicked) => worker_panicked = true,
             // Each shutdown thread sends one outcome, already taken.
             // A stop is already under way, and a SIGHUP cuts nothing.
             Ok(Exit::Outcome(_) | Exit::ControlUmount | Exit::Hangup) => (),
@@ -2447,6 +2498,7 @@ where
     Coordinated {
         arm,
         refused,
+        worker_panicked,
         unmount: unmount_result,
         detach: detach_result,
         joined,
@@ -3569,8 +3621,13 @@ fn read_only_mount_attempt(
             endpoint: connection.endpoint.clone(),
             pinned_seq: margs.seq,
         };
+        // The read-only session sits behind its own lock, so a read
+        // waiting on the network leaves the adapter free for lookups,
+        // attributes and listings on the other workers.
+        let (read_stop, stopped) = tokio::sync::watch::channel(false);
+        session.set_read_stop(stopped);
         Ok(run_fuse_daemon(
-            session,
+            granary_fuse::SharedBackend::new(session),
             snapshot,
             generation,
             granary_fuse::MountWritability::ReadOnly,
@@ -3581,6 +3638,7 @@ fn read_only_mount_attempt(
             &wire,
             None,
             None,
+            Some(read_stop),
             support,
             export,
             credentials.euid,
@@ -4084,6 +4142,7 @@ fn writable_mount_attempt(
             &wire,
             bind,
             stop,
+            None,
             support,
             export,
             credentials.euid,
@@ -4665,8 +4724,9 @@ fn detach_umount_linux(mountpoint: &Path, real: &Path) -> MountOutcome {
 /// and the slot is a side channel, not a replacement.
 ///
 /// **Why the write is visible to `main`'s later read.**
-/// `Filesystem::destroy` runs on the session's own OS thread, inside
-/// `Session::run`, before `run` returns; after a join, `main` reads
+/// After a session with no worker panic, `Filesystem::destroy` runs on the
+/// session's own OS thread, inside `Session::run`, before `run` returns
+/// (after a panic nothing is written: see `abandon`); after a join, `main` reads
 /// `cache_close` only once `session_thread.join()` has returned. A
 /// `JoinHandle::join` happens-after everything the joined thread did before
 /// exiting, so the write below is ordered before the read. A daemon that
@@ -4710,6 +4770,7 @@ struct MountWireSnapshot {
 }
 
 #[cfg(any(test, target_os = "linux"))]
+#[deny(clippy::missing_trait_methods)]
 impl<B: granary_fuse::MountBackend> granary_vfs::GrainFetch for DaemonBackend<B> {
     fn grain(
         &mut self,
@@ -4729,6 +4790,7 @@ impl<B: granary_fuse::MountBackend> granary_vfs::GrainFetch for DaemonBackend<B>
 }
 
 #[cfg(any(test, target_os = "linux"))]
+#[deny(clippy::missing_trait_methods)]
 impl<B: granary_fuse::MountBackend> granary_fuse::MountBackend for DaemonBackend<B> {
     type DirectoryCursor = B::DirectoryCursor;
     fn overlay_path(
@@ -4849,8 +4911,14 @@ impl<B: granary_fuse::MountBackend> granary_fuse::MountBackend for DaemonBackend
     fn view_boundary(&self) -> Option<std::sync::Arc<dyn granary_fuse::ViewBoundary>> {
         self.session.view_boundary()
     }
+    fn snapshot_fixture(&self) -> bool {
+        self.session.snapshot_fixture()
+    }
     fn mutation_readiness(&mut self) -> Result<(), granary_fuse::MountError> {
         self.session.mutation_readiness()
+    }
+    fn content(&mut self) -> Option<Box<dyn granary_vfs::GrainFetch>> {
+        self.session.content()
     }
     fn shutdown(&mut self) -> Result<(), String> {
         let _ = self.exit.send(Exit::Teardown);
@@ -4863,9 +4931,11 @@ impl<B: granary_fuse::MountBackend> granary_fuse::MountBackend for DaemonBackend
         granary_fuse::MountBackend::abandon(&mut self.session);
         // Nothing goes into `cache_close`: a crash was detected, so
         // there is no close outcome to report, and `None` in that slot
-        // already means "destroy reported none" — which is the truth
-        // here. Exit-code precedence is unaffected: a worker panic
-        // already makes `run_failed` win in `mount_shutdown_outcome`.
+        // already means "destroy reported none", which is the truth
+        // here. The exit code does not depend on it: a worker panic is a
+        // failed session in `mount_shutdown_outcome`, joined or not. It
+        // must not, because `run` can return before the last worker drops
+        // the adapter and calls this.
     }
 }
 
@@ -4943,6 +5013,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     wire: &MountWireSnapshot,
     bind: Option<BindView<B>>,
     stop: Option<DaemonStopping<'_>>,
+    read_stop: Option<tokio::sync::watch::Sender<bool>>,
     support: Option<SupportOwners>,
     metrics: Option<granary_net::metrics_listener::Listener>,
     control_owner: u32,
@@ -4970,7 +5041,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // (`granary-client/src/mount.rs`) takes `self.cache` and calls
     // `Cache::close`, logging a close failure through `tracing` rather than
     // losing the signal.
-    let fs = match granary_fuse::GranaryFs::new(snapshot, backend, generation, writability) {
+    let mut fs = match granary_fuse::GranaryFs::new(snapshot, backend, generation, writability) {
         Ok(fs) => fs,
         Err(e) => {
             if config.mount_options.contains(&fuser::MountOption::RW) {
@@ -4988,6 +5059,25 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             return MountOutcome::RuntimeFailure;
         }
     };
+    // `run` joins its workers in order, so with several of them it can keep
+    // serving after one panicked. The coordinator ends the session instead.
+    // This cannot go through `DaemonBackend`'s own sender: the panicking
+    // fetch holds or has poisoned the locks in front of it.
+    let worker_panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_stop = read_stop.map(std::sync::Arc::new);
+    fs.on_worker_panic(Box::new({
+        let (tx, panicked) = (tx.clone(), std::sync::Arc::clone(&worker_panicked));
+        // Keep the sender owned by the daemon so an unwind closes the channel.
+        let read_stop = read_stop.as_ref().map(std::sync::Arc::downgrade);
+        move || {
+            panicked.store(true, std::sync::atomic::Ordering::Release);
+            // fuser can unmount as soon as it joins this worker.
+            if let Some(stop) = read_stop.as_ref().and_then(std::sync::Weak::upgrade) {
+                stop.send_replace(true);
+            }
+            let _ = tx.send(Exit::WorkerPanicked);
+        }
+    }));
     // Arm the mount and print the grepped banner BEFORE
     // `fuser::Session::new` below ever takes `fs` — a feature build
     // with no `--breakage` never reaches this function at all (the
@@ -4996,8 +5086,6 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // is always `Some` here on that build; this still handles `None`
     // rather than asserting, matching the "no panic reachable from a
     // CLI-composed value" rule the rest of this crate holds to.
-    #[cfg(feature = "conformance-breakage")]
-    let mut fs = fs;
     #[cfg(feature = "conformance-breakage")]
     if let Some(breakage) = breakage {
         fs.set_breakage(breakage);
@@ -5073,8 +5161,13 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // If the handshake after the mount fails, this call also runs the helper
     // that unmounts, within the same timeout.
     let mounted = {
+        // Only sessions with this coordinator opt into several workers.
+        let mut config = config.clone();
+        if writability == granary_fuse::MountWritability::ReadOnly && stop.is_none() {
+            config.n_threads = Some(READ_ONLY_WORKERS);
+        }
         let _wait = stop_signals::HelperWait::start();
-        fuser::Session::new(fs, mountpoint, config)
+        fuser::Session::new(fs, mountpoint, &config)
     };
     let mut fuser_session = match mounted {
         Ok(s) => s,
@@ -5096,8 +5189,10 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     };
     let bind = bind.map(|bind| (bind, std::sync::Arc::new(fuser_session.notifier())));
     // This shares fuser's mount slot. Session::run also takes it on drop,
-    // including on error or unwind, before SessionEnded reaches us. fuser
-    // offers no hook for checking the path on that route.
+    // including on error or unwind, before SessionEnded reaches us. A
+    // callback panic signals read stop before that worker exits. When all
+    // workers return normally, no callback is still fetching. fuser offers
+    // no hook for checking the path on its own unmount route.
     let mut unmounter = fuser_session.unmount_callable();
     let fuser_session = UnmountOnDrop(Some(fuser_session));
     // Captured now, while the mount is fresh at the resolved path and before
@@ -5167,9 +5262,10 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     let tx_shutdown = tx.clone();
 
     // Producer 1: the session thread, taking the ORIGINAL `tx`.
-    // FACT 1: `run` blocks its calling thread in `thread.join()` even at
-    // `n_threads = 1` (`session_config`'s own `n_threads = Some(1)`), so
-    // it needs its own OS thread or nothing below this point ever runs.
+    // FACT 1: `run` blocks its calling thread in `thread.join()` at any
+    // `n_threads` (a writable mount's 1, a read-only mount's
+    // `READ_ONLY_WORKERS`), so it needs its own OS thread or nothing below
+    // this point ever runs.
     // `tokio::spawn`/`spawn_blocking` are banned workspace-wide;
     // `std::thread::spawn` is not a `tokio` seam.
     //
@@ -5207,7 +5303,14 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     let listed = || expected.map_or(Ok(true), granary_fuse::MountIdentity::listed);
     let coordinated = run_coordinator(
         &rx,
-        check,
+        || {
+            // Wake reads before the coordinator checks or removes the
+            // mount, even if it was notified that the session already ended.
+            if let Some(stop) = &read_stop {
+                stop.send_replace(true);
+            }
+            check()
+        },
         metrics,
         engine.as_ref().map(|engine| EngineStop {
             start: |trigger| start_shutdown(std::sync::Arc::clone(engine), tx_shutdown, trigger),
@@ -5218,7 +5321,16 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
                 support_presence.as_ref(),
                 || {
                     let _wait = stop_signals::HelperWait::start();
-                    unmounter.unmount()
+                    unmounter.unmount()?;
+                    if worker_panicked.load(std::sync::atomic::Ordering::Acquire)
+                        && matches!(listed(), Ok(true))
+                    {
+                        // `run` may have returned at the panicked worker's join and
+                        // emptied the slot above, and fuser drops its own unmount's
+                        // error. Report the mount as busy so that it is detached.
+                        return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+                    }
+                    Ok(())
                 },
                 listed,
             )
@@ -5255,6 +5367,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     let guidance = unmount_guidance(mountpoint, &final_listing, refusal);
     let session = session_verdict(
         coordinated.refused,
+        coordinated.worker_panicked(&worker_panicked),
         unmount_evidence(coordinated.arm, coordinated.unmount, coordinated.detach),
         coordinated.joined,
         || final_listing,

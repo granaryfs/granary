@@ -7,7 +7,7 @@ use super::{
     DefaultCallsite, FailureClass, FieldSet, FuseConnection, Identifier,
     JOURNAL_BUFFER_DROPPED_MESSAGE, Level, Metadata, MountListing,
     OBJECT_TOO_LARGE_TO_INDEX_MESSAGE, OBJECT_UNLINK_FAILED_MESSAGE, SESSION_DID_NOT_END_MESSAGE,
-    SignalKind, WALK_ADOPTION_CAP_MESSAGE,
+    SignalKind, WALK_ADOPTION_CAP_MESSAGE, WORKER_PANIC_MESSAGE,
 };
 use crate::observe::MOUNT_SESSION_DID_NOT_END;
 static CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_SITE: DefaultCallsite =
@@ -1724,6 +1724,17 @@ pub(super) static GRAN_MOUNT_THE_FUSE_SESSION_THREAD_PANICKED_META: Metadata<'st
         ),
         tracing::metadata::Kind::EVENT,
     );
+static MOUNT_WORKER_PANIC_SITE: DefaultCallsite = DefaultCallsite::new(&MOUNT_WORKER_PANIC_META);
+pub(super) static MOUNT_WORKER_PANIC_META: Metadata<'static> = Metadata::new(
+    "client.mount.worker_panic",
+    "granary_client::event",
+    Level::WARN,
+    Some(file!()),
+    Some(line!()),
+    Some(module_path!()),
+    FieldSet::new(&["event", "message"], Identifier(&MOUNT_WORKER_PANIC_SITE)),
+    tracing::metadata::Kind::EVENT,
+);
 static GRAN_MOUNT_COULD_NOT_CAPTURE_THE_MOUNT_IDENTITY_SITE: DefaultCallsite =
     DefaultCallsite::new(&GRAN_MOUNT_COULD_NOT_CAPTURE_THE_MOUNT_IDENTITY_META);
 pub(super) static GRAN_MOUNT_COULD_NOT_CAPTURE_THE_MOUNT_IDENTITY_META: Metadata<'static> =
@@ -1878,6 +1889,7 @@ pub(in crate::observe::boundary) static SITES: &[&Metadata<'static>] = &[
     &GRAN_MOUNT_THE_FUSE_SESSION_ENDED_WITH_AN_ERROR_META,
     &GRAN_MOUNT_THE_FUSE_SESSION_DID_NOT_END_AFTER_ITS_UNMOUNT_META,
     &GRAN_MOUNT_THE_FUSE_SESSION_THREAD_PANICKED_META,
+    &MOUNT_WORKER_PANIC_META,
     &GRAN_MOUNT_COULD_NOT_CAPTURE_THE_MOUNT_IDENTITY_META,
     &GRAN_MOUNT_THE_FUSE_SESSION_ENDED_ECONNABORTED_RACING_ITS_UNMOUNT_META,
     &SYNC_REGISTRATION_TIMING_SAMPLE_UNAVAILABLE_META,
@@ -2748,6 +2760,11 @@ pub(in crate::observe::boundary) fn domain(
         "client.mount.session_panic" => match name {
             "event" => text == meta.name(),
             "message" => text == "gran mount: the FUSE session thread panicked",
+            _ => false,
+        },
+        "client.mount.worker_panic" => match name {
+            "event" => text == meta.name(),
+            "message" => text == WORKER_PANIC_MESSAGE,
             _ => false,
         },
         "client.mount.identity_unavailable" => match name {

@@ -71,6 +71,8 @@ pub(crate) struct Counts {
     shed_root: AtomicBool,
     corrupt_range_len: AtomicU64,
     stall_range_len: AtomicU64,
+    /// A matching range resumes after this delay. Zero holds it until cancelled.
+    stall_range_ms: AtomicU64,
     fail_range_len: AtomicU64,
     shed_once_len: AtomicU64,
     shed_after_ms: AtomicU64,
@@ -287,7 +289,11 @@ impl<R: BinStore> BinStore for CountingRemote<'_, R> {
             return Err(RootStoreError::NotFound);
         }
         if self.counts.stall_range_len.load(Ordering::SeqCst) == u64::from(len) {
-            return std::future::pending().await;
+            let delay = self.counts.stall_range_ms.load(Ordering::SeqCst);
+            if delay == 0 {
+                return std::future::pending().await;
+            }
+            crate::sync::SyncRuntime::sleep(&TokioSyncRuntime, Duration::from_millis(delay)).await;
         }
         let mut body = self.inner.get_bin_range(digest, offset, len).await?;
         if self.counts.corrupt_range_len.load(Ordering::SeqCst) == u64::from(len)
@@ -4597,6 +4603,131 @@ fn open_pair_session<R: RootStore + BinStore + MountMetrics + Send>(
     .unwrap()
 }
 
+/// A signal or closed sender interrupts both wire read paths.
+#[test]
+fn stopping_a_read_only_mount_cancels_a_pending_grain_fetch() {
+    use crate::sync::SyncRuntime as _;
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("stopping-read");
+    let (packed, index, [first, second]) = pair_bin();
+    for (merge, close) in [(false, false), (true, false), (false, true), (true, true)] {
+        let scratch = scratch_cache_dir();
+        let (remote, counts) = CountingRemote::new(&tree.remote);
+        let mut session = open_pair_session(remote, &tree, &scratch);
+        install_pair_bin(&mut session, &tree.remote, &packed, &index);
+        session.merge_exact_reads = merge;
+        let stalled_width = if merge {
+            index.iter().map(|entry| u64::from(entry.comp_len)).sum()
+        } else {
+            u64::from(
+                index
+                    .iter()
+                    .find(|entry| entry.id == first.id)
+                    .unwrap()
+                    .comp_len,
+            )
+        };
+        counts
+            .stall_range_len
+            .store(stalled_width, Ordering::SeqCst);
+        counts.stall_range_ms.store(5_000, Ordering::SeqCst);
+        let before = counts.bin.load(Ordering::SeqCst);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        session.set_read_stop(stopped);
+        let requests = Arc::clone(&counts);
+        let (started, notify) = session.runtime.block_on(async {
+            tokio::time::pause();
+            let notify = TokioSyncRuntime.spawn(async move {
+                TokioSyncRuntime.sleep(Duration::from_secs(1)).await;
+                assert_eq!(requests.bin.load(Ordering::SeqCst), before + 1);
+                // The caller keeps the sender of a signal, so only a close closes it.
+                if close {
+                    return None;
+                }
+                stop.send_replace(true);
+                Some(stop)
+            });
+            (TokioSyncRuntime.now(), notify)
+        });
+        let error = if merge {
+            session.grain_pair(first, second).unwrap().unwrap_err()
+        } else {
+            session.grain(&first.id, first.unpacked_len).unwrap_err()
+        };
+        assert_eq!(error, GrainUnavailable::new(super::READ_STOPPED));
+        let elapsed = session.runtime.block_on(async { TokioSyncRuntime.now() }) - started;
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        let _sender = session.runtime.block_on(notify).unwrap();
+        assert_eq!(
+            session.grain(&first.id, first.unpacked_len),
+            Err(GrainUnavailable::new(super::READ_STOPPED))
+        );
+        assert_eq!(counts.bin.load(Ordering::SeqCst), before + 1);
+    }
+}
+
+/// A closed stop channel refuses a grain already retained in RAM.
+#[test]
+fn a_closed_read_stop_refuses_a_retained_grain() {
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("closed-read-stop");
+    let (packed, index, [first, _]) = pair_bin();
+    let scratch = scratch_cache_dir();
+    let (remote, counts) = CountingRemote::new(&tree.remote);
+    let mut session = open_pair_session(remote, &tree, &scratch);
+    install_pair_bin(&mut session, &tree.remote, &packed, &index);
+    session
+        .ram
+        .retain_if_refused(first.id, PAIR_BYTES[0], Some(InsertOutcome::Watermark));
+    let before = counts.bin.load(Ordering::SeqCst);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    session.set_read_stop(stopped);
+    assert_eq!(
+        session.grain(&first.id, first.unpacked_len).unwrap(),
+        PAIR_BYTES[0]
+    );
+    drop(stop);
+    assert_eq!(
+        session.grain(&first.id, first.unpacked_len),
+        Err(GrainUnavailable::new(super::READ_STOPPED))
+    );
+    assert_eq!(counts.bin.load(Ordering::SeqCst), before);
+}
+
+/// A sender that closes during the last poll prevents delivery of the result.
+#[tokio::test]
+async fn a_read_refuses_its_result_when_the_stop_sender_closes_in_its_last_poll() {
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let result = read_until_stopped(Some(&mut stopped), async move {
+        drop(stop);
+        Ok(b"ready")
+    })
+    .await;
+    assert_eq!(result, Err(GrainUnavailable::new(super::READ_STOPPED)));
+}
+
+/// An eligible pair has no cache to fetch through after the session shuts down.
+#[test]
+fn touching_pair_declines_after_shutdown() {
+    use granary_fuse::MountBackend as _;
+    use granary_vfs::GrainFetch as _;
+
+    // `MountBackend::shutdown` needs a `'static` remote.
+    let tree: &'static PublishedTree = Box::leak(Box::new(PublishedTree::publish("closed-pair")));
+    let (packed, index, [first, second]) = pair_bin();
+    let scratch = scratch_cache_dir();
+    let (remote, counts) = CountingRemote::new(&tree.remote);
+    let mut session = open_pair_session(remote, tree, &scratch);
+    install_pair_bin(&mut session, &tree.remote, &packed, &index);
+    session.merge_exact_reads = true;
+    session.shutdown().unwrap();
+    let before = counts.bin.load(Ordering::SeqCst);
+    assert_eq!(session.grain_pair(first, second), None);
+    assert_eq!(counts.bin.load(Ordering::SeqCst), before);
+}
+
 /// Reopen the session's cache with a free-space reading far above the
 /// watermark, so the host's own free space cannot refuse inserts, calling
 /// `on_space_check` on every reading.
@@ -5168,6 +5299,7 @@ pub(crate) fn check_touching_http_opt_in(http: crate::HttpStore) {
         fetch_state: opened.fetch_state,
         runtime: opened.runtime,
         merge_exact_reads: false,
+        read_stop: None,
         pre: opened.pre,
         equivocation: opened.equivocation,
     };

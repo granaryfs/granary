@@ -487,9 +487,9 @@ proptest! {
         prop_assert_eq!(BundleMetrics::decode(&bytes).unwrap().encode().unwrap(),bytes);
     }
     #[test]
-    fn support_bundle_logs_round_trip(lost in any::<u64>(),picks in prop::collection::vec((0..150_usize,any::<u64>()),0..=24)) {
+    fn support_bundle_logs_round_trip(lost in any::<u64>(),picks in prop::collection::vec((0..151_usize,any::<u64>()),0..=24)) {
         let events: Vec<&str>=bundle_record_events().collect();
-        prop_assert_eq!(events.len(),150);
+        prop_assert_eq!(events.len(),151);
         let records: Vec<String>=picks.iter().map(|(at,payload)| bundle_record(events[*at],*payload)).collect();
         let logs=BundleLogs{lost,records};
         let bytes=logs.encode().unwrap();

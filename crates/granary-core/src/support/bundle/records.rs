@@ -476,6 +476,7 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
         &["message", "listed", "connection"],
     ),
     ("client.mount.session_panic", &["message"]),
+    ("client.mount.worker_panic", &["message"]),
     ("client.mount.identity_unavailable", &["message", "error"]),
     ("client.mount.session_aborted", &["message"]),
     ("client.sync.registration_timing_unavailable", &["message"]),

@@ -81,11 +81,15 @@ impl<B: MountBackend> GranaryFs<B> {
         Ok(())
     }
 
+    /// Runs an adapter action under the gate using callback errors.
     pub(super) fn write_inner<R>(
         &self,
         action: impl FnOnce(&mut MountInner<B>) -> Result<R, ReplyError>,
     ) -> Result<R, ReplyError> {
         let mut guard = self.inner.lock().map_err(|_| fuser::Errno::EIO)?;
+        if self.worker_panic.seen() {
+            return Err(fuser::Errno::EIO.into());
+        }
         let inner = guard.as_mut().ok_or(fuser::Errno::EIO)?;
         action(inner)
     }
