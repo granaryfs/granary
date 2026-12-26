@@ -246,6 +246,10 @@ const TRACED_EVENTS: &[(&str, &[&str])] = &[
     ("client.cache.object_hash_mismatch", &["message", "id"]),
     ("client.cache.object_oversized", &["message", "id", "len"]),
     (
+        "client.cache.root_read_bad_volume_dir",
+        &["message", "volume", "seq", "error"],
+    ),
+    (
         "client.cache.root_oversized",
         &["message", "volume", "seq", "len"],
     ),

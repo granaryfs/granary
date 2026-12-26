@@ -5,6 +5,7 @@
 
 use super::*;
 
+/// Build the typed diagnostics in inventory order.
 #[expect(
     clippy::too_many_lines,
     reason = "exhaustive typed constructor fixtures"
@@ -63,6 +64,7 @@ pub(super) fn diagnostics() -> Vec<OperatorDiagnostic> {
         OperatorDiagnostic::cache_read_refused_the_object_fanout_is_not_a(FailureClass::Io),
         OperatorDiagnostic::cache_object_failed_hash_verification_unlinking_and_evicting(),
         OperatorDiagnostic::cache_object_exceeds_the_size_bound_treating_it_as(7),
+        OperatorDiagnostic::cache_root_read_refused_by_volume_directory_check(7, FailureClass::Io),
         OperatorDiagnostic::cached_root_exceeds_the_size_bound_treating_it_as(7, 7),
         OperatorDiagnostic::cache_maintain_journal_flush_failed_skipping_compaction_this_cycle(
             FailureClass::Io,
@@ -350,6 +352,10 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
     (
         "client.cache.object_oversized",
         &["event", "message", "id", "len"],
+    ),
+    (
+        "client.cache.root_read_bad_volume_dir",
+        &["event", "message", "volume", "seq", "error"],
     ),
     (
         "client.cache.root_oversized",
